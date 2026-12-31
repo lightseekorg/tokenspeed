@@ -319,6 +319,8 @@ def dspark_backend_aliases():
     ],
 )
 def test_tp_markov_projection_loading(monkeypatch, backend, role, attn_tp, replicated):
+    if backend == "sonic" and not current_platform().is_nvidia:
+        pytest.skip("Sonic requires NVIDIA CUDA")
     from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
 
     from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -2303,7 +2305,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(
     from tokenspeed_kernel.ops.attention.dsv41 import verify_layout
 
     device = "npu" if current_platform().is_npu else "cuda"
-    if device == "npu" and backend != "deepinfer":
+    if backend == "sonic" and not current_platform().is_nvidia:
         pytest.skip("Sonic requires NVIDIA CUDA")
     module = torch.get_device_module(device)
     drafter = object.__new__(DeepseekV41DSpark)

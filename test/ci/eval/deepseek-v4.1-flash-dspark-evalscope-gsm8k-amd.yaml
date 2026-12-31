@@ -23,7 +23,7 @@ server:
     ts serve
     --model deepseek-ai/DeepSeek-V4.1-Flash-1017
     --speculative-algorithm DSPARK
-    --sampling-backend greedy
+    --sampling-backend deepinfer
     --tensor-parallel-size 4
     --dtype bfloat16
     --max-model-len 1048576

@@ -1644,10 +1644,16 @@ prefill. Triton uses separate streams for drafting, acceptance and residual
 sampling. A stochastic chain may therefore produce different fixed-seed tokens
 from plain decoding while preserving the target distribution.
 
-Each implementation invokes `broadcast_verify_outputs()` on its TP verify path
-when `enable_tp_sync` is set (and DP-capable plugins gather DP-owned rows). It
-does not infer synchronization from random-stream policy or window width, and
-per-request randomness alone does not make per-rank probabilities identical.
+When `enable_tp_sync` is set, each backend synchronizes rank 0's output across
+TP explicitly (and DP-capable plugins gather DP-owned rows): Greedy and Triton
+call `broadcast_verify_outputs()` on `verify()` and `maybe_broadcast()` on
+`sample()`; DeepInfer calls `broadcast_verify_outputs()` for multi-token
+verification and `maybe_broadcast()` for `sample()` and width-one verification;
+Sonic calls `maybe_broadcast()` on gathered logits (skipping it on
+vocab-sharded rows where every rank merges the same gathered candidates).
+Backends do not infer synchronization from random-stream policy or window width,
+because per-request randomness alone does not make per-rank probabilities
+identical.
 
 `_pack_single_verify_result` only writes caller-owned output buffers (including
 DP-local buffers): one emitted token per row and its identity output index. The chain path adds its bonus token to the

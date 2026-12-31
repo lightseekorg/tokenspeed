@@ -44,7 +44,6 @@ server:
     --speculative-num-steps 3
     --speculative-eagle-topk 1
     --speculative-num-draft-tokens 4
-    --sampling-backend greedy
     --max-model-len 10240
     --max-num-seqs 4
     --disable-kvstore

@@ -66,8 +66,11 @@ def local_model(tmp_path):
 
 
 def test_rl_bitwise_uses_standard_rejection_with_the_default_verifier(local_model):
+    from tokenspeed_kernel.platform import current_platform
+
     args = _args(model=local_model, numerics="rl-bitwise")
-    assert args.sampling_backend == "deepinfer"
+    expected = "greedy" if current_platform().is_amd else "deepinfer"
+    assert args.sampling_backend == expected
 
 
 @pytest.mark.parametrize("disable_prefill_graph", [True, False])

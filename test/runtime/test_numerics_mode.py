@@ -42,11 +42,13 @@ class TestNumericsMode:
 
         from tokenspeed_kernel.platform import current_platform
 
+        from tokenspeed.runtime.sampling import registry
         from tokenspeed.runtime.utils import server_args
 
         args = ServerArgs(model="x")
         platform = replace(current_platform(), vendor="ascend")
         monkeypatch.setattr(server_args, "current_platform", lambda: platform)
+        monkeypatch.setattr(registry, "current_platform", lambda: platform)
         args.sampling_backend = None
         args.numerics = numerics
         args.resolve_kernel_backends()

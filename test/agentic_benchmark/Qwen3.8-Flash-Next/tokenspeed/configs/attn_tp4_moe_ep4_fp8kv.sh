@@ -40,6 +40,7 @@ exec ts serve \
     --ep-size 4 \
     --attention-backend trtllm \
     --drafter-attention-backend trtllm \
+    --sampling-backend greedy \
     --moe-backend flashinfer_trtllm \
     --draft-moe-backend flashinfer_trtllm \
     --mamba-ssm-dtype bfloat16 \

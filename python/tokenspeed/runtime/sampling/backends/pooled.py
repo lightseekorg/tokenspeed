@@ -158,9 +158,10 @@ class PooledSamplingBackend(SamplingBackend):
         # sample() uses a persistent buffer because it may run in a graph.
         self._sample_count_weights = torch.ones_like(self._accept_length_buf)
         self._prefill_state = PrefillSamplingState(self._sample_count_weights)
+        self._cpu_generator_per_slot: list[torch.Generator | None] = []
         if not self._USES_HOST_COINS:
             return
-        self._cpu_generator_per_slot: list[torch.Generator | None] = [None] * pool_rows
+        self._cpu_generator_per_slot = [None] * pool_rows
         self._cpu_generator_per_slot[0] = self._capture_gen
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
@@ -194,6 +195,9 @@ class PooledSamplingBackend(SamplingBackend):
 
         max_pad_bs = self._dp_max_pad_bs
         max_n = config.max_draft_tokens_per_req
+        self._coins_buf: torch.Tensor | None = None
+        self._final_coins_buf: torch.Tensor | None = None
+        self._capture_gen: torch.Generator | None = None
         if not self._USES_HOST_COINS:
             return
         self._coins_buf = torch.zeros(

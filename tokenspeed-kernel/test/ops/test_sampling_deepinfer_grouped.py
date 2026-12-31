@@ -285,7 +285,9 @@ def test_rows_and_eos_do_not_recompile():
     from tokenspeed_kernel.thirdparty.deepinfer.triton import _draw, _transform
     from utils import assert_no_triton_compile
 
-    rows, vocab = 16, 8192
+    # 129280 spans 253 blocks of 512, so 260 rows exceeds _MAX_CORE_DIM (65535)
+    # and varies tasks, programs, and probabilities_kernel's step across calls.
+    rows, vocab = 260, 129280
     logits = torch.zeros((rows, vocab), device=_DEVICE)
     logits[-1].fill_(-torch.inf)
     args = inputs(rows, vocab)
@@ -316,7 +318,7 @@ def test_rows_and_eos_do_not_recompile():
         _draw.tree_kernel,
         _draw.slot_kernel,
     ):
-        for count, eos in [(1, 1), (3, 2), (15, 3), (16, 4)]:
+        for count, eos in [(1, 1), (3, 2), (16, 3), (260, 4)]:
             ids, probs, accepted = run(count, eos)
             assert ids.shape == (count,)
             if count == rows:

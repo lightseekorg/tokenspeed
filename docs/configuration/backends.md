@@ -23,7 +23,7 @@ The following table lists the backend selection parameters and their purposes:
 | `--draft-moe-backend` | MoE backend for the speculative decoding draft model. |
 | `--all2all-backend` | MoE all-to-all backend. |
 | `--deepep-mode` | DeepEP mode: `auto`, `normal`, or `low_latency`. `auto` uses `low_latency` for decode batches and `normal` for prefill batches. `normal` reads its per-expert receive counts on the host, so it forces eager execution and disables CUDA graphs. |
-| `--sampling-backend` | `deepinfer` (default), `greedy`, `triton`, or `sonic`. Select the latter three explicitly; see [Sampling backends](#sampling-backends) for capabilities and migration. |
+| `--sampling-backend` | `deepinfer` (default on NVIDIA and Ascend), `greedy` (default on AMD), `triton`, or `sonic`. See [Sampling backends](#sampling-backends) for capabilities and migration. |
 | `--disable-deepseek-v41-token-blacklist` | Allow DeepSeek V4.1 to generate BOS, PAD, and image control/placeholder token IDs `0, 2, 129262..129264`; these are masked by default. |
 
 **Upgrading with FP8 QSA.** If you omit the flag on an eligible unified worker,
@@ -35,15 +35,18 @@ different policies cannot share prefixes during a rolling upgrade. Use
 
 ## Sampling backends
 
-`deepinfer` is the default on every platform. It requires the `per-request`
-random stream and supports ordinary sampling, fixed-width dense chains and
-adaptive DeepSeek V4.1 DSpark verification, with temperature, top-k, top-p, min-p, frequency/presence/repetition
-penalties, logit bias and grammar masks. Top-k has no backend-specific cap;
-values above the vocabulary size select the whole vocabulary. It uses full
-vocabulary rows and slot-indexed count and bias tables, so budget their memory
-before increasing the request pool.
+`deepinfer` is the default on NVIDIA and Ascend; `greedy` remains the default
+on AMD until the Triton path adopts the radix threshold and fast routes (pass
+`--sampling-backend deepinfer` explicitly on AMD). DeepInfer requires the
+`per-request` random stream and supports ordinary sampling, fixed-width dense
+chains and adaptive DeepSeek V4.1 DSpark verification, with temperature, top-k,
+top-p, min-p, frequency/presence/repetition penalties, logit bias and grammar
+masks. Top-k has no backend-specific cap; values above the vocabulary size
+select the whole vocabulary. It uses full vocabulary rows and slot-indexed
+count and bias tables, so budget their memory before increasing the request
+pool.
 
-The other built-in backends require an explicit selection:
+Other built-in backends:
 
 | Backend | Scope |
 | --- | --- |
@@ -65,9 +68,10 @@ The built-in `flashinfer`, `flashinfer_full`, `triton_full` and `ascend_full`
 sampling backends have been removed. Replace these names in CLI, YAML, Python
 settings and deployment templates with `deepinfer` for ordinary sampling or
 fixed-width dense chains. Remove `--sampling-stream batch` or replace it with
-`--sampling-stream per-request`. Omitting the backend now selects DeepInfer,
-including on AMD and NPU; add `--sampling-backend greedy` to preserve an
-explicit argmax deployment. No built-in sampling backend supports
+`--sampling-stream per-request`. Omitting the backend now selects DeepInfer on NVIDIA and Ascend, while AMD
+keeps `greedy` as the default; pass `--sampling-backend greedy` on NVIDIA or
+Ascend to preserve an explicit argmax deployment, or `--sampling-backend
+deepinfer` on AMD to opt into DeepInfer. No built-in sampling backend supports
 `--dp-sampling` after removing `flashinfer` and `ascend_full`; omit
 `--dp-sampling` unless selecting a DP-capable plugin backend. The
 `ascend_full`-only HF override `npu_sampling_top_p_top_k_cap` is no longer read

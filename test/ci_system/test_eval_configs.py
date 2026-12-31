@@ -67,7 +67,7 @@ DATASETS = {
         "dataset_args": {"dataset_id": "math-ai/aime25"},
     },
     "aime26": {
-        "count": 18,
+        "count": 19,
         "dataset_args": {"dataset_id": "math-ai/aime26"},
     },
     "gpqa_diamond": {
@@ -408,19 +408,37 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         else:
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
+            assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
 
 
-def test_deepseek_v41_flash_dspark_aime26_uses_deepinfer_sampling():
-    path = EVAL_CONFIG_DIR / "deepseek-v4.1-flash-dspark-evalscope-aime26.yaml"
+@pytest.mark.parametrize(
+    ("filename", "name", "label"),
+    [
+        (
+            "deepseek-v4.1-flash-dspark-evalscope-aime26.yaml",
+            "eval-deepseek-v4.1-flash-dspark-aime26",
+            "b200-4gpu",
+        ),
+        (
+            "deepseek-v4.1-flash-dspark-evalscope-aime26-amd.yaml",
+            "eval-deepseek-v4.1-flash-dspark-aime26-amd",
+            "amd-mi350-4gpu",
+        ),
+    ],
+)
+def test_deepseek_v41_flash_dspark_aime26_uses_deepinfer_sampling(
+    filename, name, label
+):
+    path = EVAL_CONFIG_DIR / filename
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     server_tokens = shlex.split(task["server"]["command"])
     eval_tokens = shlex.split(task["eval"]["command"])
     generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
 
-    assert task["name"] == "eval-deepseek-v4.1-flash-dspark-aime26"
+    assert task["name"] == name
     assert task["triggers"] == ["manual", "nightly"]
     assert task["retries"] == 1
-    assert task["runner"]["labels"] == ["b200-4gpu"]
+    assert task["runner"]["labels"] == [label]
     assert (
         flag_value(server_tokens, "--model") == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
     )
@@ -428,8 +446,16 @@ def test_deepseek_v41_flash_dspark_aime26_uses_deepinfer_sampling():
     assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
     assert flag_value(server_tokens, "--reasoning-parser") == "deepseek_v41"
     assert flag_value(server_tokens, "--tensor-parallel-size") == "4"
-    assert "--enable-expert-parallel" in server_tokens
-    assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
+    if label == "b200-4gpu":
+        assert "--enable-expert-parallel" in server_tokens
+        assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
+    else:
+        assert "--enable-expert-parallel" not in server_tokens
+        assert "--moe-backend" not in server_tokens
+        assert (
+            flag_value(server_tokens, "--deepseek-v41-indexer-query-parallel-size")
+            == "4"
+        )
     assert flag_value(eval_tokens, "--datasets") == "aime26"
     assert flag_value(eval_tokens, "--eval-batch-size") == "32"
     assert "--stream" in eval_tokens
@@ -529,8 +555,6 @@ def test_kimi_k31_amd_configs_have_expected_gating_and_baselines():
     eval_server_tokens = shlex.split(eval_task["server"]["command"])
     agentic_server_tokens = shlex.split(agentic_task["server"]["command"])
     assert "--synthetic-acceptance-length" not in eval_server_tokens
-    assert flag_value(eval_server_tokens, "--sampling-backend") == "greedy"
-    assert flag_value(agentic_server_tokens, "--sampling-backend") == "greedy"
     assert flag_value(agentic_server_tokens, "--synthetic-acceptance-length") == "3.81"
     for task in (eval_task, agentic_task):
         server_tokens = shlex.split(task["server"]["command"])

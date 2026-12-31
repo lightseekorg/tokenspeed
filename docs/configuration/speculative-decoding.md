@@ -6,7 +6,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | --- | --- |
 | `--speculative-config` | JSON speculative decoding configuration. |
 | `--speculative-algorithm` | Speculative algorithm, such as `EAGLE3`, `EAGLE4`, `MTP`, `DFLASH`, `DSPARK`, or `DUMMY`. `DUMMY` generates deterministic candidates without a draft checkpoint; it tests target multi-token verification, not draft-model quality. Set `--speculative-num-draft-tokens` above 1 and do not pass a draft model path. |
-| `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` requires explicit `--sampling-backend triton`, with packed MHA limited to Hopper on CUDA. Native DeepSeek V4.1 `DSPARK` uses DeepInfer by default and also accepts explicit `greedy` or `sonic` on supported devices. Set `--disable-prefill-graph` and use attention TP1 for sampled adaptive DSpark. |
+| `--enable-adaptive-verify` | Off by default. [Adaptive verification](../design/adaptive-verify.md) uses completed feedback and measured graph costs to choose how many target rows to verify. Requires chain decoding with graphs and no DP sampling. `DFLASH` requires explicit `--sampling-backend triton`, with packed MHA limited to Hopper on CUDA. Native DeepSeek V4.1 `DSPARK` uses DeepInfer by default on NVIDIA and Ascend (and `greedy` by default on AMD) and also accepts explicit `deepinfer`, `greedy`, or `sonic` on supported devices. Set `--disable-prefill-graph` and use attention TP1 for sampled adaptive DSpark. |
 | `--speculative-draft-model-path` | Draft model path or repo ID. |
 | `--speculative-draft-model-revision` | Branch, tag, or commit of a draft in its own repo. Defaults to the repo's default branch. A draft inside the target checkpoint uses `--revision`. |
 | `--speculative-draft-model-quantization` | Draft model quantization. Defaults to `unquant`. |
@@ -18,7 +18,7 @@ Use this reference to configure draft models, draft trees, rejection sampling, a
 | `--speculative-eagle-topk` | Children each draft node expands to per step. Defaults to `1` (a chain); above 1 the draft is a tree. |
 | `--numerics` | With `DFLASH`, `rl-bitwise` automatically selects [batch-invariant draft attention and KV projection](../design/numerics.md#draft-forward-batch-invariance). The default `auto` keeps adaptive attention. Both modes use recorded proposals. |
 | `--speculative-rejection-sample-method` | Verify rule, named as vLLM's `rejection_sample_method`: `standard` (default, token-wise), `block` (block verification; see [Block verification](#block-verification-experimental)), or `synthetic` (set by `--synthetic-acceptance-length`). |
-| `--speculative-greedy-drafts` | MTP chains: propose each draft step's most likely token instead of a sample from the draft distribution. The target still samples, so the output distribution is unchanged. Sampled requests usually accept fewer drafts, so it is off by default. |
+| `--speculative-greedy-drafts` | MTP chains: propose each draft step's most likely token instead of a sample from the draft distribution. Requires explicit `--sampling-backend triton` (rejected by the default `deepinfer` backend). The target still samples, so the output distribution is unchanged. Sampled requests usually accept fewer drafts, so it is off by default. |
 | `--eagle3-layers-to-capture` | Target layers whose hidden states feed an `EAGLE3` or `EAGLE4` draft. A target whose forward returns no layer taps (for example Qwen3 or DeepSeek V4.1) refuses these drafts and `DFLASH` at startup. |
 | `--speculative-exec-mode` | `EAGLE4` drafting (see [EAGLE-4](#eagle-4)): `-1` (default) static trees, `0` EAGLE-Harness dynamic chains and trees, `1` the same for evaluation runs, `2` measures the EAGLE-Harness cost data. |
 | `--speculative-data-path` | EAGLE-Harness run directory: the cost data exec modes 0 and 1 read, which exec mode 2 writes. |
@@ -191,7 +191,7 @@ retain that backend's q storage.
 
 | Backend | Verification scope |
 | --- | --- |
-| `deepinfer` (default) | Fixed-width dense chains with temperature, uncapped top-k, top-p, min-p, penalties, logit bias and grammar. Also supports packed adaptive V4.1 DSpark. Trees, sparse selector verification and adaptive DFlash are unsupported. |
+| `deepinfer` (default on NVIDIA/Ascend) | Fixed-width dense chains with temperature, uncapped top-k, top-p, min-p, penalties, logit bias and grammar. Also supports packed adaptive V4.1 DSpark. Trees, sparse selector verification and adaptive DFlash are unsupported. |
 | `greedy` | Point proposals and exact-match chain or tree verification. |
 | `triton` | Dense chain rejection sampling, including top-p-only and mixed batches. Also supports sparse selector chains, recursive trees, adaptive DFlash and experimental block verification. No min-p, penalties or bias. |
 | `sonic` | Chain rejection against the full target softmax for unfiltered requests. Filtered draws use the top 128 candidates. Recursive tree rejection is unsupported. |
@@ -215,8 +215,11 @@ probabilities in `(0, 1]`. Each vocabulary shard checks its own columns.
 A failure on any rank terminates the affected request.
 
 Ordinary local steps use the window and distribution the drafter published
-together. They skip the separate handoff check and its error reporting. In
-a mixed batch, only rows with explicit anchors need that check. Context-only
+together. Backends without local draft validation skip the separate handoff
+check and its error reporting, so in a mixed batch only rows with explicit
+anchors need that check. DeepInfer validates local drafts as well: a non-finite
+draft row records zero probability mass and fails the affected request before
+the next target verification rather than entering the integer draw. Context-only
 prefill is an exception. Its first local draw can start without an explicit
 anchor, so the executor checks those chains on every round.
 
@@ -226,7 +229,7 @@ anchor, so the executor checks those chains on every round.
 | --- | --- |
 | `--enable-speculative-sampling` or `enable_speculative_sampling` | Remove it on every role. Select the algorithm, checkpoint and width as before. |
 | `--enable-draft-forward-batch-invariant` or `enable_draft_forward_batch_invariant` | Remove it from CLI, YAML and Python settings. Use `--numerics rl-bitwise` on every DFLASH worker for batch-invariant drafting. |
-| `draft_sample_method` in `--speculative-config` | Remove both `greedy` and `probabilistic` settings. For greedy drafts on MTP, use `--speculative-greedy-drafts`. Use request-level `temperature=0` or `top_k=1` for deterministic output. |
+| `draft_sample_method` in `--speculative-config` | Remove both `greedy` and `probabilistic` settings. For greedy drafts on MTP, use `--speculative-greedy-drafts` with explicit `--sampling-backend triton`. Use request-level `temperature=0` or `top_k=1` for deterministic output. |
 | `--spec-reject-draft-prob-threshold` or `spec_reject_draft_prob_threshold` | Remove it. The runtime owns the unwritten-row sentinel. |
 | `rejection_sample_method` | Keep `standard` for token-wise verification. The experimental `block` rule and benchmark-only `synthetic` mode have separate requirements. |
 

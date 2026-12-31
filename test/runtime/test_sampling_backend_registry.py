@@ -46,25 +46,58 @@ def test_retired_backend_is_not_an_alias(name):
 
 @pytest.mark.parametrize("name", [None, "deepinfer", "greedy", "sonic", "triton"])
 def test_resolve_sampling_defaults_and_explicit_choices(name):
+    from tokenspeed_kernel.platform import current_platform
+
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
+    expected_default = "greedy" if current_platform().is_amd else "deepinfer"
     args = ServerArgs(model="unused", sampling_backend=name)
     args.resolve_kernel_backends()
-    assert args.sampling_backend == (name or "deepinfer")
+    assert args.sampling_backend == (name or expected_default)
     assert args.sampling_stream == "per-request"
     assert registry.resolve_sampling_backend_class(
         None
-    ) is registry.resolve_sampling_backend_class("deepinfer")
+    ) is registry.resolve_sampling_backend_class(expected_default)
+
+
+@pytest.mark.parametrize(
+    ("vendor", "expected"),
+    [("nvidia", "deepinfer"), ("ascend", "deepinfer"), ("amd", "greedy")],
+)
+def test_default_sampling_backend_follows_platform(monkeypatch, vendor, expected):
+    from dataclasses import replace
+
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    monkeypatch.setattr(
+        registry,
+        "current_platform",
+        lambda: replace(current_platform(), vendor=vendor),
+    )
+    assert registry.resolve_sampling_backend_name(None) == expected
+    args = ServerArgs(model="unused")
+    args.resolve_kernel_backends()
+    assert args.sampling_backend == expected
 
 
 @pytest.mark.parametrize("backend", [None, "deepinfer", "greedy", "sonic", "triton"])
 def test_retired_batch_stream_is_rejected(backend):
-    from tokenspeed.runtime.utils.server_args import ServerArgs
+    from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
 
     with pytest.raises(
         ValueError, match="--sampling-stream batch was removed.*per-request"
     ):
         ServerArgs(model="unused", sampling_backend=backend, sampling_stream="batch")
+
+    argv = ["--model", "unused", "--sampling-stream", "batch"]
+    if backend is not None:
+        argv += ["--sampling-backend", backend]
+    with pytest.raises(
+        ValueError, match="--sampling-stream batch was removed.*per-request"
+    ):
+        prepare_server_args(argv)
 
 
 @pytest.mark.parametrize("backend", [None, "deepinfer", "greedy", "sonic", "triton"])
@@ -109,8 +142,28 @@ def test_dp_sampling_honors_plugin_backend_capability(monkeypatch, name, support
 
 
 def test_dspark_policy_follows_resolved_backend_class(monkeypatch):
+    from unittest.mock import Mock
+
+    import torch
+    from tokenspeed_kernel.platform import current_platform
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_runner import ModelRunner
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.models.deepseek_v41_dspark import (
+        DeepseekV41DSparkModel,
+        DeepseekV41ForCausalLMDSpark,
+    )
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
 
     class _DeepInferAlias(DeepInferSamplingBackend):
         pass
@@ -120,16 +173,102 @@ def test_dspark_policy_follows_resolved_backend_class(monkeypatch):
 
     monkeypatch.setitem(registry._BACKEND_REGISTRY, "deepinfer_alias", _DeepInferAlias)
     monkeypatch.setitem(registry._BACKEND_REGISTRY, "deepinfer", _CustomOverride)
+    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
+    monkeypatch.setitem(global_server_args_dict, "dsv41_dspark_min_batch_size", 4)
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
 
-    alias_cls = registry.resolve_sampling_backend_class("deepinfer_alias")
-    assert alias_cls.dspark_adaptive_min_gain == 0.0
-    assert alias_cls.dspark_uses_latest_confidence is True
-    assert alias_cls.dspark_requires_fp32_base_logits is True
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    mapping = Mapping(
+        rank=0,
+        world_size=1,
+        attn_tp_size=1,
+        attn_dp_size=1,
+        dense_tp_size=1,
+        lm_head_tp_size=1,
+        moe_ep_size=1,
+    )
 
-    override_cls = registry.resolve_sampling_backend_class("deepinfer")
-    assert override_cls.dspark_adaptive_min_gain == 0.02
-    assert override_cls.dspark_uses_latest_confidence is False
-    assert override_cls.dspark_requires_fp32_base_logits is False
+    def _build_drafter(backend_name: str) -> DeepseekV41DSpark:
+        monkeypatch.setitem(global_server_args_dict, "sampling_backend", backend_name)
+        dspark_model = object.__new__(DeepseekV41DSparkModel)
+        torch.nn.Module.__init__(dspark_model)
+        dspark_model.block_size = 5
+        dspark_model.target_layer_ids = (37, 38, 39)
+        dspark_model.hidden_size = 8
+        dspark_model.aux_stream = None
+        dspark_model.embed_tokens = torch.nn.Embedding(
+            32, 8, dtype=torch.bfloat16, device=device
+        )
+        causal_lm = object.__new__(DeepseekV41ForCausalLMDSpark)
+        torch.nn.Module.__init__(causal_lm)
+        causal_lm.model = dspark_model
+        causal_lm.mapping = mapping
+        runner = Mock(spec=ModelRunner)
+        runner.device = device
+        runner.model = causal_lm
+        states = RuntimeStates(4, 32, 32, 6, device=device)
+        buffers = InputBuffers(4, 24, 4, device=device)
+        buffers.req_pool_indices_buf[:4].copy_(torch.arange(4, device=device))
+        drafter = DeepseekV41DSpark(
+            spec_num_tokens=6,
+            spec_num_steps=5,
+            draft_model_runner=runner,
+            attn_backend=None,
+            token_to_kv_pool=None,
+            runtime_states=states,
+            input_buffers=buffers,
+            vocab_size=32,
+        )
+        drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=False, device="cpu"
+        )
+        drafter.tp_group = mapping.attn.tp_group
+        drafter._verify_cache_initialized = True
+        drafter.verify_graph_token_step = 4
+        return drafter
+
+    alias_drafter = _build_drafter("deepinfer_alias")
+    override_drafter = _build_drafter("deepinfer")
+    assert alias_drafter.adaptive_verify.policy.min_gain == 0.0
+    assert override_drafter.adaptive_verify.policy.min_gain == 0.02
+
+    if torch.cuda.is_available():
+        if not current_platform().is_cdna5:
+            hidden = torch.tensor([[1.0, -2.0]], dtype=torch.bfloat16, device="cuda")
+            head = torch.tensor(
+                [[0.5, 0.25], [-1.0, 2.0]], dtype=torch.bfloat16, device="cuda"
+            )
+            model = object.__new__(DeepseekV41DSparkModel)
+            monkeypatch.setitem(
+                global_server_args_dict, "sampling_backend", "deepinfer_alias"
+            )
+            assert model.local_base_logits(hidden, head).dtype == torch.float32
+            monkeypatch.setitem(
+                global_server_args_dict, "sampling_backend", "deepinfer"
+            )
+            assert model.local_base_logits(hidden, head).dtype == torch.bfloat16
+
+        # Distinct confidence_scores (favoring row 0) vs scores (favoring row 1)
+        # verify whether capture_round_graphs binds latest_scores.
+        scores = torch.full((4, 5), -8.0, dtype=torch.float32, device="cuda")
+        scores[1].fill_(8.0)
+        for backend_name, drafter, expected_counts in (
+            ("deepinfer_alias", alias_drafter, [5, 1, 1, 1]),
+            ("deepinfer", override_drafter, [1, 5, 1, 1]),
+        ):
+            monkeypatch.setitem(
+                global_server_args_dict, "sampling_backend", backend_name
+            )
+            drafter.confidence_scores.fill_(-8.0)
+            drafter.confidence_scores[0].fill_(8.0)
+            stream = torch.cuda.Stream()
+            pool = torch.cuda.graph_pool_handle()
+            drafter.capture_round_graphs(4, stream=stream, pool=pool)
+            drafter.prepare_verify_budget_layout(scores, batch_size=4, query_capacity=8)
+            assert (
+                drafter._verify_budget_buffers[4].counts.cpu().tolist()
+                == expected_counts
+            )
 
 
 if __name__ == "__main__":

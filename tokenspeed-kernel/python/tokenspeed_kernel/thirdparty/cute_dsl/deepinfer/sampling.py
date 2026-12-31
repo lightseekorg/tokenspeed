@@ -143,6 +143,8 @@ def cute_dsl_deepinfer_sample(
     ):
         raise ValueError("draft_probs, draft_ids and verify must be supplied together")
     rows, vocab = logits.shape
+    if not 0 <= eos_token_id < vocab:
+        raise ValueError("EOS must be in the output vocabulary")
     if vocab % 8192 == 0 and any(
         matrix is not None and matrix.data_ptr() % 16
         for matrix in (logits, draft_probs)

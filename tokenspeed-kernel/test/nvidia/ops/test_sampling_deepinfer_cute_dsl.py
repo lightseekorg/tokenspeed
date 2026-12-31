@@ -77,3 +77,23 @@ def test_deepinfer_rejects_misaligned_view():
             verify=None,
             eos_token_id=2,
         )
+
+
+@pytest.mark.parametrize("eos_token_id", [-1, _VOCAB])
+def test_deepinfer_rejects_out_of_range_eos(eos_token_id):
+    logits = torch.zeros((1, _VOCAB), device="cuda")
+    t = logits.new_ones(1)
+    kernel = plan_deepinfer(logits.device, _VOCAB, 1).kernel
+    with pytest.raises(ValueError, match="EOS must be in the output vocabulary"):
+        kernel(
+            logits,
+            t,
+            t,
+            t.int(),
+            t.long(),
+            t.long(),
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+            eos_token_id=eos_token_id,
+        )

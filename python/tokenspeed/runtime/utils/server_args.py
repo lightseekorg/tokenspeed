@@ -1819,10 +1819,9 @@ class ServerArgs:
             self.dense_gemm_backend,
             ("auto", "trtllm_cutedsl", "deepgemm"),
         )
-        from tokenspeed.runtime.sampling.registry import DEFAULT_SAMPLING_BACKEND
+        from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_name
 
-        if self.sampling_backend is None:
-            self.sampling_backend = DEFAULT_SAMPLING_BACKEND
+        self.sampling_backend = resolve_sampling_backend_name(self.sampling_backend)
         if self.sampling_stream == "batch":
             raise ValueError(
                 "--sampling-stream batch was removed; omit the flag or use "
@@ -5924,10 +5923,11 @@ class ServerArgs:
             type=str,
             default=ServerArgs.sampling_backend,
             help="Sampling backend, including names registered by runtime plugins. "
-            "'deepinfer' (default): per-request temperature, top-k, top-p, min-p, "
-            "penalties, logit bias, grammar and dense chain verification. "
-            "Uses full vocabulary rows and slot-indexed count and bias tables. "
-            "'greedy': argmax and exact-match verification. "
+            "'deepinfer' (default on NVIDIA and Ascend): per-request temperature, "
+            "top-k, top-p, min-p, penalties, logit bias, grammar and dense chain "
+            "verification. Uses full vocabulary rows and slot-indexed count and "
+            "bias tables. "
+            "'greedy' (default on AMD): argmax and exact-match verification. "
             "'triton': temperature/top_k/top_p via logits-to-Gumbel-Max. "
             "Does not apply min_p or penalties. "
             "'sonic': fused sampling and chain verification covering greedy, "
@@ -5944,7 +5944,6 @@ class ServerArgs:
         parser.add_argument(
             "--sampling-stream",
             type=str,
-            choices=list(SAMPLING_STREAMS),
             default=ServerArgs.sampling_stream,
             help="Sampled rows always use per-request random streams. "
             "Remove --sampling-stream batch from older configurations.",

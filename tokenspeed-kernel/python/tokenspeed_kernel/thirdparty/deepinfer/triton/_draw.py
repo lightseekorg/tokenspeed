@@ -184,7 +184,9 @@ def tree_kernel(
     s = tl.load(draws + row)
     ps = tl.load(pstar + row)
     valid = s >= 0
-    accept = valid & (s < ps)
+    # Compare unsigned so invalid draws (-1) map to UINT64_MAX and never
+    # satisfy s < ps; avoids a scalar-SCC/vector-mask conjunction in tree_kernel.
+    accept = s.to(tl.uint64) < tl.maximum(ps, 0).to(tl.uint64)
     first = (x % GROUPS) * SLOTS
     leaf = first + x // GROUPS
     h = tl.load(heights + base + x // GROUPS + 1) + (s - ps)

@@ -61,8 +61,10 @@ _BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
 
 
 def resolve_sampling_backend_name(name: str | None) -> str:
-    """Resolve an optional sampling backend name using the default."""
-    return DEFAULT_SAMPLING_BACKEND if name is None else name
+    """Resolve an optional sampling backend name using the platform default."""
+    if name is not None:
+        return name
+    return "greedy" if current_platform().is_amd else DEFAULT_SAMPLING_BACKEND
 
 
 def sampling_backend_supports_dp_verify(name: str | None) -> bool:
