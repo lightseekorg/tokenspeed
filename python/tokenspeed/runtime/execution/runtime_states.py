@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.metadata import (
     reset_request_rows,
 )
 
+from tokenspeed.runtime.execution.cache_loc_kernel import mask_stopped_state_tables
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
 from tokenspeed.runtime.execution.slot_state import (
     pack_slot_rows,
@@ -592,11 +593,17 @@ class RuntimeStates:
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
 
     def warmup_admission_kernels(self, padding_index: int) -> None:
-        """Compile the fused slot reset and stop binding before serving.
+        """Compile the fused slot reset, stop binding, and state-table mask before serving.
 
         Both rewrite the padding slot with the values it starts with. The
         reset takes int64 lengths, as a served reset's packet supplies them.
         """
+        if torch.device(self.device).type != "cpu":
+            mask_stopped_state_tables(
+                self.stopped,
+                torch.tensor([padding_index], dtype=torch.int64, device=self.device),
+                torch.zeros((1, 1, 1), dtype=torch.int32, device=self.device),
+            )
         if not fuses_admission_rows(self.device):
             return
         rows, lengths = torch.tensor(
@@ -768,10 +775,13 @@ class RuntimeStates:
         tables end to end, so one launch pads them all; tables laid out any
         other way take one launch each.
         """
-        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         tables = block_tables
         state_tables = [tables[group_id] for group_id in state_group_ids]
         stacked = _stacked_view(state_tables)
+        if stacked is not None and stacked.is_cuda:
+            mask_stopped_state_tables(self.stopped, req_pool_indices, stacked)
+            return tables
+        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         if stacked is not None:
             stacked.masked_fill_(stopped_rows, -1)
             return tables

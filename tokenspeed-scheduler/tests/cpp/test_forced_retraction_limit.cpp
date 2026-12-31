@@ -18,7 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include <array>
+#include "scheduler_test.h"
 
 #include <limits>
 #include <map>
@@ -108,7 +110,7 @@ protected:
 
     void Step() {
         const auto plan = PlanOnce();
-        ASSERT_TRUE(plan.aborts.empty());
+        REQUIRE(plan.aborts.empty());
         RecordTransfers(plan);
         // Substitute only the physical copy/forward boundary: the real FSM
         // and transfer-ticket owners perform every allocation and transition.
@@ -119,22 +121,22 @@ protected:
 
     void ReachRestores(const std::string& id, int target) {
         for (int round = 0; round < 200 && counts_[id].restores < target; ++round) Step();
-        ASSERT_EQ(counts_[id].restores, target);
+        REQUIRE(counts_[id].restores == target);
     }
 
     void VerifyTail(const std::string& id, int expected_restores) {
         const auto frontier = scheduler_->RequestTokenSize(id);
         for (int round = 0; round < 100 && counts_[id].after_restore < 32; ++round) {
             Step();
-            ASSERT_EQ(counts_[id].stores, expected_restores);
-            ASSERT_EQ(counts_[id].restores, expected_restores);
+            REQUIRE(counts_[id].stores == expected_restores);
+            REQUIRE(counts_[id].restores == expected_restores);
         }
-        EXPECT_GE(counts_[id].after_restore, 32);
-        EXPECT_GE(scheduler_->RequestTokenSize(id) - frontier, 32);
+        CHECK(counts_[id].after_restore >= 32);
+        CHECK(scheduler_->RequestTokenSize(id) - frontier >= 32);
     }
 };
 
-class ForcedRetractionLimitRoles : public ForcedRetractionLimitTest, public ::testing::WithParamInterface<Role> {
+class ForcedRetractionLimitRoles : public ForcedRetractionLimitTest, public scheduler_test::Parameter<Role> {
 protected:
     SchedulerConfig MakeConfig() override {
         auto config = ForcedRetractionLimitTest::MakeConfig();
@@ -144,32 +146,35 @@ protected:
     }
 };
 
-TEST_P(ForcedRetractionLimitRoles, ForceTwiceThenCommitAtLeastThirtyTwoTokensWithoutFurtherRetractions) {
+const auto kForcedRetractionLimitRolesCases =
+    scheduler_test::NumberedCases<ForcedRetractionLimitRoles::ParamType>(std::array{Role::kFused, Role::kD});
+
+PARAMETERIZED_TEST_CASE(ForcedRetractionLimitRoles, ForceTwiceThenCommitAtLeastThirtyTwoTokensWithoutFurtherRetractions,
+                        "Roles") {
     SubmitBounded("r", 1, 2);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("r", 2));
-    ASSERT_NO_FATAL_FAILURE(VerifyTail("r", 2));
+    ReachRestores("r", 2);
+    VerifyTail("r", 2);
 }
 
-TEST_P(ForcedRetractionLimitRoles, ReusingAnExternalRequestIdStartsANewForcedBudget) {
+PARAMETERIZED_TEST_CASE(ForcedRetractionLimitRoles, ReusingAnExternalRequestIdStartsANewForcedBudget, "Roles") {
     SubmitBounded("reused", 1, 2);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("reused", 2));
-    ASSERT_NO_FATAL_FAILURE(VerifyTail("reused", 2));
+    ReachRestores("reused", 2);
+    VerifyTail("reused", 2);
     SendFinish("reused");
     Step();
     SubmitBounded("reused", 2, 2);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("reused", 4));
-    ASSERT_NO_FATAL_FAILURE(VerifyTail("reused", 4));
+    ReachRestores("reused", 4);
+    VerifyTail("reused", 4);
 }
 
-INSTANTIATE_TEST_SUITE_P(Roles, ForcedRetractionLimitRoles, ::testing::Values(Role::kFused, Role::kD));
-
-TEST_F(ForcedRetractionLimitTest, ACappedOldestRequestDoesNotPreventForcingTheNextRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ForcedRetractionLimitTest>,
+                 "ForcedRetractionLimitTest.ACappedOldestRequestDoesNotPreventForcingTheNextRequest") {
     SubmitBounded("a", 1, 2);
     SubmitBounded("b", 2, 2);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("a", 2));
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("b", 2));
-    EXPECT_EQ(counts_["a"].stores, 2);
-    EXPECT_EQ(counts_["b"].stores, 2);
+    ReachRestores("a", 2);
+    ReachRestores("b", 2);
+    CHECK(counts_["a"].stores == 2);
+    CHECK(counts_["b"].stores == 2);
 }
 
 class UnlimitedForcedRetractionTest : public ForcedRetractionLimitTest {
@@ -181,10 +186,11 @@ protected:
     }
 };
 
-TEST_F(UnlimitedForcedRetractionTest, OmissionKeepsForcingPastTheOptionalCap) {
+TEST_CASE_METHOD(scheduler_test::Prepared<UnlimitedForcedRetractionTest>,
+                 "UnlimitedForcedRetractionTest.OmissionKeepsForcingPastTheOptionalCap") {
     SubmitBounded("r", 1, 2);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("r", 5));
-    EXPECT_EQ(counts_["r"].stores, 5);
+    ReachRestores("r", 5);
+    CHECK(counts_["r"].stores == 5);
 }
 
 class MidPrefillForcedRetractionLimitTest : public ForcedRetractionLimitTest {
@@ -197,10 +203,11 @@ protected:
     }
 };
 
-TEST_F(MidPrefillForcedRetractionLimitTest, TheCapAlsoLetsAnIncompletePromptFinishAndContinue) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MidPrefillForcedRetractionLimitTest>,
+                 "MidPrefillForcedRetractionLimitTest.TheCapAlsoLetsAnIncompletePromptFinishAndContinue") {
     SubmitBounded("r", 1, 10);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("r", 2));
-    ASSERT_NO_FATAL_FAILURE(VerifyTail("r", 2));
+    ReachRestores("r", 2);
+    VerifyTail("r", 2);
 }
 
 class RefusedForcedRetractionLimitTest : public ForcedRetractionLimitTest {
@@ -213,7 +220,8 @@ protected:
     }
 };
 
-TEST_F(RefusedForcedRetractionLimitTest, ARefusedImageDoesNotConsumeTheForcedBudget) {
+TEST_CASE_METHOD(scheduler_test::Prepared<RefusedForcedRetractionLimitTest>,
+                 "RefusedForcedRetractionLimitTest.ARefusedImageDoesNotConsumeTheForcedBudget") {
     SubmitBounded("a", 1, 2);
     SubmitBounded("b", 2, 2);
     ExecutionPlan held_store;
@@ -228,16 +236,16 @@ TEST_F(RefusedForcedRetractionLimitTest, ARefusedImageDoesNotConsumeTheForcedBud
         AckImageStores(plan);
         AckRestores(plan);
     }
-    ASSERT_NE(FindSnapshotStore(held_store), nullptr);
-    ASSERT_EQ(FindSnapshotStore(held_store)->request_ids, std::vector<std::string>{"a"});
+    REQUIRE(FindSnapshotStore(held_store) != nullptr);
+    REQUIRE(FindSnapshotStore(held_store)->request_ids == std::vector<std::string>{"a"});
     SendAbortEvent("a");
     // The export ticket still owns the only blob slot. b is eligible at
     // several debug intervals, but each image-fit refusal must remain free.
     for (int round = 0; round < 6; ++round) Step();
-    EXPECT_EQ(counts_["b"].stores, 0);
+    CHECK(counts_["b"].stores == 0);
     AckImageStores(held_store);
-    ASSERT_NO_FATAL_FAILURE(ReachRestores("b", 1));
-    ASSERT_NO_FATAL_FAILURE(VerifyTail("b", 1));
+    ReachRestores("b", 1);
+    VerifyTail("b", 1);
 }
 
 class CapacityAfterForcedLimitTest : public ForcedRetractionLimitTest {
@@ -252,39 +260,43 @@ protected:
     }
 };
 
-TEST_F(CapacityAfterForcedLimitTest, CapacityRecoveryCanRetractAnAlreadyCappedRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CapacityAfterForcedLimitTest>,
+                 "CapacityAfterForcedLimitTest.CapacityRecoveryCanRetractAnAlreadyCappedRequest") {
     // No declared generation budget: the ordinary reserve exemption does
     // not protect these requests as they outgrow this deliberately small pool.
     Submit({MakeRequestSpec("a", 2), MakeRequestSpec("b", 2, 101)});
     for (int round = 0; round < 100 && counts_["a"].stores < 2 && counts_["b"].stores < 2; ++round) Step();
-    EXPECT_TRUE(counts_["a"].stores >= 2 || counts_["b"].stores >= 2)
-        << "the per-request forced cap must not cap ordinary capacity recovery";
+    {
+        INFO("the per-request forced cap must not cap ordinary capacity recovery");
+        CHECK((counts_["a"].stores >= 2 || counts_["b"].stores >= 2));
+    }
 }
 
-TEST_F(ForcedRetractionLimitTest, ConfigRejectsNonpositiveCapsAndDisabledForcing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ForcedRetractionLimitTest>,
+                 "ForcedRetractionLimitTest.ConfigRejectsNonpositiveCapsAndDisabledForcing") {
     auto config = Config();
     for (const auto cap : {std::numeric_limits<std::int32_t>::min(), -1, 0}) {
         config.debug_force_retraction_max_per_request = cap;
-        EXPECT_THROW(config.Validate(), std::invalid_argument);
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     }
     config.debug_force_retraction_max_per_request = 1;
     config.debug_force_retraction_interval = 0;
     try {
         config.Validate();
-        FAIL() << "a supplied cap requires active forcing";
+        FAIL("a supplied cap requires active forcing");
     } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string{error.what()}.find("--debug-force-retraction-max-per-request"), std::string::npos);
+        CHECK(std::string{error.what()}.find("--debug-force-retraction-max-per-request") != std::string::npos);
     }
     config.debug_force_retraction_max_per_request.reset();
-    EXPECT_NO_THROW(config.Validate());
+    CHECK_NOTHROW(config.Validate());
     for (const auto interval : {2, -2}) {
         config.debug_force_retraction_interval = interval;
         config.debug_force_retraction_max_per_request = std::numeric_limits<std::int32_t>::max();
-        EXPECT_NO_THROW(config.Validate());
+        CHECK_NOTHROW(config.Validate());
     }
     config.snapshot_allocator.total_pages = 1;
     config.max_retracted_requests = 0;
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
 }
 
 }  // namespace tokenspeed::test

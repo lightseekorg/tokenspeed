@@ -628,7 +628,7 @@ class QSAIndexer(nn.Module):
             full_page_size=layout.full_kernel_page_size,
             complete_blocks=complete_blocks,
             queries_per_request=layout.queries_per_request,
-            defer_slots=root.uses_logical_qsa_prefill
+            defer_slots=root.uses_logical_qsa_prefill(num_rows)
             and _can_defer_slots(
                 ctx,
                 q,

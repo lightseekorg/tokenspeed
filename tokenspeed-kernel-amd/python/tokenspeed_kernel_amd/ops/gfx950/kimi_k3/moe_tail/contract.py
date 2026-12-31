@@ -125,17 +125,23 @@ class KimiK3MoeTailBuild:
             )
         if (self.mix_eps is not None) != self.next_mix:
             raise ValueError("mix_eps is the next layer's mix's, given exactly with it")
-        if self.gated_norm and not gated_norm_rows(self.tokens):
-            raise ValueError(
-                f"The MoE tail stages the gated norm of 32-head-row chunks, not "
-                f"{self.tokens} rows"
-            )
+        if self.gated_norm:
+            # A correctness limit: gated_rows_loads computes the gate offsets
+            # in int32, over whole 32-head-row chunks (masked rows included).
+            heads = ATTENTION // 128
+            last_row = (_align(self.tokens * heads, 32) - 1) // heads
+            if last_row * self.gate_stride + ATTENTION - 1 > 2**31 - 1:
+                raise ValueError(
+                    f"The MoE tail's gate offsets are int32: a gate stride of "
+                    f"{self.gate_stride} overflows them in a {self.tokens}-row build"
+                )
 
 
 def gated_norm_rows(tokens: int) -> bool:
     """Whether the tail can apply the KDA gated output norm at ``tokens`` rows:
-    their 128-element head rows fill whole 32-row staging chunks."""
-    return tokens * (ATTENTION // 128) % 32 == 0
+    at every row count it takes. Where the rows end inside a 32-head-row
+    staging chunk, the chunk's remaining head rows load zeros."""
+    return 1 <= tokens <= MAX_ROWS
 
 
 def _align(value: int, alignment: int) -> int:

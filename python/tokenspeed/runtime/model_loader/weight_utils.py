@@ -37,7 +37,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import ExitStack, contextmanager, nullcontext
-from typing import Any
+from typing import Any, NamedTuple
 
 import filelock
 import numpy as np
@@ -945,6 +945,20 @@ def safetensors_filtered_weights_iterator(
 
 # Bounds a corrupt length prefix; real headers are a few hundred KB.
 _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
+
+
+class CheckpointRowShard(NamedTuple):
+    """A local destination for rows ``[start, end)`` of a checkpoint matrix.
+
+    ``copy_rows(part, local_start)`` writes a row slice into ``parameter`` at
+    ``local_start`` rows past ``start``.
+    """
+
+    parameter: torch.nn.Parameter
+    global_rows: int
+    start: int
+    end: int
+    copy_rows: Callable[[torch.Tensor, int], None]
 
 
 def safetensors_tensor_shapes(

@@ -5,7 +5,7 @@ InheritParentConfig: true
 # test fixtures frequently declare paired pools or vectors on one line.
 # Keep those checks active for production code in csrc/ and bindings/.
 # Disable clang-analyzer-* (path-sensitive symbolic execution) for tests and
-# benchmarks: GoogleTest assertion macros expand into dense branch trees that
+# benchmarks: Catch2 assertion macros expand into dense branch trees that
 # dominate scheduler-cpp lint time, while tests already run under ASan, UBSan,
 # and TSan and production headers are analyzed through csrc/ and bindings/.
 Checks: >-

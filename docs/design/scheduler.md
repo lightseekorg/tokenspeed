@@ -1372,7 +1372,9 @@ produce a forward.
 <a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
-`maybeRetractForCapacity` fires when **no prefill made progress** this round
+`maybeRetractForCapacity` (`scheduler/operations/retraction.cpp`, which keeps
+retraction, restore, and readmission isolated from the ordinary forward path in
+`scheduler/operations/forward.cpp`) fires when **no prefill made progress** this round
 (`PlanBuild::NoPrefillProgress()`: nothing was admitted and no resident prefill
 advanced a chunk) and an admission failed for capacity. Decode steps do not
 count as progress — they release no capacity, so a round of pure decode leaves
@@ -1833,7 +1835,10 @@ that extends the prefix observed at lookup proceeds to Host reservation. The
 scheduler checks the current local hit and available Host capacity at reservation.
 Lookup and transfer can overlap another prompt's non-final chunk. The reader
 reserves only Host destinations for the fetch, subject to its per-rank byte
-limit. A completed fetch makes the prefix available in Host memory. When the
+limit. For versioned landings, `PeerTargetLeases`
+(`scheduler/peer_target_leases.h`) owns the active attempt mapping, destination
+Host block holds, and frozen-target state until retirement. A completed fetch
+makes the prefix available in Host memory. When the
 prefill policy selects the request, ordinary first-chunk admission rechecks
 the local Device and Host hits and grants the pages for load-back and suffix
 computation together.

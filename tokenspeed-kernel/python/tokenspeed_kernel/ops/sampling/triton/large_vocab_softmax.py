@@ -24,11 +24,19 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.ops.sampling._constants import FUSED_TOPK_TOPP_MAX_K
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DEFERRED_TARGET_MATERIALIZED,
+    DEFERRED_TARGET_UNCUT,
+    DeferredTargetProbs,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _SOFTMAX_BLOCK = 8192
+_DEFERRED_MATERIALIZED = tl.constexpr(DEFERRED_TARGET_MATERIALIZED)
+_DEFERRED_UNCUT = tl.constexpr(DEFERRED_TARGET_UNCUT)
 
 
 @triton.jit(
@@ -197,6 +205,149 @@ def _triton_softmax_pass2(
         tl.where(
             mask & (x != -float("inf")),
             tl.exp2((x - gmax) * inv_t) * inv_sum,
+            0.0,
+        ),
+        float("nan"),
+    )
+    tl.store(
+        out_ptr + row * out_row_stride + cols.to(tl.int64),
+        probs,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
+    do_not_specialize=["tiles"],
+    do_not_specialize_on_alignment=[
+        "temp_arr_ptr",
+        "top_ks_ptr",
+        "top_ps_ptr",
+        "pmax_ptr",
+        "psum_ptr",
+        "row_state_ptr",
+        "row_stats_ptr",
+        "tiles",
+    ],
+)
+def _triton_softmax_pass2_deferred(
+    logits_ptr,
+    temp_arr_ptr,
+    top_ks_ptr,
+    top_ps_ptr,
+    pmax_ptr,
+    psum_ptr,
+    out_ptr,
+    row_state_ptr,
+    row_stats_ptr,
+    vocab_size,
+    tiles,
+    logits_row_stride,
+    out_row_stride,
+    max_top_k: tl.constexpr,
+    pad_tiles: tl.constexpr,
+    block_size: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    """Materialize filtered rows and record compact stats for deferred rows."""
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    top_k = tl.load(top_ks_ptr + row)
+    if top_k == 1:
+        if tile == 0:
+            parts = tl.arange(0, pad_tiles)
+            off = row * tiles + parts
+            maxima = tl.load(pmax_ptr + off, parts < tiles, -float("inf"))
+            first = tl.load(psum_ptr + off, parts < tiles, 0.0).to(
+                tl.int32, bitcast=True
+            )
+            winners = (parts < tiles) & (maxima == tl.max(maxima, axis=0))
+            token = tl.min(tl.where(winners, first, vocab_size), axis=0)
+            tl.store(row_state_ptr + row, token.to(tl.int32))
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    top_p = tl.load(top_ps_ptr + row).to(tl.float32)
+    is_uncut = (top_k > max_top_k) & (top_p >= 1.0)
+    if is_uncut:
+        if tile == 0:
+            temp = tl.load(temp_arr_ptr + row).to(tl.float32)
+            inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
+            zero_inv_t = inv_t == 0.0
+            t_offs = tl.arange(0, pad_tiles)
+            t_mask = t_offs < tiles
+            row_base = row * tiles
+            pm = tl.load(pmax_ptr + row_base + t_offs, mask=t_mask, other=-float("inf"))
+            ps = tl.load(psum_ptr + row_base + t_offs, mask=t_mask, other=0.0)
+            gmax = tl.max(pm, axis=0)
+            gshift = tl.where(zero_inv_t, 0.0, gmax)
+            gsum = tl.sum(
+                tl.where(
+                    t_mask & (pm != -float("inf")),
+                    ps * tl.exp2((pm - gshift) * inv_t),
+                    0.0,
+                ),
+                axis=0,
+            )
+            has_mass = (gmax != -float("inf")) & (gsum > 0.0)
+            inv_sum = tl.where(has_mass, 1.0 / gsum, float("nan"))
+            stats_base = row * 3
+            tl.store(row_stats_ptr + stats_base, gshift)
+            tl.store(row_stats_ptr + stats_base + 1, inv_t)
+            tl.store(row_stats_ptr + stats_base + 2, inv_sum)
+            tl.store(
+                row_state_ptr + row,
+                tl.zeros((), dtype=tl.int32) + _DEFERRED_UNCUT,
+            )
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    if tile == 0:
+        tl.store(
+            row_state_ptr + row,
+            tl.zeros((), dtype=tl.int32) + _DEFERRED_MATERIALIZED,
+        )
+    temp = tl.load(temp_arr_ptr + row).to(tl.float32)
+    inv_t = tl.where(temp == 0.0, 0.0, _LOG2E / temp)
+    zero_inv_t = inv_t == 0.0
+
+    t_offs = tl.arange(0, pad_tiles)
+    t_mask = t_offs < tiles
+    row_base = row * tiles
+    pm = tl.load(pmax_ptr + row_base + t_offs, mask=t_mask, other=-float("inf"))
+    ps = tl.load(psum_ptr + row_base + t_offs, mask=t_mask, other=0.0)
+    gmax = tl.max(pm, axis=0)
+    gshift = tl.where(zero_inv_t, 0.0, gmax)
+    gsum = tl.sum(
+        tl.where(
+            t_mask & (pm != -float("inf")),
+            ps * tl.exp2((pm - gshift) * inv_t),
+            0.0,
+        ),
+        axis=0,
+    )
+    has_mass = (gmax != -float("inf")) & (gsum > 0.0)
+    inv_sum = tl.where(has_mass, 1.0 / gsum, float("nan"))
+
+    cols = tile * block_size + tl.arange(0, block_size)
+    mask = cols < vocab_size
+    x = tl.load(
+        logits_ptr + row * logits_row_stride + cols.to(tl.int64),
+        mask=mask,
+        other=-float("inf"),
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    probs = tl.where(
+        has_mass,
+        tl.where(
+            mask & (x != -float("inf")),
+            tl.exp2((x - gshift) * inv_t) * inv_sum,
             0.0,
         ),
         float("nan"),
@@ -687,3 +838,166 @@ def triton_sparse_large_vocab_softmax(
             **launch_options,
         )
     return output
+
+
+@register_kernel(
+    "sampling",
+    "large_vocab_softmax_deferred",
+    name="triton_large_vocab_softmax_deferred",
+    solution="triton",
+    signatures=format_signatures(
+        "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_large_vocab_softmax_deferred(
+    logits: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    temp_arr: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, DeferredTargetProbs]:
+    """Compute deferred large-vocab softmax, materializing filtered rows only.
+
+    Greedy rows (``top_k == 1``) and uncut stochastic rows (``top_k > 128``
+    and ``top_p >= 1.0``) leave ``output`` untouched and record compact
+    per-row descriptors in ``DeferredTargetProbs`` from tile 0 of pass 2.
+    Filtered rows materialize dense FP32 probabilities in ``output`` for
+    in-place Top-K/Top-P renormalization. Partial scratch and row descriptors
+    are allocated per call so no device memory persists after release.
+
+    Args:
+        logits: 2D CUDA tensor ``[rows, vocab]`` in BF16, FP16, or FP32 with
+            unit column stride (padded row strides are supported).
+        output: Preallocated 2D FP32 CUDA tensor ``[rows, vocab]`` on the
+            logits device with unit column stride and non-overlapping rows
+            (``stride(0) >= vocab`` when ``rows > 1``), written in place for
+            filtered rows only.
+        temp_arr: Contiguous 1D FP32 per-row temperatures ``[rows]``.
+        top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
+        top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
+        enable_pdl: Whether to launch with programmatic dependent launch.
+
+    Returns:
+        ``(output, deferred)`` where ``output`` holds dense probabilities for
+        filtered rows and ``deferred`` holds ``logits``, ``row_state``, and
+        ``row_stats`` for on-demand evaluation of uncut and greedy rows.
+    """
+    if not logits.is_cuda or logits.ndim != 2 or logits.stride(1) != 1:
+        raise ValueError(
+            "logits must be a 2D CUDA tensor with unit column stride, "
+            f"got device={logits.device}, shape={tuple(logits.shape)}, "
+            f"stride={logits.stride()}"
+        )
+    if logits.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError(f"unsupported logits dtype {logits.dtype}")
+    rows, vocab_size = logits.shape
+    if (
+        not output.is_cuda
+        or output.device != logits.device
+        or output.dtype != torch.float32
+        or output.shape != logits.shape
+        or output.stride(1) != 1
+        or (rows > 1 and output.stride(0) < vocab_size)
+    ):
+        raise ValueError(
+            "output must be a 2D FP32 CUDA tensor on the logits device with "
+            f"shape {tuple(logits.shape)}, unit column stride, and "
+            "non-overlapping rows (stride(0) >= vocab for rows > 1); "
+            f"got device={output.device}, dtype={output.dtype}, "
+            f"shape={tuple(output.shape)}, stride={output.stride()}"
+        )
+    if (
+        not temp_arr.is_cuda
+        or temp_arr.device != logits.device
+        or temp_arr.dtype != torch.float32
+        or temp_arr.ndim != 1
+        or not temp_arr.is_contiguous()
+        or temp_arr.shape[0] != rows
+    ):
+        raise ValueError(
+            f"temp_arr must be a contiguous 1D FP32 CUDA tensor of length "
+            f"{rows} on {logits.device}"
+        )
+    if (
+        not top_ks.is_cuda
+        or top_ks.device != logits.device
+        or top_ks.dtype != torch.int32
+        or top_ks.ndim != 1
+        or not top_ks.is_contiguous()
+        or top_ks.shape[0] != rows
+    ):
+        raise ValueError(
+            f"top_ks must be a contiguous 1D int32 CUDA tensor of length "
+            f"{rows} on {logits.device}"
+        )
+    if (
+        not top_ps.is_cuda
+        or top_ps.device != logits.device
+        or top_ps.dtype != torch.float32
+        or top_ps.ndim != 1
+        or not top_ps.is_contiguous()
+        or top_ps.shape[0] != rows
+    ):
+        raise ValueError(
+            f"top_ps must be a contiguous 1D FP32 CUDA tensor of length "
+            f"{rows} on {logits.device}"
+        )
+
+    with torch.cuda.device(logits.device):
+        row_state = torch.empty((rows,), dtype=torch.int32, device=logits.device)
+        row_stats = torch.empty((rows, 3), dtype=torch.float32, device=logits.device)
+        deferred = DeferredTargetProbs(
+            logits=logits,
+            row_state=row_state,
+            row_stats=row_stats,
+        )
+        if rows == 0 or vocab_size == 0:
+            return output, deferred
+        tiles = triton.cdiv(vocab_size, _SOFTMAX_BLOCK)
+        pad_tiles = triton.next_power_of_2(tiles)
+        launch_options = {"launch_pdl": True} if enable_pdl else {}
+        pmax = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
+        psum = torch.empty((rows, tiles), dtype=torch.float32, device=logits.device)
+        _triton_softmax_pass1[(rows, tiles)](
+            logits,
+            temp_arr,
+            0.0,
+            top_ks,
+            pmax,
+            psum,
+            vocab_size,
+            tiles,
+            logits.stride(0),
+            has_temp_arr=True,
+            has_skip=True,
+            write_greedy=True,
+            block_size=_SOFTMAX_BLOCK,
+            enable_pdl=enable_pdl,
+            num_warps=8,
+            **launch_options,
+        )
+        _triton_softmax_pass2_deferred[(rows, tiles)](
+            logits,
+            temp_arr,
+            top_ks,
+            top_ps,
+            pmax,
+            psum,
+            output,
+            row_state,
+            row_stats,
+            vocab_size,
+            tiles,
+            logits.stride(0),
+            output.stride(0),
+            max_top_k=FUSED_TOPK_TOPP_MAX_K,
+            pad_tiles=pad_tiles,
+            block_size=_SOFTMAX_BLOCK,
+            enable_pdl=enable_pdl,
+            num_warps=8,
+            **launch_options,
+        )
+    return output, deferred

@@ -18,8 +18,15 @@
 """CUDA sampling kernels."""
 
 import os as _os
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
+from tokenspeed_kernel.ops.sampling._deferred_target import (
+    DEFERRED_TARGET_UNCUT,
+    DeferredTargetProbs,
+    validate_deferred_target,
+)
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -32,6 +39,7 @@ from tokenspeed_kernel.signature import format_signatures
 block_speculative_sampling_sparse_q = error_fn
 chain_speculative_sampling_sparse_q = error_fn
 chain_speculative_sampling_target_only = error_fn
+deferred_chain_verify_supports = lambda *_args, **_kwargs: False  # noqa: E731
 # Prepare is a side-stream registration helper. On non-NVIDIA the fused
 # kernel doesn't exist, so callers should never reach the renorm path —
 # but prepare gets called unconditionally from FlashInfer backends'
@@ -39,6 +47,24 @@ chain_speculative_sampling_target_only = error_fn
 fused_topk_topp_prepare = lambda *_args, **_kwargs: None  # noqa: E731
 fused_topk_topp_renorm = error_fn
 fused_topk_topp_workspace_size = error_fn
+
+
+@contextmanager
+def _noop_single_stream_fused_topk_topp() -> Iterator[None]:
+    """No-op fallback when the CUDA ``fused_topk_topp`` extension is absent."""
+    yield
+
+
+def _noop_capturing_cuda_graph_for_if_node(
+    device: torch.device,
+) -> torch.cuda.CUDAGraph | None:
+    """Return ``None`` when the CUDA ``fused_topk_topp`` extension is absent."""
+    del device
+    return None
+
+
+capturing_cuda_graph_for_if_node = _noop_capturing_cuda_graph_for_if_node
+single_stream_fused_topk_topp = _noop_single_stream_fused_topk_topp
 verify_chain_greedy = error_fn
 
 # One availability decision for every sampler backend. The 2026-07-14
@@ -50,7 +76,7 @@ sparse_speculative_sampling_available = False
 
 # Tiled Triton chain verification splits large vocabularies across CTAs to
 # raise SM occupancy while keeping fixed-tile FP32 reductions batch-invariant.
-_CHAIN_VERIFY_BLOCK_V = 8192
+_CHAIN_VERIFY_BLOCK_V = 4096
 _CHAIN_VERIFY_MIN_VOCAB = 32768
 _CHAIN_VERIFY_MAX_DRAFT = 8
 
@@ -72,13 +98,16 @@ if current_platform().is_nvidia:
     except ImportError:
         pass
     else:
+        _DEFERRED_UNCUT = tl.constexpr(DEFERRED_TARGET_UNCUT)
 
         @triton.jit(
             do_not_specialize=[
+                "vocab_size",
                 "tp_row_stride",
                 "tp_step_stride",
                 "dp_slot_stride",
                 "dp_step_stride",
+                "logits_row_stride",
                 "reject_thresh",
             ],
             do_not_specialize_on_alignment=[
@@ -90,6 +119,9 @@ if current_platform().is_nvidia:
                 "target_probs_ptr",
                 "draft_probs_ptr",
                 "pool_idx_ptr",
+                "logits_ptr",
+                "row_state_ptr",
+                "row_stats_ptr",
             ],
         )
         def _triton_chain_verify_accept(
@@ -101,13 +133,19 @@ if current_platform().is_nvidia:
             target_probs_ptr,
             draft_probs_ptr,
             pool_idx_ptr,
+            logits_ptr,
+            row_state_ptr,
+            row_stats_ptr,
+            vocab_size,
             tp_row_stride,
             tp_step_stride,
             dp_slot_stride,
             dp_step_stride,
+            logits_row_stride,
             reject_thresh,
             num_draft: tl.constexpr,
             has_pool_idx: tl.constexpr,
+            has_deferred: tl.constexpr,
             enable_pdl: tl.constexpr,
         ):
             """Evaluate per-row chain acceptance and record accepted prefix."""
@@ -128,12 +166,47 @@ if current_platform().is_nvidia:
                     step = i - 1
                     draft_id = tl.load(candidates_ptr + base_idx + i).to(tl.int64)
                     coin = tl.load(coins_ptr + base_idx + step).to(tl.float32)
-                    t_prob = tl.load(
-                        target_probs_ptr
-                        + row * tp_row_stride
-                        + (zero64 + step) * tp_step_stride
-                        + draft_id
-                    ).to(tl.float32)
+                    if has_deferred:
+                        flat_row = base_idx + step
+                        state = tl.load(row_state_ptr + flat_row)
+                        if state >= 0:
+                            t_prob = (
+                                (draft_id >= 0)
+                                & (draft_id < vocab_size)
+                                & (draft_id == state.to(tl.int64))
+                            ).to(tl.float32)
+                        elif state == _DEFERRED_UNCUT:
+                            stats_base = flat_row * 3
+                            gshift = tl.load(row_stats_ptr + stats_base)
+                            inv_t = tl.load(row_stats_ptr + stats_base + 1)
+                            inv_sum = tl.load(row_stats_ptr + stats_base + 2)
+                            x = tl.load(
+                                logits_ptr + flat_row * logits_row_stride + draft_id
+                            ).to(tl.float32)
+                            has_mass = inv_sum == inv_sum
+                            t_prob = tl.where(
+                                has_mass,
+                                tl.where(
+                                    x != -float("inf"),
+                                    tl.exp2((x - gshift) * inv_t) * inv_sum,
+                                    0.0,
+                                ),
+                                float("nan"),
+                            ).to(tl.float32)
+                        else:
+                            t_prob = tl.load(
+                                target_probs_ptr
+                                + row * tp_row_stride
+                                + (zero64 + step) * tp_step_stride
+                                + draft_id
+                            ).to(tl.float32)
+                    else:
+                        t_prob = tl.load(
+                            target_probs_ptr
+                            + row * tp_row_stride
+                            + (zero64 + step) * tp_step_stride
+                            + draft_id
+                        ).to(tl.float32)
                     d_prob = tl.load(
                         draft_probs_ptr
                         + slot * dp_slot_stride
@@ -153,22 +226,24 @@ if current_platform().is_nvidia:
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
 
+        # Keep model-fixed vocab and aligned 2D/3D table pointers/strides
+        # alignment-specialized so Triton emits 128-bit vectorized loads for
+        # BF16/FP16 logits and FP32 probability rows; runtime per-batch scalars
+        # and 1D per-row pointers stay unspecialized so batch-size changes
+        # never recompile.
         @triton.jit(
             do_not_specialize=[
-                "vocab_size",
                 "tiles",
-                "tp_row_stride",
-                "tp_step_stride",
-                "dp_slot_stride",
-                "dp_step_stride",
                 "reject_thresh",
             ],
             do_not_specialize_on_alignment=[
-                "target_probs_ptr",
-                "draft_probs_ptr",
                 "pool_idx_ptr",
                 "accept_num_ptr",
                 "tile_mass_ptr",
+                "target_mass_ptr",
+                "row_state_ptr",
+                "row_stats_ptr",
+                "tiles",
             ],
         )
         def _triton_chain_verify_tile_mass(
@@ -177,15 +252,21 @@ if current_platform().is_nvidia:
             pool_idx_ptr,
             accept_num_ptr,
             tile_mass_ptr,
+            target_mass_ptr,
+            logits_ptr,
+            row_state_ptr,
+            row_stats_ptr,
             vocab_size,
             tiles,
             tp_row_stride,
             tp_step_stride,
             dp_slot_stride,
             dp_step_stride,
+            logits_row_stride,
             reject_thresh,
             num_draft: tl.constexpr,
             has_pool_idx: tl.constexpr,
+            has_deferred: tl.constexpr,
             block_v: tl.constexpr,
             enable_pdl: tl.constexpr,
         ):
@@ -195,15 +276,93 @@ if current_platform().is_nvidia:
             row = tl.program_id(0).to(tl.int64)
             tile = tl.program_id(1)
             acc = tl.load(accept_num_ptr + row).to(tl.int64)
-            cols = tile * block_v + tl.arange(0, block_v)
+            tile_start = tile * block_v
+            cols = tile_start + tl.arange(0, block_v)
             mask = cols < vocab_size
-            target_base = target_probs_ptr + row * tp_row_stride + acc * tp_step_stride
-            q = tl.load(
-                target_base + cols,
-                mask=mask,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
+            if has_deferred:
+                flat_row = row * num_draft + acc
+                state = tl.load(row_state_ptr + flat_row)
+                if state >= 0:
+                    # One-hot greedy target: only the tile holding ``state``
+                    # can contribute positive residual or bonus mass.
+                    in_tile = (
+                        (state < vocab_size)
+                        & (state >= tile_start)
+                        & (state < tile_start + block_v)
+                    )
+                    target_sum = tl.where(in_tile, 1.0, 0.0).to(tl.float32)
+                    if in_tile:
+                        if acc < num_draft - 1:
+                            if has_pool_idx:
+                                slot = tl.load(pool_idx_ptr + row).to(tl.int64)
+                            else:
+                                slot = row
+                            draft_base = (
+                                draft_probs_ptr
+                                + slot * dp_slot_stride
+                                + acc * dp_step_stride
+                            )
+                            p_w = tl.load(draft_base + state.to(tl.int64)).to(
+                                tl.float32
+                            )
+                            p_w = tl.where(p_w > reject_thresh, 0.0, p_w)
+                            tile_sum = tl.maximum(1.0 - p_w, 0.0).to(tl.float32)
+                        else:
+                            tile_sum = target_sum
+                    else:
+                        tile_sum = target_sum
+                    tl.store(tile_mass_ptr + row * tiles + tile, tile_sum)
+                    if acc < num_draft - 1:
+                        tl.store(target_mass_ptr + row * tiles + tile, target_sum)
+                    if enable_pdl:
+                        tl.extra.cuda.gdc_launch_dependents()
+                    return
+                if state == _DEFERRED_UNCUT:
+                    stats_base = flat_row * 3
+                    gshift = tl.load(row_stats_ptr + stats_base)
+                    inv_t = tl.load(row_stats_ptr + stats_base + 1)
+                    inv_sum = tl.load(row_stats_ptr + stats_base + 2)
+                    logits_base = logits_ptr + flat_row * logits_row_stride
+                    x = tl.load(
+                        logits_base + cols,
+                        mask=mask,
+                        other=-float("inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    has_mass = inv_sum == inv_sum
+                    q = tl.where(
+                        mask,
+                        tl.where(
+                            has_mass,
+                            tl.where(
+                                x != -float("inf"),
+                                tl.exp2((x - gshift) * inv_t) * inv_sum,
+                                0.0,
+                            ),
+                            float("nan"),
+                        ),
+                        0.0,
+                    ).to(tl.float32)
+                else:
+                    target_base = (
+                        target_probs_ptr + row * tp_row_stride + acc * tp_step_stride
+                    )
+                    q = tl.load(
+                        target_base + cols,
+                        mask=mask,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+            else:
+                target_base = (
+                    target_probs_ptr + row * tp_row_stride + acc * tp_step_stride
+                )
+                q = tl.load(
+                    target_base + cols,
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
             if acc < num_draft - 1:
                 if has_pool_idx:
                     slot = tl.load(pool_idx_ptr + row).to(tl.int64)
@@ -220,6 +379,8 @@ if current_platform().is_nvidia:
                 ).to(tl.float32)
                 p = tl.where(p > reject_thresh, 0.0, p)
                 diff = tl.maximum(q - p, 0.0)
+                if has_deferred:
+                    tl.store(target_mass_ptr + row * tiles + tile, tl.sum(q, axis=0))
             else:
                 diff = q
             tl.store(tile_mass_ptr + row * tiles + tile, tl.sum(diff, axis=0))
@@ -228,22 +389,19 @@ if current_platform().is_nvidia:
 
         @triton.jit(
             do_not_specialize=[
-                "vocab_size",
                 "tiles",
-                "tp_row_stride",
-                "tp_step_stride",
-                "dp_slot_stride",
-                "dp_step_stride",
                 "reject_thresh",
             ],
             do_not_specialize_on_alignment=[
                 "predicts_ptr",
-                "target_probs_ptr",
-                "draft_probs_ptr",
                 "pool_idx_ptr",
                 "accept_num_ptr",
                 "final_coins_ptr",
                 "tile_mass_ptr",
+                "target_mass_ptr",
+                "row_state_ptr",
+                "row_stats_ptr",
+                "tiles",
             ],
         )
         def _triton_chain_verify_sample(
@@ -254,15 +412,21 @@ if current_platform().is_nvidia:
             accept_num_ptr,
             final_coins_ptr,
             tile_mass_ptr,
+            target_mass_ptr,
+            logits_ptr,
+            row_state_ptr,
+            row_stats_ptr,
             vocab_size,
             tiles,
             tp_row_stride,
             tp_step_stride,
             dp_slot_stride,
             dp_step_stride,
+            logits_row_stride,
             reject_thresh,
             num_draft: tl.constexpr,
             has_pool_idx: tl.constexpr,
+            has_deferred: tl.constexpr,
             block_v: tl.constexpr,
             pad_tiles: tl.constexpr,
             enable_pdl: tl.constexpr,
@@ -271,83 +435,153 @@ if current_platform().is_nvidia:
             if enable_pdl:
                 tl.extra.cuda.gdc_wait()
             row = tl.program_id(0).to(tl.int64)
+            acc = tl.load(accept_num_ptr + row).to(tl.int64)
             t_offs = tl.arange(0, pad_tiles)
             t_mask = t_offs < tiles
             masses = tl.load(
                 tile_mass_ptr + row * tiles + t_offs, mask=t_mask, other=0.0
             )
             total = tl.sum(masses, axis=0)
+            if has_deferred:
+                # FP32 rounding can leave zero positive residual mass after
+                # rejection even on valid support; fall back to the target law
+                # (as block verification does) instead of emitting vocab - 1.
+                use_target_fallback = (acc < num_draft - 1) & (total <= 0.0)
+                if use_target_fallback:
+                    masses = tl.load(
+                        target_mass_ptr + row * tiles + t_offs,
+                        mask=t_mask,
+                        other=0.0,
+                    )
+                    total = tl.sum(masses, axis=0)
+            else:
+                use_target_fallback = False
             cum = tl.cumsum(masses, axis=0)
             u = tl.load(final_coins_ptr + row).to(tl.float32) * total
             hit = t_mask & (masses > 0.0) & (cum > u)
             blk = tl.min(tl.where(hit, t_offs, tiles), axis=0)
             last_tile = tl.max(tl.where(t_mask & (masses > 0.0), t_offs, -1), axis=0)
             blk = tl.where(blk < tiles, blk, last_tile)
-            acc = tl.load(accept_num_ptr + row).to(tl.int64)
-            sampled = vocab_size - 1
+            sampled = (vocab_size - 1) + tl.zeros((), dtype=tl.int32)
             if (total > 0.0) & (blk >= 0):
-                before = tl.sum(tl.where(t_offs == blk - 1, cum, 0.0), axis=0)
-                cols = blk * block_v + tl.arange(0, block_v)
-                mask = cols < vocab_size
-                target_base = (
-                    target_probs_ptr + row * tp_row_stride + acc * tp_step_stride
-                )
-                q = tl.load(
-                    target_base + cols,
-                    mask=mask,
-                    other=0.0,
-                ).to(tl.float32)
-                if acc < num_draft - 1:
-                    if has_pool_idx:
-                        slot = tl.load(pool_idx_ptr + row).to(tl.int64)
-                    else:
-                        slot = row
-                    draft_base = (
-                        draft_probs_ptr + slot * dp_slot_stride + acc * dp_step_stride
-                    )
-                    p = tl.load(
-                        draft_base + cols,
-                        mask=mask,
-                        other=0.0,
-                    ).to(tl.float32)
-                    p = tl.where(p > reject_thresh, 0.0, p)
-                    diff = tl.maximum(q - p, 0.0)
+                if has_deferred:
+                    flat_row = row * num_draft + acc
+                    state = tl.load(row_state_ptr + flat_row)
+                    is_greedy = state >= 0
                 else:
-                    diff = q
-                prefix = before + tl.cumsum(diff, axis=0)
-                cand = tl.min(
-                    tl.where(mask & (diff > 0.0) & (prefix > u), cols, vocab_size),
-                    axis=0,
-                )
-                last_tok = tl.max(tl.where(mask & (diff > 0.0), cols, -1), axis=0)
-                sampled = tl.where(
-                    cand < vocab_size,
-                    cand,
-                    tl.where(last_tok >= 0, last_tok, vocab_size - 1),
-                )
-            tl.store(predicts_ptr + row * num_draft + acc, sampled.to(tl.int32))
+                    flat_row = row * num_draft + acc
+                    state = tl.zeros((), dtype=tl.int32)
+                    is_greedy = False
+                if is_greedy:
+                    sampled = state.to(tl.int32)
+                else:
+                    before = tl.sum(tl.where(t_offs == blk - 1, cum, 0.0), axis=0)
+                    cols = blk * block_v + tl.arange(0, block_v)
+                    mask = cols < vocab_size
+                    if has_deferred:
+                        if state == _DEFERRED_UNCUT:
+                            stats_base = flat_row * 3
+                            gshift = tl.load(row_stats_ptr + stats_base)
+                            inv_t = tl.load(row_stats_ptr + stats_base + 1)
+                            inv_sum = tl.load(row_stats_ptr + stats_base + 2)
+                            logits_base = logits_ptr + flat_row * logits_row_stride
+                            x = tl.load(
+                                logits_base + cols,
+                                mask=mask,
+                                other=-float("inf"),
+                            ).to(tl.float32)
+                            has_mass = inv_sum == inv_sum
+                            q = tl.where(
+                                mask,
+                                tl.where(
+                                    has_mass,
+                                    tl.where(
+                                        x != -float("inf"),
+                                        tl.exp2((x - gshift) * inv_t) * inv_sum,
+                                        0.0,
+                                    ),
+                                    float("nan"),
+                                ),
+                                0.0,
+                            ).to(tl.float32)
+                        else:
+                            target_base = (
+                                target_probs_ptr
+                                + row * tp_row_stride
+                                + acc * tp_step_stride
+                            )
+                            q = tl.load(
+                                target_base + cols,
+                                mask=mask,
+                                other=0.0,
+                            ).to(tl.float32)
+                    else:
+                        target_base = (
+                            target_probs_ptr
+                            + row * tp_row_stride
+                            + acc * tp_step_stride
+                        )
+                        q = tl.load(
+                            target_base + cols,
+                            mask=mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                    if has_deferred:
+                        use_residual = (acc < num_draft - 1) & (~use_target_fallback)
+                    else:
+                        use_residual = acc < num_draft - 1
+                    if use_residual:
+                        if has_pool_idx:
+                            slot = tl.load(pool_idx_ptr + row).to(tl.int64)
+                        else:
+                            slot = row
+                        draft_base = (
+                            draft_probs_ptr
+                            + slot * dp_slot_stride
+                            + acc * dp_step_stride
+                        )
+                        p = tl.load(
+                            draft_base + cols,
+                            mask=mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                        p = tl.where(p > reject_thresh, 0.0, p)
+                        diff = tl.maximum(q - p, 0.0)
+                    else:
+                        diff = q
+                    prefix = before + tl.cumsum(diff, axis=0)
+                    cand = tl.min(
+                        tl.where(mask & (diff > 0.0) & (prefix > u), cols, vocab_size),
+                        axis=0,
+                    )
+                    last_tok = tl.max(tl.where(mask & (diff > 0.0), cols, -1), axis=0)
+                    sampled = tl.where(
+                        cand < vocab_size,
+                        cand,
+                        tl.where(last_tok >= 0, last_tok, vocab_size - 1),
+                    ).to(tl.int32)
+            tl.store(predicts_ptr + row * num_draft + acc, sampled)
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
 
-        def _can_use_triton_chain_verify(
+        def _can_use_triton_chain_verify_common(
             predicts: torch.Tensor,
             accept_index: torch.Tensor,
             accept_token_num: torch.Tensor,
             candidates: torch.Tensor,
             uniform_samples: torch.Tensor,
             uniform_samples_for_final_sampling: torch.Tensor,
-            target_probs: torch.Tensor,
             draft_probs: torch.Tensor | None,
+            *,
+            vocab_size: int,
+            device: torch.device,
             threshold_single: float,
             threshold_acc: float,
             use_draft_prob: bool,
             reject_draft_prob_threshold: float,
             draft_pool_indices: torch.Tensor | None,
         ) -> bool:
-            """Check contract and geometry bounds for tiled Triton verify.
-
-            Any rejected case falls through to the C++ FlashInfer binding,
-            which owns argument error diagnostics and small-vocab execution.
+            """Check shared bounds for tiled Triton chain verification.
 
             Args:
                 predicts: ``[bs * N]`` int32 output tokens buffer.
@@ -356,8 +590,9 @@ if current_platform().is_nvidia:
                 candidates: ``[bs, N]`` int32 candidate chain ids.
                 uniform_samples: ``[bs, N]`` FP32 accept coins.
                 uniform_samples_for_final_sampling: ``[bs]`` FP32 draw coins.
-                target_probs: ``[bs, N, V]`` FP32 target distributions.
                 draft_probs: Optional ``[bs_or_pool, N, V]`` FP32 draft table.
+                vocab_size: Vocabulary width shared by target and draft tables.
+                device: Target CUDA device.
                 threshold_single: Target-only direct threshold in ``[0, 1]``.
                 threshold_acc: Target-only divisor threshold in ``[0, 1]``.
                 use_draft_prob: Whether draft-probability rejection is enabled.
@@ -365,7 +600,8 @@ if current_platform().is_nvidia:
                 draft_pool_indices: Optional ``[bs]`` int32 draft slot indices.
 
             Returns:
-                Whether the inputs satisfy the tiled Triton verify contract.
+                Whether all non-target inputs satisfy the tiled Triton verify
+                contract.
             """
             if not use_draft_prob or draft_probs is None:
                 return False
@@ -375,23 +611,16 @@ if current_platform().is_nvidia:
                 or not (reject_draft_prob_threshold >= 1.0)
             ):
                 return False
-            if (
-                candidates.ndim != 2
-                or target_probs.ndim != 3
-                or draft_probs.ndim != 3
-                or predicts.ndim != 1
-            ):
+            if candidates.ndim != 2 or draft_probs.ndim != 3 or predicts.ndim != 1:
                 return False
             batch_size, num_draft = candidates.shape
-            vocab_size = target_probs.shape[2]
             if (
                 batch_size <= 0
                 or not 2 <= num_draft <= _CHAIN_VERIFY_MAX_DRAFT
                 or vocab_size < _CHAIN_VERIFY_MIN_VOCAB
             ):
                 return False
-            device = target_probs.device
-            if not target_probs.is_cuda:
+            if device.type != "cuda":
                 return False
             if (
                 predicts.shape[0] < batch_size * num_draft
@@ -399,7 +628,6 @@ if current_platform().is_nvidia:
                 or accept_token_num.shape != (batch_size,)
                 or uniform_samples.shape != (batch_size, num_draft)
                 or uniform_samples_for_final_sampling.shape != (batch_size,)
-                or target_probs.shape != (batch_size, num_draft, vocab_size)
                 or draft_probs.shape[1:] != (num_draft, vocab_size)
             ):
                 return False
@@ -420,7 +648,6 @@ if current_platform().is_nvidia:
                 candidates,
                 uniform_samples,
                 uniform_samples_for_final_sampling,
-                target_probs,
                 draft_probs,
             )
             if any(t.device != device or not t.is_contiguous() for t in tensors):
@@ -432,8 +659,146 @@ if current_platform().is_nvidia:
                 and candidates.dtype == torch.int32
                 and uniform_samples.dtype == torch.float32
                 and uniform_samples_for_final_sampling.dtype == torch.float32
-                and target_probs.dtype == torch.float32
                 and draft_probs.dtype == torch.float32
+            )
+
+        def _can_use_triton_chain_verify(
+            predicts: torch.Tensor,
+            accept_index: torch.Tensor,
+            accept_token_num: torch.Tensor,
+            candidates: torch.Tensor,
+            uniform_samples: torch.Tensor,
+            uniform_samples_for_final_sampling: torch.Tensor,
+            target_probs: torch.Tensor,
+            draft_probs: torch.Tensor | None,
+            threshold_single: float,
+            threshold_acc: float,
+            use_draft_prob: bool,
+            reject_draft_prob_threshold: float,
+            draft_pool_indices: torch.Tensor | None,
+        ) -> bool:
+            """Check contract and geometry bounds for tiled Triton verify.
+
+            Any rejected case falls through to the C++ FlashInfer binding
+            (when ``deferred_target`` is omitted), which owns argument error
+            diagnostics and small-vocab execution.
+
+            Args:
+                predicts: ``[bs * N]`` int32 output tokens buffer.
+                accept_index: ``[bs, N]`` int32 accepted index buffer.
+                accept_token_num: ``[bs]`` int32 accepted count buffer.
+                candidates: ``[bs, N]`` int32 candidate chain ids.
+                uniform_samples: ``[bs, N]`` FP32 accept coins.
+                uniform_samples_for_final_sampling: ``[bs]`` FP32 draw coins.
+                target_probs: ``[bs, N, V]`` FP32 target distributions.
+                draft_probs: Optional ``[bs_or_pool, N, V]`` FP32 draft table.
+                threshold_single: Target-only direct threshold in ``[0, 1]``.
+                threshold_acc: Target-only divisor threshold in ``[0, 1]``.
+                use_draft_prob: Whether draft-probability rejection is enabled.
+                reject_draft_prob_threshold: Sentinel cutoff (``>= 1.0``).
+                draft_pool_indices: Optional ``[bs]`` int32 draft slot indices.
+
+            Returns:
+                Whether the inputs satisfy the tiled Triton verify contract.
+            """
+            if (
+                candidates.ndim != 2
+                or target_probs.ndim != 3
+                or not target_probs.is_cuda
+                or not target_probs.is_contiguous()
+                or target_probs.dtype != torch.float32
+            ):
+                return False
+            batch_size, num_draft = candidates.shape
+            vocab_size = target_probs.shape[2]
+            if target_probs.shape != (batch_size, num_draft, vocab_size):
+                return False
+            return _can_use_triton_chain_verify_common(
+                predicts,
+                accept_index,
+                accept_token_num,
+                candidates,
+                uniform_samples,
+                uniform_samples_for_final_sampling,
+                draft_probs,
+                vocab_size=vocab_size,
+                device=target_probs.device,
+                threshold_single=threshold_single,
+                threshold_acc=threshold_acc,
+                use_draft_prob=use_draft_prob,
+                reject_draft_prob_threshold=reject_draft_prob_threshold,
+                draft_pool_indices=draft_pool_indices,
+            )
+
+        def deferred_chain_verify_supports(
+            *,
+            predicts: torch.Tensor,
+            accept_index: torch.Tensor,
+            accept_token_num: torch.Tensor,
+            candidates: torch.Tensor,
+            uniform_samples: torch.Tensor,
+            uniform_samples_for_final_sampling: torch.Tensor,
+            logits: torch.Tensor,
+            draft_probs: torch.Tensor | None,
+            threshold_single: float,
+            threshold_acc: float,
+            use_draft_prob: bool,
+            reject_draft_prob_threshold: float,
+            draft_pool_indices: torch.Tensor | None,
+        ) -> bool:
+            """Check whether deferred tiled Triton chain verify accepts inputs.
+
+            Shares the exact validation predicate with
+            ``chain_speculative_sampling_target_only`` so callers only skip
+            softmax materialization when the tiled Triton verifier is
+            guaranteed to execute.
+
+            Args:
+                predicts: ``[bs * N]`` int32 output tokens buffer.
+                accept_index: ``[bs, N]`` int32 accepted index buffer.
+                accept_token_num: ``[bs]`` int32 accepted count buffer.
+                candidates: ``[bs, N]`` int32 candidate chain ids.
+                uniform_samples: ``[bs, N]`` FP32 accept coins.
+                uniform_samples_for_final_sampling: ``[bs]`` FP32 draw coins.
+                logits: ``[bs * N, V]`` FP16/BF16/FP32 target logits.
+                draft_probs: Optional ``[bs_or_pool, N, V]`` FP32 draft table.
+                threshold_single: Target-only direct threshold in ``[0, 1]``.
+                threshold_acc: Target-only divisor threshold in ``[0, 1]``.
+                use_draft_prob: Whether draft-probability rejection is enabled.
+                reject_draft_prob_threshold: Sentinel cutoff (``>= 1.0``).
+                draft_pool_indices: Optional ``[bs]`` int32 draft slot indices.
+
+            Returns:
+                Whether ``chain_speculative_sampling_target_only`` can verify
+                these inputs with a ``DeferredTargetProbs`` descriptor.
+            """
+            if (
+                candidates.ndim != 2
+                or logits.ndim != 2
+                or not logits.is_cuda
+                or not logits.is_contiguous()
+                or logits.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                return False
+            batch_size, num_draft = candidates.shape
+            vocab_size = logits.shape[1]
+            if logits.shape != (batch_size * num_draft, vocab_size):
+                return False
+            return _can_use_triton_chain_verify_common(
+                predicts,
+                accept_index,
+                accept_token_num,
+                candidates,
+                uniform_samples,
+                uniform_samples_for_final_sampling,
+                draft_probs,
+                vocab_size=vocab_size,
+                device=logits.device,
+                threshold_single=threshold_single,
+                threshold_acc=threshold_acc,
+                use_draft_prob=use_draft_prob,
+                reject_draft_prob_threshold=reject_draft_prob_threshold,
+                draft_pool_indices=draft_pool_indices,
             )
 
         def _launch_triton_chain_verify(
@@ -448,6 +813,7 @@ if current_platform().is_nvidia:
             reject_draft_prob_threshold: float,
             enable_pdl: bool | None,
             draft_pool_indices: torch.Tensor | None,
+            deferred_target: DeferredTargetProbs | None,
         ) -> None:
             """Run the three tiled Triton chain-verification launches.
 
@@ -466,13 +832,16 @@ if current_platform().is_nvidia:
                 uniform_samples: Contiguous ``[bs, N]`` FP32 accept coins.
                 uniform_samples_for_final_sampling: Contiguous ``[bs]`` FP32
                     residual/bonus sampling coins.
-                target_probs: Contiguous ``[bs, N, V]`` FP32 target table.
+                target_probs: Contiguous ``[bs, N, V]`` FP32 target table
+                    (filtered rows only when ``deferred_target`` is given).
                 draft_probs: Contiguous ``[bs_or_pool, N, V]`` FP32 draft
                     table (read-only).
                 reject_draft_prob_threshold: Sentinel cutoff (``>= 1.0``).
                 enable_pdl: PDL override, or ``None`` for ``pdl_enabled()``.
                 draft_pool_indices: Optional contiguous ``[bs]`` int32 slot
                     indices into ``draft_probs``.
+                deferred_target: Optional deferred target descriptors for
+                    uncut and greedy rows.
             """
             batch_size, num_draft = candidates.shape
             vocab_size = target_probs.shape[2]
@@ -482,12 +851,32 @@ if current_platform().is_nvidia:
             pad_tiles = triton.next_power_of_2(tiles)
             has_pool = draft_pool_indices is not None
             pool_ptr = draft_pool_indices if has_pool else accept_token_num
+            has_deferred = deferred_target is not None
+            if has_deferred:
+                logits_ptr = deferred_target.logits
+                row_state_ptr = deferred_target.row_state
+                row_stats_ptr = deferred_target.row_stats
+                logits_row_stride = deferred_target.logits.stride(0)
+            else:
+                logits_ptr = target_probs
+                row_state_ptr = accept_token_num
+                row_stats_ptr = uniform_samples
+                logits_row_stride = 0
             thresh = float(reject_draft_prob_threshold)
             with torch.cuda.device(target_probs.device):
                 tile_mass = torch.empty(
                     (batch_size, tiles),
                     dtype=torch.float32,
                     device=target_probs.device,
+                )
+                target_mass = (
+                    torch.empty(
+                        (batch_size, tiles),
+                        dtype=torch.float32,
+                        device=target_probs.device,
+                    )
+                    if has_deferred
+                    else tile_mass
                 )
                 _triton_chain_verify_accept[(batch_size,)](
                     predicts,
@@ -498,13 +887,19 @@ if current_platform().is_nvidia:
                     target_probs,
                     draft_probs,
                     pool_ptr,
+                    logits_ptr,
+                    row_state_ptr,
+                    row_stats_ptr,
+                    vocab_size,
                     target_probs.stride(0),
                     target_probs.stride(1),
                     draft_probs.stride(0),
                     draft_probs.stride(1),
+                    logits_row_stride,
                     thresh,
                     num_draft=num_draft,
                     has_pool_idx=has_pool,
+                    has_deferred=has_deferred,
                     enable_pdl=use_pdl,
                     num_warps=1,
                     **pdl_kw,
@@ -515,15 +910,21 @@ if current_platform().is_nvidia:
                     pool_ptr,
                     accept_token_num,
                     tile_mass,
+                    target_mass,
+                    logits_ptr,
+                    row_state_ptr,
+                    row_stats_ptr,
                     vocab_size,
                     tiles,
                     target_probs.stride(0),
                     target_probs.stride(1),
                     draft_probs.stride(0),
                     draft_probs.stride(1),
+                    logits_row_stride,
                     thresh,
                     num_draft=num_draft,
                     has_pool_idx=has_pool,
+                    has_deferred=has_deferred,
                     block_v=_CHAIN_VERIFY_BLOCK_V,
                     enable_pdl=use_pdl,
                     num_warps=8,
@@ -537,15 +938,21 @@ if current_platform().is_nvidia:
                     accept_token_num,
                     uniform_samples_for_final_sampling,
                     tile_mass,
+                    target_mass,
+                    logits_ptr,
+                    row_state_ptr,
+                    row_stats_ptr,
                     vocab_size,
                     tiles,
                     target_probs.stride(0),
                     target_probs.stride(1),
                     draft_probs.stride(0),
                     draft_probs.stride(1),
+                    logits_row_stride,
                     thresh,
                     num_draft=num_draft,
                     has_pool_idx=has_pool,
+                    has_deferred=has_deferred,
                     block_v=_CHAIN_VERIFY_BLOCK_V,
                     pad_tiles=pad_tiles,
                     enable_pdl=use_pdl,
@@ -570,6 +977,7 @@ if current_platform().is_nvidia:
             use_draft_prob: bool,
             reject_draft_prob_threshold: float,
             draft_pool_indices: torch.Tensor | None = None,
+            deferred_target: DeferredTargetProbs | None = None,
         ) -> None:
             """Verify speculative chains via tiled Triton or FlashInfer CUDA.
 
@@ -591,7 +999,8 @@ if current_platform().is_nvidia:
                 uniform_samples: ``[bs, N]`` FP32 acceptance coins.
                 uniform_samples_for_final_sampling: ``[bs]`` FP32 residual
                     sampling coins.
-                target_probs: ``[bs, N, V]`` FP32 target distributions.
+                target_probs: ``[bs, N, V]`` FP32 target distributions
+                    (filtered rows only when ``deferred_target`` is provided).
                 draft_probs: ``[bs_or_pool, N, V]`` FP32 draft distributions
                     (required when ``use_draft_prob`` is True).
                 threshold_single: Target-only direct acceptance threshold.
@@ -606,8 +1015,12 @@ if current_platform().is_nvidia:
                     sample the full target distribution.
                 draft_pool_indices: Optional ``[bs]`` int32 slot indices into
                     ``draft_probs`` when ``use_draft_prob`` is True.
+                deferred_target: Optional per-row deferred softmax descriptors
+                    for uncut and greedy rows. Requires the tiled Triton
+                    verify contract; raises ``ValueError`` instead of falling
+                    back when inputs do not satisfy it.
             """
-            if _can_use_triton_chain_verify(
+            can_triton = _can_use_triton_chain_verify(
                 predicts,
                 accept_index,
                 accept_token_num,
@@ -621,7 +1034,24 @@ if current_platform().is_nvidia:
                 use_draft_prob,
                 reject_draft_prob_threshold,
                 draft_pool_indices,
-            ):
+            )
+            if deferred_target is not None:
+                if not can_triton:
+                    raise ValueError(
+                        "deferred_target requires large-vocabulary tiled "
+                        "Triton chain verification (vocab_size >= 32768, "
+                        "2 <= num_draft <= 8, use_draft_prob=True, "
+                        "reject_draft_prob_threshold >= 1.0, contiguous CUDA "
+                        "tensors)"
+                    )
+                batch_size, num_draft = candidates.shape
+                validate_deferred_target(
+                    deferred_target,
+                    rows=batch_size * num_draft,
+                    vocab_size=target_probs.shape[2],
+                    device=target_probs.device,
+                )
+            if can_triton:
                 assert draft_probs is not None
                 _launch_triton_chain_verify(
                     predicts,
@@ -635,6 +1065,7 @@ if current_platform().is_nvidia:
                     reject_draft_prob_threshold,
                     enable_pdl,
                     draft_pool_indices,
+                    deferred_target,
                 )
                 return
             _flashinfer_chain_speculative_sampling_target_only(
@@ -657,11 +1088,15 @@ if current_platform().is_nvidia:
 
     try:
         from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
+            capturing_cuda_graph_for_if_node,
             fused_topk_topp_renorm,
             fused_topk_topp_workspace_size,
         )
         from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
             prepare_for_device as fused_topk_topp_prepare,
+        )
+        from tokenspeed_kernel.thirdparty.cuda.fused_topk_topp import (
+            single_stream_fused_topk_topp,
         )
 
         fused_topk_topp_available = (
@@ -728,12 +1163,15 @@ if current_platform().is_nvidia:
 
 __all__ = [
     "block_speculative_sampling_sparse_q",
+    "capturing_cuda_graph_for_if_node",
     "chain_speculative_sampling_sparse_q",
     "chain_speculative_sampling_target_only",
+    "deferred_chain_verify_supports",
     "fused_topk_topp_available",
     "fused_topk_topp_prepare",
     "fused_topk_topp_renorm",
     "fused_topk_topp_workspace_size",
+    "single_stream_fused_topk_topp",
     "sparse_speculative_sampling_available",
     "verify_chain_greedy",
 ]
