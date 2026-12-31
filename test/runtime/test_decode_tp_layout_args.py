@@ -189,13 +189,23 @@ def _causal_lm(mapping: Mapping) -> _StubModel:
 
 
 class TestLmHeadResolution:
-    def test_dp_sampling_with_aligned_lm_head_and_attention_tp(self):
+    def test_dp_sampling_with_aligned_lm_head_and_attention_tp(self, monkeypatch):
+        from tokenspeed.runtime.sampling import registry
+        from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+        class _DpCapableBackend(SamplingBackend):
+            _SUPPORTS_DP_VERIFY = True
+
+        monkeypatch.setitem(
+            registry._BACKEND_REGISTRY, "test_dp_verify", _DpCapableBackend
+        )
         args = ServerArgs(
             model="x",
             world_size=8,
             attn_tp_size=4,
             data_parallel_size=2,
             lm_head_tp_size=4,
+            sampling_backend="test_dp_verify",
             dp_sampling=True,
         )
         args.mapping.rank = 5

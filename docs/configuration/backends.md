@@ -67,7 +67,11 @@ settings and deployment templates with `deepinfer` for ordinary sampling or
 fixed-width dense chains. Remove `--sampling-stream batch` or replace it with
 `--sampling-stream per-request`. Omitting the backend now selects DeepInfer,
 including on AMD and NPU; add `--sampling-backend greedy` to preserve an
-explicit argmax deployment.
+explicit argmax deployment. No built-in sampling backend supports
+`--dp-sampling` after removing `flashinfer` and `ascend_full`; omit
+`--dp-sampling` unless selecting a DP-capable plugin backend. The
+`ascend_full`-only HF override `npu_sampling_top_p_top_k_cap` is no longer read
+because DeepInfer has no backend-specific top-k cap.
 
 For native DeepSeek V4.1 DSpark, omit the backend for DeepInfer, select
 `--sampling-backend sonic` for Sonic on NVIDIA or `--sampling-backend greedy`
@@ -110,6 +114,8 @@ for that layout.
 
 ## Data-parallel sampling
 
-When `--dp-sampling` is enabled, the logits processor owns the per-forward
-logits layout decision and carries the resulting plan to the sampling backend
-with the logits output.
+No built-in sampling backend currently supports `--dp-sampling`; requesting it
+with a built-in backend fails during `ServerArgs` validation. When a DP-capable
+plugin sampling backend is selected and `--dp-sampling` is enabled, the logits
+processor owns the per-forward logits layout decision and carries the resulting
+plan to the sampling backend with the logits output.

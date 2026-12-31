@@ -4671,9 +4671,11 @@ def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
 
 @torch.inference_mode()
 def _check_deepinfer_verify_on_cuda() -> None:
-    """Verify captured DeepInfer verify leaves zero ordinary bytes on sleep."""
+    """Verify captured DeepInfer decode verify and mapped proposals leave zero ordinary bytes on sleep."""
     from tokenspeed_kernel.workspace import register_workspace_region
 
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.deepinfer import (
@@ -4699,6 +4701,7 @@ def _check_deepinfer_verify_on_cuda() -> None:
                     sampling_stream="per-request",
                     logprob_order="torch",
                     enable_packed_verify=False,
+                    disaggregation_mode="decode",
                     max_bs=rows,
                     max_draft_tokens_per_req=width,
                     max_req_pool_size=pool,
@@ -4706,43 +4709,66 @@ def _check_deepinfer_verify_on_cuda() -> None:
                     device="cuda",
                 )
             )
+            states = RuntimeStates(pool, vocab, vocab, width, device="cuda")
+            states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+            buffers = InputBuffers(rows, rows * width, pool, device="cuda")
             gen = torch.Generator(device="cuda").manual_seed(313)
             logits = torch.randn(
                 (rows * width, vocab), device="cuda", generator=gen
             ).bfloat16()
-            draft_probs = torch.softmax(
-                torch.randn((pool + 1, width, vocab), device="cuda", generator=gen),
-                dim=-1,
+            vocab_map = torch.tensor([3, 17, 1024, vocab - 1], device="cuda")
+            sampler = backend.create_draft_sampler(
+                runtime_states=states,
+                input_buffers=buffers,
+                spec_num_tokens=width,
+                vocab_map=vocab_map,
             )
+            draft_logits = torch.randn(
+                (width - 1, rows, vocab_map.numel()), device="cuda", generator=gen
+            )
+            draft_out = torch.empty((rows, width - 1), dtype=torch.int32, device="cuda")
+            accept_lengths = torch.ones((rows,), dtype=torch.int32, device="cuda")
             candidates = torch.randint(
                 0, vocab, (rows, width), dtype=torch.int32, device="cuda", generator=gen
             )
             slots = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+            buffers.req_pool_indices_buf[:rows].copy_(slots)
+            buffers.state_write_req_pool_indices_buf[:rows].copy_(slots)
             frontier = torch.arange(pool + 1, dtype=torch.int32, device="cuda") * 13
+            states.valid_cache_lengths.copy_(frontier)
+        assert backend._pending_remote_anchor is not None
         params = [
             SamplingParams(temperature=0.9, top_k=-1, top_p=1.0, seed=401),
             SamplingParams(temperature=0.9, top_k=32, top_p=0.9, seed=402),
+            SamplingParams(temperature=0.9, top_k=-1, top_p=1.0, seed=403),
         ]
         for idx, param in enumerate(params):
             param.verify(vocab)
             param.resolve_seed(f"deferred-verify-{idx}")
             param.normalize(None)
-        backend.prepare_step([401, 402], [1, 2], params, num_tokens_per_req=width)
+        backend.prepare_step([403], [4], [params[2]], num_tokens_per_req=width)
+        backend.prepare_step([401, 402], [1, 2], params[:2], num_tokens_per_req=width)
         info = SamplingBatchInfo(
             req_pool_indices=slots,
             valid_cache_lengths=frontier,
             vocab_size=vocab,
             device="cuda",
-            draft_probs=draft_probs,
+            draft_probs=states.draft_probs,
         )
 
-        def run_verify() -> tuple[torch.Tensor, torch.Tensor]:
-            return backend.verify(
+        def run_verify() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sampler.prepare_round(accept_lengths, num_extends=0)
+            sampler.propose(draft_logits, step=0, out=draft_out)
+            candidates[:, 1:].copy_(
+                sampler._vocab_map[draft_out.long()].to(torch.int32)
+            )
+            predict, lengths = backend.verify(
                 LogitsProcessorOutput(next_token_logits=logits),
                 info,
                 candidates,
                 tree=None,
             )
+            return draft_out, predict, lengths
 
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -4752,16 +4778,29 @@ def _check_deepinfer_verify_on_cuda() -> None:
 
         graph = torch.cuda.CUDAGraph()
         with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-            g_predict, g_lengths = run_verify()
+            g_draft, g_predict, g_lengths = run_verify()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             graph.replay()
         stream.synchronize()
+        want_draft = g_draft.cpu().clone()
         want_predict = g_predict.cpu().clone()
         want_lengths = g_lengths.cpu().clone()
+        assert backend._pending_remote_anchor[4].item() == 1
         snapshots = [
             (tensor, tensor.data_ptr(), tensor.cpu())
-            for tensor in (logits, draft_probs, candidates, slots, frontier)
+            for tensor in (
+                logits,
+                draft_logits,
+                states.draft_probs,
+                candidates,
+                slots,
+                frontier,
+                backend._pending_remote_anchor,
+                sampler._vocab_map,
+                sampler._inverse_map,
+                sampler._positions,
+            )
         ]
 
         for _ in range(3):
@@ -4782,6 +4821,7 @@ def _check_deepinfer_verify_on_cuda() -> None:
             with torch.cuda.stream(stream):
                 graph.replay()
             stream.synchronize()
+            assert torch.equal(g_draft.cpu(), want_draft)
             assert torch.equal(g_predict.cpu(), want_predict)
             assert torch.equal(g_lengths.cpu(), want_lengths)
         graph.reset()

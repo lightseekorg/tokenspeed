@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""DeepInfer logit filtering in CuTe DSL. See licenses/DeepInfer.txt."""
+"""DeepInfer logit filtering in CuTe DSL. See thirdparty/deepinfer/LICENSE and NOTICE."""
 
 import cutlass
 import cutlass.cute as cute

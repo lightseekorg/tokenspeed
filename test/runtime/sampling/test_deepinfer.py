@@ -1073,18 +1073,20 @@ def test_local_dflash_rejects_published_empty_law(device, nan_detection):
     sampler = backend.create_draft_sampler(
         runtime_states=states, input_buffers=buffers, spec_num_tokens=8, vocab_map=None
     )
+    assert not states.context_only_prefill
+    states.validate_local_drafts = backend.validates_local_drafts
     guard = NanGuard.create(nan_detection, 4, device)
     slots = torch.tensor([1, 2], device=device)
     states.valid_cache_lengths.fill_(8)
     window = torch.zeros(2, 8, device=device, dtype=torch.int32)
     scores = _scores(device, 14, [1.0]).view(7, 2, -1)
     lengths = torch.ones(2, device=device, dtype=torch.int32)
-    # An unwritten first window can bootstrap, unlike a published zero row.
+    # Without context_only_prefill, an unwritten first window is caught invalid.
     states.future_input_map.zero_()
     overrides = buffers.fill_input_buffers(op, states, 16)
     fresh = buffers.load_round_inputs(op, states, 16, overrides, ngram_inputs=None)
-    assert fresh.tolist() == [False, False]
-    assert buffers.force_single_token_verify_buf[:2].all()
+    assert fresh.tolist() == [True, True]
+    assert not buffers.force_single_token_verify_buf[:2].any()
     for bad in (False, True):
         # No remote override. Exercise a local publication and the following
         # decode prologue, including the executor's per-request error path.
@@ -1285,6 +1287,23 @@ def _release_resume():
         graph.replay()
         for actual, reference in zip(output, expected, strict=True):
             assert torch.equal(actual.cpu(), reference)
+
+
+def test_validate_remote_draft_edge_cases():
+    import numpy as np
+
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+
+    validate = DeepInferSamplingBackend.validate_remote_draft
+    assert validate([3], np.empty((0, 8), dtype=np.float32)) is True
+    assert validate([8], np.empty((0, 8), dtype=np.float32)) is False
+    assert validate([0], np.empty((0, 0), dtype=np.float32)) is False
+    assert validate([0, 1], np.empty((0, 8), dtype=np.float32)) is False
+    assert validate([0], np.ones((1, 8), dtype=np.float32)) is False
+    assert validate([0, 1], np.ones((8,), dtype=np.float32)) is False
+    row = np.zeros((1, 8), dtype=np.float32)
+    row[0, 2] = 1.0
+    assert validate([0, 2], row) is True
 
 
 if __name__ == "__main__":

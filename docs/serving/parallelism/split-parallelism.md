@@ -157,7 +157,9 @@ When the LM-head group stays within a single attention TP group (including
 when LM-head TP equals attention TP), its peers already hold identical
 hidden states, so the input row exchange is skipped. The output still
 gathers the vocabulary unless the consumer requests greedy token IDs or
-uses `--dp-sampling` with matching LM-head and attention TP groups. In the
+uses `--dp-sampling` with a DP-capable plugin sampling backend and matching
+LM-head and attention TP groups (no built-in sampling backend currently
+supports `--dp-sampling`). In the
 latter case, each rank verifies a subset of whole requests and the group
 gathers the results. Sampled draft steps still gather full logits.
 

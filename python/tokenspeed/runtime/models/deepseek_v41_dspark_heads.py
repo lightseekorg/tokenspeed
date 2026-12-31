@@ -117,17 +117,19 @@ def sample_dspark_block_deepinfer(
     if rows == 0:
         return output
     vocab_size = draft_probs.shape[-1]
+    embed_limit = markov_head.embedding.weight.shape[0] - 1
     previous = bonus_token_ids
     positions = start_pos.to(torch.int64) + 1
-    active = (write_slots != draft_probs.shape[0] - 1)[:, None]
+    write_rows = write_slots.long()
+    active = (write_rows != draft_probs.shape[0] - 1)[:, None]
     for step in range(block):
-        embedding = markov_head.embedding(previous.long().clamp(0, vocab_size - 1))
+        embedding = markov_head.embedding(previous.long().clamp(0, embed_limit))
         bias = project_logits(embedding, markov_head.projection.weight[:vocab_size])
         logits = base_logits[:, step, :vocab_size].float() + bias
         ids, probs = backend.sample_draft(
             logits, slots, positions + (step + 1) * DRAFT_POS_HASH_MUL
         )
-        draft_probs[write_slots, step : step + 1] = torch.where(
+        draft_probs[write_rows, step : step + 1] = torch.where(
             active, probs, draft_probs[-1, step]
         )[:, None, :]
         output[:, step].copy_(ids)

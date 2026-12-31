@@ -2904,6 +2904,9 @@ class ModelExecutor:
         self.runtime_states.validate_remote_draft = (
             self.sampling_backend.validate_remote_draft
         )
+        self.runtime_states.validate_local_drafts = (
+            self.sampling_backend.validates_local_drafts
+        )
         self.runtime_states.init_draft_probs(
             spec_num_tokens=spec_num_tokens,
             reject_threshold=DRAFT_REJECT_THRESHOLD,

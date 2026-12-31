@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Bitwise and graph-capture tests for Ascend target sampling & deferred NaN audit."""
+"""Contract tests for the deferred NaN logits audit hook."""
 
 from __future__ import annotations
 

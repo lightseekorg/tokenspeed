@@ -63,13 +63,22 @@ for _solution, _module, _capability in (
     )(ImportRef(_module, f"{_solution}_deepinfer_sample"))
 
 
-def plan_deepinfer(device: torch.device, vocab: int, width: int) -> KernelPlan:
+def plan_deepinfer(
+    device: torch.device,
+    vocab: int,
+    width: int,
+    *,
+    max_rows: int | None = None,
+) -> KernelPlan:
     """Select and prepare DeepInfer's ordinary and speculative samplers.
 
     Args:
         device: Device holding all sampling inputs and the immutable math table.
         vocab: Positive, static full vocabulary width.
         width: Positive, static verification width, including the bonus row.
+        max_rows: Optional upper bound on rows per launch (for example
+            ``max_bs * width``), validated against backend launch limits at
+            construction time when supplied.
 
     Returns:
         A plan whose kernel returns int32 token IDs, FP32 filtered probabilities,
@@ -85,6 +94,8 @@ def plan_deepinfer(device: torch.device, vocab: int, width: int) -> KernelPlan:
     """
     if vocab <= 0 or width <= 0:
         raise ValueError("DeepInfer vocabulary and verification width must be positive")
+    if max_rows is not None and max_rows <= 0:
+        raise ValueError("DeepInfer max_rows must be positive")
     if device.type not in ("cuda", "npu"):
         raise ValueError("DeepInfer requires a supported NVIDIA, AMD or Ascend device")
     plan = KernelPlan.select(
@@ -113,7 +124,15 @@ def plan_deepinfer(device: torch.device, vocab: int, width: int) -> KernelPlan:
         from tokenspeed_kernel.thirdparty.deepinfer.triton._math import (
             EXP2_COEFFICIENTS,
         )
+        from tokenspeed_kernel.thirdparty.deepinfer.triton.sampling import (
+            _MAX_CORE_DIM,
+        )
 
+        if device.type == "npu" and max_rows is not None and max_rows > _MAX_CORE_DIM:
+            raise ValueError(
+                f"Ascend DeepInfer supports at most {_MAX_CORE_DIM} rows per launch; "
+                f"got max_rows={max_rows}"
+            )
         table = torch.tensor(EXP2_COEFFICIENTS, device=device, dtype=torch.int32)
         run = partial(plan.kernel.impl, table=table)
         plan = replace(plan, kernel=SelectedKernel(plan.kernel.name, run))

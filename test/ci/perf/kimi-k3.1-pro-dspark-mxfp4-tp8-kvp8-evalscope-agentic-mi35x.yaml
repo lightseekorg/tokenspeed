@@ -32,6 +32,7 @@ server:
     --speculative-algorithm DSPARK
     --speculative-draft-model-path Inferact/Kimi-K3.1-Pro-DSpark
     --speculative-num-steps 5
+    --sampling-backend greedy
     --synthetic-acceptance-length 3.81
     --drafter-attention-backend mha
     --prefill-graph-max-tokens 3072

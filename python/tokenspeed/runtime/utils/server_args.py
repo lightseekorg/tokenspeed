@@ -1823,6 +1823,11 @@ class ServerArgs:
 
         if self.sampling_backend is None:
             self.sampling_backend = DEFAULT_SAMPLING_BACKEND
+        if self.sampling_stream == "batch":
+            raise ValueError(
+                "--sampling-stream batch was removed; omit the flag or use "
+                "--sampling-stream per-request"
+            )
         # The numerics switches (docs/design/numerics.md) are closed sets.
         for flag, value, choices in (
             ("--sampling-stream", self.sampling_stream, SAMPLING_STREAMS),
@@ -4318,6 +4323,29 @@ class ServerArgs:
                 "--max-consecutive-prefill-rounds needs --prefill-decode-interval: "
                 "it bounds how long an overdue prompt suspends the interval"
             )
+        if self.dp_sampling:
+            from tokenspeed.runtime.sampling.registry import (
+                BUILTIN_SAMPLING_BACKENDS,
+                resolve_sampling_backend_class,
+            )
+
+            supports_dp_verify = (
+                False
+                if self.sampling_backend in BUILTIN_SAMPLING_BACKENDS
+                else bool(
+                    resolve_sampling_backend_class(
+                        self.sampling_backend
+                    )._SUPPORTS_DP_VERIFY
+                )
+            )
+            if not supports_dp_verify:
+                raise ValueError(
+                    f"--dp-sampling is not supported by sampling backend "
+                    f"{self.sampling_backend!r}: no built-in sampling backend "
+                    "supports Batch-DP spec-verify after removing flashinfer and "
+                    "ascend_full; omit --dp-sampling or select a DP-capable "
+                    "plugin sampling backend"
+                )
         if self.prefill_interval_min_decoding < 0:
             raise ValueError("--prefill-interval-min-decoding must be non-negative")
         if (
@@ -5936,7 +5964,9 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.dp_sampling,
             help=(
-                "Enable Batch-DP spec-verify sampling. Backend selection defaults "
+                "Enable Batch-DP spec-verify sampling. No built-in sampling "
+                "backend currently supports DP verification; requires a "
+                "DP-capable plugin backend. Backend selection defaults "
                 "to auto; override with TOKENSPEED_DP_SAMPLING_BACKEND."
             ),
         )

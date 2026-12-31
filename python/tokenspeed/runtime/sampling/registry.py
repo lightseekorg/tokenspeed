@@ -49,12 +49,9 @@ if current_platform().is_nvidia:
     )
 
 
-def _resolve_backend_name(name: str | None) -> str:
+def resolve_sampling_backend_name(name: str | None) -> str:
+    """Resolve an optional sampling backend name using the default."""
     return DEFAULT_SAMPLING_BACKEND if name is None else name
-
-
-def _is_sampling_backend_available(backend_name: str) -> bool:
-    return backend_name in _BACKEND_REGISTRY
 
 
 def validate_sampling_backend_name(name: str | None) -> None:
@@ -77,7 +74,7 @@ def get_sampling_backend_class(server_args: ServerArgs) -> type[SamplingBackend]
 
 def resolve_sampling_backend_class(name: str | None) -> type[SamplingBackend]:
     """Resolve a registered backend name, using the platform default for None."""
-    name = _resolve_backend_name(name)
+    name = resolve_sampling_backend_name(name)
     if name not in _BACKEND_REGISTRY:
         raise ValueError(
             f"Unknown sampling backend: {name!r}. Available: {list(_BACKEND_REGISTRY)}"

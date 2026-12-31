@@ -67,6 +67,7 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
     _USES_HOST_COINS = False
     _SUPPORTS_DP_VERIFY = False
     supports_packed_verify = True
+    validates_local_drafts = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     top_k_exclusive_max = None
     # The proposal draw floors q * 2**31 to integer mass.
@@ -81,6 +82,7 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             torch.device(config.device),
             config.vocab_size,
             config.max_draft_tokens_per_req,
+            max_rows=config.max_bs * config.max_draft_tokens_per_req,
         )
         super().__init__(config)
         self._min_p_gap_pool = torch.full_like(self._min_p_pool, math.inf)
@@ -138,9 +140,14 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         """Check the wire payload once, before it reaches device verification."""
         # Summing before flooring upper-bounds the quantized mass. Both
         # prefix totals must fit uint32 and their product must fit int64.
-        return (
-            all(0 <= token < rows.shape[1] for token in ids)
-            and rows.min() >= 0
+        if rows.ndim != 2 or len(ids) != len(rows) + 1 or rows.shape[1] == 0:
+            return False
+        if not all(0 <= token < rows.shape[1] for token in ids):
+            return False
+        if len(rows) == 0:
+            return True
+        return bool(
+            rows.min() >= 0
             and rows.max() <= 1
             and (
                 rows[np.arange(len(rows)), ids[1:]]
@@ -348,6 +355,8 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
         tokens.copy_(ids if output_rows is None else ids.index_select(0, output_rows))
         if accepted is None:
             lengths.fill_(1)
+            if output_rows is not None:
+                lengths.masked_fill_(widths == 0, 0)
             self.maybe_broadcast(tokens)
         else:
             passed = accepted & verify
@@ -355,9 +364,9 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
                 passed = passed.index_select(0, output_rows)
             first_failure = torch.where(passed.view(bs, width), width, columns)
             lengths.copy_(first_failure.amin(1) + 1)
+            if output_rows is not None:
+                lengths.masked_fill_(widths == 0, 0)
             self.broadcast_verify_outputs()
-        if output_rows is not None:
-            lengths.masked_fill_(widths == 0, 0)
         emitted = columns < lengths[:, None]
         if output_rows is not None:
             tokens.masked_fill_(~emitted.flatten(), 0)
@@ -405,10 +414,6 @@ class _DeepInferProposals:
             raise ValueError(
                 "DeepInfer requires a dense full-vocabulary proposal table"
             )
-        # Opt into the host's dense handoff checks on every local decode,
-        # even without an explicit anchor. Only an untouched first slot may
-        # bootstrap without proposals. The drafter still proposes on Prefill.
-        states.context_only_prefill = True
         self._vocab_map = None
         self._inverse_map = None
         if vocab_map is not None:

@@ -967,8 +967,8 @@ class InputBuffers:
                 force_single
             )
         if ids is not None:
+            ids = torch.where(ids != -1, ids, window[slots, 0])
             if force_single is not None:
-                ids = torch.where(ids != -1, ids, window[slots, 0])
                 # A bootstrap without candidates still feeds a full target window.
                 # Fill the tail with valid IDs and consume only one target token.
                 if window.shape[1] > 1:

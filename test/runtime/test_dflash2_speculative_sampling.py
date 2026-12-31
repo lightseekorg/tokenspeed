@@ -1074,6 +1074,7 @@ def test_proposal_width_under_a_sharded_target(algorithm, prefill, columns):
     executor._samples_from_vocab_shard = True
     executor.sampling_backend = SimpleNamespace(
         validate_remote_draft=None,
+        validates_local_drafts=False,
         verifies_vocab_shard_draft_probs=lambda: True,
         supports_vocab_shard=lambda *args: True,
     )

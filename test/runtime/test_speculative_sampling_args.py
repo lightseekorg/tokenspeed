@@ -245,7 +245,6 @@ def test_default_rejects_synthetic_acceptance(algorithm):
     [
         {},
         {"world_size": 4, "data_parallel_size": 4, "ep_size": 4},
-        {"world_size": 2, "dp_sampling": True},
     ],
 )
 def test_sampled_verification_supports_dp_and_pd_roles(role, method, topology):

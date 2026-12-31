@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Philox and the two-level DeepInfer integer coupling. See licenses/DeepInfer.txt."""
+"""Philox and the two-level DeepInfer integer coupling. See thirdparty/deepinfer/LICENSE and NOTICE."""
 
 import cutlass
 import cutlass.cute as cute

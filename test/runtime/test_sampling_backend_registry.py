@@ -61,8 +61,50 @@ def test_resolve_sampling_defaults_and_explicit_choices(name):
 def test_retired_batch_stream_is_rejected(backend):
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    with pytest.raises(ValueError, match="--sampling-stream.*per-request"):
+    with pytest.raises(
+        ValueError, match="--sampling-stream batch was removed.*per-request"
+    ):
         ServerArgs(model="unused", sampling_backend=backend, sampling_stream="batch")
+
+
+@pytest.mark.parametrize("backend", [None, "deepinfer", "greedy", "sonic", "triton"])
+def test_dp_sampling_rejects_builtin_backends(backend):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match="--dp-sampling is not supported"):
+        ServerArgs(
+            model="unused",
+            world_size=2,
+            sampling_backend=backend,
+            dp_sampling=True,
+        )
+
+
+@pytest.mark.parametrize("supports_dp", [False, True])
+def test_dp_sampling_honors_plugin_backend_capability(monkeypatch, supports_dp):
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    class _PluginBackend(SamplingBackend):
+        _SUPPORTS_DP_VERIFY = supports_dp
+
+    monkeypatch.setitem(registry._BACKEND_REGISTRY, "test_dp_plugin", _PluginBackend)
+    if supports_dp:
+        args = ServerArgs(
+            model="unused",
+            world_size=2,
+            sampling_backend="test_dp_plugin",
+            dp_sampling=True,
+        )
+        assert args.dp_sampling
+    else:
+        with pytest.raises(ValueError, match="--dp-sampling is not supported"):
+            ServerArgs(
+                model="unused",
+                world_size=2,
+                sampling_backend="test_dp_plugin",
+                dp_sampling=True,
+            )
 
 
 if __name__ == "__main__":

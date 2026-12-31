@@ -100,6 +100,7 @@ from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     uses_sampled_dspark_proposals,
 )
 from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_name
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -370,7 +371,10 @@ class DeepseekV41DSpark(BaseDrafter):
                     verify_width=self.spec_num_tokens,
                     min_gain=(
                         0.0
-                        if global_server_args_dict["sampling_backend"] == "deepinfer"
+                        if resolve_sampling_backend_name(
+                            global_server_args_dict["sampling_backend"]
+                        )
+                        == "deepinfer"
                         else 0.02
                     ),
                     reserve_padding_anchors=True,
@@ -522,8 +526,6 @@ class DeepseekV41DSpark(BaseDrafter):
                     "Sampled DSpark requires a replicated Markov projection"
                 )
         if isinstance(sampling_backend, DeepInferSamplingBackend):
-            # Validate every local publication as well as explicit P/D arrivals.
-            self.runtime_states.validate_local_drafts = True
             self._sampled_workspace = sampling_backend
             return
         # Packing changes the target layout only. The Markov walk always
@@ -1291,7 +1293,11 @@ class DeepseekV41DSpark(BaseDrafter):
         # The selected budget uses delayed feedback. Allocate that budget
         # with the confidence of the drafts being verified this round.
         use_latest = (
-            has_padding or global_server_args_dict["sampling_backend"] == "deepinfer"
+            has_padding
+            or resolve_sampling_backend_name(
+                global_server_args_dict["sampling_backend"]
+            )
+            == "deepinfer"
         )
         for capacity in self.decode_graph_query_capacities(graph_bs):
             if capacity == graph_bs * self.spec_num_tokens:
@@ -1477,7 +1483,10 @@ class DeepseekV41DSpark(BaseDrafter):
                     "verify_width": self.spec_num_tokens,
                     "verify_allocation": (
                         "current-confidence-zero-min-gain"
-                        if global_server_args_dict["sampling_backend"] == "deepinfer"
+                        if resolve_sampling_backend_name(
+                            global_server_args_dict["sampling_backend"]
+                        )
+                        == "deepinfer"
                         else "native"
                     ),
                     "calibration": {

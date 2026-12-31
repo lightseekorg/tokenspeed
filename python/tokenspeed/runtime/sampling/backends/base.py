@@ -646,6 +646,9 @@ class SamplingBackend(ABC):
 
     # Optional whole-row checks for the dense P/D payload before the H2D copy.
     validate_remote_draft: Callable[[list[int], np.ndarray], bool] | None = None
+    # Whether local decode handoffs verify recorded dense proposals on every
+    # round, even without an explicit anchor.
+    validates_local_drafts: bool = False
 
     # Context-only drafters may use a local verifier that owns its own q pool.
     # A provider returns the FP32 mass for each ID in [batch, steps].

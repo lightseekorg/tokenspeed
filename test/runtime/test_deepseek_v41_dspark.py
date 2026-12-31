@@ -1580,6 +1580,7 @@ class TestDSparkBaseLogits:
     ):
         """Verify CUDA base logits dtype and in-place head visibility."""
         monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+        monkeypatch.setitem(global_server_args_dict, "sampling_backend", "greedy")
         model = object.__new__(DeepseekV41DSparkModel)
         hidden = torch.tensor([[1.0, -2.0]], dtype=torch.bfloat16, device="cuda")
         head = torch.tensor(
@@ -1621,6 +1622,7 @@ class TestDSparkBaseLogits:
         """Verify BF16 auto and FP32 bitwise accuracy on TP4 vocab shards."""
         # V4.1 Flash: 5120 hidden, a 129280 / 4 vocabulary shard, block 5.
         monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+        monkeypatch.setitem(global_server_args_dict, "sampling_backend", "greedy")
         model = object.__new__(DeepseekV41DSparkModel)
         generator = torch.Generator(device="cuda").manual_seed(batch)
         expected_dtype = (
