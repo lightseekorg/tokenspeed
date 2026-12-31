@@ -437,10 +437,16 @@ packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
 same byte contract and padding rules.
 
 The QSA indexer keeps raw keys in BF16. Compressed keys default to BF16
-independently of the KV format. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1`,
-target and draft each store a single E4M3 index after normalization and RoPE.
-This experimental FlatKV option can change block selection and excludes
-bitwise numerics and monokernel decode.
+independently of the KV format. Two mutually exclusive experimental FlatKV options
+store a single E4M3 index after normalization and RoPE.
+
+* `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1` applies to both target and draft.
+* `TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX=1` applies only to the target.
+  The draft index stays in BF16.
+  Without a draft, both options give the same layout.
+
+Both options can change block selection. They require BF16 projections on
+NVIDIA SM90+ and are incompatible with bitwise numerics and monokernel decode.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 
