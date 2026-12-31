@@ -402,7 +402,10 @@ def _receive_too_early(mb, wbuf, XQ, lds, R: gl.constexpr, H: gl.constexpr, EARL
     word before it loads the row through the caches, and it counts the CTAs that
     come here before that word of the last row."""
     if schedule.has_stage(mb.plan, "o"):
-        last = XQ + R * ffn_input.row_words(H) - 1
+        WORDS: gl.constexpr = (
+            H // ffn_input.PIECE * (ffn_input.CODE_WORDS + ffn_input.EXPONENT_WORDS)
+        )
+        last = XQ + (R - 1) * ffn_input.row_words(H) + WORDS - 1
         early = gl.load(wbuf + last) == 0
         gl.atomic_add(wbuf - 1, early.to(gl.int64), sem="relaxed", scope="gpu")
         _receive(mb, wbuf, XQ, lds, R, H, False)
