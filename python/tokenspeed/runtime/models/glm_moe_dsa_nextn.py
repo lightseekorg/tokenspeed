@@ -276,7 +276,12 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
 
     def warmup_prefill_boundaries(self, num_tokens: int) -> None:
         """Warm the all-reduce between a prompt's projection and its layer."""
-        warm_nextn_projection(self.model.eh_proj, self.model.zero_residual, num_tokens)
+        warm_nextn_projection(
+            self.model.eh_proj,
+            self.model.zero_residual,
+            self.model.decoder.comm_manager,
+            num_tokens,
+        )
 
     def get_hot_token_id(self) -> None:
         return None

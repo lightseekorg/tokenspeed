@@ -173,7 +173,9 @@ def _worker(rank, rendezvous, kind, world):
         backend = AutoBackend()
         backend.configure(use_pynccl=False)
         set_global_backend(backend)
-        assert prepare_all_reduce_runtime([group], torch.bfloat16, backend=None)
+        # Only AMD reductions need preparation.
+        prepared = prepare_all_reduce_runtime([group], torch.bfloat16, backend=None)
+        assert prepared == current_platform().is_amd
 
         mapping = Mapping(rank=rank, world_size=world)
         global_server_args_dict.update(
@@ -221,12 +223,16 @@ def _worker(rank, rendezvous, kind, world):
             dist.all_gather(gathered, got)
             assert all(torch.equal(g, got) for g in gathered), what
 
-        draft.warmup_prefill_boundaries(8 * FUSED_ROWS)
         # Without the fused all-reduce + norm, and with it: the decoder's
-        # opening norm then completes the sum (its residual is zero).
-        for fusion in (False, True):
+        # opening norm then completes the sum (its residual is zero). Without it
+        # a chunk that the norm could take needs an all-reduce of its own.
+        for fusion, chunk, most in (
+            (False, FUSED_ROWS, FUSED_ROWS),
+            (True, 8 * FUSED_ROWS, FUSED_ROWS + 1),
+        ):
             global_server_args_dict["enable_allreduce_fusion"] = fusion
-            for rows in (1, 6, 16, FUSED_ROWS + 1):
+            draft.warmup_prefill_boundaries(chunk)
+            for rows in (1, 6, 16, most):
                 ids = torch.randint(0, vocab, (rows,), generator=generator).to(device)
                 captured = 4 * torch.randn(rows, hidden_size, generator=generator)
                 captured = captured.bfloat16().to(device)

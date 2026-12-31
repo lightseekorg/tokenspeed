@@ -144,23 +144,28 @@ def _project_and_reduce(
 
 
 def warm_nextn_projection(
-    eh_proj: RowParallelLinear, zero_residual: torch.Tensor | None, num_tokens: int
+    eh_proj: RowParallelLinear,
+    zero_residual: torch.Tensor | None,
+    comm_manager: CommManager,
+    num_tokens: int,
 ) -> None:
     """Compile the all-reduces of a prompt's projected rows during startup.
 
     The rows of a decode round go into the opening norm, so its warm-up runs no
     all-reduce of the projection. A prompt with more rows than the norm takes
     needs one, whose kernel depends on the payload: the row counts double from
-    there to a whole prefill chunk.
+    there to a whole prefill chunk, or from one row where the norm takes none.
 
     Args:
         eh_proj: The draft's projection, as in ``project_nextn_input``.
         zero_residual: ``nextn_zero_residual`` of the draft.
+        comm_manager: The decoder layer's, as in ``project_nextn_input``.
         num_tokens: Rows of the largest prefill chunk.
     """
     if eh_proj.tp_size == 1:
         return
-    rows = 1 if zero_residual is None else zero_residual.shape[0] + 1
+    fuses = zero_residual is not None and comm_manager.should_fuse_input(1, ctx=None)
+    rows = zero_residual.shape[0] + 1 if fuses else 1
     while rows <= num_tokens:
         _project_and_reduce(
             eh_proj, eh_proj.weight.new_zeros((rows, eh_proj.input_size_per_partition))
@@ -605,7 +610,12 @@ class DeepseekV3ForCausalLMNextN(DeepseekNextNWeights, DeepseekV3ForCausalLM):
 
     def warmup_prefill_boundaries(self, num_tokens: int) -> None:
         """Warm the all-reduce between a prompt's projection and its layer."""
-        warm_nextn_projection(self.model.eh_proj, self.model.zero_residual, num_tokens)
+        warm_nextn_projection(
+            self.model.eh_proj,
+            self.model.zero_residual,
+            self.model.decoder.comm_manager,
+            num_tokens,
+        )
 
     def get_hot_token_id(self):
         # MTP drafts every vocab token; the hot-token-id mechanism is an
