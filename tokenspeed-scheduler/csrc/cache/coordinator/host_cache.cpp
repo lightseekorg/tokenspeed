@@ -481,7 +481,7 @@ HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::
                 if (enforce_closure) {
                     std::pmr::monotonic_buffer_resource min_scratch;
                     TierEvictionPlanner::MinimizeWithPrefixClosure(groups, host_pool, shadow, all_victims, final_demand,
-                                                                   /*seeded_closed_nodes=*/nullptr, &min_scratch);
+                                                                   /*seeded_locations=*/{}, &min_scratch);
                     return;
                 }
                 for (auto it = all_victims.rbegin(); it != all_victims.rend(); ++it) {
