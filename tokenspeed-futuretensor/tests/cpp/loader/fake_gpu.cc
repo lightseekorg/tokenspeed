@@ -70,6 +70,8 @@ namespace cuda {
 
 Result<> Init() { return OkStatus(); }
 
+bool IsNpu() { return false; }
+
 const Api& GetApi() {
   static const Api api{
       .mem_alloc = Allocate,

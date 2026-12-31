@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "futuretensor/base/assert.h"
+#include "futuretensor/gpu/ascend.h"
 #include "futuretensor/gpu/dynamic_library.h"
 
 namespace futuretensor::cuda {
@@ -17,6 +18,7 @@ namespace {
 struct Binding {
   StatusOr<Api> api;
   bool hip{false};
+  bool npu{false};
 };
 
 Result<> BindSymbol(const dl::DynamicLibrary& library, auto*& function, const char* prefix, const char* suffix) {
@@ -56,7 +58,12 @@ Result<Binding> Bind() {
     co_await BindSymbols(library, prefix, api);
     co_return Binding{.api = std::move(api), .hip = hip};
   }
-  co_return Unavailable("CUDA or HIP runtime is not loaded");
+  // An NPU runs the same loader through wrappers around AscendCL, which names its calls differently.
+  if (const dl::DynamicLibrary library = dl::DynamicLibrary::FindLoaded("ascendcl")) {
+    Api api = co_await ascend::Bind(library);
+    co_return Binding{.api = std::move(api), .npu = true};
+  }
+  co_return Unavailable("CUDA, HIP or AscendCL runtime is not loaded");
 }
 
 const Binding& GetBinding() {
@@ -84,6 +91,12 @@ bool IsHip() {
   const Binding& binding = GetBinding();
   Assert(binding.api.ok(), "GPU runtime is not bound");
   return binding.hip;
+}
+
+bool IsNpu() {
+  const Binding& binding = GetBinding();
+  Assert(binding.api.ok(), "GPU runtime is not bound");
+  return binding.npu;
 }
 
 Result<> Check(Error error, const char* call, std::source_location location) {
