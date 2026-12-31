@@ -319,5 +319,55 @@ def test_measure_run_round_pass_serves_at_exec_mode_0() -> None:
     assert measure_run.round_batch_sizes(args, ladder) == [1, 4, ladder[-1]]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_measure_run_fit_pass_fits_every_part_of_the_newest_config(tmp_path) -> None:
+    """``--pass fit`` fits the round sample files of every part of a split
+    run (``--round-batch-sizes``) together, those of the newest file's
+    config, replacing ``cost/round_costs.json``; a refused fit exits naming
+    the batch sizes to measure again and leaves the file as it was."""
+    from runtime.test_eagle_harness_round_costs import (
+        _CONFIG,
+        _f,
+        _file,
+        _records,
+        _slow,
+    )
+
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
+        ROUND_SAMPLES_DIR,
+        ROUND_SAMPLES_PREFIX,
+        load_round_costs,
+    )
+
+    sample_dir = tmp_path / ROUND_SAMPLES_DIR
+    cost_dir = str(tmp_path / "cost")
+
+    def write(name: str, records: list[dict]) -> None:
+        path = sample_dir / f"{ROUND_SAMPLES_PREFIX}{name}.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    with pytest.raises(SystemExit, match="no round samples"):
+        measure_run.fit_rounds(str(tmp_path))
+    sample_dir.mkdir(parents=True)
+    # An older file of another config, then the parts of one sweep.
+    other = {**_CONFIG, "window": 32}
+    write("old", [{**r, "config": other} if r["t"] == "h" else r for r in _file(0.5)])
+    for i, keys in enumerate(((8, 16), (24, 32), (40, 48))):
+        write(f"part{i}", _file(1.0 + i, *(_records(key) for key in keys)))
+    path = measure_run.fit_rounds(str(tmp_path))
+    costs = load_round_costs(cost_dir, _CONFIG)
+    for key in (8, 16, 24, 32, 40, 48):
+        assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
+    with open(path) as f:
+        fitted = f.read()
+    # Batches 16 and 24 measured again, both disturbed.
+    write("again", _file(4.0, _slow(16), _slow(24)))
+    with pytest.raises(SystemExit, match=r"measure batch sizes \[.*16, 24.*\] again"):
+        measure_run.fit_rounds(str(tmp_path))
+    with open(path) as f:
+        assert f.read() == fitted
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

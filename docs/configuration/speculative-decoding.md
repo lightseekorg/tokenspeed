@@ -188,8 +188,10 @@ The round pass times every verify cap per decode graph batch size and
 prompt length (`--round-contexts`) and fits `RUN/cost/round_costs.json`: a
 round of verify width `w` drafting `D` depths at mean context `ctx` takes
 `F_w(ctx) + D * dep(ctx)`. Measure it per (target, draft, GPU, draft shape,
-compute intensity, capture size); `--round-batch-sizes` splits a run across
-GPUs, whose round passes each add their batch sizes to the file. Before each
+compute intensity, capture size). `--round-batch-sizes` splits a run across
+GPUs: each part writes its round samples only, and `--pass fit` then fits
+every part's into the file, refusing where more than one batch size's rounds
+were disturbed (it names the batch sizes to measure again). Before each
 decode graph's round the host picks the cap `C` maximizing
 
 ```text

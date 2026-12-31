@@ -41,10 +41,11 @@ graphs, attention and sampling backends) with
 ``TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep``, which runs every verify cap in
 turn and times each decode graph's round on the GPU: for each batch size
 (every decode graph's) and prompt length, that many requests of fresh
-tokens. The rounds' fit
-(:func:`round_costs.fit_round_costs`) goes to ``cost/round_costs.json``,
-which the online verify width (``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online``)
-prices each cap with.
+tokens. The fit (:func:`fit_rounds`: every round sample file in the run
+directory of one config) replaces ``cost/round_costs.json``, which the
+online verify width (``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online``) prices
+each cap with. A round pass of ``--round-batch-sizes`` (a run split across
+GPUs) writes its samples only: ``--pass fit`` fits them once every part ran.
 
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
@@ -96,7 +97,6 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
     ROUND_SAMPLES_DIR,
     ROUND_SAMPLES_PREFIX,
     fit_round_costs,
-    load_round_costs,
     read_round_samples,
     round_samples,
     write_round_costs,
@@ -486,11 +486,10 @@ def round_batch_sizes(args: argparse.Namespace, ladder: list[int]) -> list[int]:
     return sorted(bs for bs in sizes if args.start_bs <= bs <= args.max_bs)
 
 
-def _run_samples(sample_dir: str, sweep: str) -> list[str]:
-    """The round sample files of the engine that ran sweep ``sweep``
-    (``TOKENSPEED_EAGLE_HARNESS_SWEEP_ID``): round passes splitting a run
-    across GPUs (``--round-batch-sizes``) share its sample directory."""
-    paths = []
+def _sample_files(sample_dir: str) -> list[tuple[str, dict]]:
+    """The round sample files in ``sample_dir`` and their headers (each
+    file's first line, see :class:`round_costs.RoundTimer`), oldest first."""
+    files = []
     names = sorted(os.listdir(sample_dir)) if os.path.isdir(sample_dir) else []
     for name in names:
         if not (name.startswith(ROUND_SAMPLES_PREFIX) and name.endswith(".jsonl")):
@@ -499,18 +498,60 @@ def _run_samples(sample_dir: str, sweep: str) -> list[str]:
         with open(path) as f:
             line = f.readline()
         header = json.loads(line) if line.strip() else {}
-        if header.get("t") == "h" and header.get("sweep") == sweep:
-            paths.append(path)
-    return paths
+        if header.get("t") == "h":
+            files.append((path, header))
+    return sorted(files, key=lambda file: file[1]["time"])
 
 
-def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
+def fit_rounds(run_dir: str) -> str:
+    """Fit the round sample files in ``run_dir`` of the newest one's config
+    (every round pass's of it: :func:`round_costs.fit_round_costs`) into
+    ``cost/round_costs.json``, replacing it; returns its path. Exits, leaving
+    any earlier file, when no samples are there, the fit refuses (naming the
+    batch sizes to measure again) or no decode graph's rounds price."""
+    sample_dir = os.path.join(run_dir, ROUND_SAMPLES_DIR)
+    files = _sample_files(sample_dir)
+    if not files:
+        raise SystemExit(f"round fit: no round samples in {sample_dir}")
+    config = files[-1][1].get("config")
+    paths = [path for path, header in files if header.get("config") == config]
+    if len(paths) < len(files):
+        print(
+            f"[measure] rounds: fitting the {len(paths)} sample files of the "
+            f"newest one's config, not the {len(files) - len(paths)} of others",
+            flush=True,
+        )
+    records = read_round_samples(paths)
+    try:
+        fitted = fit_round_costs(records)
+    except ValueError as e:
+        raise SystemExit(
+            f"round fit: {e} (--pass round --round-batch-sizes, then --pass "
+            "fit); the round costs are unchanged"
+        ) from None
+    if not fitted["graph"]:
+        timed = sum(r.get("t") == "r" for r in records)
+        raise SystemExit(
+            f"round fit: no decode graph priced: of {timed} timed rounds "
+            f"{len(round_samples(records))} were undisturbed decode graph rounds "
+            "at their padded batch with a short host gap, too few per graph and "
+            "width (round_costs.fit_round_costs); the round costs are unchanged"
+        )
+    path = write_round_costs(os.path.join(run_dir, "cost"), fitted)
+    keys = sorted(int(k) for k in fitted["graph"])
+    print(
+        f"[measure] rounds: wrote {path} from {len(paths)} sample files, "
+        f"graph batches {keys}",
+        flush=True,
+    )
+    return path
+
+
+def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> list[str]:
     """The round pass (see the module): serve each batch size at each prompt
-    length on a sweeping exec-mode-0 engine, then fit this run's rounds into
-    ``cost/round_costs.json`` and name the lines in it serving passes over
-    (off their neighbours'); returns its path. Exits, leaving any earlier
-    file, when the engine could not sweep or no decode graph's rounds price.
-    """
+    length on a sweeping exec-mode-0 engine, which writes the rounds'
+    samples; returns its sample files. Exits when the engine could not
+    sweep."""
     from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
@@ -584,34 +625,14 @@ def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> str:
             )
     finally:
         engine.shutdown()
-    paths = _run_samples(sample_dir, sweep)
+    # Round passes splitting a run across GPUs share its sample directory.
+    paths = [p for p, h in _sample_files(sample_dir) if h.get("sweep") == sweep]
     if not paths:
         raise SystemExit(
             f"--pass round: the engine wrote no round samples to {sample_dir}; "
             "see its TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep warning"
         )
-    records = read_round_samples(paths)
-    fitted = fit_round_costs(records)
-    if not fitted["graph"]:
-        timed = sum(r.get("t") == "r" for r in records)
-        raise SystemExit(
-            f"--pass round: no decode graph priced: of {timed} timed rounds "
-            f"{len(round_samples(records))} were undisturbed decode graph rounds "
-            "at their padded batch with a short host gap, too few per graph and "
-            "width (round_costs.fit_round_costs); the round costs are unchanged"
-        )
-    path = write_round_costs(os.path.join(args.run_dir, "cost"), fitted)
-    keys = sorted(int(k) for k in fitted["graph"])
-    print(f"[measure] rounds: wrote {path}, graph batches {keys}", flush=True)
-    passed = load_round_costs(os.path.dirname(path), fitted["config"]).passed_over
-    if passed:
-        print(
-            "[measure] rounds: serving reads, in place of these lines off their "
-            "neighbours', the batch's previous line or between its neighbours: "
-            + "; ".join(f"batch {k} {', '.join(t)}" for k, t in sorted(passed.items())),
-            flush=True,
-        )
-    return path
+    return paths
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -669,10 +690,12 @@ def main(argv: list[str] | None = None) -> None:
         "--pass",
         dest="passes",
         default="model",
-        choices=["all", "model", "round"],
+        choices=["all", "model", "round", "fit"],
         help="model (the default): the cost data (cost/bs_<n>); round: the "
         "round costs (cost/round_costs.json, on that cost data), which only "
-        "TOKENSPEED_EAGLE_HARNESS_W_POLICY=online reads; all: both",
+        "TOKENSPEED_EAGLE_HARNESS_W_POLICY=online reads; all: both; fit: the "
+        "round costs from the round samples of every --round-batch-sizes "
+        "part, once all ran",
     )
     parser.add_argument(
         "--sampling-backend",
@@ -691,7 +714,8 @@ def main(argv: list[str] | None = None) -> None:
         "--round-batch-sizes",
         default="",
         help="the round pass's batch sizes, comma-separated (default: every "
-        "decode graph's)",
+        "decode graph's): a part of a run split across GPUs, which writes its "
+        "round samples only (--pass fit fits every part's)",
     )
     parser.add_argument(
         "--round-contexts",
@@ -722,6 +746,9 @@ def main(argv: list[str] | None = None) -> None:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    if args.passes == "fit":
+        fit_rounds(args.run_dir)
+        return
 
     from tokenspeed.runtime.configs.model_config import get_hf_text_config
     from tokenspeed.runtime.utils.hf_transformers_utils import (
@@ -737,7 +764,15 @@ def main(argv: list[str] | None = None) -> None:
     if args.passes in ("all", "model"):
         measure_models(args, input_ids, target_cfg, draft_cfg)
     if args.passes in ("all", "round"):
-        measure_rounds(args, input_ids)
+        paths = measure_rounds(args, input_ids)
+        if args.round_batch_sizes:
+            print(
+                f"[measure] rounds: wrote {len(paths)} round sample files; "
+                "--pass fit fits them once every --round-batch-sizes part ran",
+                flush=True,
+            )
+        else:
+            fit_rounds(args.run_dir)
 
 
 def measure_models(args, input_ids, target_cfg, draft_cfg) -> None:
