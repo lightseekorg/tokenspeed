@@ -29,6 +29,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.platform import current_platform
 
 
 def _worker():
@@ -142,6 +143,9 @@ def _worker():
     dist.destroy_process_group()
 
 
+@pytest.mark.skipif(
+    not current_platform().is_nvidia, reason="the Lamport shard exchange is NVIDIA's"
+)
 def test_head_tp_graph_survives_weight_discard():
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA GPUs")
