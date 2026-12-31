@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <cstdint>
 #include <span>
@@ -42,34 +42,34 @@ CacheKey RealKey(const std::vector<std::int32_t>& tokens, std::uint32_t group_id
     return CacheKey{.group_id = group_id, .content_hash = ContentHash{std::move(hashes.front())}};
 }
 
-TEST(FullAttnManagerTest, ConstructsWithBlockGranularity) {
+TEST_CASE("FullAttnManagerTest.ConstructsWithBlockGranularity") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(/*block_granularity=*/4);
     BlockTable table;
-    EXPECT_EQ(table.NumBlocks(), 0);
-    EXPECT_EQ(table.AvailableTokens(), 0);
-    EXPECT_TRUE(table.Blocks().empty());
+    CHECK(table.NumBlocks() == 0);
+    CHECK(table.AvailableTokens() == 0);
+    CHECK(table.Blocks().empty());
 }
 
-TEST(FullAttnManagerTest, MatchEmptyListReturnsNoHit) {
+TEST_CASE("FullAttnManagerTest.MatchEmptyListReturnsNoHit") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     std::vector<CacheKey> empty_hashes;
     PrefixMatch m = mgr.Match(pool, empty_hashes, 0, static_cast<std::int32_t>(empty_hashes.size()));
-    EXPECT_EQ(m.NumHitBlocks(), 0);
-    EXPECT_TRUE(m.blocks.empty());
+    CHECK(m.NumHitBlocks() == 0);
+    CHECK(m.blocks.empty());
 }
 
-TEST(FullAttnManagerTest, MatchAllMissReturnsNoHitAndDoesNotChangeRefs) {
+TEST_CASE("FullAttnManagerTest.MatchAllMissReturnsNoHitAndDoesNotChangeRefs") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     std::vector<CacheKey> hashes = {RealKey({1, 2, 3, 4}, 0), RealKey({5, 6, 7, 8}, 0)};
     PrefixMatch m = mgr.Match(pool, hashes, 0, static_cast<std::int32_t>(hashes.size()));
-    EXPECT_EQ(m.NumHitBlocks(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 8);  // nothing claimed
+    CHECK(m.NumHitBlocks() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 8);  // nothing claimed
 }
 
-TEST(FullAttnManagerTest, ProbeAcceptsTypedCacheKeys) {
+TEST_CASE("FullAttnManagerTest.ProbeAcceptsTypedCacheKeys") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const std::vector<CacheKey> keys{
@@ -77,10 +77,10 @@ TEST(FullAttnManagerTest, ProbeAcceptsTypedCacheKeys) {
     };
 
     const GroupPrefixProbe probe = mgr.Probe(pool, keys, /*begin_block=*/0, /*end_block=*/1);
-    EXPECT_TRUE(probe.hits.empty());
+    CHECK(probe.hits.empty());
 }
 
-TEST(FullAttnManagerTest, MatchStopsAtFirstMiss) {
+TEST_CASE("FullAttnManagerTest.MatchStopsAtFirstMiss") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
@@ -98,31 +98,31 @@ TEST(FullAttnManagerTest, MatchStopsAtFirstMiss) {
 
     std::vector<CacheKey> keys{k0, k1, k2};
     PrefixMatch m = mgr.Match(pool, keys, 0, 3);
-    EXPECT_EQ(m.NumHitBlocks(), 2);
-    ASSERT_EQ(m.blocks.size(), 2u);
-    EXPECT_EQ(m.blocks[0]->Location().lcm_block_id, a_id);
-    EXPECT_EQ(m.blocks[1]->Location().lcm_block_id, b_id);
+    CHECK(m.NumHitBlocks() == 2);
+    REQUIRE(m.blocks.size() == 2u);
+    CHECK(m.blocks[0]->Location().lcm_block_id == a_id);
+    CHECK(m.blocks[1]->Location().lcm_block_id == b_id);
 }
 
-TEST(FullAttnManagerTest, MatchPinsUntilResultDies) {
+TEST_CASE("FullAttnManagerTest.MatchPinsUntilResultDies") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
     CacheBlockRef a = pool.AcquireBlock(/*group_id=*/0);
     mgr.RegisterCachedBlock(pool, a, k0);
     a.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);
+    CHECK(pool.NumEmptyLcmBlocks() == 7);
 
     std::vector<CacheKey> keys{k0};
     PrefixMatch m = mgr.Match(pool, keys, 0, 1);
-    EXPECT_EQ(m.NumHitBlocks(), 1);
-    EXPECT_EQ(m.blocks.front().use_count(), 2);  // Manager cache owner + match
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);
+    CHECK(m.NumHitBlocks() == 1);
+    CHECK(m.blocks.front().use_count() == 2);  // Manager cache owner + match
+    CHECK(pool.NumEmptyLcmBlocks() == 7);
     m = {};
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);  // Manager cache owner retains the LCM block
+    CHECK(pool.NumEmptyLcmBlocks() == 7);  // Manager cache owner retains the LCM block
 }
 
-TEST(FullAttnManagerTest, ClaimHitBlocksClaimsAndAppends) {
+TEST_CASE("FullAttnManagerTest.ClaimHitBlocksClaimsAndAppends") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
@@ -130,108 +130,108 @@ TEST(FullAttnManagerTest, ClaimHitBlocksClaimsAndAppends) {
     const std::int32_t id = a->Location().lcm_block_id;
     mgr.RegisterCachedBlock(pool, a, k0);
     a.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);
+    CHECK(pool.NumEmptyLcmBlocks() == 7);
 
     std::vector<CacheKey> keys{k0};
     PrefixMatch m = mgr.Match(pool, keys, 0, 1);
     BlockTable table;
     mgr.ClaimHitBlocks(table, std::move(m));
 
-    EXPECT_EQ(table.NumBlocks(), 1);
-    EXPECT_EQ(table.Blocks()[0]->Location().lcm_block_id, id);
-    EXPECT_EQ(table.Blocks()[0].use_count(), 2);  // Manager cache owner + request
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);
-    EXPECT_EQ(table.AvailableTokens(), 0);  // hit pages are full
+    CHECK(table.NumBlocks() == 1);
+    CHECK(table.Blocks()[0]->Location().lcm_block_id == id);
+    CHECK(table.Blocks()[0].use_count() == 2);  // Manager cache owner + request
+    CHECK(pool.NumEmptyLcmBlocks() == 7);
+    CHECK(table.AvailableTokens() == 0);  // hit pages are full
 }
 
-TEST(FullAttnManagerTest, ClaimNoHitsIsNoOp) {
+TEST_CASE("FullAttnManagerTest.ClaimNoHitsIsNoOp") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
     PrefixMatch empty;
     mgr.ClaimHitBlocks(table, std::move(empty));
-    EXPECT_EQ(table.NumBlocks(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 8);
+    CHECK(table.NumBlocks() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 8);
 }
 
-TEST(FullAttnManagerTest, AcquireFillsTailBeforeAllocating) {
+TEST_CASE("FullAttnManagerTest.AcquireFillsTailBeforeAllocating") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 4));
-    EXPECT_EQ(table.NumBlocks(), 1);
-    EXPECT_EQ(table.AvailableTokens(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);
+    REQUIRE(mgr.Acquire(pool, table, 4));
+    CHECK(table.NumBlocks() == 1);
+    CHECK(table.AvailableTokens() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 7);
 }
 
-TEST(FullAttnManagerTest, AcquirePartialPageLeavesTailRoom) {
+TEST_CASE("FullAttnManagerTest.AcquirePartialPageLeavesTailRoom") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 3));
-    EXPECT_EQ(table.NumBlocks(), 1);
-    EXPECT_EQ(table.AvailableTokens(), 1);
+    REQUIRE(mgr.Acquire(pool, table, 3));
+    CHECK(table.NumBlocks() == 1);
+    CHECK(table.AvailableTokens() == 1);
 }
 
-TEST(FullAttnManagerTest, AcquireCanReserveFutureTokens) {
+TEST_CASE("FullAttnManagerTest.AcquireCanReserveFutureTokens") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, /*num_tokens=*/1, /*reserve_tokens=*/8));
-    EXPECT_EQ(table.NumBlocks(), 3);
-    EXPECT_EQ(table.AvailableTokens(), 11);
+    REQUIRE(mgr.Acquire(pool, table, /*num_tokens=*/1, /*reserve_tokens=*/8));
+    CHECK(table.NumBlocks() == 3);
+    CHECK(table.AvailableTokens() == 11);
 
     mgr.ConsumeReservedTokens(table, /*num_tokens=*/8);
-    EXPECT_EQ(table.AvailableTokens(), 3);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 5);
+    CHECK(table.AvailableTokens() == 3);
+    CHECK(pool.NumEmptyLcmBlocks() == 5);
 }
 
-TEST(FullAttnManagerTest, AcquireUsesTailRoomWithoutNewPage) {
+TEST_CASE("FullAttnManagerTest.AcquireUsesTailRoomWithoutNewPage") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 3));  // 1 page, tail_avail 1
-    ASSERT_TRUE(mgr.Acquire(pool, table, 1));  // fits in tail -> no new page
-    EXPECT_EQ(table.NumBlocks(), 1);
-    EXPECT_EQ(table.AvailableTokens(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 7);
+    REQUIRE(mgr.Acquire(pool, table, 3));  // 1 page, tail_avail 1
+    REQUIRE(mgr.Acquire(pool, table, 1));  // fits in tail -> no new page
+    CHECK(table.NumBlocks() == 1);
+    CHECK(table.AvailableTokens() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 7);
 }
 
-TEST(FullAttnManagerTest, AcquireSpillsAcrossMultiplePages) {
+TEST_CASE("FullAttnManagerTest.AcquireSpillsAcrossMultiplePages") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 2));  // 1 page, tail_avail 2
+    REQUIRE(mgr.Acquire(pool, table, 2));  // 1 page, tail_avail 2
     // 7 more tokens: 2 fill the tail, 5 remaining -> ceil(5/4) = 2 new pages.
-    ASSERT_TRUE(mgr.Acquire(pool, table, 7));
-    EXPECT_EQ(table.NumBlocks(), 3);
+    REQUIRE(mgr.Acquire(pool, table, 7));
+    CHECK(table.NumBlocks() == 3);
     // over = 7 - 2 = 5; used_in_tail = 5 % 4 = 1; tail_avail = 4 - 1 = 3.
-    EXPECT_EQ(table.AvailableTokens(), 3);
+    CHECK(table.AvailableTokens() == 3);
 }
 
-TEST(FullAttnManagerTest, SmallAppendsGrowBlockTableAmortized) {
+TEST_CASE("FullAttnManagerTest.SmallAppendsGrowBlockTableAmortized") {
     constexpr std::int32_t num_appends = 1024;
     constexpr std::int32_t pool_blocks = 2 * num_appends;
     BlockPool pool(pool_blocks, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 4));
+    REQUIRE(mgr.Acquire(pool, table, 4));
     CacheBlockRef first_block = table.Blocks().front();
     const std::int32_t first_page_id = mgr.BlockTablePageIds(table).front();
     std::uintptr_t data_address = reinterpret_cast<std::uintptr_t>(table.Blocks().data());
     std::int32_t relocations = 0;
 
     for (std::int32_t i = 1; i < num_appends; ++i) {
-        ASSERT_TRUE(mgr.Acquire(pool, table, 4));
-        EXPECT_EQ(table.NumBlocks(), i + 1);
-        EXPECT_EQ(table.AvailableTokens(), 0);
-        EXPECT_EQ(table.Blocks().front(), first_block);
+        REQUIRE(mgr.Acquire(pool, table, 4));
+        CHECK(table.NumBlocks() == i + 1);
+        CHECK(table.AvailableTokens() == 0);
+        CHECK(table.Blocks().front() == first_block);
         const std::uintptr_t new_data_address = reinterpret_cast<std::uintptr_t>(table.Blocks().data());
         if (new_data_address != data_address) {
             ++relocations;
@@ -239,135 +239,135 @@ TEST(FullAttnManagerTest, SmallAppendsGrowBlockTableAmortized) {
         }
     }
 
-    EXPECT_LE(relocations, 16);
+    CHECK(relocations <= 16);
     const std::vector<std::int32_t> page_ids = mgr.BlockTablePageIds(table);
-    ASSERT_EQ(page_ids.size(), static_cast<std::size_t>(num_appends));
-    EXPECT_EQ(page_ids.front(), first_page_id);
+    REQUIRE(page_ids.size() == static_cast<std::size_t>(num_appends));
+    CHECK(page_ids.front() == first_page_id);
     for (std::size_t i = 0; i < page_ids.size(); ++i) {
-        EXPECT_EQ(page_ids[i], table.Blocks()[i]->Location().lcm_block_id);
+        CHECK(page_ids[i] == table.Blocks()[i]->Location().lcm_block_id);
     }
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), pool_blocks - num_appends);
+    CHECK(pool.NumEmptyLcmBlocks() == pool_blocks - num_appends);
 
     first_block.reset();
     mgr.Free(table);
-    EXPECT_TRUE(table.Blocks().empty());
-    EXPECT_EQ(table.AvailableTokens(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), pool_blocks);
+    CHECK(table.Blocks().empty());
+    CHECK(table.AvailableTokens() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == pool_blocks);
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 4));
-    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(table.Blocks().data()), data_address);
-    EXPECT_EQ(table.NumBlocks(), 1);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), pool_blocks - 1);
+    REQUIRE(mgr.Acquire(pool, table, 4));
+    CHECK(reinterpret_cast<std::uintptr_t>(table.Blocks().data()) == data_address);
+    CHECK(table.NumBlocks() == 1);
+    CHECK(pool.NumEmptyLcmBlocks() == pool_blocks - 1);
     mgr.Free(table);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), pool_blocks);
+    CHECK(pool.NumEmptyLcmBlocks() == pool_blocks);
 }
 
-TEST(FullAttnManagerTest, AcquireZeroTokensIsNoOp) {
+TEST_CASE("FullAttnManagerTest.AcquireZeroTokensIsNoOp") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 0));
-    EXPECT_EQ(table.NumBlocks(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 8);
+    REQUIRE(mgr.Acquire(pool, table, 0));
+    CHECK(table.NumBlocks() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 8);
 }
 
-TEST(FullAttnManagerTest, AcquireAllOrNothingOnShortage) {
+TEST_CASE("FullAttnManagerTest.AcquireAllOrNothingOnShortage") {
     BlockPool pool(2, {1});
     FullAttnManager mgr(4);
     BlockTable table;
 
     // Need ceil(12/4) = 3 pages but only 2 free -> must fail and roll back.
-    EXPECT_FALSE(mgr.Acquire(pool, table, 12));
-    EXPECT_EQ(table.NumBlocks(), 0);
-    EXPECT_EQ(table.AvailableTokens(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);  // nothing consumed
+    CHECK_FALSE(mgr.Acquire(pool, table, 12));
+    CHECK(table.NumBlocks() == 0);
+    CHECK(table.AvailableTokens() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 2);  // nothing consumed
 }
 
-TEST(FullAttnManagerTest, CacheFullBlocksMakesPagesPrefixHittable) {
+TEST_CASE("FullAttnManagerTest.CacheFullBlocksMakesPagesPrefixHittable") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
     const CacheKey k1 = RealKey({5, 6, 7, 8}, 0);
 
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 8));
-    ASSERT_EQ(a.NumBlocks(), 2);
+    REQUIRE(mgr.Acquire(pool, a, 8));
+    REQUIRE(a.NumBlocks() == 2);
     mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{k0, k1});
 
     std::vector<CacheKey> keys{k0, k1};
     PrefixMatch m = mgr.Match(pool, keys, 0, 2);
-    EXPECT_EQ(m.NumHitBlocks(), 2);
-    EXPECT_EQ(m.blocks[0]->Location().lcm_block_id, a.Blocks()[0]->Location().lcm_block_id);
-    EXPECT_EQ(m.blocks[1]->Location().lcm_block_id, a.Blocks()[1]->Location().lcm_block_id);
+    CHECK(m.NumHitBlocks() == 2);
+    CHECK(m.blocks[0]->Location().lcm_block_id == a.Blocks()[0]->Location().lcm_block_id);
+    CHECK(m.blocks[1]->Location().lcm_block_id == a.Blocks()[1]->Location().lcm_block_id);
 }
 
-TEST(FullAttnManagerTest, CacheFullBlocksSkipsTailPage) {
+TEST_CASE("FullAttnManagerTest.CacheFullBlocksSkipsTailPage") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
 
     // 6 tokens -> 2 pages, second page is a partial tail (only 2 of 4 used).
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 6));
-    ASSERT_EQ(a.NumBlocks(), 2);
+    REQUIRE(mgr.Acquire(pool, a, 6));
+    REQUIRE(a.NumBlocks() == 2);
     mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{k0});
 
     std::vector<CacheKey> keys{k0};
     PrefixMatch m = mgr.Match(pool, keys, 0, 1);
-    EXPECT_EQ(m.NumHitBlocks(), 1);
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, a.Blocks()[0]->Location()));
-    EXPECT_FALSE(mgr.ContainsCachedBlock(pool, a.Blocks()[1]->Location()));
+    CHECK(m.NumHitBlocks() == 1);
+    CHECK(mgr.ContainsCachedBlock(pool, a.Blocks()[0]->Location()));
+    CHECK_FALSE(mgr.ContainsCachedBlock(pool, a.Blocks()[1]->Location()));
 }
 
-TEST(FullAttnManagerTest, CacheFullBlocksIsIdempotentAcrossCalls) {
+TEST_CASE("FullAttnManagerTest.CacheFullBlocksIsIdempotentAcrossCalls") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
     const CacheKey k1 = RealKey({5, 6, 7, 8}, 0);
 
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 4));
+    REQUIRE(mgr.Acquire(pool, a, 4));
     mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{k0});      // page 0 cached
-    ASSERT_TRUE(mgr.Acquire(pool, a, 4));                         // grow to page 1
+    REQUIRE(mgr.Acquire(pool, a, 4));                             // grow to page 1
     mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{k0, k1});  // must skip already-cached page 0
 
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, a.Blocks()[0]->Location()));
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, a.Blocks()[1]->Location()));
+    CHECK(mgr.ContainsCachedBlock(pool, a.Blocks()[0]->Location()));
+    CHECK(mgr.ContainsCachedBlock(pool, a.Blocks()[1]->Location()));
     std::vector<CacheKey> keys{k0, k1};
     PrefixMatch m = mgr.Match(pool, keys, 0, 2);
-    EXPECT_EQ(m.NumHitBlocks(), 2);
+    CHECK(m.NumHitBlocks() == 2);
 }
 
-TEST(FullAttnManagerTest, FreeReturnsPagesAndClearsTable) {
+TEST_CASE("FullAttnManagerTest.FreeReturnsPagesAndClearsTable") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 8));  // 2 pages
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 6);
+    REQUIRE(mgr.Acquire(pool, table, 8));  // 2 pages
+    CHECK(pool.NumEmptyLcmBlocks() == 6);
 
     mgr.Free(table);
-    EXPECT_EQ(table.NumBlocks(), 0);
-    EXPECT_EQ(table.AvailableTokens(), 0);
-    EXPECT_TRUE(table.Blocks().empty());
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 8);  // all returned
+    CHECK(table.NumBlocks() == 0);
+    CHECK(table.AvailableTokens() == 0);
+    CHECK(table.Blocks().empty());
+    CHECK(pool.NumEmptyLcmBlocks() == 8);  // all returned
 }
 
-TEST(FullAttnManagerTest, FreedCachedPageStaysPrefixReusable) {
+TEST_CASE("FullAttnManagerTest.FreedCachedPageStaysPrefixReusable") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
 
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 4));
+    REQUIRE(mgr.Acquire(pool, a, 4));
     mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{k0});
     mgr.Free(a);
 
     std::vector<CacheKey> keys{k0};
     PrefixMatch m = mgr.Match(pool, keys, 0, 1);
-    EXPECT_EQ(m.NumHitBlocks(), 1);
+    CHECK(m.NumHitBlocks() == 1);
 }
 
-TEST(FullAttnManagerTest, EndToEndTwoRequestsSharePrefix) {
+TEST_CASE("FullAttnManagerTest.EndToEndTwoRequestsSharePrefix") {
     BlockPool pool(16, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
@@ -377,10 +377,10 @@ TEST(FullAttnManagerTest, EndToEndTwoRequestsSharePrefix) {
     {
         std::vector<CacheKey> keys{k0, k1};
         PrefixMatch m = mgr.Match(pool, keys, 0, 2);
-        EXPECT_EQ(m.NumHitBlocks(), 0);
+        CHECK(m.NumHitBlocks() == 0);
         BlockTable a;
         mgr.ClaimHitBlocks(a, std::move(m));
-        ASSERT_TRUE(mgr.Acquire(pool, a, 8));
+        REQUIRE(mgr.Acquire(pool, a, 8));
         mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{k0, k1});
         mgr.Free(a);
     }
@@ -389,37 +389,37 @@ TEST(FullAttnManagerTest, EndToEndTwoRequestsSharePrefix) {
     {
         std::vector<CacheKey> keys{k0, k1};
         PrefixMatch m = mgr.Match(pool, keys, 0, 2);
-        EXPECT_EQ(m.NumHitBlocks(), 2);
+        CHECK(m.NumHitBlocks() == 2);
         BlockTable b;
         mgr.ClaimHitBlocks(b, std::move(m));
-        EXPECT_EQ(b.NumBlocks(), 2);
+        CHECK(b.NumBlocks() == 2);
         std::int32_t free_before = pool.NumEmptyLcmBlocks();
-        ASSERT_TRUE(mgr.Acquire(pool, b, 0));  // no new tokens beyond the hit prefix
-        EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before);
+        REQUIRE(mgr.Acquire(pool, b, 0));  // no new tokens beyond the hit prefix
+        CHECK(pool.NumEmptyLcmBlocks() == free_before);
         mgr.Free(b);
     }
 }
 
-TEST(FullAttnManagerTest, RejectsKeyForAnotherGroup) {
+TEST_CASE("FullAttnManagerTest.RejectsKeyForAnotherGroup") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey g0 = RealKey({1, 2, 3, 4}, 0);
     const CacheKey g1 = RealKey({1, 2, 3, 4}, 1);  // same tokens, group 1
-    ASSERT_NE(g0, g1);
+    REQUIRE(g0 != g1);
 
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 4));
+    REQUIRE(mgr.Acquire(pool, a, 4));
     mgr.CacheFullBlocks(pool, a, std::vector<CacheKey>{g0});
 
     std::vector<CacheKey> keys_g0{g0};
     std::vector<CacheKey> keys_g1{g1};
-    EXPECT_EQ(mgr.Match(pool, keys_g0, 0, 1).NumHitBlocks(), 1);
-    EXPECT_THROW(mgr.Match(pool, keys_g1, 0, 1), std::runtime_error);
+    CHECK(mgr.Match(pool, keys_g0, 0, 1).NumHitBlocks() == 1);
+    CHECK_THROWS_AS(mgr.Match(pool, keys_g1, 0, 1), std::runtime_error);
 }
 
 // Claimed full pages carry no available capacity: the next Acquire must start a fresh
 // page, not consume phantom tail room.
-TEST(FullAttnManagerTest, ClaimThenAcquireStartsFreshPage) {
+TEST_CASE("FullAttnManagerTest.ClaimThenAcquireStartsFreshPage") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     const CacheKey k0 = RealKey({1, 2, 3, 4}, 0);
@@ -431,36 +431,36 @@ TEST(FullAttnManagerTest, ClaimThenAcquireStartsFreshPage) {
     PrefixMatch m = mgr.Match(pool, keys, 0, 1);
     BlockTable table;
     mgr.ClaimHitBlocks(table, std::move(m));
-    ASSERT_EQ(table.NumBlocks(), 1);
-    ASSERT_EQ(table.AvailableTokens(), 0);
+    REQUIRE(table.NumBlocks() == 1);
+    REQUIRE(table.AvailableTokens() == 0);
 
-    ASSERT_TRUE(mgr.Acquire(pool, table, 3));
-    EXPECT_EQ(table.NumBlocks(), 2);
-    EXPECT_EQ(table.AvailableTokens(), 1);
+    REQUIRE(mgr.Acquire(pool, table, 3));
+    CHECK(table.NumBlocks() == 2);
+    CHECK(table.AvailableTokens() == 1);
 }
 
-TEST(FullAttnManagerTest, CacheFullBlocksZeroIsNoOp) {
+TEST_CASE("FullAttnManagerTest.CacheFullBlocksZeroIsNoOp") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 4));
+    REQUIRE(mgr.Acquire(pool, a, 4));
     std::vector<CacheKey> no_hashes;
     mgr.CacheFullBlocks(pool, a, no_hashes);  // nothing to register
-    EXPECT_FALSE(mgr.ContainsCachedBlock(pool, a.Blocks()[0]->Location()));
+    CHECK_FALSE(mgr.ContainsCachedBlock(pool, a.Blocks()[0]->Location()));
 }
 
-TEST(FullAttnManagerTest, ClaimHitBlocksOnNonEmptyTableAsserts) {
+TEST_CASE("FullAttnManagerTest.ClaimHitBlocksOnNonEmptyTableAsserts") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 4));  // table now non-empty
+    REQUIRE(mgr.Acquire(pool, table, 4));  // table now non-empty
     PrefixMatch empty;
-    EXPECT_THROW(mgr.ClaimHitBlocks(table, std::move(empty)), std::runtime_error);
+    CHECK_THROWS_AS(mgr.ClaimHitBlocks(table, std::move(empty)), std::runtime_error);
 }
 
 // The chain links each page's key to the prior page's hash: an identical second
 // page after a different first page yields a different key.
-TEST(FullAttnManagerTest, ChainedPriorPreventsSecondPageCollision) {
+TEST_CASE("FullAttnManagerTest.ChainedPriorPreventsSecondPageCollision") {
     BlockPool pool(8, {1});
     FullAttnManager mgr(4);
 
@@ -478,26 +478,26 @@ TEST(FullAttnManagerTest, ChainedPriorPreventsSecondPageCollision) {
     for (std::string& hash : ComputePrefixHashes(pages_b, "")) {
         keys_b.push_back(CacheKey{.group_id = 0, .content_hash = ContentHash{std::move(hash)}});
     }
-    ASSERT_EQ(keys_a.size(), 2u);
-    ASSERT_EQ(keys_b.size(), 2u);
-    EXPECT_NE(keys_a[1], keys_b[1]);
+    REQUIRE(keys_a.size() == 2u);
+    REQUIRE(keys_b.size() == 2u);
+    CHECK(keys_a[1] != keys_b[1]);
 
     BlockTable a;
-    ASSERT_TRUE(mgr.Acquire(pool, a, 8));
+    REQUIRE(mgr.Acquire(pool, a, 8));
     mgr.CacheFullBlocks(pool, a, keys_a);
 
     PrefixMatch miss = mgr.Match(pool, keys_b, 0, static_cast<std::int32_t>(keys_b.size()));
-    EXPECT_EQ(miss.NumHitBlocks(), 0);
+    CHECK(miss.NumHitBlocks() == 0);
 
     PrefixMatch hit = mgr.Match(pool, keys_a, 0, static_cast<std::int32_t>(keys_a.size()));
-    EXPECT_EQ(hit.NumHitBlocks(), 2);
+    CHECK(hit.NumHitBlocks() == 2);
 }
 
-TEST(FullAttnManagerLcmTest, ManagerOnlyCacheOwnerRetainsChild) {
+TEST_CASE("FullAttnManagerLcmTest.ManagerOnlyCacheOwnerRetainsChild") {
     BlockPool pool(1, {2});
     FullAttnManager mgr(/*block_granularity=*/4, /*cache_blocks_per_lcm_block=*/2, /*group_id=*/0);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 4));
+    REQUIRE(mgr.Acquire(pool, table, 4));
     const CacheBlockLocation location = table.Blocks().front()->Location();
     const CacheKey key = RealKey({1, 2, 3, 4}, 0);
     const std::uint64_t access_epoch = 1;
@@ -505,26 +505,26 @@ TEST(FullAttnManagerLcmTest, ManagerOnlyCacheOwnerRetainsChild) {
 
     mgr.Free(table);
 
-    EXPECT_TRUE(pool.IsOccupied(location));
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, key));
-    EXPECT_EQ(mgr.EvictableBlockLocations(pool), std::vector<CacheBlockLocation>{location});
+    CHECK(pool.IsOccupied(location));
+    CHECK(mgr.ContainsCachedBlock(pool, key));
+    CHECK(mgr.EvictableBlockLocations(pool) == std::vector<CacheBlockLocation>{location});
 }
 
-TEST(FullAttnManagerLcmTest, RequestOnlyUniqueChildIsNotCacheEvictable) {
+TEST_CASE("FullAttnManagerLcmTest.RequestOnlyUniqueChildIsNotCacheEvictable") {
     BlockPool pool(1, {2});
     FullAttnManager mgr(4, 2, 0);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 4));
-    ASSERT_TRUE(table.Blocks().front().unique());
+    REQUIRE(mgr.Acquire(pool, table, 4));
+    REQUIRE(table.Blocks().front().unique());
 
-    EXPECT_TRUE(mgr.EvictableBlockLocations(pool).empty());
+    CHECK(mgr.EvictableBlockLocations(pool).empty());
 }
 
-TEST(FullAttnManagerLcmTest, ChildEvictionLeavesSiblingLocationValid) {
+TEST_CASE("FullAttnManagerLcmTest.ChildEvictionLeavesSiblingLocationValid") {
     BlockPool pool(1, {2});
     FullAttnManager mgr(4, 2, 0);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 8));
+    REQUIRE(mgr.Acquire(pool, table, 8));
     const CacheKey first_key = RealKey({1, 2, 3, 4}, 0);
     const CacheKey second_key = RealKey({5, 6, 7, 8}, 0);
     const CacheBlockLocation sibling = table.Blocks()[1]->Location();
@@ -532,56 +532,56 @@ TEST(FullAttnManagerLcmTest, ChildEvictionLeavesSiblingLocationValid) {
     mgr.RegisterFullBlocks(pool, table, std::vector<CacheKey>{first_key, second_key}, access_epoch);
     mgr.Free(table);
 
-    EXPECT_TRUE(mgr.EvictCachedBlock(pool, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 0}));
+    CHECK(mgr.EvictCachedBlock(pool, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 0}));
 
-    EXPECT_FALSE(mgr.ContainsCachedBlock(pool, first_key));
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, second_key));
-    EXPECT_TRUE(pool.IsOccupied(sibling));
+    CHECK_FALSE(mgr.ContainsCachedBlock(pool, first_key));
+    CHECK(mgr.ContainsCachedBlock(pool, second_key));
+    CHECK(pool.IsOccupied(sibling));
 }
 
-TEST(FullAttnManagerLcmTest, PinnedChildBlocksWholeParentEviction) {
+TEST_CASE("FullAttnManagerLcmTest.PinnedChildBlocksWholeParentEviction") {
     BlockPool pool(1, {2});
     FullAttnManager mgr(4, 2, 0);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 8));
+    REQUIRE(mgr.Acquire(pool, table, 8));
     const std::uint64_t access_epoch = 1;
     mgr.RegisterFullBlocks(pool, table, std::vector<CacheKey>{RealKey({1, 2, 3, 4}, 0), RealKey({5, 6, 7, 8}, 0)},
                            access_epoch);
 
-    EXPECT_FALSE(mgr.ParentIsFullyEvictable(pool, 1));
+    CHECK_FALSE(mgr.ParentIsFullyEvictable(pool, 1));
     mgr.Free(table);
-    EXPECT_TRUE(mgr.ParentIsFullyEvictable(pool, 1));
+    CHECK(mgr.ParentIsFullyEvictable(pool, 1));
 }
 
-TEST(FullAttnManagerLcmTest, CrossGroupRebindRequiresErasingEveryChildEntry) {
+TEST_CASE("FullAttnManagerLcmTest.CrossGroupRebindRequiresErasingEveryChildEntry") {
     BlockPool pool(1, {2, 8});
     FullAttnManager first_group(4, 2, 0);
     BlockTable table;
-    ASSERT_TRUE(first_group.Acquire(pool, table, 8));
+    REQUIRE(first_group.Acquire(pool, table, 8));
     const std::uint64_t access_epoch = 1;
     first_group.RegisterFullBlocks(
         pool, table, std::vector<CacheKey>{RealKey({1, 2, 3, 4}, 0), RealKey({5, 6, 7, 8}, 0)}, access_epoch);
     first_group.Free(table);
 
-    ASSERT_TRUE(first_group.EvictCachedBlock(pool, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 0}));
-    ASSERT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{0});
-    ASSERT_TRUE(first_group.EvictCachedBlock(pool, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 1}));
-    ASSERT_EQ(pool.BoundGroup(1), std::nullopt);
+    REQUIRE(first_group.EvictCachedBlock(pool, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 0}));
+    REQUIRE(pool.BoundGroup(1) == std::optional<std::uint32_t>{0});
+    REQUIRE(first_group.EvictCachedBlock(pool, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 1}));
+    REQUIRE(pool.BoundGroup(1) == std::nullopt);
 
     CacheBlockRef rebound = pool.AcquireBlock(/*group_id=*/1);
-    ASSERT_TRUE(rebound);
-    EXPECT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{1});
+    REQUIRE(rebound);
+    CHECK(pool.BoundGroup(1) == std::optional<std::uint32_t>{1});
 }
 
-TEST(FullAttnManagerLcmTest, DuplicateRegistrationUpdatesEpochWithoutReorderingEntries) {
+TEST_CASE("FullAttnManagerLcmTest.DuplicateRegistrationUpdatesEpochWithoutReorderingEntries") {
     BlockPool pool(2, {2});
     FullAttnManager mgr(4, 2, 0);
     BlockTable first;
     BlockTable other;
     BlockTable duplicate;
-    ASSERT_TRUE(mgr.Acquire(pool, first, 4));
-    ASSERT_TRUE(mgr.Acquire(pool, other, 4));
-    ASSERT_TRUE(mgr.Acquire(pool, duplicate, 4));
+    REQUIRE(mgr.Acquire(pool, first, 4));
+    REQUIRE(mgr.Acquire(pool, other, 4));
+    REQUIRE(mgr.Acquire(pool, duplicate, 4));
     const CacheKey key = RealKey({1, 2, 3, 4}, 0);
     const CacheKey other_key = RealKey({5, 6, 7, 8}, 0);
     std::uint64_t next_access_epoch = 0;
@@ -595,59 +595,62 @@ TEST(FullAttnManagerLcmTest, DuplicateRegistrationUpdatesEpochWithoutReorderingE
     mgr.Free(other);
     mgr.Free(duplicate);
 
-    EXPECT_EQ(mgr.NumCachedBlocks(pool), 2);
-    EXPECT_EQ(mgr.EvictableBlockLocations(pool), (std::vector<CacheBlockLocation>{first_location, other_location}));
+    CHECK(mgr.NumCachedBlocks(pool) == 2);
+    CHECK(mgr.EvictableBlockLocations(pool) == (std::vector<CacheBlockLocation>{first_location, other_location}));
     const std::optional<PrefixCacheIndex::CachedBlockMetadata> metadata =
         mgr.CachedBlockMetadataFor(pool, first_location);
-    ASSERT_TRUE(metadata);
-    EXPECT_EQ(metadata->eviction.last_access_epoch, next_access_epoch);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 2);
+    REQUIRE(metadata);
+    CHECK(metadata->eviction.last_access_epoch == next_access_epoch);
+    CHECK(pool.NumOccupiedSlots() == 2);
 }
 
-TEST(FullAttnManagerLcmTest, ADedupedSlotExportsTheCanonicalBlocksPageId) {
+TEST_CASE("FullAttnManagerLcmTest.ADedupedSlotExportsTheCanonicalBlocksPageId") {
     BlockPool pool(2, {2});
     FullAttnManager mgr(4, 2, 0);
     BlockTable first;
     BlockTable duplicate;
-    ASSERT_TRUE(mgr.Acquire(pool, first, 4));
-    ASSERT_TRUE(mgr.Acquire(pool, duplicate, 8));
+    REQUIRE(mgr.Acquire(pool, first, 4));
+    REQUIRE(mgr.Acquire(pool, duplicate, 8));
     const CacheKey key = RealKey({1, 2, 3, 4}, 0);
     mgr.CacheFullBlocks(pool, first, std::vector<CacheKey>{key});
     const std::int32_t canonical = mgr.BlockTablePageIds(first)[0];
     const std::vector<std::int32_t> before = mgr.BlockTablePageIds(duplicate);
-    ASSERT_NE(before[0], canonical);
+    REQUIRE(before[0] != canonical);
 
     mgr.CacheFullBlocks(pool, duplicate, std::vector<CacheKey>{key});
 
-    EXPECT_EQ(duplicate.Blocks()[0], first.Blocks()[0]) << "publishing swapped in the canonical block";
-    EXPECT_EQ(mgr.BlockTablePageIds(duplicate), (std::vector<std::int32_t>{canonical, before[1]}));
+    {
+        INFO("publishing swapped in the canonical block");
+        CHECK(duplicate.Blocks()[0] == first.Blocks()[0]);
+    }
+    CHECK(mgr.BlockTablePageIds(duplicate) == (std::vector<std::int32_t>{canonical, before[1]}));
 }
 
-TEST(FullAttnManagerLcmTest, NamespaceIsPartOfPrefixIndex) {
+TEST_CASE("FullAttnManagerLcmTest.NamespaceIsPartOfPrefixIndex") {
     BlockPool pool(2, {1});
     FullAttnManager mgr(4, 1, 0);
     BlockTable table;
-    ASSERT_TRUE(mgr.Acquire(pool, table, 8));
+    REQUIRE(mgr.Acquire(pool, table, 8));
     const CacheKey first{.namespace_id = 1, .group_id = 0, .content_hash = ContentHash{"shared-content"}};
     const CacheKey second{.namespace_id = 2, .group_id = 0, .content_hash = ContentHash{"shared-content"}};
     const std::uint64_t access_epoch = 1;
 
     mgr.RegisterFullBlocks(pool, table, std::vector<CacheKey>{first, second}, access_epoch);
 
-    EXPECT_EQ(mgr.NumCachedBlocks(pool), 2);
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, first));
-    EXPECT_TRUE(mgr.ContainsCachedBlock(pool, second));
-    EXPECT_NE(table.Blocks()[0]->Location(), table.Blocks()[1]->Location());
+    CHECK(mgr.NumCachedBlocks(pool) == 2);
+    CHECK(mgr.ContainsCachedBlock(pool, first));
+    CHECK(mgr.ContainsCachedBlock(pool, second));
+    CHECK(table.Blocks()[0]->Location() != table.Blocks()[1]->Location());
 }
 
-TEST(FullAttnManagerLcmTest, LocationBasedEvictionIsScopedToItsPool) {
+TEST_CASE("FullAttnManagerLcmTest.LocationBasedEvictionIsScopedToItsPool") {
     BlockPool device_pool(1, {1});
     BlockPool host_pool(1, {1});
     FullAttnManager mgr(4, 1, 0);
     CacheBlockRef device = device_pool.AcquireBlock(/*group_id=*/0);
     CacheBlockRef host = host_pool.AcquireBlock(/*group_id=*/0);
     const CacheBlockLocation shared_location = device->Location();
-    ASSERT_EQ(host->Location(), shared_location);
+    REQUIRE(host->Location() == shared_location);
     const CacheKey device_key = RealKey({1, 2, 3, 4}, 0);
     const CacheKey host_key = RealKey({5, 6, 7, 8}, 0);
     std::uint64_t next_access_epoch = 0;
@@ -660,10 +663,10 @@ TEST(FullAttnManagerLcmTest, LocationBasedEvictionIsScopedToItsPool) {
     device.reset();
     host.reset();
 
-    EXPECT_TRUE(mgr.EvictCachedBlock(device_pool, shared_location));
-    EXPECT_FALSE(mgr.ContainsCachedBlock(device_pool, device_key));
-    EXPECT_TRUE(mgr.ContainsCachedBlock(host_pool, host_key));
-    EXPECT_TRUE(host_pool.IsOccupied(shared_location));
+    CHECK(mgr.EvictCachedBlock(device_pool, shared_location));
+    CHECK_FALSE(mgr.ContainsCachedBlock(device_pool, device_key));
+    CHECK(mgr.ContainsCachedBlock(host_pool, host_key));
+    CHECK(host_pool.IsOccupied(shared_location));
 }
 
 }  // namespace

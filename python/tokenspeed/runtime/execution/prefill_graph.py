@@ -1444,13 +1444,36 @@ class PrefillGraph:
             # The upper bound is the group's own block count, enforced by the
             # contract packer: block_tables_from_forward_op rejects anything
             # past group_page_counts[gid] - 1, and capture failure is fatal, so
-            # a violation is a loud dead boot rather than a bad table. It is
-            # never reached in practice, but not because bs is bounded by the
-            # pool -- the bucket ladder does not clamp against max_bs, and an
-            # oversized bs dies earlier on the max_bs-sized request buffers
-            # make_dummy_batch writes before it gets here.
+            # a violation is a loud dead boot rather than a bad table. A caller
+            # reaches it by asking for more requests than the bound arena has
+            # blocks for, as the warm-up's prompt rounds would on a probe
+            # arena, so such callers stay within max_dummy_requests. A bs above
+            # max_bs dies earlier, on the request buffers make_dummy_batch
+            # writes before it gets here.
             out[str(spec.group_id)] = first_block[:, None].expand(bs, cols).contiguous()
         return out
+
+    def max_dummy_requests(self) -> int:
+        """Most requests one dummy batch can hold: the request buffers' rows,
+        or fewer when the bound arena has no block of its own for each of them
+        in every group (:meth:`_dummy_group_tables`)."""
+        requests = self.input_buffers.max_bs
+        arena = self.token_to_kv_pool.arena
+        if not arena.cache_group_specs:
+            return requests
+        contract = arena.runtime_contract
+        packing = []
+        for spec in arena.cache_group_specs:
+            group_id = spec.group_id
+            if group_id in contract.independent_group_ids:
+                requests = min(requests, contract.virtual_block_counts[group_id] - 1)
+            else:
+                packing.append(contract.virtual_packing[group_id])
+        while (
+            sum(-(-requests // blocks) for blocks in packing) > contract.num_lcm_blocks
+        ):
+            requests -= 1
+        return requests
 
     def make_dummy_batch(self, num_tokens: int, bs: int) -> ForwardContext:
         """Populate the static buffers + attention metadata for a dummy extend

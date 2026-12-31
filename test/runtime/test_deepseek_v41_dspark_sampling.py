@@ -235,6 +235,8 @@ def _assert_inplace_graph_replay_matches_eager(
                 eager = torch.empty_like(
                     captured_tokens, memory_format=torch.contiguous_format
                 )
+                # The poison above is written on the current stream.
+                stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(stream):
                     work_logits.copy_(source_logits)
                     sample_dspark_block_sampled_inplace(

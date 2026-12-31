@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include "scheduler/types.h"
 

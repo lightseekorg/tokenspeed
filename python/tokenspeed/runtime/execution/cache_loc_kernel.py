@@ -25,6 +25,7 @@ Triton kernels for computing cache locations and updating page tables.
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel.platform import pdl_enabled
 
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.triton import tl, triton
@@ -132,9 +133,12 @@ def fused_decode_input_prep_kernel(
     # Outputs
     positions_ptr,  # [batch_size * uniform_input_length]
     seq_lens_out_ptr,  # [batch_size]
+    state_write_req_pool_indices_out_ptr,  # [batch_size] or None
+    input_lengths_out_ptr,  # [batch_size] or None
     # Scalars
     uniform_input_length,
     BLOCK_SIZE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
     """One launch fuses the decode-uniform path's small prep kernels.
 
@@ -142,6 +146,8 @@ def fused_decode_input_prep_kernel(
       valid_cache_lengths.index_select(0, req_pool_indices)
       compute_position_triton (decode branch)
       torch.add(input_lengths, valid_cache_lengths, out=seq_lens)
+      (and optionally the redundant H2Ds for state_write_req_pool_indices and
+      uniform input_lengths).
 
     Each program handles one request. We do one GMEM read of
     `valid_cache_lengths[pool_idx]` (runtime state is pool-indexed) and reuse
@@ -149,12 +155,18 @@ def fused_decode_input_prep_kernel(
     NOT produced here — the attention backends own all slot math
     (CacheGroupRouter / write_locations).
     """
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
     req_idx = tl.program_id(0).to(tl.int64)
     pool_idx = tl.load(req_pool_indices_ptr + req_idx)
     cache_start = tl.load(valid_cache_lengths_ptr + pool_idx)
 
     # seq_lens[req_idx] = cache_start + uniform_input_length
     tl.store(seq_lens_out_ptr + req_idx, cache_start + uniform_input_length)
+    if state_write_req_pool_indices_out_ptr is not None:
+        tl.store(state_write_req_pool_indices_out_ptr + req_idx, pool_idx)
+    if input_lengths_out_ptr is not None:
+        tl.store(input_lengths_out_ptr + req_idx, uniform_input_length)
 
     output_offset = req_idx * uniform_input_length
 
@@ -168,6 +180,8 @@ def fused_decode_input_prep_kernel(
             cache_start + token_offsets,
             mask=mask,
         )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def fused_decode_input_prep(
@@ -176,149 +190,194 @@ def fused_decode_input_prep(
     req_pool_indices: torch.Tensor,  # [batch_size]
     valid_cache_lengths: torch.Tensor,  # [req_pool_size+1]
     uniform_input_length: int,
+    *,
+    state_write_req_pool_indices_out: torch.Tensor | None = None,
+    input_lengths_out: torch.Tensor | None = None,
 ) -> None:
     """Decode-only fast path: one Triton launch writes positions and
-    seq_lens, reading `valid_cache_lengths[pool_idx]` directly so the
-    per-iter indexSelect + add are gone too.
+    seq_lens (and optionally state_write_req_pool_indices and uniform
+    input_lengths), reading `valid_cache_lengths[pool_idx]` directly so the
+    per-iter indexSelect + add and redundant small H2Ds are gone too.
     """
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
     BLOCK_SIZE = 128
     grid = (batch_size,)
+    use_pdl = pdl_enabled() and req_pool_indices.is_cuda
+    launch_kwargs = {"launch_pdl": True} if use_pdl else {}
     fused_decode_input_prep_kernel[grid](
         req_pool_indices,
         valid_cache_lengths,
         positions_ptr,
         seq_lens_out_ptr,
+        state_write_req_pool_indices_out,
+        input_lengths_out,
         uniform_input_length,
         BLOCK_SIZE=BLOCK_SIZE,
+        ENABLE_PDL=use_pdl,
+        **launch_kwargs,
     )
 
 
 @triton.jit(
     do_not_specialize=[
-        "mrope_stride",
         "batch_size",
-        "uniform_input_length",
-        "max_tokens",
-        "max_bs",
-        "state_pad",
-    ]
+        "width",
+        "src_row_stride",
+        "input_vocab_limit",
+        "draft_vocab_limit",
+    ],
+    do_not_specialize_on_alignment=["out_ptr"],
 )
-def fused_decode_stage_kernel(
-    # Inputs
-    req_pool_indices_ptr,  # [max_bs], tail 0
-    valid_cache_lengths_ptr,  # [req_pool_size+1]
-    # Outputs
-    positions_ptr,  # [max_tokens]
-    seq_lens_ptr,  # [max_bs]
-    state_write_ptr,  # [max_bs]
-    input_lengths_ptr,  # [max_tokens]
-    input_ids_ptr,  # [max_tokens]
-    mrope_ptr,  # [3, max_tokens]
-    mrope_stride,
-    # Scalars
+def gather_decode_input_ids_kernel(
+    future_input_map_ptr,  # [req_pool_size, width]
+    req_pool_indices_ptr,  # [batch_size]
+    out_ptr,  # [batch_size * width]
     batch_size,
-    uniform_input_length,
-    max_tokens,
-    max_bs,
-    state_pad,
-    BLOCK_SIZE: tl.constexpr,
+    width,
+    src_row_stride,
+    input_vocab_limit,
+    draft_vocab_limit,
+    BLOCK_TOKENS: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
 ):
-    """fused_decode_input_prep_kernel's positions and seq_lens, the state
-    write rows and input lengths of a uniform decode, and the padding tails
-    of every buffer the step's tape scrubs, in one launch.
+    """Gather decode input IDs from ``future_input_map`` and clamp in one launch.
 
-    Program p covers elements [p BLOCK_SIZE, (p + 1) BLOCK_SIZE) of the
-    token buffers (max_tokens) and of the request buffers (max_bs).
+    Column 0 is clamped to ``[0, input_vocab_limit]``; draft columns (``col >= 1``)
+    are clamped to ``[0, draft_vocab_limit]``.
     """
-    offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    total = batch_size * uniform_input_length
-    tokens = offs < max_tokens
-    active = offs < total
-    row = offs // uniform_input_length
-    pool_idx = tl.load(req_pool_indices_ptr + row, mask=active, other=0)
-    cache_start = tl.load(valid_cache_lengths_ptr + pool_idx, mask=active, other=0)
-    positions = tl.where(active, cache_start + offs - row * uniform_input_length, 0)
-    tl.store(
-        positions_ptr + offs,
-        positions.to(positions_ptr.dtype.element_ty),
-        mask=tokens,
-    )
-    pad = tokens & (offs >= total)
-    tl.store(
-        input_ids_ptr + offs,
-        tl.full([BLOCK_SIZE], 1, input_ids_ptr.dtype.element_ty),
-        mask=pad,
-    )
-    for k in tl.static_range(3):
-        tl.store(
-            mrope_ptr + k * mrope_stride + offs,
-            tl.zeros([BLOCK_SIZE], mrope_ptr.dtype.element_ty),
-            mask=pad,
-        )
-    lengths = tl.where(offs < batch_size, uniform_input_length, 0)
-    tl.store(
-        input_lengths_ptr + offs,
-        lengths.to(input_lengths_ptr.dtype.element_ty),
-        mask=tokens,
-    )
-    rows = offs < max_bs
-    live = offs < batch_size
-    pool_row = tl.load(req_pool_indices_ptr + offs, mask=live, other=0)
-    row_start = tl.load(valid_cache_lengths_ptr + pool_row, mask=live, other=0)
-    seq_lens = tl.where(live, row_start + uniform_input_length, 1)
-    tl.store(seq_lens_ptr + offs, seq_lens.to(seq_lens_ptr.dtype.element_ty), mask=rows)
-    state_rows = tl.where(live, pool_row, state_pad)
-    tl.store(
-        state_write_ptr + offs,
-        state_rows.to(state_write_ptr.dtype.element_ty),
-        mask=rows,
-    )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0).to(tl.int64)
+    width_i64 = tl.cast(width, tl.int64)
+    total = tl.cast(batch_size, tl.int64) * width_i64
+    offs = pid * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
+    mask = offs < total
+    row = offs // width_i64
+    col = offs - row * width_i64
+    pool_idx = tl.load(req_pool_indices_ptr + row, mask=mask, other=0).to(tl.int64)
+    src_idx = pool_idx * tl.cast(src_row_stride, tl.int64) + col
+    tok = tl.load(future_input_map_ptr + src_idx, mask=mask, other=0)
+    upper = tl.where(col == 0, input_vocab_limit, draft_vocab_limit).to(tok.dtype)
+    tok = tl.minimum(tl.maximum(tok, 0), upper)
+    tl.store(out_ptr + offs, tok, mask=mask)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
-def fused_decode_stage(
-    req_pool_indices: torch.Tensor,  # [max_bs], tail 0
-    valid_cache_lengths: torch.Tensor,  # [req_pool_size+1]
-    positions: torch.Tensor,  # [max_tokens]
-    seq_lens: torch.Tensor,  # [max_bs]
-    state_write_req_pool_indices: torch.Tensor,  # [max_bs]
-    input_lengths: torch.Tensor,  # [max_tokens]
-    input_ids: torch.Tensor,  # [max_tokens]
-    mrope_positions: torch.Tensor,  # [3, max_tokens]
-    batch_size: int,
-    uniform_input_length: int,
-    state_pad: int,
+def gather_decode_input_ids(
+    future_input_map: torch.Tensor,  # [req_pool_size, width]
+    req_pool_indices: torch.Tensor,  # [batch_size]
+    out: torch.Tensor,  # [batch_size * width]
+    *,
+    input_vocab_size: int,
+    vocab_size: int,
 ) -> None:
-    """A uniform decode's input prep in one launch: positions and seq_lens
-    (fused_decode_input_prep), each row's state write row and input length,
-    and the padding tails past the live rows (input_ids 1, positions and
-    M-RoPE positions 0, input lengths 0, seq_lens 1, state write rows
-    state_pad). Graph-safe.
-    """
-    max_tokens = positions.shape[0]
-    max_bs = seq_lens.shape[0]
-    if batch_size <= 0 or batch_size * uniform_input_length > max_tokens:
-        raise ValueError("a decode stage needs live rows within the buffers")
-    BLOCK_SIZE = 1024
-    grid = (triton.cdiv(max(max_tokens, max_bs), BLOCK_SIZE),)
-    fused_decode_stage_kernel[grid](
+    """Gather and clamp pure-decode input IDs in a single kernel launch."""
+    batch_size = req_pool_indices.shape[0]
+    width = future_input_map.shape[1]
+    total_tokens = batch_size * width
+    if total_tokens == 0:
+        return
+    if future_input_map.stride(1) != 1 or not out.is_contiguous():
+        raise ValueError(
+            "gather_decode_input_ids requires row-major future_input_map and contiguous out"
+        )
+    if out.numel() != total_tokens:
+        raise ValueError(
+            f"gather_decode_input_ids out numel mismatch: got {out.numel()}, "
+            f"expected {total_tokens}"
+        )
+    input_vocab_limit = max(input_vocab_size - 1, 0)
+    draft_vocab_limit = max(min(vocab_size, input_vocab_size) - 1, 0)
+    BLOCK_TOKENS = 128
+    grid = (triton.cdiv(total_tokens, BLOCK_TOKENS),)
+    use_pdl = pdl_enabled() and out.is_cuda
+    launch_kwargs = {"launch_pdl": True} if use_pdl else {}
+    gather_decode_input_ids_kernel[grid](
+        future_input_map,
         req_pool_indices,
-        valid_cache_lengths,
-        positions,
-        seq_lens,
-        state_write_req_pool_indices,
-        input_lengths,
-        input_ids,
-        mrope_positions,
-        mrope_positions.stride(0),
+        out,
         batch_size,
-        uniform_input_length,
-        max_tokens,
-        max_bs,
-        state_pad,
-        BLOCK_SIZE=BLOCK_SIZE,
+        width,
+        future_input_map.stride(0),
+        input_vocab_limit,
+        draft_vocab_limit,
+        BLOCK_TOKENS=BLOCK_TOKENS,
+        ENABLE_PDL=use_pdl,
+        **launch_kwargs,
+    )
+
+
+@triton.jit(
+    do_not_specialize=["num_groups", "batch_size", "cols"],
+    do_not_specialize_on_alignment=["tables_ptr"],
+)
+def mask_stopped_state_tables_kernel(
+    stopped_ptr,  # [req_pool_size] bool
+    req_pool_indices_ptr,  # [batch_size] int64
+    tables_ptr,  # [num_groups, batch_size, cols] contiguous int32
+    num_groups,
+    batch_size,
+    cols,
+    BLOCK_ELEMS: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Pad stopped requests' rows with ``-1`` across stacked state tables in one launch."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0).to(tl.int64)
+    cols_i64 = tl.cast(cols, tl.int64)
+    elems_per_group = tl.cast(batch_size, tl.int64) * cols_i64
+    total = tl.cast(num_groups, tl.int64) * elems_per_group
+    offs = pid * BLOCK_ELEMS + tl.arange(0, BLOCK_ELEMS)
+    mask = offs < total
+    in_group = offs % elems_per_group
+    row = in_group // cols_i64
+    pool_idx = tl.load(req_pool_indices_ptr + row, mask=mask, other=0).to(tl.int64)
+    is_stopped = tl.load(stopped_ptr + pool_idx, mask=mask, other=0) != 0
+    tl.store(
+        tables_ptr + offs,
+        tl.full([BLOCK_ELEMS], -1, dtype=tables_ptr.dtype.element_ty),
+        mask=mask & is_stopped,
+    )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def mask_stopped_state_tables(
+    stopped: torch.Tensor,  # [req_pool_size] bool
+    req_pool_indices: torch.Tensor,  # [batch_size] int64
+    stacked_tables: torch.Tensor,  # [num_groups, batch_size, cols] contiguous
+) -> None:
+    """In-place ``-1`` fill for stopped rows across stacked state block tables."""
+    if stacked_tables.ndim != 3 or not stacked_tables.is_contiguous():
+        raise ValueError(
+            "mask_stopped_state_tables requires a contiguous 3D stacked view"
+        )
+    num_groups, batch_size, cols = stacked_tables.shape
+    total = num_groups * batch_size * cols
+    if total == 0:
+        return
+    if req_pool_indices.shape[0] != batch_size:
+        raise ValueError(
+            f"mask_stopped_state_tables batch mismatch: {req_pool_indices.shape[0]} vs {batch_size}"
+        )
+    BLOCK_ELEMS = 128
+    grid = (triton.cdiv(total, BLOCK_ELEMS),)
+    use_pdl = pdl_enabled() and stacked_tables.is_cuda
+    launch_kwargs = {"launch_pdl": True} if use_pdl else {}
+    mask_stopped_state_tables_kernel[grid](
+        stopped,
+        req_pool_indices,
+        stacked_tables,
+        num_groups,
+        batch_size,
+        cols,
+        BLOCK_ELEMS=BLOCK_ELEMS,
+        ENABLE_PDL=use_pdl,
+        **launch_kwargs,
     )
 
 

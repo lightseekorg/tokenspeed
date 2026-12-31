@@ -71,16 +71,13 @@ constexpr std::int64_t kMaxPeerDiskWaitUs = 50'000;
 }  // namespace
 
 Scheduler::PeerStats Scheduler::GetPeerStats() const {
-    PeerStats stats{.frozen_targets = peer_frozen_targets_.size(),
+    const PeerTargetLeases::FrozenStats frozen = peer_target_leases_.GetFrozenStats();
+    PeerStats stats{.frozen_targets = frozen.frozen_targets,
+                    .frozen_blocks = frozen.frozen_blocks,
                     .landed_tokens = peer_landed_tokens_,
                     .failed_landings = peer_failed_landings_,
                     .unused_host_landings = peer_unused_host_landings_,
-                    .frozen_landings = peer_frozen_landings_};
-    for (const auto& lease : peer_frozen_targets_) {
-        if (const auto it = peer_target_holds_.find(lease); it != peer_target_holds_.end()) {
-            stats.frozen_blocks += it->second.size();
-        }
-    }
+                    .frozen_landings = frozen.frozen_landings};
     if (peer_offer_tickets_) {
         stats.leases = peer_offer_tickets_->NumLeases();
         stats.pinned_blocks = peer_offer_tickets_->NumPinnedBlocks();
@@ -159,17 +156,13 @@ void Scheduler::handleEvent(const cache::PeerTargetRetired& event) {
 
 void Scheduler::handleEvent(const cache::PeerFetchDone& event) {
     if (config_.peer_config && config_.peer_config->versioned_shards) {
-        auto attempt = peer_target_attempts_.find(event.request_id);
-        if (attempt == peer_target_attempts_.end() || attempt->second != event.lease) return;
         // A frozen landing can publish only a fallback, never readable tokens.
         if (event.frozen && event.num_tokens != 0) return;
-        peer_target_attempts_.erase(attempt);
-        if (event.frozen) {
-            if (peer_target_holds_.contains(event.lease) && peer_frozen_targets_.insert(event.lease).second) {
-                ++peer_frozen_landings_;
-            }
-        } else {
-            RetirePeerTarget(event.lease);
+        const auto disposition = event.frozen ? PeerTargetLeases::AttemptDisposition::kFreeze
+                                              : PeerTargetLeases::AttemptDisposition::kRetire;
+        if (peer_target_leases_.FinishAttempt(event.request_id, event.lease, disposition) ==
+            PeerTargetLeases::FinishResult::kIgnored) {
+            return;
         }
     }
     Request* request = findRequest(event.request_id);
@@ -266,7 +259,7 @@ bool Scheduler::ClosePeerOffer(const PeerLeaseId& lease, std::int64_t /*now_us*/
 std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens,
                                                              bool& retry) {
     retry = false;
-    if (!async_host_peer_ || !forward_allowed_ || !peer_frozen_targets_.empty()) return std::nullopt;
+    if (!async_host_peer_ || !forward_allowed_ || peer_target_leases_.HasFrozenTargets()) return std::nullopt;
     const auto it = peer_host_grants_.find(lease);
     if (it == peer_host_grants_.end()) return std::nullopt;
     auto grant = it->second.lock();
@@ -305,8 +298,9 @@ std::optional<PeerFetchOperation> Scheduler::ReservePeerHost(const PeerLeaseId& 
     if (config_.peer_config->versioned_shards) {
         started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
         started->fetch.tokens.assign(tokens.begin(), tokens.end());
-        peer_target_attempts_.emplace(started->fetch.request_id, lease);
-        peer_target_holds_.emplace(lease, peer_host_landings_->Blocks(started->lease.OperationId()));
+        // PeerHostLandings::Start enforces one landing per request and non-empty destinations.
+        peer_target_leases_.TrackAttempt(started->fetch.request_id, lease,
+                                         peer_host_landings_->Blocks(started->lease.OperationId()));
     }
     grant->landing = std::move(started->lease);
     return std::move(started->fetch);
@@ -354,8 +348,9 @@ void Scheduler::startPeerHostLanding(Request& request) {
                   started->fetch.begin_tokens, hit.num_tokens, request.PeerHolder(),
                   started->fetch.destinations.size());
     if (config_.peer_config->versioned_shards) {
-        peer_target_attempts_.emplace(request.Id(), hit.lease);
-        peer_target_holds_.emplace(hit.lease, peer_host_landings_->Blocks(started->lease.OperationId()));
+        // PeerHostLandings::Start enforces one landing per request and non-empty destinations.
+        peer_target_leases_.TrackAttempt(request.Id(), hit.lease,
+                                         peer_host_landings_->Blocks(started->lease.OperationId()));
         started->fetch.checkpoint = std::move(hit.checkpoint);
         const auto hashes = request.PromptPrefixHashes(hit.num_tokens / config_.prefix_granularity);
         started->fetch.prefix_hashes.assign(hashes.begin(), hashes.end());
@@ -378,7 +373,7 @@ void Scheduler::preparePeer(Request& request, bool planning_forward) {
     if (submitted == nullptr) {
         return;
     }
-    if (!peer_frozen_targets_.empty() && !request.PeerHolder().empty()) {
+    if (peer_target_leases_.HasFrozenTargets() && !request.PeerHolder().empty()) {
         // A failed read still owns Host blocks and may occupy the reader's
         // transport workers. Do not add landings, including previously answered
         // offers, until TargetRetired releases every frozen target. Normal local

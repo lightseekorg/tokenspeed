@@ -22,16 +22,16 @@
 
 namespace tokenspeed::test {
 
-TEST(ExecutionEventTest, StoresConcreteEventsInInsertionOrder) {
+TEST_CASE("ExecutionEventTest.StoresConcreteEventsInInsertionOrder") {
     ExecutionEvent event;
     event.With(cache::WriteBackDone{.op_id = 7})
         .With(forward::Abort{.request_id = "r0"})
         .With(pd::BootstrappedEvent{"r1"});
 
-    ASSERT_EQ(event.Events().size(), 3u);
-    EXPECT_TRUE(std::holds_alternative<cache::WriteBackDone>(event.Events()[0]));
-    EXPECT_TRUE(std::holds_alternative<forward::Abort>(event.Events()[1]));
-    EXPECT_TRUE(std::holds_alternative<pd::BootstrappedEvent>(event.Events()[2]));
+    REQUIRE(event.Events().size() == 3u);
+    CHECK(std::holds_alternative<cache::WriteBackDone>(event.Events()[0]));
+    CHECK(std::holds_alternative<forward::Abort>(event.Events()[1]));
+    CHECK(std::holds_alternative<pd::BootstrappedEvent>(event.Events()[2]));
 }
 
 inline const ForwardBatch* FindForwardBatch(const std::vector<Operation>& operations) {
@@ -64,58 +64,72 @@ protected:
     }
 };
 
-TEST_F(FinishOnlyWriteBackTestSuite, PrefillStreamsMlaPagesDecodeDefersUntilFinish) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FinishOnlyWriteBackTestSuite>,
+                 "FinishOnlyWriteBackTestSuite.PrefillStreamsMlaPagesDecodeDefersUntilFinish") {
     Submit(MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1));
     const ExecutionPlan prefill = PlanOnce();
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(prefill).empty())
-        << "the first prefill admit has no completed pages yet";
+    {
+        INFO("the first prefill admit has no completed pages yet");
+        CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(prefill).empty());
+    }
     SendForwardDone("r0", {42});
 
     const ExecutionPlan after_prefill = PlanOnce();
     std::vector<CacheOperation> prefill_stores = ExtractCacheOpsOfKind<WriteBackBatch>(after_prefill);
-    ASSERT_EQ(prefill_stores.size(), 1u) << "completed prompt pages stream when leaving prefill";
+    {
+        INFO("completed prompt pages stream when leaving prefill");
+        REQUIRE(prefill_stores.size() == 1u);
+    }
     const auto& prefill_write_back = std::get<WriteBackBatch>(prefill_stores.front());
-    ASSERT_EQ(prefill_write_back.op_ids.size(), 1u);
-    ASSERT_EQ(prefill_write_back.group_ids.size(), 1u);
-    EXPECT_EQ(prefill_write_back.group_ids.front(), (std::vector<std::uint32_t>{0, 0}));
+    REQUIRE(prefill_write_back.op_ids.size() == 1u);
+    REQUIRE(prefill_write_back.group_ids.size() == 1u);
+    CHECK(prefill_write_back.group_ids.front() == (std::vector<std::uint32_t>{0, 0}));
     SendWriteBackDone(prefill_write_back.op_ids.front());
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 2);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 2);
     const HostCacheStats after_publication = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(after_publication.publication_stores.ops, 1u);
-    EXPECT_EQ(after_publication.publication_stores.blocks, (std::vector<std::uint64_t>{2}));
-    EXPECT_EQ(after_publication.finish_stores.ops, 0u);
+    CHECK(after_publication.publication_stores.ops == 1u);
+    CHECK(after_publication.publication_stores.blocks == (std::vector<std::uint64_t>{2}));
+    CHECK(after_publication.finish_stores.ops == 0u);
 
     SendForwardDone("r0", {43});
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
     SendForwardDone("r0", {44});
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty())
-        << "ordinary decode must not stream a newly completed MLA page";
+    {
+        INFO("ordinary decode must not stream a newly completed MLA page");
+        CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
+    }
     SendForwardDone("r0", {45});
     SendFinish("r0");
 
     const ExecutionPlan finish_plan = PlanOnce();
     const std::vector<CacheOperation> finish_stores = ExtractCacheOpsOfKind<WriteBackBatch>(finish_plan);
-    ASSERT_EQ(finish_stores.size(), 1u);
+    REQUIRE(finish_stores.size() == 1u);
     const auto& finish_write_back = std::get<WriteBackBatch>(finish_stores.front());
-    ASSERT_EQ(finish_write_back.group_ids.size(), 1u);
-    EXPECT_EQ(finish_write_back.group_ids.front(), (std::vector<std::uint32_t>{0, 0}))
-        << "finish writes the new decode MLA page and the partial page at the computed frontier (7 tokens: page "
-           "2 plus a one-token tail)";
+    REQUIRE(finish_write_back.group_ids.size() == 1u);
+    {
+        INFO(
+            "finish writes the new decode MLA page and the partial page at the computed frontier (7 tokens: page "
+            "2 plus a one-token tail)");
+        CHECK(finish_write_back.group_ids.front() == (std::vector<std::uint32_t>{0, 0}));
+    }
     SendWriteBackDone(finish_write_back.op_ids.front());
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 4);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 4);
     // Finish requeues the whole chain: the two prompt pages are skipped as
     // already on Host, the decode page and the tail are stored.
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.publication_stores.ops, 1u) << "decode publishes nothing to Host";
-    EXPECT_EQ(stats.finish_stores.ops, 1u);
-    EXPECT_EQ(stats.finish_stores.blocks, (std::vector<std::uint64_t>{2}));
-    EXPECT_EQ(stats.finish_stores.host_cached, 2u);
-    EXPECT_EQ(
-        stats.finish_stores.in_flight + stats.finish_stores.evicted_before_drain + stats.finish_stores.no_placement,
-        0u);
+    {
+        INFO("decode publishes nothing to Host");
+        CHECK(stats.publication_stores.ops == 1u);
+    }
+    CHECK(stats.finish_stores.ops == 1u);
+    CHECK(stats.finish_stores.blocks == (std::vector<std::uint64_t>{2}));
+    CHECK(stats.finish_stores.host_cached == 2u);
+    CHECK(stats.finish_stores.in_flight + stats.finish_stores.evicted_before_drain + stats.finish_stores.no_placement ==
+          0u);
 }
 
-TEST_F(FinishOnlyWriteBackTestSuite, FinishStoresTheTailOfAOneTokenPrompt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FinishOnlyWriteBackTestSuite>,
+                 "FinishOnlyWriteBackTestSuite.FinishStoresTheTailOfAOneTokenPrompt") {
     Submit(RequestSpec{.request_id = "r0", .tokens = {1}});
     PlanOnce();
     SendForwardDone("r0", {42});
@@ -124,13 +138,14 @@ TEST_F(FinishOnlyWriteBackTestSuite, FinishStoresTheTailOfAOneTokenPrompt) {
     // One computed token: no full page, but the partial page [0, 1) is a
     // resumable boundary for any prompt starting with that token.
     const std::vector<CacheOperation> finish_stores = ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce());
-    ASSERT_EQ(finish_stores.size(), 1u);
+    REQUIRE(finish_stores.size() == 1u);
     const auto& finish_write_back = std::get<WriteBackBatch>(finish_stores.front());
-    EXPECT_EQ(finish_write_back.group_ids.front(), (std::vector<std::uint32_t>{0}));
-    EXPECT_EQ(finish_write_back.page_offsets.front(), (std::vector<std::int32_t>{0}));
+    CHECK(finish_write_back.group_ids.front() == (std::vector<std::uint32_t>{0}));
+    CHECK(finish_write_back.page_offsets.front() == (std::vector<std::int32_t>{0}));
 }
 
-TEST_F(FinishOnlyWriteBackTestSuite, AbortEmitsNoStore) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FinishOnlyWriteBackTestSuite>,
+                 "FinishOnlyWriteBackTestSuite.AbortEmitsNoStore") {
     Submit(MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1));
     PlanOnce();
     SendForwardDone("r0", {42});
@@ -138,13 +153,15 @@ TEST_F(FinishOnlyWriteBackTestSuite, AbortEmitsNoStore) {
     SendForwardDone("r0", {43});
     SendAbortEvent("r0");
 
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
     const TierTransferManager::WriteBackStats finish_stores = scheduler_->GetHostCacheStats().finish_stores;
-    EXPECT_EQ(finish_stores.ops, 0u);
-    EXPECT_EQ(finish_stores.host_cached + finish_stores.in_flight + finish_stores.evicted_before_drain +
-                  finish_stores.no_placement + finish_stores.blocks[0],
-              0u)
-        << "an abort drains no finish candidate";
+    CHECK(finish_stores.ops == 0u);
+    {
+        INFO("an abort drains no finish candidate");
+        CHECK(finish_stores.host_cached + finish_stores.in_flight + finish_stores.evicted_before_drain +
+                  finish_stores.no_placement + finish_stores.blocks[0] ==
+              0u);
+    }
 }
 
 class FinishOnlyHybridWriteBackTestSuite : public FinishOnlyWriteBackTestSuite {
@@ -167,65 +184,76 @@ protected:
     }
 };
 
-TEST_F(FinishOnlyHybridWriteBackTestSuite, FinishStoresDecodeMlaPagesAndTheFinalKdaStates) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FinishOnlyHybridWriteBackTestSuite>,
+                 "FinishOnlyHybridWriteBackTestSuite.FinishStoresDecodeMlaPagesAndTheFinalKdaStates") {
     Submit(MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1));
     const ExecutionPlan prefill = PlanOnce();
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(prefill).empty());
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(prefill).empty());
     SendForwardDone("r0", {42});
 
     const ExecutionPlan after_prefill = PlanOnce();
     std::vector<CacheOperation> prefill_stores = ExtractCacheOpsOfKind<WriteBackBatch>(after_prefill);
-    ASSERT_EQ(prefill_stores.size(), 1u);
+    REQUIRE(prefill_stores.size() == 1u);
     const auto& prefill_write_back = std::get<WriteBackBatch>(prefill_stores.front());
-    ASSERT_EQ(prefill_write_back.group_ids.size(), 1u);
-    EXPECT_EQ(prefill_write_back.group_ids.front(), (std::vector<std::uint32_t>{0, 0, 1, 2, 3}))
-        << "the prompt end streams every MLA page plus the prompt-end state of each of three KDA groups";
+    REQUIRE(prefill_write_back.group_ids.size() == 1u);
+    {
+        INFO("the prompt end streams every MLA page plus the prompt-end state of each of three KDA groups");
+        CHECK(prefill_write_back.group_ids.front() == (std::vector<std::uint32_t>{0, 0, 1, 2, 3}));
+    }
     SendWriteBackDone(prefill_write_back.op_ids.front());
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 5);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 5);
 
     SendForwardDone("r0", {43});
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
     SendForwardDone("r0", {44});
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty())
-        << "ordinary decode must not stream the new MLA page or a state";
+    {
+        INFO("ordinary decode must not stream the new MLA page or a state");
+        CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce()).empty());
+    }
     SendForwardDone("r0", {45});
     SendFinish("r0");
     const std::vector<CacheOperation> finish_stores = ExtractCacheOpsOfKind<WriteBackBatch>(PlanOnce());
-    ASSERT_EQ(finish_stores.size(), 1u);
+    REQUIRE(finish_stores.size() == 1u);
     const auto& finish_write_back = std::get<WriteBackBatch>(finish_stores.front());
-    ASSERT_EQ(finish_write_back.group_ids.size(), 1u);
-    EXPECT_EQ(finish_write_back.group_ids.front(), (std::vector<std::uint32_t>{0, 0, 1, 2, 3}))
-        << "finish writes the decode MLA page, the MLA tail and each KDA group's final state";
+    REQUIRE(finish_write_back.group_ids.size() == 1u);
+    {
+        INFO("finish writes the decode MLA page, the MLA tail and each KDA group's final state");
+        CHECK(finish_write_back.group_ids.front() == (std::vector<std::uint32_t>{0, 0, 1, 2, 3}));
+    }
     SendWriteBackDone(finish_write_back.op_ids.front());
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 10);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 10);
 }
 
-TEST_F(FinishOnlyHybridWriteBackTestSuite, FinalCheckpointSurvivesOwnerRetirementUntilHostStoreAck) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FinishOnlyHybridWriteBackTestSuite>,
+                 "FinishOnlyHybridWriteBackTestSuite.FinalCheckpointSurvivesOwnerRetirementUntilHostStoreAck") {
     Submit(RequestSpec{.request_id = "r0", .tokens = {1, 2, 3}});
     PlanOnce();
     SendForwardDone("r0", {4});
     SendFinish("r0");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
     const ExecutionPlan stores = PlanOnce();
-    ASSERT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(stores).empty());
-    EXPECT_FALSE(scheduler_->CanClearCache()) << "the pending store still pins the final KV and State blocks";
+    REQUIRE_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(stores).empty());
+    {
+        INFO("the pending store still pins the final KV and State blocks");
+        CHECK_FALSE(scheduler_->CanClearCache());
+    }
 
     // The finished request has gone; reusing its id also reuses the complete
     // unaligned checkpoint while the first request's Host store is pending.
     Submit(RequestSpec{.request_id = "r0", .tokens = {1, 2, 3, 4}});
     const ExecutionPlan hit = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(hit.Operations());
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids.size(), 1u);
-    EXPECT_EQ(batch->extend_prefix_lens.front(), 3);
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids.size() == 1u);
+    CHECK(batch->extend_prefix_lens.front() == 3);
     AckWriteBacks(stores);
     SendForwardDone("r0", {5});
     SendFinish("r0");
     const ExecutionPlan final = PlanOnce();
     AckWriteBacks(final);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_TRUE(scheduler_->CanClearCache());
-    EXPECT_TRUE(scheduler_->ClearCache());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->CanClearCache());
+    CHECK(scheduler_->ClearCache());
 }
 
 class LoadBackDoneTestSuite : public SchedulerTestSuite {
@@ -252,8 +280,10 @@ protected:
         SendForwardDone("r1", {42});
         SendFinish("r1");
         const ExecutionPlan seed_stream = PlanOnce();
-        ASSERT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(seed_stream).empty())
-            << "SetupHostCache: expected WriteBack op for r1";
+        {
+            INFO("SetupHostCache: expected WriteBack op for r1");
+            REQUIRE_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(seed_stream).empty());
+        }
         AckWriteBacks(seed_stream);
         PlanOnce();
 
@@ -275,38 +305,50 @@ protected:
 
 // After host cache is populated, a new request with same tokens should see
 // the host cache and be scheduled with reduced input_length (host pages already cached).
-TEST_F(LoadBackDoneTestSuite, LoadBackDonePrefixLenChangesInForward) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoadBackDoneTestSuite>,
+                 "LoadBackDoneTestSuite.LoadBackDonePrefixLenChangesInForward") {
     SetupHostCache();
     // The fills' admissions evicted r1's two pages after they reached Host.
     const CacheEvictor::DeviceEvictionCounts seeded = scheduler_->GetHostCacheStats().device_evictions.admission;
-    EXPECT_EQ(seeded.blocks, 2u);
-    EXPECT_EQ(seeded.host_resident, 2u);
+    CHECK(seeded.blocks == 2u);
+    CHECK(seeded.host_resident == 2u);
 
     Submit(MakeRequestSpec("r2", /*num_pages=*/2, /*start=*/1));
     auto plan = PlanOnce();
     auto* fwd = FindForwardBatch(plan.Operations());
-    ASSERT_NE(fwd, nullptr);
+    REQUIRE(fwd != nullptr);
     auto idx = FindRequestIndex(fwd, "r2");
-    ASSERT_GE(idx, 0) << "r2 should be in forward after host cache hit";
+    {
+        INFO("r2 should be in forward after host cache hit");
+        REQUIRE(idx >= 0);
+    }
 
     // With prefix_granularity=2 and 4 prefill tokens, FullPrefixPages(except_last=true)
     // yields 3 tokens → 1 matchable page. Host has 2 pages but only 1 matches.
     // unscheduled = 4 - 1*2 = 2, so input_length = 2 and extend_prefix_len = 1*prefix_granularity = 2.
-    EXPECT_EQ(fwd->input_lengths[idx], 2) << "host hit covers 1 page; 2 tokens remain";
+    {
+        INFO("host hit covers 1 page; 2 tokens remain");
+        CHECK(fwd->input_lengths[idx] == 2);
+    }
 
     if (!fwd->extend_prefix_lens.empty()) {
-        EXPECT_EQ(fwd->extend_prefix_lens[idx], 1 * PrefixGranularity())
-            << "extend_prefix_len should cover the 1 loadback page";
+        {
+            INFO("extend_prefix_len should cover the 1 loadback page");
+            CHECK(fwd->extend_prefix_lens[idx] == 1 * PrefixGranularity());
+        }
     }
     // The Device holds none of r2's prompt, so the Host wins with the one page
     // and loads it: all of it counts as a Host hit and as a Host gain.
     const HostCacheStats stats = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(stats.prefix_hits.device_hit_tokens, 0u);
-    EXPECT_EQ(stats.prefix_hits.host_hit_tokens, 2u);
-    EXPECT_EQ(stats.prefix_hits.host_gain_tokens, 2u);
-    EXPECT_EQ(stats.prefix_hits.prompt_tokens, 4u + 7u + 4u + 4u);
-    EXPECT_EQ(stats.prefix_loads.ops, 1u) << "r2's load-back of the one page";
-    EXPECT_EQ(stats.prefix_loads.blocks, (std::vector<std::uint64_t>{1}));
+    CHECK(stats.prefix_hits.device_hit_tokens == 0u);
+    CHECK(stats.prefix_hits.host_hit_tokens == 2u);
+    CHECK(stats.prefix_hits.host_gain_tokens == 2u);
+    CHECK(stats.prefix_hits.prompt_tokens == 4u + 7u + 4u + 4u);
+    {
+        INFO("r2's load-back of the one page");
+        CHECK(stats.prefix_loads.ops == 1u);
+    }
+    CHECK(stats.prefix_loads.blocks == (std::vector<std::uint64_t>{1}));
 }
 
 class DisaggDecodeAdmissionTestSuite : public SchedulerTestSuite {
@@ -351,28 +393,29 @@ protected:
     }
 };
 
-TEST_F(DisaggDecodeAdmissionTestSuite, ReservesWholeDestinationAndSurvivesRemoteCompletion) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DisaggDecodeAdmissionTestSuite>,
+                 "DisaggDecodeAdmissionTestSuite.ReservesWholeDestinationAndSurvivesRemoteCompletion") {
     Submit({MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1)});
     SendBootstrapped("r0");
 
     const ExecutionPlan admission = PlanOnce();
     const ForwardBatch* prefill = FindRemoteAdmission(admission);
-    ASSERT_NE(prefill, nullptr);
-    EXPECT_EQ(prefill->request_ids, (std::vector<std::string>{"r0"}));
-    EXPECT_EQ(prefill->input_lengths, (std::vector<std::int32_t>{4}));
-    ASSERT_EQ(prefill->BlockTables().count("full"), 1u);
-    EXPECT_EQ(prefill->BlockTables().at("full").at(0).size(), 3u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 3u);
+    REQUIRE(prefill != nullptr);
+    CHECK(prefill->request_ids == (std::vector<std::string>{"r0"}));
+    CHECK(prefill->input_lengths == (std::vector<std::int32_t>{4}));
+    REQUIRE(prefill->BlockTables().count("full") == 1u);
+    CHECK(prefill->BlockTables().at("full").at(0).size() == 3u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 3u);
 
     SendRemotePrefillDone("r0", /*bootstrap_token=*/42);
     const ExecutionPlan decode_plan = PlanOnce();
     const ForwardBatch* decode = FindForwardBatch(decode_plan.Operations());
-    ASSERT_NE(decode, nullptr);
+    REQUIRE(decode != nullptr);
     const std::int32_t r0 = FindRequestIndex(decode, "r0");
-    ASSERT_GE(r0, 0);
-    EXPECT_EQ(decode->decode_input_ids[static_cast<std::size_t>(r0)], 42);
-    ASSERT_EQ(decode->BlockTables().count("full"), 1u);
-    EXPECT_EQ(decode->BlockTables().at("full")[static_cast<std::size_t>(r0)].size(), 3u);
+    REQUIRE(r0 >= 0);
+    CHECK(decode->decode_input_ids[static_cast<std::size_t>(r0)] == 42);
+    REQUIRE(decode->BlockTables().count("full") == 1u);
+    CHECK(decode->BlockTables().at("full")[static_cast<std::size_t>(r0)].size() == 3u);
 }
 
 class DisaggDecodePriorityTestSuite : public DisaggDecodeAdmissionTestSuite {
@@ -388,29 +431,36 @@ protected:
     }
 };
 
-TEST_F(DisaggDecodePriorityTestSuite, PrefillDoneDoesNotMixWithAnotherSubmittedRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DisaggDecodePriorityTestSuite>,
+                 "DisaggDecodePriorityTestSuite.PrefillDoneDoesNotMixWithAnotherSubmittedRequest") {
     Submit(MakeRequestSpec("a", /*num_pages=*/1));
     SendBootstrapped("a");
 
     const ExecutionPlan admission = PlanOnce();
-    ASSERT_NE(FindRemoteAdmission(admission), nullptr);
-    ASSERT_EQ(FindRemoteAdmission(admission)->request_ids, (std::vector<std::string>{"a"}));
+    REQUIRE(FindRemoteAdmission(admission) != nullptr);
+    REQUIRE(FindRemoteAdmission(admission)->request_ids == (std::vector<std::string>{"a"}));
     SendRemotePrefillDone("a", /*bootstrap_token=*/42);
     Submit(MakeRequestSpec("b", /*num_pages=*/1, /*start=*/101));
     SendBootstrapped("b");
 
     const ExecutionPlan next = PlanOnce();
     const ForwardBatch* forward = FindForwardBatch(next.Operations());
-    ASSERT_NE(forward, nullptr);
-    EXPECT_EQ(forward->request_ids, (std::vector<std::string>{"a"})) << "a's bootstrap decode runs";
+    REQUIRE(forward != nullptr);
+    {
+        INFO("a's bootstrap decode runs");
+        CHECK(forward->request_ids == (std::vector<std::string>{"a"}));
+    }
     // The remote admission rides plan.remote_prefill beside the decode
     // batch: it consumes no token budget and no batch slot, so there is
     // nothing to defer for.
     const ForwardBatch* beside = FindRemoteAdmission(next);
-    ASSERT_NE(beside, nullptr) << "a remote admission rides beside the decode batch";
-    EXPECT_EQ(beside->request_ids, (std::vector<std::string>{"b"}));
-    EXPECT_EQ(beside->NumExtends(), 1u);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
+    {
+        INFO("a remote admission rides beside the decode batch");
+        REQUIRE(beside != nullptr);
+    }
+    CHECK(beside->request_ids == (std::vector<std::string>{"b"}));
+    CHECK(beside->NumExtends() == 1u);
+    CHECK(scheduler_->DecodingSize() == 1u);
 }
 
 // D-role retraction: two request slots, six usable Device parents. "running"
@@ -446,13 +496,13 @@ protected:
         SendBootstrapped("running");
         SendBootstrapped("other");
         ExecutionPlan first = PlanOnce();
-        ASSERT_NE(FindRemoteAdmission(first), nullptr);
-        ASSERT_EQ(FindRemoteAdmission(first)->request_ids, (std::vector<std::string>{"running"}));
+        REQUIRE(FindRemoteAdmission(first) != nullptr);
+        REQUIRE(FindRemoteAdmission(first)->request_ids == (std::vector<std::string>{"running"}));
         ExecutionPlan second = PlanOnce();
-        ASSERT_NE(FindRemoteAdmission(second), nullptr);
-        ASSERT_EQ(FindRemoteAdmission(second)->request_ids, (std::vector<std::string>{"other"}));
+        REQUIRE(FindRemoteAdmission(second) != nullptr);
+        REQUIRE(FindRemoteAdmission(second)->request_ids == (std::vector<std::string>{"other"}));
         SendRemotePrefillDone("running", /*bootstrap_token=*/42);
-        ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+        REQUIRE(scheduler_->AvailableLcmBlocks() == 0);
 
         Submit({MakeRequestSpec("blocked", /*num_pages=*/2, /*start=*/101)});
         SendBootstrapped("blocked");
@@ -460,19 +510,30 @@ protected:
         for (const std::int32_t token : {43, 44}) {
             ExecutionPlan decode = PlanOnce();
             const ForwardBatch* forward = FindForwardBatch(decode.Operations());
-            ASSERT_NE(forward, nullptr);
-            ASSERT_EQ(forward->request_ids, (std::vector<std::string>{"running"}));
-            ASSERT_EQ(FindRemoteAdmission(decode), nullptr) << "blocked does not fit";
-            ASSERT_EQ(scheduler_->RetractedSize(), 0u) << "a request with a forward out is never retracted";
+            REQUIRE(forward != nullptr);
+            REQUIRE(forward->request_ids == (std::vector<std::string>{"running"}));
+            {
+                INFO("blocked does not fit");
+                REQUIRE(FindRemoteAdmission(decode) == nullptr);
+            }
+            {
+                INFO("a request with a forward out is never retracted");
+                REQUIRE(scheduler_->RetractedSize() == 0u);
+            }
             SendForwardDone("running", {token});
         }
         retract = PlanOnce();
-        ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "running gave way";
-        ASSERT_TRUE(FindForwardBatch(retract.Operations())->request_ids.empty());
-        ASSERT_NE(FindRemoteAdmission(retract), nullptr);
-        ASSERT_EQ(FindRemoteAdmission(retract)->request_ids, (std::vector<std::string>{"blocked"}))
-            << "the freed pages serve the waiting prompt in the same round";
-        ASSERT_EQ(scheduler_->RequestTokenSize("running"), 7);
+        {
+            INFO("running gave way");
+            REQUIRE(scheduler_->RetractedSize() == 1u);
+        }
+        REQUIRE(FindForwardBatch(retract.Operations())->request_ids.empty());
+        REQUIRE(FindRemoteAdmission(retract) != nullptr);
+        {
+            INFO("the freed pages serve the waiting prompt in the same round");
+            REQUIRE(FindRemoteAdmission(retract)->request_ids == (std::vector<std::string>{"blocked"}));
+        }
+        REQUIRE(scheduler_->RequestTokenSize("running") == 7);
     }
 
     void FinishRemote(const std::string& request_id, std::int32_t bootstrap_token) {
@@ -577,7 +638,10 @@ protected:
         Submit({spec});
         SendBootstrapped(spec.request_id);
         ExecutionPlan admission = PlanOnce();
-        EXPECT_NE(FindRemoteAdmission(admission), nullptr) << spec.request_id;
+        {
+            INFO(spec.request_id);
+            CHECK(FindRemoteAdmission(admission) != nullptr);
+        }
         SendRemotePrefillDone(spec.request_id, /*bootstrap_token=*/42);
         SendFinish(spec.request_id);
         PlanOnce();
@@ -585,12 +649,13 @@ protected:
     }
 };
 
-TEST_F(DecodeWriteBackTestSuite, ARemoteAdmissionLoadsItsHostHitAndLandsOnlyPastIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeWriteBackTestSuite>,
+                 "DecodeWriteBackTestSuite.ARemoteAdmissionLoadsItsHostHitAndLandsOnlyPastIt") {
     LandAndFinish(MakeRequestSpec("seed", /*num_pages=*/2, /*start=*/1));
     // Three pages and the decode room fill the Device: seed's cached pages
     // are evicted and written back.
     const ExecutionPlan pressure = LandAndFinish(MakeRequestSpec("pressure", /*num_pages=*/3, /*start=*/101));
-    ASSERT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(pressure).empty());
+    REQUIRE_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(pressure).empty());
     AckWriteBacks(pressure);
 
     // hit continues seed's prompt by a page. The Device no longer holds
@@ -599,14 +664,21 @@ TEST_F(DecodeWriteBackTestSuite, ARemoteAdmissionLoadsItsHostHitAndLandsOnlyPast
     SendBootstrapped("hit");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* landing = FindRemoteAdmission(plan);
-    ASSERT_NE(landing, nullptr);
-    EXPECT_EQ(landing->request_ids, std::vector<std::string>{"hit"});
-    EXPECT_EQ(landing->extend_prefix_lens, std::vector<std::int32_t>{4}) << "the peer sends only the third page";
-    EXPECT_EQ(landing->input_lengths, std::vector<std::int32_t>{2});
-    EXPECT_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(plan).empty()) << "the Host hit is loaded";
+    REQUIRE(landing != nullptr);
+    CHECK(landing->request_ids == std::vector<std::string>{"hit"});
+    {
+        INFO("the peer sends only the third page");
+        CHECK(landing->extend_prefix_lens == std::vector<std::int32_t>{4});
+    }
+    CHECK(landing->input_lengths == std::vector<std::int32_t>{2});
+    {
+        INFO("the Host hit is loaded");
+        CHECK_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(plan).empty());
+    }
 }
 
-TEST_F(DecodeRetractionCapacityTestSuite, AdmissionDoesNotReserveFutureRetractionCapacity) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionCapacityTestSuite>,
+                 "DecodeRetractionCapacityTestSuite.AdmissionDoesNotReserveFutureRetractionCapacity") {
     RequestSpec longest = MakeRequestSpec("a", /*num_pages=*/2, /*start=*/1);
     longest.max_new_tokens = 6;  // five-parent maximum retraction state
     RequestSpec short_b = MakeRequestSpec("b", /*num_pages=*/2, /*start=*/101);
@@ -623,59 +695,80 @@ TEST_F(DecodeRetractionCapacityTestSuite, AdmissionDoesNotReserveFutureRetractio
     // their KV arrives.
     const ExecutionPlan first_plan = PlanOnce();
     const ForwardBatch* first = FindRemoteAdmission(first_plan);
-    ASSERT_NE(first, nullptr);
-    EXPECT_EQ(first->request_ids, (std::vector<std::string>{"a"}));
+    REQUIRE(first != nullptr);
+    CHECK(first->request_ids == (std::vector<std::string>{"a"}));
     const ExecutionPlan second_plan = PlanOnce();
     const ForwardBatch* second = FindRemoteAdmission(second_plan);
-    ASSERT_NE(second, nullptr);
-    EXPECT_EQ(second->request_ids, (std::vector<std::string>{"b"}));
+    REQUIRE(second != nullptr);
+    CHECK(second->request_ids == (std::vector<std::string>{"b"}));
     const ExecutionPlan third_plan = PlanOnce();
     const ForwardBatch* third = FindRemoteAdmission(third_plan);
-    ASSERT_NE(third, nullptr);
-    EXPECT_EQ(third->request_ids, (std::vector<std::string>{"c"}));
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
+    REQUIRE(third != nullptr);
+    CHECK(third->request_ids == (std::vector<std::string>{"c"}));
+    CHECK(scheduler_->WaitingSize() == 0u);
 }
 
-TEST_F(DecodeRetractionL2TestSuite, InitialAdmissionAndDecodeDoNotUsePrefixL2) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionL2TestSuite>,
+                 "DecodeRetractionL2TestSuite.InitialAdmissionAndDecodeDoNotUsePrefixL2") {
     Submit({MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1)});
     SendBootstrapped("r0");
 
     const ExecutionPlan admission = PlanOnce();
-    EXPECT_TRUE(ExtractCacheOps(admission).empty());
-    ASSERT_NE(FindForwardBatch(admission.Operations()), nullptr);
+    CHECK(ExtractCacheOps(admission).empty());
+    REQUIRE(FindForwardBatch(admission.Operations()) != nullptr);
 
     SendRemotePrefillDone("r0", /*bootstrap_token=*/42);
     const ExecutionPlan decode = PlanOnce();
-    EXPECT_TRUE(ExtractCacheOps(decode).empty());
-    ASSERT_NE(FindForwardBatch(decode.Operations()), nullptr);
+    CHECK(ExtractCacheOps(decode).empty());
+    REQUIRE(FindForwardBatch(decode.Operations()) != nullptr);
 }
 
-TEST_F(DecodeRetractionL2TestSuite, AnAbortedVictimStopsQualifyingForReadmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionL2TestSuite>,
+                 "DecodeRetractionL2TestSuite.AnAbortedVictimStopsQualifyingForReadmission") {
     // Readmission order is read off the Retracted states themselves, so a
     // victim that dies while retracted simply stops qualifying -- there is no
     // separate queue that could still name it -- and its image dies with it.
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
-    ASSERT_NE(FindSnapshotStore(retract), nullptr);
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 6) << "6 computed tokens end on a page boundary: no tail page";
+    REQUIRE(FindSnapshotStore(retract) != nullptr);
+    CHECK(scheduler_->WaitingSize() == 1u);
+    {
+        INFO("6 computed tokens end on a page boundary: no tail page");
+        CHECK(scheduler_->SnapshotPoolFreeBlocks() == 6);
+    }
     AckImageStores(retract);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 3) << "the image pins its three published pages on Host";
+    {
+        INFO("the image pins its three published pages on Host");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 3);
+    }
 
     // The victim dies before it is ever restored.
     SendAbortEvent("running");
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u) << "the aborted victim leaves the waiting set";
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 6) << "its image is released";
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0) << "and its Host L2 pins; the entries stay cached";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 3);
+    {
+        INFO("the aborted victim leaves the waiting set");
+        CHECK(scheduler_->WaitingSize() == 0u);
+    }
+    {
+        INFO("its image is released");
+        CHECK(scheduler_->SnapshotPoolFreeBlocks() == 6);
+    }
+    {
+        INFO("and its Host L2 pins; the entries stay cached");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    }
+    CHECK(scheduler_->HostPoolCachedBlocks() == 3);
 
     FinishRemote("blocked", /*bootstrap_token=*/142);
     FinishRemote("other", /*bootstrap_token=*/242);
     const ExecutionPlan after_abort = PlanOnce();
-    EXPECT_EQ(FindRestore(after_abort), nullptr) << "an aborted victim must not be restored";
+    {
+        INFO("an aborted victim must not be restored");
+        CHECK(FindRestore(after_abort) == nullptr);
+    }
 }
 
-TEST_F(DecodeRetractionL2TestSuite, RetractionLetsBlockedAdmissionRunAndRestoresTheVictimLater) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionL2TestSuite>,
+                 "DecodeRetractionL2TestSuite.RetractionLetsBlockedAdmissionRunAndRestoresTheVictimLater") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
 
@@ -683,33 +776,59 @@ TEST_F(DecodeRetractionL2TestSuite, RetractionLetsBlockedAdmissionRunAndRestores
     // pages; its tail leg -- here only the slot-state blob, since 6 computed
     // tokens end on a page boundary -- is the snapshot store.
     const auto write_back_ops = ExtractCacheOpsOfKind<WriteBackBatch>(retract);
-    ASSERT_EQ(write_back_ops.size(), 1u);
+    REQUIRE(write_back_ops.size() == 1u);
     const auto& write_back = std::get<WriteBackBatch>(write_back_ops.front());
-    ASSERT_EQ(write_back.op_ids.size(), 1u);
-    EXPECT_EQ(write_back.source_pinned, std::vector<bool>{false})
-        << "the victim's pages are granted away this round; the runtime must order the copy ahead of reuse";
-    EXPECT_EQ(write_back.src_pages.at(0).size(), 3u);
+    REQUIRE(write_back.op_ids.size() == 1u);
+    {
+        INFO("the victim's pages are granted away this round; the runtime must order the copy ahead of reuse");
+        CHECK(write_back.source_pinned == std::vector<bool>{false});
+    }
+    CHECK(write_back.src_pages.at(0).size() == 3u);
     // Every published slot of the attempt took the L2 leg.
     const HostCacheStats retracted = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(retracted.retraction_stores.ops, 1u);
-    EXPECT_EQ(retracted.retraction_stores.blocks, (std::vector<std::uint64_t>{3}));
-    EXPECT_EQ(retracted.retraction_stores.host_cached + retracted.retraction_stores.in_flight +
-                  retracted.retraction_stores.snapshot_fallback + retracted.retraction_stores.image_refused,
-              0u);
+    CHECK(retracted.retraction_stores.ops == 1u);
+    CHECK(retracted.retraction_stores.blocks == (std::vector<std::uint64_t>{3}));
+    CHECK(retracted.retraction_stores.host_cached + retracted.retraction_stores.in_flight +
+              retracted.retraction_stores.snapshot_fallback + retracted.retraction_stores.image_refused ==
+          0u);
     const SnapshotStoreBatch* store = FindSnapshotStore(retract);
-    ASSERT_NE(store, nullptr) << "the tail leg always rides the plan: it carries the slot-state blob";
-    EXPECT_EQ(store->request_ids, (std::vector<std::string>{"running"}));
-    EXPECT_TRUE(store->src_pages.at(0).empty());
-    EXPECT_EQ(store->snapshot_slots.at(0), 1) << "one blob slot, numbered from 1";
-    EXPECT_GE(store->request_pool_indices.at(0), 1) << "the victim's slot, to export from";
-    EXPECT_EQ(FindRestore(retract), nullptr) << "nothing is restored while its image is still in flight";
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u) << "the Retracted request remains visible as scheduler pressure";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0) << "other and blocked hold the pool";
+    {
+        INFO("the tail leg always rides the plan: it carries the slot-state blob");
+        REQUIRE(store != nullptr);
+    }
+    CHECK(store->request_ids == (std::vector<std::string>{"running"}));
+    CHECK(store->src_pages.at(0).empty());
+    {
+        INFO("one blob slot, numbered from 1");
+        CHECK(store->snapshot_slots.at(0) == 1);
+    }
+    {
+        INFO("the victim's slot, to export from");
+        CHECK(store->request_pool_indices.at(0) >= 1);
+    }
+    {
+        INFO("nothing is restored while its image is still in flight");
+        CHECK(FindRestore(retract) == nullptr);
+    }
+    {
+        INFO("the Retracted request remains visible as scheduler pressure");
+        CHECK(scheduler_->WaitingSize() == 1u);
+    }
+    {
+        INFO("other and blocked hold the pool");
+        CHECK(scheduler_->AvailableLcmBlocks() == 0);
+    }
 
     SendWriteBackDone(write_back.op_ids.front());
     SendWriteBackDone(write_back.op_ids.front());  // Duplicate ACK is ignored.
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 3) << "the L2 leg's ACK publishes the Host entries";
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 3) << "and the suspended request pins every one of them";
+    {
+        INFO("the L2 leg's ACK publishes the Host entries");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 3);
+    }
+    {
+        INFO("and the suspended request pins every one of them");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 3);
+    }
     SendSnapshotDone(store->op_ids.front());
     SendSnapshotDone(store->op_ids.front());  // Duplicate ACK is ignored.
 
@@ -717,81 +836,121 @@ TEST_F(DecodeRetractionL2TestSuite, RetractionLetsBlockedAdmissionRunAndRestores
     // and blocked hold the pool: it waits and retracts nobody.
     FinishRemote("blocked", /*bootstrap_token=*/142);
     const ExecutionPlan waiting = PlanOnce();
-    EXPECT_EQ(FindRestore(waiting), nullptr);
-    EXPECT_EQ(scheduler_->RetractedSize(), 1u);
-    EXPECT_TRUE(scheduler_->PdTransferPinned("other")) << "other is never a victim";
+    CHECK(FindRestore(waiting) == nullptr);
+    CHECK(scheduler_->RetractedSize() == 1u);
+    {
+        INFO("other is never a victim");
+        CHECK(scheduler_->PdTransferPinned("other"));
+    }
     FinishRemote("other", /*bootstrap_token=*/242);
 
     // The restore rides beside an empty decode batch: no local prefill, no
     // load-back, and the request is schedulable only after the ACK.
     const ExecutionPlan recovery = PlanOnce();
-    ASSERT_TRUE(FindForwardBatch(recovery.Operations())->request_ids.empty());
-    EXPECT_TRUE(ExtractCacheOpsOfKind<LoadBackBatch>(recovery).empty());
+    REQUIRE(FindForwardBatch(recovery.Operations())->request_ids.empty());
+    CHECK(ExtractCacheOpsOfKind<LoadBackBatch>(recovery).empty());
     const SnapshotRestoreBatch* restore = FindRestore(recovery);
-    ASSERT_NE(restore, nullptr);
-    EXPECT_EQ(restore->request_ids, (std::vector<std::string>{"running"}));
-    EXPECT_EQ(restore->snapshot_slots.at(0), 1);
-    EXPECT_GE(restore->request_pool_indices.at(0), 1) << "the new slot, to import into";
-    EXPECT_EQ(restore->src_pages.at(0).size(), 3u) << "the published pages come back from L2";
-    for (const std::uint8_t tier : restore->source_tiers.at(0)) {
-        EXPECT_EQ(tier, static_cast<std::uint8_t>(HostTier::kL2));
+    REQUIRE(restore != nullptr);
+    CHECK(restore->request_ids == (std::vector<std::string>{"running"}));
+    CHECK(restore->snapshot_slots.at(0) == 1);
+    {
+        INFO("the new slot, to import into");
+        CHECK(restore->request_pool_indices.at(0) >= 1);
     }
-    EXPECT_EQ(scheduler_->DecodingSize(), 0u) << "a retracted request returns to Decode only after the ACK";
-    EXPECT_EQ(scheduler_->WaitingSize(), 1u);
+    {
+        INFO("the published pages come back from L2");
+        CHECK(restore->src_pages.at(0).size() == 3u);
+    }
+    for (const std::uint8_t tier : restore->source_tiers.at(0)) {
+        CHECK(tier == static_cast<std::uint8_t>(HostTier::kL2));
+    }
+    {
+        INFO("a retracted request returns to Decode only after the ACK");
+        CHECK(scheduler_->DecodingSize() == 0u);
+    }
+    CHECK(scheduler_->WaitingSize() == 1u);
     const HostCacheStats restoring = scheduler_->GetHostCacheStats();
-    EXPECT_EQ(restoring.restore_loads.ops, 1u);
-    EXPECT_EQ(restoring.restore_loads.blocks, (std::vector<std::uint64_t>{3}));
-    EXPECT_EQ(restoring.prefix_loads.ops, 0u) << "a restore is no prefix-hit load";
+    CHECK(restoring.restore_loads.ops == 1u);
+    CHECK(restoring.restore_loads.blocks == (std::vector<std::uint64_t>{3}));
+    {
+        INFO("a restore is no prefix-hit load");
+        CHECK(restoring.prefix_loads.ops == 0u);
+    }
     SendRestoreDone(restore->op_ids.front());
     SendRestoreDone(restore->op_ids.front());  // Duplicate ACK is ignored.
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 0) << "the restore released the pins";
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 3) << "the entries stay cached";
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 6);
-    EXPECT_EQ(scheduler_->RequestTokenSize("running"), 7) << "the same tokens, nothing rebased";
+    CHECK(scheduler_->DecodingSize() == 1u);
+    CHECK(scheduler_->WaitingSize() == 0u);
+    {
+        INFO("the restore released the pins");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 0);
+    }
+    {
+        INFO("the entries stay cached");
+        CHECK(scheduler_->HostPoolCachedBlocks() == 3);
+    }
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 6);
+    {
+        INFO("the same tokens, nothing rebased");
+        CHECK(scheduler_->RequestTokenSize("running") == 7);
+    }
 
     const ExecutionPlan decode = PlanOnce();
     const ForwardBatch* resumed = FindForwardBatch(decode.Operations());
-    ASSERT_NE(resumed, nullptr);
-    EXPECT_EQ(resumed->request_ids, (std::vector<std::string>{"running"}));
-    EXPECT_EQ(resumed->NumExtends(), 0u) << "the D role runs no prefill of any kind";
-    EXPECT_EQ(resumed->decode_input_ids.front(), 44)
-        << "the first decode after a restore carries its input: the new slot holds no in-flight capture";
-    EXPECT_EQ(resumed->BlockTables().at("full").at(0).size(), 4u) << "3 restored pages and the decode slot";
+    REQUIRE(resumed != nullptr);
+    CHECK(resumed->request_ids == (std::vector<std::string>{"running"}));
+    {
+        INFO("the D role runs no prefill of any kind");
+        CHECK(resumed->NumExtends() == 0u);
+    }
+    {
+        INFO("the first decode after a restore carries its input: the new slot holds no in-flight capture");
+        CHECK(resumed->decode_input_ids.front() == 44);
+    }
+    {
+        INFO("3 restored pages and the decode slot");
+        CHECK(resumed->BlockTables().at("full").at(0).size() == 4u);
+    }
     SendForwardDone("running", {45});
     const ExecutionPlan next = PlanOnce();
     const ForwardBatch* ordinary = FindForwardBatch(next.Operations());
-    ASSERT_NE(ordinary, nullptr);
-    ASSERT_EQ(ordinary->request_ids, (std::vector<std::string>{"running"}));
-    EXPECT_EQ(ordinary->decode_input_ids.front(), -1) << "from the second step on the device has its own capture";
+    REQUIRE(ordinary != nullptr);
+    REQUIRE(ordinary->request_ids == (std::vector<std::string>{"running"}));
+    {
+        INFO("from the second step on the device has its own capture");
+        CHECK(ordinary->decode_input_ids.front() == -1);
+    }
 }
 
-TEST_F(DecodeRetractionOneHostParentTestSuite, PublishedSlotsWithoutAHostBlockRideTheSnapshotPool) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionOneHostParentTestSuite>,
+                 "DecodeRetractionOneHostParentTestSuite.PublishedSlotsWithoutAHostBlockRideTheSnapshotPool") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
     const TierTransferManager::WriteBackStats retraction_stores = scheduler_->GetHostCacheStats().retraction_stores;
-    EXPECT_EQ(retraction_stores.ops, 1u);
-    EXPECT_EQ(retraction_stores.blocks, (std::vector<std::uint64_t>{1}));
-    EXPECT_EQ(retraction_stores.snapshot_fallback, 2u);
-    EXPECT_EQ(retraction_stores.image_refused, 0u);
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 6 - 2);
+    CHECK(retraction_stores.ops == 1u);
+    CHECK(retraction_stores.blocks == (std::vector<std::uint64_t>{1}));
+    CHECK(retraction_stores.snapshot_fallback == 2u);
+    CHECK(retraction_stores.image_refused == 0u);
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 6 - 2);
     AckImageStores(retract);
     FinishRemote("blocked", /*bootstrap_token=*/142);
     FinishRemote("other", /*bootstrap_token=*/242);
 
     const ExecutionPlan recovery = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(recovery);
-    ASSERT_NE(restore, nullptr);
-    EXPECT_EQ(restore->src_pages.at(0).size(), 3u);
+    REQUIRE(restore != nullptr);
+    CHECK(restore->src_pages.at(0).size() == 3u);
     const TierTransferManager::LoadBackStats restore_loads = scheduler_->GetHostCacheStats().restore_loads;
-    EXPECT_EQ(restore_loads.ops, 1u);
-    EXPECT_EQ(restore_loads.blocks, (std::vector<std::uint64_t>{1})) << "the snapshot-pool rows are no L2 traffic";
+    CHECK(restore_loads.ops == 1u);
+    {
+        INFO("the snapshot-pool rows are no L2 traffic");
+        CHECK(restore_loads.blocks == (std::vector<std::uint64_t>{1}));
+    }
     AckRestores(recovery);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
+    CHECK(scheduler_->DecodingSize() == 1u);
 }
 
-TEST_F(DecodeRetractionOneSnapshotPageTestSuite, ARefusedImageAcquiresAndEvictsNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionOneSnapshotPageTestSuite>,
+                 "DecodeRetractionOneSnapshotPageTestSuite.ARefusedImageAcquiresAndEvictsNothing") {
     Submit({MakeRequestSpec("running", /*num_pages=*/2, /*start=*/1),
             MakeRequestSpec("other", /*num_pages=*/2, /*start=*/201)});
     SendBootstrapped("running");
@@ -812,38 +971,47 @@ TEST_F(DecodeRetractionOneSnapshotPageTestSuite, ARefusedImageAcquiresAndEvictsN
     // the Host's size.
     const std::int32_t host_free = scheduler_->HostPoolFreeBlocks();
     const ExecutionPlan refused = PlanOnce();
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(refused).empty());
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(refused).empty());
     const TierTransferManager::WriteBackStats retraction_stores = scheduler_->GetHostCacheStats().retraction_stores;
-    EXPECT_EQ(retraction_stores.ops, 0u);
-    EXPECT_EQ(retraction_stores.blocks, (std::vector<std::uint64_t>{0}));
-    EXPECT_EQ(retraction_stores.snapshot_fallback, 0u);
-    EXPECT_EQ(retraction_stores.image_refused, 0u);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 0);
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), host_free);
-    ASSERT_EQ(refused.aborts.size(), 1u);
-    EXPECT_EQ(refused.aborts.front().request_id, "running");
-    EXPECT_NE(refused.aborts.front().detail.find("--kvstore-size"), std::string::npos) << refused.aborts.front().detail;
+    CHECK(retraction_stores.ops == 0u);
+    CHECK(retraction_stores.blocks == (std::vector<std::uint64_t>{0}));
+    CHECK(retraction_stores.snapshot_fallback == 0u);
+    CHECK(retraction_stores.image_refused == 0u);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 0);
+    CHECK(scheduler_->HostPoolFreeBlocks() == host_free);
+    REQUIRE(refused.aborts.size() == 1u);
+    CHECK(refused.aborts.front().request_id == "running");
+    {
+        INFO(refused.aborts.front().detail);
+        CHECK(refused.aborts.front().detail.find("--kvstore-size") != std::string::npos);
+    }
 }
 
-TEST_F(DecodeRetractionNoPrefixCacheTestSuite, RestoreUsesItsOwnImageWithPrefixCachingDisabled) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionNoPrefixCacheTestSuite>,
+                 "DecodeRetractionNoPrefixCacheTestSuite.RestoreUsesItsOwnImageWithPrefixCachingDisabled") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
     // The victim's own pages are published for its image whatever the prefix
     // cache setting: disabling ordinary request-to-request reuse only stops
     // the admission probe.
-    EXPECT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(retract).empty())
-        << "disabling ordinary prefix caching must not hide a request's own image";
+    {
+        INFO("disabling ordinary prefix caching must not hide a request's own image");
+        CHECK_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(retract).empty());
+    }
     AckImageStores(retract);
     FinishRemote("blocked", /*bootstrap_token=*/142);
     FinishRemote("other", /*bootstrap_token=*/242);
 
     const ExecutionPlan recovery = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(recovery);
-    ASSERT_NE(restore, nullptr);
-    EXPECT_EQ(restore->src_pages.at(0).size(), 3u) << "the image comes back by copy";
+    REQUIRE(restore != nullptr);
+    {
+        INFO("the image comes back by copy");
+        CHECK(restore->src_pages.at(0).size() == 3u);
+    }
     AckRestores(recovery);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
+    CHECK(scheduler_->DecodingSize() == 1u);
 }
 
 // A D node with prefix caching disabled and no Host cache (a decode worker
@@ -866,32 +1034,36 @@ protected:
 
 // Admission hashes the prompt only to probe the prefix cache: without it,
 // nothing can match and the prompt stays unhashed.
-TEST_F(DecodeNoPrefixCacheNoHostCacheTestSuite, AdmissionHashesThePromptOnlyWithPrefixCaching) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeNoPrefixCacheNoHostCacheTestSuite>,
+                 "DecodeNoPrefixCacheNoHostCacheTestSuite.AdmissionHashesThePromptOnlyWithPrefixCaching") {
     for (const bool prefix_cache : {false, true}) {
-        SCOPED_TRACE(prefix_cache ? "with prefix caching" : "without prefix caching");
+        INFO((prefix_cache ? "with prefix caching" : "without prefix caching"));
         config_.disable_prefix_cache = !prefix_cache;
         scheduler_ = std::make_unique<Scheduler>(config_);
         Submit({MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1)});
         SendBootstrapped("r0");
-        ASSERT_NE(FindRemoteAdmission(PlanOnce()), nullptr);
-        EXPECT_EQ(SchedulerTestAccess::PromptHashed(*scheduler_, "r0"), prefix_cache);
+        REQUIRE(FindRemoteAdmission(PlanOnce()) != nullptr);
+        CHECK(SchedulerTestAccess::PromptHashed(*scheduler_, "r0") == prefix_cache);
     }
 }
 
-TEST_F(DecodeNoPrefixCacheNoHostCacheTestSuite, FinishedRemotePrefillLeavesNoCacheOnlyParents) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeNoPrefixCacheNoHostCacheTestSuite>,
+                 "DecodeNoPrefixCacheNoHostCacheTestSuite.FinishedRemotePrefillLeavesNoCacheOnlyParents") {
     const std::int32_t total = scheduler_->EmptyLcmBlocks();
-    EXPECT_EQ(total, scheduler_->AvailableLcmBlocks());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(total == scheduler_->AvailableLcmBlocks());
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 
     // Two pages so a decode step crosses a page boundary.
     Submit({MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1)});
     SendBootstrapped("r0");
     const ExecutionPlan admission = PlanOnce();
-    ASSERT_NE(FindRemoteAdmission(admission), nullptr);
+    REQUIRE(FindRemoteAdmission(admission) != nullptr);
     SendRemotePrefillDone("r0", /*bootstrap_token=*/42);
-    EXPECT_GT(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks() + scheduler_->ActiveLcmBlocks(), total)
-        << "the landed request's pages are active, not cache-only";
+    CHECK(scheduler_->ActiveLcmBlocks() > 0);
+    {
+        INFO("the landed request's pages are active, not cache-only");
+        CHECK(scheduler_->EmptyLcmBlocks() + scheduler_->ActiveLcmBlocks() == total);
+    }
 
     // Two decode steps: the first already lands on a fresh page past the
     // two-page prompt (the admission reserved the whole destination, so
@@ -899,21 +1071,26 @@ TEST_F(DecodeNoPrefixCacheNoHostCacheTestSuite, FinishedRemotePrefillLeavesNoCac
     int tok = 43;
     for (int step = 0; step < 2; ++step) {
         ExecutionPlan decode = PlanOnce();
-        ASSERT_NE(FindForwardBatch(decode.Operations()), nullptr);
-        EXPECT_EQ(scheduler_->EmptyLcmBlocks() + scheduler_->ActiveLcmBlocks(), total)
-            << "still no cache-only parents mid-decode on the D role";
+        REQUIRE(FindForwardBatch(decode.Operations()) != nullptr);
+        {
+            INFO("still no cache-only parents mid-decode on the D role");
+            CHECK(scheduler_->EmptyLcmBlocks() + scheduler_->ActiveLcmBlocks() == total);
+        }
         SendForwardDone("r0", {tok++});
     }
 
     SendFinish("r0");
     PlanOnce();
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), total)
-        << "D role + disabled prefix caching: the finished request's pages return to the free pool";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), total);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    {
+        INFO("D role + disabled prefix caching: the finished request's pages return to the free pool");
+        CHECK(scheduler_->EmptyLcmBlocks() == total);
+    }
+    CHECK(scheduler_->AvailableLcmBlocks() == total);
 }
 
-TEST_F(DecodeRetractionL2TestSuite, RemotePrefillInFlightStallsAdditionalAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionL2TestSuite>,
+                 "DecodeRetractionL2TestSuite.RemotePrefillInFlightStallsAdditionalAdmission") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
     AckImageStores(retract);
@@ -921,15 +1098,21 @@ TEST_F(DecodeRetractionL2TestSuite, RemotePrefillInFlightStallsAdditionalAdmissi
     SendBootstrapped("blocked-b");
 
     const ExecutionPlan stalled = PlanOnce();
-    EXPECT_EQ(FindRemoteAdmission(stalled), nullptr)
-        << "another admission must wait while the first remote prefill can still make progress";
+    {
+        INFO("another admission must wait while the first remote prefill can still make progress");
+        CHECK(FindRemoteAdmission(stalled) == nullptr);
+    }
     const ForwardBatch* forward = FindForwardBatch(stalled.Operations());
-    ASSERT_NE(forward, nullptr);
-    EXPECT_TRUE(forward->request_ids.empty());
-    EXPECT_EQ(FindRestore(stalled), nullptr) << "the restore waits for capacity and a request slot";
+    REQUIRE(forward != nullptr);
+    CHECK(forward->request_ids.empty());
+    {
+        INFO("the restore waits for capacity and a request slot");
+        CHECK(FindRestore(stalled) == nullptr);
+    }
 }
 
-TEST_F(DecodeRetractionL2TestSuite, PrefillDoneRunsBeforeRetractedRecovery) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionL2TestSuite>,
+                 "DecodeRetractionL2TestSuite.PrefillDoneRunsBeforeRetractedRecovery") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
     AckImageStores(retract);
@@ -939,15 +1122,18 @@ TEST_F(DecodeRetractionL2TestSuite, PrefillDoneRunsBeforeRetractedRecovery) {
     // and the restore waits for a slot without stalling it.
     const ExecutionPlan next = PlanOnce();
     const ForwardBatch* forward = FindForwardBatch(next.Operations());
-    ASSERT_NE(forward, nullptr);
-    ASSERT_FALSE(forward->request_ids.empty());
-    EXPECT_EQ(forward->request_ids.front(), "blocked")
-        << "a ready Decode request must run before recovery can consume its capacity";
-    EXPECT_EQ(forward->decode_input_ids.front(), 142);
-    EXPECT_EQ(FindRestore(next), nullptr);
+    REQUIRE(forward != nullptr);
+    REQUIRE_FALSE(forward->request_ids.empty());
+    {
+        INFO("a ready Decode request must run before recovery can consume its capacity");
+        CHECK(forward->request_ids.front() == "blocked");
+    }
+    CHECK(forward->decode_input_ids.front() == 142);
+    CHECK(FindRestore(next) == nullptr);
 }
 
-TEST_F(DecodeRetractionMixedTestSuite, ARestoreRidesBesideTheDecodeBatchAndARemoteAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionMixedTestSuite>,
+                 "DecodeRetractionMixedTestSuite.ARestoreRidesBesideTheDecodeBatchAndARemoteAdmission") {
     // Eight usable parents: running (3) and other (a 4-page prompt, 5) fill
     // the pool; "blocked-a" (a 1-page prompt, 2 blocks) does not fit, and
     // running gives way at its third decode.
@@ -957,7 +1143,7 @@ TEST_F(DecodeRetractionMixedTestSuite, ARestoreRidesBesideTheDecodeBatchAndARemo
     SendBootstrapped("other");
     PlanOnce();
     PlanOnce();
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(scheduler_->AvailableLcmBlocks() == 0);
     SendRemotePrefillDone("running", /*bootstrap_token=*/42);
     Submit({MakeRequestSpec("blocked-a", /*num_pages=*/1, /*start=*/101)});
     SendBootstrapped("blocked-a");
@@ -968,10 +1154,10 @@ TEST_F(DecodeRetractionMixedTestSuite, ARestoreRidesBesideTheDecodeBatchAndARemo
             SendForwardDone("running", {token});
         }
     }
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    ASSERT_NE(FindRemoteAdmission(retract), nullptr);
-    ASSERT_EQ(FindRemoteAdmission(retract)->request_ids, (std::vector<std::string>{"blocked-a"}));
-    ASSERT_EQ(scheduler_->RequestTokenSize("running"), 7);
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    REQUIRE(FindRemoteAdmission(retract) != nullptr);
+    REQUIRE(FindRemoteAdmission(retract)->request_ids == (std::vector<std::string>{"blocked-a"}));
+    REQUIRE(scheduler_->RequestTokenSize("running") == 7);
     AckImageStores(retract);
     SendRemotePrefillDone("blocked-a", /*bootstrap_token=*/142);
     FinishRemote("other", /*bootstrap_token=*/242);
@@ -983,76 +1169,97 @@ TEST_F(DecodeRetractionMixedTestSuite, ARestoreRidesBesideTheDecodeBatchAndARemo
     // (the remote stream) all ride together; nothing claims the round.
     const ExecutionPlan together = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(together);
-    ASSERT_NE(restore, nullptr);
-    EXPECT_EQ(restore->request_ids, (std::vector<std::string>{"running"}));
+    REQUIRE(restore != nullptr);
+    CHECK(restore->request_ids == (std::vector<std::string>{"running"}));
     const ForwardBatch* forward = FindForwardBatch(together.Operations());
-    ASSERT_NE(forward, nullptr);
-    EXPECT_EQ(forward->request_ids, (std::vector<std::string>{"blocked-a"}));
-    EXPECT_EQ(forward->decode_input_ids.front(), 142);
-    ASSERT_NE(FindRemoteAdmission(together), nullptr);
-    EXPECT_EQ(FindRemoteAdmission(together)->request_ids, (std::vector<std::string>{"blocked-b"}));
-    EXPECT_FALSE(scheduler_->PdTransferPinned("running"))
-        << "a restore is no PD transfer: nothing waits for a nonexistent completion";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
+    REQUIRE(forward != nullptr);
+    CHECK(forward->request_ids == (std::vector<std::string>{"blocked-a"}));
+    CHECK(forward->decode_input_ids.front() == 142);
+    REQUIRE(FindRemoteAdmission(together) != nullptr);
+    CHECK(FindRemoteAdmission(together)->request_ids == (std::vector<std::string>{"blocked-b"}));
+    {
+        INFO("a restore is no PD transfer: nothing waits for a nonexistent completion");
+        CHECK_FALSE(scheduler_->PdTransferPinned("running"));
+    }
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
     AckRestores(together);
     SendForwardDone("blocked-a", {143});
 
     const ExecutionPlan both = PlanOnce();
     const ForwardBatch* decodes = FindForwardBatch(both.Operations());
-    ASSERT_NE(decodes, nullptr);
-    EXPECT_EQ(decodes->request_ids, (std::vector<std::string>{"running", "blocked-a"}));
-    EXPECT_EQ(decodes->NumExtends(), 0u);
+    REQUIRE(decodes != nullptr);
+    CHECK(decodes->request_ids == (std::vector<std::string>{"running", "blocked-a"}));
+    CHECK(decodes->NumExtends() == 0u);
 }
 
-TEST_F(DecodeRetractionWithoutL2TestSuite, WithoutHostCacheTheWholeImageRidesTheSnapshotPool) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionWithoutL2TestSuite>,
+                 "DecodeRetractionWithoutL2TestSuite.WithoutHostCacheTheWholeImageRidesTheSnapshotPool") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(retract).empty()) << "no Host cache, no L2 leg";
+    {
+        INFO("no Host cache, no L2 leg");
+        CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(retract).empty());
+    }
     const SnapshotStoreBatch* store = FindSnapshotStore(retract);
-    ASSERT_NE(store, nullptr);
-    EXPECT_EQ(store->src_pages.at(0).size(), 3u) << "every data page goes to the snapshot pool";
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 6 - 3);
+    REQUIRE(store != nullptr);
+    {
+        INFO("every data page goes to the snapshot pool");
+        CHECK(store->src_pages.at(0).size() == 3u);
+    }
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 6 - 3);
     AckImageStores(retract);
     FinishRemote("blocked", /*bootstrap_token=*/142);
     FinishRemote("other", /*bootstrap_token=*/242);
 
     const ExecutionPlan recovery = PlanOnce();
     const SnapshotRestoreBatch* restore = FindRestore(recovery);
-    ASSERT_NE(restore, nullptr);
-    EXPECT_EQ(restore->src_pages.at(0).size(), 3u);
+    REQUIRE(restore != nullptr);
+    CHECK(restore->src_pages.at(0).size() == 3u);
     for (const std::uint8_t tier : restore->source_tiers.at(0)) {
-        EXPECT_EQ(tier, static_cast<std::uint8_t>(HostTier::kSnapshotPool));
+        CHECK(tier == static_cast<std::uint8_t>(HostTier::kSnapshotPool));
     }
     for (const std::string& hash : restore->content_hashes.at(0)) {
-        EXPECT_TRUE(hash.empty()) << "pool rows carry no key";
+        {
+            INFO("pool rows carry no key");
+            CHECK(hash.empty());
+        }
     }
-    EXPECT_TRUE(FindForwardBatch(recovery.Operations())->request_ids.empty()) << "no recompute of any suffix";
+    {
+        INFO("no recompute of any suffix");
+        CHECK(FindForwardBatch(recovery.Operations())->request_ids.empty());
+    }
     AckRestores(recovery);
-    EXPECT_EQ(scheduler_->RequestTokenSize("running"), 7);
-    EXPECT_EQ(scheduler_->DecodingSize(), 1u);
-    EXPECT_EQ(scheduler_->SnapshotPoolFreeBlocks(), 6);
+    CHECK(scheduler_->RequestTokenSize("running") == 7);
+    CHECK(scheduler_->DecodingSize() == 1u);
+    CHECK(scheduler_->SnapshotPoolFreeBlocks() == 6);
 }
 
-TEST_F(DecodeRetractionL2TestSuite, WriteBackAckPublishesTheImagesHostEntries) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DecodeRetractionL2TestSuite>,
+                 "DecodeRetractionL2TestSuite.WriteBackAckPublishesTheImagesHostEntries") {
     ExecutionPlan retract;
     DriveRunningToRetraction(retract);
     const auto write_back_ops = ExtractCacheOpsOfKind<WriteBackBatch>(retract);
-    ASSERT_EQ(write_back_ops.size(), 1u);
+    REQUIRE(write_back_ops.size() == 1u);
     const auto& write_back = std::get<WriteBackBatch>(write_back_ops.front());
-    ASSERT_EQ(write_back.op_ids.size(), 1u);
+    REQUIRE(write_back.op_ids.size() == 1u);
 
     // The victim's pages were freed and immediately granted to the blocked
     // admission in the same round -- no D2H source pin holds them (the
     // execution stream orders the copy ahead of the granted request's use).
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 6 - 3)
-        << "the in-flight D2H operation must keep its Host destinations pinned";
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
+    {
+        INFO("the in-flight D2H operation must keep its Host destinations pinned");
+        CHECK(scheduler_->HostPoolFreeBlocks() == 6 - 3);
+    }
 
     SendWriteBackDone(write_back.op_ids.front());
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), 3);
-    EXPECT_EQ(scheduler_->HostPoolPinnedBlocks(), 3) << "published AND pinned by the suspended request";
-    EXPECT_EQ(scheduler_->HostPoolFreeBlocks(), 6 - 3);
+    CHECK(scheduler_->AvailableLcmBlocks() == 0);
+    CHECK(scheduler_->HostPoolCachedBlocks() == 3);
+    {
+        INFO("published AND pinned by the suspended request");
+        CHECK(scheduler_->HostPoolPinnedBlocks() == 3);
+    }
+    CHECK(scheduler_->HostPoolFreeBlocks() == 6 - 3);
 }
 
 class PdSparseDecodeAdmissionTestSuite : public DisaggDecodeAdmissionTestSuite {
@@ -1134,22 +1341,29 @@ protected:
     void SeedAndFinish(const std::string& id, std::vector<std::int32_t> tokens, std::int32_t bootstrap_token) {
         Submit({RequestSpec{.request_id = id, .tokens = std::move(tokens), .max_new_tokens = 4}});
         SendBootstrapped(id);
-        ASSERT_NE(FindRemoteAdmission(PlanOnce()), nullptr) << id;
+        {
+            INFO(id);
+            REQUIRE(FindRemoteAdmission(PlanOnce()) != nullptr);
+        }
         SendRemotePrefillDone(id, bootstrap_token);
-        ASSERT_NE(FindForwardBatch(PlanOnce().Operations()), nullptr) << id;
+        {
+            INFO(id);
+            REQUIRE(FindForwardBatch(PlanOnce().Operations()) != nullptr);
+        }
         SendForwardDone(id, {bootstrap_token + 1});
         SendFinish(id);
         PlanOnce();
     }
 };
 
-TEST_F(PdSlidingWindowTailTestSuite, AnUnalignedHitLandsTheWindowBehindThePrivatizedTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSlidingWindowTailTestSuite>,
+                 "PdSlidingWindowTailTestSuite.AnUnalignedHitLandsTheWindowBehindThePrivatizedTail") {
     // The seed lands ten prompt tokens and finishes after one decode: its
     // frontier of eleven tokens publishes pages [0,4) and [4,8) of both
     // groups and the tail at 11 -- for the sliding group blocks [8,10) (full)
     // and [10,11) (partial), for the full group the partial block [8,11).
     SeedAndFinish("seed", MakeTokens(10), /*bootstrap_token=*/11);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
 
     // r2 shares eleven tokens: the hit is the tail at 11, which the sliding
     // group's two-token blocks do not divide. Its full tail block becomes
@@ -1162,40 +1376,64 @@ TEST_F(PdSlidingWindowTailTestSuite, AnUnalignedHitLandsTheWindowBehindThePrivat
     SendBootstrapped("r2");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{11}));
-    EXPECT_EQ(destination->input_lengths, (std::vector<std::int32_t>{2}));
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{11}));
+    CHECK(destination->input_lengths == (std::vector<std::int32_t>{2}));
     const auto swa = destination->BlockTables().at("swa").at(0);
     // Seven two-token blocks cover the 13-token prompt and the decode slot.
-    ASSERT_EQ(swa.size(), 7u);
+    REQUIRE(swa.size() == 7u);
     for (std::size_t slot = 0; slot < 4; ++slot) {
-        EXPECT_EQ(swa.at(slot), 0) << "slot " << slot << " is below the window";
+        {
+            INFO("slot " << slot << " is below the window");
+            CHECK(swa.at(slot) == 0);
+        }
     }
     for (std::size_t slot = 4; slot < swa.size(); ++slot) {
-        EXPECT_GT(swa.at(slot), 0) << "slot " << slot;
+        {
+            INFO("slot " << slot);
+            CHECK(swa.at(slot) > 0);
+        }
     }
-    ASSERT_EQ(plan.pages_to_copy.at("swa").size(), 1u) << "the full tail block [8, 10) is the hitter's own copy";
-    EXPECT_EQ(plan.pages_to_copy.at("swa").front().second, swa.at(4));
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("swa"), swa.at(5)), 1)
-        << "the block containing token 11 is a fresh page the peer fills whole";
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("swa"), swa.at(6)), 1) << "the landing's own block";
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("swa"), swa.at(4)), 0) << "a copy destination is never zeroed";
+    {
+        INFO("the full tail block [8, 10) is the hitter's own copy");
+        REQUIRE(plan.pages_to_copy.at("swa").size() == 1u);
+    }
+    CHECK(plan.pages_to_copy.at("swa").front().second == swa.at(4));
+    {
+        INFO("the block containing token 11 is a fresh page the peer fills whole");
+        CHECK(std::ranges::count(plan.pages_to_zero.at("swa"), swa.at(5)) == 1);
+    }
+    {
+        INFO("the landing's own block");
+        CHECK(std::ranges::count(plan.pages_to_zero.at("swa"), swa.at(6)) == 1);
+    }
+    {
+        INFO("a copy destination is never zeroed");
+        CHECK(std::ranges::count(plan.pages_to_zero.at("swa"), swa.at(4)) == 0);
+    }
     const auto full = destination->BlockTables().at("full").at(0);
-    ASSERT_GE(full.size(), 4u);  // the prompt, the decode slot and the D's admission headroom
-    EXPECT_TRUE(plan.pages_to_copy.at("full").empty()) << "the full group's only tail block is the partial one";
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("full"), full.at(2)), 0)
-        << "the block containing token 11 ends inside the prompt: the peer fills it whole";
-    EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("full"), full.at(3)), 1)
-        << "the block holding the prompt end is partial";
+    REQUIRE(full.size() >= 4u);  // the prompt, the decode slot and the D's admission headroom
+    {
+        INFO("the full group's only tail block is the partial one");
+        CHECK(plan.pages_to_copy.at("full").empty());
+    }
+    {
+        INFO("the block containing token 11 ends inside the prompt: the peer fills it whole");
+        CHECK(std::ranges::count(plan.pages_to_zero.at("full"), full.at(2)) == 0);
+    }
+    {
+        INFO("the block holding the prompt end is partial");
+        CHECK(std::ranges::count(plan.pages_to_zero.at("full"), full.at(3)) == 1);
+    }
     SendRemotePrefillDone("r2", /*bootstrap_token=*/79);
     const ExecutionPlan decode_plan = PlanOnce();
     const ForwardBatch* decode = FindForwardBatch(decode_plan.Operations());
-    ASSERT_NE(decode, nullptr);
+    REQUIRE(decode != nullptr);
     // The first decode reads the window behind the 13 landed tokens, so the
     // copied block [8, 10) has already slid out.
     std::vector<std::int32_t> after_landing = swa;
     after_landing.at(4) = 0;
-    EXPECT_EQ(decode->BlockTables().at("swa").at(0), after_landing);
+    CHECK(decode->BlockTables().at("swa").at(0) == after_landing);
 }
 
 class PdDecodeCapacityTestSuite : public PdSparseDecodeAdmissionTestSuite {
@@ -1234,14 +1472,15 @@ protected:
     }
 };
 
-TEST_F(PdDecodeCapacityTestSuite, SingleRequestCapacityChargesTheLandingShapeOnly) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdDecodeCapacityTestSuite>,
+                 "PdDecodeCapacityTestSuite.SingleRequestCapacityChargesTheLandingShapeOnly") {
     // Full KV uses one 2-token page per two tokens, two pages per parent. A
     // State group is one live slot whatever the prompt length: one parent,
     // since the D role never prefills locally -- a retracted request comes back
     // by restoring that same shape. Eight usable parents therefore admit 28
     // total tokens: 14 pages = 7 full-KV parents plus 1 state parent, where
     // 29 would need an eighth.
-    EXPECT_EQ(scheduler_->MaxSingleRequestTokens(), 28);
+    CHECK(scheduler_->MaxSingleRequestTokens() == 28);
 }
 
 // The D role's State input is a Device tail checkpoint when its prompt
@@ -1254,13 +1493,14 @@ TEST_F(PdDecodeCapacityTestSuite, SingleRequestCapacityChargesTheLandingShapeOnl
 // before any decode, its end state would be the state at 9 itself,
 // superseding nothing: big's landing evicts only old's, and the prompt ending
 // at 9 still claims its state.
-TEST_F(PdSparseDecodeAdmissionTestSuite, AClaimedPromptEndStateIsSupersededOnlyByADecode) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.AClaimedPromptEndStateIsSupersededOnlyByADecode") {
     config_.device_allocator.total_pages = 10;  // null parent + nine usable parents
     config_.cache_groups[0].total_pages = 19;
     config_.cache_groups[1].total_pages = 10;
     SetTestSnapshotPool(config_);
     for (const bool r1_decodes : {false, true}) {
-        SCOPED_TRACE(r1_decodes);
+        INFO(r1_decodes);
         scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
         RequestSpec r1 = MakeRequestSpec("r1", /*num_pages=*/4, /*start=*/1);
         r1.tokens.push_back(42);
@@ -1272,11 +1512,20 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, AClaimedPromptEndStateIsSupersededOnlyB
             SendBootstrapped(request_id);
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* landing = FindRemoteAdmission(plan);
-            ASSERT_NE(landing, nullptr) << request_id;
-            EXPECT_EQ(landing->state_prefix_cached, std::vector<bool>{request_id == "r1"}) << request_id;
+            {
+                INFO(request_id);
+                REQUIRE(landing != nullptr);
+            }
+            {
+                INFO(request_id);
+                CHECK(landing->state_prefix_cached == (std::vector<bool>{request_id == "r1"}));
+            }
             SendRemotePrefillDone(request_id, /*bootstrap_token=*/42);
             if (request_id != "r1" || r1_decodes) {
-                ASSERT_NE(FindForwardBatch(PlanOnce().Operations()), nullptr) << request_id;
+                {
+                    INFO(request_id);
+                    REQUIRE(FindForwardBatch(PlanOnce().Operations()) != nullptr);
+                }
                 SendForwardDone(request_id, {43});
             }
             ExecutionEvent succeeded;
@@ -1287,12 +1536,12 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, AClaimedPromptEndStateIsSupersededOnlyB
 
         Submit({MakeRequestSpec("big", /*num_pages=*/2, /*start=*/500)});
         SendBootstrapped("big");
-        ASSERT_NE(FindRemoteAdmission(PlanOnce()), nullptr);
+        REQUIRE(FindRemoteAdmission(PlanOnce()) != nullptr);
         // Each state at 9 leaves with its tail's KV block: old's as an
         // admission victim, r0's, once r1 decoded, as r1's reclaim.
         const CacheEvictor::DeviceEvictionStats evictions = scheduler_->GetHostCacheStats().device_evictions;
-        EXPECT_EQ(evictions.admission.blocks, 2u);
-        EXPECT_EQ(evictions.request_reclaim.blocks, r1_decodes ? 2u : 0u);
+        CHECK(evictions.admission.blocks == 2u);
+        CHECK(evictions.request_reclaim.blocks == (r1_decodes ? 2u : 0u));
         SendAbortEvent("big");
         SendTransferStopped("big");
         PlanOnce();
@@ -1307,8 +1556,14 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, AClaimedPromptEndStateIsSupersededOnlyB
             SendBootstrapped(again.request_id);
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* landing = FindRemoteAdmission(plan);
-            ASSERT_NE(landing, nullptr) << again.request_id;
-            EXPECT_EQ(landing->state_prefix_cached, std::vector<bool>{ends_at_10 == r1_decodes}) << again.request_id;
+            {
+                INFO(again.request_id);
+                REQUIRE(landing != nullptr);
+            }
+            {
+                INFO(again.request_id);
+                CHECK(landing->state_prefix_cached == (std::vector<bool>{ends_at_10 == r1_decodes}));
+            }
             SendAbortEvent(again.request_id);
             SendTransferStopped(again.request_id);
             PlanOnce();
@@ -1316,59 +1571,64 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, AClaimedPromptEndStateIsSupersededOnlyB
     }
 }
 
-TEST_F(PdSparseDecodeAdmissionTestSuite, LandsThePromptEndStateInSlotOneAndDecodesInPlace) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.LandsThePromptEndStateInSlotOneAndDecodesInPlace") {
     Submit({MakeRequestSpec("r0", /*num_pages=*/4, /*start=*/1)});
     SendBootstrapped("r0");
 
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->state_prefix_cached, std::vector<bool>{false});
+    REQUIRE(destination != nullptr);
+    CHECK(destination->state_prefix_cached == std::vector<bool>{false});
     const auto full = destination->BlockTables().at("full").at(0);
-    ASSERT_EQ(full.size(), 5u);
-    EXPECT_TRUE(std::ranges::all_of(full, [](std::int32_t page_id) { return page_id > 0; }));
+    REQUIRE(full.size() == 5u);
+    CHECK(std::ranges::all_of(full, [](std::int32_t page_id) { return page_id > 0; }));
 
     // The peer's final state lands in slot 1; slot 0 is the zero state, so
     // the first decode writes slot 1 in place.
     const auto state = destination->BlockTables().at("state").at(0);
-    ASSERT_EQ(state.size(), 2u);
-    EXPECT_EQ(state[0], 0);
-    EXPECT_GT(state[1], 0);
+    REQUIRE(state.size() == 2u);
+    CHECK(state[0] == 0);
+    CHECK(state[1] > 0);
     // The peer fills the four prompt pages and the state's slot 1 whole:
     // only the decode reserve page is zeroed.
-    ASSERT_EQ(plan.pages_to_zero.size(), 2u);
-    EXPECT_EQ(plan.pages_to_zero.at("full"), (std::vector<std::int32_t>{full.at(4)}));
-    EXPECT_TRUE(plan.pages_to_zero.at("state").empty());
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 2);
-    EXPECT_TRUE(scheduler_->PdTransferPinned("r0"));
+    REQUIRE(plan.pages_to_zero.size() == 2u);
+    CHECK(plan.pages_to_zero.at("full") == (std::vector<std::int32_t>{full.at(4)}));
+    CHECK(plan.pages_to_zero.at("state").empty());
+    CHECK(scheduler_->AvailableLcmBlocks() == 2);
+    CHECK(scheduler_->PdTransferPinned("r0"));
 
     SendRemotePrefillDone("r0", /*bootstrap_token=*/42);
-    EXPECT_FALSE(scheduler_->PdTransferPinned("r0"));
+    CHECK_FALSE(scheduler_->PdTransferPinned("r0"));
     const ExecutionPlan decode_plan = PlanOnce();
     const ForwardBatch* decode = FindForwardBatch(decode_plan.Operations());
-    ASSERT_NE(decode, nullptr);
+    REQUIRE(decode != nullptr);
     const auto decode_state = decode->BlockTables().at("state").at(0);
-    ASSERT_EQ(decode_state.size(), 2u);
-    EXPECT_EQ(decode_state[0], 0);
-    EXPECT_EQ(decode_state[1], state[1]);
+    REQUIRE(decode_state.size() == 2u);
+    CHECK(decode_state[0] == 0);
+    CHECK(decode_state[1] == state[1]);
     SendForwardDone("r0", {43});
     const ExecutionPlan later_plan = PlanOnce();
     const ForwardBatch* later = FindForwardBatch(later_plan.Operations());
-    ASSERT_NE(later, nullptr);
-    EXPECT_EQ(later->BlockTables().at("state").at(0), decode_state) << "every decode writes slot 1 in place";
+    REQUIRE(later != nullptr);
+    {
+        INFO("every decode writes slot 1 in place");
+        CHECK(later->BlockTables().at("state").at(0) == decode_state);
+    }
 
     SendForwardDone("r0", {44});  // the last decode lands: r0 leaves quiescent
     ExecutionEvent succeeded;
     succeeded.With(pd::SucceededEvent{"r0"});
     scheduler_->Advance(succeeded);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), 6);
+    CHECK(scheduler_->AvailableLcmBlocks() == 6);
 }
 
 // The D role keeps a finished request's final state (slot 1, published at
 // finish): a later prompt whose end is exactly that boundary claims it as
 // slot 0 and tells the peer to omit the state transfer; its KV hit is trimmed
 // independently. A prompt that ends elsewhere ignores the shorter checkpoint.
-TEST_F(PdSparseDecodeAdmissionTestSuite, AnExactPromptEndStateHitSkipsTheStateTransfer) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.AnExactPromptEndStateHitSkipsTheStateTransfer") {
     // r0 = [1..8] + 42, finished after one decode: its frontier is 9 tokens,
     // so finish publishes the KV tail [42] and the state at token 9.
     Submit({MakeRequestSpec("r0", /*num_pages=*/4, /*start=*/1)});
@@ -1391,22 +1651,31 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, AnExactPromptEndStateHitSkipsTheStateTr
     SendBootstrapped("r1");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{8}));
-    EXPECT_EQ(destination->input_lengths, (std::vector<std::int32_t>{1}));
-    EXPECT_EQ(destination->state_prefix_cached, std::vector<bool>{true});
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{8}));
+    CHECK(destination->input_lengths == (std::vector<std::int32_t>{1}));
+    CHECK(destination->state_prefix_cached == std::vector<bool>{true});
     const auto state = destination->BlockTables().at("state").at(0);
-    ASSERT_EQ(state.size(), 2u);
-    EXPECT_GT(state[0], 0) << "the cached prompt-end state is slot 0";
-    EXPECT_GT(state[1], 0) << "a fresh live slot for the first decode";
+    REQUIRE(state.size() == 2u);
+    {
+        INFO("the cached prompt-end state is slot 0");
+        CHECK(state[0] > 0);
+    }
+    {
+        INFO("a fresh live slot for the first decode");
+        CHECK(state[1] > 0);
+    }
     SendRemotePrefillDone("r1", /*bootstrap_token=*/43);
     const ExecutionPlan decode_plan = PlanOnce();
     const ForwardBatch* decode = FindForwardBatch(decode_plan.Operations());
-    ASSERT_NE(decode, nullptr);
-    EXPECT_EQ(decode->BlockTables().at("state").at(0), state) << "the first decode reads slot 0, writes slot 1";
+    REQUIRE(decode != nullptr);
+    {
+        INFO("the first decode reads slot 0, writes slot 1");
+        CHECK(decode->BlockTables().at("state").at(0) == state);
+    }
     SendForwardDone("r1", {44});
     const ForwardBatch* later = FindForwardBatch(PlanOnce().Operations());
-    ASSERT_NE(later, nullptr);
+    REQUIRE(later != nullptr);
     SendForwardDone("r1", {45});  // that decode lands: r1 leaves quiescent
     ExecutionEvent r1_done;
     r1_done.With(pd::SucceededEvent{"r1"});
@@ -1424,21 +1693,29 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, AnExactPromptEndStateHitSkipsTheStateTr
     SendBootstrapped("r2");
     const ExecutionPlan plan2 = PlanOnce();
     const ForwardBatch* destination2 = FindRemoteAdmission(plan2);
-    ASSERT_NE(destination2, nullptr);
-    EXPECT_EQ(destination2->extend_prefix_lens, (std::vector<std::int32_t>{9}));
-    EXPECT_EQ(destination2->input_lengths, (std::vector<std::int32_t>{1}));
-    EXPECT_EQ(destination2->state_prefix_cached, std::vector<bool>{false});
-    EXPECT_EQ(destination2->BlockTables().at("state").at(0).at(0), 0);
-    EXPECT_TRUE(plan2.pages_to_copy.at("full").empty()) << "the hit's only tail block is the partial one";
+    REQUIRE(destination2 != nullptr);
+    CHECK(destination2->extend_prefix_lens == (std::vector<std::int32_t>{9}));
+    CHECK(destination2->input_lengths == (std::vector<std::int32_t>{1}));
+    CHECK(destination2->state_prefix_cached == std::vector<bool>{false});
+    CHECK(destination2->BlockTables().at("state").at(0).at(0) == 0);
+    {
+        INFO("the hit's only tail block is the partial one");
+        CHECK(plan2.pages_to_copy.at("full").empty());
+    }
     const auto full2 = destination2->BlockTables().at("full").at(0);
-    ASSERT_EQ(full2.size(), 6u);  // five prompt pages and the decode reserve
-    EXPECT_EQ(std::ranges::count(plan2.pages_to_zero.at("full"), full2.at(4)), 0)
-        << "the block containing token 9 is a fresh page the peer fills whole";
-    EXPECT_EQ(plan2.pages_to_zero.at("full"), (std::vector<std::int32_t>{full2.at(5)}))
-        << "only the decode reserve page is zeroed";
+    REQUIRE(full2.size() == 6u);  // five prompt pages and the decode reserve
+    {
+        INFO("the block containing token 9 is a fresh page the peer fills whole");
+        CHECK(std::ranges::count(plan2.pages_to_zero.at("full"), full2.at(4)) == 0);
+    }
+    {
+        INFO("only the decode reserve page is zeroed");
+        CHECK(plan2.pages_to_zero.at("full") == (std::vector<std::int32_t>{full2.at(5)}));
+    }
 }
 
-TEST_F(PdSparseDecodeAdmissionTestSuite, ExactStateHitCanFinishWithoutADecodeForward) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.ExactStateHitCanFinishWithoutADecodeForward") {
     // Seed a prompt-end checkpoint, then repeatedly finish on the bootstrap
     // token. No decode forward can initialize the new live state in this case.
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -1449,16 +1726,16 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, ExactStateHitCanFinishWithoutADecodeFor
         SendBootstrapped(id);
         const ExecutionPlan plan = PlanOnce();
         const ForwardBatch* destination = FindRemoteAdmission(plan);
-        ASSERT_NE(destination, nullptr);
-        ASSERT_EQ(destination->state_prefix_cached, std::vector<bool>{attempt > 0});
+        REQUIRE(destination != nullptr);
+        REQUIRE(destination->state_prefix_cached == (std::vector<bool>{attempt > 0}));
         const auto state = destination->BlockTables().at("state").at(0);
-        ASSERT_EQ(state.size(), 2u);
+        REQUIRE(state.size() == 2u);
         if (attempt > 0) {
-            ASSERT_GT(state[0], 0);
-            ASSERT_NE(state[0], state[1]);
-            EXPECT_EQ(plan.pages_to_copy.at("state"),
-                      (std::vector<std::pair<std::int32_t, std::int32_t>>{{state[0], state[1]}}));
-            EXPECT_EQ(std::ranges::count(plan.pages_to_zero.at("state"), state[1]), 0);
+            REQUIRE(state[0] > 0);
+            REQUIRE(state[0] != state[1]);
+            CHECK(plan.pages_to_copy.at("state") ==
+                  (std::vector<std::pair<std::int32_t, std::int32_t>>{{state[0], state[1]}}));
+            CHECK(std::ranges::count(plan.pages_to_zero.at("state"), state[1]) == 0);
         }
         SendRemotePrefillDone(id, /*bootstrap_token=*/42);
         ExecutionEvent succeeded;
@@ -1466,7 +1743,7 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, ExactStateHitCanFinishWithoutADecodeFor
         scheduler_->Advance(succeeded);
         const ExecutionPlan finish = PlanOnce();
         const ForwardBatch* forward = FindForwardBatch(finish.Operations());
-        EXPECT_TRUE(forward == nullptr || forward->request_ids.empty());
+        CHECK((forward == nullptr || forward->request_ids.empty()));
         PlanOnce();
     }
 }
@@ -1476,7 +1753,8 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, ExactStateHitCanFinishWithoutADecodeFor
 // prompt end (the KV tail [42] and the state at 9), so r1, whose prompt is
 // exactly those nine tokens, claims that state and the peer omits the state
 // transfer.
-TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesItsFinishWithTheInForwardCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.TheDRoleStillPublishesItsFinishWithTheInForwardCheckpoint") {
     config_.state_checkpoint_in_forward = true;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     Submit({MakeRequestSpec("r0", /*num_pages=*/4, /*start=*/1)});
@@ -1489,7 +1767,7 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesItsFinishWithTheI
     succeeded.With(pd::SucceededEvent{"r0"});
     scheduler_->Advance(succeeded);
     PlanOnce();
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
 
     RequestSpec r1 = MakeRequestSpec("r1", /*num_pages=*/4, /*start=*/1);
     r1.tokens.push_back(42);
@@ -1497,9 +1775,9 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesItsFinishWithTheI
     SendBootstrapped("r1");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{8}));
-    EXPECT_EQ(destination->state_prefix_cached, std::vector<bool>{true});
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{8}));
+    CHECK(destination->state_prefix_cached == std::vector<bool>{true});
 }
 
 // So is a finish at the prompt end, where the fused rule would drop a prompt
@@ -1509,7 +1787,8 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesItsFinishWithTheI
 // checkpoint 8 starts. It still publishes the tail [9] and the state at 9,
 // so r2, whose prompt is r1's, claims that state and the peer omits the
 // state transfer.
-TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesACoveredPromptEndWithTheInForwardCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.TheDRoleStillPublishesACoveredPromptEndWithTheInForwardCheckpoint") {
     config_.state_checkpoint_in_forward = true;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
     const RequestSpec r0 = MakeRequestSpec("r0", /*num_pages=*/4, /*start=*/1);
@@ -1519,7 +1798,10 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesACoveredPromptEnd
     SendRemotePrefillDone("r0", /*bootstrap_token=*/42);
     SendFinish("r0");
     PlanOnce();
-    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "an aligned prompt end has no tail";
+    {
+        INFO("an aligned prompt end has no tail");
+        CHECK(scheduler_->TailEntries() == 0u);
+    }
 
     RequestSpec r1 = r0;
     r1.request_id = "r1";
@@ -1528,12 +1810,12 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesACoveredPromptEnd
     SendBootstrapped("r1");
     const ExecutionPlan admission = PlanOnce();
     const ForwardBatch* landing = FindRemoteAdmission(admission);
-    ASSERT_NE(landing, nullptr);
-    EXPECT_EQ(landing->extend_prefix_lens, (std::vector<std::int32_t>{8}));
+    REQUIRE(landing != nullptr);
+    CHECK(landing->extend_prefix_lens == (std::vector<std::int32_t>{8}));
     SendRemotePrefillDone("r1", /*bootstrap_token=*/43);
     SendFinish("r1");
     PlanOnce();
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
 
     RequestSpec r2 = r1;
     r2.request_id = "r2";
@@ -1541,12 +1823,13 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, TheDRoleStillPublishesACoveredPromptEnd
     SendBootstrapped("r2");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{8}));
-    EXPECT_EQ(destination->state_prefix_cached, std::vector<bool>{true});
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{8}));
+    CHECK(destination->state_prefix_cached == std::vector<bool>{true});
 }
 
-TEST_F(PdSparseDecodeAdmissionTestSuite, ReusesHistoryPrefixAndClaimsAPageAlignedPromptEndState) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeAdmissionTestSuite>,
+                 "PdSparseDecodeAdmissionTestSuite.ReusesHistoryPrefixAndClaimsAPageAlignedPromptEndState") {
     Submit({MakeRequestSpec("r0", /*num_pages=*/4, /*start=*/1)});
     SendBootstrapped("r0");
     PlanOnce();
@@ -1567,41 +1850,45 @@ TEST_F(PdSparseDecodeAdmissionTestSuite, ReusesHistoryPrefixAndClaimsAPageAligne
     SendBootstrapped("r1");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{6}));
-    EXPECT_EQ(destination->input_lengths, (std::vector<std::int32_t>{2}));
-    EXPECT_EQ(destination->state_prefix_cached, std::vector<bool>{true});
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{6}));
+    CHECK(destination->input_lengths == (std::vector<std::int32_t>{2}));
+    CHECK(destination->state_prefix_cached == std::vector<bool>{true});
 
     const auto full = destination->BlockTables().at("full").at(0);
-    ASSERT_EQ(full.size(), 5u);
-    EXPECT_TRUE(std::ranges::all_of(full, [](std::int32_t page_id) { return page_id > 0; }));
+    REQUIRE(full.size() == 5u);
+    CHECK(std::ranges::all_of(full, [](std::int32_t page_id) { return page_id > 0; }));
 
     const auto state = destination->BlockTables().at("state").at(0);
-    ASSERT_EQ(state.size(), 2u);
-    EXPECT_GT(state[0], 0) << "the page-aligned prompt-end checkpoint";
-    EXPECT_GT(state[1], 0);
-    EXPECT_NE(state[0], state[1]);
+    REQUIRE(state.size() == 2u);
+    {
+        INFO("the page-aligned prompt-end checkpoint");
+        CHECK(state[0] > 0);
+    }
+    CHECK(state[1] > 0);
+    CHECK(state[0] != state[1]);
 }
 
-TEST_F(PdSlidingSparseDecodeAdmissionTestSuite, KeepsCachedPrefixIslandWhileMaterializingRemoteTail) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSlidingSparseDecodeAdmissionTestSuite>,
+                 "PdSlidingSparseDecodeAdmissionTestSuite.KeepsCachedPrefixIslandWhileMaterializingRemoteTail") {
     // Seed a resumable W=4 lookback at raw-token boundary 8. At q=2 the
     // cached island occupies slots [2, 4); earlier slots are null holes.
     Submit({MakeRequestSpec("seed", /*num_pages=*/2, /*start=*/1)});
     SendBootstrapped("seed");
     const ExecutionPlan seed_admission = PlanOnce();
     const ForwardBatch* seed_destination = FindRemoteAdmission(seed_admission);
-    ASSERT_NE(seed_destination, nullptr);
+    REQUIRE(seed_destination != nullptr);
     const auto seed_row = seed_destination->BlockTables().at("sliding").at(0);
-    ASSERT_EQ(seed_row.size(), 5u);
-    EXPECT_EQ(seed_row[0], 0);
-    EXPECT_EQ(seed_row[1], 0);
-    EXPECT_GT(seed_row[2], 0);
-    EXPECT_GT(seed_row[3], 0);
-    EXPECT_GT(seed_row[4], 0);
+    REQUIRE(seed_row.size() == 5u);
+    CHECK(seed_row[0] == 0);
+    CHECK(seed_row[1] == 0);
+    CHECK(seed_row[2] > 0);
+    CHECK(seed_row[3] > 0);
+    CHECK(seed_row[4] > 0);
 
     SendRemotePrefillDone("seed", /*bootstrap_token=*/42);
     const ExecutionPlan seed_decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(seed_decode.Operations()), nullptr);
+    REQUIRE(FindForwardBatch(seed_decode.Operations()) != nullptr);
     SendForwardDone("seed", {43});  // the decode lands: the seed leaves quiescent
     ExecutionEvent seed_succeeded;
     seed_succeeded.With(pd::SucceededEvent{"seed"});
@@ -1614,22 +1901,22 @@ TEST_F(PdSlidingSparseDecodeAdmissionTestSuite, KeepsCachedPrefixIslandWhileMate
     SendBootstrapped("long");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{8}));
-    EXPECT_EQ(destination->input_lengths, (std::vector<std::int32_t>{8}));
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{8}));
+    CHECK(destination->input_lengths == (std::vector<std::int32_t>{8}));
 
     const auto row = destination->BlockTables().at("sliding").at(0);
-    ASSERT_EQ(row.size(), 9u);
-    EXPECT_EQ(row[0], 0);
-    EXPECT_EQ(row[1], 0);
-    EXPECT_EQ(row[2], seed_row[2]);
-    EXPECT_EQ(row[3], seed_row[3]);
-    EXPECT_EQ(row[4], 0);
-    EXPECT_EQ(row[5], 0);
-    EXPECT_GT(row[6], 0);
-    EXPECT_GT(row[7], 0);
-    EXPECT_GT(row[8], 0);
-    EXPECT_EQ(plan.pages_to_zero.at("sliding"), (std::vector<std::int32_t>{row[6], row[7], row[8]}));
+    REQUIRE(row.size() == 9u);
+    CHECK(row[0] == 0);
+    CHECK(row[1] == 0);
+    CHECK(row[2] == seed_row[2]);
+    CHECK(row[3] == seed_row[3]);
+    CHECK(row[4] == 0);
+    CHECK(row[5] == 0);
+    CHECK(row[6] > 0);
+    CHECK(row[7] > 0);
+    CHECK(row[8] > 0);
+    CHECK(plan.pages_to_zero.at("sliding") == (std::vector<std::int32_t>{row[6], row[7], row[8]}));
 }
 
 // A sliding group whose blocks are whole pages: the hit's tail copy can hold
@@ -1648,33 +1935,43 @@ protected:
 // peer fills whole, and that page is already the prompt's last block, with
 // the one-token decode reserve fitting in its spare row. The remote
 // landing's sparse suffix beyond it is therefore empty, not an error.
-TEST_F(PdSlidingPageBlockDecodeAdmissionTestSuite, ATailHitInsideThePromptsLastBlockLandsNoSuffix) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSlidingPageBlockDecodeAdmissionTestSuite>,
+                 "PdSlidingPageBlockDecodeAdmissionTestSuite.ATailHitInsideThePromptsLastBlockLandsNoSuffix") {
     Submit({RequestSpec{.request_id = "seed", .tokens = {1, 2, 3, 4}}});
     SendBootstrapped("seed");
-    ASSERT_NE(FindRemoteAdmission(PlanOnce()), nullptr);
+    REQUIRE(FindRemoteAdmission(PlanOnce()) != nullptr);
     SendRemotePrefillDone("seed", /*bootstrap_token=*/42);
-    ASSERT_NE(FindForwardBatch(PlanOnce().Operations()), nullptr);
+    REQUIRE(FindForwardBatch(PlanOnce().Operations()) != nullptr);
     SendForwardDone("seed", {43});
     SendFinish("seed");  // quiescent: frontier 5, tail [4, 5) published
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    CHECK(scheduler_->TailEntries() == 1u);
 
     Submit({RequestSpec{.request_id = "hit", .tokens = {1, 2, 3, 4, 42, 99}}});
     SendBootstrapped("hit");
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* destination = FindRemoteAdmission(plan);
-    ASSERT_NE(destination, nullptr);
-    EXPECT_EQ(destination->extend_prefix_lens, (std::vector<std::int32_t>{5}));
-    EXPECT_EQ(destination->input_lengths, (std::vector<std::int32_t>{1}));
+    REQUIRE(destination != nullptr);
+    CHECK(destination->extend_prefix_lens == (std::vector<std::int32_t>{5}));
+    CHECK(destination->input_lengths == (std::vector<std::int32_t>{1}));
     const auto row = destination->BlockTables().at("sliding").at(0);
-    ASSERT_EQ(row.size(), 2u) << "blocks [0, 4) and [4, 8): nothing lands beyond the tail's block";
-    EXPECT_GT(row[0], 0) << "the window [3, 6) keeps block 0";
-    EXPECT_GT(row[1], 0);
-    EXPECT_EQ(plan.pages_to_zero.at("sliding"), (std::vector<std::int32_t>{row[1]}))
-        << "the tail's block is the fresh page the peer fills whole";
-    EXPECT_TRUE(plan.pages_to_copy.at("sliding").empty());
+    {
+        INFO("blocks [0, 4) and [4, 8): nothing lands beyond the tail's block");
+        REQUIRE(row.size() == 2u);
+    }
+    {
+        INFO("the window [3, 6) keeps block 0");
+        CHECK(row[0] > 0);
+    }
+    CHECK(row[1] > 0);
+    {
+        INFO("the tail's block is the fresh page the peer fills whole");
+        CHECK(plan.pages_to_zero.at("sliding") == (std::vector<std::int32_t>{row[1]}));
+    }
+    CHECK(plan.pages_to_copy.at("sliding").empty());
 }
 
-TEST_F(PdSparseDecodeNoPrefixCacheTestSuite, DecodeStepsWriteTheLandedStateInPlace) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdSparseDecodeNoPrefixCacheTestSuite>,
+                 "PdSparseDecodeNoPrefixCacheTestSuite.DecodeStepsWriteTheLandedStateInPlace") {
     Submit({MakeRequestSpec("r0", /*num_pages=*/4, /*start=*/1)});
     SendBootstrapped("r0");
     PlanOnce();
@@ -1684,16 +1981,19 @@ TEST_F(PdSparseDecodeNoPrefixCacheTestSuite, DecodeStepsWriteTheLandedStateInPla
     for (const std::int32_t token : {43, 44, 45}) {
         const ExecutionPlan decode_plan = PlanOnce();
         const ForwardBatch* decode = FindForwardBatch(decode_plan.Operations());
-        ASSERT_NE(decode, nullptr);
-        ASSERT_EQ(decode->request_ids, (std::vector<std::string>{"r0"}));
+        REQUIRE(decode != nullptr);
+        REQUIRE(decode->request_ids == (std::vector<std::string>{"r0"}));
         const std::vector<std::int32_t> state = decode->BlockTables().at("state").at(0);
-        ASSERT_EQ(state.size(), 2u);
-        EXPECT_EQ(state[0], 0);
-        EXPECT_GT(state[1], 0);
+        REQUIRE(state.size() == 2u);
+        CHECK(state[0] == 0);
+        CHECK(state[1] > 0);
         if (landed.empty()) {
             landed = state;
         }
-        EXPECT_EQ(state, landed) << "no decode step moves the state: slot 1 is written in place";
+        {
+            INFO("no decode step moves the state: slot 1 is written in place");
+            CHECK(state == landed);
+        }
         SendForwardDone("r0", {token});
     }
 }
@@ -1764,18 +2064,22 @@ protected:
 
         const ExecutionPlan compute = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(compute.Operations());
-        EXPECT_NE(batch, nullptr);
+        CHECK(batch != nullptr);
         if (batch == nullptr) {
             return {};
         }
         const std::int32_t ia = FindRequestIndex(batch, "a");
         const std::int32_t ib = FindRequestIndex(batch, "b");
-        EXPECT_GE(ia, 0);
-        EXPECT_GE(ib, 0);
-        EXPECT_EQ(batch->extend_prefix_lens.at(static_cast<std::size_t>(ia)), 0)
-            << "a computes its prompt: nothing published it yet";
-        EXPECT_EQ(batch->extend_prefix_lens.at(static_cast<std::size_t>(ib)), 0)
-            << "b computes a duplicate of a's pages instead of hitting them";
+        CHECK(ia >= 0);
+        CHECK(ib >= 0);
+        {
+            INFO("a computes its prompt: nothing published it yet");
+            CHECK(batch->extend_prefix_lens.at(static_cast<std::size_t>(ia)) == 0);
+        }
+        {
+            INFO("b computes a duplicate of a's pages instead of hitting them");
+            CHECK(batch->extend_prefix_lens.at(static_cast<std::size_t>(ib)) == 0);
+        }
         return {{"a", batch->BlockTables().at("full_attention").at(static_cast<std::size_t>(ia))},
                 {"b", batch->BlockTables().at("full_attention").at(static_cast<std::size_t>(ib))}};
     }
@@ -1791,16 +2095,20 @@ protected:
         SendForwardDone("b", {1001});
         const ExecutionPlan handoff = PlanOnce();
         AckWriteBacks(handoff);
-        EXPECT_TRUE(handoff.remote_decode.has_value());
+        CHECK(handoff.remote_decode.has_value());
         const ForwardBatch& decode = *handoff.remote_decode;
         const std::int32_t ia = FindRequestIndex(&decode, "a");
         const std::int32_t ib = FindRequestIndex(&decode, "b");
-        EXPECT_GE(ia, 0);
-        EXPECT_GE(ib, 0);
-        EXPECT_EQ(decode.BlockTables().at("full_attention").at(static_cast<std::size_t>(ia)), exported.at("a"))
-            << "a's hand-off row must be the row its own prefill forward exported";
-        EXPECT_EQ(decode.BlockTables().at("full_attention").at(static_cast<std::size_t>(ib)), exported.at("b"))
-            << "b's hand-off row must be the row its own prefill forward exported";
+        CHECK(ia >= 0);
+        CHECK(ib >= 0);
+        {
+            INFO("a's hand-off row must be the row its own prefill forward exported");
+            CHECK(decode.BlockTables().at("full_attention").at(static_cast<std::size_t>(ia)) == exported.at("a"));
+        }
+        {
+            INFO("b's hand-off row must be the row its own prefill forward exported");
+            CHECK(decode.BlockTables().at("full_attention").at(static_cast<std::size_t>(ib)) == exported.at("b"));
+        }
         return exported;
     }
 
@@ -1842,24 +2150,35 @@ protected:
 // the table to a canonical entry: a re-pointed row would share page ids with
 // the other request's row, and a's or b's hand-off row would stop matching the
 // row its own prefill forward exported.
-TEST_F(ConcurrentDuplicatePrefillTestSuite, HandOffRowsMatchTheirOwnExportAndStayDisjointInATightPool) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ConcurrentDuplicatePrefillTestSuite>,
+                 "ConcurrentDuplicatePrefillTestSuite.HandOffRowsMatchTheirOwnExportAndStayDisjointInATightPool") {
     const auto exported = AdmitDuplicatesToHandoff();
     std::set<std::int32_t> seen;
-    EXPECT_EQ(CollectDisjointRealPages({exported.at("a")}, seen, "a"), 2u);
-    EXPECT_EQ(CollectDisjointRealPages({exported.at("b")}, seen, "b"), 2u);
+    CHECK(CollectDisjointRealPages({exported.at("a")}, seen, "a") == 2u);
+    CHECK(CollectDisjointRealPages({exported.at("b")}, seen, "b") == 2u);
     SubmitC();
-    EXPECT_TRUE(PlanC().empty()) << "the tight pool has no page left for c while a and b hold theirs";
+    {
+        INFO("the tight pool has no page left for c while a and b hold theirs");
+        CHECK(PlanC().empty());
+    }
 }
 
-TEST_F(LooseConcurrentDuplicatePrefillTestSuite, HandOffRowsMatchTheirOwnExportAndCStillFitsInALoosePool) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LooseConcurrentDuplicatePrefillTestSuite>,
+                 "LooseConcurrentDuplicatePrefillTestSuite.HandOffRowsMatchTheirOwnExportAndCStillFitsInALoosePool") {
     const auto exported = AdmitDuplicatesToHandoff();
     std::set<std::int32_t> seen;
-    EXPECT_EQ(CollectDisjointRealPages({exported.at("a")}, seen, "a"), 2u);
-    EXPECT_EQ(CollectDisjointRealPages({exported.at("b")}, seen, "b"), 2u);
+    CHECK(CollectDisjointRealPages({exported.at("a")}, seen, "a") == 2u);
+    CHECK(CollectDisjointRealPages({exported.at("b")}, seen, "b") == 2u);
     SubmitC();
     const std::vector<std::int32_t> c_row = PlanC();
-    ASSERT_FALSE(c_row.empty()) << "the loose pool has a spare page for c";
-    EXPECT_EQ(CollectDisjointRealPages({c_row}, seen, "c"), 2u) << "c lands beside the duplicates, not on them";
+    {
+        INFO("the loose pool has a spare page for c");
+        REQUIRE_FALSE(c_row.empty());
+    }
+    {
+        INFO("c lands beside the duplicates, not on them");
+        CHECK(CollectDisjointRealPages({c_row}, seen, "c") == 2u);
+    }
 }
 
 // Each terminal path for "a" and "b" from the hand-off in
@@ -1871,127 +2190,161 @@ class PdTransferParkingTestSuite : public ConcurrentDuplicatePrefillTestSuite {}
 
 // The PD ACK needs no parking: it is the transport's own report that the pages
 // are done.
-TEST_F(PdTransferParkingTestSuite, SucceededEventFreesBothOnceTheirTransfersSucceed) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingTestSuite>,
+                 "PdTransferParkingTestSuite.SucceededEventFreesBothOnceTheirTransfersSucceed") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitDuplicatesToHandoff();
     SendPdSucceeded("a");
     SendPdSucceeded("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0) << "both requests left with their pages";
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start)
-        << "the one page publication cached is evictable; nothing is held";
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    {
+        INFO("both requests left with their pages");
+        CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    }
+    {
+        INFO("the one page publication cached is evictable; nothing is held");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
     SubmitC();
-    ASSERT_FALSE(PlanC().empty());
+    REQUIRE_FALSE(PlanC().empty());
 }
 
 // A failed transfer parks both requests with their pages until the transport
 // reports that every reader and writer on every rank stopped.
-TEST_F(PdTransferParkingTestSuite, FailedEventsParkBothUntilTheTransportReportsStopped) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingTestSuite>,
+                 "PdTransferParkingTestSuite.FailedEventsParkBothUntilTheTransportReportsStopped") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitDuplicatesToHandoff();
     SendPdFailed("a");
     SendPdFailed("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 2u) << "both failed, their transfers still stopping";
-    EXPECT_TRUE(scheduler_->PdTransferPinned("a"));
-    EXPECT_TRUE(scheduler_->PdTransferPinned("b"));
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 4) << "a failed transfer keeps every page it may still touch";
+    {
+        INFO("both failed, their transfers still stopping");
+        CHECK(scheduler_->PdTransferSize() == 2u);
+    }
+    CHECK(scheduler_->PdTransferPinned("a"));
+    CHECK(scheduler_->PdTransferPinned("b"));
+    {
+        INFO("a failed transfer keeps every page it may still touch");
+        CHECK(scheduler_->ActiveLcmBlocks() == 4);
+    }
     SubmitC();
-    EXPECT_TRUE(PlanC().empty()) << "c still cannot be admitted while the parked transfers hold the pages";
+    {
+        INFO("c still cannot be admitted while the parked transfers hold the pages");
+        CHECK(PlanC().empty());
+    }
 
     SendTransferStopped("a");
     SendTransferStopped("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the pool is fully available again";
-    ASSERT_FALSE(PlanC().empty());
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    {
+        INFO("the pool is fully available again");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
+    REQUIRE_FALSE(PlanC().empty());
 }
 
 // An abort parks both the same way: an aborted request keeps every page its
 // transfer may still touch until the transport reports the transfer stopped.
-TEST_F(PdTransferParkingTestSuite, AbortsParkBothUntilTheTransportReportsStopped) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingTestSuite>,
+                 "PdTransferParkingTestSuite.AbortsParkBothUntilTheTransportReportsStopped") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitDuplicatesToHandoff();
     SendAbortEvent("a");
     SendAbortEvent("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 2u) << "both aborted, their transfers still stopping";
-    EXPECT_TRUE(scheduler_->PdTransferPinned("a"));
-    EXPECT_TRUE(scheduler_->PdTransferPinned("b"));
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 4) << "an aborted transfer keeps every page it may still touch";
+    {
+        INFO("both aborted, their transfers still stopping");
+        CHECK(scheduler_->PdTransferSize() == 2u);
+    }
+    CHECK(scheduler_->PdTransferPinned("a"));
+    CHECK(scheduler_->PdTransferPinned("b"));
+    {
+        INFO("an aborted transfer keeps every page it may still touch");
+        CHECK(scheduler_->ActiveLcmBlocks() == 4);
+    }
     SubmitC();
-    EXPECT_TRUE(PlanC().empty());
+    CHECK(PlanC().empty());
 
     SendTransferStopped("a");
     SendTransferStopped("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the pool is fully available again";
-    ASSERT_FALSE(PlanC().empty());
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    {
+        INFO("the pool is fully available again");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
+    REQUIRE_FALSE(PlanC().empty());
 
     // Once c ends too, nothing holds Device pages and the pool is free again.
     SendAbortEvent("c");
     SendTransferStopped("c");
-    EXPECT_TRUE(scheduler_->PdTransferPinned("c")) << "c's dispatched forward has not landed";
+    {
+        INFO("c's dispatched forward has not landed");
+        CHECK(scheduler_->PdTransferPinned("c"));
+    }
     SendForwardDone("c");
     PlanOnce();
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // A success that reaches a parked request first releases it as well: the
 // transport completed before the abort's stop report.
-TEST_F(PdTransferParkingTestSuite, SucceededEventReleasesAParkedRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingTestSuite>,
+                 "PdTransferParkingTestSuite.SucceededEventReleasesAParkedRequest") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitDuplicatesToHandoff();
     SendAbortEvent("a");
     SendAbortEvent("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 2u);
+    CHECK(scheduler_->PdTransferSize() == 2u);
     SubmitC();
-    EXPECT_TRUE(PlanC().empty());
+    CHECK(PlanC().empty());
 
     // The transfer completed before the abort's stop report reached the peer.
     SendPdSucceeded("a");
     SendPdSucceeded("b");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
-    ASSERT_FALSE(PlanC().empty());
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    REQUIRE_FALSE(PlanC().empty());
 }
 
-TEST_F(PdTransferParkingTestSuite, TransportStopsAndForwardResultsAreTrackedPerRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingTestSuite>,
+                 "PdTransferParkingTestSuite.TransportStopsAndForwardResultsAreTrackedPerRequest") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
-    ASSERT_EQ(AdmitDuplicatesToCompute().size(), 2u);
+    REQUIRE(AdmitDuplicatesToCompute().size() == 2u);
     const std::int32_t active = scheduler_->ActiveLcmBlocks();
-    ASSERT_GT(active, 0);
+    REQUIRE(active > 0);
     SendAbortEvent("a");
     SendAbortEvent("b");
 
     // Only a's transfer stopped; only b's local forward completed.
     SendTransferStopped("a");
     SendForwardDone("b");
-    EXPECT_TRUE(scheduler_->PdTransferPinned("a"));
-    EXPECT_TRUE(scheduler_->PdTransferPinned("b"));
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), active);
+    CHECK(scheduler_->PdTransferPinned("a"));
+    CHECK(scheduler_->PdTransferPinned("b"));
+    CHECK(scheduler_->ActiveLcmBlocks() == active);
     const ExecutionPlan waiting = PlanOnce();
-    EXPECT_EQ(FindRequestIndex(FindForwardBatch(waiting.Operations()), "a"), -1);
-    EXPECT_EQ(FindRequestIndex(FindForwardBatch(waiting.Operations()), "b"), -1);
+    CHECK(FindRequestIndex(FindForwardBatch(waiting.Operations()), "a") == -1);
+    CHECK(FindRequestIndex(FindForwardBatch(waiting.Operations()), "b") == -1);
 
     // Repeated terminal input preserves a's stop while b still awaits its own.
     SendPdFailed("a");
     SendAbortEvent("a");
     SendForwardDone("a");
-    EXPECT_FALSE(scheduler_->PdTransferPinned("a"));
-    EXPECT_TRUE(scheduler_->PdTransferPinned("b"));
-    EXPECT_GT(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_LT(scheduler_->ActiveLcmBlocks(), active);
+    CHECK_FALSE(scheduler_->PdTransferPinned("a"));
+    CHECK(scheduler_->PdTransferPinned("b"));
+    CHECK(scheduler_->ActiveLcmBlocks() > 0);
+    CHECK(scheduler_->ActiveLcmBlocks() < active);
     const ExecutionPlan after_a = PlanOnce();
-    EXPECT_EQ(FindRequestIndex(FindForwardBatch(after_a.Operations()), "a"), -1);
-    EXPECT_EQ(FindRequestIndex(FindForwardBatch(after_a.Operations()), "b"), -1);
+    CHECK(FindRequestIndex(FindForwardBatch(after_a.Operations()), "a") == -1);
+    CHECK(FindRequestIndex(FindForwardBatch(after_a.Operations()), "b") == -1);
 
     SendTransferStopped("b");
-    EXPECT_FALSE(scheduler_->PdTransferPinned("b"));
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK_FALSE(scheduler_->PdTransferPinned("b"));
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 // Robustness on a request parked in fsm::PdTransferring (P role, aborted while
@@ -2011,82 +2364,90 @@ protected:
     }
 };
 
-TEST_F(PdTransferParkedRobustnessTestSuite, TransportRetirementStillWaitsForTheLocalForward) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkedRobustnessTestSuite>,
+                 "PdTransferParkedRobustnessTestSuite.TransportRetirementStillWaitsForTheLocalForward") {
     for (const bool success : {false, true}) {
         const std::string id = success ? "success" : "stopped";
         Submit({MakeRequestSpec(id, /*num_pages=*/2)});
         SendBootstrapped(id);
-        ASSERT_NE(FindForwardBatch(PlanOnce().Operations()), nullptr);
+        REQUIRE(FindForwardBatch(PlanOnce().Operations()) != nullptr);
         const std::int32_t active = scheduler_->ActiveLcmBlocks();
-        ASSERT_GT(active, 0);
+        REQUIRE(active > 0);
         SendAbortEvent(id);
         if (success) {
             SendPdSucceeded(id);
         } else {
             SendTransferStopped(id);
         }
-        EXPECT_TRUE(scheduler_->PdTransferPinned(id));
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), active);
+        CHECK(scheduler_->PdTransferPinned(id));
+        CHECK(scheduler_->ActiveLcmBlocks() == active);
         // Repeated terminal input must not lose an already observed stop.
         SendAbortEvent(id);
         SendPdFailed(id);
-        EXPECT_EQ(FindRequestIndex(FindForwardBatch(PlanOnce().Operations()), id), -1);
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), active);
+        CHECK(FindRequestIndex(FindForwardBatch(PlanOnce().Operations()), id) == -1);
+        CHECK(scheduler_->ActiveLcmBlocks() == active);
         SendForwardDone(id);
-        EXPECT_FALSE(scheduler_->PdTransferPinned(id));
-        EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+        CHECK_FALSE(scheduler_->PdTransferPinned(id));
+        CHECK(scheduler_->ActiveLcmBlocks() == 0);
         PlanOnce();
     }
 }
 
-TEST_F(PdTransferParkedRobustnessTestSuite, LaterEventsNeitherEndNorScheduleAParkedRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkedRobustnessTestSuite>,
+                 "PdTransferParkedRobustnessTestSuite.LaterEventsNeitherEndNorScheduleAParkedRequest") {
     Submit({MakeRequestSpec("f1", /*num_pages=*/2)});
     SendBootstrapped("f1");
-    ASSERT_NE(FindForwardBatch(PlanOnce().Operations()), nullptr) << "f1's first chunk is now out";
+    {
+        INFO("f1's first chunk is now out");
+        REQUIRE(FindForwardBatch(PlanOnce().Operations()) != nullptr);
+    }
 
     // A request that is not parked ignores the transport's stop report: its
     // own forward still lands and it is scheduled again.
     SendTransferStopped("f1");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
-    EXPECT_TRUE(scheduler_->PdTransferPinned("f1"));
+    CHECK(scheduler_->PdTransferSize() == 1u);
+    CHECK(scheduler_->PdTransferPinned("f1"));
     SendForwardDone("f1");
     const ExecutionPlan next = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(next.Operations());
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(FindRequestIndex(batch, "f1"), 0) << "the second chunk runs after the stop report was ignored";
+    REQUIRE(batch != nullptr);
+    {
+        INFO("the second chunk runs after the stop report was ignored");
+        CHECK(FindRequestIndex(batch, "f1") == 0);
+    }
 
     SendAbortEvent("f1");  // ends while its own second chunk is still out
-    ASSERT_EQ(scheduler_->PdTransferSize(), 1u);
+    REQUIRE(scheduler_->PdTransferSize() == 1u);
 
     // A second Abort and a FailedEvent keep it parked.
     SendAbortEvent("f1");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
+    CHECK(scheduler_->PdTransferSize() == 1u);
     SendPdFailed("f1");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
-    EXPECT_TRUE(scheduler_->PdTransferPinned("f1"));
+    CHECK(scheduler_->PdTransferSize() == 1u);
+    CHECK(scheduler_->PdTransferPinned("f1"));
 
     // The forward that was out when f1 ended lands: nothing reads it, and
     // nothing schedules f1 from it.
     SendForwardDone("f1", {77});
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
-    EXPECT_EQ(FindRequestIndex(FindForwardBatch(PlanOnce().Operations()), "f1"), -1);
+    CHECK(scheduler_->PdTransferSize() == 1u);
+    CHECK(FindRequestIndex(FindForwardBatch(PlanOnce().Operations()), "f1") == -1);
 
     // forward::Finish on a parked request is ignored.
     SendFinish("f1");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
+    CHECK(scheduler_->PdTransferSize() == 1u);
 
     // TransferStoppedEvent for a request this role never parked (not even
     // submitted) changes nothing.
     SendTransferStopped("never-submitted");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
+    CHECK(scheduler_->PdTransferSize() == 1u);
 
     SendTransferStopped("f1");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
+    CHECK(scheduler_->PdTransferSize() == 0u);
     // TransferStoppedEvent for a request that is no longer parked (already
     // released) changes nothing.
     SendTransferStopped("f1");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
 // The D role while the peer's prefill is still writing the destination pages:
@@ -2106,9 +2467,9 @@ protected:
         Submit({MakeRequestSpec("d0", /*num_pages=*/2)});
         SendBootstrapped("d0");
         const ExecutionPlan plan = PlanOnce();
-        ASSERT_NE(FindRemoteAdmission(plan), nullptr);
-        ASSERT_TRUE(scheduler_->PdTransferPinned("d0"));
-        ASSERT_EQ(FindRemoteAdmission(plan)->BlockTables().at("full").at(0).size(), 3u);
+        REQUIRE(FindRemoteAdmission(plan) != nullptr);
+        REQUIRE(scheduler_->PdTransferPinned("d0"));
+        REQUIRE(FindRemoteAdmission(plan)->BlockTables().at("full").at(0).size() == 3u);
     }
 
     // Runs one plan round and reports whether "d0" rides either stream.
@@ -2119,75 +2480,97 @@ protected:
     }
 };
 
-TEST_F(PdTransferParkingDecodeTestSuite, AbortWhileRemotePrefillingParksUntilTheTransportStops) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingDecodeTestSuite>,
+                 "PdTransferParkingDecodeTestSuite.AbortWhileRemotePrefillingParksUntilTheTransportStops") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitRemote();
     SendAbortEvent("d0");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u) << "the aborted request waits for its transfer to stop";
-    EXPECT_TRUE(scheduler_->PdTransferPinned("d0"));
-    EXPECT_FALSE(scheduler_->CanClearCache()) << "its pages are not flushable while the peer may write them";
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 3);
-    EXPECT_FALSE(PlanSchedulesD0()) << "a parked request is never scheduled";
+    {
+        INFO("the aborted request waits for its transfer to stop");
+        CHECK(scheduler_->PdTransferSize() == 1u);
+    }
+    CHECK(scheduler_->PdTransferPinned("d0"));
+    {
+        INFO("its pages are not flushable while the peer may write them");
+        CHECK_FALSE(scheduler_->CanClearCache());
+    }
+    CHECK(scheduler_->ActiveLcmBlocks() == 3);
+    {
+        INFO("a parked request is never scheduled");
+        CHECK_FALSE(PlanSchedulesD0());
+    }
 
     SendTransferStopped("d0");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start) << "the pages return with the transport's report";
-    EXPECT_TRUE(scheduler_->CanClearCache());
-    EXPECT_FALSE(PlanSchedulesD0()) << "the released request is gone, not rescheduled";
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    {
+        INFO("the pages return with the transport's report");
+        CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    }
+    CHECK(scheduler_->CanClearCache());
+    {
+        INFO("the released request is gone, not rescheduled");
+        CHECK_FALSE(PlanSchedulesD0());
+    }
 }
 
-TEST_F(PdTransferParkingDecodeTestSuite, RemotePrefillDoneReleasesTheParkedRequest) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingDecodeTestSuite>,
+                 "PdTransferParkingDecodeTestSuite.RemotePrefillDoneReleasesTheParkedRequest") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitRemote();
     SendAbortEvent("d0");
-    ASSERT_EQ(scheduler_->PdTransferSize(), 1u);
+    REQUIRE(scheduler_->PdTransferSize() == 1u);
 
     // The peer's prefill completed before the abort's stop report: the
     // landing releases the parked request itself.
     SendRemotePrefillDone("d0", /*bootstrap_token=*/42);
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
-    EXPECT_FALSE(PlanSchedulesD0());
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    CHECK_FALSE(PlanSchedulesD0());
 }
 
-TEST_F(PdTransferParkingDecodeTestSuite, FailedEventWhileRemotePrefillingParksUntilTheTransportStops) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PdTransferParkingDecodeTestSuite>,
+                 "PdTransferParkingDecodeTestSuite.FailedEventWhileRemotePrefillingParksUntilTheTransportStops") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     AdmitRemote();
     SendPdFailed("d0");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u) << "a failed transfer keeps the request's pages";
-    EXPECT_TRUE(scheduler_->PdTransferPinned("d0"));
-    EXPECT_FALSE(scheduler_->CanClearCache());
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 3);
+    {
+        INFO("a failed transfer keeps the request's pages");
+        CHECK(scheduler_->PdTransferSize() == 1u);
+    }
+    CHECK(scheduler_->PdTransferPinned("d0"));
+    CHECK_FALSE(scheduler_->CanClearCache());
+    CHECK(scheduler_->ActiveLcmBlocks() == 3);
     // A second failure and an abort keep it parked too.
     SendPdFailed("d0");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
+    CHECK(scheduler_->PdTransferSize() == 1u);
     SendAbortEvent("d0");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 1u);
-    EXPECT_FALSE(PlanSchedulesD0());
+    CHECK(scheduler_->PdTransferSize() == 1u);
+    CHECK_FALSE(PlanSchedulesD0());
 
     SendTransferStopped("d0");
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
-    EXPECT_FALSE(PlanSchedulesD0());
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
+    CHECK_FALSE(PlanSchedulesD0());
 }
 
 // A fused cancellation has no PD transfer to retire, but its queued forward
 // still owns the request's pages until its result lands.
-TEST_F(SchedulerTestSuite, FusedRoleAbortWaitsForForwardCompletion) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>,
+                 "SchedulerTestSuite.FusedRoleAbortWaitsForForwardCompletion") {
     const std::int32_t free_at_start = scheduler_->AvailableLcmBlocks();
     Submit({MakeRequestSpec("f1", /*num_pages=*/2)});
     PlanOnce();
-    EXPECT_GT(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() > 0);
     SendAbortEvent("f1");
-    EXPECT_FALSE(scheduler_->PdTransferPinned("f1"));
-    EXPECT_EQ(scheduler_->PdTransferSize(), 0u);
-    EXPECT_GT(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK_FALSE(scheduler_->PdTransferPinned("f1"));
+    CHECK(scheduler_->PdTransferSize() == 0u);
+    CHECK(scheduler_->ActiveLcmBlocks() > 0);
     SendForwardDone("f1");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler_->AvailableLcmBlocks(), free_at_start);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->AvailableLcmBlocks() == free_at_start);
 }
 
 }  // namespace tokenspeed::test

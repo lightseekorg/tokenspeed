@@ -25,7 +25,7 @@
 // lineage, the coordinator's keys, write-back drops and Host placement, and
 // whole P- and fused-role conversations.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <array>
 #include <cstdint>
@@ -72,7 +72,7 @@ std::vector<std::string> EvictionOrder(const PrefixCacheIndex& index, const Bloc
     return order;
 }
 
-TEST(CheckpointDemotionIndexTest, DemoteDatesBackNeverForwardSkipsHeldEntriesAndLeadsTheEvictionOrder) {
+TEST_CASE("CheckpointDemotionIndexTest.DemoteDatesBackNeverForwardSkipsHeldEntriesAndLeadsTheEvictionOrder") {
     BlockPool pool(4, {1});
     PrefixCacheIndex index(0);
     std::vector<std::pair<CacheBlockLocation, std::string>> names;
@@ -84,33 +84,43 @@ TEST(CheckpointDemotionIndexTest, DemoteDatesBackNeverForwardSkipsHeldEntriesAnd
     }
     CacheBlockRef held = pool.AcquireBlock(0);
     index.Register(pool, held, Key("held"), 40, -1, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
-    EXPECT_FALSE(index.Demote(pool, Key("held"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
-        << "a request holds it";
+    {
+        INFO("a request holds it");
+        CHECK_FALSE(index.Demote(pool, Key("held"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
+    }
 
-    EXPECT_TRUE(index.Demote(pool, Key("c"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
-    EXPECT_FALSE(index.Demote(pool, Key("c"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0))
-        << "demoted already";
-    EXPECT_FALSE(index.Demote(pool, Key("a"), 15, /*write_back_holds=*/0)) << "never dates forward";
-    EXPECT_FALSE(index.Demote(pool, Key("missing"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
-    EXPECT_EQ(index.Inspect(pool, Key("c"))->metadata.eviction.last_access_epoch, CacheStore::kDemotedAccessEpoch);
-    EXPECT_TRUE(index.Inspect(pool, Key("c"))->metadata.demoted);
-    EXPECT_FALSE(index.Inspect(pool, Key("a"))->metadata.demoted);
-    EXPECT_EQ(index.Inspect(pool, Key("c"))->metadata.max_access_epoch, 30u) << "the newest touch stays";
-    EXPECT_EQ(EvictionOrder(index, pool, names), (std::vector<std::string>{"c", "a", "b"}));
+    CHECK(index.Demote(pool, Key("c"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
+    {
+        INFO("demoted already");
+        CHECK_FALSE(index.Demote(pool, Key("c"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
+    }
+    {
+        INFO("never dates forward");
+        CHECK_FALSE(index.Demote(pool, Key("a"), 15, /*write_back_holds=*/0));
+    }
+    CHECK_FALSE(index.Demote(pool, Key("missing"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
+    CHECK(index.Inspect(pool, Key("c"))->metadata.eviction.last_access_epoch == CacheStore::kDemotedAccessEpoch);
+    CHECK(index.Inspect(pool, Key("c"))->metadata.demoted);
+    CHECK_FALSE(index.Inspect(pool, Key("a"))->metadata.demoted);
+    {
+        INFO("the newest touch stays");
+        CHECK(index.Inspect(pool, Key("c"))->metadata.max_access_epoch == 30u);
+    }
+    CHECK(EvictionOrder(index, pool, names) == (std::vector<std::string>{"c", "a", "b"}));
 
     // A later publication or hit dates it forward again and ends the demotion.
     CacheBlockRef again = index.Find(pool, Key("c"));
     index.Register(pool, again, Key("c"), 50, -1, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
     again.reset();
-    EXPECT_FALSE(index.Inspect(pool, Key("c"))->metadata.demoted);
-    EXPECT_EQ(EvictionOrder(index, pool, names), (std::vector<std::string>{"a", "b", "c"}));
+    CHECK_FALSE(index.Inspect(pool, Key("c"))->metadata.demoted);
+    CHECK(EvictionOrder(index, pool, names) == (std::vector<std::string>{"a", "b", "c"}));
 }
 
 // A session's demotion dates its entries back without marking them demoted.
 // A demotion marks one a session's demotion dated back already, and any touch
 // ends the mark, even one the session's demotion keeps at the demoted epoch.
 // MarkDemoted marks an entry at the epoch, whatever holds it, and no other.
-TEST(CheckpointDemotionIndexTest, OnlyADemotionMarksAnEntryAndATouchEndsTheMark) {
+TEST_CASE("CheckpointDemotionIndexTest.OnlyADemotionMarksAnEntryAndATouchEndsTheMark") {
     BlockPool pool(4, {1});
     PrefixCacheIndex index(0);
     const auto session = std::make_shared<SessionCacheTag>();
@@ -124,65 +134,74 @@ TEST(CheckpointDemotionIndexTest, OnlyADemotionMarksAnEntryAndATouchEndsTheMark)
     dated.reset();
     const auto demoted = [&](const char* name) { return index.Inspect(pool, Key(name))->metadata.demoted; };
     session->demoted = true;
-    ASSERT_EQ(index.DemoteSession(pool, session), 2u);
-    EXPECT_EQ(index.Inspect(pool, Key("a"))->metadata.eviction.last_access_epoch, CacheStore::kDemotedAccessEpoch);
-    EXPECT_FALSE(demoted("a"));
-    EXPECT_FALSE(demoted("b"));
+    REQUIRE(index.DemoteSession(pool, session) == 2u);
+    CHECK(index.Inspect(pool, Key("a"))->metadata.eviction.last_access_epoch == CacheStore::kDemotedAccessEpoch);
+    CHECK_FALSE(demoted("a"));
+    CHECK_FALSE(demoted("b"));
 
-    EXPECT_TRUE(index.Demote(pool, Key("a"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
-    EXPECT_TRUE(demoted("a"));
+    CHECK(index.Demote(pool, Key("a"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
+    CHECK(demoted("a"));
     PrefixMatch hit =
         index.AcquireMatched(pool, std::vector<CacheKey>{Key("a")}, 0, GroupPrefixProbe{.hits = {1}}, 30, session);
-    EXPECT_FALSE(demoted("a"));
-    EXPECT_EQ(index.Inspect(pool, Key("a"))->metadata.eviction.last_access_epoch, CacheStore::kDemotedAccessEpoch)
-        << "the session is demoted still";
+    CHECK_FALSE(demoted("a"));
+    {
+        INFO("the session is demoted still");
+        CHECK(index.Inspect(pool, Key("a"))->metadata.eviction.last_access_epoch == CacheStore::kDemotedAccessEpoch);
+    }
 
     CacheBlockRef held = index.Find(pool, Key("b"));
     index.MarkDemoted(pool, Key("b"), CacheStore::kDemotedAccessEpoch);
     index.MarkDemoted(pool, Key("dated"), CacheStore::kDemotedAccessEpoch);
-    EXPECT_TRUE(demoted("b"));
-    EXPECT_FALSE(demoted("dated"));
-    EXPECT_EQ(index.Inspect(pool, Key("dated"))->metadata.eviction.last_access_epoch, 20u);
+    CHECK(demoted("b"));
+    CHECK_FALSE(demoted("dated"));
+    CHECK(index.Inspect(pool, Key("dated"))->metadata.eviction.last_access_epoch == 20u);
 }
 
 // The holds of an eviction write-back that publishes into the entry do not
 // keep it from a demotion; any other hold does.
-TEST(CheckpointDemotionIndexTest, DemoteDiscountsOnlyTheWriteBackHolds) {
+TEST_CASE("CheckpointDemotionIndexTest.DemoteDiscountsOnlyTheWriteBackHolds") {
     BlockPool pool(4, {1});
     PrefixCacheIndex index(0);
     CacheBlockRef write_back = pool.AcquireBlock(0);
     index.Register(pool, write_back, Key("h"), 10, -1, CacheBoundaryKind::kEndpoint, nullptr, /*session=*/nullptr);
     CacheBlockRef other = write_back;
-    EXPECT_FALSE(index.Demote(pool, Key("h"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/1))
-        << "another hold beside the write-back's";
+    {
+        INFO("another hold beside the write-back's");
+        CHECK_FALSE(index.Demote(pool, Key("h"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/1));
+    }
     other.reset();
-    EXPECT_FALSE(index.Demote(pool, Key("h"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
-    EXPECT_TRUE(index.Demote(pool, Key("h"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/1));
-    EXPECT_EQ(index.Inspect(pool, Key("h"))->metadata.eviction.last_access_epoch, CacheStore::kDemotedAccessEpoch);
+    CHECK_FALSE(index.Demote(pool, Key("h"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/0));
+    CHECK(index.Demote(pool, Key("h"), CacheStore::kDemotedAccessEpoch, /*write_back_holds=*/1));
+    CHECK(index.Inspect(pool, Key("h"))->metadata.eviction.last_access_epoch == CacheStore::kDemotedAccessEpoch);
 }
 
-TEST(CheckpointLineageTest, RecordsPublicationsAndCountsResumesUpToTwo) {
+TEST_CASE("CheckpointLineageTest.RecordsPublicationsAndCountsResumesUpToTwo") {
     CheckpointLineage lineage;
-    EXPECT_EQ(lineage.FindPublication(ContentHash{"c"}), nullptr);
+    CHECK(lineage.FindPublication(ContentHash{"c"}) == nullptr);
     lineage.RecordPublication(ContentHash{"c"}, {.resumed_tokens = 20, .access_epoch = 7});
-    ASSERT_NE(lineage.FindPublication(ContentHash{"c"}), nullptr);
-    EXPECT_EQ(lineage.FindPublication(ContentHash{"c"})->resumed_tokens, 20);
+    REQUIRE(lineage.FindPublication(ContentHash{"c"}) != nullptr);
+    CHECK(lineage.FindPublication(ContentHash{"c"})->resumed_tokens == 20);
     lineage.RecordPublication(ContentHash{"c"}, {.resumed_tokens = 0, .access_epoch = 9});
-    EXPECT_EQ(lineage.FindPublication(ContentHash{"c"})->resumed_tokens, 0)
-        << "a later publication replaces the earlier";
-    EXPECT_EQ(lineage.FindPublication(ContentHash{"c"})->access_epoch, 9u);
+    {
+        INFO("a later publication replaces the earlier");
+        CHECK(lineage.FindPublication(ContentHash{"c"})->resumed_tokens == 0);
+    }
+    CHECK(lineage.FindPublication(ContentHash{"c"})->access_epoch == 9u);
 
-    EXPECT_EQ(lineage.Resumes(ContentHash{"b"}), 0);
+    CHECK(lineage.Resumes(ContentHash{"b"}) == 0);
     lineage.NoteResume(ContentHash{"b"});
-    EXPECT_EQ(lineage.Resumes(ContentHash{"b"}), 1);
+    CHECK(lineage.Resumes(ContentHash{"b"}) == 1);
     lineage.NoteResume(ContentHash{"b"});
     lineage.NoteResume(ContentHash{"b"});
-    EXPECT_EQ(lineage.Resumes(ContentHash{"b"}), 2) << "more than one";
+    {
+        INFO("more than one");
+        CHECK(lineage.Resumes(ContentHash{"b"}) == 2);
+    }
 }
 
 // Both maps forget their oldest key past kMaxEntries; a key recorded again
 // keeps its place.
-TEST(CheckpointLineageTest, ForgetsTheOldestKeysPastItsBound) {
+TEST_CASE("CheckpointLineageTest.ForgetsTheOldestKeysPastItsBound") {
     CheckpointLineage lineage;
     lineage.RecordPublication(ContentHash{"first"}, {.resumed_tokens = 4, .access_epoch = 1});
     lineage.RecordPublication(ContentHash{"second"}, {.resumed_tokens = 8, .access_epoch = 2});
@@ -192,14 +211,23 @@ TEST(CheckpointLineageTest, ForgetsTheOldestKeysPastItsBound) {
         lineage.NoteResume(ContentHash{"p" + std::to_string(i)});
     }
     lineage.RecordPublication(ContentHash{"first"}, {.resumed_tokens = 12, .access_epoch = 3});
-    ASSERT_NE(lineage.FindPublication(ContentHash{"first"}), nullptr) << "kMaxEntries keys fit";
+    {
+        INFO("kMaxEntries keys fit");
+        REQUIRE(lineage.FindPublication(ContentHash{"first"}) != nullptr);
+    }
     lineage.RecordPublication(ContentHash{"newest"}, {});
-    EXPECT_EQ(lineage.FindPublication(ContentHash{"first"}), nullptr) << "re-recording kept the oldest place";
-    EXPECT_NE(lineage.FindPublication(ContentHash{"second"}), nullptr);
-    EXPECT_EQ(lineage.Resumes(ContentHash{"first"}), 1);
+    {
+        INFO("re-recording kept the oldest place");
+        CHECK(lineage.FindPublication(ContentHash{"first"}) == nullptr);
+    }
+    CHECK(lineage.FindPublication(ContentHash{"second"}) != nullptr);
+    CHECK(lineage.Resumes(ContentHash{"first"}) == 1);
     lineage.NoteResume(ContentHash{"p-last"});
     lineage.NoteResume(ContentHash{"p-newest"});
-    EXPECT_EQ(lineage.Resumes(ContentHash{"first"}), 0) << "forgotten";
+    {
+        INFO("forgotten");
+        CHECK(lineage.Resumes(ContentHash{"first"}) == 0);
+    }
 }
 
 // One KV group and one State group, P = 2, on Device and Host.
@@ -217,7 +245,7 @@ CacheCoordinator MakeTwoGroupCoordinator(BlockPool& device, BlockPool* host, boo
 // A demoted checkpoint still on the Device is not queued for Host while
 // demotion is on: free Host space would take it back. Off, epoch 0 skips
 // nothing, as for a superseded input.
-TEST(CheckpointDemotionCoordinatorTest, ADemotedCheckpointIsNotQueuedForHost) {
+TEST_CASE("CheckpointDemotionCoordinatorTest.ADemotedCheckpointIsNotQueuedForHost") {
     BlockPool device{8, {1, 1}};
     BlockPool host{8, {1, 1}};
     CacheCoordinator coordinator = MakeTwoGroupCoordinator(device, &host, /*write_back=*/false);
@@ -229,23 +257,32 @@ TEST(CheckpointDemotionCoordinatorTest, ADemotedCheckpointIsNotQueuedForHost) {
     }
     const std::vector<std::string> hashes{"h0"};
     const std::vector<CacheKey> keys = coordinator.BoundaryCheckpointKeys(hashes, /*kept_boundaries=*/{});
-    ASSERT_EQ(keys, std::vector<CacheKey>{Key("h0", 1)}) << "the State entry alone, never the KV page";
-    EXPECT_EQ(coordinator.DemoteEntries(keys), 1);
-    EXPECT_EQ(coordinator.DemoteEntries(keys), 0) << "dated back already";
+    {
+        INFO("the State entry alone, never the KV page");
+        REQUIRE(keys == std::vector<CacheKey>{Key("h0", 1)});
+    }
+    CHECK(coordinator.DemoteEntries(keys) == 1);
+    {
+        INFO("dated back already");
+        CHECK(coordinator.DemoteEntries(keys) == 0);
+    }
     coordinator.Host().QueueCachedBlocksForStore(hashes);
-    EXPECT_EQ(coordinator.Host().TakePendingStores().size(), 2u) << "demotion off: nothing is skipped";
+    {
+        INFO("demotion off: nothing is skipped");
+        CHECK(coordinator.Host().TakePendingStores().size() == 2u);
+    }
     coordinator.SetCheckpointDemotion(true);
     coordinator.Host().QueueCachedBlocksForStore(hashes);
     const std::vector<HostCache::StoreCandidate> pending = coordinator.Host().TakePendingStores();
-    ASSERT_EQ(pending.size(), 1u);
-    EXPECT_EQ(pending[0].key, Key("h0", 0));
+    REQUIRE(pending.size() == 1u);
+    CHECK(pending[0].key == Key("h0", 0));
 }
 
 // What a demotion of the checkpoint at 20 takes, P = 4, with a sliding window
 // of two blocks: its State entry and the window behind it, [12, 20), less the
 // blocks a kept boundary resumes with -- 24's window is [16, 24), 28's
 // [20, 28).
-TEST(CheckpointDemotionCoordinatorTest, BoundaryKeysLeaveTheWindowAKeptBoundaryResumesWith) {
+TEST_CASE("CheckpointDemotionCoordinatorTest.BoundaryKeysLeaveTheWindowAKeptBoundaryResumesWith") {
     BlockPool device{8, {1, 1, 1}};
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
@@ -270,15 +307,18 @@ TEST(CheckpointDemotionCoordinatorTest, BoundaryKeysLeaveTheWindowAKeptBoundaryR
         }
         return names;
     };
-    EXPECT_EQ(keys({}), (std::vector<std::string>{"1:p4/0", "2:p3/0", "2:p4/0"}));
-    EXPECT_EQ(keys({24, 28}), (std::vector<std::string>{"1:p4/0", "2:p3/0"})) << "24 resumes with [16, 20)";
-    EXPECT_EQ(keys({28}), (std::vector<std::string>{"1:p4/0", "2:p3/0", "2:p4/0"}));
+    CHECK(keys({}) == (std::vector<std::string>{"1:p4/0", "2:p3/0", "2:p4/0"}));
+    {
+        INFO("24 resumes with [16, 20)");
+        CHECK(keys({24, 28}) == (std::vector<std::string>{"1:p4/0", "2:p3/0"}));
+    }
+    CHECK(keys({28}) == (std::vector<std::string>{"1:p4/0", "2:p3/0", "2:p4/0"}));
 }
 
 // Demotion under the write-back policy, on the coordinator: one KV group (four
 // blocks per parent, P = 4) and one State group, the Host as large as the
 // Device. Demotion is on unless a test turns it off.
-class CheckpointDemotionWriteBackTest : public ::testing::Test {
+class CheckpointDemotionWriteBackTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::int32_t kP = 4;
     static constexpr std::uint32_t kFull = 0;
@@ -311,7 +351,7 @@ protected:
             /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt, session_id, /*cache_group_id=*/{});
         const auto* admitted = std::get_if<AdmissionResult>(&outcome);
         if (admitted == nullptr) {
-            ADD_FAILURE() << "the admission failed";
+            FAIL_CHECK("the admission failed");
             return {};
         }
         std::vector<std::span<const std::int32_t>> pages;
@@ -347,9 +387,9 @@ protected:
     void AdmitOneBlockOnAFullDevice() {
         HoldFreeCapacity(device_);
         std::vector<BlockTable> tables(2);
-        ASSERT_TRUE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
-                                 GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
-                                 StateStep{.kind = StateStep::Kind::kKeep}));
+        REQUIRE(AdmitForTest(coordinator_, tables, coordinator_.Prober().ProbePrefix({}),
+                             GroupDemand{.extent = DenseGrowth{kP}}, RequestProgress{},
+                             StateStep{.kind = StateStep::Kind::kKeep}));
         coordinator_.Free(tables);
         held_.clear();
     }
@@ -385,7 +425,9 @@ protected:
     // checked before a round clears the cache, and when a test ends.
     void ExpectTreeInStep() const {
         const std::vector<std::string> mismatches = CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator_);
-        EXPECT_TRUE(mismatches.empty()) << mismatches.size() << " mismatches, first: " << mismatches.front();
+        if (!mismatches.empty()) {
+            FAIL_CHECK(mismatches.size() << " mismatches, first: " << mismatches.front());
+        }
     }
     bool ClearRound() {
         ExpectTreeInStep();
@@ -409,74 +451,92 @@ protected:
 // dropped, counted as the admission's victim; nothing goes to the Host. With
 // demotion off, epoch 0 reads as a superseded input's: dropped as well,
 // counted as the request's reclaim.
-TEST_F(CheckpointDemotionWriteBackTest, ADemotedCheckpointIsDroppedNeverWrittenBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.ADemotedCheckpointIsDroppedNeverWrittenBack") {
     for (const bool demotion : {true, false}) {
-        SCOPED_TRACE(demotion);
+        INFO(demotion);
         coordinator_.SetCheckpointDemotion(demotion);
         const std::vector<std::string> shorter = Publish(MakeTokens(8));
         const std::vector<std::string> longer = Publish(MakeTokens(16));
-        ASSERT_EQ(coordinator_.DemoteEntries(CheckpointKeys(shorter)), 1);
+        REQUIRE(coordinator_.DemoteEntries(CheckpointKeys(shorter)) == 1);
         const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
         const std::uint64_t dropped_before = coordinator_.DemotedEntriesNotWrittenBack();
         AdmitOneBlockOnAFullDevice();
 
-        EXPECT_FALSE(coordinator_.GroupPrefixIndex(kState).Contains(device_, Key(shorter[1], kState)));
-        EXPECT_TRUE(coordinator_.GroupPrefixIndex(kState).Contains(device_, Key(longer[3], kState)));
-        EXPECT_TRUE(RecordedKeys(coordinator_.TakeEvictedSegments()).empty()) << "nothing to write back";
+        CHECK_FALSE(coordinator_.GroupPrefixIndex(kState).Contains(device_, Key(shorter[1], kState)));
+        CHECK(coordinator_.GroupPrefixIndex(kState).Contains(device_, Key(longer[3], kState)));
+        {
+            INFO("nothing to write back");
+            CHECK(RecordedKeys(coordinator_.TakeEvictedSegments()).empty());
+        }
         const CacheEvictor::DeviceEvictionStats& after = coordinator_.DeviceEvictions();
-        EXPECT_EQ(after.admission.blocks - before.admission.blocks, demotion ? 1u : 0u);
-        EXPECT_EQ(after.request_reclaim.blocks - before.request_reclaim.blocks, demotion ? 0u : 1u);
-        EXPECT_EQ(coordinator_.DemotedEntriesNotWrittenBack() - dropped_before, demotion ? 1u : 0u);
-        ASSERT_TRUE(ClearRound());
+        CHECK(after.admission.blocks - before.admission.blocks == (demotion ? 1u : 0u));
+        CHECK(after.request_reclaim.blocks - before.request_reclaim.blocks == (demotion ? 0u : 1u));
+        CHECK(coordinator_.DemotedEntriesNotWrittenBack() - dropped_before == (demotion ? 1u : 0u));
+        REQUIRE(ClearRound());
     }
 }
 
 // Whatever evicts a demoted entry -- here a stranded suffix under another
 // victim -- records nothing; the dated checkpoint deeper on its chain is
 // recorded.
-TEST_F(CheckpointDemotionWriteBackTest, NoEvictionCauseWritesADemotedEntryBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.NoEvictionCauseWritesADemotedEntryBack") {
     const std::vector<std::string> shorter = Publish(MakeTokens(8));
     const std::vector<std::string> longer = Publish(MakeTokens(16));
-    ASSERT_EQ(coordinator_.DemoteEntries(CheckpointKeys(shorter)), 1);
+    REQUIRE(coordinator_.DemoteEntries(CheckpointKeys(shorter)) == 1);
     const auto location_of = [&](const std::string& hash) {
         return *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, kState, Key(hash, kState));
     };
     CacheEvictor::EvictedSegment segment;
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
-        coordinator_, kState, location_of(shorter[1]), &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
-    EXPECT_TRUE(segment.members.empty());
-    EXPECT_EQ(coordinator_.DemotedEntriesNotWrittenBack(), 1u);
-    EXPECT_EQ(coordinator_.DeviceEvictions().stranded_suffix.blocks, 1u) << "counted under what evicted it";
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
-        coordinator_, kState, location_of(longer[3]), &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
-    ASSERT_EQ(segment.members.size(), 1u) << "a dated checkpoint is written back";
-    EXPECT_EQ(segment.members[0].key, Key(longer[3], kState));
-    EXPECT_EQ(coordinator_.DemotedEntriesNotWrittenBack(), 1u);
+    REQUIRE(CacheCoordinatorTestAccess::EvictAloneInto(coordinator_, kState, location_of(shorter[1]),
+                                                       &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
+    CHECK(segment.members.empty());
+    CHECK(coordinator_.DemotedEntriesNotWrittenBack() == 1u);
+    {
+        INFO("counted under what evicted it");
+        CHECK(coordinator_.DeviceEvictions().stranded_suffix.blocks == 1u);
+    }
+    REQUIRE(CacheCoordinatorTestAccess::EvictAloneInto(coordinator_, kState, location_of(longer[3]),
+                                                       &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
+    {
+        INFO("a dated checkpoint is written back");
+        REQUIRE(segment.members.size() == 1u);
+    }
+    CHECK(segment.members[0].key == Key(longer[3], kState));
+    CHECK(coordinator_.DemotedEntriesNotWrittenBack() == 1u);
     coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
 }
 
 // The checkpoint at 8 is written back before it is demoted: its copy is
 // still out when the demotion comes. Its segment publishes it on the Host
 // demoted, at the demoted epoch; without the demotion, at its own.
-TEST_F(CheckpointDemotionWriteBackTest, ACheckpointDemotedWhileItsCopyIsOutLandsDemoted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.ACheckpointDemotedWhileItsCopyIsOutLandsDemoted") {
     for (const bool demoted_in_flight : {true, false}) {
-        SCOPED_TRACE(demoted_in_flight);
+        INFO(demoted_in_flight);
         const std::vector<std::string> shorter = Publish(MakeTokens(8));
         Publish(MakeTokens(16));
         AdmitOneBlockOnAFullDevice();
         const std::optional<WriteBackOperation> store = transfers_.StartEvictionStores();
-        ASSERT_TRUE(store.has_value()) << "the checkpoint at 8 goes to the Host";
-        ASSERT_EQ(store->transfers.size(), 1u);
-        ASSERT_EQ(coordinator_.DemoteEntries(CheckpointKeys(shorter)), 0) << "neither tier holds it yet";
+        {
+            INFO("the checkpoint at 8 goes to the Host");
+            REQUIRE(store.has_value());
+        }
+        REQUIRE(store->transfers.size() == 1u);
+        {
+            INFO("neither tier holds it yet");
+            REQUIRE(coordinator_.DemoteEntries(CheckpointKeys(shorter)) == 0);
+        }
         if (demoted_in_flight) {
-            EXPECT_EQ(transfers_.DemoteInFlightEvictions(CheckpointKeys(shorter)), 1);
+            CHECK(transfers_.DemoteInFlightEvictions(CheckpointKeys(shorter)) == 1);
         }
         transfers_.CompleteWriteBack(store->op_id);
         const std::optional<std::uint64_t> epoch = HostEpoch(Key(shorter[1], kState));
-        ASSERT_TRUE(epoch.has_value());
-        EXPECT_EQ(*epoch == CacheStore::kDemotedAccessEpoch, demoted_in_flight);
-        EXPECT_EQ(HostEntryDemoted(Key(shorter[1], kState)), demoted_in_flight);
-        ASSERT_TRUE(ClearRound());
+        REQUIRE(epoch.has_value());
+        CHECK((*epoch == CacheStore::kDemotedAccessEpoch) == demoted_in_flight);
+        CHECK(HostEntryDemoted(Key(shorter[1], kState)) == demoted_in_flight);
+        REQUIRE(ClearRound());
     }
 }
 
@@ -485,9 +545,10 @@ TEST_F(CheckpointDemotionWriteBackTest, ACheckpointDemotedWhileItsCopyIsOutLands
 // until they land, and its settlement keeps the newer of the two dates. A
 // demotion while the copy is out dates the Host entry back at once; without
 // it the entry keeps its date.
-TEST_F(CheckpointDemotionWriteBackTest, AHostEntryTheCopyHoldsIsDemotedWithIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.AHostEntryTheCopyHoldsIsDemotedWithIt") {
     for (const bool demoted_in_flight : {true, false}) {
-        SCOPED_TRACE(demoted_in_flight);
+        INFO(demoted_in_flight);
         const std::vector<std::string> shorter = Publish(MakeTokens(8));
         const CacheKey checkpoint = Key(shorter[1], kState);
         CacheBlockRef block = host_.AcquireBlock(kState);
@@ -496,18 +557,29 @@ TEST_F(CheckpointDemotionWriteBackTest, AHostEntryTheCopyHoldsIsDemotedWithIt) {
         const std::optional<std::uint64_t> dated = HostEpoch(checkpoint);
         AdmitOneBlockOnAFullDevice();
         const std::optional<WriteBackOperation> store = transfers_.StartEvictionStores();
-        ASSERT_TRUE(store.has_value());
-        ASSERT_EQ(store->transfers.size(), 2u) << "the KV pages; the Host holds the checkpoint";
-        ASSERT_EQ(coordinator_.DemoteEntries(CheckpointKeys(shorter)), 0)
-            << "the Device entry is gone, the copy holds the Host entry";
+        REQUIRE(store.has_value());
+        {
+            INFO("the KV pages; the Host holds the checkpoint");
+            REQUIRE(store->transfers.size() == 2u);
+        }
+        {
+            INFO("the Device entry is gone, the copy holds the Host entry");
+            REQUIRE(coordinator_.DemoteEntries(CheckpointKeys(shorter)) == 0);
+        }
         if (demoted_in_flight) {
-            EXPECT_EQ(transfers_.DemoteInFlightEvictions(CheckpointKeys(shorter)), 1) << "the Host entry";
-            EXPECT_EQ(HostEpoch(checkpoint), CacheStore::kDemotedAccessEpoch);
+            {
+                INFO("the Host entry");
+                CHECK(transfers_.DemoteInFlightEvictions(CheckpointKeys(shorter)) == 1);
+            }
+            CHECK(HostEpoch(checkpoint) == CacheStore::kDemotedAccessEpoch);
         }
         transfers_.CompleteWriteBack(store->op_id);
-        EXPECT_EQ(HostEpoch(checkpoint), demoted_in_flight ? std::optional{CacheStore::kDemotedAccessEpoch} : dated);
-        EXPECT_EQ(HostEntryDemoted(checkpoint), demoted_in_flight) << "the settlement keeps the demotion";
-        ASSERT_TRUE(ClearRound());
+        CHECK(HostEpoch(checkpoint) == (demoted_in_flight ? std::optional{CacheStore::kDemotedAccessEpoch} : dated));
+        {
+            INFO("the settlement keeps the demotion");
+            CHECK(HostEntryDemoted(checkpoint) == demoted_in_flight);
+        }
+        REQUIRE(ClearRound());
     }
 }
 
@@ -517,10 +589,11 @@ TEST_F(CheckpointDemotionWriteBackTest, AHostEntryTheCopyHoldsIsDemotedWithIt) {
 // Device still holds D's pages, unheld: their Host copies are then safe
 // duplicates and leave before any Host-only cache, in X's place; D's demoted
 // checkpoint boundary still goes first, ahead of those copies.
-TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpointFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.HostSegmentPlacementTakesADemotedCheckpointFirst") {
     for (const bool d_pages_on_device : {false, true}) {
         for (const bool demote : {true, false}) {
-            SCOPED_TRACE(testing::Message() << "d_pages_on_device=" << d_pages_on_device << " demote=" << demote);
+            INFO("d_pages_on_device=" << d_pages_on_device << " demote=" << demote);
             const std::vector<std::string> x = Publish(MakeTokens(16, 100));
             const std::vector<std::string> d = Publish(MakeTokens(16, 1));
             for (const std::vector<std::string>* pages : {&x, &d}) {
@@ -532,7 +605,7 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
                 coordinator_.Host().CacheHostBlock(block, Key(pages->back(), kState), std::nullopt);
                 if (pages == &d && d_pages_on_device) {
                     // The checkpoint alone leaves the Device; D's pages stay.
-                    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(
+                    REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(
                         coordinator_, kState,
                         *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, kState, Key(d.back(), kState))));
                     continue;
@@ -544,7 +617,10 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
                 }
             }
             if (demote) {
-                ASSERT_EQ(coordinator_.DemoteEntries(CheckpointKeys(d)), 1) << "the Host's checkpoint";
+                {
+                    INFO("the Host's checkpoint");
+                    REQUIRE(coordinator_.DemoteEntries(CheckpointKeys(d)) == 1);
+                }
             }
             HoldFreeCapacity(host_);
             const std::array<std::uint32_t, 1> groups{kState};
@@ -552,14 +628,17 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
             const std::array<HostCache::HostSegmentRows, 1> segments{
                 HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
             HostCache::HostAllocationBatch batch = coordinator_.Host().AcquireHostSegments(groups, buckets, segments);
-            ASSERT_TRUE(static_cast<bool>(batch.blocks[0]));
-            EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(d.back(), kState)), !demote);
-            EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(x.back(), kState)), demote || d_pages_on_device);
-            EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(d.front(), kFull)), !demote && !d_pages_on_device)
-                << "D's pages leave with its demoted checkpoint, or as Device duplicates without demotion";
+            REQUIRE(static_cast<bool>(batch.blocks[0]));
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(d.back(), kState)) == !demote);
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(x.back(), kState)) == (demote || d_pages_on_device));
+            {
+                INFO("D's pages leave with its demoted checkpoint, or as Device duplicates without demotion");
+                CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(d.front(), kFull)) ==
+                      (!demote && !d_pages_on_device));
+            }
             batch.blocks.clear();
             held_.clear();
-            ASSERT_TRUE(ClearRound());
+            REQUIRE(ClearRound());
         }
     }
 }
@@ -571,9 +650,11 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
 // D's demoted checkpoint and X's unheld ones after it, all before X's
 // checkpoint: a plan needing one parent takes D's copies alone, one needing
 // two D's checkpoint as well, and one needing three X's copies too.
-TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpointBetweenHeldAndUnheldDuplicates) {
+TEST_CASE_METHOD(
+    scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+    "CheckpointDemotionWriteBackTest.HostSegmentPlacementTakesADemotedCheckpointBetweenHeldAndUnheldDuplicates") {
     for (const std::size_t parents : {1u, 2u, 3u}) {
-        SCOPED_TRACE(testing::Message() << "parents=" << parents);
+        INFO("parents=" << parents);
         const std::vector<std::string> x = Publish(MakeTokens(16, 100));
         const std::vector<std::string> d = Publish(MakeTokens(16, 1));
         for (const std::vector<std::string>* pages : {&x, &d}) {
@@ -584,15 +665,18 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
             CacheBlockRef block = host_.AcquireBlock(kState);
             coordinator_.Host().CacheHostBlock(block, Key(pages->back(), kState), std::nullopt);
             // The checkpoint alone leaves the Device; the pages stay.
-            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(
+            REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(
                 coordinator_, kState,
                 *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, kState, Key(pages->back(), kState))));
         }
-        ASSERT_EQ(coordinator_.DemoteEntries(CheckpointKeys(d)), 1) << "the Host's checkpoint";
+        {
+            INFO("the Host's checkpoint");
+            REQUIRE(coordinator_.DemoteEntries(CheckpointKeys(d)) == 1);
+        }
         std::vector<CacheBlockRef> request;
         for (const std::string& page : d) {
             request.push_back(coordinator_.GroupPrefixIndex(kFull).Find(device_, Key(page, kFull)));
-            ASSERT_TRUE(static_cast<bool>(request.back()));
+            REQUIRE(static_cast<bool>(request.back()));
         }
         HoldFreeCapacity(host_);
         const std::vector<std::uint32_t> groups(parents, kState);
@@ -600,21 +684,31 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
         const std::array<HostCache::HostSegmentRows, 1> segments{
             HostCache::HostSegmentRows{.first_row = 0, .past_end_row = parents}};
         HostCache::HostAllocationBatch batch = coordinator_.Host().AcquireHostSegments(groups, buckets, segments);
-        ASSERT_EQ(batch.stats.allocated, parents);
+        REQUIRE(batch.stats.allocated == parents);
         for (const std::string& page : d) {
-            EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(page, kFull))) << "a held duplicate, first";
+            {
+                INFO("a held duplicate, first");
+                CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(page, kFull)));
+            }
         }
-        EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(d.back(), kState)), parents < 2)
-            << "the demoted checkpoint, after the held duplicates";
+        {
+            INFO("the demoted checkpoint, after the held duplicates");
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(d.back(), kState)) == (parents < 2));
+        }
         for (const std::string& page : x) {
-            EXPECT_EQ(coordinator_.Host().ContainsHostCachedBlock(Key(page, kFull)), parents < 3)
-                << "an unheld duplicate, after the demoted checkpoint";
+            {
+                INFO("an unheld duplicate, after the demoted checkpoint");
+                CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(page, kFull)) == (parents < 3));
+            }
         }
-        EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(x.back(), kState))) << "Host-only cache, last";
+        {
+            INFO("Host-only cache, last");
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(x.back(), kState)));
+        }
         batch.blocks.clear();
         request.clear();
         held_.clear();
-        ASSERT_TRUE(ClearRound());
+        REQUIRE(ClearRound());
     }
 }
 
@@ -625,58 +719,71 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementTakesADemotedCheckpo
 // superseded input, and a stranded suffix is written back. They still do once
 // the session's next request has made the session current again, which leaves
 // their dates as they are.
-TEST_F(CheckpointDemotionWriteBackTest, ASessionsDemotedEntriesKeepTheirOwnRules) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.ASessionsDemotedEntriesKeepTheirOwnRules") {
     const auto location_of = [&](const CacheKey& key) {
         return *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, key.group_id, key);
     };
     for (const bool demotion : {false, true}) {
         for (const bool resumed : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "demotion=" << demotion << " resumed=" << resumed);
+            INFO("demotion=" << demotion << " resumed=" << resumed);
             coordinator_.SetCheckpointDemotion(demotion);
             const std::vector<std::string> shorter = PublishInSession(MakeTokens(8), "s");
             const std::vector<std::string> longer = PublishInSession(MakeTokens(16), "s");
-            ASSERT_EQ(coordinator_.DemoteSession("s", /*ended=*/false), 6u) << "four pages and two checkpoints";
+            {
+                INFO("four pages and two checkpoints");
+                REQUIRE(coordinator_.DemoteSession("s", /*ended=*/false) == 6u);
+            }
             if (resumed) {
                 PublishInSession(MakeTokens(4, 500), "s");
             }
             const CacheKey shorter_checkpoint = Key(shorter[1], kState);
             const CacheKey longer_checkpoint = Key(longer[3], kState);
-            ASSERT_EQ(coordinator_.GroupPrefixIndex(kState)
-                          .Inspect(device_, shorter_checkpoint)
-                          ->metadata.eviction.last_access_epoch,
-                      CacheStore::kDemotedAccessEpoch);
+            REQUIRE(coordinator_.GroupPrefixIndex(kState)
+                        .Inspect(device_, shorter_checkpoint)
+                        ->metadata.eviction.last_access_epoch == CacheStore::kDemotedAccessEpoch);
             coordinator_.Host().QueueCachedBlocksForStore(shorter);
-            EXPECT_EQ(coordinator_.Host().TakePendingStores().size(), 3u) << "the two pages and the checkpoint";
+            {
+                INFO("the two pages and the checkpoint");
+                CHECK(coordinator_.Host().TakePendingStores().size() == 3u);
+            }
 
             const CacheEvictor::DeviceEvictionStats before = coordinator_.DeviceEvictions();
             CacheEvictor::EvictedSegment segment;
-            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(coordinator_, kState, location_of(longer_checkpoint),
-                                                                   &CacheEvictor::DeviceEvictionStats::admission,
-                                                                   &segment));
-            EXPECT_TRUE(segment.members.empty());
+            REQUIRE(CacheCoordinatorTestAccess::EvictAloneInto(coordinator_, kState, location_of(longer_checkpoint),
+                                                               &CacheEvictor::DeviceEvictionStats::admission,
+                                                               &segment));
+            CHECK(segment.members.empty());
             const CacheEvictor::DeviceEvictionStats& after = coordinator_.DeviceEvictions();
-            EXPECT_EQ(after.request_reclaim.blocks - before.request_reclaim.blocks, 1u);
-            EXPECT_EQ(after.admission.blocks, before.admission.blocks);
-            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictAloneInto(
-                coordinator_, kState, location_of(shorter_checkpoint),
-                &CacheEvictor::DeviceEvictionStats::stranded_suffix, &segment));
-            ASSERT_EQ(segment.members.size(), 1u) << "the stranded suffix is written back";
-            EXPECT_EQ(segment.members[0].key, shorter_checkpoint);
-            EXPECT_EQ(coordinator_.DemotedEntriesNotWrittenBack(), 0u);
+            CHECK(after.request_reclaim.blocks - before.request_reclaim.blocks == 1u);
+            CHECK(after.admission.blocks == before.admission.blocks);
+            REQUIRE(CacheCoordinatorTestAccess::EvictAloneInto(coordinator_, kState, location_of(shorter_checkpoint),
+                                                               &CacheEvictor::DeviceEvictionStats::stranded_suffix,
+                                                               &segment));
+            {
+                INFO("the stranded suffix is written back");
+                REQUIRE(segment.members.size() == 1u);
+            }
+            CHECK(segment.members[0].key == shorter_checkpoint);
+            CHECK(coordinator_.DemotedEntriesNotWrittenBack() == 0u);
             coordinator_.Host().SettleEvictedSegment(std::move(segment), /*placed_on_host=*/false);
-            ASSERT_TRUE(ClearRound());
+            REQUIRE(ClearRound());
         }
     }
 }
 
 // A demotion still marks an entry a session's demotion dated back already:
 // with demotion on, a finish then queues the pages alone for the Host.
-TEST_F(CheckpointDemotionWriteBackTest, ADemotionMarksAnEntryASessionsDemotionDatedBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.ADemotionMarksAnEntryASessionsDemotionDatedBack") {
     const std::vector<std::string> hashes = PublishInSession(MakeTokens(8), "s");
-    ASSERT_EQ(coordinator_.DemoteSession("s", /*ended=*/false), 3u);
-    EXPECT_EQ(coordinator_.DemoteEntries(CheckpointKeys(hashes)), 1);
+    REQUIRE(coordinator_.DemoteSession("s", /*ended=*/false) == 3u);
+    CHECK(coordinator_.DemoteEntries(CheckpointKeys(hashes)) == 1);
     coordinator_.Host().QueueCachedBlocksForStore(hashes);
-    EXPECT_EQ(coordinator_.Host().TakePendingStores().size(), 2u) << "the pages alone";
+    {
+        INFO("the pages alone");
+        CHECK(coordinator_.Host().TakePendingStores().size() == 2u);
+    }
 }
 
 // As in HostSegmentPlacementTakesADemotedCheckpointFirst, X older than D and
@@ -686,10 +793,11 @@ TEST_F(CheckpointDemotionWriteBackTest, ADemotionMarksAnEntryASessionsDemotionDa
 // among the Host-only cache: the Host copies of D's pages, Device duplicates,
 // leave before it, and both checkpoints stay. So they do once the session's
 // next request has made the session current again.
-TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementRanksASessionsDemotedCheckpointByItsDate) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionWriteBackTest>,
+                 "CheckpointDemotionWriteBackTest.HostSegmentPlacementRanksASessionsDemotedCheckpointByItsDate") {
     for (const bool demotion : {false, true}) {
         for (const bool resumed : {false, true}) {
-            SCOPED_TRACE(testing::Message() << "demotion=" << demotion << " resumed=" << resumed);
+            INFO("demotion=" << demotion << " resumed=" << resumed);
             coordinator_.SetCheckpointDemotion(demotion);
             const std::vector<std::string> x = Publish(MakeTokens(16, 100));
             const std::vector<std::string> d = PublishInSession(MakeTokens(16, 1), "d");
@@ -713,11 +821,13 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementRanksASessionsDemote
                     coordinator_, kFull,
                     *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, kFull, Key(page, kFull)));
             }
-            ASSERT_TRUE(CacheCoordinatorTestAccess::EvictCachedBlock(
+            REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(
                 coordinator_, kState,
                 *CacheCoordinatorTestAccess::DeviceLocationOf(coordinator_, kState, Key(d.back(), kState))));
-            ASSERT_EQ(coordinator_.DemoteSession("d", /*ended=*/false), 9u)
-                << "D's pages on both tiers and its Host checkpoint";
+            {
+                INFO("D's pages on both tiers and its Host checkpoint");
+                REQUIRE(coordinator_.DemoteSession("d", /*ended=*/false) == 9u);
+            }
             if (resumed) {
                 PublishInSession(MakeTokens(4, 900), "d");
             }
@@ -727,13 +837,13 @@ TEST_F(CheckpointDemotionWriteBackTest, HostSegmentPlacementRanksASessionsDemote
             const std::array<HostCache::HostSegmentRows, 1> segments{
                 HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
             HostCache::HostAllocationBatch batch = coordinator_.Host().AcquireHostSegments(groups, buckets, segments);
-            ASSERT_TRUE(static_cast<bool>(batch.blocks[0]));
-            EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(d.back(), kState)));
-            EXPECT_TRUE(coordinator_.Host().ContainsHostCachedBlock(Key(x.back(), kState)));
-            EXPECT_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(d.front(), kFull)));
+            REQUIRE(static_cast<bool>(batch.blocks[0]));
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(d.back(), kState)));
+            CHECK(coordinator_.Host().ContainsHostCachedBlock(Key(x.back(), kState)));
+            CHECK_FALSE(coordinator_.Host().ContainsHostCachedBlock(Key(d.front(), kFull)));
             batch.blocks.clear();
             held_.clear();
-            ASSERT_TRUE(ClearRound());
+            REQUIRE(ClearRound());
         }
     }
 }
@@ -843,7 +953,7 @@ protected:
             if (batch == nullptr || batch->request_ids.empty()) {
                 continue;
             }
-            EXPECT_EQ(batch->request_ids, std::vector<std::string>{id});
+            CHECK(batch->request_ids == std::vector<std::string>{id});
             if (first_prefix < 0) {
                 first_prefix = batch->extend_prefix_lens.at(0);
             }
@@ -896,7 +1006,7 @@ protected:
             if (prefix >= 0) {
                 SendForwardDone(id);
             }
-            EXPECT_FALSE(scheduler_->PdTransferPinned(id));
+            CHECK_FALSE(scheduler_->PdTransferPinned(id));
         }
         AckWriteBacks(PlanOnce());
         return prefix;
@@ -921,9 +1031,9 @@ protected:
     // tokens; it resumes at C(24) and writes C(28), which demotes C(20).
     static std::vector<std::int32_t> TurnThree() { return Extend(First(TurnTwo(), 24), 600, 5); }
     void ThreeTurns() {
-        EXPECT_EQ(Turn("a1", MakeTokens(22)), 0);
-        EXPECT_EQ(Turn("a2", TurnTwo()), 20);
-        EXPECT_EQ(Turn("a3", TurnThree()), 24);
+        CHECK(Turn("a1", MakeTokens(22)) == 0);
+        CHECK(Turn("a2", TurnTwo()) == 20);
+        CHECK(Turn("a3", TurnThree()) == 24);
     }
     // The prompts the scenarios probe with: A's next turn (resumes at C(28)),
     // a turn diverging after turn 2 (at C(24)), a fork of turn 1 (at C(20)),
@@ -952,34 +1062,44 @@ protected:
 // with it the checkpoint two turns back, which only a fork of A's first turn
 // would resume at. A's next turn and a turn diverging after turn 2 resume
 // from the Host either way.
-TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheHostBeforeAnIdleConversation) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.TheCheckpointTwoTurnsBackLeavesTheHostBeforeAnIdleConversation") {
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/257, /*host_pages=*/18);
-        ASSERT_EQ(Turn("x", XTurnOne()), 0);
+        REQUIRE(Turn("x", XTurnOne()) == 0);
         ThreeTurns();
         // X: five pages and its checkpoint at 20, its prompt end being dead
         // (the in-forward checkpoint covers it); A: as many for turn 1, then a
         // page and a checkpoint a turn.
-        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 16);
-        ASSERT_EQ(scheduler_->HostPoolFreeBlocks(), 1);
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 2u : 0u) << "C(20)'s State on both tiers";
+        REQUIRE(scheduler_->HostPoolCachedBlocks() == 16);
+        REQUIRE(scheduler_->HostPoolFreeBlocks() == 1);
+        {
+            INFO("C(20)'s State on both tiers");
+            CHECK(scheduler_->DemotedCheckpointEntries() == (demote ? 2u : 0u));
+        }
         Turn("filler", MakeTokens(4, 9000));
-        EXPECT_EQ(scheduler_->GetHostCacheStats().host_evictions.lru.blocks, 1u);
+        CHECK(scheduler_->GetHostCacheStats().host_evictions.lru.blocks == 1u);
         const std::pair<const char*, std::vector<std::int32_t>> probes[] = {
             {"a-next", ANext()}, {"a-diverging", ADiverging()}, {"a-fork", AFork()}, {"x-next", XNext()}};
         for (const auto& [probe, tokens] : probes) {
-            SCOPED_TRACE(probe);
-            ASSERT_TRUE(scheduler_->ClearL1Cache());
+            INFO(probe);
+            REQUIRE(scheduler_->ClearL1Cache());
             const std::int32_t resumed = ProbeResume(probe, tokens);
             if (probe == std::string{"a-next"}) {
-                EXPECT_EQ(resumed, 28);
+                CHECK(resumed == 28);
             } else if (probe == std::string{"a-diverging"}) {
-                EXPECT_EQ(resumed, 24) << "the checkpoint one turn back stays";
+                {
+                    INFO("the checkpoint one turn back stays");
+                    CHECK(resumed == 24);
+                }
             } else if (probe == std::string{"a-fork"}) {
-                EXPECT_EQ(resumed, demote ? 0 : 20);
+                CHECK(resumed == (demote ? 0 : 20));
             } else {
-                EXPECT_EQ(resumed, demote ? 20 : 0) << "the idle conversation stays whole under demotion";
+                {
+                    INFO("the idle conversation stays whole under demotion");
+                    CHECK(resumed == (demote ? 20 : 0));
+                }
             }
         }
     }
@@ -991,27 +1111,28 @@ TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheHostBeforeAnId
 // never published), so a prompt extending X's resumes at nothing; with
 // demotion the one victim is C(20)'s State entry, and that prompt resumes at
 // X's checkpoint.
-TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheDeviceBeforeAnIdleConversation) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.TheCheckpointTwoTurnsBackLeavesTheDeviceBeforeAnIdleConversation") {
     for (const bool demote : {false, true}) {
         for (const char* probe : {"a-next", "a-diverging", "a-fork", "x-extended"}) {
-            SCOPED_TRACE(testing::Message() << "demote=" << demote << " probe=" << probe);
+            INFO("demote=" << demote << " probe=" << probe);
             // Each probe runs on a fresh copy of the state: in a pool this
             // small a probe's own admission evicts.
             Rebuild(demote, /*device_pages=*/20, /*host_pages=*/0);
-            ASSERT_EQ(Turn("x", XTurnOne()), 0);
+            REQUIRE(Turn("x", XTurnOne()) == 0);
             ThreeTurns();
-            ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 3);
+            REQUIRE(scheduler_->EmptyLcmBlocks() == 3);
             Turn("contender", MakeTokens(8, 9000));
-            EXPECT_EQ(scheduler_->GetHostCacheStats().device_evictions.admission.blocks, demote ? 1u : 2u);
+            CHECK(scheduler_->GetHostCacheStats().device_evictions.admission.blocks == (demote ? 1u : 2u));
             const std::string name{probe};
             if (name == "a-next") {
-                EXPECT_EQ(ProbeResume(probe, ANext()), 28);
+                CHECK(ProbeResume(probe, ANext()) == 28);
             } else if (name == "a-diverging") {
-                EXPECT_EQ(ProbeResume(probe, ADiverging()), 24);
+                CHECK(ProbeResume(probe, ADiverging()) == 24);
             } else if (name == "a-fork") {
-                EXPECT_EQ(ProbeResume(probe, AFork()), demote ? 0 : 20);
+                CHECK(ProbeResume(probe, AFork()) == (demote ? 0 : 20));
             } else {
-                EXPECT_EQ(ProbeResume(probe, Extend(XTurnOne(), 960, 4)), demote ? 20 : 0);
+                CHECK(ProbeResume(probe, Extend(XTurnOne(), 960, 4)) == (demote ? 20 : 0));
             }
         }
     }
@@ -1023,23 +1144,36 @@ TEST_F(CheckpointDemotionSuite, TheCheckpointTwoTurnsBackLeavesTheDeviceBeforeAn
 // checkpoint at 20 (its prompt end is dead, never published); with demotion
 // C(20)'s State entry, dropped instead of written back, so nothing reaches the
 // Host.
-TEST_F(CheckpointDemotionSuite, UnderWriteBackTheDemotedCheckpointIsDroppedNotWrittenBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.UnderWriteBackTheDemotedCheckpointIsDroppedNotWrittenBack") {
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/20, /*host_pages=*/65);
-        ASSERT_EQ(Turn("x", XTurnOne()), 0);
+        REQUIRE(Turn("x", XTurnOne()) == 0);
         ThreeTurns();
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 3);
-        ASSERT_EQ(scheduler_->HostPoolCachedBlocks(), 0) << "write-back stores nothing at publication";
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 1u : 0u);
+        REQUIRE(scheduler_->EmptyLcmBlocks() == 3);
+        {
+            INFO("write-back stores nothing at publication");
+            REQUIRE(scheduler_->HostPoolCachedBlocks() == 0);
+        }
+        CHECK(scheduler_->DemotedCheckpointEntries() == (demote ? 1u : 0u));
         Turn("contender", MakeTokens(8, 9000));
         const HostCacheStats stats = scheduler_->GetHostCacheStats();
-        EXPECT_EQ(scheduler_->HostPoolCachedBlocks(), demote ? 0 : 6);
-        EXPECT_EQ(stats.eviction_stores.blocks[1], demote ? 0u : 1u) << "X's checkpoint at 20, or no State block";
-        EXPECT_EQ(stats.demoted_entries_not_written_back, demote ? 1u : 0u) << "C(20)'s State block";
-        EXPECT_EQ(stats.device_evictions.admission.blocks, demote ? 1u : 6u) << "counted as the admission's";
-        EXPECT_EQ(ProbeResume("x-next", XNext()), 20);
+        CHECK(scheduler_->HostPoolCachedBlocks() == (demote ? 0 : 6));
+        {
+            INFO("X's checkpoint at 20, or no State block");
+            CHECK(stats.eviction_stores.blocks[1] == (demote ? 0u : 1u));
+        }
+        {
+            INFO("C(20)'s State block");
+            CHECK(stats.demoted_entries_not_written_back == (demote ? 1u : 0u));
+        }
+        {
+            INFO("counted as the admission's");
+            CHECK(stats.device_evictions.admission.blocks == (demote ? 1u : 6u));
+        }
+        CHECK(ProbeResume("x-next", XNext()) == 20);
     }
 }
 
@@ -1048,29 +1182,33 @@ TEST_F(CheckpointDemotionSuite, UnderWriteBackTheDemotedCheckpointIsDroppedNotWr
 // contenders. From the Host alone A's next turn and a turn diverging after
 // turn 2 resume either way, and a fork of turn 1 resumes at C(20) only without
 // demotion: its demoted State entry was dropped, never written back.
-TEST_F(CheckpointDemotionSuite, UnderWriteBackTheHostGetsAllButTheDemotedCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.UnderWriteBackTheHostGetsAllButTheDemotedCheckpoint") {
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/15, /*host_pages=*/129);
         ThreeTurns();
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 4);
+        REQUIRE(scheduler_->EmptyLcmBlocks() == 4);
         for (const std::int32_t contender : {1, 2, 3}) {
             Turn("contender" + std::to_string(contender), MakeTokens(22, 1000 * (contender + 8)));
         }
-        EXPECT_EQ(scheduler_->GetHostCacheStats().demoted_entries_not_written_back, demote ? 1u : 0u);
+        CHECK(scheduler_->GetHostCacheStats().demoted_entries_not_written_back == (demote ? 1u : 0u));
         const std::pair<const char*, std::vector<std::int32_t>> probes[] = {
             {"a-next", ANext()}, {"a-diverging", ADiverging()}, {"a-fork", AFork()}};
         for (const auto& [probe, tokens] : probes) {
-            SCOPED_TRACE(probe);
-            ASSERT_TRUE(scheduler_->ClearL1Cache());
+            INFO(probe);
+            REQUIRE(scheduler_->ClearL1Cache());
             const std::int32_t resumed = ProbeResume(probe, tokens);
             if (probe == std::string{"a-next"}) {
-                EXPECT_EQ(resumed, 28);
+                CHECK(resumed == 28);
             } else if (probe == std::string{"a-diverging"}) {
-                EXPECT_EQ(resumed, 24);
+                CHECK(resumed == 24);
             } else {
-                EXPECT_EQ(resumed, demote ? 0 : 20) << "C(20) never reaches the Host under demotion";
+                {
+                    INFO("C(20) never reaches the Host under demotion");
+                    CHECK(resumed == (demote ? 0 : 20));
+                }
             }
         }
     }
@@ -1081,41 +1219,52 @@ TEST_F(CheckpointDemotionSuite, UnderWriteBackTheHostGetsAllButTheDemotedCheckpo
 // dead, C(20) is the one cached entry turn 3 does not hold.) The demotion then
 // finds C(20) on neither tier but on its way to the Host, and dates it back
 // there: it lands demoted, still resumable.
-TEST_F(CheckpointDemotionSuite, ACheckpointOnItsWayToTheHostIsDemotedThere) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.ACheckpointOnItsWayToTheHostIsDemotedThere") {
     write_policy_ = SchedulerConfig::HostWritePolicy::kWriteBack;
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/12, /*host_pages=*/65);
-        ASSERT_EQ(Turn("a1", MakeTokens(22)), 0);
-        ASSERT_EQ(Turn("a2", TurnTwo()), 20);
-        ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 3);
+        REQUIRE(Turn("a1", MakeTokens(22)) == 0);
+        REQUIRE(Turn("a2", TurnTwo()) == 20);
+        REQUIRE(scheduler_->EmptyLcmBlocks() == 3);
         std::vector<std::uint32_t> held;
-        ASSERT_EQ(Prefill("a3", TurnThree(), &held), 24);
-        ASSERT_FALSE(held.empty()) << "the write-back of C(20)";
+        REQUIRE(Prefill("a3", TurnThree(), &held) == 24);
+        {
+            INFO("the write-back of C(20)");
+            REQUIRE_FALSE(held.empty());
+        }
         Finish("a3");
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 1u : 0u) << "C(20), on its way to the Host";
+        {
+            INFO("C(20), on its way to the Host");
+            CHECK(scheduler_->DemotedCheckpointEntries() == (demote ? 1u : 0u));
+        }
         for (const std::uint32_t op_id : held) {
             SendWriteBackDone(op_id);
         }
         // The Device kept the pages under it.
-        EXPECT_EQ(ProbeResume("a-fork", AFork()), 20) << "on the Host, demoted rather than dropped";
+        {
+            INFO("on the Host, demoted rather than dropped");
+            CHECK(ProbeResume("a-fork", AFork()) == 20);
+        }
     }
 }
 
 // A third turn that renders turn 2's new tokens anew resumes at C(20), which
 // turn 1 wrote resuming at nothing: nothing lies two turns back, and both
 // newer checkpoints stay resumable.
-TEST_F(CheckpointDemotionSuite, ATurnResumingOneTurnBackDemotesNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.ATurnResumingOneTurnBackDemotesNothing") {
     Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/65);
-    ASSERT_EQ(Turn("a1", MakeTokens(22)), 0);
-    ASSERT_EQ(Turn("a2", TurnTwo()), 20);
+    REQUIRE(Turn("a1", MakeTokens(22)) == 0);
+    REQUIRE(Turn("a2", TurnTwo()) == 20);
     const std::vector<std::int32_t> a3 = Extend(Extend(MakeTokens(21), 550, 4), 600, 4);
-    ASSERT_EQ(Turn("a3", a3), 20);
-    EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), 0u);
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
-    EXPECT_EQ(ProbeResume("a3-next", Extend(First(a3, 28), 700, 5)), 28);
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
-    EXPECT_EQ(ProbeResume("a-diverging", ADiverging()), 24);
+    REQUIRE(Turn("a3", a3) == 20);
+    CHECK(scheduler_->DemotedCheckpointEntries() == 0u);
+    REQUIRE(scheduler_->ClearL1Cache());
+    CHECK(ProbeResume("a3-next", Extend(First(a3, 28), 700, 5)) == 28);
+    REQUIRE(scheduler_->ClearL1Cache());
+    CHECK(ProbeResume("a-diverging", ADiverging()) == 24);
 }
 
 // A shared prefix's junction checkpoint is no in-forward checkpoint, so no
@@ -1123,111 +1272,139 @@ TEST_F(CheckpointDemotionSuite, ATurnResumingOneTurnBackDemotesNothing) {
 // its first turn's checkpoint. User 3's second turn finds the junction two
 // turns back with only user 3 resumed there, so the exact counts check it:
 // user 4's hit at 12 would end a demotion before the final probe.
-TEST_F(CheckpointDemotionSuite, ASharedJunctionIsNeverDemoted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.ASharedJunctionIsNeverDemoted") {
     Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/129);
     const std::vector<std::int32_t> shared = MakeTokens(12);
-    ASSERT_EQ(Turn("u1", Extend(shared, 1000, 10)), 0);  // C(20) of u1
-    ASSERT_EQ(Turn("u2", Extend(shared, 2000, 10)), 0);  // KV to 12: the first chunk ends at the junction 12
+    REQUIRE(Turn("u1", Extend(shared, 1000, 10)) == 0);  // C(20) of u1
+    REQUIRE(Turn("u2", Extend(shared, 2000, 10)) == 0);  // KV to 12: the first chunk ends at the junction 12
     std::uint64_t demoted = 0;
     for (const std::int32_t user : {3, 4, 5}) {
-        SCOPED_TRACE(user);
+        INFO(user);
         const std::vector<std::int32_t> first = Extend(shared, 1000 * user, 10);
-        ASSERT_EQ(Turn("u" + std::to_string(user), first), 12);
+        REQUIRE(Turn("u" + std::to_string(user), first) == 12);
         const std::vector<std::int32_t> second = Extend(First(first, 21), 100 * user, 8);
-        ASSERT_EQ(Turn("u" + std::to_string(user) + "b", second), 20);
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demoted) << "the junction two turns back stays";
-        ASSERT_EQ(Turn("u" + std::to_string(user) + "c", Extend(First(second, 28), 50 * user, 5)), 28);
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries() - demoted, 2u) << "the user's own C(20) on both tiers";
+        REQUIRE(Turn("u" + std::to_string(user) + "b", second) == 20);
+        {
+            INFO("the junction two turns back stays");
+            CHECK(scheduler_->DemotedCheckpointEntries() == demoted);
+        }
+        REQUIRE(Turn("u" + std::to_string(user) + "c", Extend(First(second, 28), 50 * user, 5)) == 28);
+        {
+            INFO("the user's own C(20) on both tiers");
+            CHECK(scheduler_->DemotedCheckpointEntries() - demoted == 2u);
+        }
         demoted = scheduler_->DemotedCheckpointEntries();
     }
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
-    EXPECT_EQ(ProbeResume("u9", Extend(shared, 9000, 10)), 12) << "the junction at 12 still serves a new user";
+    REQUIRE(scheduler_->ClearL1Cache());
+    {
+        INFO("the junction at 12 still serves a new user");
+        CHECK(ProbeResume("u9", Extend(shared, 9000, 10)) == 12);
+    }
 }
 
 // A 21-token system prompt S: a cold request S + 1 writes its in-forward
 // checkpoint at 20, inside S. A conversation's first two turns both resume
 // there, so its third, resuming at its own C(24), finds C(20) shared and
 // leaves it.
-TEST_F(CheckpointDemotionSuite, ACheckpointTwoRequestsResumedFromStays) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.ACheckpointTwoRequestsResumedFromStays") {
     Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0);
     const std::vector<std::int32_t> system = MakeTokens(21);
-    ASSERT_EQ(Turn("c1", Extend(system, 1000, 1)), 0);
-    ASSERT_EQ(Turn("u2a", Extend(system, 2000, 1)), 20);
+    REQUIRE(Turn("c1", Extend(system, 1000, 1)) == 0);
+    REQUIRE(Turn("u2a", Extend(system, 2000, 1)) == 20);
     const std::vector<std::int32_t> u2b = Extend(Extend(system, 2100, 1), 3000, 4);
-    ASSERT_EQ(Turn("u2b", u2b), 20);
-    ASSERT_EQ(Turn("u2c", Extend(First(u2b, 24), 4000, 5)), 24);
-    EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), 0u);
+    REQUIRE(Turn("u2b", u2b) == 20);
+    REQUIRE(Turn("u2c", Extend(First(u2b, 24), 4000, 5)) == 24);
+    CHECK(scheduler_->DemotedCheckpointEntries() == 0u);
 }
 
 // Between A's turns 2 and 3 a 20-token prompt, A's first 20 tokens, ends at
 // C(20) and publishes its end state there: only turn 2 resumed at C(20), but
 // another request used it since, so turn 3 leaves it.
-TEST_F(CheckpointDemotionSuite, ACheckpointAnotherRequestRepublishedStays) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.ACheckpointAnotherRequestRepublishedStays") {
     Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0);
-    ASSERT_EQ(Turn("a1", MakeTokens(22)), 0);
-    ASSERT_EQ(Turn("a2", TurnTwo()), 20);
-    ASSERT_EQ(Turn("b", MakeTokens(20)), 0);
-    ASSERT_EQ(Turn("a3", TurnThree()), 24);
-    EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), 0u);
+    REQUIRE(Turn("a1", MakeTokens(22)) == 0);
+    REQUIRE(Turn("a2", TurnTwo()) == 20);
+    REQUIRE(Turn("b", MakeTokens(20)) == 0);
+    REQUIRE(Turn("a3", TurnThree()) == 24);
+    CHECK(scheduler_->DemotedCheckpointEntries() == 0u);
 }
 
 // With a one-page sliding window the demotion also takes the window block
 // behind C(20), [16, 20), never the windows the newer checkpoints resume with.
-TEST_F(CheckpointDemotionSuite, TheWindowBehindTheCheckpointIsDemotedWithIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.TheWindowBehindTheCheckpointIsDemotedWithIt") {
     window_tokens_ = kP;
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/257, /*host_pages=*/0);
         ThreeTurns();
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 2u : 0u) << "C(20)'s State and its window";
-        EXPECT_EQ(ProbeResume("a-next", ANext()), 28);
-        EXPECT_EQ(ProbeResume("a-diverging", ADiverging()), 24);
-        EXPECT_EQ(ProbeResume("a-fork", AFork()), 20) << "demoted, not evicted";
+        {
+            INFO("C(20)'s State and its window");
+            CHECK(scheduler_->DemotedCheckpointEntries() == (demote ? 2u : 0u));
+        }
+        CHECK(ProbeResume("a-next", ANext()) == 28);
+        CHECK(ProbeResume("a-diverging", ADiverging()) == 24);
+        {
+            INFO("demoted, not evicted");
+            CHECK(ProbeResume("a-fork", AFork()) == 20);
+        }
     }
 }
 
 // A window two pages wide: the one behind C(20) is [12, 20), the one C(24)
 // resumes with [16, 24). The demotion takes [12, 16) alone, so pressure that
 // evicts everything demoted leaves a turn diverging after turn 2 its window.
-TEST_F(CheckpointDemotionSuite, TheCheckpointOneTurnBackKeepsItsWindow) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.TheCheckpointOneTurnBackKeepsItsWindow") {
     window_tokens_ = 2 * kP;
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/257, /*host_pages=*/0);
         ThreeTurns();
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 2u : 0u) << "C(20)'s State and [12, 16)";
-        EXPECT_EQ(ProbeResume("a-diverging", ADiverging()), 24);
+        {
+            INFO("C(20)'s State and [12, 16)");
+            CHECK(scheduler_->DemotedCheckpointEntries() == (demote ? 2u : 0u));
+        }
+        CHECK(ProbeResume("a-diverging", ADiverging()) == 24);
     }
 }
 
 // The fused role publishes the in-forward checkpoint at the first decode and
 // finishes after decoding; its finish demotes two turns back as well.
-TEST_F(CheckpointDemotionSuite, AFusedFinishDemotesTheCheckpointTwoTurnsBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.AFusedFinishDemotesTheCheckpointTwoTurnsBack") {
     role_ = Role::kFused;
     for (const bool demote : {false, true}) {
-        SCOPED_TRACE(demote);
+        INFO(demote);
         Rebuild(demote, /*device_pages=*/257, /*host_pages=*/0);
         ThreeTurns();
-        EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), demote ? 1u : 0u);
-        EXPECT_EQ(ProbeResume("a-next", ANext()), 28);
-        EXPECT_EQ(ProbeResume("a-fork", AFork()), 20) << "demoted, not evicted";
+        CHECK(scheduler_->DemotedCheckpointEntries() == (demote ? 1u : 0u));
+        CHECK(ProbeResume("a-next", ANext()) == 28);
+        {
+            INFO("demoted, not evicted");
+            CHECK(ProbeResume("a-fork", AFork()) == 20);
+        }
     }
 }
 
 // Only in-forward checkpoints are ever demoted: the flag requires them,
 // except on the D role, which computes no prompt and takes the flag as a
 // no-op, as does a model without State groups.
-TEST_F(CheckpointDemotionSuite, TheFlagRequiresInForwardCheckpointsAndActsOnlyWithStateGroups) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CheckpointDemotionSuite>,
+                 "CheckpointDemotionSuite.TheFlagRequiresInForwardCheckpointsAndActsOnlyWithStateGroups") {
     in_forward_ = false;
-    EXPECT_THROW(Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0), std::invalid_argument);
+    CHECK_THROWS_AS(Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0), std::invalid_argument);
     role_ = Role::kD;
-    EXPECT_NO_THROW(Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0));
+    CHECK_NOTHROW(Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0));
     role_ = Role::kP;
     in_forward_ = true;
     group_ids_ = {"full"};
     Rebuild(/*demote=*/true, /*device_pages=*/257, /*host_pages=*/0);
     ThreeTurns();
-    EXPECT_EQ(scheduler_->DemotedCheckpointEntries(), 0u);
+    CHECK(scheduler_->DemotedCheckpointEntries() == 0u);
 }
 
 }  // namespace
