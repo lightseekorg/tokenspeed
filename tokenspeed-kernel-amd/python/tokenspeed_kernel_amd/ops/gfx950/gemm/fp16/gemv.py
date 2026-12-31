@@ -1587,19 +1587,20 @@ def launch_gluon_gemv_a16w8_gfx950(
     # Raw-buffer accesses must span less than 2 GiB from each program's
     # base. Row tiles already rebase in the kernel. If even one tile spans
     # too far, rebase between launches without changing its reduction order.
-    limit = (2**31 - 1) // x.element_size()
-    if max(k, n) > limit:
+    x_limit = (2**31 - 1) // x.element_size()
+    y_limit = (2**31 - 1) // out.element_size()
+    if k > x_limit or n > y_limit:
         raise ValueError("FP8-weight GEMV needs input and output rows below 2 GiB")
     stride_xm, stride_ym = x.stride(0), out.stride(0)
     buffer_rows = 1 + min(
-        (limit - k) // max(stride_xm, 1), (limit - n) // max(stride_ym, 1)
+        (x_limit - k) // max(stride_xm, 1), (y_limit - n) // max(stride_ym, 1)
     )
     launch_rows = m if buffer_rows >= block_m else min(m, buffer_rows)
     # A stride beyond the buffer permits only one live row. Its unused
     # stride may not even fit the kernel's int32 offset arithmetic.
-    if stride_xm > limit:
+    if stride_xm > x_limit:
         stride_xm = k
-    if stride_ym > limit:
+    if stride_ym > y_limit:
         stride_ym = n
     grid = (triton.cdiv(n, rows),)
     if m > block_m:
