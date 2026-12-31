@@ -474,6 +474,34 @@ def test_mask_and_draft_prefix_penalties(device):
     assert backend._counts[1, :3].tolist() == [0, 1, 1]
 
 
+def test_dspark_budget_rounds_each_confidence_product_in_fp32(device):
+    from tokenspeed_kernel.ops.attention.dsv41 import verify_layout
+
+    # The same three factors in reverse order differ by one FP32 ULP at
+    # step three. A wider running product creates a tie and awards the last
+    # query to request zero, unlike the sequential device calculation.
+    scores = torch.tensor([[2.0, 1.0, -2.0], [-2.0, 1.0, 2.0]], device=device)
+    rows = torch.empty(7, dtype=torch.int64, device=device)
+    indptr = torch.empty(3, dtype=torch.int64, device=device)
+    counts = torch.empty(2, dtype=torch.int64, device=device)
+    valid = torch.empty((), dtype=torch.bool, device=device)
+    verify_layout(
+        scores,
+        query_capacity=7,
+        rows_out=rows,
+        indptr_out=indptr,
+        counts_out=counts,
+        valid_out=valid,
+        latest_scores=None,
+        request_slots=None,
+        active_count=None,
+    )
+    assert valid.item()
+    assert counts.tolist() == [3, 4]
+    assert indptr.tolist() == [0, 3, 7]
+    assert rows.tolist() == [0, 1, 2, 4, 5, 6, 7]
+
+
 @pytest.mark.parametrize("width", [1, 6])
 def test_packed_verify_matches_individual_chains_on_replay(device, width):
     """CSR changes query lengths only. A shortened last row draws a bonus."""
