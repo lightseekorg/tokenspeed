@@ -144,6 +144,8 @@ _OWNED_INDEX_COLUMN_ALIGN = 16
 # at TP8 the exchanges cost less than the core saves above ~3k rows on GB300.
 _ROW_SHARD_MIN_ROWS = 4096
 # The gfx950 minimum where a split at least halves the core's 16-head tiles.
+# Served GLM-5.4 (64 heads, TP8, MI350X): a fresh prompt loses at 2816 rows and
+# gains at 3072; with 32k cached tokens it gains from 2560, the lowest measured.
 _GFX950_ROW_SHARD_MIN_ROWS = 3072
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
 _ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
