@@ -1248,6 +1248,7 @@ class TestExplainSelection:
             ({"m": 1, "n": 2, "k": 4.0}, "k=4.0 (expected integer)"),
             ({"m": 1.0, "n": 2, "k": 4}, "m=1.0 (expected integer)"),
             ({"m": 1, "n": 2.0, "k": 4}, "n=2.0 (expected integer)"),
+            ({"m": 1, "k": 4}, "mnk_problem_filter (m=1, n=<missing>, k=4)"),
             ({"hidden": 96}, "hidden=96 (hidden_alignment: {64})"),
             ({"hidden": None}, "hidden=None (expected integer)"),
             ({"m": 1, "n": 8, "k": 8}, "mnk_problem_filter (m=1, n=8, k=8)"),

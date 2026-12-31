@@ -611,6 +611,8 @@ def _shape_trait_mismatch(
     if problem_filters is not None:
         m, n, k = traits.get("m"), traits.get("n"), traits.get("k")
         for dim, value in (("m", m), ("n", n), ("k", k)):
+            if dim not in traits:
+                return "mnk_problem_filter"
             if not isinstance(value, int):
                 return _ExpectedInteger(dim)
         if not any(problem_filter(m, n, k) for problem_filter in problem_filters):
