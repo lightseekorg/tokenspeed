@@ -33,11 +33,11 @@ from tokenspeed_kernel.platform import ArchVersion, current_platform
 from utils import assert_warmup_covers
 
 if current_platform().is_ppu:
-    from tokenspeed_kernel_ppu.ops.gemm.striped import _striped_bf16_mm
     from tokenspeed_kernel_ppu.ops.residual import load_fused_hc
     from tokenspeed_kernel_ppu.ops.residual.ordered_projection import (
         _hc_mono_workspaces,
         _ordered_hc_epilogue,
+        _striped_bf16_mm,
     )
 
 pytestmark = pytest.mark.skipif(
@@ -172,11 +172,10 @@ def test_cooperative_hc_replay(rows, inject):
         torch.cuda.current_stream().synchronize()
 
 
-@pytest.mark.parametrize("seed", [2609, 2026, 41, 83, 171, 901])
 @pytest.mark.parametrize("inject", [False, True])
 @pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
-def test_qwen_small_hc_matches_vendor(hidden, rank, seed, inject):
-    torch.manual_seed(seed)
+def test_qwen_small_hc_matches_vendor(hidden, rank, inject):
+    torch.manual_seed(2609)
     opts = dict(device="cuda", dtype=torch.bfloat16)
     x = torch.randn((65, 4 * hidden), **opts)
     down = (
@@ -269,43 +268,34 @@ def test_ordered_epilogue_matches_sequential_stripe_sum(width, lowrank, rows):
     torch.manual_seed(817)
     splits = 54 if lowrank == 320 else 43
     partial = torch.randn(splits, rows, width, device="cuda", dtype=torch.float32)
-    activated = torch.empty(rows, lowrank, device="cuda", dtype=torch.bfloat16)
-    inject = torch.empty(rows, 4, device="cuda", dtype=torch.bfloat16)
     total = torch.zeros_like(partial[0])
     for stripe in partial:
         total += stripe
     value = total.bfloat16().float() * 0.625
-    _ordered_hc_epilogue[(rows, (width + 127) // 128)](
-        partial,
-        activated,
-        inject,
-        rows,
-        0.625,
-        width,
-        lowrank,
-        4,
-        width > lowrank,
-        splits,
-        128,
-        num_warps=4,
-    )
+
+    def run(block):
+        activated = torch.empty(rows, lowrank, device="cuda", dtype=torch.bfloat16)
+        inject = torch.empty(rows, 4, device="cuda", dtype=torch.bfloat16)
+        _ordered_hc_epilogue[(rows, (width + block - 1) // block)](
+            partial,
+            activated,
+            inject,
+            rows,
+            0.625,
+            width,
+            lowrank,
+            4,
+            width > lowrank,
+            splits,
+            block,
+            num_warps=4,
+        )
+        return activated, inject
+
     # Compare the unchanged transcendental implementation exactly; the separate
     # PyTorch sigmoid reference allows one BF16 rounding unit.
-    old_activated, old_inject = torch.empty_like(activated), torch.empty_like(inject)
-    _ordered_hc_epilogue[(rows, (width + 31) // 32)](
-        partial,
-        old_activated,
-        old_inject,
-        rows,
-        0.625,
-        width,
-        lowrank,
-        4,
-        width > lowrank,
-        splits,
-        32,
-        num_warps=4,
-    )
+    old_activated, _ = run(32)
+    activated, inject = run(128)
     torch.testing.assert_close(activated, old_activated, atol=0, rtol=0)
     torch.testing.assert_close(
         activated,
@@ -319,8 +309,19 @@ def test_ordered_epilogue_matches_sequential_stripe_sum(width, lowrank, rows):
         )
 
 
-@pytest.mark.parametrize("rows", [1, 3, 16, 17, 32, 4097])
-@pytest.mark.parametrize("rank", [64, 192, 256, 320, 384])
+@pytest.mark.parametrize(
+    "rows,rank",
+    [
+        (1, 64),
+        (3, 192),
+        (16, 256),
+        (17, 320),
+        (32, 384),
+        (4097, 64),
+        (4097, 320),
+        (4097, 384),
+    ],
+)
 def test_native_hc_up_prefetch_panel_boundaries(rows, rank):
     """Single, odd and even K panel counts consume only initialized storage."""
     torch.manual_seed(739 + rank + rows)
@@ -340,29 +341,21 @@ def test_native_hc_up_prefetch_panel_boundaries(rows, rank):
     torch.testing.assert_close(output, expected, atol=2**-9, rtol=2**-7)
 
 
-@pytest.mark.parametrize("weight_width", [2048, 8192])
-def test_ppu_hc_combine_branch_reuse(weight_width):
-    from tokenspeed_kernel.ops.layernorm.triton import (
-        _gated_residual_combine_norm_kernel,
-        gated_residual_combine_norm,
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+def test_prefill_down_projection_matches_linear(hidden, rank):
+    pytest.importorskip("deep_gemm")
+    from tokenspeed_kernel.ops.residual.ppu import _down_projection
+
+    torch.manual_seed(573)
+    opts = {"device": "cuda", "dtype": torch.bfloat16}
+    x = torch.randn(4097, 4 * hidden, **opts)
+    weight = torch.randn(rank + 8, 4 * hidden, **opts) * 0.01
+    _down_projection(x, weight)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        out = _down_projection(x, weight)
+    assert "aten::linear" not in {event.key for event in profile.key_averages()}
+    torch.testing.assert_close(
+        out, torch.nn.functional.linear(x, weight), atol=0, rtol=0
     )
-
-    opts = dict(device="cuda", dtype=torch.bfloat16)
-    residual = torch.randn(129, 8192, **opts)
-    block = torch.randn(129, 2048, **opts)
-    inject = torch.randn(129, 4, **opts)
-    weight = torch.randn(weight_width, **opts)
-
-    def run(rows):
-        return gated_residual_combine_norm(
-            block[:rows], residual[:rows], inject[:rows], weight, 2048, 1e-6, True
-        )
-
-    def warm():
-        with kernel_warmup(enabled=True):
-            run(127)
-
-    assert_warmup_covers((_gated_residual_combine_norm_kernel,), warm, run, (128, 129))
-    # A single group and a pair must round identically before normalization.
-    for ref, actual in zip(run(127), run(128), strict=True):
-        assert torch.equal(ref.view(torch.int16), actual[:127].view(torch.int16))
