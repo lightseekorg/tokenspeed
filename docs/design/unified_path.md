@@ -607,13 +607,19 @@ V4.1 can skip activation staging: its packed CuTe mHC join (for decode up to
 `_MHC_SINGLE_WAVE_MAX_ROWS`, including captured decode graphs) and its MegaMHC
 join (for uncaptured forwards and larger captured decode graphs) write the FFN
 input's FP8 codes and scales straight into MegaMoE's buffer
-(`MegaMoEStagingBuffers`), and the fused router writes the routes directly on
-uncaptured forwards without expert placement. Captured decode graphs and prefill
-graph segments still stage routing through the kernel so padded replays mask
-filler rows via `mega_moe_live_requests`; under expert placement the kernel also
-maps and counts the routes. The fused router allocates its per-stream barrier at
-its first uncaptured launch on a stream, inside the persistent workspace region,
-so a capture must follow a warmup on its stream.
+(`MegaMoEStagingBuffers`). The fused router (`deep_gemm_bf16_mega_gate`) writes
+routes directly across unplaced, static-placement, and online-EPLB forwards
+(mapping physical replicas with `expert_dispatch` and recording EPLB loads via
+`record_expert_load`) as well as captured decode graphs that pass a live-row
+`token_mask` (derived from `metadata.request_indices >= 0` for unpacked graphs,
+or from the persistent CSR-bounded `decode_live_rows` /
+`AdaptiveVerifyLayout.live_rows` mask for packed graphs so padded request
+anchors stay masked). Captures without `token_mask` (prefill graph segments and
+small decode batches) keep staging routing through
+`stage_mega_moe_routing_inputs` so padded replays mask filler rows via
+`mega_moe_live_requests`. The fused router allocates its per-stream barrier at
+its first uncaptured launch on a stream, inside the persistent workspace
+region, so a capture must follow a warmup on its stream.
 
 FlashInfer MXFP4 MegaMoE uses the same pair in its route-tail clear, masking
 graph filler and unused workspace rows together without additional storage.
@@ -830,10 +836,19 @@ every KPool selection path. Work only live requests reach (cached-prefix
 planning, state paging, the post-verify commit) compiles in the backends'
 `warmup_prefill_kernels` and `warmup_decode_kernels` hooks, which the executor
 calls after the traversal and composites forward to their children; a hook
-leaves the cache and every request's state unchanged. A mixed batch runs its
-decode rows eagerly at their own request count, on slices from its first
-decode row, so those kernels do not specialize on the alignment of sliced
-pointers and compile every request-count plan under `kernel_warmup`.
+leaves the cache and every request's state unchanged. The decode traversal
+drafts after a verify. A draft whose steps share one selection has none for the
+step after a prompt and selects again there, at one row a request, so the
+executor also drafts after dummy prompts at each request count of the decode
+graphs and at one request more: a kernel can have a variant for counts between
+two graph sizes only. The bound cache limits these counts: each dummy prompt
+takes a block of its own, and the probe arena, or a pool under a small
+`--max-total-tokens`, can hold fewer prompts than the largest graph. Where
+startup warms up again on the serving pool (AMD), that pass runs the counts the
+probe arena could not hold. A mixed batch runs its decode rows eagerly at their
+own request count, on slices from its first decode row, so those kernels do not
+specialize on the alignment of sliced pointers and compile every request-count
+plan under `kernel_warmup`.
 
 GVR warmup prepares prefill selection plans for serving batches without a
 decode plan. KPool prefill also prepares its dense-decode fallback during

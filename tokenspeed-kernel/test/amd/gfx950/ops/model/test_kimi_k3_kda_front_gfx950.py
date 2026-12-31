@@ -204,8 +204,17 @@ def _supported(batch: int, window: int) -> bool:
         (1, 8, 4, 8),
         (1, 8, 8, 1),
         (1, 5, 3, 4),
+        (1, 6, 4, 4),
+        # Two and three requests: the launch verifies with fewer value splits
+        # than the split verify's plan. At twelve rows and more the tiles of
+        # the CTAs that host no verify task load whole activation lines.
         (2, 5, 4, 4),
         (2, 4, 12, 8),
+        (2, 8, 4, 4),
+        (2, 8, 8, 8),
+        (2, 6, 0, 1),
+        (3, 4, 4, 4),
+        (3, 5, 8, 11),
     ],
 )
 def test_matches_partials_projection_and_split_verify(batch, window, start, num_blocks):
@@ -267,21 +276,22 @@ def test_padded_projection_is_refused():
 
 def test_no_recompile_across_steps():
     workspace = _workspace()
-    # One request of eight tokens and two of four.
+    # One request of six or eight tokens, two of four, six or eight.
+    shapes = ((1, 6), (1, 8), (2, 4), (2, 6), (2, 8))
     cases = {
-        batch: [
-            _inputs(batch, 8 // batch, start, blocks, seed=start + blocks)
+        shape: [
+            _inputs(*shape, start, blocks, seed=start + blocks)
             for start, blocks in ((0, 1), (4, 6), (8, 11))
         ]
-        for batch in (1, 2)
+        for shape in shapes
     }
-    for batch in (1, 2):
-        _front(cases[batch][0], workspace)
+    for shape in shapes:
+        _front(cases[shape][0], workspace)
     torch.cuda.synchronize()
     with assert_no_triton_compile(gluon_kimi_k3_kda_front_gfx950):
         for case_index in (1, 2, 0):
-            for batch in (2, 1):
-                _front(cases[batch][case_index], workspace)
+            for shape in reversed(shapes):
+                _front(cases[shape][case_index], workspace)
         torch.cuda.synchronize()
 
 

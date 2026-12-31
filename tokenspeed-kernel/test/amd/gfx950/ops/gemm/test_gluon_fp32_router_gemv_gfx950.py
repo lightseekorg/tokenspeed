@@ -43,6 +43,7 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     fp32_router_gemv_execute_with_mm,
     fp32_router_gemv_plan,
     fp32_router_gemv_process_weight,
+    fp32_router_gemv_split_k_parts_supported,
     fp32_router_gemv_with_mm_supported,
     mm,
 )
@@ -557,6 +558,22 @@ def test_router_with_mm_declines_outside_its_contract(rows: int) -> None:
     mm_a = torch.randn(rows, 8192, device="cuda").bfloat16()
     mm_b = torch.randn(512, 8192, device="cuda").bfloat16()
     assert not fp32_router_gemv_with_mm_supported(plan, x, mm_a, mm_b)
+
+
+@pytest.mark.parametrize(("solution", "parts"), [(None, True), ("triton", False)])
+def test_split_k_parts_stand_in_only_for_the_gluon_router(
+    solution: str | None, parts: bool
+) -> None:
+    """A fused launch may add the router's split-K parts only where the plan
+    selected this split-K GEMV, whose prepared weight and order it reproduces."""
+    plan = fp32_router_gemv_plan(
+        hidden_size=8192,
+        output_size=256,
+        dtype=torch.float32,
+        solution=solution,
+        batch_invariant=False,
+    )
+    assert fp32_router_gemv_split_k_parts_supported(plan) == parts
 
 
 def _shares_launch(output_size: int, rows: int, mm_n: int) -> bool:

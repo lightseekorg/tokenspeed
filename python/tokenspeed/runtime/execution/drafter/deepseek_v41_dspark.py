@@ -382,6 +382,7 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_layout_counts: tuple[int, ...] | None = None
         self._verify_rows: torch.Tensor | None = None
         self._verify_indptr: torch.Tensor | None = None
+        self._verify_live_rows: torch.Tensor | None = None
         if self.adaptive_verify is not None:
             if runtime_states is None:
                 raise ValueError("adaptive V4.1 DSpark requires runtime request state")
@@ -401,6 +402,9 @@ class DeepseekV41DSpark(BaseDrafter):
             self._verify_indptr = torch.empty(
                 max_bs + 1, dtype=torch.int64, device=self.device
             )
+            self._verify_live_rows = torch.empty(
+                max_bs * self.spec_num_tokens, dtype=torch.bool, device=self.device
+            )
             self.confidence_features = torch.empty(
                 max_bs,
                 self.block_size,
@@ -419,8 +423,8 @@ class DeepseekV41DSpark(BaseDrafter):
             costs=VerifyCostTable(),
         )
 
-    def _allocate_verify_budget(self, packet, *, graph_bs, query_capacity):
-        """Upload the host decision and publish the drafter-owned device layout."""
+    def _allocate_verify_budget(self, packet, *, graph_bs, query_capacity, actual_bs):
+        """Upload the host decision and publish the device verify layout."""
         buffers = self._verify_budget_buffers[graph_bs]
         buffers.packet.copy_(packet, non_blocking=True)
         for slot, host in enumerate(buffers.packet_hosts):
@@ -433,6 +437,7 @@ class DeepseekV41DSpark(BaseDrafter):
             buffers.packet[3:].view(graph_bs, self.block_size),
             batch_size=graph_bs,
             query_capacity=query_capacity,
+            actual_bs=actual_bs,
         )
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
@@ -623,10 +628,10 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.adaptive_verify is None:
             return full
         if self.dp_local_graph:
-            return self._prepare_calibrated_budget(
+            selected = self._prepare_calibrated_budget(
                 actual_bs=actual_bs, padded_bs=padded_bs
             )
-        if self.draft_model.mapping.attn.dp_size > 1:
+        elif self.draft_model.mapping.attn.dp_size > 1:
             # Admission must use global metadata before entering collectives.
             # Pure decode peers share physical capacity, not actual occupancy.
             if (
@@ -638,14 +643,18 @@ class DeepseekV41DSpark(BaseDrafter):
             ):
                 return full
             self._poll_verify_feedback()
-            return self._prepare_dp_verify_budget(
+            selected = self._prepare_dp_verify_budget(
                 batch_size=padded_bs, actual_bs=actual_bs, rank_sizes=rank_sizes
             )
-        if not self.adaptive_verify.policy.admits(
+        elif not self.adaptive_verify.policy.admits(
             batch_size=actual_bs, graph_batch_size=padded_bs
         ):
             return full
-        return self._prepare_calibrated_budget(actual_bs=actual_bs, padded_bs=padded_bs)
+        else:
+            selected = self._prepare_calibrated_budget(
+                actual_bs=actual_bs, padded_bs=padded_bs
+            )
+        return selected
 
     def set_decode_graph_query_extent(self, num_tokens: int | None) -> None:
         self._graph_query_tokens = (
@@ -681,6 +690,12 @@ class DeepseekV41DSpark(BaseDrafter):
                 torch.tensor(starts, dtype=torch.int64, device=self.device)
             )
             self._verify_layout_counts = counts
+        if self._verify_live_rows is not None:
+            mark_verify_live_rows(
+                self._verify_live_rows[:num_tokens],
+                self._verify_indptr,
+                actual_bs=len(counts),
+            )
 
     @contextmanager
     def packed_target_forward_context(self, ctx: ForwardContext, *, num_tokens: int):
@@ -691,7 +706,13 @@ class DeepseekV41DSpark(BaseDrafter):
         original = ctx.bs * self.spec_num_tokens
         snapshots = []
         original_global_num_tokens = ctx.global_num_tokens
+        original_decode_live_rows = ctx.decode_live_rows
         ctx.decode_query_indptr = self._verify_indptr[: ctx.bs + 1]
+        ctx.decode_live_rows = (
+            None
+            if self._verify_live_rows is None
+            else self._verify_live_rows[:num_tokens]
+        )
         try:
             for view in (
                 ib.input_ids_buf[:original],
@@ -732,6 +753,7 @@ class DeepseekV41DSpark(BaseDrafter):
             # Sampling and NaN checks still consume packed target rows; keep
             # input_num_tokens packed while restoring borrowed input storage.
             ctx.global_num_tokens = original_global_num_tokens
+            ctx.decode_live_rows = original_decode_live_rows
             for view, saved in snapshots:
                 view.copy_(saved)
 
@@ -1036,7 +1058,10 @@ class DeepseekV41DSpark(BaseDrafter):
                     torch.tensor(scores, dtype=torch.float32).flatten()
                 )
             self._allocate_verify_budget(
-                packet, graph_bs=batch_size, query_capacity=selected
+                packet,
+                graph_bs=batch_size,
+                query_capacity=selected,
+                actual_bs=actual_bs,
             )
         self._record_verify_budget(
             batch_size=batch_size,
@@ -1089,6 +1114,10 @@ class DeepseekV41DSpark(BaseDrafter):
                         )
                     graph.replay()
                     self._verify_layout_counts = None
+                    if self._verify_live_rows is not None:
+                        self.mark_packed_verify_rows(
+                            self._verify_live_rows[:selected], bs=actual_bs
+                        )
                 elif bounds[1] <= 2 * self.spec_num_tokens:
                     reason = "feedback_unavailable"
                 elif any(
@@ -1150,6 +1179,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 packet,
                 graph_bs=padded_bs,
                 query_capacity=selected,
+                actual_bs=actual_bs,
             )
         self._record_verify_budget(
             batch_size=padded_bs,
@@ -1498,14 +1528,29 @@ class DeepseekV41DSpark(BaseDrafter):
         self._verify_budget_buffers.clear()
 
     def prepare_verify_budget_layout(
-        self, scores: torch.Tensor, *, batch_size: int, query_capacity: int
+        self,
+        scores: torch.Tensor,
+        *,
+        batch_size: int,
+        query_capacity: int,
+        actual_bs: int | None = None,
     ) -> None:
         """Replay a startup-prepared verify layout allocation graph.
 
         Never captures on the serving path. The budget owner must have
         validated the feedback and agreed on capacity across ranks. The
         validity flag remains available for diagnostics.
+
+        Args:
+            scores: Confidence score matrix shaped ``[batch_size, block_size]``.
+            batch_size: Padded CUDA-graph batch size.
+            query_capacity: Packed token capacity for the allocation graph.
+            actual_bs: Live request count within ``batch_size``; defaults to
+                ``batch_size`` when all requests in the batch are live.
         """
+        live_bs = batch_size if actual_bs is None else actual_bs
+        if not 0 <= live_bs <= batch_size:
+            raise ValueError("invalid live verification batch size")
         graph = self._verify_budget_graphs.get((batch_size, query_capacity))
         if graph is None:
             raise ValueError("verification allocation graph was not prepared")
@@ -1520,6 +1565,12 @@ class DeepseekV41DSpark(BaseDrafter):
         buffers.last_active_bs = None
         graph.replay()
         self._verify_layout_counts = None
+        if self._verify_live_rows is not None:
+            mark_verify_live_rows(
+                self._verify_live_rows[:query_capacity],
+                self._verify_indptr,
+                actual_bs=live_bs,
+            )
 
     def _poll_verify_feedback(self) -> None:
         if self.adaptive_verify is None:

@@ -2931,17 +2931,37 @@ def _projected_forward(harness, projections, bs, *, deferred):
 
 @pytest.mark.parametrize(
     "width,batch,one_launch",
-    [(8, 1, True), (4, 2, True), (4, 1, False), (8, 3, False)],
-    ids=["8-rows", "two-requests", "4-rows", "24-rows"],
+    [
+        (8, 1, True),
+        (4, 2, True),
+        (8, 2, True),
+        (4, 3, True),
+        (6, 1, True),
+        (6, 2, True),
+        (4, 1, False),
+        (6, 3, False),
+        (8, 3, False),
+    ],
+    ids=[
+        "8-rows",
+        "two-requests",
+        "16-rows",
+        "three-requests",
+        "6-rows",
+        "two-requests-of-6",
+        "4-rows",
+        "18-rows",
+        "24-rows",
+    ],
 )
 def test_verify_runs_an_unlaunched_input_projection(
     width, batch, one_launch, monkeypatch
 ):
     """A verify handed its layer's input projection unlaunched equals the
     projection followed by the verify, bit for bit. One launch runs both for
-    rows it takes (one request of eight tokens, two of four); four rows (below
-    the GEMV's MFMA tile) and 24 rows (past it) run the projection first, then
-    today's verify."""
+    rows it takes (one request of six or eight tokens, two of four, six or
+    eight, three of four); four rows (below the GEMV's MFMA tile) and 18 or 24
+    rows (past it) run the projection first, then today's verify."""
     import tokenspeed.runtime.layers.attention.backends.state.kda as kda_backend
 
     front = prepare_kimi_k3_kda_front(

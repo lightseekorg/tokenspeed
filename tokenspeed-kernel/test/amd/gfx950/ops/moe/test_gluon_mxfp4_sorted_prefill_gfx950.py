@@ -25,7 +25,12 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.numerics.torch.quantization import dequantize_mxfp4
-from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
+from utils import (
+    assert_no_triton_compile,
+    assert_warmup_covers,
+    is_cdna4,
+    recorded_triton_launches,
+)
 
 if not is_cdna4():
     pytest.skip(
@@ -80,23 +85,24 @@ def _experts(
 ) -> torch.nn.Module:
     """A processed all-local expert bank holding these gate/up rows."""
     w = torch.nn.Module()
+    experts = w13.shape[0]
     inter = w13.shape[1] // 2
     w.w13_weight = torch.nn.Parameter(w13.clone(), requires_grad=False)
     w.w13_weight_scale = torch.nn.Parameter(w13_scale.clone(), requires_grad=False)
     # The down projection is not used by the gate/up half.
     w.w2_weight = torch.nn.Parameter(
-        torch.zeros(EXPERTS, hidden, inter // 2, device="cuda", dtype=torch.uint8),
+        torch.zeros(experts, hidden, inter // 2, device="cuda", dtype=torch.uint8),
         requires_grad=False,
     )
     w.w2_weight_scale = torch.nn.Parameter(
         torch.full(
-            (EXPERTS, hidden, inter // 32), 127, device="cuda", dtype=torch.uint8
+            (experts, hidden, inter // 32), 127, device="cuda", dtype=torch.uint8
         ),
         requires_grad=False,
     )
     w.w13_input_layout = "concatenated"
-    w.num_experts = EXPERTS
-    w.num_local_experts = EXPERTS
+    w.num_experts = experts
+    w.num_local_experts = experts
     w.top_k = TOP_K
     preprocess_gluon_mxfp4_gfx950_moe_weights({}, w)
     return w
@@ -731,18 +737,22 @@ def _stage2(
     sort_block_m: int,
     wide_tile: bool,
     do_finalize: bool,
+    *,
+    deferred=None,
+    owner_half: int | None = None,
 ):
     """Stage 2's per-route BF16 rows (``do_finalize=False``, filled with a
     sentinel first so an unwritten route differs), or the reduced token rows
     with routed weights."""
-    deferred = None
+    hidden = w2.shape[1]
     if do_finalize:
-        out = torch.empty((tokens, HIDDEN), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((tokens, hidden), device="cuda", dtype=torch.bfloat16)
     else:
-        deferred = torch.full(
-            (tokens * TOP_K, HIDDEN), -7.0, device="cuda", dtype=torch.bfloat16
-        )
-        out = deferred.view(tokens, TOP_K * HIDDEN)[:, :HIDDEN]
+        if deferred is None:
+            deferred = torch.full(
+                (tokens * TOP_K, hidden), -7.0, device="cuda", dtype=torch.bfloat16
+            )
+        out = deferred.view(tokens, TOP_K * hidden)[:, :hidden]
     result = prefill_stage2.invoke_gluon_mxfp4_moe_stage2_1x2(
         inter,
         w2,
@@ -766,12 +776,66 @@ def _stage2(
         a_format="e2m1",
         wide_tile=wide_tile,
         out_initialized=False,
+        owner_half=owner_half,
     )
     return result.view(torch.int16)
 
 
 # The BF16 bits ``_stage2`` fills unwritten routes with.
 _SENTINEL_BITS = int(torch.tensor(-7.0, dtype=torch.bfloat16).view(torch.int16))
+
+
+@pytest.mark.parametrize("rows", [16384, 24576])
+def test_split_down_completes_early_routes_before_late_tiles(rows: int) -> None:
+    """Exercise both owner halves on one GPU, including straddling tiles."""
+    g = torch.Generator(device="cuda").manual_seed(57)
+    hidden = 4096
+    ids = torch.arange(rows * TOP_K, device="cuda", dtype=torch.int32).view(rows, TOP_K)
+    ids.remainder_(64)
+    # Early counts are multiples of 64 until one route moves from expert
+    # 0 to 8. Their last early tiles now include 1 and 63 late routes.
+    ids[0, 0] = 8
+    sorted_ids, weights, experts, valid, _ = moe_sorting.gluon_moe_sorting(
+        ids,
+        torch.rand(ids.shape, device="cuda", generator=g),
+        64,
+        hidden,
+        torch.bfloat16,
+        64,
+        use_minimum_route_chunks=False,
+        runtime_rows=False,
+        deterministic_order=False,
+        single_chunk=False,
+        owner_rows=rows // 4,
+    )
+    w2 = prepare_moe_sorted_down_weight(
+        _codes(g, 64, hidden, hidden // 2), _scales(g, 64, hidden, hidden // 32)
+    )
+    padded = sorted_ids.numel()
+    args = (
+        w2.gluon_package_prefill_weight.view(torch.uint8),
+        w2.gluon_package_prefill_scale.view(torch.uint8),
+        _codes(g, padded, hidden // 2),
+        _scales(g, padded, hidden // 32),
+        sorted_ids,
+        weights,
+        experts,
+        valid,
+        rows,
+        64,
+        64,
+        True,
+        False,
+    )
+    reference = _stage2(*args)
+    written = torch.full(
+        (rows * TOP_K, hidden), -7.0, device="cuda", dtype=torch.bfloat16
+    )
+    early = _stage2(*args, deferred=written, owner_half=0).view(8, -1, hidden)
+    assert torch.equal(early[::2], reference.view_as(early)[::2])
+    assert (early[1::2] != _SENTINEL_BITS).any(dim=-1).sum().item() == 64
+    result = _stage2(*args, deferred=written, owner_half=1)
+    assert torch.equal(result, reference)
 
 
 def _sorted_stage2_inputs(rows: int, k: int, sort_block_m: int, routing: str):
@@ -854,11 +918,10 @@ def _by_route(routes, data, scales, count: int) -> torch.Tensor:
     token, slot = packed_ids & 0xFFFFFF, packed_ids >> 24
     real = token < count
     order = (token * TOP_K + slot)[real].long()
-    rows = torch.zeros(
-        (count * TOP_K, INTER // 2 + INTER // 32), device="cuda", dtype=torch.uint8
-    )
-    rows[order, : INTER // 2] = data[:valid][real]
-    rows[order, INTER // 2 :] = _logical_scales(scales, valid, INTER // 32)[real]
+    width, cols = data.shape[1], scales.shape[1]
+    rows = data.new_zeros((count * TOP_K, width + cols))
+    rows[order, :width] = data[:valid][real]
+    rows[order, width:] = _logical_scales(scales, valid, cols)[real]
     return rows
 
 
@@ -934,6 +997,82 @@ def test_wide_tiles_write_every_route_as_the_general_kernels(
     assert today_block == (128 if rows > 1280 else 64)
     assert torch.equal(inter, today_inter)
     assert torch.equal(out.view(torch.int16), today_out.view(torch.int16))
+
+
+def test_sorted_tp8_prefill_matches_smaller_batches() -> None:
+    """Splitting a wide prefill across general tiles preserves every route's bits."""
+    experts, hidden, shard, rows = 256, 4096, 512, 3072
+    g = torch.Generator(device="cuda").manual_seed(16)
+    w = _experts(
+        _codes(g, experts, 2 * shard, hidden // 2),
+        _scales(g, experts, 2 * shard, hidden // 32),
+        hidden,
+    )
+    down = prepare_moe_sorted_down_weight(
+        _codes(g, experts, shard, hidden // 2),
+        _scales(g, experts, shard, hidden // 32),
+    )
+    x = _codes(g, rows, hidden // 2)
+    scale = empty_swizzled_cdna4_mxfp4_scale(rows, hidden // 32, device="cuda")
+    scale.copy_(_scales(g, *scale.shape))
+    scores = torch.rand(rows, experts, device="cuda", generator=g)
+    # One route for expert zero makes 64- and 128-row padding differ.
+    scores[:, 0] = -1
+    scores[0, 0] = 2
+    weights, ids = scores.topk(TOP_K, dim=-1)
+    ids = ids.int()
+
+    def run(first, stop):
+        count = stop - first
+        capacity = sorted_route_capacity(count, experts, TOP_K)
+        inputs = (x[first:stop], scale[:, first // 32 : stop // 32])
+
+        def gate_up(stride):
+            data = x.new_empty((capacity, shard // 2 * stride))[:, ::stride]
+            scales = x.new_empty((capacity, shard // 32))
+            routes = moe_sorted_gate_up(
+                inputs, weights[first:stop], ids[first:stop], w, data, scales
+            )
+            return routes, data, scales
+
+        routes, data, scales = gate_up(1)
+        packed = _by_route(routes, data, scales, count)
+        if count == rows:
+            # A peer with a different destination stride must agree on the
+            # physical order too, including per-expert padding.
+            peer, strided, peer_scales = gate_up(2)
+            valid = int(routes.num_valid_ids[0])
+            assert valid == int(peer.num_valid_ids[0])
+            assert torch.equal(routes.sorted_ids[:valid], peer.sorted_ids[:valid])
+            assert torch.equal(packed, _by_route(peer, strided, peer_scales, count))
+
+        # Stand in for the gather with eight identical shards. Each 32-row
+        # panel of scales concatenates independently across the eight ranks.
+        full = data.repeat(1, 8)
+        panels = scales.view(-1, shard).repeat(1, 8).view(-1, hidden // 32)
+        out = torch.empty((count * TOP_K, shard), device="cuda", dtype=torch.bfloat16)
+        moe_sorted_down(full, panels, routes, down, out)
+        return packed, out.view(torch.int16)
+
+    packed, outputs = zip(
+        *(run(start, start + 1024) for start in range(0, rows, 1024)), strict=True
+    )
+    kernels = (
+        prefill_stage1.gluon_mxfp4_moe_stage1_e2m1_wide_gfx950,
+        prefill_stage2.gluon_mxfp4_moe_stage2_e2m1_wide_gfx950,
+    )
+
+    def check(count):
+        with recorded_triton_launches() as launched:
+            intermediate, out = run(0, count)
+        for kernel in kernels:
+            assert any(name.startswith(kernel.fn.__name__) for name in launched)
+        assert torch.equal(intermediate, torch.cat(packed))
+        assert torch.equal(out, torch.cat(outputs))
+
+    assert_warmup_covers(
+        kernels, lambda: warmup_moe_sorted_prefill(w, down, 192, 8192), check, [rows]
+    )
 
 
 def test_wide_stage2_tile_reads_an_expert_past_2_31_bytes() -> None:

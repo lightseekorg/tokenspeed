@@ -43,6 +43,10 @@ PLE n-gram tables) must use a CPU-staged format such as `safetensors`.
 ts serve ./model --load-format futuretensor
 ```
 
+For DeepSeek V4.1 Engram tables on GPU, both formats stream each rank's rows
+of the embedding weights and scales into its local shard. Host tables continue
+to load through CPU safetensors slices.
+
 To reuse weights across server restarts with `mooncake`, install
 `tokenspeed-mooncake` (or `mooncake-transfer-engine`), keep a Mooncake master
 and one Store provider per host running (see the
