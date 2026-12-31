@@ -18,7 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -85,7 +86,7 @@ protected:
     }
 };
 
-TEST(DeviceEvictionPlannerTest, RejectsInt64MaxDemandWithoutRoundingOverflow) {
+TEST_CASE("DeviceEvictionPlannerTest.RejectsInt64MaxDemandWithoutRoundingOverflow") {
     BlockPool pool(2, {4});
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kPage}};
@@ -94,16 +95,16 @@ TEST(DeviceEvictionPlannerTest, RejectsInt64MaxDemandWithoutRoundingOverflow) {
                                         /*evicts_segments=*/false};
     std::array<BlockPlacementDemand, 1> demand{};
     demand[0].any_bucket_blocks = std::numeric_limits<std::int64_t>::max();
-    EXPECT_FALSE(planner.CouldFitAfterEviction(demand, [](std::size_t) { return 0; }, nullptr));
+    CHECK_FALSE(planner.CouldFitAfterEviction(demand, [](std::size_t) { return 0; }, nullptr));
 }
 
-TEST(EvictionWatermarkTest, FractionAppliesToTheRemainingDeficitAndHonorsPins) {
+TEST_CASE("EvictionWatermarkTest.FractionAppliesToTheRemainingDeficitAndHonorsPins") {
     BlockPool pool(40, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
     auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
     const std::array<std::int64_t, 1> reference{40};
-    EXPECT_THROW(cache.ConfigureEvictionWatermark(reference, 1.0, 0.5), std::runtime_error);
-    EXPECT_THROW(cache.ConfigureEvictionWatermark(reference, 0.9, 0.0), std::runtime_error);
+    CHECK_THROWS_AS(cache.ConfigureEvictionWatermark(reference, 1.0, 0.5), std::runtime_error);
+    CHECK_THROWS_AS(cache.ConfigureEvictionWatermark(reference, 0.9, 0.0), std::runtime_error);
     auto blocks = pool.AcquireBlocks(0, 40);
     for (int i = 0; i < 40; ++i) {
         cache.CacheDeviceBlock(blocks[i], {.group_id = 0, .content_hash = ContentHash{std::to_string(i)}}, 0,
@@ -111,18 +112,18 @@ TEST(EvictionWatermarkTest, FractionAppliesToTheRemainingDeficitAndHonorsPins) {
     }
     cache.ConfigureEvictionWatermark(reference, 0.9, 0.5);
     cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
     blocks.resize(1);
     for (const int expected : {2, 3, 4, 4}) {
         cache.ReclaimDeviceCapacity();
-        EXPECT_EQ(pool.NumEmptyLcmBlocks(), expected);
+        CHECK(pool.NumEmptyLcmBlocks() == expected);
     }
-    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 4u);
-    EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(pool, {.group_id = 0, .content_hash = ContentHash{"0"}}));
-    EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(pool, {.group_id = 0, .content_hash = ContentHash{"1"}}));
+    CHECK(cache.DeviceEvictions().watermark.blocks == 4u);
+    CHECK(cache.GroupPrefixIndex(0).Contains(pool, {.group_id = 0, .content_hash = ContentHash{"0"}}));
+    CHECK_FALSE(cache.GroupPrefixIndex(0).Contains(pool, {.group_id = 0, .content_hash = ContentHash{"1"}}));
 }
 
-TEST(EvictionWatermarkTest, ReclaimsOnlyAvailableCapacityWhenTheTargetIsUnreachable) {
+TEST_CASE("EvictionWatermarkTest.ReclaimsOnlyAvailableCapacityWhenTheTargetIsUnreachable") {
     BlockPool pool(10, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
     auto cache = MakeCoordinator(specs, kPage, pool, false, nullptr, nullptr, nullptr, false, false, 0);
@@ -132,14 +133,14 @@ TEST(EvictionWatermarkTest, ReclaimsOnlyAvailableCapacityWhenTheTargetIsUnreacha
                            1);
     victim.reset();
     cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
     cache.ConfigureEvictionWatermark(std::array<std::int64_t, 1>{10}, 0.6, 0.5);
     cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 1u);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(cache.DeviceEvictions().watermark.blocks == 1u);
 }
 
-TEST(EvictionWatermarkTest, SharedParentsAndGroupHolesFundTheSameReserve) {
+TEST_CASE("EvictionWatermarkTest.SharedParentsAndGroupHolesFundTheSameReserve") {
     BlockPool pool(8, {4, 2});
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull,
@@ -156,14 +157,14 @@ TEST(EvictionWatermarkTest, SharedParentsAndGroupHolesFundTheSameReserve) {
                                CacheBoundaryKind::kChunk, i + 1);
     }
     filled.clear();
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    ASSERT_EQ(pool.NumFreeSlots(0), 2);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 1);
+    REQUIRE(pool.NumFreeSlots(0) == 2);
     cache.ConfigureEvictionWatermark(std::array<std::int64_t, 2>{4, 2}, 0.75, 1.0);
     cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(pool.NumFreeSlots(0), 4);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(pool.NumFreeSlots(0) == 4);
     cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
+    CHECK(cache.DeviceEvictions().watermark.blocks == 2u);
 }
 
 class EvictionWatermarkSchedulerTest : public SchedulerTestSuite {
@@ -188,57 +189,60 @@ protected:
     }
 };
 
-TEST_F(EvictionWatermarkSchedulerTest, RejectsAnIncompletePair) {
+TEST_CASE_METHOD(scheduler_test::Prepared<EvictionWatermarkSchedulerTest>,
+                 "EvictionWatermarkSchedulerTest.RejectsAnIncompletePair") {
     auto config = Config();
     config.kv_cache_proactive_eviction_fraction.reset();
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.kv_cache_proactive_eviction_watermark.reset();
-    EXPECT_NO_THROW(config.Validate());
+    CHECK_NOTHROW(config.Validate());
     config.kv_cache_proactive_eviction_fraction = 0.5;
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
 }
 
-TEST_F(EvictionWatermarkSchedulerTest, RequiresPrefixCachingAndValidRatios) {
+TEST_CASE_METHOD(scheduler_test::Prepared<EvictionWatermarkSchedulerTest>,
+                 "EvictionWatermarkSchedulerTest.RequiresPrefixCachingAndValidRatios") {
     auto config = Config();
     config.disable_prefix_cache = true;
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.disable_prefix_cache = false;
     constexpr double nan = std::numeric_limits<double>::quiet_NaN();
     for (double watermark : {0.0, 1.0, nan}) {
         config.kv_cache_proactive_eviction_watermark = watermark;
-        EXPECT_THROW(config.Validate(), std::invalid_argument);
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     }
     config.kv_cache_proactive_eviction_watermark = 0.9;
     for (double fraction : {0.0, 1.1, nan}) {
         config.kv_cache_proactive_eviction_fraction = fraction;
-        EXPECT_THROW(config.Validate(), std::invalid_argument);
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     }
     config.kv_cache_proactive_eviction_fraction = 1.0;
-    EXPECT_NO_THROW(config.Validate());
+    CHECK_NOTHROW(config.Validate());
 }
 
-TEST_F(EvictionWatermarkSchedulerTest, ReclaimsAfterAdmissionAndDrainsInTheSamePlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<EvictionWatermarkSchedulerTest>,
+                 "EvictionWatermarkSchedulerTest.ReclaimsAfterAdmissionAndDrainsInTheSamePlan") {
     FillDeviceCache();
     auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
     auto& pool = SchedulerTestAccess::Pool(*scheduler_);
     Submit(MakeRequestSpec("new", 1));
     auto plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
-    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
-    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
-    ASSERT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
+    REQUIRE(FindForwardBatch(plan) != nullptr);
+    CHECK(cache.DeviceEvictions().admission.blocks == 0u);
+    CHECK(cache.DeviceEvictions().watermark.blocks == 2u);
+    CHECK(pool.NumEmptyLcmBlocks() == 2);
+    REQUIRE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size() == 1u);
     const CacheKey first{.group_id = 0, .content_hash = ContentHash{"0"}};
-    EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
+    CHECK_FALSE(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
     AckWriteBacks(plan);
-    EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
+    CHECK(cache.GroupPrefixIndex(0).Contains(*cache.Store().HostPool(), first));
     SendForwardDone("new", {1});
     SendFinish("new");
 }
 
-TEST(EvictionWatermarkTest, RecordsBlockingPinsOnBothSuccessfulAndFailedPlans) {
+TEST_CASE("EvictionWatermarkTest.RecordsBlockingPinsOnBothSuccessfulAndFailedPlans") {
     for (const bool spare : {false, true}) {
-        SCOPED_TRACE(spare);
+        INFO(spare);
         BlockPool device(3, {1});
         BlockPool host(3, {1});
         const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
@@ -264,14 +268,15 @@ TEST(EvictionWatermarkTest, RecordsBlockingPinsOnBothSuccessfulAndFailedPlans) {
         }
         cache.ConfigureEvictionWatermark(std::array<std::int64_t, 1>{1}, 0.75, 1.0);
         cache.ReclaimDeviceCapacity();
-        EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, spare ? 1u : 0u);
-        EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
+        CHECK(cache.DeviceEvictions().watermark.blocks == (spare ? 1u : 0u));
+        CHECK(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
         leaf.reset();
-        EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
+        CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
     }
 }
 
-TEST_F(EvictionWatermarkSchedulerTest, ReclaimsDuringRemotePrefillOnDecodeRank) {
+TEST_CASE_METHOD(scheduler_test::Prepared<EvictionWatermarkSchedulerTest>,
+                 "EvictionWatermarkSchedulerTest.ReclaimsDuringRemotePrefillOnDecodeRank") {
     config_.role = Role::kD;
     config_.cache_groups[0].transfer_policy = CacheTransferPolicy::FullSuffix;
     scheduler_ = std::make_unique<Scheduler>(config_);
@@ -279,15 +284,16 @@ TEST_F(EvictionWatermarkSchedulerTest, ReclaimsDuringRemotePrefillOnDecodeRank) 
     Submit(MakeRequestSpec("remote", 1));
     scheduler_->Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"remote"}));
     const auto plan = PlanOnce();
-    ASSERT_TRUE(plan.remote_prefill);
-    EXPECT_GT(scheduler_->GetHostCacheStats().device_evictions.watermark.blocks, 0u);
-    EXPECT_EQ(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size(), 1u);
+    REQUIRE(plan.remote_prefill);
+    CHECK(scheduler_->GetHostCacheStats().device_evictions.watermark.blocks > 0u);
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(plan).size() == 1u);
     AckWriteBacks(plan);
     scheduler_->Advance(ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{"remote", 42}));
     SendFinish("remote");
 }
 
-TEST_F(EvictionWatermarkSchedulerTest, SupersededBlockIsReclaimedWithoutAHostWrite) {
+TEST_CASE_METHOD(scheduler_test::Prepared<EvictionWatermarkSchedulerTest>,
+                 "EvictionWatermarkSchedulerTest.SupersededBlockIsReclaimedWithoutAHostWrite") {
     auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
     auto& pool = SchedulerTestAccess::Pool(*scheduler_);
     const auto live = pool.AcquireBlocks(0, 17);
@@ -297,18 +303,19 @@ TEST_F(EvictionWatermarkSchedulerTest, SupersededBlockIsReclaimedWithoutAHostWri
     block.reset();
     Submit(MakeRequestSpec("new", 1));
     const auto plan = PlanOnce();
-    ASSERT_NE(FindForwardBatch(plan), nullptr);
-    EXPECT_EQ(cache.DeviceEvictions().admission.blocks, 0u);
-    EXPECT_EQ(cache.DeviceEvictions().request_reclaim.blocks, 1u);
-    EXPECT_FALSE(cache.GroupPrefixIndex(0).Contains(pool, key));
-    EXPECT_TRUE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+    REQUIRE(FindForwardBatch(plan) != nullptr);
+    CHECK(cache.DeviceEvictions().admission.blocks == 0u);
+    CHECK(cache.DeviceEvictions().request_reclaim.blocks == 1u);
+    CHECK_FALSE(cache.GroupPrefixIndex(0).Contains(pool, key));
+    CHECK(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
     SendForwardDone("new", {1});
     SendFinish("new");
 }
 
-TEST_F(EvictionWatermarkSchedulerTest, PublicationsPinTheirDeviceSourcesBeforeReclamation) {
+TEST_CASE_METHOD(scheduler_test::Prepared<EvictionWatermarkSchedulerTest>,
+                 "EvictionWatermarkSchedulerTest.PublicationsPinTheirDeviceSourcesBeforeReclamation") {
     for (const bool shared : {false, true}) {
-        SCOPED_TRACE(shared);
+        INFO(shared);
         config_.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
         if (shared) {
             config_.max_retracted_requests = 0;
@@ -330,24 +337,24 @@ TEST_F(EvictionWatermarkSchedulerTest, PublicationsPinTheirDeviceSourcesBeforeRe
             scheduler_->ApplySharedL2Answers(answers);
         }
         const auto plan = PlanOnce();
-        EXPECT_GT(cache.DeviceEvictions().watermark.blocks, 0u);
-        EXPECT_TRUE(cache.GroupPrefixIndex(0).Contains(SchedulerTestAccess::Pool(*scheduler_), key));
+        CHECK(cache.DeviceEvictions().watermark.blocks > 0u);
+        CHECK(cache.GroupPrefixIndex(0).Contains(SchedulerTestAccess::Pool(*scheduler_), key));
         if (shared) {
             const auto operations = ExtractCacheOpsOfKind<SharedL2Operation>(plan);
-            ASSERT_EQ(operations.size(), 1u);
+            REQUIRE(operations.size() == 1u);
             const auto& write = std::get<SharedL2WriteOperation>(std::get<SharedL2Operation>(operations.front()));
-            EXPECT_EQ(write.keys, std::vector<CacheKey>{key});
+            CHECK(write.keys == std::vector<CacheKey>{key});
             scheduler_->Advance(ExecutionEvent{}.With(cache::SharedL2WriteDone{.op_id = write.op_id}));
         } else {
             AckWriteBacks(plan);
-            EXPECT_TRUE(cache.Host().ContainsHostCachedBlock(key));
+            CHECK(cache.Host().ContainsHostCachedBlock(key));
         }
         SendForwardDone("new", {1});
         SendFinish("new");
     }
 }
 
-TEST(DeviceSegmentAdmissionTest, AllPinnedPoolRejectsBeforeScanningAndRetriesAfterRelease) {
+TEST_CASE("DeviceSegmentAdmissionTest.AllPinnedPoolRejectsBeforeScanningAndRetriesAfterRelease") {
     BlockPool device(1, {1});
     BlockPool host(1, {1});
     const std::array specs{
@@ -356,9 +363,9 @@ TEST(DeviceSegmentAdmissionTest, AllPinnedPoolRejectsBeforeScanningAndRetriesAft
                                  /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
                                  /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
                                  /*checkpoint_retention_requests=*/0);
-    ASSERT_TRUE(cache.Store().Boundaries().RanksDeviceSegments());
+    REQUIRE(cache.Store().Boundaries().RanksDeviceSegments());
     auto pin = device.AcquireBlock(0);
-    ASSERT_TRUE(pin);
+    REQUIRE(pin);
     const CacheKey key{.group_id = 0, .content_hash = ContentHash{"held"}, .page_offset = 0};
     cache.CacheDeviceBlock(pin, key, /*logical_block_index=*/0, CacheBoundaryKind::kChunk, /*access_epoch=*/1);
     std::vector<BlockTable> tables(1);
@@ -366,27 +373,27 @@ TEST(DeviceSegmentAdmissionTest, AllPinnedPoolRejectsBeforeScanningAndRetriesAft
     // The capacity bound rejects the request before the scan can record a pin.
     const AdmissionOutcome rejected = AdmitOutcomeForTest(cache, tables, kPage);
     const auto* shortfall = std::get_if<AdmissionShortfall>(&rejected);
-    ASSERT_NE(shortfall, nullptr);
+    REQUIRE(shortfall != nullptr);
     const auto& tree = cache.Store().Boundaries();
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
-    EXPECT_TRUE(shortfall->shared);
-    EXPECT_FALSE(shortfall->l1_mapped_host);
-    EXPECT_EQ(tables[0].NumBlocks(), 0);
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
+    CHECK(shortfall->shared);
+    CHECK_FALSE(shortfall->l1_mapped_host);
+    CHECK(tables[0].NumBlocks() == 0);
 
     pin.reset();
     const AdmissionOutcome admitted = AdmitOutcomeForTest(cache, tables, kPage);
-    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admitted));
+    REQUIRE(std::holds_alternative<AdmissionResult>(admitted));
     cache.Free(tables);
 }
 
-TEST(DeviceSegmentAdmissionTest, IneligibleWriteBackLayoutsStillEvictThroughTheBlockWalk) {
+TEST_CASE("DeviceSegmentAdmissionTest.IneligibleWriteBackLayoutsStillEvictThroughTheBlockWalk") {
     const auto check = [](int page, const std::vector<CacheGroupSpec>& specs) {
         const auto parents = static_cast<std::int32_t>(specs.size());
         const std::vector<std::int32_t> packing(specs.size(), 1);
         BlockPool device(parents, packing);
         BlockPool host(parents, packing);
         auto cache = MakeCoordinator(specs, page, device, false, &host, nullptr, nullptr, false, true, 0);
-        ASSERT_FALSE(cache.Store().Boundaries().RanksDeviceSegments());
+        REQUIRE_FALSE(cache.Store().Boundaries().RanksDeviceSegments());
         const CacheKey key{.group_id = 0, .content_hash = ContentHash{"old"}};
         auto block = device.AcquireBlock(0);
         cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, 1);
@@ -394,20 +401,20 @@ TEST(DeviceSegmentAdmissionTest, IneligibleWriteBackLayoutsStillEvictThroughTheB
         std::vector<BlockTable> tables(specs.size());
         // On an unranked layout the walk discovers the pin and sets it aside.
         const auto& index = cache.GroupPrefixIndex(0);
-        ASSERT_EQ(index.PotentiallyEvictableEntries(device), 1u);
-        ASSERT_FALSE(AdmitForTest(cache, tables, 1));
-        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 0u);
+        REQUIRE(index.PotentiallyEvictableEntries(device) == 1u);
+        REQUIRE_FALSE(AdmitForTest(cache, tables, 1));
+        CHECK(index.PotentiallyEvictableEntries(device) == 0u);
         block.reset();
-        EXPECT_EQ(index.PotentiallyEvictableEntries(device), 1u);
-        ASSERT_TRUE(AdmitForTest(cache, tables, 1));
-        EXPECT_FALSE(index.Contains(device, key));
+        CHECK(index.PotentiallyEvictableEntries(device) == 1u);
+        REQUIRE(AdmitForTest(cache, tables, 1));
+        CHECK_FALSE(index.Contains(device, key));
         cache.Free(tables);
     };
     const CacheGroupSpec full{.attn_kind = AttnKind::kFull, .block_granularity = kPage};
     check(33, {CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 1}});
     check(kPage, {full, CacheGroupSpec{.attn_kind = AttnKind::kState}});
     for (const int sink : {0, 1}) {
-        SCOPED_TRACE(sink);
+        INFO(sink);
         check(kPage, {full, CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
                                            .sliding_window = kPage,
                                            .sink_tokens = sink,
@@ -424,7 +431,8 @@ class PinnedDeviceSubtreeTest : public SchedulerTestSuite {
     }
 };
 
-TEST_F(PinnedDeviceSubtreeTest, PlanningReportsPinsWithoutUpdatingTheTree) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PinnedDeviceSubtreeTest>,
+                 "PinnedDeviceSubtreeTest.PlanningReportsPinsWithoutUpdatingTheTree") {
     auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
     auto& device = SchedulerTestAccess::Pool(*scheduler_);
     const auto& tree = cache.Store().Boundaries();
@@ -443,17 +451,18 @@ TEST_F(PinnedDeviceSubtreeTest, PlanningReportsPinsWithoutUpdatingTheTree) {
                                           /*evicts_segments=*/true};
     std::pmr::monotonic_buffer_resource resource;
     const auto attempt = planner.Plan(evictions, &resource);
-    ASSERT_TRUE(attempt.decisions);
-    ASSERT_EQ(attempt.discovered_pins.size(), 1u);
-    EXPECT_EQ(attempt.discovered_pins.front().node, tree.Find(held.content_hash));
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(held.content_hash)));
+    REQUIRE(attempt.decisions);
+    REQUIRE(attempt.discovered_pins.size() == 1u);
+    CHECK(attempt.discovered_pins.front().node == tree.Find(held.content_hash));
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(held.content_hash)));
 
-    ASSERT_TRUE(AdmitForTest(cache, tables, PrefixGranularity()));
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(held.content_hash)));
+    REQUIRE(AdmitForTest(cache, tables, PrefixGranularity()));
+    CHECK(tree.IsDeviceSubtreePinned(tree.Find(held.content_hash)));
     cache.Free(tables);
 }
 
-TEST_F(PinnedDeviceSubtreeTest, AReleasedDescendantUnblocksItsAncestorsAcrossPlans) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PinnedDeviceSubtreeTest>,
+                 "PinnedDeviceSubtreeTest.AReleasedDescendantUnblocksItsAncestorsAcrossPlans") {
     auto& cache = SchedulerTestAccess::Coordinator(*scheduler_);
     auto& device = SchedulerTestAccess::Pool(*scheduler_);
     auto& tree = cache.Store().Boundaries();
@@ -466,18 +475,18 @@ TEST_F(PinnedDeviceSubtreeTest, AReleasedDescendantUnblocksItsAncestorsAcrossPla
     cache.CacheDeviceBlock(leaf, {.group_id = 0, .content_hash = ContentHash{"leaf"}}, 1, CacheBoundaryKind::kChunk, 2);
     parent.reset();
     std::vector<BlockTable> tables(1);
-    ASSERT_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
+    REQUIRE_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
     PlanOnce();
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
-    ASSERT_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
+    CHECK(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
+    REQUIRE_FALSE(AdmitForTest(cache, tables, PrefixGranularity()));
     leaf.reset();
     PlanOnce();
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
-    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(AdmitOutcomeForTest(cache, tables, PrefixGranularity())));
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"parent"})));
+    REQUIRE(std::holds_alternative<AdmissionResult>(AdmitOutcomeForTest(cache, tables, PrefixGranularity())));
     cache.Free(tables);
 }
 
-TEST(DeviceSegmentAdmissionTest, RemovingAnIntermediateMemberBreaksOnlyItsPinnedPath) {
+TEST_CASE("DeviceSegmentAdmissionTest.RemovingAnIntermediateMemberBreaksOnlyItsPinnedPath") {
     BlockPool device(4, {1});
     BlockPool host(4, {1});
     const std::array specs{
@@ -494,19 +503,19 @@ TEST(DeviceSegmentAdmissionTest, RemovingAnIntermediateMemberBreaksOnlyItsPinned
     blocks[0].reset();
     blocks[1].reset();
     std::vector<BlockTable> tables(1);
-    ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
-    ASSERT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
-    ASSERT_TRUE(cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"middle"}}));
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"leaf"})));
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"other"})));
-    ASSERT_TRUE(AdmitForTest(cache, tables, 2 * kPage));
+    REQUIRE_FALSE(AdmitForTest(cache, tables, kPage));
+    REQUIRE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
+    REQUIRE(cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"middle"}}));
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
+    CHECK(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"leaf"})));
+    CHECK(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"other"})));
+    REQUIRE(AdmitForTest(cache, tables, 2 * kPage));
     cache.Free(tables);
 }
 
-TEST(DeviceSegmentAdmissionTest, ARemainingPinnedBranchRestoresTheSharedAncestorPin) {
+TEST_CASE("DeviceSegmentAdmissionTest.ARemainingPinnedBranchRestoresTheSharedAncestorPin") {
     for (const bool remove_released : {false, true}) {
-        SCOPED_TRACE(remove_released);
+        INFO(remove_released);
         BlockPool device(4, {1});
         BlockPool host(4, {1});
         const std::array specs{
@@ -532,26 +541,25 @@ TEST(DeviceSegmentAdmissionTest, ARemainingPinnedBranchRestoresTheSharedAncestor
         add("b", 1, 2);
         auto tip = add("tip", 2, 2);
         std::vector<BlockTable> tables(1);
-        ASSERT_FALSE(AdmitForTest(cache, tables, 2 * kPage));
+        REQUIRE_FALSE(AdmitForTest(cache, tables, 2 * kPage));
         const auto* root = tree.Find(ContentHash{"root"});
-        ASSERT_TRUE(tree.IsDeviceSubtreePinned(root));
+        REQUIRE(tree.IsDeviceSubtreePinned(root));
         a.reset();
         if (remove_released) {
-            ASSERT_TRUE(
-                cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"a"}}));
+            REQUIRE(cache.GroupPrefixIndex(0).Invalidate(device, {.group_id = 0, .content_hash = ContentHash{"a"}}));
         }
-        EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
-        ASSERT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"b"})));
-        ASSERT_FALSE(AdmitForTest(cache, tables, 2 * kPage));
-        EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
+        CHECK_FALSE(tree.IsDeviceSubtreePinned(root));
+        REQUIRE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"b"})));
+        REQUIRE_FALSE(AdmitForTest(cache, tables, 2 * kPage));
+        CHECK(tree.IsDeviceSubtreePinned(root));
         tip.reset();
-        EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
-        ASSERT_TRUE(AdmitForTest(cache, tables, 2 * kPage));
+        CHECK_FALSE(tree.IsDeviceSubtreePinned(root));
+        REQUIRE(AdmitForTest(cache, tables, 2 * kPage));
         cache.Free(tables);
     }
 }
 
-TEST(DeviceSegmentAdmissionTest, AProtectedHitIsLocalToOneProbe) {
+TEST_CASE("DeviceSegmentAdmissionTest.AProtectedHitIsLocalToOneProbe") {
     BlockPool device(1, {1});
     BlockPool host(1, {1});
     const std::array specs{
@@ -564,13 +572,15 @@ TEST(DeviceSegmentAdmissionTest, AProtectedHitIsLocalToOneProbe) {
     block.reset();
     std::vector<BlockTable> tables(1);
     auto probe = cache.Prober().ProbePrefix(hashes);
-    ASSERT_EQ(probe.device.num_common_tokens, kPage);
-    EXPECT_FALSE(AdmitForTest(cache, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kPage}}));
-    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
+    REQUIRE(probe.device.num_common_tokens == kPage);
+    const bool admitted =
+        AdmitForTest(cache, tables, std::move(probe), GroupDemand{.extent = DenseGrowth{kPage}}).has_value();
+    CHECK_FALSE(admitted);
+    REQUIRE(AdmitForTest(cache, tables, kPage));
     cache.Free(tables);
 }
 
-TEST(DeviceSegmentAdmissionTest, AProtectedDescendantBlocksItsPathButLeavesASiblingAvailable) {
+TEST_CASE("DeviceSegmentAdmissionTest.AProtectedDescendantBlocksItsPathButLeavesASiblingAvailable") {
     BlockPool device(4, {1});
     BlockPool host(4, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
@@ -597,16 +607,16 @@ TEST(DeviceSegmentAdmissionTest, AProtectedDescendantBlocksItsPathButLeavesASibl
         planAdmission(cache.Store(), cache.Evictor().GdsRanker(), CheckpointAging{}, cache.Prober().ProbePrefix({}),
                       demands, std::nullopt, std::nullopt, {}, claims, /*evicts_segments=*/true);
     const auto* plan = std::get_if<AdmissionPlan>(&outcome);
-    ASSERT_NE(plan, nullptr);
-    ASSERT_EQ(plan->eviction.victims.size(), 1u);
-    ASSERT_EQ(plan->eviction.victims.front().members.size(), 1u);
-    EXPECT_EQ(plan->eviction.victims.front().members.front().location, other);
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
-    ASSERT_TRUE(AdmitForTest(cache, tables, 4 * kPage));
+    REQUIRE(plan != nullptr);
+    REQUIRE(plan->eviction.victims.size() == 1u);
+    REQUIRE(plan->eviction.victims.front().members.size() == 1u);
+    CHECK(plan->eviction.victims.front().members.front().location == other);
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(ContentHash{"root"})));
+    REQUIRE(AdmitForTest(cache, tables, 4 * kPage));
     cache.Free(tables);
 }
 
-TEST(DeviceSegmentAdmissionTest, RemovingPinnedEntriesDropsBorrowedBlockers) {
+TEST_CASE("DeviceSegmentAdmissionTest.RemovingPinnedEntriesDropsBorrowedBlockers") {
     BlockPool device(3, {1});
     BlockPool host(3, {1});
     const std::array specs{
@@ -624,23 +634,23 @@ TEST(DeviceSegmentAdmissionTest, RemovingPinnedEntriesDropsBorrowedBlockers) {
     cache.CacheDeviceBlock(pin, key, 1, CacheBoundaryKind::kChunk, 1);
     std::vector<BlockTable> tables(1);
     // The unpinned parent passes the capacity bound, but its child blocks the segment.
-    ASSERT_FALSE(AdmitForTest(cache, tables, 2 * kPage));
+    REQUIRE_FALSE(AdmitForTest(cache, tables, 2 * kPage));
     const auto* root = tree.Find(ContentHash{"parent"});
-    ASSERT_TRUE(tree.IsDeviceSubtreePinned(root));
+    REQUIRE(tree.IsDeviceSubtreePinned(root));
     // Touching the held entry changes its rank without dropping its registration.
     cache.CacheDeviceBlock(pin, key, 1, CacheBoundaryKind::kChunk, 3);
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
-    ASSERT_TRUE(cache.GroupPrefixIndex(0).Invalidate(device, key));
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(root));
-    EXPECT_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
+    CHECK(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
+    REQUIRE(cache.GroupPrefixIndex(0).Invalidate(device, key));
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(root));
+    CHECK_FALSE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
     auto replacement = device.AcquireBlock(0);
-    ASSERT_TRUE(replacement);
+    REQUIRE(replacement);
     cache.CacheDeviceBlock(replacement, key, 1, CacheBoundaryKind::kChunk, 4);
-    ASSERT_FALSE(AdmitForTest(cache, tables, kPage));
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(root));
-    EXPECT_TRUE(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
+    REQUIRE_FALSE(AdmitForTest(cache, tables, kPage));
+    CHECK(tree.IsDeviceSubtreePinned(root));
+    CHECK(tree.IsDeviceSubtreePinned(tree.Find(key.content_hash)));
     replacement.reset();
-    ASSERT_TRUE(AdmitForTest(cache, tables, kPage));
+    REQUIRE(AdmitForTest(cache, tables, kPage));
     cache.Free(tables);
 }
 
@@ -715,7 +725,7 @@ std::vector<std::vector<Member>> VictimsOf(const AdmissionPlan& plan) {
     return victims;
 }
 
-TEST(DeviceSegmentAdmissionTest, PinnedChainKeepsAnInterleavedSiblingInVictimOrder) {
+TEST_CASE("DeviceSegmentAdmissionTest.PinnedChainKeepsAnInterleavedSiblingInVictimOrder") {
     BlockPool device(6, {1});
     BlockPool host(6, {1});
     const std::array specs{CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = kPage}};
@@ -750,12 +760,12 @@ TEST(DeviceSegmentAdmissionTest, PinnedChainKeepsAnInterleavedSiblingInVictimOrd
     };
     const auto expected_outcome = plan.template operator()<WalkPlanner>();
     const auto* expected = std::get_if<AdmissionPlan>(&expected_outcome);
-    ASSERT_NE(expected, nullptr);
+    REQUIRE(expected != nullptr);
     for (int attempt = 0; attempt < 2; ++attempt) {
         const auto ranked_outcome = plan.template operator()<DeviceEvictionPlanner>();
         const auto* ranked = std::get_if<AdmissionPlan>(&ranked_outcome);
-        ASSERT_NE(ranked, nullptr);
-        EXPECT_EQ(VictimsOf(*ranked), VictimsOf(*expected));
+        REQUIRE(ranked != nullptr);
+        CHECK(VictimsOf(*ranked) == VictimsOf(*expected));
     }
 }
 
@@ -768,7 +778,8 @@ struct Request {
     std::uint64_t access_epoch{0};
 };
 
-class ParentFitEvictionTest : public ::testing::TestWithParam<std::tuple<std::int32_t, bool>> {
+class ParentFitEvictionTest : public scheduler_test::Fixture,
+                              public scheduler_test::Parameter<std::tuple<std::int32_t, bool>> {
 protected:
     ParentFitEvictionTest()
         : scheduler_{FourGroupConfig(/*parents=*/40, std::get<0>(GetParam()), std::get<1>(GetParam()))} {}
@@ -806,10 +817,10 @@ protected:
             const AdmissionPlanOutcome walk_outcome = plan.template operator()<WalkPlanner>(copy_in_point);
             const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
             const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
-            EXPECT_EQ(shortcut != nullptr, walk != nullptr);
+            CHECK((shortcut != nullptr) == (walk != nullptr));
             if (shortcut != nullptr && walk != nullptr) {
-                EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
-                EXPECT_EQ(CopyInsOf(*shortcut), CopyInsOf(*walk));
+                CHECK(VictimsOf(*shortcut) == VictimsOf(*walk));
+                CHECK(CopyInsOf(*shortcut) == CopyInsOf(*walk));
             }
             return walk != nullptr;
         };
@@ -827,7 +838,7 @@ protected:
             std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{request.access_epoch},
             /*session_id=*/{}, /*cache_group_id=*/{});
         const auto* result = std::get_if<AdmissionResult>(&outcome);
-        EXPECT_EQ(result != nullptr, fits);
+        CHECK((result != nullptr) == fits);
         if (result == nullptr) {
             return false;
         }
@@ -856,13 +867,17 @@ protected:
     Scheduler scheduler_;
 };
 
-TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
+const auto kParentFitEvictionTestCases = scheduler_test::NumberedCases<ParentFitEvictionTest::ParamType>(
+    std::array{std::tuple{1, false}, std::tuple{1, true}, std::tuple{2, false}, std::tuple{2, true}});
+
+PARAMETERIZED_TEST_CASE(ParentFitEvictionTest, SelectsWhatTheWalkSelects, "Shards") {
     std::mt19937 random(20261118U + static_cast<std::uint32_t>(std::get<0>(GetParam())));
     std::vector<std::vector<std::int32_t>> histories;
     std::vector<Request> active;
     std::int32_t next_token = 1;
     CountingPlanner::shortcuts = 0;
     for (int step = 0; step < 20000; ++step) {
+        CAPTURE(step);
         const auto pick = [&](std::size_t size) { return static_cast<std::size_t>(random() % size); };
         const std::uint32_t action = random() % 10;
         if (action < 4 && active.size() < 6) {
@@ -916,18 +931,13 @@ TEST_P(ParentFitEvictionTest, SelectsWhatTheWalkSelects) {
             }
         }
         if (std::get<1>(GetParam())) Coordinator().TakeEvictedSegments();
-        if (HasFailure()) {
-            FAIL() << "step " << step;
-        }
     }
     for (Request& request : active) {
         request.tables.clear();
     }
     // Guards against a vacuous comparison: the shortcut must have run.
-    EXPECT_GT(CountingPlanner::shortcuts, 1000u);
+    CHECK(CountingPlanner::shortcuts > 1000u);
 }
-
-INSTANTIATE_TEST_SUITE_P(Shards, ParentFitEvictionTest, ::testing::Combine(::testing::Values(1, 2), ::testing::Bool()));
 
 // Hybrid State + packed-KV + replayable-SWA layout (in miniature) to verify
 // that Device parent-fit eviction matches the full candidate walk with
@@ -998,7 +1008,8 @@ SchedulerConfig HybridFiveGroupConfig(std::int32_t parents, std::int32_t host_pa
     return WithNoStoreHold(std::move(config));
 }
 
-class HybridParentFitEvictionTest : public ::testing::TestWithParam<HybridDeviceParam> {
+class HybridParentFitEvictionTest : public scheduler_test::Fixture,
+                                    public scheduler_test::Parameter<HybridDeviceParam> {
 protected:
     HybridParentFitEvictionTest()
         : scheduler_{HybridFiveGroupConfig(/*parents=*/48, /*host_parents=*/0, GetParam().shards,
@@ -1040,10 +1051,10 @@ protected:
             const AdmissionPlanOutcome walk_outcome = plan.template operator()<WalkPlanner>(copy_in_point);
             const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
             const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
-            EXPECT_EQ(shortcut != nullptr, walk != nullptr);
+            CHECK((shortcut != nullptr) == (walk != nullptr));
             if (shortcut != nullptr && walk != nullptr) {
-                EXPECT_EQ(VictimsOf(*shortcut), VictimsOf(*walk));
-                EXPECT_EQ(CopyInsOf(*shortcut), CopyInsOf(*walk));
+                CHECK(VictimsOf(*shortcut) == VictimsOf(*walk));
+                CHECK(CopyInsOf(*shortcut) == CopyInsOf(*walk));
             }
             return walk != nullptr;
         };
@@ -1059,7 +1070,7 @@ protected:
             std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{request.access_epoch},
             /*session_id=*/{}, /*cache_group_id=*/{});
         const auto* result = std::get_if<AdmissionResult>(&outcome);
-        EXPECT_EQ(result != nullptr, fits);
+        CHECK((result != nullptr) == fits);
         if (result == nullptr) {
             return false;
         }
@@ -1096,7 +1107,11 @@ protected:
     Scheduler scheduler_;
 };
 
-TEST_P(HybridParentFitEvictionTest, SelectsWhatTheWalkSelectsWithStateAndAging) {
+const auto kHybridParentFitEvictionTestCases = scheduler_test::NumberedCases<HybridParentFitEvictionTest::ParamType>(
+    std::array{HybridDeviceParam{1, 0}, HybridDeviceParam{2, 0}, HybridDeviceParam{1, 2}, HybridDeviceParam{2, 2}});
+
+PARAMETERIZED_TEST_CASE(HybridParentFitEvictionTest, SelectsWhatTheWalkSelectsWithStateAndAging,
+                        "HybridShardsAndAging") {
     const HybridDeviceParam param = GetParam();
     std::mt19937 random(20261210 +
                         static_cast<std::uint32_t>(param.shards * 100 + param.checkpoint_retention_requests));
@@ -1106,6 +1121,7 @@ TEST_P(HybridParentFitEvictionTest, SelectsWhatTheWalkSelectsWithStateAndAging) 
     CountingPlanner::shortcuts = 0;
     std::size_t aged_device_steps = 0;
     for (int step = 0; step < 12000; ++step) {
+        CAPTURE(step);
         const auto pick = [&](std::size_t size) { return static_cast<std::size_t>(random() % size); };
         const std::uint32_t action = random() % 10;
         if (action < 4 && active.size() < 6) {
@@ -1180,22 +1196,15 @@ TEST_P(HybridParentFitEvictionTest, SelectsWhatTheWalkSelectsWithStateAndAging) 
                 ++aged_device_steps;
             }
         }
-        if (HasFailure()) {
-            FAIL() << "step " << step;
-        }
     }
     for (Request& request : active) {
         request.tables.clear();
     }
-    EXPECT_GT(CountingPlanner::shortcuts, 500u);
+    CHECK(CountingPlanner::shortcuts > 500u);
     if (param.checkpoint_retention_requests > 0) {
-        EXPECT_GT(aged_device_steps, 20u);
+        CHECK(aged_device_steps > 20u);
     }
 }
-
-INSTANTIATE_TEST_SUITE_P(HybridShardsAndAging, HybridParentFitEvictionTest,
-                         ::testing::Values(HybridDeviceParam{1, 0}, HybridDeviceParam{2, 0}, HybridDeviceParam{1, 2},
-                                           HybridDeviceParam{2, 2}));
 
 // Host-side differential harness: compares TierEvictionPlanner's parent-fit
 // FitWhole against the full candidate walk, including State sibling expansion,
@@ -1240,7 +1249,7 @@ std::vector<std::vector<TierMember>> TierVictimsOf(std::span<const TierEvictionP
     return out;
 }
 
-class HostParentFitEvictionTest : public ::testing::TestWithParam<std::int32_t> {
+class HostParentFitEvictionTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::int32_t> {
 protected:
     HostParentFitEvictionTest()
         : scheduler_{HybridFiveGroupConfig(/*parents=*/32, /*host_parents=*/36, GetParam(),
@@ -1252,7 +1261,10 @@ protected:
     Scheduler scheduler_;
 };
 
-TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
+const auto kHostParentFitEvictionTestCases =
+    scheduler_test::NumberedCases<HostParentFitEvictionTest::ParamType>(std::array{1, 2});
+
+PARAMETERIZED_TEST_CASE(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool, "HostShards") {
     const std::int32_t shards = GetParam();
     std::mt19937 random(20261211 + static_cast<std::uint32_t>(shards));
     const auto pick = [&](std::size_t size) { return static_cast<std::size_t>(random() % size); };
@@ -1293,6 +1305,7 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
     CountingTierPlanner::shortcuts = 0;
     std::size_t aged_host_steps = 0;
     for (int step = 0; step < 600; ++step) {
+        CAPTURE(step);
         if (step < 40 || random() % 3 == 0) {
             // Create or branch a prompt, admit+publish on Device so
             // CheckpointTree observes the chain and AdmissionHistory advances
@@ -1403,11 +1416,17 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
         WalkTierPlanner walk_whole{store, coordinator.History(), host_pool, CacheTier::kHost};
         const bool fast_ok = fast_whole.FitWhole(full_demand);
         const bool walk_ok = walk_whole.Fit(full_demand);
-        EXPECT_EQ(fast_ok, walk_ok) << "step " << step;
+        {
+            INFO("step " << step);
+            REQUIRE(fast_ok == walk_ok);
+        }
         if (fast_ok && walk_ok) {
             fast_whole.Minimize(full_demand);
             walk_whole.Minimize(full_demand);
-            EXPECT_EQ(TierVictimsOf(fast_whole.Victims()), TierVictimsOf(walk_whole.Victims())) << "step " << step;
+            {
+                INFO("step " << step);
+                REQUIRE(TierVictimsOf(fast_whole.Victims()) == TierVictimsOf(walk_whole.Victims()));
+            }
         }
 
         // 2) Compare AcquireHostBlocks's whole-first-then-row-fallback strategy
@@ -1453,19 +1472,19 @@ TEST_P(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybridHostPool) {
             rows.Minimize(inc);
             walk_victims = TierVictimsOf(rows.Victims());
         }
-        EXPECT_EQ(fast_accepted, walk_accepted) << "step " << step;
-        EXPECT_EQ(fast_victims, walk_victims) << "step " << step;
-
-        if (HasFailure()) {
-            FAIL() << "step " << step;
+        {
+            INFO("step " << step);
+            REQUIRE(fast_accepted == walk_accepted);
+        }
+        {
+            INFO("step " << step);
+            REQUIRE(fast_victims == walk_victims);
         }
     }
     pinned_holds.clear();
-    EXPECT_GT(CountingTierPlanner::shortcuts, 100u);
-    EXPECT_GT(aged_host_steps, 50u);
+    CHECK(CountingTierPlanner::shortcuts > 100u);
+    CHECK(aged_host_steps > 50u);
 }
-
-INSTANTIATE_TEST_SUITE_P(HostShards, HostParentFitEvictionTest, ::testing::Values(1, 2));
 
 }  // namespace
 }  // namespace tokenspeed::test

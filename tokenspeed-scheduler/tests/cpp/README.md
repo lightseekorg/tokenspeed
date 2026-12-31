@@ -353,6 +353,8 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   `PlanGdsEviction` on hybrid caches with partial Host mirroring), write-back
   LRU eviction of a fixed Hybrid suffix across deep prefix chains
   (`RunHybridChainEvictionStep` and inclusive `CacheCoordinator::Admit`),
+  full-pool Hybrid Host L2 write-back LRU segment planning
+  (`RunHybridHostSegmentsStep` and inclusive `HostCache::AcquireHostSegments`),
   compact `ForwardBatch` construction (`BuildForwardBatchStep`), fragmented `BlockPool`
   allocation and release (`RunBlockPoolAcquireStep` and
   `RunBlockPoolReleaseStep`), and sparse `GroupAllocator` steady-state appends
@@ -379,10 +381,16 @@ directory and compares them with `test/ci_system/scheduler_perf_guard.py`:
   and write-through) and hybrid GDS admission planning with partial Host
   mirroring must stay bounded across 4x more checkpoints. Write-back LRU
   eviction of a fixed Hybrid suffix must not scale per evicted page across a
-  10x deeper chain (15K to 150K tokens). `ForwardBatch`
+  10x deeper chain (15K to 150K tokens), and full-pool Hybrid Host L2
+  write-back LRU segment planning (`HostCache::AcquireHostSegments`) must stay
+  bounded across 8x more resident Host sessions (256 to 2,048 sessions) and
+  across 4x more multi-turn aged sessions under nonzero checkpoint retention
+  with tail-first eviction (256 to 1,024 sessions). `ForwardBatch`
   construction and steady-state sparse `GroupAllocator` appends must not scale
   with 4x longer released prefixes, and fragmented `BlockPool` acquire/release
-  must stay logarithmic across 4x more parents.
+  must stay logarithmic across 4x more parents. These runs use a large glibc
+  thread cache (`glibc.malloc.tcache_count`), so that the state of malloc's free
+  lists after setup does not change the counts.
 
 - `timing` runs full-size workloads in alternating base and candidate
   processes and reports thread-CPU medians. The workloads include a full cache
@@ -410,16 +418,21 @@ python3 test/ci_system/scheduler_perf_guard.py timing \
 
 ## Check C++ include dependencies
 
-To check direct quoted includes under `csrc/`, run the following command from
+To check quoted includes under `csrc/`, run the following command from
 the repository root:
 
 ```bash
 python3 tokenspeed-scheduler/tests/check_cpp_architecture.py
 ```
 
-The pre-commit hook uses the same command. The
-`tests/cpp_architecture_baseline.json` file records existing reverse
-dependencies by source and target. Stale baseline entries fail the check so
+The pre-commit hook uses the same command. It enforces both the cross-layer
+include DAG (direct edges) and declarative file-level forbidden-include rules
+evaluated across transitive quoted includes (such as keeping `cache/tier/`
+headers off `cache_coordinator.h`/`storage_queries.h` and `cache/prefix/` off
+`gds_*` headers). The `tests/cpp_architecture_baseline.json` file records
+existing reverse layer dependencies by source and target; unregistered layers,
+forbidden-include rules, and stale allowlist entries cannot be baselined. Stale
+baseline entries fail the check so
 that removed dependencies stay removed. When you intentionally remove an
 exception, rerun the command with `--update-baseline` and verify that the diff
 only removes that exception.
@@ -457,14 +470,32 @@ following configurations on every scheduler change:
 
 All three jobs build without `NDEBUG`, so they run debug-only invariant checks.
 
-CI runs `./tokenspeed_scheduler_tests` directly across parallel GoogleTest
-shards (`GTEST_TOTAL_SHARDS` set to the worker's CPU count, respecting cgroup
-CPU quotas, with `GTEST_SHARD_INDEX=0..N-1`) instead of spawning one process per
-test through `ctest`. This avoids per-test sanitizer startup overhead while
-preserving `ASAN_OPTIONS`, `UBSAN_OPTIONS`, and `TSAN_OPTIONS`. The `asan-ubsan`
-job also inspects the per-shard JSON reports to verify that
-`FixedSlotResource.FreeSlotsArePoisonedUntilHandedOut` ran and passed rather
-than being skipped.
+CI runs the Catch2 binary in parallel shards with a common seed and randomized
+order. It compares all reported case names with the binary's test list, rejects
+duplicates, and verifies that the ASan job ran and passed
+`FixedSlotResource.FreeSlotsArePoisonedUntilHandedOut`. Parameterized cases
+retain individual names so each seed range can be filtered and sharded.
+
+```bash
+./tokenspeed_scheduler_tests --list-tests --verbosity quiet
+./tokenspeed_scheduler_tests 'ClosedLoopRandomTest/*' --rng-seed 1234
+```
+
+### Replay the scheduler model tests
+
+Run `./tokenspeed_scheduler_tests '*MatchesModel*'` to compare scheduler decisions
+against small reference models. Pass a full name from `--list-tests --verbosity quiet`
+to isolate one configuration. The traces have fixed inputs independent of
+Catch2's test order. Failures report the action history or the seed and step.
+
+- Cold prompts exercise FIFO and short-first selection, bypass protection,
+  resident precedence and per-row token budgets on the P and fused roles.
+- The pacer is checked against every five-round history of five actions,
+  including capped prefill runs and mixed rounds.
+- A linear sequence of related prompts supplies the expected device and host
+  eviction buckets after checkpoint publication, tier changes and removal.
+- A request-slot ownership ledger follows moves, releases, unbound reservations
+  and generation changes across repeated allocations.
 
 ### Reproduce ASan and UBSan locally
 
@@ -489,9 +520,8 @@ UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
 ```
 
 To mirror CI's faster sharded execution locally, run `tokenspeed_scheduler_tests`
-across `GTEST_TOTAL_SHARDS=4` (or your core count) with `GTEST_SHARD_INDEX` set
-from `0` to `GTEST_TOTAL_SHARDS - 1` under the same `ASAN_OPTIONS` and
-`UBSAN_OPTIONS`.
+with `--order rand --rng-seed 1234 --shard-count 4 --shard-index i` for each
+index from 0 to 3 under the same `ASAN_OPTIONS` and `UBSAN_OPTIONS`.
 
 ASan stops at its first report, and LeakSanitizer reports leaks at exit.
 UBSan only prints reports unless you set `halt_on_error=1`. Install the
@@ -500,7 +530,7 @@ compiler's sanitizer runtime libraries before running these commands.
 If your environment sets `LD_PRELOAD`, put the compiler's `libasan` first in
 that variable; otherwise, ASan refuses to start because its runtime does not
 come first. CTest still registers individual tests
-(`gtest_discover_tests(... DISCOVERY_MODE PRE_TEST)`) for local `ctest` use
+(`catch_discover_tests(... DISCOVERY_MODE PRE_TEST)`) for local `ctest` use
 without running a sanitized binary at build time.
 
 ### Reproduce TSan locally
@@ -544,7 +574,7 @@ this test runs and passes rather than being skipped; confirm the same locally.
 The scheduler's own targets build with `-Wall -Wextra
 -Wno-missing-field-initializers -Wnon-virtual-dtor -Woverloaded-virtual`.
 These targets include the core library, tests, benchmarks, and Python
-extension, but exclude GoogleTest and nanobind. Designated initializers that
+extension, but exclude Catch2 and nanobind. Designated initializers that
 leave members at their defaults are idiomatic in this project.
 
 `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON` adds `-Werror`. GCC continues to
@@ -636,6 +666,6 @@ python3 tokenspeed-scheduler/tests/clang_tidy/run.py \
 
 `tokenspeed-scheduler/tests/.clang-tidy` disables `clang-analyzer-*` for tests
 and benchmarks while keeping it active for production code in `csrc/` and
-`bindings/`. GoogleTest assertion macros expand into dense branch trees that
+`bindings/`. Catch2 assertion macros expand into dense branch trees that
 dominate symbolic-execution time, whereas tests already run under ASan, UBSan,
 and TSan and production headers are analyzed through `csrc/` and `bindings/`.

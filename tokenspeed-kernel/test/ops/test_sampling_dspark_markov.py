@@ -30,7 +30,9 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
     dspark_markov_softmax_inplace,
+    dspark_probs_sample_direct,
     dspark_probs_scatter_and_sample,
+    dspark_probs_scatter_filtered,
 )
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
@@ -83,11 +85,14 @@ def _setup(
     pool_rows: int = 16,
     *,
     dtype: torch.dtype = torch.bfloat16,
+    base_dtype: torch.dtype = torch.float32,
     seed: int = 17,
     record_uncut: bool = False,
 ):
     gen = torch.Generator(device="cuda").manual_seed(seed)
-    base_logits = torch.randn((rows, block, local_vocab), device="cuda", generator=gen)
+    base_logits = torch.randn(
+        (rows, block, local_vocab), dtype=base_dtype, device="cuda", generator=gen
+    )
     # Power-of-two fractions keep every BF16->FP32 dot product summation-order exact.
     embedding = (
         torch.randint(-3, 4, (vocab, rank), device="cuda", generator=gen).float() / 8.0
@@ -126,8 +131,8 @@ def _setup(
         (1, 2, 32, 48, 24, 0),
         (5, 3, 1025, 1088, 32, 0),
         (19, 4, 4100, 4128, 512, 0),
-        (5, 3, 4112, 4160, 64, 0),
-        (5, 3, 4112, 4160, 64, 1),
+        (5, 3, 8208, 8256, 64, 0),
+        (5, 3, 8208, 8256, 64, 1),
     ],
 )
 @pytest.mark.parametrize("record_uncut", [False, True])
@@ -162,7 +167,8 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
         pool_rows=pool_rows,
         record_uncut=record_uncut,
     )
-    assert ws.block_size_v == (4096 if record_uncut else 2048)
+    assert ws.block_size_v == 2048
+    assert (ws.any_filtered is not None) == record_uncut
     # Exercise an aligned partial tile and the same width on a misaligned view.
     if offset:
         backing = torch.full((rows, vocab + 2), -4.0, device="cuda")
@@ -748,3 +754,240 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
     expected[3] = 0.0
     expected[3, int(torch.argmax(logits[3]).item())] = 1.0
     torch.testing.assert_close(probs, expected, atol=2e-6, rtol=2e-6)
+
+
+def _run_bf16_inplace_block(
+    base_logits: torch.Tensor,
+    anchors: torch.Tensor,
+    emb: torch.Tensor,
+    proj: torch.Tensor,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    pools: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ws,
+    vocab: int,
+    draft_probs: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    mode: str,
+) -> bool:
+    """Run one BF16 in-place Markov block and return step-0 ``any_filtered``.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` BF16 step logits.
+        anchors: ``[rows]`` anchor tokens preceding step 0.
+        emb: Bigram embedding table.
+        proj: Bigram projection table.
+        slots: ``[rows]`` pool indices reading sampling metadata.
+        write_slots: ``[rows]`` destination pool rows in ``draft_probs``.
+        start_pos: ``[rows]`` base positions for Philox sampling.
+        pools: Tuple ``(t_pool, k_pool, p_pool, s_pool)``.
+        ws: Direct-recording ``DsparkMarkovSampleWorkspace``.
+        vocab: Active vocabulary width.
+        draft_probs: ``[pool_rows, block, vocab]`` destination table.
+        out: ``[rows, block]`` int32 sampled token destination.
+        mode: Dispatch mode: ``"direct"``, ``"split"``, or ``"combined"``.
+
+    Returns:
+        Boolean value of ``ws.any_filtered`` observed after step 0.
+    """
+    t_pool, k_pool, p_pool, s_pool = pools
+    rows, block, _ = base_logits.shape
+    any_filtered = False
+    for step in range(block):
+        probs = dspark_markov_softmax_inplace(
+            base_logits,
+            step,
+            anchors,
+            emb,
+            proj,
+            slots,
+            t_pool,
+            k_pool,
+            p_pool,
+            s_pool,
+            ws,
+            vocab,
+            prepare_step_inputs=(step == 0),
+            write_slots=write_slots,
+            draft_probs=draft_probs,
+        )
+        if step == 0:
+            assert ws.any_filtered is not None
+            any_filtered = bool(ws.any_filtered.item())
+        if mode == "combined":
+            dspark_probs_scatter_and_sample(
+                probs,
+                write_slots,
+                draft_probs,
+                step,
+                ws.seeds[:rows],
+                start_pos,
+                1 + (step + 1) * DRAFT_POS_HASH_MUL,
+                RNG_TAG_DRAFT,
+                emb,
+                out,
+                ws,
+                vocab,
+                gather_next_embed=(step + 1 < block),
+            )
+        else:
+            if mode == "split":
+                dspark_probs_scatter_filtered(
+                    probs, write_slots, draft_probs, step, ws, vocab
+                )
+            dspark_probs_sample_direct(
+                write_slots,
+                draft_probs,
+                step,
+                ws.seeds[:rows],
+                start_pos,
+                1 + (step + 1) * DRAFT_POS_HASH_MUL,
+                RNG_TAG_DRAFT,
+                emb,
+                out,
+                ws,
+                vocab,
+                gather_next_embed=(step + 1 < block),
+            )
+    return any_filtered
+
+
+def test_dspark_markov_bf16_inplace_any_filtered_and_no_recompile():
+    """Verify BF16 in-place bias add, any_filtered flag, split ops, and JIT."""
+    rows, block, vocab, local_vocab, rank, pool_rows = 18, 4, 8208, 8256, 64, 24
+    base_logits, emb, proj, t_pool, k_pool, p_pool, s_pool, ws = _setup(
+        rows,
+        block,
+        vocab,
+        local_vocab,
+        rank,
+        pool_rows=pool_rows,
+        base_dtype=torch.bfloat16,
+        seed=131,
+        record_uncut=True,
+    )
+    assert ws.block_size_v == 2048
+    assert ws.any_filtered is not None
+    pools = (t_pool, k_pool, p_pool, s_pool)
+    slots = torch.arange(rows, device="cuda") % pool_rows
+    write_slots = (slots + 5) % pool_rows
+    t_pool[slots] = 0.8
+    k_pool[slots[0]] = 1
+    start_pos = torch.arange(rows, device="cuda", dtype=torch.int64) * 13 + 7
+    anchors = torch.arange(rows, device="cuda", dtype=torch.int32) * 3 % vocab
+    draft_probs = torch.full(
+        (pool_rows, block, vocab), -2.0, device="cuda", dtype=torch.float32
+    )
+    out = torch.empty((rows, block), device="cuda", dtype=torch.int32)
+    base_before = base_logits.clone()
+    uses_bf16_badd = current_platform().is_nvidia and has_cublaslt_gemm_nt()
+
+    with recorded_triton_launches() as launched:
+        any_filtered = _run_bf16_inplace_block(
+            base_logits,
+            anchors,
+            emb,
+            proj,
+            slots,
+            write_slots,
+            start_pos,
+            pools,
+            ws,
+            vocab,
+            draft_probs,
+            out,
+            mode="direct",
+        )
+    assert not any_filtered
+    if uses_bf16_badd:
+        assert "_dspark_markov_stage1_readonly_kernel" in launched
+
+    prev = anchors.clone()
+    for step in range(block):
+        bias = emb[prev.long()].float() @ proj[:vocab].float().T
+        logits = base_before[:, step, :vocab].float() + bias
+        if uses_bf16_badd:
+            logits = logits.to(torch.bfloat16).float()
+        expected = torch.softmax(logits / 0.8, dim=-1, dtype=torch.float32)
+        best0 = int(torch.argmax(logits[0]).item())
+        expected[0] = 0.0
+        expected[0, best0] = 1.0
+        torch.testing.assert_close(
+            draft_probs[write_slots, step], expected, atol=2e-6, rtol=2e-6
+        )
+        prev = out[:, step]
+
+    # Mark one row filtered and verify any_filtered flips True and split
+    # scatter + direct sample match the combined scatter_and_sample op.
+    k_pool[slots[2]] = 32
+    split_probs = torch.full_like(draft_probs, -3.0)
+    combined_probs = torch.full_like(draft_probs, -3.0)
+    split_out = torch.empty_like(out)
+    combined_out = torch.empty_like(out)
+    assert _run_bf16_inplace_block(
+        base_before.clone(),
+        anchors,
+        emb,
+        proj,
+        slots,
+        write_slots,
+        start_pos,
+        pools,
+        ws,
+        vocab,
+        split_probs,
+        split_out,
+        mode="split",
+    )
+    _run_bf16_inplace_block(
+        base_before.clone(),
+        anchors,
+        emb,
+        proj,
+        slots,
+        write_slots,
+        start_pos,
+        pools,
+        ws,
+        vocab,
+        combined_probs,
+        combined_out,
+        mode="combined",
+    )
+    torch.testing.assert_close(split_probs, combined_probs, atol=0, rtol=0)
+    assert torch.equal(split_out, combined_out)
+
+    kernels = (
+        dspark_markov_mod._dspark_markov_init_kernel,
+        dspark_markov_mod._dspark_markov_stage1_kernel,
+        dspark_markov_mod._dspark_markov_stage1_vector_kernel,
+        dspark_markov_mod._dspark_markov_stage1_readonly_kernel,
+        dspark_markov_mod._dspark_markov_stage1_triton_dot_kernel,
+        dspark_markov_mod._dspark_markov_stage2_norm_kernel,
+        dspark_markov_mod._dspark_scatter_and_mass_kernel,
+        dspark_markov_mod._dspark_scatter_filtered_kernel,
+        dspark_markov_mod._dspark_select_and_embed_kernel,
+    )
+    with assert_no_triton_compile(*kernels):
+        for r in (1, 3, 7, 16, 17):
+            strided = torch.cat(
+                [base_before[:r], torch.zeros_like(base_before[:r])], dim=-1
+            )[:, :, :local_vocab]
+            strided_out = torch.empty((r, block), device="cuda", dtype=torch.int32)
+            _run_bf16_inplace_block(
+                strided,
+                anchors[:r],
+                emb,
+                proj,
+                slots[:r],
+                write_slots[:r],
+                start_pos[:r],
+                pools,
+                ws,
+                vocab,
+                split_probs,
+                strided_out,
+                mode="split",
+            )

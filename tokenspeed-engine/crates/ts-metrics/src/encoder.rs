@@ -54,6 +54,7 @@ pub struct EncoderMetrics {
     images: Metric,
     cache_lookups: Metric,
     cache_hits: Metric,
+    l3_hits: Metric,
 }
 impl EncoderMetrics {
     /// Create logical encode metrics using the standard engine labels.
@@ -151,6 +152,10 @@ impl EncoderMetrics {
                 "tokenspeed:encoder_cache_lookups",
                 "Whole-item embedding cache lookups.",
             ),
+            l3_hits: counter(
+                "tokenspeed:encoder_l3_hits",
+                "Items dispatched after every encode rank restored the embedding from L3.",
+            ),
             cache_hits: counter(
                 "tokenspeed:encoder_cache_hits",
                 "Whole-item embedding cache hits.",
@@ -182,6 +187,10 @@ impl EncoderMetrics {
     /// Record one duplicate room call, separately from item success or failure.
     pub fn duplicate(&self) {
         self.duplicates.inc(&self.labels(), 1.0);
+    }
+    /// Record a dispatch that used shared embedding storage.
+    pub fn l3_hit(&self) {
+        self.l3_hits.inc(&self.labels(), 1.0);
     }
     /// Record a whole-item embedding cache lookup and, when `hit` is true, a hit.
     pub fn cache_lookup(&self, hit: bool) {

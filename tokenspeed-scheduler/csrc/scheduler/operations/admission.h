@@ -20,8 +20,8 @@
 
 #pragma once
 
-// Admission helpers the scheduler and its lone-request recovery
-// (LoneRequestRecovery) share.
+// Admission helpers shared across the scheduler's forward path,
+// retraction/restore path, and lone-request recovery (LoneRequestRecovery).
 
 #include <memory>
 #include <optional>
@@ -30,6 +30,8 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
 #include "scheduler/execution_plan.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
@@ -57,5 +59,39 @@ bool OthersHoldPages(std::span<const std::unique_ptr<Request>> requests, const R
 
 // Whether a PD transfer is out against the request's pages on this role.
 bool PdTransferInFlight(Role role, const Request& request);
+
+// Temporarily unpins peer residents' Device-cached optional input-checkpoint
+// holds for one retry admission. On destruction, every resident whose Device
+// blocks all survived in the Device index gets its hold restored; any resident
+// whose hold actually funded an eviction loses its optional hold cleanly. Every
+// Device block of a retained hold is indexed (a pinned block cannot leave the
+// index), so a failed admission drops zero peer holds and runs at most one
+// retry planner pass.
+class ScopedPeerRetainedInputRelease {
+public:
+    ScopedPeerRetainedInputRelease(const CacheCoordinator& coordinator,
+                                   std::span<const std::unique_ptr<Request>> requests, const Request* exclude);
+    ScopedPeerRetainedInputRelease(const ScopedPeerRetainedInputRelease&) = delete;
+    ScopedPeerRetainedInputRelease& operator=(const ScopedPeerRetainedInputRelease&) = delete;
+    ScopedPeerRetainedInputRelease(ScopedPeerRetainedInputRelease&&) = delete;
+    ScopedPeerRetainedInputRelease& operator=(ScopedPeerRetainedInputRelease&&) = delete;
+
+    ~ScopedPeerRetainedInputRelease() noexcept;
+
+    bool AnyReleased() const noexcept { return any_released_; }
+
+private:
+    struct Entry {
+        Request* request{nullptr};
+        std::vector<CacheKey> device_keys;
+        // Holds Host-tier refs while unpinned and receives reacquired Device
+        // refs on destruction using storage reserved in construction.
+        std::vector<CacheBlockRef> blocks;
+    };
+
+    const CacheCoordinator& coordinator_;
+    std::vector<Entry> entries_;
+    bool any_released_{false};
+};
 
 }  // namespace tokenspeed
