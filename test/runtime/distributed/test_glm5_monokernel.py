@@ -768,22 +768,35 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     torch.cuda.synchronize(device)
 
 
-def _worker(rank: int, path: str, world: int, tokens_per_request: int) -> None:
+def _check_dummy_load(
+    path: str, rank: int, world: int, tokens_per_request: int, device
+) -> None:
+    from tokenspeed.runtime.configs.device_config import DeviceConfig
+    from tokenspeed.runtime.configs.load_config import LoadConfig
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.model_loader import get_model
+
+    args, _ = _start_rank(path, rank, world, tokens_per_request, 1, device)
+    model = get_model(
+        model_config=load_model_config(args, path, draft_of=None),
+        load_config=LoadConfig(load_format="dummy"),
+        device_config=DeviceConfig("cuda"),
+    )
+    parts = {part.sample.part for part in model.monokernel.launches()}
+    assert parts == {"attention"}
+
+
+def _worker(rank: int, path: str, world: int, tokens_per_request: int, check) -> None:
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
     try:
-        _check(path, rank, world, tokens_per_request, device)
+        check(path, rank, world, tokens_per_request, device)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
 
 
-@pytest.mark.skipif(torch.version.hip is None, reason="the launches run on gfx950")
-@pytest.mark.parametrize("tokens_per_request", sorted(STEPS))
-@pytest.mark.parametrize("world", (8, 4))
-def test_steps_with_launches_match_the_regular_steps(
-    tmp_path, world, tokens_per_request
-):
+def _spawn(tmp_path, world: int, tokens_per_request: int, check) -> None:
     from tokenspeed_kernel.platform import current_platform
 
     if not current_platform().is_cdna4:
@@ -795,7 +808,23 @@ def test_steps_with_launches_match_the_regular_steps(
     with memory_saver.configure_subprocess():
         mp.spawn(
             _worker,
-            args=(str(tmp_path), world, tokens_per_request),
+            args=(str(tmp_path), world, tokens_per_request, check),
             nprocs=world,
             join=True,
         )
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="the launches run on gfx950")
+@pytest.mark.parametrize("tokens_per_request", sorted(STEPS))
+@pytest.mark.parametrize("world", (8, 4))
+def test_steps_with_launches_match_the_regular_steps(
+    tmp_path, world, tokens_per_request
+):
+    _spawn(tmp_path, world, tokens_per_request, _check)
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="the launches run on gfx950")
+def test_dummy_weights_pack(tmp_path):
+    """``--load-format dummy`` skips ``load_weights``, but packs the launches as
+    a checkpoint does."""
+    _spawn(tmp_path, 4, 6, _check_dummy_load)

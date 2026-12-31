@@ -3398,8 +3398,13 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
                 )
 
         loaded |= super().load_weights(base_weights())
-        self._pad_fused_qkv_a_proj_for_fp8_blockscale()
         return loaded
+
+    def post_load_weights(self) -> None:
+        """Pad the fused QKV-A projections and derive the absorbed MLA weights.
+        Dummy weights come here without :meth:`load_weights`."""
+        self._pad_fused_qkv_a_proj_for_fp8_blockscale()
+        super().post_load_weights()
 
     def post_quant_warmup(self) -> None:
         """Pack the decode launches (``--decode-monokernel``) once the loaded
