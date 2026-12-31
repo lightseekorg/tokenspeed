@@ -33,89 +33,28 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
-BUILTIN_SAMPLING_BACKENDS = frozenset(
-    {
-        "greedy",
-        "flashinfer",
-        "flashinfer_full",
-        "triton",
-        "triton_full",
-        "sonic",
-        "ascend_full",
-    }
-)
+DEFAULT_SAMPLING_BACKEND = "deepinfer"
+BUILTIN_SAMPLING_BACKENDS = frozenset({"deepinfer", "greedy", "sonic", "triton"})
 _BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
     name: ImportRef(f"tokenspeed.runtime.sampling.backends.{name}", cls)
     for name, cls in (
+        ("deepinfer", "DeepInferSamplingBackend"),
         ("greedy", "GreedySamplingBackend"),
-        ("flashinfer", "FlashInferSamplingBackend"),
-        ("flashinfer_full", "FlashInferFullSamplingBackend"),
         ("triton", "TritonSamplingBackend"),
-        ("triton_full", "TritonFullSamplingBackend"),
     )
 }
 if current_platform().is_nvidia:
     _BACKEND_REGISTRY["sonic"] = ImportRef(
         "tokenspeed.runtime.sampling.backends.sonic", "SonicSamplingBackend"
     )
-if current_platform().is_npu:
-    _BACKEND_REGISTRY["ascend_full"] = ImportRef(
-        "tokenspeed.runtime.sampling.backends.ascend_full", "AscendFullSamplingBackend"
-    )
 
 
 def _resolve_backend_name(name: str | None) -> str:
-    if name is not None:
-        return name
-    if current_platform().is_nvidia:
-        return "flashinfer"
-    if current_platform().is_npu:
-        return "ascend_full"
-    return "greedy"
+    return DEFAULT_SAMPLING_BACKEND if name is None else name
 
 
 def _is_sampling_backend_available(backend_name: str) -> bool:
-    """Check if a sampling backend is available."""
-    platform = current_platform()
-
-    if backend_name == "greedy":
-        return True
-    if backend_name == "flashinfer":
-        if not platform.is_nvidia:
-            return False
-        try:
-            from tokenspeed.runtime.sampling.backends import flashinfer  # noqa: F401
-
-            return True
-        except ImportError:
-            return False
-    if backend_name == "flashinfer_full":
-        if not platform.is_nvidia:
-            return False
-        try:
-            from tokenspeed.runtime.sampling.backends import (  # noqa: F401
-                flashinfer_full,
-            )
-
-            return True
-        except ImportError:
-            return False
-    if backend_name == "triton":
-        return True
-    if backend_name == "triton_full":
-        return True
-    if backend_name == "sonic":
-        return platform.is_nvidia
-    if backend_name == "ascend_full":
-        if not platform.is_npu:
-            return False
-        try:
-            from tokenspeed.runtime.sampling.backends import ascend_full  # noqa: F401
-
-            return True
-        except ImportError:
-            return False
-    return False
+    return backend_name in _BACKEND_REGISTRY
 
 
 def validate_sampling_backend_name(name: str | None) -> None:
@@ -159,6 +98,7 @@ def create_sampling_backend(
     server_args: ServerArgs,
     *,
     hf_config: PretrainedConfig,
+    eos_token_ids: set[int] | None = None,
     max_bs: int,
     max_draft_tokens_per_req: int,
     device: str,
@@ -175,6 +115,7 @@ def create_sampling_backend(
         SamplingBackendConfig.from_server_args(
             server_args,
             hf_config=hf_config,
+            eos_token_ids=eos_token_ids,
             max_bs=max_bs,
             max_draft_tokens_per_req=max_draft_tokens_per_req,
             device=device,

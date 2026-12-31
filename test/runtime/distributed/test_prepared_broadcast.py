@@ -75,8 +75,8 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         padded_sampling_rows,
         verify_outputs_words,
     )
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
+    from tokenspeed.runtime.sampling.backends.deepinfer import (
+        DeepInferSamplingBackend,
     )
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
     from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -146,7 +146,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         # The samplers' verify outputs: every rank ends with the first rank's pack.
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=MAX_BS,
             max_draft_tokens_per_req=MAX_N,
@@ -157,9 +157,9 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
             enable_packed_verify=False,
         )
         greedy = GreedySamplingBackend(config)
-        flashinfer = FlashInferSamplingBackend(config)
-        assert flashinfer._output_pack_buf.numel() * 4 == pack_bytes
-        for sampler in (greedy, flashinfer):
+        deepinfer = DeepInferSamplingBackend(config)
+        assert deepinfer._output_pack_buf.numel() * 4 == pack_bytes
+        for sampler in (greedy, deepinfer):
             pack = sampler._output_pack_buf
             expected = _bits(pack.numel(), 70, device)
             pack.copy_(expected if rank == 0 else ~expected)

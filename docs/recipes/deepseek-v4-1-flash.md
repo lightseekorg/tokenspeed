@@ -111,8 +111,7 @@ sessions with 50,000-token first turns, at 1 to 16 concurrent requests.
 
 The command samples greedily, so requests' `temperature`, `top_p`, and `top_k`
 are ignored. To sample with them, turn on **Sampling parameters**, which
-passes `--sampling-backend flashinfer` and is 2% to 8% slower at one or two
-requests.
+passes `--sampling-backend sonic`. Recheck performance for the selected sampler.
 
 ## Serve agentic traffic on MI355X
 
@@ -203,10 +202,11 @@ versions and block widths on both roles. The first block travels with its
 [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
 so Decode can verify it on its first step.
 
-Fixed-width sampling supports attention TP greater than one with
-`--sampling-backend` set to `flashinfer`, `flashinfer_full`, or `sonic`.
-[Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
-requires `flashinfer`.
+Select `--sampling-backend sonic` explicitly for sampled DSpark on NVIDIA,
+or `--sampling-backend greedy` for argmax. The default DeepInfer sampler and
+Triton are unsupported by native V4.1 DSpark. Fixed-width Sonic supports
+attention TP greater than one; adaptive Sonic requires attention TP1.
+Experimental block verification is unsupported for this drafter.
 
 ## Adaptive DSpark verification
 
@@ -269,14 +269,14 @@ Before enabling adaptive verification, configure the deployment as follows:
    For sampled verification, add:
 
    ```bash
-   --speculative-algorithm DSPARK --sampling-backend flashinfer \
+   --speculative-algorithm DSPARK --sampling-backend sonic \
    --enable-dsv41-adaptive-dspark \
    --sampling-stream per-request --disable-prefill-graph \
    --dsv41-dspark-min-batch-size 4
    ```
 
    In a prefill/decode (PD) deployment, add the sampled options to the decode
-   worker only. The prefill worker retains its existing configuration.
+   worker only; keep the same explicit Sonic backend on the prefill worker.
 
 2. Start the server and wait for CUDA graph capture and startup profiling to
    finish. No calibration dataset is required. Extra graph captures and
@@ -308,31 +308,17 @@ the costs.
 
 #### Sampled verification behavior
 
-With adaptive FlashInfer, the draft applies the request's temperature, top-k,
-and top-p filters and records its proposal distributions in `RuntimeStates`.
-After a PD handoff, Decode uses these distributions to verify the transferred
-block on its first step. If the request needs more tokens and the distributions
-are missing, Decode aborts the request. Retraction carries the recorded
-distributions with the existing slot state.
-
-Both full-width and packed execution use the same verifier. It accepts a
-proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
-`max(p - q, 0)`, and samples the final bonus from `p`. A zero residual mass
-fails closed to the lowest-index target argmax. Probability preparation uses the existing
-FlashInfer temperature and sequential top-k/top-p renormalization. The CuTe
-kernels consume packed probability rows without expanding them to the original
-fixed-width target tensor.
-
-Random draws use request seeds, positions, and separate Philox namespaces for
-draft, acceptance, rejection, and bonus. They don't consume the legacy
-per-round coin buffers. The stream is stable under batch reordering, but isn't
-bitwise identical to DeepInfer's TileLang RNG or the native FlashInfer stream.
-For the counter definition and floating-point sampling contract, see the
-[packed probability sampling documentation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/README.md).
+Adaptive Sonic uses its ordinary chain rejection sampler over the packed
+target rows and recorded proposal distributions. It accepts a proposal with
+probability `min(1, p(token)/q(token))`, samples from `max(p - q, 0)` after a
+rejection, and draws the final bonus from `p`. Unfiltered requests use full
+vocabulary probabilities; filtered requests keep Sonic's top-128 candidate
+contract. After PD handoff or retraction, Decode consumes the restored proposal
+law at the request slot.
 
 #### Grammar masks and output logprobs
 
-All three adaptive verifiers (greedy, Sonic chain, and sampled FlashInfer)
+Both adaptive verifiers (greedy and Sonic chain)
 support `--grammar-backend xgrammar` and `--enable-output-logprobs`, including
 attention DP with DP-local CUDA graphs. The grammar mask is applied before
 target argmax or probability filtering; ordinary prefill sampling applies the
@@ -367,12 +353,7 @@ local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
 Fixed-width greedy and Sonic verification can use this flag independently.
-Fixed-width FlashInfer supports DP-local graphs with
-`--speculative-rejection-sample-method block` or benchmark-only
-`--synthetic-acceptance-length`. For the block verification rule and its
-costs, see [Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
-Adaptive FlashInfer uses the existing requirements above, including
-recorded proposals and the per-request sampling stream. With adaptive DSpark
+Adaptive Sonic uses the requirements above. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
 on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`
 pinned ring transfer and replay the captured `verify_layout` graph against live
@@ -563,7 +544,7 @@ each vocabulary shard keeps that precision through masking. The following
 settings are specific to Ascend 950:
 
 - **DSpark**: For three proposals per request, use
-  `--speculative-algorithm DSPARK --speculative-num-steps 3
+  `--sampling-backend greedy --speculative-algorithm DSPARK --speculative-num-steps 3
   --speculative-num-draft-tokens 4`. Without the widths, the trained
   checkpoint block is the default.
 - **Decode attention**: With the

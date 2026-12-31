@@ -132,6 +132,9 @@ class RuntimeStates:
         self.local_draft_mass: (
             Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
         ) = None
+        self.validate_remote_draft: Callable[[list[int], np.ndarray], bool] | None = (
+            None
+        )
         self.draft_probs_sentinel: float = 0.0
         # Token id of draft_probs column 0: this rank's shard start when it holds its columns only.
         self.draft_probs_vocab_start: int = 0
@@ -862,21 +865,25 @@ class RuntimeStates:
                 width - 1, self.vocab_size
             )
             if self.point_proposals:
-                # A stochastic proposal cannot be consumed by exact match.
-                # Leave an invalid landing unpublished for per-request isolation.
-                if any(
-                    not 0 <= token < self.vocab_size
-                    or row[token] != 1.0
-                    or np.count_nonzero(row) != 1
+                valid = all(
+                    0 <= token < self.vocab_size
+                    and row[token] == 1.0
+                    and np.count_nonzero(row) == 1
                     for row, token in zip(rows, candidate_ids[1:], strict=True)
-                ):
-                    # N-gram preparation reads the window before the invalid
-                    # request is isolated. Never expose the previous occupant.
-                    self.future_input_map[req_pool_idx].zero_()
-                    self.draft_sample_ids[req_pool_idx].fill_(-2)
-                    self.spec_candidates_ready[req_pool_idx].fill_(False)
-                    return
+                )
             else:
+                valid = (
+                    self.validate_remote_draft is None
+                    or self.validate_remote_draft(candidate_ids, rows)
+                )
+            if not valid:
+                # Leave a failed landing unpublished. -2 distinguishes it
+                # from a fresh context-only slot, and n-gram reads see safe IDs.
+                self.future_input_map[req_pool_idx].zero_()
+                self.draft_sample_ids[req_pool_idx].fill_(-2)
+                self.spec_candidates_ready[req_pool_idx].fill_(False)
+                return
+            if not self.point_proposals:
                 start = self.draft_probs_vocab_start
                 columns = (
                     self.vocab_size

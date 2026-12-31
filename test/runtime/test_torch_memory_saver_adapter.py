@@ -1704,13 +1704,9 @@ def _check_eplb_storage_on_cuda():
 
 def _check_prefill_count_weights_on_cuda():
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
-    )
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
-    from tokenspeed.runtime.sampling.backends.triton_full import (
-        TritonFullSamplingBackend,
-    )
+    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
@@ -1726,8 +1722,8 @@ def _check_prefill_count_weights_on_cuda():
     )
     params = [SamplingParams(seed=3), SamplingParams(seed=4)]
     for backend_type in (
-        FlashInferFullSamplingBackend,
-        TritonFullSamplingBackend,
+        DeepInferSamplingBackend,
+        TritonSamplingBackend,
         SonicSamplingBackend,
     ):
         with saver.named_region("runtime_states"):
@@ -4004,46 +4000,6 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     )
 
 
-def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
-    """Check flashinfer block verification + DSpark workspace release/resume."""
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
-    global_server_args_dict.update(speculative_rejection_sample_method="block")
-    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    states, sampler, ws = _bind_sampled_dspark_drafter(
-        saver,
-        FlashInferSamplingBackend,
-        sampling_stream="per-request",
-        prefill_only=prefill_only,
-    )
-    vocab = states.draft_probs.shape[-1]
-    pools = sampler.speculative_sampling_pools()
-    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
-    pools.top_k[2] = 64
-    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
-    for tensor in ws.kernel_ws.draw_stats or ():
-        tensor.fill_(5)
-    _assert_weights_release_keeps(
-        saver,
-        [
-            states.draft_probs,
-            pools.temperature,
-            pools.top_k,
-            pools.top_p,
-            pools.seed,
-            ws.kernel_ws.markov_embed,
-            ws.kernel_ws.probs,
-            ws.kernel_ws.partial_max,
-            *(ws.kernel_ws.draw_stats or ()),
-            ws.kernel_ws.top_ks,
-            ws.topk_topp_ws,
-        ],
-    )
-
-
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
@@ -4052,7 +4008,6 @@ def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: boo
     "check",
     [
         "_check_sonic_dspark_sampled_drafting_on_cuda",
-        "_check_flashinfer_block_dspark_sampled_drafting_on_cuda",
     ],
 )
 @pytest.mark.parametrize("prefill_only", [False, True])
@@ -4063,7 +4018,7 @@ def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_b
     """A fixed-width verifier's bound DSpark workspace survives weight sleep.
 
     Each check runs in a memory-saver subprocess: Sonic token-wise and
-    flashinfer block verification bind the drafter, then three release/resume
+    the drafter, then three release/resume
     cycles leave zero ordinary allocator bytes and keep addresses and data.
     """
     memory_saver = pytest.importorskip("torch_memory_saver")
@@ -4742,21 +4697,19 @@ def test_kimi_throwaway_prefill_survives_sleep_and_growth(check):
 
 
 @torch.inference_mode()
-def _check_flashinfer_deferred_verify_on_cuda() -> None:
+def _check_deepinfer_deferred_verify_on_cuda() -> None:
     """Verify captured deferred verify leaves zero ordinary bytes on sleep."""
-    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
     from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
+    from tokenspeed.runtime.sampling.backends.deepinfer import (
+        DeepInferSamplingBackend,
     )
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    assert fused_topk_topp_available
     global_server_args_dict.update(
         numerics="auto",
         enable_memory_saver=True,
@@ -4767,7 +4720,7 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
     vocab, rows, width, pool = 65536, 2, 3, 6
     try:
         with saver.named_region("runtime_states"):
-            backend = FlashInferSamplingBackend(
+            backend = DeepInferSamplingBackend(
                 SamplingBackendConfig(
                     synthetic_acceptance_length=None,
                     sampling_stream="per-request",
@@ -4818,7 +4771,6 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
                 tree=None,
             )
 
-        assert backend._uses_fused_filter(logits)
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
@@ -4868,10 +4820,6 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_flashinfer_deferred_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
+def test_deepinfer_deferred_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
     """Captured deferred verify leaves zero ordinary CUDA bytes on sleep."""
-    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
-
-    if not fused_topk_topp_available:
-        pytest.skip("requires fused Top-K/Top-P CUDA extension")
-    _run_with_cuda_memory_saver(_check_flashinfer_deferred_verify_on_cuda, timeout=90)
+    _run_with_cuda_memory_saver(_check_deepinfer_deferred_verify_on_cuda, timeout=90)

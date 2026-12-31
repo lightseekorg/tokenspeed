@@ -1,5 +1,63 @@
 # Sampling kernels
 
+## DeepInfer discrete sampling
+
+`plan_deepinfer(device, vocab, width)` in `sampling.deepinfer` selects the
+`sampling/deepinfer_sample` operator. NVIDIA SM90 and Blackwell use
+`cute_dsl_deepinfer_sample`; Ascend and AMD use `triton_deepinfer_sample`.
+The portable implementation shares its math, Philox, integer draws and interval
+pairing across Ascend and AMD. It does not invoke another sampling backend.
+CuTe code is loaded only after selection. Triton is loaded through `_triton.py`.
+The algorithms derive from DeepInfer revision
+`cdd32f0ce5827ccdb817745d961d27c5353ec61e`; the upstream notice and Apache 2.0
+license live under `thirdparty/deepinfer`.
+
+The kernel takes contiguous FP32 `[rows, vocab]` logits, FP32 temperatures and
+TopP, int32 TopK, and int64 seeds and logical positions. All vectors have `rows`
+entries on the same device. Optional FP32 `max_gaps` supplies Min-P logit-gap
+bounds; omission disables Min-P. `draft_probs`, `draft_ids` and `verify` must be
+supplied together or all absent: FP32 `[rows, vocab]`, int32 `[rows]`, and bool
+`[rows]`. The required `eos_token_id` is in `[0, vocab)`. Outputs are int32 token
+IDs, FP32 probabilities and optional bool verification acceptance.
+
+Inputs must exclude NaN and positive infinity. Temperatures are finite and
+nonnegative; zero is greedy. TopK outside `(0, vocab)` disables TopK. Stable
+logit order prefers the lowest token ID. TopP uses full-softmax integer mass
+before TopK and Min-P intersect the retained prefix. Log-domain normalization,
+explicit FP32 FMA, the fixed reduction order, and exponential coefficients
+preserve the translated arithmetic. AMD uses native FMA and disables implicit
+FP32 fusion. Ascend retains its compensated vector FMA.
+
+Each emitted probability has integer weight
+`min(floor(probability * 2**31), 2**31 - 1)`. Philox draws by rejection modulo
+actual mass. Draft verification pairs intervals in the same integer prefix
+tree. Draft rows must be finite and nonnegative, and their selected candidate
+must be in range with positive quantized weight. Quantized row totals must be
+at most 3,000,000,000 so signed int64 pairing products fit. Callers validate
+externally supplied draft rows before staging them; kernels do not scan host
+payloads. Inactive verification rows do not read their draft candidate.
+An all-negative-infinity target row emits EOS, one-hot probabilities and false
+acceptance. Zero-mass draft rows yield an invalid token and false acceptance
+for caller isolation.
+
+Vocabulary and verification mode are static; row count, seeds, positions, EOS
+and filter values are runtime inputs. CuTe compiles ordinary and, when
+`width > 1`, draft-aware variants during plan construction. Construct the plan
+inside the CPU-backed `runtime_states` memory-saver region: the plan owns the
+768-byte immutable exponential table and no process-global device cache holds
+it. All invocation scratch is temporary. Ascend limits a call to 65535 rows.
+CuTe vector loads require 16-byte aligned logits and draft rows when vocabulary
+is a multiple of 8192. Global row and vocabulary offsets are widened before
+multiplication, including the padded leaves of the integer tree.
+
+`test/ops/test_sampling_deepinfer.py` checks filtered probabilities, fixed
+upstream bit patterns and mixed verification. The `flat`, `grouped` and `math`
+files beside it exercise both portable devices, graph replay, padded reads,
+large offsets, runtime EOS and the complete fractional exponential grid.
+`test/nvidia/ops/test_sampling_deepinfer_cute_dsl.py` checks CUDA alignment and
+large row offsets. Target-device validation is required for each toolchain;
+CPU collection or syntax checks do not establish numerical equivalence.
+
 ## Packed grammar masks on Ascend
 
 The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation

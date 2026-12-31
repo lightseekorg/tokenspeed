@@ -38,7 +38,6 @@ from ci_system.ci_register import register_cuda_ci
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
-from tokenspeed.runtime.sampling.backends.triton_full import TritonFullSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
@@ -190,9 +189,7 @@ def test_chain_with_recorded_draft_probs_emits_the_target_distribution(route):
     assert abs(accepted / total - want) < 4 * (want * (1 - want) / total) ** 0.5
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [TritonSamplingBackend, TritonFullSamplingBackend]
-)
+@pytest.mark.parametrize("backend_cls", [TritonSamplingBackend])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_filtered_chains_accept_when_target_mass_exceeds_proposal(backend_cls, mixed):
     # Top-p keeps tokens 0 and 1. Both remain in support with min-p.
@@ -200,9 +197,6 @@ def test_filtered_chains_accept_when_target_mass_exceeds_proposal(backend_cls, m
     if mixed:
         for row in params[1::2]:
             row.update(top_k=1)
-    if backend_cls is TritonFullSamplingBackend:
-        for row in params:
-            row.update(min_p=0.2, frequency_penalty=0.1)
     backend = _backend(2, params, "filtered", tree=False, backend_cls=backend_cls)
     logits = torch.full((BS, 2, VOCAB), -torch.inf, device="cuda")
     logits[:, 0, :3] = torch.tensor([0.55, 0.35, 0.10], device="cuda").log()

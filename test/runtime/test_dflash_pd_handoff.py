@@ -31,9 +31,6 @@ from tokenspeed.runtime.engine.result_buffers import (
     unpack_draft_probs,
 )
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
-from tokenspeed.runtime.execution.drafter.speculative_sampling import (
-    DraftProposalSampler,
-)
 from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.execution.types import ModelExecutionResult
@@ -41,10 +38,7 @@ from tokenspeed.runtime.layers.logits_processor import LogitsProcessor
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-from tokenspeed.runtime.sampling.backends.flashinfer import FlashInferSamplingBackend
-from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-    FlashInferFullSamplingBackend,
-)
+from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -53,14 +47,11 @@ from tokenspeed.runtime.utils.server_args import ServerArgs
 register_cuda_ci(est_time=45, suite="runtime-1gpu")
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [FlashInferSamplingBackend, FlashInferFullSamplingBackend]
-)
 @pytest.mark.parametrize("graph", [False, True])
 @torch.inference_mode()
-def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls, graph):
+def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(graph):
     if not torch.cuda.is_available() or torch.version.hip is not None:
-        pytest.skip("requires FlashInfer on CUDA")
+        pytest.skip("requires DeepInfer on CUDA")
     from test.runtime.test_deepseek_v41_inputs import _op, _state
 
     vocab = 2048
@@ -71,10 +62,10 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls,
     slots.copy_(torch.tensor([2, 1], device="cuda"))
     records = {rid: _state([1, 2], [5]) for rid in ("reuse", "healthy")}
     op = _op(records, list(records), [2, 1], [2, 2], [], [], [5, 5])
-    backend = backend_cls(
+    backend = DeepInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
             max_bs=3,
@@ -88,15 +79,12 @@ def test_slot_reuse_changes_the_residual_and_isolates_missing_draws(backend_cls,
     for sp in params:
         sp.normalize(None)
     backend.prepare_step([5, 6], [2, 1], params, num_tokens_per_req=2)
-    backend._coins_buf.fill_(0.75)
-    backend._final_coins_buf.fill_(0.25)
-    # p=(0.2, 0.4, 0.4). q(0) stays 0.55. The excess on either
-    # side of p is strict so a rounding difference cannot change support.
+    # The proposed ID has zero target mass. Only one residual edge survives.
     logits = torch.full((4, vocab), -torch.inf, device="cuda")
-    logits[:, :3] = torch.tensor([0.2, 0.4, 0.4], device="cuda").log()
+    logits[:, :3] = torch.tensor([0.0, 0.5, 0.5], device="cuda").log()
     q = torch.zeros(2, vocab)
-    q[:, 0] = 0.55
-    q[0, 1] = q[1, 2] = 0.45
+    q[:, 0] = 0.5
+    q[0, 1] = q[1, 2] = 0.5
     frames = [row.numpy().tobytes() for row in q]
 
     def load(row):
@@ -201,14 +189,11 @@ def handoff_drafter(states, buffers, backend):
         attn_tp_size=1,
         dp_lm_head_tp=False,
     )
-    drafter.draft_sampler = DraftProposalSampler(
-        pools=backend.speculative_sampling_pools(),
+    drafter.draft_sampler = backend.create_draft_sampler(
         runtime_states=states,
         input_buffers=buffers,
         spec_num_tokens=drafter.spec_num_tokens,
-        sampling_stream="per-request",
         vocab_map=None,
-        device="cuda",
     )
     return drafter
 
@@ -273,7 +258,7 @@ def round_trip(drafter, backend, hidden):
 @pytest.mark.parametrize("batch_size", [1, 5, 33])
 def test_full_q_handoff_preserves_proposals(monkeypatch, batch_size):
     if not torch.cuda.is_available() or torch.version.hip is not None:
-        pytest.skip("requires FlashInfer on CUDA")
+        pytest.skip("requires DeepInfer on CUDA")
     monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
@@ -290,7 +275,7 @@ def test_full_q_handoff_preserves_proposals(monkeypatch, batch_size):
         vocab_size=vocab,
         device="cuda",
     )
-    backend = FlashInferSamplingBackend(config)
+    backend = DeepInferSamplingBackend(config)
     states = RuntimeStates(pool, vocab, vocab, width, "cuda")
     states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
     buffers = InputBuffers(batch_size, batch_size * width, pool, "cuda")
@@ -309,7 +294,7 @@ def test_single_token_prefill_sampler_supports_full_width_proposals():
         device="cuda",
         speculative_algorithm="DFLASH",
         speculative_draft_model_path="x",
-        sampling_backend="flashinfer",
+        sampling_backend="deepinfer",
         disaggregation_mode="prefill",
     )
     config = SamplingBackendConfig.from_server_args(
@@ -321,18 +306,15 @@ def test_single_token_prefill_sampler_supports_full_width_proposals():
         max_req_pool_size=10,
         vocab_size=2048,
     )
-    backend = FlashInferSamplingBackend(config)
+    backend = DeepInferSamplingBackend(config)
     states = RuntimeStates(10, 2048, 2048, 8, "cuda")
     states.init_draft_probs(spec_num_tokens=8, reject_threshold=2.0)
     buffers = InputBuffers(4, 32, 10, "cuda")
-    sampler = DraftProposalSampler(
-        pools=backend.speculative_sampling_pools(),
+    sampler = backend.create_draft_sampler(
         runtime_states=states,
         input_buffers=buffers,
         spec_num_tokens=8,
-        sampling_stream="per-request",
         vocab_map=None,
-        device="cuda",
     )
     params = SamplingParams(temperature=1, seed=42)
     params.normalize(None)

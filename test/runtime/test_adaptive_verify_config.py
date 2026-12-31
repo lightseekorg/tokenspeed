@@ -80,36 +80,36 @@ def test_executor_factory_preserves_adaptive_verify(adaptive):
 
 
 @pytest.mark.parametrize(
-    "algorithm,adaptive,numerics",
+    "algorithm,adaptive,numerics,backend",
     [
-        ("DFLASH", True, "auto"),
-        ("DFLASH", False, "rl-bitwise"),
-        ("DSPARK", True, "rl-bitwise"),
+        ("DFLASH", True, "auto", "triton"),
+        ("DFLASH", False, "rl-bitwise", "deepinfer"),
+        ("DSPARK", True, "rl-bitwise", "greedy"),
     ],
 )
-def test_flashinfer_verify_supported_modes(algorithm, adaptive, numerics):
+def test_verify_supported_modes(algorithm, adaptive, numerics, backend):
     args = ServerArgs(
         model="unused",
         device="cuda",
         speculative_algorithm=algorithm,
         speculative_draft_model_path="draft",
-        sampling_backend="flashinfer",
+        sampling_backend=backend,
         disable_prefill_graph=True,
         enable_adaptive_verify=adaptive,
         numerics=numerics,
     )
     assert args.enable_adaptive_verify is adaptive
-    assert args.sampling_backend == "flashinfer"
+    assert args.sampling_backend == backend
 
 
-def test_flashinfer_adaptive_dflash_rejects_bitwise():
-    with pytest.raises(ValueError, match="adaptive DFlash.*flashinfer.*rl-bitwise"):
+def test_deepinfer_rejects_packed_dflash():
+    with pytest.raises(ValueError, match="adaptive DFlash.*packed-capable"):
         ServerArgs(
             model="unused",
             device="cuda",
             speculative_algorithm="DFLASH",
             speculative_draft_model_path="draft",
-            sampling_backend="flashinfer",
+            sampling_backend="deepinfer",
             enable_adaptive_verify=True,
             numerics="rl-bitwise",
         )

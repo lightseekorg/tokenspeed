@@ -32,13 +32,11 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(
     est_time=30,
     suite="runtime-1gpu",
-    disabled_on_runners=["amd-*"],
-    disabled_on_runners_reason="FlashInfer chain verification requires NVIDIA CUDA.",
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="FlashInfer chain verification requires NVIDIA CUDA",
+    not torch.cuda.is_available(),
+    reason="Triton chain verification requires NVIDIA CUDA",
 )
 
 
@@ -50,8 +48,8 @@ def test_recorded_draft_chain_follows_the_committed_frontier(monkeypatch):
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
+    from tokenspeed.runtime.sampling.backends.triton import (
+        TritonSamplingBackend,
     )
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
@@ -76,7 +74,7 @@ def test_recorded_draft_chain_follows_the_committed_frontier(monkeypatch):
         device=device,
         enable_packed_verify=False,
     )
-    backend = FlashInferSamplingBackend(config)
+    backend = TritonSamplingBackend(config)
     states = RuntimeStates(pool_size, vocab_size, vocab_size, width, device)
     states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
     buffers = InputBuffers(max_bs, max_bs * width, pool_size, device)

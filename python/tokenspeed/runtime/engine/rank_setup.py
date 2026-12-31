@@ -64,7 +64,6 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
-_SAMPLED_DSPARK_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
 _DSV41_DSPARK_ARCHITECTURE = "DeepseekV41ForCausalLMDSpark"
 
 
@@ -84,17 +83,13 @@ def uses_draft_position_hash(
     draft_architecture: str | None = None,
 ) -> bool:
     """Whether startup can route through position-keyed draft or verify RNG."""
-    if (
-        sampling_backend == "flashinfer"
-        and enable_adaptive_verify
-        and speculative_algorithm == "DFLASH"
-    ):
-        return True
+    if sampling_backend == "deepinfer":
+        return speculative_algorithm is not None
     is_dsv41_dspark = enable_dsv41_adaptive_dspark or (
         speculative_algorithm == "DSPARK"
         and draft_architecture == _DSV41_DSPARK_ARCHITECTURE
     )
-    return is_dsv41_dspark and sampling_backend in _SAMPLED_DSPARK_BACKENDS
+    return is_dsv41_dspark and sampling_backend == "sonic"
 
 
 def rank_process_title(mapping) -> str:

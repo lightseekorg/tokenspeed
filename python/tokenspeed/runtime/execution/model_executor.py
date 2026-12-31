@@ -270,12 +270,16 @@ def _set_sampled_top_logprobs(
     logits = sampled_rows.next_token_logits
     if top_k <= 0 or logits.shape[0] == 0:
         return
-    values, ids = top_token_logprobs(logits, top_k)
+    # A grammar can remove every candidate. A forced terminal token on
+    # that row has no model mass, as do all its reported alternatives.
+    logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+    logprobs.masked_fill_(torch.isneginf(logits.amax(dim=-1, keepdim=True)), -torch.inf)
+    values, ids = top_token_logprobs(logits, top_k, logprobs=logprobs)
     logits_output.sampled_top_logprobs_val = values
     logits_output.sampled_top_logprobs_idx = ids
     if sampled_rows.next_token_logprobs is not None:
         sampled_rows.next_token_logprobs.copy_(
-            gather_token_logprobs_torch(logits, sampled.long())
+            gather_token_logprobs_torch(logits, sampled.long(), logprobs=logprobs)
         )
 
 
@@ -1090,7 +1094,7 @@ class ModelExecutor:
         if not self.sampling_backend.supports_tree_verify:
             raise NotImplementedError(
                 f"{type(self.sampling_backend).__name__} cannot verify draft trees; "
-                "use --sampling-backend greedy, triton, flashinfer or sonic"
+                "use --sampling-backend greedy or triton"
             )
         if self.draft_attn_backend is self.attn_backend:
             raise NotImplementedError(

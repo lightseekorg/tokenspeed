@@ -35,7 +35,7 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 class TestNumericsMode:
     @pytest.mark.parametrize(
-        "numerics,backend", [("rl-bitwise", "ascend_full"), ("auto", "ascend_full")]
+        "numerics,backend", [("rl-bitwise", "deepinfer"), ("auto", "deepinfer")]
     )
     def test_ascend_default_sampling_backend(self, monkeypatch, numerics, backend):
         from dataclasses import replace
@@ -155,9 +155,9 @@ class TestNumericsMode:
         with pytest.raises((ValueError), match=("--sampling-backend triton")):
             ServerArgs(model="x", numerics="rl-bitwise", sampling_backend="triton")
         args = ServerArgs(
-            model="x", numerics="rl-bitwise", sampling_backend="flashinfer_full"
+            model="x", numerics="rl-bitwise", sampling_backend="deepinfer"
         )
-        assert (args.sampling_backend) == ("flashinfer_full")
+        assert (args.sampling_backend) == ("deepinfer")
 
     def test_auto_keeps_the_moe_backend_auto(self):
         args = ServerArgs(model="x")
@@ -224,7 +224,7 @@ class TestNumericsMode:
             ServerArgs(model="x", numerics="bitwise")
 
     def test_rl_bitwise_folds_the_per_request_sampling_stream(self):
-        assert (ServerArgs(model="x").sampling_stream) == ("batch")
+        assert ServerArgs(model="x").sampling_stream == "per-request"
         args = ServerArgs(model="x", numerics="rl-bitwise")
         assert (args.sampling_stream) == ("per-request")
         args = ServerArgs(model="x", sampling_stream="per-request")
@@ -605,85 +605,6 @@ class TestModelVerificationGate:
         with pytest.raises((ValueError), match=("must include 'auto'")):
             self._profile({"auto", "trainer-aligned"})
         assert isinstance((self._profile(["auto"]).numerics_envelopes), (frozenset))
-
-
-class TestCanonicalGreedyTies:
-    def test_sampled_greedy_rows_take_the_lowest_tied_id(self):
-        import torch
-
-        from tokenspeed.runtime.sampling.backends.flashinfer import (
-            canonical_greedy_tokens,
-        )
-
-        logits = torch.zeros(3, 8)
-        logits[:, 2] = logits[:, 5] = 4.0
-        sampled = torch.tensor([5, 5, 7], dtype=torch.int32)
-        top_ks = torch.tensor([1, 20, 1])
-        out = canonical_greedy_tokens(logits, top_ks, sampled)
-        # Greedy rows resolve the tie to id 2; the sampled row is untouched.
-        assert (out.tolist()) == ([2, 5, 2])
-        assert (out.dtype) == (torch.int32)
-
-    def test_verified_greedy_rows_follow_the_exact_match_chain(self):
-        import torch
-
-        from tokenspeed.runtime.sampling.backends.flashinfer import (
-            canonical_greedy_verify,
-        )
-
-        bs, n, vocab = 2, 3, 8
-        logits = torch.zeros(bs * n, vocab)
-        # Every position ties ids 2 and 5; the canonical argmax is 2.
-        logits[:, 2] = logits[:, 5] = 1.0
-        candidates = torch.tensor([[9, 2, 2], [9, 5, 2]], dtype=torch.int32)
-        # Pretend the stochastic kernel accepted differently on both rows.
-        predict = torch.full((bs * n,), 5, dtype=torch.int32)
-        accept_index = torch.tensor([[0, -1, -1], [3, 4, 5]], dtype=torch.int32)
-        accept_length = torch.tensor([0, 2], dtype=torch.int32)
-        top_ks = torch.tensor([1, 1, 1, 50, 50, 50])
-        canonical_greedy_verify(
-            logits=logits,
-            top_ks=top_ks,
-            candidates=candidates,
-            predict=predict,
-            accept_index=accept_index,
-            accept_length=accept_length,
-        )
-        # Row 0 (greedy): drafts 2, 2 both match argmax 2 -> two accepted.
-        assert (accept_length.tolist()) == ([2, 2])
-        assert (accept_index[0].tolist()) == ([0, 1, 2])
-        assert (predict[:3].tolist()) == ([2, 2, 2])
-        # Row 1 (sampling) keeps the stochastic kernel's outputs.
-        assert (accept_index[1].tolist()) == ([3, 4, 5])
-        assert (predict[3:].tolist()) == ([5, 5, 5])
-
-    def test_verify_overlay_leaves_every_predict_slot_a_token_id(self):
-        import torch
-
-        if not torch.cuda.is_available():
-            pytest.skip("the CUDA chain kernel writes a partial predict row")
-        from tokenspeed.runtime.sampling.backends.flashinfer import (
-            canonical_greedy_verify,
-        )
-
-        bs, n, vocab = 4, 4, 64
-        logits = torch.randn(bs * n, vocab, device="cuda")
-        candidates = torch.randint(0, vocab, (bs, n), dtype=torch.int32, device="cuda")
-        # Sentinels where the stochastic kernel left slots it never reads.
-        predict = torch.full((bs * n,), 10**6, dtype=torch.int32, device="cuda")
-        accept_index = torch.full((bs, n), -1, dtype=torch.int32, device="cuda")
-        accept_length = torch.zeros(bs, dtype=torch.int32, device="cuda")
-        canonical_greedy_verify(
-            logits=logits,
-            top_ks=torch.ones(bs * n, dtype=torch.int32, device="cuda"),
-            candidates=candidates,
-            predict=predict,
-            accept_index=accept_index,
-            accept_length=accept_length,
-        )
-        # Every slot is gathered for logprobs, accepted or not.
-        assert bool((predict < vocab).all())
-        assert torch.equal(predict.view(bs, n), logits.argmax(-1).view(bs, n).int())
 
 
 @pytest.fixture
@@ -1108,7 +1029,7 @@ def test_dflash_forward_follows_numerics(monkeypatch, draft_args, numerics, expe
     from tokenspeed.runtime.utils import env
     from tokenspeed.runtime.utils.server_args import prepare_server_args
 
-    argv = ["--model", "x", "--sampling-backend", "flashinfer", "--numerics", numerics]
+    argv = ["--model", "x", "--sampling-backend", "deepinfer", "--numerics", numerics]
     if draft_args:
         argv.extend([*draft_args, "--speculative-draft-model-path", "draft"])
     args = prepare_server_args(argv)

@@ -1042,30 +1042,17 @@ def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypa
     "algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected",
     [
         ("DFLASH", "triton", True, False, None, False),
-        ("DFLASH", "ascend_full", True, False, None, False),
-        ("DFLASH", "flashinfer", False, False, None, False),
-        ("DFLASH", "flashinfer", True, False, None, True),
-        ("DFLASH", "flashinfer_full", True, False, None, False),
+        ("DFLASH", "deepinfer", False, False, None, True),
+        ("EAGLE3", "deepinfer", False, False, None, True),
+        ("MTP", "deepinfer", False, False, None, True),
+        (None, "deepinfer", False, False, None, False),
         ("DFLASH", "sonic", True, False, None, False),
         ("DSPARK", "greedy", True, True, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "flashinfer", True, True, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "sonic", True, True, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "greedy", False, False, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "flashinfer", False, False, "DeepseekV41ForCausalLMDSpark", True),
-        (
-            "DSPARK",
-            "flashinfer_full",
-            False,
-            False,
-            "DeepseekV41ForCausalLMDSpark",
-            True,
-        ),
         ("DSPARK", "sonic", False, False, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "triton", False, False, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "flashinfer", False, False, "DSparkDraftModel", False),
-        ("DSPARK", "flashinfer_full", False, False, "DSparkDraftModel", False),
         ("DSPARK", "sonic", False, False, "DSparkDraftModel", False),
-        ("DSPARK", "flashinfer", False, False, None, False),
     ],
 )
 def test_uses_draft_position_hash_covers_all_position_keyed_modes(
@@ -1136,7 +1123,7 @@ def test_request_length_limits_fails_closed_when_draft_pos_hash_limit_unavailabl
         request_length_limits(**args)
 
 
-@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_full", "sonic"])
+@pytest.mark.parametrize("backend", ["sonic"])
 def test_bootstrap_rejects_v41_dspark_at_or_above_draft_pos_hash_limit(
     monkeypatch, backend
 ):

@@ -291,13 +291,9 @@ def _draft_checkpoint(model):
 @pytest.fixture
 def dspark_backend_aliases():
     from tokenspeed.runtime.plugins.registry import recording, register_sampling_backend
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
     with recording() as registrations:
-        register_sampling_backend("ascend_alias", AscendFullSamplingBackend)
         register_sampling_backend("sonic_alias", SonicSamplingBackend)
     try:
         yield
@@ -311,13 +307,12 @@ def dspark_backend_aliases():
     "backend,role,attn_tp,replicated",
     [
         ("greedy", "null", 4, False),
-        ("ascend_alias", "null", 4, False),
-        ("flashinfer", "prefill", 4, True),
-        ("flashinfer", "decode", 4, True),
-        ("flashinfer_full", "null", 4, True),
+        ("sonic", "prefill", 4, True),
+        ("sonic", "decode", 4, True),
+        ("sonic", "null", 4, True),
         ("sonic_alias", "decode", 4, True),
         ("greedy", "decode", 1, True),
-        ("flashinfer", "decode", 1, True),
+        ("sonic", "decode", 1, True),
     ],
 )
 def test_tp_markov_projection_loading(monkeypatch, backend, role, attn_tp, replicated):
@@ -891,7 +886,7 @@ def _make_forward_sampler(
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_acceptance_length,
-        sampling_stream="per-request" if backend == "flashinfer" else "batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=global_server_args_dict["enable_dsv41_adaptive_dspark"],
         max_bs=3,
@@ -941,7 +936,7 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
     the first another row's anchor -- a single-request batch never sees that.
     """
     drafter, _ = _make_forward_drafter(
-        adapter, "flashinfer" if sampled else "greedy", synthetic_acceptance_length=None
+        adapter, "sonic" if sampled else "greedy", synthetic_acceptance_length=None
     )
     ib = drafter.input_buffers
     width, block, n = drafter.spec_num_tokens, drafter.block_size, ib.max_bs
@@ -2039,7 +2034,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
     [
         (None, None),
         ("speculative_algorithm", "EAGLE3"),
-        ("sampling_backend", "flashinfer"),
+        ("sampling_backend", "deepinfer"),
         ("disable_prefill_graph", False),
         ("kv_parallel_size", 2),
         ("decode_context_parallel_size", 2),
@@ -2102,7 +2097,7 @@ def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
         "xgrammar",
         "--enable-output-logprobs",
     ]
-    if sampling_backend == "flashinfer":
+    if sampling_backend == "sonic":
         argv += [
             "--sampling-stream",
             "per-request",
@@ -2112,7 +2107,7 @@ def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
     return argv
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "flashinfer"])
+@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic"])
 def test_adaptive_dp_local_accepts_xgrammar_and_output_logprobs(sampling_backend):
     args = prepare_server_args(
         _adaptive_dp_local_cli(sampling_backend)
@@ -2124,7 +2119,7 @@ def test_adaptive_dp_local_accepts_xgrammar_and_output_logprobs(sampling_backend
     assert args.enable_output_logprobs
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "flashinfer"])
+@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic"])
 def test_adaptive_dp_local_still_rejects_cumulative_probs(sampling_backend):
     with pytest.raises(ValueError, match="adaptive verification does not support"):
         prepare_server_args(
@@ -2133,7 +2128,7 @@ def test_adaptive_dp_local_still_rejects_cumulative_probs(sampling_backend):
         )
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "flashinfer"])
+@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic"])
 @pytest.mark.parametrize("adaptive", [False, True])
 @pytest.mark.parametrize("full_vocab_top_k", [0, 128])
 def test_full_vocab_output_rejects_only_adaptive_dspark(
@@ -2547,16 +2542,16 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
 @pytest.mark.parametrize(
     "head_tp,backend,extra,expected",
     [
-        (1, "flashinfer", [], None),
-        (2, "flashinfer", [], (120, 100)),
-        (4, "flashinfer", [], (120, 100)),
-        (8, "flashinfer", [], (120, 100)),
-        (16, "flashinfer", [], (120, 100)),
+        (1, "sonic", [], None),
+        (2, "sonic", [], (120, 100)),
+        (4, "sonic", [], (120, 100)),
+        (8, "sonic", [], (120, 100)),
+        (16, "sonic", [], (120, 100)),
         (4, "greedy", [], (0, 100)),
         (4, "greedy", ["--enable-output-logprobs"], (120, 100)),
         (4, "greedy", ["--grammar-backend", "xgrammar"], (120, 100)),
-        (4, "flashinfer", ["--enforce-eager"], None),
-        (4, "flashinfer", ["--disaggregation-mode", "prefill"], None),
+        (4, "sonic", ["--enforce-eager"], None),
+        (4, "sonic", ["--disaggregation-mode", "prefill"], None),
     ],
 )
 def test_only_native_v41_prepares_coordinated_sharded_projections(
@@ -2631,69 +2626,12 @@ def _dp_local_sampled_dspark_cli(*extra: str) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "extra",
-    [
-        ["--speculative-rejection-sample-method", "block"],
-        [
-            "--speculative-rejection-sample-method",
-            "block",
-            "--sampling-stream",
-            "per-request",
-        ],
-    ],
-)
-def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
-    """DP-local graphs admit block verification on the flashinfer sampler."""
-    args = prepare_server_args(
-        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
-    )
-    assert args.enable_dp_local_cuda_graph
-    assert args.sampling_backend == "flashinfer"
-    assert args.speculative_rejection_sample_method == "block"
-    assert args.mapping.attn.dp_size == 16
-    assert args.mapping.attn.tp_size == 1
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        ["--synthetic-acceptance-length", "3.51"],
-        [
-            "--speculative-rejection-sample-method",
-            "synthetic",
-            "--synthetic-acceptance-length",
-            "3.51",
-        ],
-        [
-            "--speculative-rejection-sample-method",
-            "synthetic",
-            "--synthetic-acceptance-length",
-            "3.51",
-            "--sampling-stream",
-            "per-request",
-        ],
-    ],
-)
-def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
-    """DP-local graphs admit synthetic verification on flashinfer."""
-    args = prepare_server_args(
-        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
-    )
-    assert args.enable_dp_local_cuda_graph
-    assert args.sampling_backend == "flashinfer"
-    assert args.speculative_rejection_sample_method == "synthetic"
-    assert args.synthetic_acceptance_length == 3.51
-    assert args.mapping.attn.dp_size == 16
-    assert args.mapping.attn.tp_size == 1
-
-
-@pytest.mark.parametrize(
     "extra,error",
     [
-        # Fixed-width FlashInfer DP-local graphs require block or synthetic.
+        # The default full-vocabulary sampler is not a V4.1 chain verifier.
         (
-            ["--sampling-backend", "flashinfer"],
-            "flashinfer with block or synthetic verification",
+            ["--sampling-backend", "deepinfer", "--sampling-stream", "per-request"],
+            "DP-local CUDA graphs require greedy or sonic",
         ),
         # The native V4.1 drafter records no proposals for triton.
         (
@@ -2703,13 +2641,13 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "--speculative-rejection-sample-method",
                 "block",
             ],
-            "flashinfer with block or synthetic verification",
+            "DP-local CUDA graphs require greedy or sonic",
         ),
         # The packed adaptive verifier has the token-wise rule only.
         (
             [
                 "--sampling-backend",
-                "flashinfer",
+                "sonic",
                 "--speculative-rejection-sample-method",
                 "block",
                 "--enable-dsv41-adaptive-dspark",
@@ -2717,13 +2655,13 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "per-request",
                 "--disable-prefill-graph",
             ],
-            "standard rejection sampling",
+            "block requires.*--sampling-backend triton",
         ),
         # Adaptive verification requires real acceptance, not synthetic.
         (
             [
                 "--sampling-backend",
-                "flashinfer",
+                "sonic",
                 "--synthetic-acceptance-length",
                 "3.51",
                 "--enable-dsv41-adaptive-dspark",
@@ -2735,7 +2673,7 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
         ),
     ],
 )
-def test_dp_local_graphs_refuse_other_flashinfer_and_triton_verifiers(extra, error):
+def test_dp_local_graphs_refuse_unsupported_v41_backends(extra, error):
     """DP-local graphs refuse sampled verifiers with no V4.1 DSpark path."""
     with pytest.raises(ValueError, match=error):
         prepare_server_args(_dp_local_sampled_dspark_cli(*extra))
@@ -2816,7 +2754,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
         return_value=SimpleNamespace(multi_processor_count=4),
     ):
         triton_backend = TritonSamplingBackend(sonic_cfg)
-    with pytest.raises(ValueError, match="flashinfer, flashinfer_full or sonic"):
+    with pytest.raises(ValueError, match="sonic"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
 
     unallocated_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
@@ -3062,14 +3000,14 @@ def test_prefill_first_block_survives_pd(monkeypatch):
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 
     draft, verifier = _sampled_draft_round(
-        monkeypatch, "flashinfer", "block", None, adaptive=False
+        monkeypatch, "sonic", "standard", None, adaptive=False
     )
     drafter, buffers = draft.drafter, draft.drafter.input_buffers
     source = drafter.runtime_states
     vocab, width = source.vocab_size, drafter.spec_num_tokens
     device = draft.tokens.device
     prefill_sampler = _make_forward_sampler(
-        "flashinfer",
+        "sonic",
         width=1,
         vocab=vocab,
         synthetic_acceptance_length=None,
@@ -3146,9 +3084,7 @@ def test_prefill_first_block_survives_pd(monkeypatch):
     [
         ("sonic", "standard", None, False),
         ("sonic", "standard", None, True),
-        ("flashinfer", "standard", None, False),
-        ("flashinfer", "block", None, False),
-        ("flashinfer", "synthetic", 3.51, False),
+        ("sonic", "synthetic", 3.51, False),
     ],
 )
 @torch.inference_mode()

@@ -350,8 +350,8 @@ def test_packed_rejection_stops_at_invalid_or_zero_probability_token(token):
 def test_bind_target_verify_backend_rejects_unpacked_target_attention():
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
     from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
+    from tokenspeed.runtime.sampling.backends.triton import (
+        TritonSamplingBackend,
     )
 
     drafter = DFlash.__new__(DFlash)
@@ -359,167 +359,13 @@ def test_bind_target_verify_backend_rejects_unpacked_target_attention():
     backend = AttentionBackend.__new__(AttentionBackend)
     assert backend.supports_packed_verify is False
 
-    sampler = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
+    sampler = TritonSamplingBackend.__new__(TritonSamplingBackend)
     sampler.config = SimpleNamespace(enable_output_logprobs=False)
     assert sampler.supports_packed_verify is True
     with pytest.raises(
         ValueError, match="target attention does not support packed verification"
     ):
         drafter.bind_target_verify_backend(backend, sampler)
-
-
-@pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
-def test_ascend_full_capture_variants_gate_packed_full_behind_diag_env(monkeypatch):
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.utils import env as env_mod
-
-    backend = AscendFullSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            sampling_stream="batch",
-            logprob_order="torch",
-            max_bs=2,
-            max_draft_tokens_per_req=8,
-            max_req_pool_size=2,
-            vocab_size=64,
-            device="npu",
-            enable_tp_sync=False,
-            enable_packed_verify=False,
-        )
-    )
-    monkeypatch.delenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", raising=False)
-    monkeypatch.setitem(
-        env_mod.global_server_args_dict, "enable_adaptive_verify", False
-    )
-    assert backend.cuda_graph_capture_variants(8) == ("default",)
-
-    # Adaptive verify ON without diagnostic env still captures only "default".
-    monkeypatch.setitem(env_mod.global_server_args_dict, "enable_adaptive_verify", True)
-    assert backend.cuda_graph_capture_variants(8) == ("default",)
-
-    # Diagnostic env only adds "packed_full" when adaptive verify is also ON.
-    monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", "1")
-    assert backend.cuda_graph_capture_variants(8) == ("default", "packed_full")
-    assert backend.packed_profile_variants(8) == ("default",)
-
-    monkeypatch.setitem(
-        env_mod.global_server_args_dict, "enable_adaptive_verify", False
-    )
-    assert backend.cuda_graph_capture_variants(8) == ("default",)
-
-
-@pytest.mark.skipif(not _HAS_NPU, reason="requires Ascend NPU")
-@pytest.mark.parametrize("role", [None, "decode"])
-def test_ascend_full_verify_packed_broadcasts_output_pack_and_accumulates_prefix(
-    monkeypatch,
-    role,
-):
-    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
-    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
-
-    batch, width, vocab = 2, 4, 64
-    broadcast_calls: list[tuple[list[int], list[int]]] = []
-
-    def agree_on_another_rank(self, *tensors):
-        assert len(tensors) == 1
-        assert tensors[0] is self._output_pack_buf
-        # Broadcast must happen before prefix counts are accumulated.
-        assert self._counts.sum().item() == (batch if role == "decode" else 0)
-        pack = tensors[0]
-        local_predict = pack[: batch * width].cpu().tolist()
-        local_lengths = (
-            pack[self._predict_max : self._predict_max + batch].cpu().tolist()
-        )
-        broadcast_calls.append((local_predict, local_lengths))
-        # Simulate rank-0 authoritative overwrite inside _output_pack_buf.
-        rank0_predict = torch.tensor(
-            [20, 21, 22, 23, 30, 31, 32, 33], dtype=torch.int32, device=pack.device
-        )
-        rank0_lengths = torch.tensor([2, 3], dtype=torch.int32, device=pack.device)
-        pack[: batch * width].copy_(rank0_predict)
-        pack[self._predict_max : self._predict_max + batch].copy_(rank0_lengths)
-
-    monkeypatch.setattr(
-        AscendFullSamplingBackend, "maybe_broadcast", agree_on_another_rank
-    )
-
-    backend = AscendFullSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            sampling_stream="batch",
-            logprob_order="torch",
-            disaggregation_mode=role,
-            max_bs=batch,
-            max_draft_tokens_per_req=width,
-            max_req_pool_size=batch,
-            vocab_size=vocab,
-            device="npu",
-            enable_tp_sync=False,
-            enable_packed_verify=False,
-        )
-    )
-    params = [
-        SamplingParams(temperature=1.0, top_k=1, top_p=1.0, seed=1),
-        SamplingParams(temperature=1.0, top_k=1, top_p=1.0, seed=2),
-    ]
-    backend.prepare_step([11, 12], [1, 2], params, num_tokens_per_req=width)
-
-    logits = torch.full((5, vocab), -20.0, dtype=torch.float32, device="npu")
-    logits[0, 5] = 20.0
-    logits[1, 6] = 20.0
-    logits[2, 7] = 20.0
-    logits[3, 10] = 20.0
-    logits[4, 11] = 20.0
-    logits_output = LogitsProcessorOutput(next_token_logits=logits)
-
-    candidates = torch.tensor(
-        [[0, 5, 6, 7], [0, 12, 13, 14]], dtype=torch.int32, device="npu"
-    )
-    slots = torch.tensor([1, 2], dtype=torch.int64, device="npu")
-    q = torch.zeros((batch + 1, width, vocab), device="npu")
-    q[slots, :-1] = torch.nn.functional.one_hot(candidates[:, 1:].long(), vocab).float()
-    sampling_info = SamplingBatchInfo(req_pool_indices=slots, draft_probs=q)
-    query_start_loc = torch.tensor([0, 3, 5], dtype=torch.int64, device="npu")
-
-    pred, lengths = backend.verify(
-        logits_output,
-        sampling_info,
-        candidates,
-        tree=None,
-        query_start_loc=query_start_loc,
-    )
-
-    assert broadcast_calls == [([5, 6, 7, 0, 10, 0, 0, 0], [3, 1])]
-    pack_buf = backend._output_pack_buf
-    pack_start = pack_buf.data_ptr()
-    pack_end = pack_start + pack_buf.numel() * pack_buf.element_size()
-    for tensor in (pred, lengths):
-        assert (
-            tensor.untyped_storage().data_ptr() == pack_buf.untyped_storage().data_ptr()
-        )
-        assert pack_start <= tensor.data_ptr()
-        assert tensor.data_ptr() + tensor.numel() * tensor.element_size() <= pack_end
-
-    assert pred.view(batch, width).cpu().tolist() == [
-        [20, 21, 22, 23],
-        [30, 31, 32, 33],
-    ]
-    assert lengths.cpu().tolist() == [2, 3]
-
-    expected_counts = torch.zeros((batch + 1, vocab), dtype=torch.int32)
-    if role == "decode":
-        expected_counts[1:, 0] = 1
-    expected_counts[1, [20, 21]] = 1
-    expected_counts[2, [30, 31, 32]] = 1
-    assert torch.equal(backend._counts.cpu(), expected_counts)
 
 
 def test_paged_attention_backend_capture_forwards_packed_kwargs():
@@ -664,7 +510,7 @@ def test_ascend_admission_accepts_builtin_chain_verifier():
         speculative_algorithm="DFLASH",
         speculative_draft_model_path="draft",
         speculative_num_draft_tokens=8,
-        sampling_backend="ascend_full",
+        sampling_backend="triton",
         enable_adaptive_verify=True,
         disable_prefill_graph=True,
     )
@@ -1144,103 +990,6 @@ def test_feedback_recapture_uses_runtime_and_graph_regions(
                 assert "tag" not in options
         drafter.release_round_graphs()
         assert provider._feedback_graph is None
-
-
-def test_ascend_full_output_logprobs_skips_packed_capture_and_profile(
-    provider, monkeypatch
-):
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
-    from tokenspeed.runtime.utils import env as env_mod
-
-    monkeypatch.delenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", raising=False)
-    monkeypatch.delenv("TOKENSPEED_VERIFY_FEEDBACK_GRAPH", raising=False)
-    monkeypatch.setitem(env_mod.global_server_args_dict, "enable_adaptive_verify", True)
-
-    backend = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
-    backend.config = SimpleNamespace(enable_output_logprobs=False)
-    assert backend.packed_profile_variants(8) == ("default",)
-
-    drafter = _adaptive_drafter(provider)
-    drafter._adaptive_sampler = backend
-    runner = ForwardStepRunner.__new__(ForwardStepRunner)
-    runner.device = "npu"
-    runner.disable = False
-    runner.dp_local_graph = False
-    runner.dp_size = 1
-    runner.capture_bs = (1, 2, 4, 8)
-    runner.max_tokens_per_req = 8
-    runner.sampling_backend = backend
-    runner.drafter = drafter
-    runner.attn_backend = SimpleNamespace(
-        decode_graph_capture_variants=lambda variant, bs, q: (variant,)
-    )
-
-    assert [p.query_tokens for p in runner._cuda_graph_capture_plans(4)] == [
-        32,
-        24,
-        16,
-    ]
-
-    backend.config = SimpleNamespace(enable_output_logprobs=True)
-    assert backend.packed_profile_variants(8) == ()
-    assert drafter.decode_graph_query_variant_supported("default") is False
-    assert [p.query_tokens for p in runner._cuda_graph_capture_plans(4)] == [32]
-
-    profiled = []
-    monkeypatch.setattr(
-        provider, "_profile_variant", lambda *args: profiled.append(args)
-    )
-    drafter.profile_startup(SimpleNamespace(forward_step=runner))
-    assert profiled == []
-
-
-def test_output_logprobs_binds_native_even_with_packed_diagnostics(monkeypatch):
-    from test.runtime.test_dflash2 import cpu_dflash
-    from unittest import TestCase
-
-    from tokenspeed.runtime.execution.context import ForwardContext
-    from tokenspeed.runtime.execution.drafter.dflash import logger
-    from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
-    monkeypatch.setitem(global_server_args_dict, "enable_adaptive_verify", True)
-    monkeypatch.setenv("TOKENSPEED_VERIFY_DIAG_PACKED_FULL", "1")
-    monkeypatch.setenv("TOKENSPEED_VERIFY_PARTIAL_FEEDBACK", "1")
-    sampler = AscendFullSamplingBackend.__new__(AscendFullSamplingBackend)
-    sampler.config = SimpleNamespace(enable_output_logprobs=True)
-    drafter = cpu_dflash()
-    drafter.spec_num_tokens = 8
-    drafter._adaptive_enabled = True
-    # Native decode needs neither a packed target nor a transport group.
-    with TestCase().assertLogs(logger, level="WARNING") as logs:
-        drafter.bind_target_verify_backend(
-            AttentionBackend.__new__(AttentionBackend), sampler
-        )
-    (warning,) = logs.records
-    assert warning.levelname == "WARNING"
-    message = warning.getMessage()
-    assert "--enable-output-logprobs" in message
-    assert "--enable-adaptive-verify" in message
-    assert "full-width verification" in message
-    assert not drafter.select_layout_before_metadata
-    assert not drafter.requires_full_target_logits
-    assert sampler.cuda_graph_capture_variants(8) == ("default",)
-    assert drafter.decode_graph_query_capacities(4) == (32,)
-    ctx = ForwardContext(None, None, 4, 0, 32, ForwardMode.DECODE, None)
-    with drafter.overlap_decode_graph_token_layout(
-        ctx, actual_bs=4, padded_bs=4
-    ) as finish:
-        assert finish is None
-    assert (
-        drafter.prepare_decode_graph_token_layout(ctx, actual_bs=4, padded_bs=4) == 32
-    )
-    with drafter.target_forward_context(ctx):
-        assert ctx.adaptive_verify_layout is None
 
 
 def _partial_budget_worker(rank, path):

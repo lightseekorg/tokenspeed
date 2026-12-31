@@ -92,7 +92,7 @@ class SpeculativeSamplingPools:
 @dataclass
 class SamplingBackendConfig:
     synthetic_acceptance_length: float | None
-    # Random stream of the FlashInfer backends' sampled rows ("batch" or
+    # Random stream of sampled rows ("batch" or
     # "per-request", see ServerArgs.sampling_stream). Behaviour-selecting, so
     # it has no default: every constructor names the stream it wants.
     sampling_stream: str
@@ -102,9 +102,6 @@ class SamplingBackendConfig:
     # Packed CSR vs fixed-width speculative verification. Behaviour-selecting,
     # so every constructor names it explicitly.
     enable_packed_verify: bool
-
-    # Only ascend_full applies the optional top-p candidate truncation.
-    npu_sampling_top_p_top_k_cap: bool = False
 
     enable_nan_detection: bool = False
 
@@ -125,7 +122,7 @@ class SamplingBackendConfig:
     draft_tree: bool = False
 
     # Sizing for backend-owned per-request state (e.g. token-count buffers
-    # for penalties in FlashInferFullSamplingBackend). Indexed by req_pool_idx, not
+    # for penalties in DeepInferSamplingBackend). Indexed by req_pool_idx, not
     # batch row, so the data survives batch membership changes.
     max_req_pool_size: int = 0
     vocab_size: int = 0
@@ -139,6 +136,8 @@ class SamplingBackendConfig:
 
     # Optional peer role. Standalone samplers have no PD peer.
     disaggregation_mode: str | None = None
+    # Terminal ID for rows with no legal logits.
+    eos_token_id: int = 0
 
     @classmethod
     def from_server_args(
@@ -146,6 +145,7 @@ class SamplingBackendConfig:
         server_args: ServerArgs,
         *,
         hf_config: PretrainedConfig,
+        eos_token_ids: set[int] | None = None,
         max_bs: int,
         max_draft_tokens_per_req: int,
         device: str,
@@ -154,12 +154,11 @@ class SamplingBackendConfig:
         vocab_size: int = 0,
         tp_group: tuple[int, ...] | None = None,
     ) -> SamplingBackendConfig:
-        npu_sampling_top_p_top_k_cap = getattr(
-            hf_config, "npu_sampling_top_p_top_k_cap", False
-        )
-        if not isinstance(npu_sampling_top_p_top_k_cap, bool):
-            raise ValueError("HF config npu_sampling_top_p_top_k_cap must be a boolean")
-
+        eos = getattr(hf_config, "eos_token_id", None)
+        if isinstance(eos, (list, tuple)):
+            eos = eos[0] if eos else None
+        if eos_token_ids and eos not in eos_token_ids:
+            eos = min(eos_token_ids)
         prefill_only = server_args.disaggregation_mode == "prefill"
         return cls(
             synthetic_acceptance_length=(
@@ -168,7 +167,7 @@ class SamplingBackendConfig:
             sampling_stream=server_args.sampling_stream,
             logprob_order=server_args.logprob_order,
             disaggregation_mode=server_args.disaggregation_mode,
-            npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
+            eos_token_id=0 if eos is None else eos,
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
             enable_output_cumulative_probs=server_args.enable_output_cumulative_probs,
@@ -266,7 +265,7 @@ class SamplingBackend(ABC):
             if not self._SUPPORTS_SYNTHETIC_ACCEPTANCE:
                 raise ValueError(
                     "synthetic acceptance requires the greedy or sonic sampling "
-                    "backend, or the flashinfer backend over sampled drafts"
+                    "backend"
                 )
             al = config.synthetic_acceptance_length
             if not math.isfinite(al) or not 1 <= al <= config.max_draft_tokens_per_req:
@@ -304,8 +303,7 @@ class SamplingBackend(ABC):
         self._batch_composition_epoch: int = 0
         self._last_step_admission_ids: tuple[int, ...] | None = None
 
-        # Pool-indexed kernels (the Triton Gumbel-max routes, the FlashInfer
-        # backends' per-request stream) take int32 pool indices and a
+        # Pool-indexed Triton kernels take int32 pool indices and a
         # pool-indexed offsets table; see _req_pool_indices_for_kernels and
         # _prepare_sampling_offsets. Backends with DP padding re-carve them.
         self._req_pool_indices_i32: torch.Tensor = torch.empty(
@@ -653,7 +651,7 @@ class SamplingBackend(ABC):
         return False
 
     def uses_canonical_sparse_draft_q(self) -> bool:
-        """Whether sparse DFlash2 proposals should match the dense FlashInfer
+        """Whether sparse DFlash2 proposals should match the dense
         canonical softmax and Gumbel-max reduction order bit-for-bit."""
         return False
 

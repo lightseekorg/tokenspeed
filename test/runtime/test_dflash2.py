@@ -1535,7 +1535,7 @@ def test_dflash_adaptive_rejects_cumulative_probabilities_in_its_own_validator()
         ServerArgs(
             model="unused",
             speculative_algorithm="DFLASH",
-            sampling_backend="flashinfer",
+            sampling_backend="triton",
             enable_adaptive_verify=True,
             enable_output_logprobs=True,
             enable_output_cumulative_probs=True,

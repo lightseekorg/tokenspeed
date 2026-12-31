@@ -22,8 +22,6 @@
 
 import os
 import sys
-from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 
@@ -36,29 +34,35 @@ register_cuda_ci(est_time=10, suite="runtime-1gpu")
 from tokenspeed.runtime.sampling import registry  # noqa: E402
 
 
-class TestSamplingBackendRegistryDefaults:
-    def test_unresolved_default_uses_flashinfer_on_nvidia(self):
-        platform = SimpleNamespace(is_nvidia=True, is_npu=False)
-        with mock.patch.object(registry, "current_platform", return_value=platform):
-            assert registry._resolve_backend_name(None) == "flashinfer"
+@pytest.mark.parametrize(
+    "name", ["flashinfer", "flashinfer_full", "triton_full", "ascend_full"]
+)
+def test_retired_backend_is_not_an_alias(name):
+    with pytest.raises(ValueError, match="Unknown sampling backend"):
+        registry.validate_sampling_backend_name(name)
+    with pytest.raises(ValueError, match="Unknown sampling backend"):
+        registry.resolve_sampling_backend_class(name)
 
-    def test_unresolved_default_uses_greedy_on_non_nvidia_non_npu(self):
-        platform = SimpleNamespace(is_nvidia=False, is_npu=False)
-        with mock.patch.object(registry, "current_platform", return_value=platform):
-            assert registry._resolve_backend_name(None) == "greedy"
 
-    def test_unresolved_default_uses_ascend_full_on_npu(self):
-        platform = SimpleNamespace(is_nvidia=False, is_npu=True)
-        with mock.patch.object(registry, "current_platform", return_value=platform):
-            assert registry._resolve_backend_name(None) == "ascend_full"
+@pytest.mark.parametrize("name", [None, "deepinfer", "greedy", "sonic", "triton"])
+def test_resolve_sampling_defaults_and_explicit_choices(name):
+    from tokenspeed.runtime.utils.server_args import ServerArgs
 
-    def test_explicit_backend_is_preserved(self):
-        with mock.patch.object(
-            registry,
-            "current_platform",
-            side_effect=AssertionError("unexpected lookup"),
-        ):
-            assert registry._resolve_backend_name("flashinfer") == "flashinfer"
+    args = ServerArgs(model="unused", sampling_backend=name)
+    args.resolve_kernel_backends()
+    assert args.sampling_backend == (name or "deepinfer")
+    if name in (None, "deepinfer"):
+        assert args.sampling_stream == "per-request"
+    assert registry.resolve_sampling_backend_class(
+        None
+    ) is registry.resolve_sampling_backend_class("deepinfer")
+
+
+def test_deepinfer_does_not_silently_ignore_batch_stream():
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    with pytest.raises(ValueError, match="per-request"):
+        ServerArgs(model="unused", sampling_stream="batch").resolve_kernel_backends()
 
 
 if __name__ == "__main__":

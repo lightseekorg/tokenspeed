@@ -304,7 +304,7 @@ class TestCLIConfigCompat:
                 "--moe-backend",
                 "deep_gemm_mega_moe",
                 "--sampling-backend",
-                "triton_full",
+                "deepinfer",
                 "--tokenizer-mode",
                 "slow",
                 "--hf-overrides",
@@ -334,7 +334,7 @@ class TestCLIConfigCompat:
             "max_cudagraph_capture_size": 32,
             "cudagraph_capture_sizes": [1, 2, 4],
             "moe_backend": "deep_gemm_mega_moe",
-            "sampling_backend": "triton_full",
+            "sampling_backend": "deepinfer",
             "tokenizer_mode": "slow",
             "hf_overrides": '{"rope_scaling": null}',
             "trust_remote_code": False,
@@ -657,12 +657,8 @@ class TestCLIConfigCompat:
             ([], "requires --sampling-backend greedy"),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
-                for name in ("triton", "triton_full", "flashinfer_full")
+                for name in ("triton", "deepinfer")
             ],
-            (
-                ["--sampling-backend", "flashinfer"],
-                "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain",
-            ),
             (
                 ["--sampling-backend", "greedy", "--enable-output-logprobs"],
                 "does not support --enable-output-logprobs",
@@ -996,6 +992,8 @@ class TestCLIConfigCompat:
     def _resolve_tree(self, algorithm, topk, steps, nodes, **overrides):
         args = self._parse_args(
             [
+                "--sampling-backend",
+                "triton",
                 "--model",
                 "test/model",
                 "--speculative-algorithm",

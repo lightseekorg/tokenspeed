@@ -23,7 +23,7 @@ The following table lists the backend selection parameters and their purposes:
 | `--draft-moe-backend` | MoE backend for the speculative decoding draft model. |
 | `--all2all-backend` | MoE all-to-all backend. |
 | `--deepep-mode` | DeepEP mode: `auto`, `normal`, or `low_latency`. `auto` uses `low_latency` for decode batches and `normal` for prefill batches. `normal` reads its per-expert receive counts on the host, so it forces eager execution and disables CUDA graphs. |
-| `--sampling-backend` | Sampling backend: `greedy` (argmax; under TP with a vocab-parallel LM head and a grammar backend each rank selects its vocabulary shard's best token and only those are gathered, unless output logprobs, cumulative probabilities or NaN detection need whole rows), `flashinfer`, `flashinfer_full`, `triton`, `triton_full`, `ascend_full`, or `sonic` (vendored [sonic-sampler](https://github.com/tachyontrails/sonic-sampler) kernels: one fused Triton pipeline per step; a request with no `top_k`, `top_p`, or `min_p` samples its whole vocabulary (each vocabulary block keeps its best logit plus the request's Gumbel noise), the others select among the top-128 candidates; bf16 logits ranked at bf16 resolution, fp32 logits sampled exactly; under TP with a vocab-parallel LM head each rank selects its vocabulary shard's top-128 and only those are gathered, instead of whole logit rows; kernel configs from a table measured on Blackwell, no startup tuning; see the `--sampling-backend` help for its memory cost). |
+| `--sampling-backend` | `deepinfer` (default), `greedy`, `triton`, or `sonic`. Select the latter three explicitly; see [Sampling backends](#sampling-backends) for capabilities and migration. |
 | `--disable-deepseek-v41-token-blacklist` | Allow DeepSeek V4.1 to generate BOS, PAD, and image control/placeholder token IDs `0, 2, 129262..129264`; these are masked by default. |
 
 **Upgrading with FP8 QSA.** If you omit the flag on an eligible unified worker,
@@ -32,6 +32,54 @@ bytes for BF16 output, reducing the KV pool. The new prefill policy changes the
 L3 and peer cache identity. Old prefixes cannot be reused, and workers with
 different policies cannot share prefixes during a rolling upgrade. Use
 `--disable-qsa-prefill-bf16-scratch` to keep the previous path and cache identity.
+
+## Sampling backends
+
+`deepinfer` is the default on every platform. It requires the `per-request`
+random stream and supports ordinary sampling and fixed-width dense chain
+verification, with temperature, top-k, top-p, min-p, frequency/presence/repetition
+penalties, logit bias and grammar masks. Top-k has no backend-specific cap;
+values above the vocabulary size select the whole vocabulary. It uses full
+vocabulary rows and slot-indexed count and bias tables, so budget their memory
+before increasing the request pool.
+
+The other built-in backends require an explicit selection:
+
+| Backend | Scope |
+| --- | --- |
+| `greedy` | Argmax and exact-match chain or tree verification. Request sampling filters and penalties do not apply. With a vocabulary-parallel head, it can gather only shard winners unless diagnostics need complete rows. |
+| `triton` | Temperature, top-k and top-p sampling, dense or sparse chain verification, and recursive tree verification. Does not apply min-p, penalties or logit bias. Finite top-k must be below 128. Required for adaptive DFlash and experimental block verification. |
+| `sonic` | NVIDIA fused sampling and chain verification with filters, penalties, bias and grammar. Unfiltered requests sample the whole vocabulary; filtered requests select among the top 128 candidates. BF16 candidates are ranked at BF16 resolution. Vocabulary-parallel heads gather shard candidates where possible. Uses slot-indexed count and bias tables; see CLI help for their memory cost. |
+
+DeepInfer does not support trees, sparse selector verification, adaptive
+verification, DP sampling, synthetic acceptance or `--speculative-greedy-drafts`.
+Use `greedy` or `triton` for trees, and `triton` for adaptive DFlash. Native
+DeepSeek V4.1 DSpark requires an explicit `sonic` or `greedy` selection.
+Unsupported combinations fail at startup; no alternate sampler is selected
+automatically. Runtime plugins can register additional sampling backends.
+
+### Migrating sampling configurations
+
+The built-in `flashinfer`, `flashinfer_full`, `triton_full` and `ascend_full`
+sampling backends have been removed. Replace these names in CLI, YAML, Python
+settings and deployment templates with `deepinfer` for ordinary sampling or
+fixed-width dense chains. Remove `--sampling-stream batch` or replace it with
+`--sampling-stream per-request`. Omitting the backend now selects DeepInfer,
+including on AMD and NPU; add `--sampling-backend greedy` to preserve an
+explicit argmax deployment.
+
+For native DeepSeek V4.1 DSpark, select `--sampling-backend sonic` for sampled
+requests on NVIDIA or `--sampling-backend greedy` for argmax. For tree drafts,
+select `greedy` or `triton`; for adaptive DFlash or experimental block
+verification, select `triton`. There is no built-in Ascend adaptive sampler;
+see the [Ascend framework contract](../design/npu-adaptive-verify.md) for plugin
+integration.
+
+Upgrade Prefill and Decode together with matching backend and numerical
+settings. Changing samplers changes random streams and may change fixed-seed
+outputs; recheck correctness and performance for the deployed configuration.
+These removals apply only to sampling: FlashInfer attention, MoE and other
+compute backends keep their existing names.
 
 ## Qwen cache layout
 

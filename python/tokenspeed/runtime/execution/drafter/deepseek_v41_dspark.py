@@ -503,9 +503,7 @@ class DeepseekV41DSpark(BaseDrafter):
         if self.runtime_states.draft_probs is None:
             raise ValueError("V4.1 DSpark requires dense draft_probs")
         if not uses_sampled_dspark_proposals(type(sampling_backend)):
-            raise ValueError(
-                "sampled V4.1 DSpark requires flashinfer, flashinfer_full or sonic"
-            )
+            raise ValueError("sampled V4.1 DSpark requires --sampling-backend sonic")
         if self.draft_model.mapping.attn.tp_size > 1:
             if self.adaptive_verify is not None:
                 raise ValueError("sampled adaptive V4.1 DSpark requires attention TP1")

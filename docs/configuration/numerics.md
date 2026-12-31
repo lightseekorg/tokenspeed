@@ -90,21 +90,14 @@ This flag is off by default, and `rl-bitwise` does not fold it in. Under
 
 ### `--sampling-stream` option
 
-Syntax: `--sampling-stream {batch,per-request}`. Defaults to `per-request` on
-NPU (`--device npu`) and `batch` otherwise.
+Syntax: `--sampling-stream {batch,per-request}`. The default DeepInfer backend
+requires `per-request`, keyed by the request seed and logical token position.
+It rejects an explicit `batch` stream. Other explicitly selected backends
+retain their own random-stream behavior and default to `batch` except on NPU.
 
-- `batch` keys FlashInfer's Philox stream by the batch row, so a request's draw
-  depends on its co-batch. On Ascend (`ascend_full`), `batch` draws all coins
-  from per-slot CPU generators.
-- `per-request` on FlashInfer draws every non-greedy row from a stream keyed by
-  the request's seed and position only, so a request samples the same tokens
-  alone and inside any batch. On Ascend (`ascend_full`), `per-request` keys
-  multi-token chain verification and draft proposal draws by request seed and
-  position on device (`chain_verify_coins`, with separate seed domains for
-  proposal vs. verification), while prefill first-token and single-token
-  (`width == 1`) decode steps still draw from the per-slot CPU generator.
-
-`rl-bitwise` folds this option to `per-request` on non-NPU devices.
+Position-keyed draws do not make model logits batch invariant. Fixed-seed
+comparisons also require identical logits, sampling parameters and request
+state. `rl-bitwise` selects `per-request` on non-NPU devices.
 
 ## Trainer operation order
 

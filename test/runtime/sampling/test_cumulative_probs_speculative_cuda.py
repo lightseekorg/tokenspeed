@@ -20,8 +20,7 @@
 
 """Cumulative target probability through real multi-token chain verification.
 
-Controlled batch-stream coins cover every kept width. Per-request verify
-uses the production position-keyed draws, including during graph replay.
+Per-request verify uses position-keyed draws, including during graph replay.
 """
 
 import sys
@@ -38,7 +37,7 @@ register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="FlashInfer chain verification requires an NVIDIA CUDA GPU",
+    reason="requires an NVIDIA CUDA GPU",
 )
 
 VOCAB = 32768
@@ -48,21 +47,10 @@ BATCH_ROWS = 6
 POOL = 8
 
 
-@pytest.fixture(params=["flashinfer", "flashinfer_full"])
-def backend_pair(request):
+@pytest.fixture
+def backend_pair():
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
-    )
-
-    backend_type = (
-        FlashInferSamplingBackend
-        if request.param == "flashinfer"
-        else FlashInferFullSamplingBackend
-    )
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
 
     def create(*, stream, logprob_order, recorded_proposals):
         config = SamplingBackendConfig(
@@ -77,7 +65,7 @@ def backend_pair(request):
             device="cuda",
             enable_packed_verify=False,
         )
-        return backend_type(config), backend_type(
+        return DeepInferSamplingBackend(config), DeepInferSamplingBackend(
             replace(config, enable_output_cumulative_probs=True)
         )
 
@@ -97,19 +85,6 @@ def _prepare_verify(backend, forced_lengths):
         params,
         num_tokens_per_req=WIDTH,
     )
-    if forced_lengths is None:
-        return
-
-    # Every proposed token has target probability 0.25. For a one-hot
-    # proposal q, both verifier rules accept coin=0.1 and reject coin=0.9.
-    # These are ordinary tensor inputs, updated outside capture as in serving.
-    columns = torch.arange(WIDTH, device="cuda")
-    coins = torch.where(columns < forced_lengths[:, None] - 1, 0.1, 0.9)
-    backend._coins_buf.fill_(0.9)
-    backend._coins_buf[:LIVE_ROWS].copy_(coins)
-    # The replacement is the last supported token in vocabulary order, whose
-    # target C differs from its residual C after the proposal is rejected.
-    backend._final_coins_buf.fill_(0.97)
 
 
 def _set_target_and_proposals(logits, candidates, recorded, *, step):
@@ -179,11 +154,7 @@ def _reference_target_mass(logits, tokens):
 @pytest.mark.parametrize("recorded_proposals", [True], ids=["one_hot_q"])
 @pytest.mark.parametrize(
     "stream,logprob_order,numerics",
-    [
-        ("batch", "torch", "auto"),
-        ("per-request", "torch", "auto"),
-        ("per-request", "blockwise", "rl-bitwise"),
-    ],
+    [("per-request", "torch", "auto"), ("per-request", "blockwise", "rl-bitwise")],
 )
 @pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "cuda_graph"])
 def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(

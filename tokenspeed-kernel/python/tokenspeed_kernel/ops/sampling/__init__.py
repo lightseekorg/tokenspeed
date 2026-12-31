@@ -1157,6 +1157,7 @@ import tokenspeed_kernel.ops.sampling.ascend_vocab_mask  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.deepinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.ascend  # noqa: E402,F401

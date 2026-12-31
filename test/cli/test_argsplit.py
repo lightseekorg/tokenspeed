@@ -126,8 +126,8 @@ def test_tensor_parallel_size_routes_to_engine():
 
 def test_engine_only_flag_routes_to_engine():
     """Anything prepare_server_args accepts but smg does not."""
-    r = _split(["--sampling-backend", "flashinfer"])
-    assert r.engine == ["--sampling-backend", "flashinfer"]
+    r = _split(["--sampling-backend", "deepinfer"])
+    assert r.engine == ["--sampling-backend", "deepinfer"]
     assert r.gateway == []
 
 
@@ -196,7 +196,7 @@ def test_combined_real_invocation():
         "--reasoning-parser",
         "qwen3",
         "--sampling-backend",
-        "flashinfer",
+        "deepinfer",
         "--policy",
         "cache_aware",
     ]
@@ -211,7 +211,7 @@ def test_combined_real_invocation():
         "--reasoning-parser",
         "qwen3",
         "--sampling-backend",
-        "flashinfer",
+        "deepinfer",
     ]
     # Gateway: --model (fan-out), --port, parsers, --policy.
     assert r.gateway == [

@@ -80,7 +80,11 @@ synthetic laws before every replay and times allocation, CSR publication, verify
 and sampling together; it never calls the observation hook and therefore leaves
 regression weights unchanged.
 
-Opt in with `--enable-adaptive-verify` on a supported chain model. Startup profiling calibrates captured tiers before admission. Each batch's context
+Opt in with `--enable-adaptive-verify --sampling-backend triton` on a supported
+chain model. The `rl-bitwise` envelope does not admit Triton, so adaptive
+DFlash is unavailable with that envelope. Startup profiling calibrates captured
+tiers before admission. Each
+batch's context
 ladder is clipped to the largest synthetic working set that fits disjoint cache
 pages on every rank; no measurements are extrapolated beyond that coverage.
 Each timed replay has grammar work queued before timing, and post-replay NaN
@@ -112,17 +116,9 @@ rows. Decode installs them in the request slot before the first verify. Later
 rounds use the local proposal table. The sampler and the allocator read the
 same verification slots, including the reserved slot for isolated failures.
 A multi-token packed chain requires exactly one recorded proposal law.
-FlashInfer consumes dense rows, including one-hot proposals.
-Its compact rows use the same native temperature, top-k and deterministic top-p
-renormalization as uniform verify, gathering filters from the original request
-slots. Both paths use generic filters for vocabularies smaller than 1024. The packed
-FlashInfer sampler kernel handles both greedy and stochastic parameters, while
-DFlash's adaptive controller retains native full-width verification whenever an
-active row has no completed N-2 feedback from a valid proposal law (including
-greedy requests and steady mixed
-batches). Startup profiles the representative nucleus path; the fast FlashInfer
-backend does not support min-p, and the penalty-bearing full backend has no
-packed path. The Triton
+The adaptive controller retains native full-width verification whenever an
+active row has no completed N-2 feedback from a valid proposal law, including
+greedy requests and steady mixed batches. The Triton
 packed chain consumes the DFlash2 sparse selector records. Sparse rejection
 sampling uses the native finite-top-k or no-filter per-row kernels with CSR
 coordinates. The boundary row is a bonus draw; it never tests the unverified
@@ -136,12 +132,6 @@ passes them through the attention backend's graph selection before looking up
 the captured graph. Sparse packed and native rows share position-keyed random
 streams. Dense block and packed chain trajectories may differ, so compare
 their distributions.
-
-Adaptive DFlash rejects FlashInfer under bitwise numerics envelopes. A peer
-can force the batch onto native verification, which draws acceptance coins
-from a different random stream than packed verification. The same request
-seed can then produce different tokens across batches. Disable adaptive
-verification to keep FlashInfer with `--numerics rl-bitwise`.
 
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so
@@ -162,12 +152,6 @@ The drafter owns the host controller and device state independently. The
 controller retains no device allocation callbacks. Device state receives the
 controller and profiling inputs only for the duration of a call. Pending copies
 retain copy storage but have no references back to the drafter.
-
-The NVIDIA CuTe packed verifier uses the exact `max(p - q, 0)` residual and
-falls back to the target row's lowest-index argmax when its residual mass is
-zero. Native FlashInfer keeps its existing `d - 1` zero-residual boundary
-handling, while Ascend packed verification samples from the complete target
-distribution `p` in that case.
 
 Initial DFlash packed MHA admission is restricted to SM90 (Hopper) GPUs
 (`current_platform().is_hopper`); SM100 (Blackwell) and other GPU architectures
