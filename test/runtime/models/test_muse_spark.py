@@ -24,6 +24,7 @@ import json
 import math
 import os
 import sys
+import weakref
 from dataclasses import dataclass, replace
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -793,6 +794,11 @@ def test_monokernel_entry_reads_the_bound_group_at_decode(requests: int) -> None
         assert state.owned is owned and owned.shape == (rows, 1024)
         assert state.row_lengths("full", ends, requests, chain) is lengths
         assert lengths.shape == (rows,)
+        # After the step nothing keeps its buffers.
+        buffers = [weakref.ref(owned), weakref.ref(lengths)]
+        del owned, current, lengths
+        state.finish_step()
+        assert [buffer() for buffer in buffers] == [None, None]
 
 
 def test_a_monokernel_step_brackets_the_layers_and_keeps_the_regular_capture() -> None:

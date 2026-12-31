@@ -617,6 +617,14 @@ class MuseSparkMonokernelState(MonokernelState):
         self.owned = None
         self.seq_lens = {}
 
+    def finish_step(self) -> torch.Tensor | None:
+        lm_head_input = super().finish_step()
+        # The next step makes its own. Kept until then, they would hold GPU
+        # memory while the weights are released between steps.
+        self.owned = None
+        self.seq_lens = {}
+        return lm_head_input
+
     def stores_taps(self, rows: int, ctx: ForwardContext) -> bool:
         """Whether a step of ``rows`` rows would store every tap in its
         launches. The draft asks before the forward, and then attaches no
