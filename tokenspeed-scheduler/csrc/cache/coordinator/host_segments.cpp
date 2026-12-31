@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -664,7 +665,9 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     }
     // These snapshots and indexes live for one plan only. Allocate their
     // nodes together and release them after producing the owning result.
-    std::pmr::monotonic_buffer_resource scratch;
+    static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
+    alignas(std::max_align_t) std::byte scratch_buf[kInlineScratchBytes];
+    std::pmr::monotonic_buffer_resource scratch{scratch_buf, sizeof(scratch_buf)};
     std::size_t num_placed_segments = segments.size();
 
     // What one victim takes from the Host: its entries in eviction order
@@ -726,58 +729,42 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         bool on_disk{false};
     };
     const BlockPool* disk_pool = store_.DiskPool();
-    const auto on_disk = [&](std::size_t group, const CacheKey& key) {
-        return disk_pool != nullptr && store_.Groups()[group].Index().Contains(*disk_pool, key);
-    };
+    const bool demotes_checkpoints = evictor_.DemotesCheckpoints();
     struct HostEntries {
         explicit HostEntries(std::pmr::memory_resource* resource) : states{resource}, all{resource} {}
         std::pmr::vector<HostEntry> states;
         std::pmr::vector<HostEntry> all;
+        bool states_loaded{false};
         bool all_loaded{false};
     };
     std::pmr::unordered_map<const BoundaryTree::Node*, HostEntries> host_entries{&scratch};
     const auto entries_for = [&](const BoundaryTree::Node& node) -> HostEntries& {
         return host_entries.try_emplace(&node, &scratch).first->second;
     };
-    std::vector<const BoundaryTree::Node*> state_candidates;
-    std::pmr::unordered_set<const BoundaryTree::Node*> listed{&scratch};
-    // Read every State group before ranking a boundary: an unpinned group
-    // can share its checkpoint with a pinned group. Borrow the index's key
-    // and metadata together instead of copying keys and looking them up again.
-    for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
-        if (!store_.GroupIsState(i)) {
-            continue;
+    const auto states_of = [&](const BoundaryTree::Node& node) -> const std::pmr::vector<HostEntry>& {
+        HostEntries& entries = entries_for(node);
+        if (!entries.states_loaded) {
+            const std::span<const BoundaryTree::HostStateMember> members = node.HostStateMembers();
+            entries.states.reserve(members.size());
+            for (const BoundaryTree::HostStateMember& member : members) {
+                entries.states.push_back(HostEntry{.group_id = member.group_id,
+                                                   .location = (*member.block)->Location(),
+                                                   .in_use = !member.block->unique(),
+                                                   .last_access_epoch = *member.epoch,
+                                                   .demoted = demotes_checkpoints && *member.demoted,
+                                                   .on_disk = member.on_disk});
+            }
+            entries.states_loaded = true;
         }
-        store_.Groups()[i].Index().ForEachEntry(
-            *store_.HostPool(), [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot& entry) {
-                const BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
-                if (node == nullptr) {
-                    return;
-                }
-                if (!entry.pinned && listed.insert(node).second) {
-                    state_candidates.push_back(node);
-                }
-                if (key.namespace_id == kDefaultCacheNamespaceId && key.group_id == store_.Groups()[i].Id() &&
-                    key.page_offset == 0) {
-                    std::pmr::vector<HostEntry>& states = entries_for(*node).states;
-                    if (states.empty()) {
-                        states.reserve(store_.NumStateGroups());
-                    }
-                    states.push_back(HostEntry{.group_id = key.group_id,
-                                               .location = entry.location,
-                                               .in_use = entry.pinned,
-                                               .last_access_epoch = entry.metadata.eviction.last_access_epoch,
-                                               .demoted = evictor_.IsDemotedEntry(entry.metadata),
-                                               .on_disk = on_disk(i, key)});
-                }
-            });
-    }
+        return entries.states;
+    };
     const auto host_entries_of = [&](const BoundaryTree::Node& node) -> const std::pmr::vector<HostEntry>& {
         HostEntries& entries = entries_for(node);
         if (!entries.all_loaded) {
+            const std::pmr::vector<HostEntry>& states = states_of(node);
             // The boundary counts all its indexed Host entries, including State.
             entries.all.reserve(static_cast<std::size_t>(node.Entries(BoundaryTree::kHost)));
-            entries.all = entries.states;
+            entries.all = states;
             store_.ForEachBoundaryKey(
                 CacheKey{.content_hash = node.hash}, node.tail_tokens, [&](std::size_t i, const CacheKey& key) {
                     if (store_.GroupIsState(i)) {
@@ -789,7 +776,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                                                         .in_use = entry->pinned,
                                                         .last_access_epoch = entry->metadata.eviction.last_access_epoch,
                                                         .demoted = false,
-                                                        .on_disk = on_disk(i, key)});
+                                                        .on_disk = entry->has_disk_peer});
                     }
                 });
             entries.all_loaded = true;
@@ -831,42 +818,16 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     // diverge before the deeper frontier even within the same request cohort.
     // A continued tail retains its existing priority so old input tails do
     // not crowd out other sessions after the request has moved on.
-    std::pmr::unordered_map<std::uint64_t, std::pmr::vector<const BoundaryTree::Node*>> device_checkpoints_by_epoch{
-        &scratch};
-    bool device_checkpoints_indexed = false;
     const auto device_continues_checkpoint = [&](const BoundaryTree::Node& checkpoint) {
-        if (checkpoint.tail_tokens == 0 || checkpoint.latest_state_access_epoch == 0) {
+        const std::uint64_t epoch = checkpoint.LatestStateAccessEpoch();
+        if (checkpoint.tail_tokens == 0 || epoch == 0) {
             return false;
         }
         const BoundaryTree::Node* root = checkpoint.parent;
         if (root == nullptr) {
             return false;
         }
-        if (!device_checkpoints_indexed) {
-            // Most old tails have no Device checkpoint from the same request.
-            // Index the Device State entries once, including pinned entries,
-            // instead of walking all deeper token pages for every Host tail.
-            std::pmr::unordered_set<const BoundaryTree::Node*> indexed{&scratch};
-            for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
-                if (!store_.GroupIsState(i)) {
-                    continue;
-                }
-                store_.Groups()[i].Index().ForEachEntry(
-                    store_.DevicePool(), [&](const CacheKey& key, const PrefixCacheIndex::CachedBlockSnapshot&) {
-                        const BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
-                        if (node != nullptr && node->HasCheckpoint(BoundaryTree::kDevice) &&
-                            indexed.insert(node).second) {
-                            device_checkpoints_by_epoch[node->latest_state_access_epoch].push_back(node);
-                        }
-                    });
-            }
-            device_checkpoints_indexed = true;
-        }
-        const auto found = device_checkpoints_by_epoch.find(checkpoint.latest_state_access_epoch);
-        if (found == device_checkpoints_by_epoch.end()) {
-            return false;
-        }
-        for (const BoundaryTree::Node* node : found->second) {
+        for (const BoundaryTree::Node* node : store_.Boundaries().DeviceCheckpointsAtStateEpoch(epoch)) {
             if (node->boundary_tokens <= checkpoint.boundary_tokens) {
                 continue;
             }
@@ -915,31 +876,30 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         CacheBlockLocation first_entry_location;
         CacheEvictor::HostEvictionCounts CacheEvictor::HostEvictionStats::*reason{nullptr};
     };
-    const auto ranks_after = [](const Candidate& lhs, const Candidate& rhs) {
-        return std::tuple{lhs.victim_class,
-                          lhs.epoch_sort_key,
-                          -lhs.aged_distance,
-                          lhs.aged_epoch,
-                          lhs.boundary_tokens,
-                          lhs.first_entry_location.lcm_block_id,
-                          lhs.first_entry_location.slot_index} > std::tuple{rhs.victim_class,
-                                                                            rhs.epoch_sort_key,
-                                                                            -rhs.aged_distance,
-                                                                            rhs.aged_epoch,
-                                                                            rhs.boundary_tokens,
-                                                                            rhs.first_entry_location.lcm_block_id,
-                                                                            rhs.first_entry_location.slot_index};
+    const auto rank_tuple = [](VictimClass victim_class, std::uint64_t epoch_sort_key, std::int32_t aged_distance,
+                               std::uint64_t aged_epoch, std::int32_t boundary_tokens, std::int32_t lcm_block_id,
+                               std::int32_t slot_index) {
+        return std::tuple{victim_class,    epoch_sort_key, -aged_distance, aged_epoch,
+                          boundary_tokens, lcm_block_id,   slot_index};
+    };
+    const auto candidate_rank = [&](const Candidate& c) {
+        return rank_tuple(c.victim_class, c.epoch_sort_key, c.aged_distance, c.aged_epoch, c.boundary_tokens,
+                          c.first_entry_location.lcm_block_id, c.first_entry_location.slot_index);
+    };
+    using RankKey = decltype(candidate_rank(std::declval<const Candidate&>()));
+    const auto ranks_after = [&](const Candidate& lhs, const Candidate& rhs) {
+        return candidate_rank(lhs) > candidate_rank(rhs);
     };
     std::priority_queue<Candidate, std::pmr::vector<Candidate>, decltype(ranks_after)> candidates{
         ranks_after, std::pmr::vector<Candidate>{&scratch}};
-    const auto add_candidate = [&](const BoundaryTree::Node& node) {
+    const auto add_candidate = [&](const BoundaryTree::Node& node) -> std::optional<RankKey> {
         // A Host-only checkpoint's rank and first location come from State.
         // Read its history only when its class needs it or it becomes a victim.
         std::size_t num_checkpoint_entries = 0;
         std::size_t num_demoted_checkpoint_entries = 0;
         std::uint64_t state_epoch = 0;
         std::optional<CacheBlockLocation> first_entry_location;
-        for (const HostEntry& entry : entries_for(node).states) {
+        for (const HostEntry& entry : states_of(node)) {
             if (!taken.contains(entry.location)) {
                 ++num_checkpoint_entries;
                 num_demoted_checkpoint_entries += entry.demoted ? 1 : 0;
@@ -958,7 +918,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             }
         }
         if (!first_entry_location) {
-            return;
+            return std::nullopt;
         }
         Candidate candidate{.candidate_node = &node,
                             .boundary_tokens = node.boundary_tokens,
@@ -1022,7 +982,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             if (candidate.victim_class == VictimClass::kHostOnly && disk_pool != nullptr &&
                 !takes_dirty.contains(&node) &&
                 std::ranges::all_of(
-                    num_checkpoint_entries > 0 ? entries_for(node).states : host_entries_of(node),
+                    num_checkpoint_entries > 0 ? states_of(node) : host_entries_of(node),
                     [&](const HostEntry& entry) { return taken.contains(entry.location) || entry.on_disk; })) {
                 candidate.victim_class = VictimClass::kClean;
                 candidate.reason = &CacheEvictor::HostEvictionStats::clean;
@@ -1033,22 +993,195 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                 candidate.victim_class = VictimClass::kHostTailCheckpoint;
             }
         }
+        const RankKey rank = candidate_rank(candidate);
         candidates.push(candidate);
+        return rank;
     };
 
-    // The candidate nodes: every Host checkpoint boundary, found through
-    // the State groups' unpinned Host entries, and every Host leaf no Host
-    // checkpoint boundary depends on (every Host leaf without State
-    // groups). The Host's KV entries are never scanned.
-    for (const BoundaryTree::Node* node : state_candidates) {
-        add_candidate(*node);
-    }
-    for (const BoundaryTree::Node* leaf = store_.Boundaries().FirstHostLeaf(); leaf != nullptr;
-         leaf = leaf->next_host_leaf) {
-        if (leaf->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] == 0) {
+    const auto find_pinned_host_state = [](const BoundaryTree::Node& node) -> const CacheBlockRef* {
+        if (node.PinnedHostEntries() == 0) {
+            return nullptr;
+        }
+        for (const BoundaryTree::HostStateMember& member : node.HostStateMembers()) {
+            if (!member.block->unique()) {
+                return member.block;
+            }
+        }
+        return nullptr;
+    };
+
+    // Nodes already added from initial sources (checkpointless leaves, dead
+    // Host states, Device-covered/superseded checkpoints, aged checkpoints, or
+    // the ordered Host State buckets), so no node enters twice.
+    FlatHashSet<const BoundaryTree::Node*> queued_initial{&scratch};
+    std::vector<HostPlacementPlan::DiscoveredHostStatePin> discovered_host_state_pins;
+
+    // Seed every checkpointless Host leaf (every Host leaf without State
+    // groups; only Host leaves with no Host checkpoint in their subtree when
+    // State groups exist).
+    for (const BoundaryTree::Node* leaf = store_.Boundaries().FirstCheckpointlessHostLeaf(); leaf != nullptr;
+         leaf = leaf->next_checkpointless_host_leaf) {
+        if (queued_initial.insert(leaf)) {
             add_candidate(*leaf);
         }
     }
+
+    // Seed every kDead and kCoveredByDevice (duplicate or superseded) Host
+    // State checkpoint from BoundaryTree's targeted lists so the ordered Host
+    // State buckets below only need to serve kDemoted..kHostOnly lazily.
+    const bool has_host_state_ranking = store_.Boundaries().RanksHostStateSegments();
+    if (has_host_state_ranking) {
+        for (const BoundaryTree::Node* node = store_.Boundaries().FirstDeadHostState(); node != nullptr;
+             node = node->NextDeadHostState()) {
+            if (((node->tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node->hash)) ||
+                 node->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] == 0) &&
+                find_pinned_host_state(*node) == nullptr && queued_initial.insert(node)) {
+                add_candidate(*node);
+            }
+        }
+        for (const BoundaryTree::Node* node = store_.Boundaries().FirstHostDeviceCheckpoint(); node != nullptr;
+             node = node->NextHostDeviceCheckpoint()) {
+            if (store_.DeviceBoundaryComplete(*node) && find_pinned_host_state(*node) == nullptr &&
+                queued_initial.insert(node)) {
+                add_candidate(*node);
+            }
+        }
+        for (const std::uint64_t epoch : store_.Boundaries().ActiveSupersededTailEpochs()) {
+            for (const BoundaryTree::Node* tail = store_.Boundaries().FirstHostTailAtStateEpoch(epoch); tail != nullptr;
+                 tail = tail->NextHostTailInEpoch()) {
+                const BoundaryTree::Node* page = tail->parent;
+                if (page == nullptr) {
+                    continue;
+                }
+                const std::int32_t deeper_dev = page->checkpoint_boundaries_in_subtree[BoundaryTree::kDevice] -
+                                                (page->HasCheckpoint(BoundaryTree::kDevice) ? 1 : 0);
+                if (deeper_dev >= 1 && find_pinned_host_state(*tail) == nullptr && device_continues_checkpoint(*tail) &&
+                    queued_initial.insert(tail)) {
+                    add_candidate(*tail);
+                }
+            }
+        }
+    }
+
+    const bool has_disk = disk_pool != nullptr;
+    const bool tail_first = store_.EvictionConfig().evict_host_tail_checkpoints_first;
+    const std::array<VictimClass, BoundaryTree::kNumHostStateBuckets> bucket_classes{
+        demotes_checkpoints ? VictimClass::kDemoted : (has_disk ? VictimClass::kClean : VictimClass::kHostOnly),
+        demotes_checkpoints ? VictimClass::kDemoted
+                            : (tail_first ? VictimClass::kHostTailCheckpoint : VictimClass::kHostOnly),
+        demotes_checkpoints ? VictimClass::kDemoted : VictimClass::kHostOnly,
+        VictimClass::kClean,
+        tail_first ? VictimClass::kHostTailCheckpoint : VictimClass::kHostOnly,
+        VictimClass::kHostOnly,
+    };
+    std::array<BoundaryTree::HostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> bucket_it{};
+    std::array<BoundaryTree::HostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> bucket_end{};
+    std::array<BoundaryTree::AgedHostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> aged_it{};
+    std::array<BoundaryTree::AgedHostStateOrder::const_iterator, BoundaryTree::kNumHostStateBuckets> aged_end{};
+    if (has_host_state_ranking) {
+        if (aging.tree != nullptr) {
+            _assert(store_.Boundaries().TracksAgedHostState(),
+                    "aged Host State orders must be active when checkpoint retention is enabled");
+        }
+        for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+            const auto bucket = static_cast<BoundaryTree::HostStateBucket>(b);
+            const auto& order = store_.Boundaries().RankedHostStateBucket(bucket);
+            bucket_it[b] = order.begin();
+            bucket_end[b] = order.end();
+            if (aging.tree != nullptr) {
+                const auto& aged_order = store_.Boundaries().RankedAgedHostStateBucket(bucket);
+                aged_it[b] = aged_order.begin();
+                aged_end[b] = aged_order.end();
+            }
+        }
+    }
+    const auto advance_bucket = [&](std::size_t b) {
+        while (bucket_it[b] != bucket_end[b]) {
+            BoundaryTree::Node* node = bucket_it[b]->second;
+            if (queued_initial.contains(node)) {
+                ++bucket_it[b];
+                continue;
+            }
+            if (const CacheBlockRef* pin = find_pinned_host_state(*node)) {
+                discovered_host_state_pins.push_back({node, pin});
+                ++bucket_it[b];
+                continue;
+            }
+            break;
+        }
+    };
+    const auto advance_aged_bucket = [&](std::size_t b) {
+        while (aged_it[b] != aged_end[b]) {
+            BoundaryTree::Node* node = aged_it[b]->second;
+            if (queued_initial.contains(node)) {
+                ++aged_it[b];
+                continue;
+            }
+            if (const CacheBlockRef* pin = find_pinned_host_state(*node)) {
+                discovered_host_state_pins.push_back({node, pin});
+                ++aged_it[b];
+                continue;
+            }
+            break;
+        }
+    };
+    // Ensures `candidates.top()` is globally <= every remaining unmaterialized
+    // Host State candidate across both unaged and per-bucket aged orders,
+    // materializing at most one entry per victim popped.
+    const auto ensure_next_candidate = [&] {
+        if (!has_host_state_ranking) {
+            return;
+        }
+        while (true) {
+            std::size_t best_bucket = BoundaryTree::kNumHostStateBuckets;
+            bool best_is_aged = false;
+            RankKey best_rank{};
+            const auto consider = [&](std::size_t b, bool is_aged, const RankKey& rank) {
+                if (best_bucket == BoundaryTree::kNumHostStateBuckets || rank < best_rank) {
+                    best_bucket = b;
+                    best_is_aged = is_aged;
+                    best_rank = rank;
+                }
+            };
+            for (std::size_t b = 0; b < BoundaryTree::kNumHostStateBuckets; ++b) {
+                advance_bucket(b);
+                if (bucket_it[b] != bucket_end[b]) {
+                    const BoundaryTree::HostStateKey& k = bucket_it[b]->first;
+                    consider(b, /*is_aged=*/false,
+                             rank_tuple(bucket_classes[b], k.state_epoch, /*aged_distance=*/0, /*aged_epoch=*/0,
+                                        k.boundary_tokens, k.first_lcm_block_id, k.first_slot_index));
+                }
+                if (aging.tree != nullptr) {
+                    advance_aged_bucket(b);
+                    if (aged_it[b] != aged_end[b]) {
+                        const BoundaryTree::AgedHostStateKey& k = aged_it[b]->first;
+                        consider(b, /*is_aged=*/true,
+                                 rank_tuple(bucket_classes[b], aging.cutoff_epoch, -k.neg_aged_distance, k.state_epoch,
+                                            k.boundary_tokens, k.first_lcm_block_id, k.first_slot_index));
+                    }
+                }
+            }
+            if (best_bucket == BoundaryTree::kNumHostStateBuckets) {
+                break;
+            }
+            if (!candidates.empty() && !(best_rank < candidate_rank(candidates.top()))) {
+                break;
+            }
+            const BoundaryTree::Node* node = nullptr;
+            if (best_is_aged) {
+                node = aged_it[best_bucket]->second;
+                ++aged_it[best_bucket];
+            } else {
+                node = bucket_it[best_bucket]->second;
+                ++bucket_it[best_bucket];
+            }
+            if (queued_initial.insert(node)) {
+                const std::optional<RankKey> materialized = add_candidate(*node);
+                _assert(!materialized || !(*materialized < best_rank),
+                        "materialized Host State candidate must not rank below its bucket key");
+            }
+        }
+    };
 
     // One joint fit over every segment: victims leave the shadow until
     // every row fits or no candidate is left.
@@ -1083,6 +1216,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         }
     };
     while (!fits_after_removals()) {
+        ensure_next_candidate();
         // Descendants taken in this plan can bring an aged checkpoint within
         // the leaf distance, where it ranks by its own use.
         while (!candidates.empty() && candidates.top().aged_distance != 0 &&
@@ -1091,6 +1225,7 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
             candidates.pop();
             unaged.insert(node);
             add_candidate(*node);
+            ensure_next_candidate();
         }
         // Existing dead and Device-covered segments retain their priority.
         // Reclaim safe duplicates before the only copy of a checkpoint,
@@ -1321,7 +1456,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         }
     }
 
-    HostPlacementPlan plan{.num_placed = num_placed_segments};
+    HostPlacementPlan plan{.num_placed = num_placed_segments,
+                           .discovered_host_state_pins = std::move(discovered_host_state_pins)};
     for (const Victim& victim : victims) {
         if (!victim.required) {
             continue;
@@ -1877,6 +2013,9 @@ HostCache::HostAllocationBatch HostCache::acquireHostPlacement(const HostPlaceme
                                                                std::span<const std::uint32_t> group_ids,
                                                                std::span<const std::int32_t> buckets,
                                                                std::span<const HostSegmentRows> segments) {
+    for (const auto& [node, block] : plan.discovered_host_state_pins) {
+        store_.Boundaries().SuspendHostStateSegment(*node, *block);
+    }
     if (plan.tiered) {
         const auto victims = TieredVictims(plan.tiered, std::pmr::get_default_resource());
         FatalCheck(evictor_

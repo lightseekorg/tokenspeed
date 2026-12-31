@@ -50,30 +50,31 @@ protected:
     ExecutionPlan StartSeedEviction() {
         Submit(RequestSpec{.request_id = "seed", .tokens = MakeTokens(8), .max_new_tokens = 1});
         const ExecutionPlan seed = PlanOnce();
-        EXPECT_NE(FindForwardBatch(seed), nullptr);
+        CHECK(FindForwardBatch(seed) != nullptr);
         SendForwardDone("seed", {900});
         SendFinish("seed");
 
         Submit(RequestSpec{.request_id = "pressure", .tokens = MakeTokens(23, 101), .max_new_tokens = 1});
         ExecutionPlan pressure = PlanOnce();
-        EXPECT_NE(FindForwardBatch(pressure), nullptr);
-        EXPECT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(pressure).empty());
+        CHECK(FindForwardBatch(pressure) != nullptr);
+        CHECK_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(pressure).empty());
         SendForwardDone("pressure", {900});
         SendFinish("pressure");
         return pressure;
     }
 };
 
-TEST_F(PendingPrefixStoreTest, WaitsForItsCopyWhileAnUnrelatedPromptRuns) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PendingPrefixStoreTest>,
+                 "PendingPrefixStoreTest.WaitsForItsCopyWhileAnUnrelatedPromptRuns") {
     const ExecutionPlan store = StartSeedEviction();
     Submit({RequestSpec{.request_id = "hit", .tokens = MakeTokens(9), .max_new_tokens = 1},
             RequestSpec{.request_id = "other", .tokens = MakeTokens(4, 501), .max_new_tokens = 1}});
     const ExecutionPlan waiting = PlanOnce();
     const ForwardBatch* other = FindForwardBatch(waiting);
-    ASSERT_NE(other, nullptr);
-    EXPECT_EQ(other->request_ids, std::vector<std::string>{"other"});
-    EXPECT_TRUE(waiting.aborts.empty());
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
+    REQUIRE(other != nullptr);
+    CHECK(other->request_ids == std::vector<std::string>{"other"});
+    CHECK(waiting.aborts.empty());
+    CHECK(scheduler_->RetractedSize() == 0u);
     SendForwardDone("other", {900});
     SendFinish("other");
 
@@ -81,33 +82,35 @@ TEST_F(PendingPrefixStoreTest, WaitsForItsCopyWhileAnUnrelatedPromptRuns) {
     AckWriteBacks(store);
     const ExecutionPlan resumed = PlanOnce();
     const ForwardBatch* hit = FindForwardBatch(resumed);
-    ASSERT_NE(hit, nullptr);
-    ASSERT_EQ(hit->request_ids, std::vector<std::string>{"hit"});
-    EXPECT_EQ(hit->extend_prefix_lens, std::vector<std::int32_t>{8});
-    EXPECT_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(resumed).empty());
+    REQUIRE(hit != nullptr);
+    REQUIRE(hit->request_ids == std::vector<std::string>{"hit"});
+    CHECK(hit->extend_prefix_lens == std::vector<std::int32_t>{8});
+    CHECK_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(resumed).empty());
 }
 
-TEST_F(PendingPrefixStoreTest, AnUnrelatedCopyDoesNotDelayAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PendingPrefixStoreTest>,
+                 "PendingPrefixStoreTest.AnUnrelatedCopyDoesNotDelayAdmission") {
     const ExecutionPlan store = StartSeedEviction();
     Submit(RequestSpec{.request_id = "other", .tokens = MakeTokens(9, 501), .max_new_tokens = 1});
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"other"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{0});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == std::vector<std::string>{"other"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{0});
     AckWriteBacks(store);
 }
 
-TEST_F(PendingPrefixStoreTest, ARequestThatForbidsReuseDoesNotWaitForItsCopy) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PendingPrefixStoreTest>,
+                 "PendingPrefixStoreTest.ARequestThatForbidsReuseDoesNotWaitForItsCopy") {
     const ExecutionPlan store = StartSeedEviction();
     RequestSpec request{.request_id = "uncached", .tokens = MakeTokens(9), .max_new_tokens = 1};
     request.max_cached_prefix_tokens = 0;
     Submit(request);
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, std::vector<std::string>{"uncached"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{0});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == std::vector<std::string>{"uncached"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{0});
     AckWriteBacks(store);
 }
 
@@ -135,9 +138,9 @@ protected:
             Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(length), .max_new_tokens = 1});
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
-            ASSERT_EQ(batch->request_ids, std::vector<std::string>{id});
-            ASSERT_EQ(batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0), length);
+            REQUIRE(batch != nullptr);
+            REQUIRE(batch->request_ids == std::vector<std::string>{id});
+            REQUIRE(batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0) == length);
             AckWriteBacks(plan);
             SendForwardDone(id, {900});
             SendFinish(id);
@@ -145,18 +148,19 @@ protected:
     }
 };
 
-TEST_F(SamePlanPrefixStoreTest, WaitsForAnEarlierAdmissionInTheSamePlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SamePlanPrefixStoreTest>,
+                 "SamePlanPrefixStoreTest.WaitsForAnEarlierAdmissionInTheSamePlan") {
     SeedBranches();
     Submit({RequestSpec{.request_id = "pressure", .tokens = MakeTokens(60, 101), .max_new_tokens = 1},
             RequestSpec{.request_id = "hit", .tokens = MakeTokens(9), .max_new_tokens = 1},
             RequestSpec{.request_id = "other", .tokens = MakeTokens(4, 501), .max_new_tokens = 1}});
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"pressure", "other"}));
-    EXPECT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
-    EXPECT_TRUE(plan.aborts.empty());
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == (std::vector<std::string>{"pressure", "other"}));
+    CHECK_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+    CHECK(plan.aborts.empty());
+    CHECK(scheduler_->RetractedSize() == 0u);
     // Only the copy changes hit visibility. Keep pressure's allocation alive.
     AckWriteBacks(plan);
     SendForwardDone("pressure", {900});
@@ -164,24 +168,25 @@ TEST_F(SamePlanPrefixStoreTest, WaitsForAnEarlierAdmissionInTheSamePlan) {
     SendFinish("other");
     const ExecutionPlan resumed = PlanOnce();
     const ForwardBatch* hit = FindForwardBatch(resumed);
-    ASSERT_NE(hit, nullptr);
-    ASSERT_GE(hit->NumExtends(), 1u);
-    EXPECT_EQ(hit->request_ids.front(), "hit");
-    EXPECT_EQ(hit->extend_prefix_lens.front(), 8);
-    EXPECT_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(resumed).empty());
+    REQUIRE(hit != nullptr);
+    REQUIRE(hit->NumExtends() >= 1u);
+    CHECK(hit->request_ids.front() == "hit");
+    CHECK(hit->extend_prefix_lens.front() == 8);
+    CHECK_FALSE(ExtractCacheOpsOfKind<LoadBackBatch>(resumed).empty());
 }
 
-TEST_F(SamePlanPrefixStoreTest, ARecordedStoreDoesNotDelayAPromptThatForbidsReuse) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SamePlanPrefixStoreTest>,
+                 "SamePlanPrefixStoreTest.ARecordedStoreDoesNotDelayAPromptThatForbidsReuse") {
     SeedBranches();
     RequestSpec uncached{.request_id = "uncached", .tokens = MakeTokens(9), .max_new_tokens = 1};
     uncached.max_cached_prefix_tokens = 0;
     Submit({RequestSpec{.request_id = "pressure", .tokens = MakeTokens(60, 101), .max_new_tokens = 1}, uncached});
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"pressure", "uncached"}));
-    EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{0, 0}));
-    EXPECT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"pressure", "uncached"}));
+    CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{0, 0}));
+    CHECK_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(plan).empty());
 }
 
 // Write-through streaming with a Host store hold
@@ -229,11 +234,14 @@ protected:
     void StartHeldDecode(const std::string& id) {
         Submit(RequestSpec{.request_id = id, .tokens = MakeTokens(4), .max_new_tokens = 32});
         const ExecutionPlan prefill = Step();
-        ASSERT_TRUE(WriteBackIds(prefill).empty());
+        REQUIRE(WriteBackIds(prefill).empty());
         const ExecutionPlan first_decode = Step();
-        ASSERT_EQ(FindForwardBatch(first_decode)->request_ids, std::vector<std::string>{id});
-        ASSERT_TRUE(WriteBackIds(first_decode).empty()) << "a decode-only plan holds the store it started";
-        ASSERT_TRUE(scheduler_->HasUnplannedWriteBacks());
+        REQUIRE(FindForwardBatch(first_decode)->request_ids == std::vector<std::string>{id});
+        {
+            INFO("a decode-only plan holds the store it started");
+            REQUIRE(WriteBackIds(first_decode).empty());
+        }
+        REQUIRE(scheduler_->HasUnplannedWriteBacks());
     }
 
     std::int32_t hold_plans_{4};
@@ -241,79 +249,102 @@ protected:
     std::int32_t next_token_{900};
 };
 
-TEST_F(HostStoreHoldTest, DecodePlansHoldTheStoreUntilItsAgeCap) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>,
+                 "HostStoreHoldTest.DecodePlansHoldTheStoreUntilItsAgeCap") {
     StartHeldDecode("a");  // the store started in this plan: age 0
     for (std::int32_t age = 1; age < hold_plans_; ++age) {
         const ExecutionPlan decode = Step();
-        ASSERT_NE(FindForwardBatch(decode), nullptr);
-        EXPECT_TRUE(WriteBackIds(decode).empty()) << "age " << age;
-        EXPECT_TRUE(scheduler_->HasUnplannedWriteBacks());
+        REQUIRE(FindForwardBatch(decode) != nullptr);
+        {
+            INFO("age " << age);
+            CHECK(WriteBackIds(decode).empty());
+        }
+        CHECK(scheduler_->HasUnplannedWriteBacks());
     }
     const ExecutionPlan capped = Step();
-    ASSERT_NE(FindForwardBatch(capped), nullptr);
+    REQUIRE(FindForwardBatch(capped) != nullptr);
     const std::vector<CacheOperation> stores = ExtractCacheOpsOfKind<WriteBackBatch>(capped);
-    ASSERT_EQ(stores.size(), 1u) << "the plan at the age cap emits every held store in one batch";
+    {
+        INFO("the plan at the age cap emits every held store in one batch");
+        REQUIRE(stores.size() == 1u);
+    }
     const auto& batch = std::get<WriteBackBatch>(stores.front());
-    EXPECT_FALSE(batch.op_ids.empty());
-    EXPECT_TRUE(std::ranges::all_of(batch.source_pinned, [](bool pinned) { return pinned; }));
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    CHECK_FALSE(batch.op_ids.empty());
+    CHECK(std::ranges::all_of(batch.source_pinned, [](bool pinned) { return pinned; }));
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
-TEST_F(HostStoreHoldTest, AnExtendEmitsTheHeldStores) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>, "HostStoreHoldTest.AnExtendEmitsTheHeldStores") {
     StartHeldDecode("a");
     Submit(RequestSpec{.request_id = "x", .tokens = MakeTokens(4, 501), .max_new_tokens = 4});
     const ExecutionPlan extend = Step();
-    ASSERT_GE(FindForwardBatch(extend)->NumExtends(), 1u);
-    EXPECT_FALSE(WriteBackIds(extend).empty());
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    REQUIRE(FindForwardBatch(extend)->NumExtends() >= 1u);
+    CHECK_FALSE(WriteBackIds(extend).empty());
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
-TEST_F(HostStoreHoldTest, APlanWithoutAForwardEmitsTheHeldStores) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>,
+                 "HostStoreHoldTest.APlanWithoutAForwardEmitsTheHeldStores") {
     StartHeldDecode("a");
     SendFinish("a");
-    EXPECT_TRUE(scheduler_->HasUnplannedWriteBacks());
+    CHECK(scheduler_->HasUnplannedWriteBacks());
     const ExecutionPlan idle = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(idle);
-    EXPECT_TRUE(batch == nullptr || batch->empty());
-    EXPECT_FALSE(WriteBackIds(idle).empty()) << "the prompt store and the finish store go out";
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    CHECK((batch == nullptr || batch->empty()));
+    {
+        INFO("the prompt store and the finish store go out");
+        CHECK_FALSE(WriteBackIds(idle).empty());
+    }
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
-TEST_F(HostStoreHoldTest, AFrozenRoundEmitsTheHeldStores) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>, "HostStoreHoldTest.AFrozenRoundEmitsTheHeldStores") {
     StartHeldDecode("a");
     ExecutionEvent freeze;
     freeze.With(cache::StorageTick{.now_us = 1, .allow_forward = false, .allow_storage = false});
     scheduler_->Advance(std::move(freeze));
     const ExecutionPlan frozen = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(frozen);
-    EXPECT_TRUE(batch == nullptr || batch->empty());
-    EXPECT_FALSE(WriteBackIds(frozen).empty());
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    CHECK((batch == nullptr || batch->empty()));
+    CHECK_FALSE(WriteBackIds(frozen).empty());
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
-TEST_F(HostStoreHoldTest, AFinishStoreWaitsBesideADecode) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>, "HostStoreHoldTest.AFinishStoreWaitsBesideADecode") {
     Submit({RequestSpec{.request_id = "a", .tokens = MakeTokens(4), .max_new_tokens = 8},
             RequestSpec{.request_id = "b", .tokens = MakeTokens(4, 301), .max_new_tokens = 8}});
-    ASSERT_EQ(FindForwardBatch(Step())->NumExtends(), 2u);
-    ASSERT_TRUE(WriteBackIds(Step()).empty()) << "both decode: their prompt stores wait";
+    REQUIRE(FindForwardBatch(Step())->NumExtends() == 2u);
+    {
+        INFO("both decode: their prompt stores wait");
+        REQUIRE(WriteBackIds(Step()).empty());
+    }
     SendFinish("a");
-    EXPECT_TRUE(scheduler_->HasUnplannedWriteBacks());
+    CHECK(scheduler_->HasUnplannedWriteBacks());
     const ExecutionPlan decode = Step();
-    ASSERT_EQ(FindForwardBatch(decode)->request_ids, std::vector<std::string>{"b"});
-    EXPECT_TRUE(WriteBackIds(decode).empty()) << "b's decode-only plan holds a's finish store too";
+    REQUIRE(FindForwardBatch(decode)->request_ids == std::vector<std::string>{"b"});
+    {
+        INFO("b's decode-only plan holds a's finish store too");
+        CHECK(WriteBackIds(decode).empty());
+    }
     SendFinish("b");
     const ExecutionPlan idle = PlanOnce();
-    EXPECT_FALSE(WriteBackIds(idle).empty()) << "nothing to forward: every held store goes out";
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    {
+        INFO("nothing to forward: every held store goes out");
+        CHECK_FALSE(WriteBackIds(idle).empty());
+    }
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
-TEST_F(HostStoreHoldTest, TheBlockCapEmitsAtOnce) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>, "HostStoreHoldTest.TheBlockCapEmitsAtOnce") {
     Rebuild(/*plans=*/64, /*blocks=*/1);
     Submit(RequestSpec{.request_id = "a", .tokens = MakeTokens(4), .max_new_tokens = 32});
-    ASSERT_TRUE(WriteBackIds(Step()).empty());
+    REQUIRE(WriteBackIds(Step()).empty());
     const ExecutionPlan first_decode = Step();
-    EXPECT_FALSE(WriteBackIds(first_decode).empty()) << "the prompt store alone reaches the block cap";
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    {
+        INFO("the prompt store alone reaches the block cap");
+        CHECK_FALSE(WriteBackIds(first_decode).empty());
+    }
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
 // A forced retraction's plan carries the victim's image (a snapshot store and
@@ -328,24 +359,26 @@ protected:
     }
 };
 
-TEST_F(HostStoreHoldRetractionTest, ARetractionPlanEmitsTheHeldStores) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldRetractionTest>,
+                 "HostStoreHoldRetractionTest.ARetractionPlanEmitsTheHeldStores") {
     hold_plans_ = 16;
     SetUp();
     StartHeldDecode("a");                 // plans 1 and 2
     const ExecutionPlan decode = Step();  // plan 3
-    EXPECT_TRUE(WriteBackIds(decode).empty());
+    CHECK(WriteBackIds(decode).empty());
     const ExecutionPlan retraction = PlanOnce();  // plan 4: the knob retracts a
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    EXPECT_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(retraction).empty());
-    EXPECT_FALSE(WriteBackIds(retraction).empty());
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    CHECK_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(retraction).empty());
+    CHECK_FALSE(WriteBackIds(retraction).empty());
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
 // Holding moves only when a pinned store goes out: over one trace -- two
 // decodes that publish pages as they go and finish, a late prompt -- the
 // hold emits the same ops with the same transfers as emitting at once, never
 // earlier, and both caps 0 never holds anything.
-TEST_F(HostStoreHoldTest, HoldingDelaysTheSameOpsAndZeroCapsHoldNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldTest>,
+                 "HostStoreHoldTest.HoldingDelaysTheSameOpsAndZeroCapsHoldNothing") {
     struct Emission {
         std::size_t plan;
         std::vector<std::uint32_t> groups;
@@ -360,14 +393,17 @@ TEST_F(HostStoreHoldTest, HoldingDelaysTheSameOpsAndZeroCapsHoldNothing) {
             for (const CacheOperation& op : ExtractCacheOpsOfKind<WriteBackBatch>(plan)) {
                 const auto& batch = std::get<WriteBackBatch>(op);
                 for (std::size_t i = 0; i < batch.op_ids.size(); ++i) {
-                    EXPECT_TRUE(emitted
-                                    .emplace(batch.op_ids[i], Emission{index, batch.group_ids[i], batch.src_pages[i],
-                                                                       batch.dst_pages[i]})
-                                    .second);
+                    CHECK(emitted
+                              .emplace(batch.op_ids[i],
+                                       Emission{index, batch.group_ids[i], batch.src_pages[i], batch.dst_pages[i]})
+                              .second);
                 }
             }
             if (plans == 0) {
-                EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks()) << "plan " << index;
+                {
+                    INFO("plan " << index);
+                    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
+                }
             }
             AckWriteBacks(plan);
         };
@@ -388,25 +424,37 @@ TEST_F(HostStoreHoldTest, HoldingDelaysTheSameOpsAndZeroCapsHoldNothing) {
         }
         SendFinish("c");
         record(index, PlanOnce());
-        EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+        CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
         return emitted;
     };
     const std::map<std::uint32_t, Emission> at_once = run(0, 0);
     const std::map<std::uint32_t, Emission> held = run(4, 64);
-    ASSERT_FALSE(at_once.empty());
-    ASSERT_EQ(held.size(), at_once.size());
+    REQUIRE_FALSE(at_once.empty());
+    REQUIRE(held.size() == at_once.size());
     bool any_later = false;
     for (const auto& [op_id, emission] : at_once) {
         const auto found = held.find(op_id);
-        ASSERT_NE(found, held.end()) << "op " << op_id;
-        EXPECT_EQ(found->second.groups, emission.groups);
-        EXPECT_EQ(found->second.sources, emission.sources);
-        EXPECT_EQ(found->second.destinations, emission.destinations);
-        EXPECT_GE(found->second.plan, emission.plan) << "op " << op_id;
-        EXPECT_LE(found->second.plan, emission.plan + static_cast<std::size_t>(hold_plans_)) << "op " << op_id;
+        {
+            INFO("op " << op_id);
+            REQUIRE(found != held.end());
+        }
+        CHECK(found->second.groups == emission.groups);
+        CHECK(found->second.sources == emission.sources);
+        CHECK(found->second.destinations == emission.destinations);
+        {
+            INFO("op " << op_id);
+            CHECK(found->second.plan >= emission.plan);
+        }
+        {
+            INFO("op " << op_id);
+            CHECK(found->second.plan <= emission.plan + static_cast<std::size_t>(hold_plans_));
+        }
         any_later |= found->second.plan > emission.plan;
     }
-    EXPECT_TRUE(any_later) << "the trace's decode-only plans held something";
+    {
+        INFO("the trace's decode-only plans held something");
+        CHECK(any_later);
+    }
 }
 
 // A capacity-blocked round emits every held store, including those it starts
@@ -451,19 +499,31 @@ protected:
     }
 };
 
-TEST_F(HostStoreHoldCapacityTest, ACapacityBlockedDecodePlanEmitsTheHeldStores) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldCapacityTest>,
+                 "HostStoreHoldCapacityTest.ACapacityBlockedDecodePlanEmitsTheHeldStores") {
     Rebuild(/*plans=*/0, /*blocks=*/0);
     const std::vector<ExecutionPlan> at_once = RunUntilRetraction();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "the scenario retracts without a hold";
+    {
+        INFO("the scenario retracts without a hold");
+        REQUIRE(scheduler_->RetractedSize() == 1u);
+    }
 
     Rebuild(/*plans=*/16, /*blocks=*/64);
     const std::vector<ExecutionPlan> held = RunUntilRetraction();
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u) << "the hold does not stall the retraction";
-    ASSERT_EQ(held.size(), at_once.size()) << "the retraction comes in the same plan as without the hold";
-    ASSERT_GE(held.size(), 3u);
+    {
+        INFO("the hold does not stall the retraction");
+        REQUIRE(scheduler_->RetractedSize() == 1u);
+    }
+    {
+        INFO("the retraction comes in the same plan as without the hold");
+        REQUIRE(held.size() == at_once.size());
+    }
+    REQUIRE(held.size() >= 3u);
     for (std::size_t index = 0; index < held.size(); ++index) {
-        EXPECT_EQ(WriteBackIds(held[index]).size(), WriteBackIds(at_once[index]).size())
-            << "plan " << index << " emits what it emits without the hold";
+        {
+            INFO("plan " << index << " emits what it emits without the hold");
+            CHECK(WriteBackIds(held[index]).size() == WriteBackIds(at_once[index]).size());
+        }
     }
     // v's admission is blocked for capacity from the first plan on. Plan 1,
     // the decodes' first plan, starts their prompt stores after its build
@@ -471,12 +531,18 @@ TEST_F(HostStoreHoldCapacityTest, ACapacityBlockedDecodePlanEmitsTheHeldStores) 
     // decode all the same.
     const ExecutionPlan& blocked = held[1];
     const ForwardBatch* decode = FindForwardBatch(blocked);
-    ASSERT_NE(decode, nullptr);
-    EXPECT_EQ(decode->request_ids, (std::vector<std::string>{"d1", "w"}));
-    EXPECT_EQ(decode->NumExtends(), 0u) << "a decode-only plan";
-    EXPECT_TRUE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(blocked).empty());
-    EXPECT_FALSE(WriteBackIds(blocked).empty()) << "the capacity-blocked plan emits the held stores";
-    EXPECT_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(held.back()).empty());
+    REQUIRE(decode != nullptr);
+    CHECK(decode->request_ids == (std::vector<std::string>{"d1", "w"}));
+    {
+        INFO("a decode-only plan");
+        CHECK(decode->NumExtends() == 0u);
+    }
+    CHECK(ExtractCacheOpsOfKind<SnapshotStoreBatch>(blocked).empty());
+    {
+        INFO("the capacity-blocked plan emits the held stores");
+        CHECK_FALSE(WriteBackIds(blocked).empty());
+    }
+    CHECK_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(held.back()).empty());
 }
 
 // A finish's store pins the finished request's pages until its ACK. A
@@ -519,24 +585,40 @@ protected:
     }
 };
 
-TEST_F(HostStoreHoldFinishTest, APromptBlockedByAHeldFinishStoreIsAdmittedTheNextPlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldFinishTest>,
+                 "HostStoreHoldFinishTest.APromptBlockedByAHeldFinishStoreIsAdmittedTheNextPlan") {
     Rebuild(/*plans=*/0, /*blocks=*/0);
     const std::vector<ExecutionPlan> at_once = RunUntilAdmitted();
-    ASSERT_EQ(at_once.size(), kFinishPlan + 2) << "without a hold, c waits one plan for the finish store's ACK";
+    {
+        INFO("without a hold, c waits one plan for the finish store's ACK");
+        REQUIRE(at_once.size() == kFinishPlan + 2);
+    }
 
     Rebuild(/*plans=*/16, /*blocks=*/64);
     const std::vector<ExecutionPlan> held = RunUntilAdmitted();
-    ASSERT_EQ(held.size(), at_once.size()) << "the hold delays c's admission by no plan";
+    {
+        INFO("the hold delays c's admission by no plan");
+        REQUIRE(held.size() == at_once.size());
+    }
     for (std::size_t index = 1; index < kFinishPlan; ++index) {
-        EXPECT_TRUE(WriteBackIds(held[index]).empty()) << "decode-only plan " << index << " holds the prompt stores";
+        {
+            INFO("decode-only plan " << index << " holds the prompt stores");
+            CHECK(WriteBackIds(held[index]).empty());
+        }
     }
     const ExecutionPlan& blocked = held[kFinishPlan];
     const ForwardBatch* decode = FindForwardBatch(blocked);
-    ASSERT_NE(decode, nullptr);
-    EXPECT_EQ(decode->request_ids, std::vector<std::string>{"b"});
-    EXPECT_EQ(decode->NumExtends(), 0u) << "c is blocked: a decode-only plan";
-    EXPECT_FALSE(WriteBackIds(blocked).empty()) << "the capacity-blocked plan emits the finish store";
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    REQUIRE(decode != nullptr);
+    CHECK(decode->request_ids == std::vector<std::string>{"b"});
+    {
+        INFO("c is blocked: a decode-only plan");
+        CHECK(decode->NumExtends() == 0u);
+    }
+    {
+        INFO("the capacity-blocked plan emits the finish store");
+        CHECK_FALSE(WriteBackIds(blocked).empty());
+    }
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
 // A retracted request whose image landed waits for Device pages like a
@@ -584,23 +666,42 @@ protected:
     }
 };
 
-TEST_F(HostStoreHoldReadmissionTest, ARestoreBlockedByAHeldFinishStoreRunsTheNextPlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldReadmissionTest>,
+                 "HostStoreHoldReadmissionTest.ARestoreBlockedByAHeldFinishStoreRunsTheNextPlan") {
     Rebuild(/*plans=*/0, /*blocks=*/0);
     const std::vector<ExecutionPlan> at_once = RunUntilRestored();
-    ASSERT_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(at_once[kRetractionPlan]).empty()) << "r is retracted";
-    ASSERT_EQ(at_once.size(), kFinishPlan + 2) << "without a hold, r waits one plan for the finish store's ACK";
+    {
+        INFO("r is retracted");
+        REQUIRE_FALSE(ExtractCacheOpsOfKind<SnapshotStoreBatch>(at_once[kRetractionPlan]).empty());
+    }
+    {
+        INFO("without a hold, r waits one plan for the finish store's ACK");
+        REQUIRE(at_once.size() == kFinishPlan + 2);
+    }
 
     Rebuild(/*plans=*/16, /*blocks=*/64);
     const std::vector<ExecutionPlan> held = RunUntilRestored();
-    ASSERT_EQ(held.size(), at_once.size()) << "the hold delays r's restore by no plan";
+    {
+        INFO("the hold delays r's restore by no plan");
+        REQUIRE(held.size() == at_once.size());
+    }
     const ExecutionPlan& blocked = held[kFinishPlan];
     const ForwardBatch* decode = FindForwardBatch(blocked);
-    ASSERT_NE(decode, nullptr);
-    EXPECT_EQ(decode->request_ids, std::vector<std::string>{"b"});
-    EXPECT_EQ(decode->NumExtends(), 0u) << "a decode-only plan";
-    EXPECT_TRUE(ExtractCacheOpsOfKind<SnapshotRestoreBatch>(blocked).empty()) << "r's restore waits for pages";
-    EXPECT_FALSE(WriteBackIds(blocked).empty()) << "the plan whose restore is blocked emits the finish store";
-    EXPECT_FALSE(scheduler_->HasUnplannedWriteBacks());
+    REQUIRE(decode != nullptr);
+    CHECK(decode->request_ids == std::vector<std::string>{"b"});
+    {
+        INFO("a decode-only plan");
+        CHECK(decode->NumExtends() == 0u);
+    }
+    {
+        INFO("r's restore waits for pages");
+        CHECK(ExtractCacheOpsOfKind<SnapshotRestoreBatch>(blocked).empty());
+    }
+    {
+        INFO("the plan whose restore is blocked emits the finish store");
+        CHECK_FALSE(WriteBackIds(blocked).empty());
+    }
+    CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
 }
 
 }  // namespace

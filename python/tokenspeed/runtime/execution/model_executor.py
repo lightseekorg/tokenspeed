@@ -406,6 +406,15 @@ def select_dspark_context_producer(
 
 
 @runtime_checkable
+class ExtendWarmupModel(Protocol):
+    """Additional extend shapes whose kernels the full budget can miss."""
+
+    def extra_extend_warmup_rows(
+        self, max_rows: int, kv_dtype: torch.dtype
+    ) -> tuple[int, ...]: ...
+
+
+@runtime_checkable
 class MoESourceRowsModel(Protocol):
     @property
     def moe_source_rows(self) -> MoESourceRows | None: ...
@@ -944,6 +953,7 @@ class ModelExecutor:
                 self.sampling_backend.supports_vocab_shard,
             )
         )
+        self._sampled_logits_dtype: torch.dtype | None = None
         if self._samples_from_vocab_shard:
             logger.info(
                 f"Sampled rows stay vocab-sharded: the sampler selects "
@@ -1049,12 +1059,13 @@ class ModelExecutor:
         )
 
         # Two streams, named once. `default_stream` is the forward thread's
-        # own: page zeroing runs here, and the cache ops take it by name for
-        # their fences and start events. `execution_stream` carries the model
-        # launches and the runtime-state writes. Dependencies between them are
-        # placed by the consumer: each forward waits on the default stream in
-        # its prologue; zeroing and write-back wait on the execution stream
-        # themselves.
+        # own: the cache ops take it by name for their fences and start
+        # events, and page zeroing runs here in a plan that has such work.
+        # `execution_stream` carries the model launches, the runtime-state
+        # writes and every other plan's page zeroing. Dependencies between
+        # them are placed by the consumer: each forward waits on the default
+        # stream's pending work in its prologue; zeroing and write-back wait
+        # on the other stream themselves.
         self.default_stream = self.device_module.default_stream(self.device)
         self.execution_stream = self.device_module.Stream()
         # Throttles the mm_timing line inside execute_forward_op; the
@@ -1493,7 +1504,15 @@ class ModelExecutor:
             load_autotune_cache(cache_path, cpu_group, owner_rank)
 
         if self.config.pp_size > 1:
-            # These dummy forwards do not perform pipeline stage transfers.
+            # These dummy forwards do not perform pipeline stage transfers, so
+            # warm sampling kernels on the last pipeline stage with scratch
+            # logits instead of waiting for the first served batch.
+            if torch.device(self.device).type != "cpu" and self._pp_is_last_stage:
+                self._warmup_sampling_with_scratch(
+                    warm_prefill=True,
+                    warm_verify=self.forward_step.disable
+                    and not self.config.prefill_only,
+                )
             logger.info("Kernel warmup and tuning skipped under pipeline parallelism")
             return
         tune_mode = tune and not self.config.disable_autotune
@@ -1559,6 +1578,12 @@ class ModelExecutor:
                     )
                 else:
                     self._warm_extend(num_tokens)
+                    model = self.model_runner.model
+                    if isinstance(model, ExtendWarmupModel):
+                        for rows in model.extra_extend_warmup_rows(
+                            num_tokens, self.token_to_kv_pool.dtype
+                        ):
+                            self._warm_extend(rows)
                     if self.drafter is not None:
                         self._autotune_draft_experts(num_tokens)
                     # Elsewhere a missing prefill graph mostly means DeepEP,
@@ -1597,6 +1622,8 @@ class ModelExecutor:
                             ),
                             graph_phase=False,
                         )
+                        if self.drafter.warms_prompt_rounds:
+                            self._warm_prompt_rounds()
                     elif not self.config.prefill_only:
                         # Without a drafter, no other step warms decode before
                         # serving. Under kernel warmup, a decode at the maximum
@@ -1638,9 +1665,68 @@ class ModelExecutor:
 
     def _warm_extend(self, num_tokens: int) -> None:
         """One dummy extend of ``num_tokens`` through the target and draft."""
-        ib = self.input_buffers
         bs = dummy_batch_size(num_tokens, self.config.context_len)
         ctx = self.prefill_graph.make_dummy_batch(num_tokens, bs)
+        logits_output = self._forward_dummy_extend(ctx, num_tokens)
+        # Extend warmup never samples live requests, including on
+        # prefill-only workers; compile eager prefill sampling kernels on a
+        # scratch row so the first live prefill incurs no JIT stall.
+        if self.full_vocab_topk is not None:
+            with active_forward(ctx):
+                _materialize_deferred_logits(logits_output)
+                self.full_vocab_topk.prepare(logits_output.next_token_logits)
+        if logits_output.next_token_logits is not None:
+            self._sampled_logits_dtype = logits_output.next_token_logits.dtype
+        self.sampling_backend.warmup_prefill_sampling(logits_output.next_token_logits)
+        del logits_output
+        if self.drafter is not None:
+            self.drafter.warmup_extend(num_tokens)
+
+    def _warm_prompt_rounds(self) -> None:
+        """Draft after dummy prompts of one token, at each request count of the
+        decode graphs and at one request more. A served round has as many
+        requests as prompts end. Kernels compile for ranges of that count, and a
+        range can lie between two graph sizes, such as 5 to 7. The bound cache
+        limits the counts: a probe arena, or a pool under a small token limit,
+        can hold fewer requests than the largest graph.
+        """
+        most = self.prefill_graph.max_dummy_requests()
+        counts = {
+            min(count, most)
+            for bs in self.forward_step.capture_bs
+            for count in (bs, bs + 1)
+        }
+        hidden = None
+        # Lookup only: with fewer requests than ranks an attention TP peer can
+        # receive no rows, so no peer may enter lockstep tuning here.
+        with autotune(tune_mode=False, tuning_buckets=None, round_up=None):
+            for bs in sorted(counts, reverse=True):
+                ctx = self.prefill_graph.make_dummy_draft_batch(
+                    bs, bs, self.draft_attn_backend
+                )
+                # The dummy batch leaves the draft's ids unset.
+                self.input_buffers.shifted_prefill_ids_buf[:bs].fill_(1)
+                if hidden is None:
+                    # The largest count's rows serve the others too.
+                    hidden = self._forward_dummy_extend(ctx, bs).hidden_states
+                shard = ctx.query_shard
+                rows = bs if shard is None else shard.local_row_ids.numel()
+                ones = torch.ones(bs, dtype=torch.int32, device=self.device)
+                with active_forward(ctx):
+                    self.drafter.run(
+                        base_ctx=ctx,
+                        logits_output=LogitsProcessorOutput(
+                            next_token_logits=None, hidden_states=hidden[:rows]
+                        ),
+                        output_tokens=ones,
+                        accept_lengths=ones,
+                    )
+
+    def _forward_dummy_extend(
+        self, ctx: ForwardContext, num_tokens: int
+    ) -> LogitsProcessorOutput:
+        """The target's forward over the dummy extend that ``ctx`` describes."""
+        ib = self.input_buffers
         # The model's rows: the span, or this rank's query shard of
         # it, as on a real extend (_run_target_forward).
         rows = (
@@ -1654,19 +1740,12 @@ class ModelExecutor:
             else ib.positions_buf[rows]
         )
         with active_forward(ctx):
-            logits_output = self.model_runner.forward(
+            return self.model_runner.forward(
                 ctx=ctx,
                 input_ids=ib.input_ids_buf[rows],
                 positions=positions,
                 **self._model_input_kwargs(num_tokens, ctx.bs, rows),
             )
-            # Extend warmup never samples, including on prefill-only workers.
-            if self.full_vocab_topk is not None:
-                _materialize_deferred_logits(logits_output)
-                self.full_vocab_topk.prepare(logits_output.next_token_logits)
-            del logits_output
-        if self.drafter is not None:
-            self.drafter.warmup_extend(num_tokens)
 
     def _warmup_input_windows(self, padding_slots: torch.Tensor) -> None:
         """Warm the launches that pass drafted windows between forwards."""
@@ -1786,6 +1865,11 @@ class ModelExecutor:
         self.sampling_backend.warmup_sampling_offsets(
             self.runtime_states.valid_cache_lengths
         )
+        if self._pp_is_last_stage:
+            self._warmup_sampling_with_scratch(
+                warm_prefill=self.config.decode_only_attention,
+                warm_verify=self.forward_step.disable and not self.config.prefill_only,
+            )
 
         # The accepted-input commit of _update_runtime_state.
         tail = self.runtime_states.ngram_accepted_tokens
@@ -1813,6 +1897,45 @@ class ModelExecutor:
                 0,
                 padding_index,
             )
+
+    def _sampling_warmup_logits_dtype(self) -> torch.dtype:
+        """Resolve the actual sampled logits dtype emitted by the target head."""
+        if self._sampled_logits_dtype is not None:
+            return self._sampled_logits_dtype
+        model = self.model_runner.model
+        dtype = model.logits_processor.sampled_shard_dtype(model.lm_head)
+        if dtype in (torch.bfloat16, torch.float16, torch.float32):
+            return dtype
+        return self.model_runner.model_config.dtype
+
+    def _warmup_sampling_with_scratch(
+        self, *, warm_prefill: bool, warm_verify: bool
+    ) -> None:
+        """Warm sampling kernels from scratch logits without running a full forward.
+
+        Used on the PP last stage (where model dummy forwards are skipped), on
+        decode-only workers that skip ``_warm_extend``, and on eager-only runs
+        (``--enforce-eager``) where CUDA graph capture will not compile
+        non-default verify variants.
+        """
+        if (not warm_prefill and not warm_verify) or torch.device(
+            self.device
+        ).type == "cpu":
+            return
+        if warm_prefill:
+            self.sampling_backend.warmup_sampling_offsets(
+                self.runtime_states.valid_cache_lengths
+            )
+        rows = max(1, self.forward_step.max_tokens_per_req if warm_verify else 1)
+        dtype = self._sampling_warmup_logits_dtype()
+        vocab_size = self.sampling_backend.config.vocab_size
+        scratch_logits = torch.zeros(
+            (rows, vocab_size), dtype=dtype, device=self.device
+        )
+        if warm_prefill:
+            self.sampling_backend.warmup_prefill_sampling(scratch_logits)
+        if warm_verify:
+            self.forward_step.warmup_eager_sampling_variants(scratch_logits)
 
     def _warmup_prefill_index_topk(self) -> None:
         """Warm the target's sparse prefill index top-k once, on its first
@@ -3145,19 +3268,48 @@ class ModelExecutor:
             self.token_to_kv_pool.arena.copy_blocks(local_pairs)
         self.execution_stream.wait_stream(self.default_stream)
 
-    def zero_cache_pages(self, pages: Mapping[str, Sequence[int]] | Sequence[int]):
+    def _wait_for_default_stream(self) -> None:
+        """Order the execution stream behind the default stream's pending work.
+
+        Skipped when nothing is pending there: a wait costs both queues a
+        barrier. The query sees work that any code put on the stream, a wait
+        for another stream's event included. Ascend is not known to report
+        such a wait as pending, so it always waits.
+        """
+        if self.device == "npu" or not self.default_stream.query():
+            self.execution_stream.wait_stream(self.default_stream)
+
+    def zero_cache_pages(
+        self, pages: Mapping[str, Sequence[int]] | Sequence[int], *, stream
+    ):
         """Clear newly owned pages and return a CUDA completion event when needed.
 
-        Runs on ``default_stream``, ordered behind the forwards in flight on
-        ``execution_stream``: the pages' previous owner may still be writing
-        them. The plan's later work on the default stream (the load-backs'
-        start event, the remote prefill's fence) inherits the order; the next
-        forward's prologue waits on the default stream and so runs after the
-        zeroing.
+        Ordered behind the forwards in flight on ``execution_stream`` (the
+        pages' previous owner may still be writing them) and behind the default
+        stream's pending work (a store may still be reading them). The next
+        forward runs after the zeroing.
+
+        Args:
+            pages: Scheduler (virtual) block ids per cache group id.
+            stream: ``default_stream`` when the plan has other work there
+                (block copies, cache ops, a remote prefill's fence), which
+                then inherits the order; else ``execution_stream``, so that no
+                second queue has work pending while a forward runs.
+
+        Raises:
+            ValueError: ``stream`` is neither of the two.
         """
         if not pages:
             return None
-        self.default_stream.wait_stream(self.execution_stream)
+        if stream == self.execution_stream:
+            self._wait_for_default_stream()
+        elif stream == self.default_stream:
+            stream.wait_stream(self.execution_stream)
+        else:
+            raise ValueError(
+                "pages are zeroed on the default or the execution stream, "
+                f"got {stream}"
+            )
 
         if isinstance(pages, Mapping):
             # Group-keyed requests carry scheduler (virtual) IDs; pools and the
@@ -3196,7 +3348,10 @@ class ModelExecutor:
                 )
             return None
 
-        with nvtx_range("zero_cache_pages", color="purple"):
+        with (
+            nvtx_range("zero_cache_pages", color="purple"),
+            self.device_module.stream(stream),
+        ):
             target_pool = self.token_to_kv_pool
             target_method = sanitize(target_pool, pages)
             sanitized = target_method is not None
@@ -3234,7 +3389,7 @@ class ModelExecutor:
         if torch.device(self.device).type not in {"cuda", "npu"}:
             return None
         done = self.device_module.Event()
-        done.record(self.default_stream)
+        done.record(stream)
         return done
 
     def complete_pending_drafting(self) -> None:
@@ -3377,10 +3532,11 @@ class ModelExecutor:
 
         with nvtx_range("pre_fill_setup", color="orange"):
             # Behind the default-stream work the plan enqueued ahead of this
-            # forward: the page zeroing, the retraction write-back's fence,
-            # the multimodal features. The runtime-state reads below need no
-            # cross-stream wait -- their writers ran on execution_stream too.
-            self.execution_stream.wait_stream(self.default_stream)
+            # forward: the block copies and their zeroing, the retraction
+            # write-back's fence, the multimodal features. The runtime-state
+            # reads below need no cross-stream wait -- their writers ran on
+            # execution_stream too.
+            self._wait_for_default_stream()
         with self.device_module.stream(self.execution_stream):
             bs = len(forward_op.request_ids)
             # Outside the graph: in-graph sites only OR into the flag buffer.
