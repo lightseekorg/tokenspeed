@@ -94,6 +94,8 @@ def _results(
     gds_intervals_wt_256_plan: float = 105.0,
     hybrid_gds_partial_512_step: float = 205.0,
     hybrid_chain_eviction_lru_150k_admit: float = 115.0,
+    hybrid_host_segments_lru_2048_acquire: float = 110.0,
+    hybrid_host_segments_aged_tail_first_1024_acquire: float = 110.0,
     forward_batch_16k_build: float = 102.0,
     block_pool_6144_acquire: float = 110.0,
     block_pool_6144_release: float = 110.0,
@@ -129,6 +131,12 @@ def _results(
     results["hybrid_chain_eviction_lru_150k"][
         "admit"
     ] = hybrid_chain_eviction_lru_150k_admit
+    results["hybrid_host_segments_lru_2048"][
+        "acquire"
+    ] = hybrid_host_segments_lru_2048_acquire
+    results["hybrid_host_segments_aged_tail_first_1024"][
+        "acquire"
+    ] = hybrid_host_segments_aged_tail_first_1024_acquire
     results["forward_batch_16k"]["build"] = forward_batch_16k_build
     results["block_pool_frag_6144"]["acquire"] = block_pool_6144_acquire
     results["block_pool_frag_6144"]["release"] = block_pool_6144_release
@@ -285,6 +293,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         guard.GDS_INTERVALS,
         guard.HYBRID_POLICY,
         guard.HYBRID_CHAIN_EVICTION,
+        guard.HYBRID_HOST_SEGMENTS,
         guard.FORWARD_BATCH,
         guard.BLOCK_POOL,
         guard.GROUP_ALLOCATOR,
@@ -302,6 +311,8 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         "gds_intervals_wt_vs_checkpoints",
         "hybrid_gds_partial_vs_checkpoints",
         "hybrid_chain_eviction_lru_vs_depth",
+        "hybrid_host_segments_lru_vs_sessions",
+        "hybrid_host_segments_aged_tail_first_vs_sessions",
         "forward_batch_vs_released_prefix",
         "block_pool_acquire_vs_parents",
         "block_pool_release_vs_parents",
@@ -317,6 +328,14 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         (
             "hybrid_chain_eviction_lru_vs_depth",
             {"hybrid_chain_eviction_lru_150k_admit": 450.0},
+        ),
+        (
+            "hybrid_host_segments_lru_vs_sessions",
+            {"hybrid_host_segments_lru_2048_acquire": 450.0},
+        ),
+        (
+            "hybrid_host_segments_aged_tail_first_vs_sessions",
+            {"hybrid_host_segments_aged_tail_first_1024_acquire": 450.0},
         ),
         ("forward_batch_vs_released_prefix", {"forward_batch_16k_build": 350.0}),
         ("block_pool_acquire_vs_parents", {"block_pool_6144_acquire": 350.0}),
@@ -360,6 +379,15 @@ def test_instruction_case_commands_place_samples_in_cli_positions(tmp_path):
         "200",
         "0",
         "6",
+    ]
+    assert cases_by_name["hybrid_host_segments_lru_256"].command(tmp_path, 12) == [
+        str(tmp_path / guard.HYBRID_HOST_SEGMENTS),
+        "lru",
+        "256",
+        "4",
+        "1",
+        "0",
+        "12",
     ]
     assert cases_by_name["forward_batch_4k"].command(tmp_path, 12) == [
         str(tmp_path / guard.FORWARD_BATCH),
@@ -514,6 +542,10 @@ fi
 if [ "$name" = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000005048 T tokenspeed::benchmark::RunHybridChainEvictionStep(int)"
 fi
+if [ "$name" = "tokenspeed_scheduler_hybrid_host_segments_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "000000000000504c T tokenspeed::benchmark::RunHybridHostSegmentsStep(int)"
+  echo "000000000000504e T tokenspeed::HostCache::AcquireHostSegments(int)"
+fi
 if [ "$name" = "tokenspeed_scheduler_forward_batch_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000005050 T tokenspeed::benchmark::BuildForwardBatchStep(int)"
 fi
@@ -559,6 +591,7 @@ cost=$((500 + samples * 50))
 printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::AcquireHostSegments(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::PlanGdsEviction(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::PlanTieredDeviceEviction(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolAcquireStep(int) [/bench]\\n' "$cost"
@@ -622,6 +655,7 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
         "gds_intervals_",
         "hybrid_gds_",
         "hybrid_chain_eviction_",
+        "hybrid_host_segments_",
         "forward_batch_",
         "block_pool_",
         "group_allocator_",
@@ -738,6 +772,10 @@ fi
 if [ "$name" = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark" ]; then
   echo "0000000000005048 T tokenspeed::benchmark::RunHybridChainEvictionStep(int)"
 fi
+if [ "$name" = "tokenspeed_scheduler_hybrid_host_segments_benchmark" ]; then
+  echo "000000000000504c T tokenspeed::benchmark::RunHybridHostSegmentsStep(int)"
+  echo "000000000000504e T tokenspeed::HostCache::AcquireHostSegments(int)"
+fi
 if [ "$name" = "tokenspeed_scheduler_forward_batch_benchmark" ]; then
   echo "0000000000005050 T tokenspeed::benchmark::BuildForwardBatchStep(int)"
 fi
@@ -783,6 +821,7 @@ cost=$((500 + samples * 50))
 printf '  %d (50.00%%)  ???:tokenspeed::CacheCoordinator::Admit(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::HostCache::NumPinnedHostCachedBlocks() [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::HostCache::CacheHostBlock(int) [/bench]\\n' "$cost"
+printf '  %d (50.00%%)  ???:tokenspeed::HostCache::AcquireHostSegments(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::PlanGdsEviction(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::PlanTieredDeviceEviction(int) [/bench]\\n' "$cost"
 printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolAcquireStep(int) [/bench]\\n' "$cost"

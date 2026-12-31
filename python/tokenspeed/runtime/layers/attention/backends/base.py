@@ -327,6 +327,10 @@ class CachePoolBinding:
         """Return logical-slot ownership, or None for local/replicated storage."""
         return None
 
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        """Whether to prepare a query-only cached extend, including its warmup."""
+        return False
+
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
     ) -> DecodeKVView | None:

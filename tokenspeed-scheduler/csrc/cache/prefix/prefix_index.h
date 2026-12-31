@@ -523,6 +523,16 @@ public:
         }
         linkCommonEntry(cache_index, entry_it);
         linkDiskCommonEntry(cache_index, entry_it);
+        if (cache_index.boundary_tree != nullptr && cache_index.boundary_entry_kind.tier == CacheTier::kHost &&
+            cache_index.boundary_entry_kind.state && key.page_offset == 0 &&
+            cache_index.boundary_tree->RanksHostStateSegments()) {
+            entry.boundary.node().AttachHostStateMember({.block = &entry.block_ref,
+                                                         .epoch = &entry.last_access_epoch,
+                                                         .demoted = &entry.demoted,
+                                                         .group_id = key.group_id,
+                                                         .on_disk = entry.disk_peer != nullptr});
+            entry.ranked_host_state_member = true;
+        }
         std::int32_t* parent_pinned_counter = nullptr;
         if (!cache_index.pinned_by_parent.empty()) {
             const auto lcm_id = static_cast<std::size_t>(entry.block_ref->Location().lcm_block_id);
@@ -1327,6 +1337,9 @@ public:
         ++cache_index->membership;
         // The pin watch, if any, follows the block (restored below).
         cache_index->by_location.Set(to->Location(), entry_it);
+        if (entry_it->ranked_host_state_member) {
+            entry_it->boundary.node().OnHostStateBlockWillChange(entry_it->block_ref);
+        }
         entry_it->unique_observer.Reset();
         entry_it->use_observer.Reset();
         entry_it->pin_binding.Reset();
@@ -1493,6 +1506,7 @@ private:
         explicit CacheEntry(const CacheKey& key) : key{key} {}
         ~CacheEntry() {
             if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
+            if (ranked_host_state_member) boundary.node().DetachHostStateMember(block_ref);
         }
 
         // The entry's key in by_key, fixed for its lifetime.
@@ -1513,6 +1527,7 @@ private:
         bool demoted{false};
         // The registration borrows the block and boundary this entry already owns.
         bool ranked_device_member{false};
+        bool ranked_host_state_member{false};
         // See CachedBlockMetadata::max_access_epoch.
         std::uint64_t max_access_epoch{0};
         SuspendableOrderRegistration available_order;
@@ -1658,6 +1673,9 @@ private:
         const auto host_entry = cache_index.disk_source ? entry : other;
         host_entry->disk_common_order.Insert(host.disk_common_order, evictionOrder(*host_entry), host_entry);
         host_entry->boundary.SetDiskPaired(true);
+        if (host_entry->ranked_host_state_member) {
+            host_entry->boundary.node().SetHostStateMemberOnDisk(host_entry->key.group_id, true);
+        }
         incDiskCommonParent(host, host_entry->block_ref->Location().lcm_block_id);
     }
 
@@ -1714,8 +1732,10 @@ private:
     void touchEntry(CacheEntries& cache_index, CacheEntry& entry, std::uint64_t access_epoch) {
         entry.max_access_epoch = std::max(entry.max_access_epoch, access_epoch);
         // A touch ends a demotion; markDemoted marks the entry after its own.
+        bool demotion_cleared = false;
         if (entry.demoted) {
             entry.demoted = false;
+            demotion_cleared = true;
             if (access_epoch != 0) {
                 const std::int32_t btokens = entry.boundary ? entry.boundary.node().boundary_tokens : 0;
                 if (btokens <= 0 || btokens >= cache_index.cleaning_min_tokens) {
@@ -1736,6 +1756,9 @@ private:
         if (entry.session && entry.session->demoted) access_epoch = 0;
         const std::uint64_t previous_epoch = entry.last_access_epoch;
         if (previous_epoch == access_epoch) {
+            if (demotion_cleared && entry.ranked_host_state_member) {
+                entry.boundary.node().OnHostStateMemberChange();
+            }
             return;
         }
         entry.last_access_epoch = access_epoch;
@@ -1754,6 +1777,9 @@ private:
         if (entry.ranked_device_member) {
             entry.boundary.node().OnDeviceMemberChange(key.last_access_epoch, {key.lcm_block_id, key.slot_index});
         }
+        if (entry.ranked_host_state_member) {
+            entry.boundary.node().OnHostStateMemberChange();
+        }
         if (entry.common_order.Registered()) entry.common_order.Rekey(key);
         if (entry.disk_common_order.Registered()) entry.disk_common_order.Rekey(key);
     }
@@ -1762,6 +1788,9 @@ private:
         entry_it->was_acquired = false;
         touchEntry(cache_index, *entry_it, epoch);
         entry_it->demoted = true;
+        if (entry_it->ranked_host_state_member) {
+            entry_it->boundary.node().OnHostStateMemberChange();
+        }
         if (cache_index.boundary_tree) {
             if (auto* sink = cache_index.boundary_tree->PrefixMutations()) {
                 sink->Emit(PrefixMutationEvent{
@@ -1892,6 +1921,9 @@ private:
             CacheEntry& host_entry = cache_index.disk_source ? *entry_it : *peer;
             host_entry.disk_common_order.Reset();
             host_entry.boundary.SetDiskPaired(false);
+            if (!cache_index.disk_source && host_entry.ranked_host_state_member) {
+                host_entry.boundary.node().SetHostStateMemberOnDisk(host_entry.key.group_id, false);
+            }
             decDiskCommonParent(host, host_entry.block_ref->Location().lcm_block_id);
             peer->disk_peer = nullptr;
             entry_it->disk_peer = nullptr;

@@ -26,14 +26,14 @@
 #include <unordered_map>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include "cache/coordinator/flat_hash_map.h"
 
 namespace tokenspeed::test {
 namespace {
 
-TEST(FlatHashSet, StridedLocationsStayDistinctAcrossGrowthClearAndReusedMemory) {
+TEST_CASE("FlatHashSet.StridedLocationsStayDistinctAcrossGrowthClearAndReusedMemory") {
     // Every round's arena starts on the same buffer.
     std::vector<std::byte> buffer(256 * 1024);
     for (const std::int32_t stride : {1, 4096, 104729}) {
@@ -44,7 +44,7 @@ TEST(FlatHashSet, StridedLocationsStayDistinctAcrossGrowthClearAndReusedMemory) 
             std::pmr::monotonic_buffer_resource arena{buffer.data(), buffer.size()};
             FlatHashSet<CacheBlockLocation> locations{&arena};
             // The reused buffer still holds the last round's slots.
-            EXPECT_FALSE(locations.contains(location(round, 0)));
+            CHECK_FALSE(locations.contains(location(round, 0)));
             if (round == 1) {
                 locations.reserve(4096);
             }
@@ -52,27 +52,27 @@ TEST(FlatHashSet, StridedLocationsStayDistinctAcrossGrowthClearAndReusedMemory) 
                 if (i % 3 == round) {
                     continue;
                 }
-                EXPECT_TRUE(locations.insert(location(i, 0)));
-                EXPECT_TRUE(locations.insert(location(i, 3)));
-                EXPECT_FALSE(locations.insert(location(i, 0)));
+                CHECK(locations.insert(location(i, 0)));
+                CHECK(locations.insert(location(i, 3)));
+                CHECK_FALSE(locations.insert(location(i, 0)));
             }
-            EXPECT_EQ(locations.size(), 2u * (16384 - (16384 - round + 2) / 3));
+            CHECK(locations.size() == 2u * (16384 - (16384 - round + 2) / 3));
             for (std::int32_t i = 0; i < 16384; ++i) {
-                EXPECT_EQ(locations.contains(location(i, 0)), i % 3 != round);
-                EXPECT_EQ(locations.contains(location(i, 3)), i % 3 != round);
-                EXPECT_FALSE(locations.contains(location(i, 1)));
+                CHECK(locations.contains(location(i, 0)) == (i % 3 != round));
+                CHECK(locations.contains(location(i, 3)) == (i % 3 != round));
+                CHECK_FALSE(locations.contains(location(i, 1)));
             }
             locations.clear();
-            EXPECT_TRUE(locations.empty());
-            EXPECT_FALSE(locations.contains(location(round == 0 ? 1 : 0, 0)));
-            EXPECT_TRUE(locations.insert(location(round, 1)));
-            EXPECT_TRUE(locations.contains(location(round, 1)));
-            EXPECT_EQ(locations.size(), 1u);
+            CHECK(locations.empty());
+            CHECK_FALSE((locations.contains(location(round == 0 ? 1 : 0, 0))));
+            CHECK(locations.insert(location(round, 1)));
+            CHECK(locations.contains(location(round, 1)));
+            CHECK(locations.size() == 1u);
         }
     }
 }
 
-TEST(FlatHashMap, MatchesAReferenceMapThroughCollisionsErasesAndWraparound) {
+TEST_CASE("FlatHashMap.MatchesAReferenceMapThroughCollisionsErasesAndWraparound") {
     std::mt19937 random{20261112};
     for (const std::int32_t universe : {24, 600}) {
         std::pmr::monotonic_buffer_resource arena;
@@ -89,25 +89,25 @@ TEST(FlatHashMap, MatchesAReferenceMapThroughCollisionsErasesAndWraparound) {
             if (op < 4) {
                 const auto [value, inserted] = values.TryEmplace(location(key), step);
                 const auto [reference, reference_inserted] = expected.try_emplace(key, step);
-                EXPECT_EQ(inserted, reference_inserted);
-                EXPECT_EQ(*value, reference->second);
+                CHECK(inserted == reference_inserted);
+                CHECK(*value == reference->second);
             } else if (op < 6) {
                 ++values[location(key)];
                 ++expected[key];
             } else if (op < 9) {
-                EXPECT_EQ(values.Erase(location(key)), expected.erase(key) == 1);
+                CHECK(values.Erase(location(key)) == (expected.erase(key) == 1));
             } else if (step % 1000 == 9) {
                 values.clear();
                 expected.clear();
             }
-            ASSERT_EQ(values.size(), expected.size());
+            REQUIRE(values.size() == expected.size());
             if (step % 997 == 0) {
                 for (std::int32_t k = 0; k < universe; ++k) {
                     const std::int64_t* value = values.Find(location(k));
                     const auto reference = expected.find(k);
-                    ASSERT_EQ(value != nullptr, reference != expected.end());
+                    REQUIRE((value != nullptr) == (reference != expected.end()));
                     if (value != nullptr) {
-                        EXPECT_EQ(*value, reference->second);
+                        CHECK(*value == reference->second);
                     }
                 }
             }
@@ -115,7 +115,7 @@ TEST(FlatHashMap, MatchesAReferenceMapThroughCollisionsErasesAndWraparound) {
     }
 }
 
-TEST(FlatHashMap, PooledNodeAddressesKeepTheirCountsAcrossEraseAndRegrowth) {
+TEST_CASE("FlatHashMap.PooledNodeAddressesKeepTheirCountsAcrossEraseAndRegrowth") {
     struct Node {
         std::array<std::byte, 256> bytes;
     };
@@ -129,30 +129,30 @@ TEST(FlatHashMap, PooledNodeAddressesKeepTheirCountsAcrossEraseAndRegrowth) {
             }
         }
         for (std::size_t i = 0; i < nodes.size(); i += 2 * stride) {
-            EXPECT_TRUE(counts.Erase(&nodes[i]));
-            EXPECT_FALSE(counts.Erase(&nodes[i]));
+            CHECK(counts.Erase(&nodes[i]));
+            CHECK_FALSE(counts.Erase(&nodes[i]));
         }
         for (std::size_t i = 0; i < nodes.size(); i += stride) {
             const std::int32_t* count = counts.Find(&nodes[i]);
             if (i % (2 * stride) == 0) {
-                EXPECT_EQ(count, nullptr);
-                EXPECT_TRUE(counts.TryEmplace(&nodes[i], -1).second);
+                CHECK(count == nullptr);
+                CHECK(counts.TryEmplace(&nodes[i], -1).second);
             } else {
-                ASSERT_NE(count, nullptr);
-                EXPECT_EQ(*count, static_cast<std::int32_t>(i % 3) + 1);
+                REQUIRE(count != nullptr);
+                CHECK(*count == static_cast<std::int32_t>(i % 3) + 1);
             }
         }
         for (std::size_t i = 0; i < nodes.size(); i += stride) {
-            EXPECT_EQ(*counts.Find(&nodes[i]), i % (2 * stride) == 0 ? -1 : static_cast<std::int32_t>(i % 3) + 1);
+            CHECK(*counts.Find(&nodes[i]) == (i % (2 * stride) == 0 ? -1 : static_cast<std::int32_t>(i % 3) + 1));
         }
-        EXPECT_EQ(counts.size(), (nodes.size() + stride - 1) / stride);
-        EXPECT_EQ(counts.contains(&nodes[1]), stride == 1);
+        CHECK(counts.size() == (nodes.size() + stride - 1) / stride);
+        CHECK(counts.contains(&nodes[1]) == (stride == 1));
     }
 }
 
 // A planner keeps several tables in one arena, growing in turn, so each
 // table's slot arrays sit between the others' and the ones they outgrew.
-TEST(FlatHashSet, TablesGrowingInTurnInOneArenaKeepTheirOwnKeys) {
+TEST_CASE("FlatHashSet.TablesGrowingInTurnInOneArenaKeepTheirOwnKeys") {
     std::pmr::monotonic_buffer_resource arena;
     std::vector<FlatHashSet<CacheBlockLocation>> sets;
     sets.reserve(4);
@@ -162,27 +162,27 @@ TEST(FlatHashSet, TablesGrowingInTurnInOneArenaKeepTheirOwnKeys) {
     for (std::int32_t i = 0; i < 50000; ++i) {
         for (std::int32_t s = 0; s < 4; ++s) {
             if (s == 0 || i < 1000) {
-                EXPECT_TRUE(sets[s].insert(CacheBlockLocation{.lcm_block_id = 1 + i, .slot_index = s}));
+                CHECK(sets[s].insert(CacheBlockLocation{.lcm_block_id = 1 + i, .slot_index = s}));
             }
         }
     }
     for (std::int32_t s = 0; s < 4; ++s) {
-        EXPECT_EQ(sets[s].size(), s == 0 ? 50000u : 1000u);
+        CHECK(sets[s].size() == (s == 0 ? 50000u : 1000u));
         for (std::int32_t i = 0; i < 1000; ++i) {
             for (std::int32_t other = 0; other < 4; ++other) {
-                EXPECT_EQ(sets[s].contains(CacheBlockLocation{.lcm_block_id = 1 + i, .slot_index = other}), other == s);
+                CHECK(sets[s].contains(CacheBlockLocation{.lcm_block_id = 1 + i, .slot_index = other}) == (other == s));
             }
         }
     }
-    EXPECT_TRUE(sets[0].contains(CacheBlockLocation{.lcm_block_id = 50000, .slot_index = 0}));
-    EXPECT_FALSE(sets[1].contains(CacheBlockLocation{.lcm_block_id = 1001, .slot_index = 1}));
+    CHECK(sets[0].contains(CacheBlockLocation{.lcm_block_id = 50000, .slot_index = 0}));
+    CHECK_FALSE(sets[1].contains(CacheBlockLocation{.lcm_block_id = 1001, .slot_index = 1}));
 }
 
 // Backward-shift erase on a cluster that wraps past the end of the table.
 // The keys are picked by the table's own home slots, so that they start
 // their probes in the last two slots of a fresh table, whatever the hash;
 // what is checked holds for any placement.
-TEST(FlatHashMap, EraseInTheLastSlotShiftsAClusterWrappedToTheFront) {
+TEST_CASE("FlatHashMap.EraseInTheLastSlotShiftsAClusterWrappedToTheFront") {
     using Map = FlatHashMap<CacheBlockLocation, std::int32_t>;
     constexpr std::size_t kSlots = Map::kMinimumCapacity;
     std::vector<CacheBlockLocation> home_second_last;
@@ -198,58 +198,64 @@ TEST(FlatHashMap, EraseInTheLastSlotShiftsAClusterWrappedToTheFront) {
     // The last two slots, then the first two past the end of the table.
     const std::array<CacheBlockLocation, 4> keys{home_second_last[0], home_last[0], home_second_last[1], home_last[1]};
     for (std::int32_t i = 0; i < 4; ++i) {
-        EXPECT_TRUE(values.TryEmplace(keys[i], i).second);
+        CHECK(values.TryEmplace(keys[i], i).second);
     }
     // The key in the last slot leaves; the two that wrapped move back.
-    EXPECT_TRUE(values.Erase(keys[1]));
-    EXPECT_EQ(values.size(), 3u);
-    EXPECT_EQ(values.Find(keys[1]), nullptr);
+    CHECK(values.Erase(keys[1]));
+    CHECK(values.size() == 3u);
+    CHECK(values.Find(keys[1]) == nullptr);
     for (const std::int32_t i : {0, 2, 3}) {
         const std::int32_t* value = values.Find(keys[i]);
-        ASSERT_NE(value, nullptr) << i;
-        EXPECT_EQ(*value, i);
+        {
+            INFO(i);
+            REQUIRE(value != nullptr);
+        }
+        CHECK(*value == i);
         const auto [existing, inserted] = values.TryEmplace(keys[i], -1);
-        EXPECT_FALSE(inserted) << i;
-        EXPECT_EQ(*existing, i);
+        {
+            INFO(i);
+            CHECK_FALSE(inserted);
+        }
+        CHECK(*existing == i);
     }
     const auto [value, inserted] = values.TryEmplace(keys[1], 7);
-    EXPECT_TRUE(inserted);
-    EXPECT_EQ(*value, 7);
-    EXPECT_EQ(values.size(), 4u);
+    CHECK(inserted);
+    CHECK(*value == 7);
+    CHECK(values.size() == 4u);
 }
 
-TEST(FlatHashMap, AtReturnsValueOrThrowsAndEmptySentinelIsAlwaysAbsent) {
+TEST_CASE("FlatHashMap.AtReturnsValueOrThrowsAndEmptySentinelIsAlwaysAbsent") {
     std::pmr::monotonic_buffer_resource arena;
     FlatHashMap<CacheBlockLocation, std::int32_t> by_location{&arena};
     const CacheBlockLocation empty_location{.lcm_block_id = 0, .slot_index = 0};
     const CacheBlockLocation key{.lcm_block_id = 5, .slot_index = 2};
 
-    EXPECT_EQ(by_location.Find(empty_location), nullptr);
-    EXPECT_FALSE(by_location.contains(empty_location));
-    EXPECT_FALSE(by_location.Erase(empty_location));
-    EXPECT_THROW(static_cast<void>(by_location.At(key)), std::runtime_error);
-    EXPECT_THROW(static_cast<void>(by_location.At(empty_location)), std::runtime_error);
+    CHECK(by_location.Find(empty_location) == nullptr);
+    CHECK_FALSE(by_location.contains(empty_location));
+    CHECK_FALSE(by_location.Erase(empty_location));
+    CHECK_THROWS_AS(static_cast<void>(by_location.At(key)), std::runtime_error);
+    CHECK_THROWS_AS(static_cast<void>(by_location.At(empty_location)), std::runtime_error);
 
-    ASSERT_TRUE(by_location.TryEmplace(key, 11).second);
-    EXPECT_EQ(by_location.At(key), 11);
+    REQUIRE(by_location.TryEmplace(key, 11).second);
+    CHECK(by_location.At(key) == 11);
     by_location.At(key) = 42;
     const auto& const_map = by_location;
-    EXPECT_EQ(const_map.At(key), 42);
-    EXPECT_EQ(const_map.Find(empty_location), nullptr);
-    EXPECT_FALSE(by_location.Erase(empty_location));
-    EXPECT_EQ(by_location.size(), 1u);
-    EXPECT_THROW(static_cast<void>(const_map.At(CacheBlockLocation{.lcm_block_id = 6, .slot_index = 0})),
-                 std::runtime_error);
-    EXPECT_THROW(static_cast<void>(const_map.At(empty_location)), std::runtime_error);
+    CHECK(const_map.At(key) == 42);
+    CHECK(const_map.Find(empty_location) == nullptr);
+    CHECK_FALSE(by_location.Erase(empty_location));
+    CHECK(by_location.size() == 1u);
+    CHECK_THROWS_AS(static_cast<void>(const_map.At(CacheBlockLocation{.lcm_block_id = 6, .slot_index = 0})),
+                    std::runtime_error);
+    CHECK_THROWS_AS(static_cast<void>(const_map.At(empty_location)), std::runtime_error);
 
     const int target = 7;
     FlatHashMap<const int*, std::int32_t> by_pointer{&arena};
-    ASSERT_TRUE(by_pointer.TryEmplace(&target, 99).second);
-    EXPECT_EQ(by_pointer.Find(nullptr), nullptr);
-    EXPECT_FALSE(by_pointer.contains(nullptr));
-    EXPECT_FALSE(by_pointer.Erase(nullptr));
-    EXPECT_EQ(by_pointer.At(&target), 99);
-    EXPECT_THROW(static_cast<void>(by_pointer.At(nullptr)), std::runtime_error);
+    REQUIRE(by_pointer.TryEmplace(&target, 99).second);
+    CHECK(by_pointer.Find(nullptr) == nullptr);
+    CHECK_FALSE(by_pointer.contains(nullptr));
+    CHECK_FALSE(by_pointer.Erase(nullptr));
+    CHECK(by_pointer.At(&target) == 99);
+    CHECK_THROWS_AS(static_cast<void>(by_pointer.At(nullptr)), std::runtime_error);
 }
 
 }  // namespace

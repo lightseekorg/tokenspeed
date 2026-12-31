@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from math import prod
@@ -91,6 +92,7 @@ __all__ = [
     "mm",
     "mm_activation_scale_layout",
     "plan_dense_gemm",
+    "gemms_beside_concurrent_work",
     # NVFP4 x BF16 weight preparation
     "has_flashinfer_cute_dsl_nvfp4_a16",
     "prepare_nvfp4_a16_weights",
@@ -145,6 +147,7 @@ __all__ = [
     "fp32_router_gemv_execute",
     "fp32_router_gemv_execute_with_mm",
     "fp32_router_gemv_plan",
+    "fp32_router_gemv_split_k_parts_supported",
     "fp32_router_gemv_with_mm_supported",
     "fp32_router_gemv_process_weight",
     "has_flashinfer_cute_dsl_nvfp4_a16",
@@ -729,6 +732,7 @@ def _mm_traits(
         "b_layout": b_layout,
         "a_contiguous": online_contiguous_a or A.is_contiguous(),
         "a_inner_stride_one": online_contiguous_a or A.stride(-1) == 1,
+        "a_rank": A.ndim,
         "a_scales_inner_stride_one": (A_scales is None or A_scales.stride(-1) == 1),
         "a_scales_layout": _scales_major(A_scales),
         "b_contiguous": B.is_contiguous(),
@@ -788,6 +792,17 @@ def _mm_traits(
         traits["operands_aligned_32"] = A.data_ptr() % 32 == B.data_ptr() % 32 == 0
         traits["out_aligned_32"] = out is None or out.data_ptr() % 32 == 0
     return traits
+
+
+def _mm_weight_layout(B: torch.Tensor, K: int, quant: str | None) -> str:
+    """How ``mm`` reads ``B``: ``"NK"`` (``[N, K]``) or ``"KN"`` (``[K, N]``).
+
+    An unquantized weight is ``[N, K]``. A quantized one is told apart by its
+    shape, and read as ``[K, N]`` when it is square.
+    """
+    if quant in (None, "none") and B.shape[-1] == K:
+        return "NK"
+    return "KN" if B.shape[0] == K else "NK"
 
 
 def mm_activation_scale_layout(
@@ -908,7 +923,7 @@ def _mm_selected_kernel_name(
     :func:`mm`."""
     M, K = A.shape
     # mm's own reading of B's layout and width.
-    b_layout = "KN" if B.shape[0] == K else "NK"
+    b_layout = _mm_weight_layout(B, K, quant)
     N = B.shape[-1] if b_layout == "KN" else B.shape[0]
     traits = _mm_traits(
         A,
@@ -971,6 +986,22 @@ def prepare_fp8_channel_weight(
         enable_pdl=False,
     )
     return codes, scales.view(-1)
+
+
+@contextmanager
+def gemms_beside_concurrent_work() -> Iterator[None]:
+    """Leave SMs free for the work beside the BLAS GEMMs launched inside.
+
+    cuBLAS tiles hold a whole SM each and fill the GPU, so kernels on another
+    stream (such as an expert-parallel all-to-all) otherwise run on the few SMs
+    they leave until they retire. Inside this scope cuBLAS takes at most half
+    the SMs, as side-by-side projections do; other GEMM solutions are
+    unaffected. A CUDA graph captured inside keeps that target.
+    """
+    previous = torch._C._get_sm_carveout_experimental()
+    torch._C._set_sm_carveout_experimental(current_platform().sm_count // 2)
+    yield
+    torch._C._set_sm_carveout_experimental(previous)
 
 
 def mm(
@@ -1071,7 +1102,7 @@ def mm(
         N = B.shape[0]
     else:
         K = A.shape[-1]
-        b_layout = "KN" if B.shape[0] == K else "NK"
+        b_layout = _mm_weight_layout(B, K, quant)
         N = B.shape[-1] if b_layout == "KN" else B.shape[0]
 
     if prepacked_scales:
@@ -3188,7 +3219,7 @@ def mv_weight_split(weight: torch.Tensor) -> torch.Tensor | None:
     return split_fp32_weight_bf16x3(weight)
 
 
-# Rows one weight-only FP8 GEMV launch takes; larger calls run in chunks.
+# Default chunk size for kernels without the wide_rows feature.
 MV_FP8_WEIGHT_MAX_M = 32
 
 
@@ -3201,10 +3232,10 @@ def mv_fp8_weight(
     """``(x @ weight.T) * weight_scale`` with a weight-only FP8 weight.
 
     The weight is E4M3 with one FP32 scale per row (output channel), as a
-    16-bit weight quantizes once at load. Up to ``MV_FP8_WEIGHT_MAX_M`` rows
-    take a registered GEMV that reads the weight once, or the Torch
-    reference, which upcasts the weight in chunks; more rows run as chunks of
-    that many.
+    16-bit weight quantizes once at load. Calls use chunks of up to
+    ``MV_FP8_WEIGHT_MAX_M`` rows unless a ``wide_rows`` kernel's shape
+    filter admits the whole call. A large row stride may require smaller
+    launches to keep offsets in range.
 
     Args:
         x: ``[M, K]`` 16-bit activations.
@@ -3223,20 +3254,29 @@ def mv_fp8_weight(
         out = x.new_empty((m, n))
     if not x.is_contiguous():
         x = x.contiguous()
-    if m > MV_FP8_WEIGHT_MAX_M:
-        # Each chunk re-reads the weight: past this many rows the one-launch
-        # GEMV measured slower than chunks of it (and than a BF16 GEMM).
-        for start in range(0, m, MV_FP8_WEIGHT_MAX_M):
-            stop = min(start + MV_FP8_WEIGHT_MAX_M, m)
-            mv_fp8_weight(x[start:stop], weight, weight_scale, out[start:stop])
-        return out
     kernel = select_kernel(
         "gemm",
         "mv_fp8_weight",
         mv_fp8_weight_signature(x.dtype),
         traits={"m": m, "n": n, "k": k},
     )
-    return kernel(x, weight, weight_scale, out)
+    if m <= MV_FP8_WEIGHT_MAX_M:
+        return kernel(x, weight, weight_scale, out)
+    # Each chunk re-reads the weight, yet past this many rows a one-launch
+    # GEMV measured slower than its chunks, except on the shapes a wide_rows
+    # kernel admits; either way a BF16 GEMM was faster. A forced kernel
+    # bypasses the shape filter, so it keeps the chunks.
+    spec = KernelRegistry.get().get_by_name(kernel.name)
+    if (
+        spec is not None
+        and "wide_rows" in spec.features
+        and resolve_kernel_override("gemm", "mv_fp8_weight", None) is None
+    ):
+        return kernel(x, weight, weight_scale, out)
+    for start in range(0, m, MV_FP8_WEIGHT_MAX_M):
+        stop = min(start + MV_FP8_WEIGHT_MAX_M, m)
+        mv_fp8_weight(x[start:stop], weight, weight_scale, out[start:stop])
+    return out
 
 
 def _select_mv_weightless_rmsnorm_gated_sigmoid(
@@ -6107,6 +6147,28 @@ def fp32_router_gemv_with_mm_supported(
             _require_fp32_router_gemv_plan(plan), x, mm_a, mm_b
         )
         is not None
+    )
+
+
+def fp32_router_gemv_split_k_parts_supported(plan: object) -> bool:
+    """Return whether another launch may add up this plan's split-K parts.
+
+    ``MuseIrisState.route_and_quantize`` runs the split-K programs of the
+    gfx950 Gluon router GEMV on the plan's prepared weight and adds their
+    parts in that kernel's order, so it stands in for that kernel only. A
+    bitwise numerics plan keeps its own router: the split count changes with
+    the row count.
+
+    Args:
+        plan: Opaque router GEMV plan.
+
+    Returns:
+        ``True`` when the plan selected that split-K GEMV.
+    """
+    typed_plan = _require_fp32_router_gemv_plan(plan)
+    return (
+        not typed_plan.batch_invariant
+        and typed_plan.kernel.name == "gluon_fp32_router_gemv_gfx950"
     )
 
 

@@ -322,9 +322,12 @@ communication within a host or across hosts with NVLink fabric memory
 available on every rank in the group. The default replicated head can be
 faster at high concurrency because it avoids exchanging logits.
 
-Sharding a BF16 head across DP ranks changes draft base logits from FP32
-to BF16, which can affect acceptance length. Markov correction and recorded
-proposal probabilities remain FP32.
+A BF16 draft head sharded across DP ranks always emits BF16 base logits. A
+non-DP-sharded BF16 head (`local_base_logits`) emits BF16 base logits on CUDA
+outside the bitwise envelopes and stays FP32 under `rl-bitwise`, on CDNA5, on
+Ascend, and on CPU. BF16 base logits can affect acceptance length. On the
+in-place sampled path, Markov-corrected logits also stay in BF16 while
+recorded proposal probabilities remain FP32.
 
 ### Dense proposals across PD
 
@@ -399,6 +402,13 @@ outside the bitwise envelopes. When equal, unpadded tensor-parallel shards
 tile the vocabulary, each Markov step runs on the rank's own shard and
 exchanges one best key per row, not the logits. The sparse DFlash2 selector
 records its own conditional probabilities and token IDs.
+
+The tiled sampler can skip the step lookup when vocabulary columns are
+contiguous and row strides are multiples of eight elements. For example,
+one DSpark step reads logits with a row stride of `steps * vocab` and bias
+with a stride of `vocab`. Only the probability writeback uses the alignment
+to vectorize loads. The proposal reduction preserves its FP32 summation
+order and the mapping between tokens and random draws.
 
 `DFLASH` and `DSPARK` are block drafters: one draft forward proposes a whole
 block instead of one token per step, so their two token counts are coupled.

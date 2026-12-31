@@ -1574,11 +1574,21 @@ class TestDSparkBaseLogits:
             model.local_base_logits(hidden, head.float())
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-    def test_dspark_base_logits_read_the_shared_head_in_place_under_cuda_graph(self):
+    @pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
+    def test_dspark_base_logits_read_the_shared_head_in_place_under_cuda_graph(
+        self, monkeypatch, numerics
+    ):
+        """Verify CUDA base logits dtype and in-place head visibility."""
+        monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
         model = object.__new__(DeepseekV41DSparkModel)
         hidden = torch.tensor([[1.0, -2.0]], dtype=torch.bfloat16, device="cuda")
         head = torch.tensor(
             [[0.5, 0.25], [-1.0, 2.0]], dtype=torch.bfloat16, device="cuda"
+        )
+        expected_dtype = (
+            torch.float32
+            if numerics == "rl-bitwise" or current_platform().is_cdna5
+            else torch.bfloat16
         )
 
         warmup_stream = torch.cuda.Stream()
@@ -1592,22 +1602,32 @@ class TestDSparkBaseLogits:
             logits = model.local_base_logits(hidden, head)
         graph.replay()
         torch.cuda.synchronize()
-        assert logits.dtype == torch.float32
-        assert torch.equal(logits, hidden.float() @ head.float().T)
+        assert logits.dtype == expected_dtype
+        assert torch.equal(logits, (hidden.float() @ head.float().T).to(expected_dtype))
 
-        # No FP32 copy sits between the target's head and the draft: an
-        # in-place weight update is visible to the next replay as is.
+        # No separate head copy sits between the target's head and the draft:
+        # an in-place weight update is visible to the next replay as is.
         head.add_(1)
         graph.replay()
         torch.cuda.synchronize()
-        assert torch.equal(logits, hidden.float() @ head.float().T)
+        assert torch.equal(logits, (hidden.float() @ head.float().T).to(expected_dtype))
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+    @pytest.mark.parametrize("numerics", ["auto", "rl-bitwise"])
     @pytest.mark.parametrize("batch", [1, 16])
-    def test_dspark_base_logits_accumulate_fp32_on_the_tp4_vocab_shard(self, batch):
+    def test_dspark_base_logits_accumulate_fp32_on_the_tp4_vocab_shard(
+        self, monkeypatch, numerics, batch
+    ):
+        """Verify BF16 auto and FP32 bitwise accuracy on TP4 vocab shards."""
         # V4.1 Flash: 5120 hidden, a 129280 / 4 vocabulary shard, block 5.
+        monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
         model = object.__new__(DeepseekV41DSparkModel)
         generator = torch.Generator(device="cuda").manual_seed(batch)
+        expected_dtype = (
+            torch.float32
+            if numerics == "rl-bitwise" or current_platform().is_cdna5
+            else torch.bfloat16
+        )
 
         def draw_hidden():
             return torch.randn(
@@ -1619,27 +1639,35 @@ class TestDSparkBaseLogits:
             torch.randn(32320, 5120, device="cuda", generator=generator) * 0.02
         ).bfloat16()
 
-        def assert_fp32_head_math(logits):
-            assert logits.dtype == torch.float32
+        def assert_head_math(logits):
+            assert logits.dtype == expected_dtype
             assert logits.shape == (batch, 5, 32320)
-            # Exact BF16 products summed in FP32 differ from FP64 only by
-            # summation order; one BF16 rounding of the logits (2**-9
-            # relative, logits near 1) would exceed this.
-            torch.testing.assert_close(
-                logits.double(),
-                hidden.double() @ head.double().T,
-                atol=1e-4,
-                rtol=1e-4,
-            )
+            ref = hidden.double() @ head.double().T
+            if expected_dtype == torch.float32:
+                # Exact BF16 products summed in FP32 differ from FP64 only by
+                # summation order; one BF16 rounding would exceed this.
+                torch.testing.assert_close(
+                    logits.double(),
+                    ref,
+                    atol=1e-4,
+                    rtol=1e-4,
+                )
+            else:
+                torch.testing.assert_close(
+                    logits.float(),
+                    ref.to(torch.bfloat16).float(),
+                    atol=2e-2,
+                    rtol=1e-2,
+                )
 
-        assert_fp32_head_math(model.local_base_logits(hidden, head))
+        assert_head_math(model.local_base_logits(hidden, head))
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             logits = model.local_base_logits(hidden, head)
         hidden.copy_(draw_hidden())
         graph.replay()
         torch.cuda.synchronize()
-        assert_fp32_head_math(logits)
+        assert_head_math(logits)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -1867,6 +1895,9 @@ def _assert_adaptive_inputs_and_state(adapter):
         assert ctx.global_num_tokens == [5] * 8
         assert ctx.input_num_tokens == 5
         assert ctx.decode_query_indptr.tolist() == [0, 2, 5]
+        assert ctx.decode_live_rows is not None
+        assert ctx.decode_live_rows.data_ptr() == drafter._verify_live_rows.data_ptr()
+        assert ctx.decode_live_rows.tolist() == [True] * 5
         assert ib.input_ids_buf[:5].tolist() == [0, 1, 6, 7, 8]
         assert ib.positions_buf[:5].tolist() == [12, 13, 24, 25, 26]
         torch.testing.assert_close(drafter.verify_candidates().flatten(), original)
@@ -1874,6 +1905,7 @@ def _assert_adaptive_inputs_and_state(adapter):
         torch.testing.assert_close(ib.ngram_hash_ids_buf[:5], original_hashes[rows])
         torch.testing.assert_close(ib.ngram_token_mask_buf[:5], original_mask[rows])
     assert ctx.global_num_tokens == [12] * 8
+    assert ctx.decode_live_rows is None
     torch.testing.assert_close(ib.input_ids_buf[:12], original)
     torch.testing.assert_close(ib.ngram_hash_ids_buf[:12], original_hashes)
     torch.testing.assert_close(ib.ngram_token_mask_buf[:12], original_mask)
@@ -1898,7 +1930,9 @@ def _assert_adaptive_inputs_and_state(adapter):
     with pytest.raises(RuntimeError, match="target failed"):
         with drafter.target_forward_context(ctx):
             assert ctx.decode_query_indptr.tolist() == [0, 3, 5]
+            assert ctx.decode_live_rows is not None
             raise RuntimeError("target failed")
+    assert ctx.decode_live_rows is None
     torch.testing.assert_close(ib.input_ids_buf[:12], original)
     torch.testing.assert_close(ib.ngram_hash_ids_buf[:12], original_hashes)
     torch.testing.assert_close(ib.ngram_token_mask_buf[:12], original_mask)
@@ -1988,6 +2022,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
     drafter.spec_num_tokens = 4
     drafter._verify_rows = torch.empty(12, dtype=torch.int64)
     drafter._verify_indptr = torch.empty(4, dtype=torch.int64)
+    drafter._verify_live_rows = torch.empty(12, dtype=torch.bool)
     drafter._verify_layout_counts = None
     drafter.prepare_verify_layout((2, 4, 1), num_tokens=9)
 
@@ -1996,6 +2031,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
     expected_rows = torch.tensor([0, 1, 4, 5, 6, 7, 8, 0, 0])
     torch.testing.assert_close(packed, vocab_mask.index_select(0, expected_rows))
     assert drafter._verify_indptr.tolist() == [0, 2, 6, 7]
+    assert drafter._verify_live_rows[:9].tolist() == [True] * 7 + [False, False]
 
 
 @pytest.mark.parametrize(
@@ -2139,9 +2175,11 @@ def test_verify_graph_token_capacity(bs, capacity):
     drafter.verify_graph_token_step = 16
     drafter._verify_rows = torch.empty(bs * 6, dtype=torch.int64)
     drafter._verify_indptr = torch.empty(bs + 1, dtype=torch.int64)
+    drafter._verify_live_rows = torch.empty(bs * 6, dtype=torch.bool)
     drafter._verify_layout_counts = None
     drafter.prepare_decode_graph_token_capture_layout(bs=bs, query_tokens=capacity)
     assert drafter._verify_indptr[bs].item() == capacity
+    assert drafter._verify_live_rows[:capacity].all()
     assert all(1 <= n <= 6 for n in drafter._verify_layout_counts)
     assert capacity in drafter.decode_graph_query_capacities(bs)
 
@@ -2296,6 +2334,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
+    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device="cuda")
     drafter._verify_layout_counts = None
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
@@ -2341,6 +2380,12 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
             drafter._verify_rows[:capacity], rows, atol=0, rtol=0
         )
         torch.testing.assert_close(drafter._verify_indptr, indptr, atol=0, rtol=0)
+        assert drafter._verify_live_rows[:capacity].tolist() == [True] * capacity
+    drafter.prepare_verify_budget_layout(
+        scores, batch_size=4, query_capacity=12, actual_bs=2
+    )
+    expected_live = torch.arange(12, device="cuda") < drafter._verify_indptr[2]
+    assert torch.equal(drafter._verify_live_rows[:12], expected_live)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 24
     profile = VerifyCalibration(4, 100, 200, 6, 10.0, ((12, 1.0),), 3)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
@@ -3250,6 +3295,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     drafter.verify_graph_token_step = 4
     drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
     drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
+    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device="cuda")
     drafter._verify_layout_counts = None
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
@@ -3302,6 +3348,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
         torch.cuda.set_sync_debug_mode(previous_sync)
     assert selected == 12
     assert drafter._verify_indptr.diff().cpu().tolist() == [6, 2, 2, 2]
+    assert drafter._verify_live_rows[:12].all()
     assert drafter._verify_budget_buffers[4].scores.abs().sum().item() == 0.0
 
     # Padded batch (`actual_bs=3 < padded_bs=4`) leaves trailing slot at 1.
@@ -3326,6 +3373,9 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     counts = drafter._verify_indptr.diff().cpu().tolist()
     assert counts[-1] == 1
     assert sum(counts) == 16
+    expected_live = torch.arange(16, device="cuda") < drafter._verify_indptr[3]
+    assert torch.equal(drafter._verify_live_rows[:16], expected_live)
+    assert not bool(drafter._verify_live_rows[15].item())
 
     # Re-admission and calibration updates invalidate pending/completed state.
     drafter.prepare_request_state([201, 102, 103], [1, 3, 5], num_extends=1)
@@ -4285,3 +4335,389 @@ def test_dspark_main_norm_fp8_fusion_guard(monkeypatch):
     # Swapping to BF16/unquantized weights (as Hopper does) disables fusion.
     quantized.context_wkv.quant_method = UnquantizedLinearMethod()
     assert not quantized._uses_fused_main_norm_fp8(cpu_proj)
+
+
+class _WorkspaceOverlapModel(DeepseekV41DSparkModel):
+    """CPU draft model bound to recorded main and aux streams."""
+
+    def __init__(
+        self,
+        config,
+        mapping,
+        quant_config,
+        prefix: str,
+        *,
+        device_module: _RecordedDeviceModule,
+    ) -> None:
+        super().__init__(config, mapping, quant_config, prefix)
+        self.aux_stream = device_module.aux
+        self._workspace_device_module = device_module
+        self._workspace_fork_event = device_module.Event()
+        self._workspace_join_event = device_module.Event()
+
+
+def test_dspark_workspace_history_aux_stream_ordering_and_parity(monkeypatch):
+    """Verify workspace history forks onto aux_stream and joins per stage."""
+    import tokenspeed.runtime.models.deepseek_v41_dspark as dspark_model
+
+    log: list[tuple[str, ...]] = []
+    device_module = _RecordedDeviceModule(log, torch.device("cpu"))
+    config = _draft_config()
+    config.hidden_size = 128
+    config.moe_intermediate_size = 128
+    config.head_dim = 512
+    config.qk_rope_head_dim = 64
+    config.q_lora_rank = 64
+    config.num_attention_heads = config.o_groups = 2
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    mapping = _mapping(0, 1, 1)
+    monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+
+    model = _WorkspaceOverlapModel(
+        config, mapping, _quant(), "model", device_module=device_module
+    )
+    torch.manual_seed(29)
+    batch, history_w, block_size = 2, 4, 2
+    windows = torch.randn(3, 2, 64, 512, dtype=torch.bfloat16)
+    pool = SimpleNamespace(dspark_kv=lambda stage: windows[stage])
+    bonus = torch.tensor([1, 2], dtype=torch.int32)
+    start_pos = torch.tensor([10, 20], dtype=torch.int64)
+    history_slots = torch.tensor(
+        [[64, 65, -1, 66], [67, -1, 68, 69]], dtype=torch.int32
+    )
+    page = history_slots.clamp_min(0).long() // 64
+    row = history_slots.clamp_min(0).long() % 64
+    indices = torch.zeros(
+        (batch * block_size, history_w + block_size), dtype=torch.int32
+    )
+    positions = torch.tensor([11, 12, 21, 22], dtype=torch.int64)
+    req_idx = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+    pre_mix = torch.ones((batch * block_size, config.hc_mult), dtype=torch.float32)
+
+    def fake_dspark_block(*_args, rope_positions):
+        rope_positions.copy_(positions.to(torch.int32))
+        return (
+            torch.tensor([1, 0, 2, 0], dtype=torch.int32),
+            positions,
+            pre_mix,
+            req_idx,
+            page,
+            row,
+            indices,
+        )
+
+    def fake_workspace_history(window, p, r, out):
+        log.append(("workspace_history", device_module.current_stream().name))
+        out[:, : p.shape[1]].copy_(window[p, r])
+        return out
+
+    monkeypatch.setattr(dsv41, "dspark_block", fake_dspark_block)
+    monkeypatch.setattr(dsv41, "dspark_workspace_history", fake_workspace_history)
+    monkeypatch.setattr(dspark_model, "rope_inplace", lambda x, *_a: x)
+    monkeypatch.setattr(dspark_model, "graph_branches_overlap", lambda: True)
+
+    observed_ov: list[torch.Tensor] = []
+    observed_inline: list[torch.Tensor] = []
+    swa_inputs = [
+        torch.randn((batch * block_size, 512), dtype=torch.bfloat16) for _ in range(3)
+    ]
+
+    def make_stage_layer(stage: int, sink: list[torch.Tensor]):
+        def fake_layer(
+            h,
+            pre,
+            pos,
+            *,
+            image_mask,
+            ctx,
+            pending_post,
+            allow_ffn_reduce_fusion,
+            capture_input,
+            engram_prefetch,
+            **kwargs,
+        ):
+            del (
+                image_mask,
+                allow_ffn_reduce_fusion,
+                capture_input,
+                engram_prefetch,
+                kwargs,
+            )
+            log.append((f"stage{stage}_proj", device_module.current_stream().name))
+            ws = ctx.attn_backend._workspace(swa_inputs[stage], pos, None, None, None)
+            sink.append(ws.clone())
+            return h, pre, pending_post, None, None
+
+        return fake_layer
+
+    ctx = _ctx(None, batch * block_size, ForwardMode.DECODE)
+    ctx.bs = batch
+    ctx.output_layout = ForwardOutputLayout(0, 0, batch, block_size)
+
+    model.layers = nn.ModuleList([nn.Identity() for _ in range(3)])
+    for stage in range(3):
+        model.layers[stage].forward = make_stage_layer(stage, observed_ov)
+    model.forward_backbone(bonus, start_pos, history_slots, pool, ctx)
+
+    # Every stage must fork history onto aux before main projections and join
+    # before consuming the workspace.
+    for stage in range(3):
+        proj_idx = log.index((f"stage{stage}_proj", "main"))
+        hist_positions = [
+            i for i, entry in enumerate(log) if entry == ("workspace_history", "aux")
+        ]
+        wait_positions = [
+            i for i, entry in enumerate(log) if entry == ("wait", "main", "join")
+        ]
+        assert hist_positions[stage] < proj_idx < wait_positions[stage]
+
+    # Compare against inline (aux_stream=None) workspaces bit for bit.
+    model.aux_stream = None
+    for stage in range(3):
+        model.layers[stage].forward = make_stage_layer(stage, observed_inline)
+    model.forward_backbone(bonus, start_pos, history_slots, pool, ctx)
+    for stage in range(3):
+        torch.testing.assert_close(
+            observed_ov[stage], observed_inline[stage], rtol=0, atol=0
+        )
+
+    # When graph_branches_overlap() is False (HIP graph policy), history stays
+    # inline on the main stream instead of forking onto aux_stream.
+    log.clear()
+    model.aux_stream = device_module.aux
+    observed_hip: list[torch.Tensor] = []
+    for stage in range(3):
+        model.layers[stage].forward = make_stage_layer(stage, observed_hip)
+    monkeypatch.setattr(dspark_model, "graph_branches_overlap", lambda: False)
+    model.forward_backbone(bonus, start_pos, history_slots, pool, ctx)
+    assert ("workspace_history", "aux") not in log
+    for stage in range(3):
+        torch.testing.assert_close(
+            observed_hip[stage], observed_inline[stage], rtol=0, atol=0
+        )
+    monkeypatch.setattr(dspark_model, "graph_branches_overlap", lambda: True)
+
+    # An exception inside a stage must still join aux_stream via finally.
+    log.clear()
+    model.aux_stream = device_module.aux
+
+    def failing_layer(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    model.layers[0].forward = failing_layer
+    with pytest.raises(RuntimeError, match="boom"):
+        model.forward_backbone(bonus, start_pos, history_slots, pool, ctx)
+    assert ("workspace_history", "aux") in log
+    assert ("wait", "main", "join") in log
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_dspark_workspace_history_aux_stream_cuda_graph_parity(monkeypatch):
+    """Verify CUDA-graph and eager workspace history overlap match inline."""
+    config = _draft_config()
+    config.hidden_size = 256
+    config.moe_intermediate_size = 256
+    config.head_dim = 512
+    config.qk_rope_head_dim = 64
+    config.q_lora_rank = 128
+    config.num_attention_heads = config.o_groups = 2
+    monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
+    device = "cuda:0"
+    with set_default_torch_dtype(torch.bfloat16), torch.device(device):
+        adapter = DeepseekV41ForCausalLMDSpark(
+            SimpleNamespace(text_config=config), _mapping(0, 1, 1), _quant()
+        )
+    adapter.load_weights(_draft_checkpoint(adapter.model).items())
+    adapter.set_embed_and_head(
+        *(
+            nn.Parameter(torch.full_like(p, 0.1, dtype=torch.bfloat16))
+            for p in (adapter.model.embed_tokens.weight, adapter.lm_head.weight)
+        )
+    )
+    for module in adapter.model.modules():
+        if isinstance(module, LinearBase):
+            module.quant_method.process_weights_after_loading(module)
+        elif isinstance(module, MoELayer):
+            module.process_weights_after_loading(module)
+    adapter.post_load_weights()
+
+    batch, block_size = 2, 5
+    torch.manual_seed(31)
+    windows = torch.randn(3, 6, 64, 512, dtype=torch.bfloat16, device=device)
+    pool = SimpleNamespace(dspark_kv=lambda stage: windows[stage])
+    bonus = torch.tensor([5, 11], dtype=torch.int32, device=device)
+    start_pos = torch.tensor([15, 75], dtype=torch.int64, device=device)
+    history_slots = _history_slots(start_pos, 128, 64).to(device)
+    ctx = _ctx(None, batch * block_size, ForwardMode.DECODE)
+    ctx.bs = batch
+    ctx.output_layout = ForwardOutputLayout(0, 0, batch, block_size)
+
+    with torch.inference_mode():
+        saved_aux = adapter.model.aux_stream
+        adapter.model.aux_stream = None
+        expected = adapter.model.forward_backbone(
+            bonus, start_pos, history_slots, pool, ctx
+        ).clone()
+        adapter.model.aux_stream = saved_aux
+        eager_ov = adapter.model.forward_backbone(
+            bonus, start_pos, history_slots, pool, ctx
+        ).clone()
+        torch.testing.assert_close(eager_ov, expected, rtol=0, atol=0)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            adapter.model.forward_backbone(bonus, start_pos, history_slots, pool, ctx)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = adapter.model.forward_backbone(
+                bonus, start_pos, history_slots, pool, ctx
+            )
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
+        windows.neg_()
+        adapter.model.aux_stream = None
+        expected_neg = adapter.model.forward_backbone(
+            bonus, start_pos, history_slots, pool, ctx
+        ).clone()
+        adapter.model.aux_stream = saved_aux
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        torch.testing.assert_close(captured, expected_neg, rtol=0, atol=0)
+        graph.reset()
+
+
+class _FakeCapturingGraph:
+    """Minimal CUDA-graph double tracking IF-node open/close transitions."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.predicates: list[torch.Tensor] = []
+
+    def begin_capture_to_if_node(self, predicate: torch.Tensor) -> None:
+        """Open one conditional IF node gated by ``predicate``."""
+        self.depth += 1
+        self.predicates.append(predicate)
+
+    def end_capture_to_conditional_node(self) -> None:
+        """Close the innermost conditional IF node."""
+        self.depth -= 1
+
+
+def test_dspark_markov_workspace_and_conditional_if_guards(monkeypatch):
+    """Verify BLOCK_V=2048 workspace sizing, IF-node guards, and badd checks."""
+    from tokenspeed_kernel.ops.sampling import (
+        capturing_cuda_graph_for_if_node,
+        dspark_markov_sample_workspace,
+    )
+    from tokenspeed_kernel.thirdparty.deepgemm import cublaslt_gemm_nt_add_inplace
+
+    from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+        _capture_if_node,
+    )
+
+    ws_direct = dspark_markov_sample_workspace(
+        max_rows=4,
+        vocab_size=129280,
+        rank=64,
+        embed_dtype=torch.bfloat16,
+        device="cpu",
+        record_uncut_rows=True,
+    )
+    assert ws_direct.block_size_v == 2048
+    assert ws_direct.block_p == 64
+    assert ws_direct.any_filtered is not None
+    assert ws_direct.any_filtered.shape == ()
+    assert ws_direct.any_filtered.dtype == torch.bool
+
+    ws_plain = dspark_markov_sample_workspace(
+        max_rows=4,
+        vocab_size=129280,
+        rank=64,
+        embed_dtype=torch.bfloat16,
+        device="cpu",
+        record_uncut_rows=False,
+    )
+    assert ws_plain.block_size_v == 2048
+    assert ws_plain.block_p == 64
+    assert ws_plain.any_filtered is None
+
+    # CPU and non-capturing calls must never enable conditional IF capture.
+    assert capturing_cuda_graph_for_if_node(torch.device("cpu")) is None
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", "6.2")
+    assert capturing_cuda_graph_for_if_node(torch.device("cuda")) is None
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.version, "cuda", "12.3")
+    assert capturing_cuda_graph_for_if_node(torch.device("cuda")) is None
+
+    # _capture_if_node opens/closes cleanly and unwinds on exceptions.
+    graph = _FakeCapturingGraph()
+    pred = torch.tensor(True, dtype=torch.bool)
+    with _capture_if_node(graph, pred):
+        assert graph.depth == 1
+    assert graph.depth == 0
+    assert graph.predicates == [pred]
+
+    with pytest.raises(RuntimeError, match="inner"):
+        with _capture_if_node(graph, pred):
+            assert graph.depth == 1
+            raise RuntimeError("inner")
+    assert graph.depth == 0
+
+    with pytest.raises(ValueError, match="predicate"):
+        with _capture_if_node(graph, None):
+            pass
+
+    # cublaslt_gemm_nt_add_inplace rejects unsupported dtypes and shapes.
+    a = torch.empty((4, 8), dtype=torch.bfloat16)
+    b = torch.empty((16, 8), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="FP32 or BF16"):
+        cublaslt_gemm_nt_add_inplace(a, b, torch.empty((4, 16), dtype=torch.float16))
+    with pytest.raises(ValueError, match="BF16"):
+        cublaslt_gemm_nt_add_inplace(
+            a.float(), b, torch.empty((4, 16), dtype=torch.bfloat16)
+        )
+    with pytest.raises(ValueError, match="2D"):
+        cublaslt_gemm_nt_add_inplace(
+            a.unsqueeze(0), b, torch.empty((4, 16), dtype=torch.bfloat16)
+        )
+
+    # Split workspace ops reject malformed output tensors and negative history.
+    values = torch.empty((2, 512), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="non-negative"):
+        dsv41.dspark_workspace_current(
+            values,
+            None,
+            None,
+            None,
+            None,
+            torch.empty((1, 2, 512), dtype=torch.bfloat16),
+            -1,
+            2,
+        )
+    with pytest.raises(ValueError, match="DSpark workspace out"):
+        dsv41.dspark_workspace_current(
+            values,
+            None,
+            None,
+            None,
+            None,
+            torch.empty((2, 512), dtype=torch.bfloat16),
+            0,
+            2,
+        )
+    with pytest.raises(ValueError, match="accelerator device"):
+        dsv41.dspark_workspace_history(
+            torch.empty((1, 64, 512), dtype=torch.bfloat16),
+            torch.zeros((1, 4), dtype=torch.int32),
+            torch.zeros((1, 4), dtype=torch.int32),
+            torch.empty((1, 2, 512), dtype=torch.bfloat16),
+        )

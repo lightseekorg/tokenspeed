@@ -1417,25 +1417,34 @@ def mhc_apply_pre_quantize_fp8(
     pre: _torch.Tensor,
     norm_weight: _torch.Tensor,
     norm_eps: float,
+    *,
+    scale_layout: str = "canonical",
 ) -> tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor]:
     """``mhc_apply_pre`` with RMSNorm that also quantizes its output.
 
     The output is quantized like ``quantize_fp8(granularity="token_group",
     group_size=32, scale_encoding="ue8m0")``. A fused kernel is used when one
-    is registered; otherwise the two ops run back to back.
+    is registered; otherwise ``"canonical"`` runs the two ops back to back.
 
     Args:
         residual: Contiguous BF16 residual streams ``[..., hc_mult, H]``.
         pre: Contiguous FP32 pre coefficients ``[..., hc_mult]``.
         norm_weight: RMSNorm weight ``[H]``.
         norm_eps: RMSNorm epsilon.
+        scale_layout: ``"canonical"`` (default) for uint8 ``[tokens, H // 32]``
+            scales or ``"packed"`` for MN-major int32 ``[tokens, H // 128]``
+            words consumed by DeepGEMM ``fp8_projection``.
 
     Returns:
-        BF16 layer input ``[..., H]``, E4M3 codes ``[tokens, H]`` and uint8
-        UE8M0 scales ``[tokens, H / 32]``.
+        BF16 layer input ``[..., H]``, E4M3 codes ``[tokens, H]``, and UE8M0
+        scales in ``scale_layout``.
     """
+    if scale_layout not in ("canonical", "packed"):
+        raise ValueError(f"unsupported group-32 scale layout: {scale_layout!r}")
     if pre.shape != residual.shape[:-1]:
         raise ValueError("mhc_apply_pre requires pre shaped like residual[..., :, 0]")
+    if scale_layout == "packed" and residual.shape[-1] % 128 != 0:
+        raise ValueError("packed group-32 scales require H divisible by 128")
     try:
         kernel = select_kernel(
             "residual",
@@ -1447,11 +1456,14 @@ def mhc_apply_pre_quantize_fp8(
             traits={
                 "buffer_offsets_fit_int32": residual.numel() < 2**31,
                 "hc_mult": int(residual.shape[-2]),
+                "scale_layout": scale_layout,
             },
             override=None,
             solution=None,
         )
     except NoKernelFoundError:
+        if scale_layout != "canonical":
+            raise
         out = mhc_apply_pre(residual, pre, norm_weight=norm_weight, norm_eps=norm_eps)
         codes, scales = quantize_fp8(
             out.reshape(-1, out.shape[-1]),
@@ -1463,7 +1475,7 @@ def mhc_apply_pre_quantize_fp8(
             solution=None,
         )
         return out, codes, scales
-    return kernel(residual, pre, norm_weight, norm_eps)
+    return kernel(residual, pre, norm_weight, norm_eps, scale_layout=scale_layout)
 
 
 def mhc_pre(
@@ -1790,6 +1802,7 @@ __all__ = [
     "mhc_init",
     "mhc_mixes",
     "mhc_post",
+    "mhc_post_normalized_dot_gate",
     "mhc_pre",
     "mhc_stream_mean",
     "pad_gated_residual_projection_weight",
@@ -1904,3 +1917,90 @@ def normalized_dot_gate(
         solution=None,
     )
     return kernel(residual, key_value, query_weight, key_weight, mask, eps, out=out)
+
+
+def mhc_post_normalized_dot_gate(
+    hidden_states: _torch.Tensor,
+    residual: _torch.Tensor,
+    post: _torch.Tensor,
+    comb: _torch.Tensor,
+    key_value: _torch.Tensor,
+    query_weight: _torch.Tensor,
+    key_weight: _torch.Tensor,
+    mask: _torch.Tensor,
+    eps: float,
+) -> _torch.Tensor:
+    """Fuse mHC post-mapping with Engram normalized dot-product gating.
+
+    Computes ``normalized_dot_gate(mhc_post(hidden_states, residual, post,
+    comb), key_value, query_weight, key_weight, mask, eps)`` without
+    materializing the intermediate post-mapped residual streams in HBM.
+
+    Args:
+        hidden_states: Contiguous BF16 sublayer output ``[..., H]``.
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        post: Contiguous FP32 post mix ``[..., C]`` or ``[..., C, 1]``.
+        comb: Contiguous FP32 combine mix ``[..., C, C]``.
+        key_value: Contiguous BF16 ``[..., (C + 1) * H]`` keys and value.
+        query_weight: Contiguous BF16 query normalization weights ``[C, H]``.
+        key_weight: Contiguous BF16 key normalization weights ``[C, H]``.
+        mask: Contiguous boolean ``[...]`` participation mask; false rows keep
+            the post-mapped streams unchanged.
+        eps: Positive epsilon for both RMS normalizations.
+
+    Returns:
+        Contiguous BF16 ``[..., C, H]`` updated residual streams.
+    """
+    if residual.ndim < 3 or min(residual.shape[-2:]) < 1:
+        raise ValueError("mhc_post_normalized_dot_gate requires residual [...,C,H]")
+    hc, dim = residual.shape[-2:]
+    shape = residual.shape[:-2]
+    post_valid = post.shape in ((*shape, hc), (*shape, hc, 1))
+    if (
+        hidden_states.shape != (*shape, dim)
+        or not post_valid
+        or comb.shape != (*shape, hc, hc)
+        or key_value.shape != (*shape, (hc + 1) * dim)
+        or query_weight.shape != (hc, dim)
+        or key_weight.shape != (hc, dim)
+        or mask.shape != shape
+        or mask.dtype != _torch.bool
+        or eps <= 0
+    ):
+        raise ValueError(
+            "mhc_post_normalized_dot_gate shapes, mask or epsilon are invalid"
+        )
+    bf16_values = (hidden_states, residual, key_value, query_weight, key_weight)
+    fp32_values = (post, comb)
+    if (
+        residual.device.type != "cuda"
+        or any(t.dtype != _torch.bfloat16 for t in bf16_values)
+        or any(t.dtype != _torch.float32 for t in fp32_values)
+        or any(
+            not t.is_contiguous() or t.device != residual.device
+            for t in (*bf16_values, *fp32_values, mask)
+        )
+    ):
+        raise ValueError(
+            "mhc_post_normalized_dot_gate requires contiguous colocated CUDA "
+            "BF16/FP32 operands"
+        )
+    kernel = select_kernel(
+        "residual",
+        "mhc_post_normalized_dot_gate",
+        format_signature(residual=dense_tensor_format(residual.dtype)),
+        traits={"hc_mult": int(hc)},
+        override=None,
+        solution=None,
+    )
+    return kernel(
+        hidden_states,
+        residual,
+        post,
+        comb,
+        key_value,
+        query_weight,
+        key_weight,
+        mask,
+        eps,
+    )

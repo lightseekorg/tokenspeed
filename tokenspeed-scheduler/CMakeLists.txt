@@ -53,6 +53,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/operations/forward.cpp
     csrc/scheduler/operations/group_demands.cpp
     csrc/scheduler/operations/prefill_chunk.cpp
+    csrc/scheduler/operations/retraction.cpp
 
     csrc/scheduler/capacity_model.cpp
     csrc/scheduler/held_write_backs.cpp
@@ -61,6 +62,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/prefill_decode_pacer.cpp
     csrc/scheduler/prefill_policy.cpp
     csrc/scheduler/prefill_scheduling.cpp
     csrc/scheduler/outside_event_handler.cpp
@@ -159,11 +161,11 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_compile_definitions(tokenspeed_scheduler_core PRIVATE TOKENSPEED_SCHEDULER_TESTING)
     enable_testing()
     FetchContent_Declare(
-        googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.14.0
+        Catch2
+        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+        GIT_TAG        2b60af89e23d28eefc081bc930831ee9d45ea58b # v3.8.1
     )
-    FetchContent_MakeAvailable(googletest)
+    FetchContent_MakeAvailable(Catch2)
 
     add_executable(tokenspeed_scheduler_tests
         tests/cpp/test_held_write_backs.cpp
@@ -211,6 +213,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_scenarios.cpp
         tests/cpp/test_cache_scenarios_retraction.cpp
         tests/cpp/test_cache_scenarios_prefix_and_tiers.cpp
+        tests/cpp/test_prefill_decode_pacer.cpp
         tests/cpp/test_prefill_policy.cpp
         tests/cpp/test_scheduler_plan.cpp
         tests/cpp/test_delayed_decode_admission.cpp
@@ -229,6 +232,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_cache_data_flow.cpp
         tests/cpp/test_flat_hash_map.cpp
         tests/cpp/test_closed_loop_random.cpp
+        tests/cpp/test_peer_closed_loop_random.cpp
         tests/cpp/test_lone_request_compaction.cpp
         tests/cpp/test_utils.cpp
     )
@@ -236,8 +240,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_tests
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
-            GTest::gtest_main
+            Catch2::Catch2WithMain
     )
 
     target_include_directories(tokenspeed_scheduler_tests
@@ -246,10 +249,10 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
             tests/cpp
     )
 
-    include(GoogleTest)
+    include("${catch2_SOURCE_DIR}/extras/Catch.cmake")
     # PRE_TEST lists the tests when CTest runs, not at build time, so a build
     # never runs the (possibly sanitized) binary under the build tools.
-    gtest_discover_tests(tokenspeed_scheduler_tests DISCOVERY_MODE PRE_TEST)
+    catch_discover_tests(tokenspeed_scheduler_tests DISCOVERY_MODE PRE_TEST)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
@@ -270,6 +273,12 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     )
     target_link_libraries(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE tokenspeed_scheduler_core)
     target_include_directories(tokenspeed_scheduler_hybrid_chain_eviction_benchmark PRIVATE csrc tests/cpp)
+
+    add_executable(tokenspeed_scheduler_hybrid_host_segments_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_hybrid_host_segments.cpp
+    )
+    target_link_libraries(tokenspeed_scheduler_hybrid_host_segments_benchmark PRIVATE tokenspeed_scheduler_core)
+    target_include_directories(tokenspeed_scheduler_hybrid_host_segments_benchmark PRIVATE csrc tests/cpp)
 
     add_executable(tokenspeed_scheduler_cache_scan_benchmark
         tests/cpp/benchmark_cache_scans.cpp
@@ -332,7 +341,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_full_cache_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_aged_cache_benchmark EXCLUDE_FROM_ALL
@@ -342,7 +351,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_aged_cache_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_decode_rounds_benchmark EXCLUDE_FROM_ALL
@@ -352,7 +361,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_decode_rounds_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_host_stats_benchmark EXCLUDE_FROM_ALL
@@ -362,7 +371,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_host_stats_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_waiting_queue_benchmark EXCLUDE_FROM_ALL
@@ -372,7 +381,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_hit_and_pinned_benchmark EXCLUDE_FROM_ALL
@@ -382,11 +391,11 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_hit_and_pinned_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 endif()
 
-# Warnings for the scheduler's own targets only: GoogleTest and nanobind build
+# Warnings for the scheduler's own targets only: Catch2 and nanobind build
 # in their own targets and keep their own flags. Designated initializers that
 # leave members at their defaults are idiomatic here, hence
 # -Wno-missing-field-initializers.

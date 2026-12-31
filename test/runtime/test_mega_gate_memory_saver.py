@@ -48,7 +48,7 @@ def _check_mega_gate_release() -> None:
     and checks exact eager and graph-replay parity (including a fresh stream
     allocated after the first release).
     """
-    from tokenspeed_kernel.ops.moe import moe_topk
+    from tokenspeed_kernel.ops.moe import ExpertDispatch, moe_topk
     from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -67,10 +67,32 @@ def _check_mega_gate_release() -> None:
         x = (torch.randn(rows, hidden, device="cuda", generator=generator) * 0.1).to(
             torch.bfloat16
         )
+        token_mask = torch.zeros(rows, device="cuda", dtype=torch.bool)
+        token_mask[:40] = True
+        replicas = torch.arange(experts, device="cuda", dtype=torch.int32).unsqueeze(1)
+        counts = torch.ones(experts, device="cuda", dtype=torch.int32)
         out_weights = torch.empty(rows, top_k, device="cuda")
         out_ids = torch.empty(rows, top_k, device="cuda", dtype=torch.int64)
+        masked_weights = torch.empty(rows, top_k, device="cuda")
+        masked_ids = torch.empty(rows, top_k, device="cuda", dtype=torch.int64)
+    dispatch = ExpertDispatch(replicas, counts)
 
-    def route(tokens: int, stream: torch.cuda.Stream) -> None:
+    def route(
+        tokens: int,
+        stream: torch.cuda.Stream,
+        *,
+        masked: bool = False,
+    ) -> None:
+        extra = (
+            {"token_mask": token_mask[:tokens], "expert_dispatch": (dispatch, 0)}
+            if masked
+            else {}
+        )
+        target = (
+            (masked_weights[:tokens], masked_ids[:tokens])
+            if masked
+            else (out_weights[:tokens], out_ids[:tokens])
+        )
         with torch.cuda.stream(stream):
             moe_topk(
                 None,
@@ -83,12 +105,17 @@ def _check_mega_gate_release() -> None:
                 hidden_states=x[:tokens],
                 gate_weight=weight,
                 topk_indices_dtype=torch.int64,
-                out=(out_weights[:tokens], out_ids[:tokens]),
+                out=target,
                 override="deep_gemm_bf16_mega_gate",
+                **extra,
             )
         stream.synchronize()
 
-    def outputs(tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def outputs(
+        tokens: int, *, masked: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if masked:
+            return masked_weights[:tokens].cpu(), masked_ids[:tokens].cpu()
         return out_weights[:tokens].cpu(), out_ids[:tokens].cpu()
 
     stream = torch.cuda.Stream()
@@ -98,6 +125,11 @@ def _check_mega_gate_release() -> None:
         # The stream's first launch allocates its barrier.
         route(tokens, stream)
         expected[tokens] = outputs(tokens)
+    route(rows, stream, masked=True)
+    expected_masked = outputs(rows, masked=True)
+    assert (expected_masked[1][40:] == -1).all()
+    assert (expected_masked[0][40:] == 0.0).all()
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
         with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
@@ -115,10 +147,37 @@ def _check_mega_gate_release() -> None:
                 out=(out_weights, out_ids),
                 override="deep_gemm_bf16_mega_gate",
             )
+            moe_topk(
+                None,
+                top_k,
+                "sqrt_softplus",
+                "topk",
+                True,
+                1.0,
+                correction_bias=bias,
+                hidden_states=x,
+                gate_weight=weight,
+                token_mask=token_mask,
+                expert_dispatch=(dispatch, 0),
+                topk_indices_dtype=torch.int64,
+                out=(masked_weights, masked_ids),
+                override="deep_gemm_bf16_mega_gate",
+            )
 
     for cycle in range(2):
         torch.cuda.synchronize()
-        tensors = (weight, bias, x, out_weights, out_ids)
+        tensors = (
+            weight,
+            bias,
+            x,
+            token_mask,
+            replicas,
+            counts,
+            out_weights,
+            out_ids,
+            masked_weights,
+            masked_ids,
+        )
         retained = [
             (tensor, tensor.data_ptr(), tensor.view(torch.uint8).cpu())
             for tensor in tensors
@@ -149,12 +208,18 @@ def _check_mega_gate_release() -> None:
             torch.testing.assert_close(got_ids, ids, rtol=0, atol=0)
         out_weights.zero_()
         out_ids.zero_()
+        masked_weights.fill_(-2.0)
+        masked_ids.fill_(-2)
+        stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             graph.replay()
         stream.synchronize()
         got_weights, got_ids = outputs(rows)
         torch.testing.assert_close(got_weights, expected[rows][0], rtol=0, atol=0)
         torch.testing.assert_close(got_ids, expected[rows][1], rtol=0, atol=0)
+        got_mw, got_mi = outputs(rows, masked=True)
+        torch.testing.assert_close(got_mw, expected_masked[0], rtol=0, atol=0)
+        torch.testing.assert_close(got_mi, expected_masked[1], rtol=0, atol=0)
         if cycle == 0:
             # A stream first used after a release allocates its barrier then;
             # the next release must free that too.

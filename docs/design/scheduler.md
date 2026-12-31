@@ -1372,7 +1372,9 @@ produce a forward.
 <a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
-`maybeRetractForCapacity` fires when **no prefill made progress** this round
+`maybeRetractForCapacity` (`scheduler/operations/retraction.cpp`, which keeps
+retraction, restore, and readmission isolated from the ordinary forward path in
+`scheduler/operations/forward.cpp`) fires when **no prefill made progress** this round
 (`PlanBuild::NoPrefillProgress()`: nothing was admitted and no resident prefill
 advanced a chunk) and an admission failed for capacity. Decode steps do not
 count as progress — they release no capacity, so a round of pure decode leaves
@@ -2095,7 +2097,8 @@ alone; decodes get the round only when no prefill scheduled. No prefill
 reserve is needed — scheduling order is the capacity priority.
 
 **Prefill/decode interval** (`prefill_decode_interval` `N`, either mode; `0`
-is off): a round that schedules a local prefill chunk owes the running decodes
+is off; tracked by `PrefillDecodePacer` in `scheduler/prefill_decode_pacer.h`):
+a round that schedules a local prefill chunk owes the running decodes
 `N` decode rounds. Until they have run, decodes are scheduled first, and a
 round that scheduled any skips the prefill phases. Every chunk starts a new
 interval, but no prompt is held back more than `N` rounds in total. Each
