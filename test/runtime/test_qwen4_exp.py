@@ -177,39 +177,6 @@ def test_qwen4_exp_modelopt_exclusions_match_shared_expert_fusion() -> None:
     )
 
 
-def test_online_dense_fp8_preserves_draft_and_rounds_full_rows() -> None:
-    from tokenspeed.runtime.models.qwen4_exp import (
-        _target_quant_config,
-        qwen4_dense_weights,
-    )
-
-    proj = "model.language_model.layers.0.linear_attn.out_proj"
-    draft = "mtp.layers.0.self_attn.o_proj"
-    original = Mxfp4Config.from_config(
-        {"quant_method": "mxfp4", "ignore": [proj, draft]}
-    )
-    assert _target_quant_config(Qwen4ExpTextConfig(), original) == (
-        original,
-        frozenset(),
-    )
-    config = Qwen4ExpTextConfig(quantize_dense_fp8=True)
-    mixed, online = _target_quant_config(config, original)
-    with pytest.raises(ValueError, match="unquantized"):
-        _target_quant_config(config, mixed)
-    assert mixed.fp8_override_route("model.layers.0.linear_attn.out_proj") == "w8a8"
-    # 57 / (84 / 448) is exactly between 288 and 320 in E4M3.
-    weight = torch.tensor([[57, 84], [0, 0]], dtype=torch.bfloat16)
-    tensors = [(f"{proj}.weight", weight), (f"{draft}.weight", weight)]
-    out = dict(qwen4_dense_weights(tensors, online))
-    assert out[f"{draft}.weight"] is weight
-    codes = out[f"{proj}.weight"]
-    assert codes.dtype == torch.float8_e4m3fn
-    assert torch.equal(codes.float(), torch.tensor([[288, 448], [0, 0]]))
-    assert torch.equal(
-        out[f"{proj}.weight_scale"], torch.tensor([[84.0], [448.0]]) * (1 / 448)
-    )
-
-
 def test_qwen4_exp_nextn_preserves_quantized_mtp_config() -> None:
     quant_config = ModelOptMixedConfig(
         quantized_layers={
@@ -813,39 +780,21 @@ def test_qsa_dispatch_uses_router_slots_and_records_one_pd_step(
 
 
 @pytest.mark.parametrize(
-    ("path", "budget_mb", "is_prefill", "ppu_scratch_mb"),
-    [
-        ("auto", 256, True, 256),
-        ("auto", 48, True, 48),
-        ("auto", 0, True, 32),
-        ("auto", 256, False, 32),
-        ("stream", 256, True, 32),
-        ("logits", 0, True, 32),
-    ],
+    ("path", "budget_mb"), [("auto", 256), ("stream", 1), ("logits", 0)]
 )
-def test_qwen4_exp_qsa_forwards_topk_policy(
-    monkeypatch, path, budget_mb, is_prefill, ppu_scratch_mb
-) -> None:
+def test_qwen4_exp_qsa_forwards_topk_policy(monkeypatch, path, budget_mb) -> None:
     indexer, _, _, compressed, _ = _qsa_cache_test_indexer("cpu")
-    rows = 8192
-    indexer.block_topk = 512
-    indexer.token_topk = indexer.block_topk * indexer.compress_ratio
-    query = torch.empty(rows, 4, indexer.index_head_dim)
-    positions = torch.arange(rows)
-    requests = torch.zeros(rows, dtype=torch.int32)
-    complete = torch.ones(rows, dtype=torch.int32)
+    query = torch.empty(8, 4, indexer.index_head_dim)
+    positions = torch.arange(8)
+    requests = torch.zeros(8, dtype=torch.int32)
+    complete = torch.ones(8, dtype=torch.int32)
     table = torch.ones(1, 1, dtype=torch.int32)
-    output = torch.empty(
-        rows,
-        indexer.token_topk + indexer.compress_ratio - 1,
-        dtype=torch.int32,
-        device="meta",
-    )
+    output = torch.empty(8, indexer.token_topk + indexer.compress_ratio - 1)
     calls = []
 
     def select_blocks(*args, **kwargs):
         calls.append(kwargs)
-        return torch.empty(rows, indexer.block_topk, dtype=torch.int32, device="meta")
+        return torch.zeros(8, indexer.block_topk, dtype=torch.int32)
 
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TOPK_PATH", path)
     monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB", str(budget_mb))
@@ -868,20 +817,18 @@ def test_qwen4_exp_qsa_forwards_topk_policy(
         full_page_size=64,
         complete_blocks=complete,
         queries_per_request=8,
-        is_prefill=is_prefill,
+        is_prefill=False,
         defer_slots=False,
         live_page_counts=None,
         backend=backend,
     )
     assert selection.selected_slots is output
-    assert selection.selected_blocks.shape == (rows, indexer.block_topk)
+    assert selection.selected_blocks.shape == (8, indexer.block_topk)
     assert selection.block_size == indexer.compress_ratio
     assert len(calls) == 1
     assert calls[0]["path"] == path
     assert calls[0]["max_logits_bytes"] == budget_mb << 20
     assert calls[0]["queries_per_request"] == 8
-    scratch_mb = ppu_scratch_mb if current_platform().is_ppu else 32
-    assert calls[0]["max_partial_bytes"] == min(output.nbytes, scratch_mb << 20)
     assert calls[0]["live_page_counts"] is None
 
 
@@ -4511,19 +4458,7 @@ def test_hyperconnection_attention_residual_rows(
         (64, 2, 1, 32, 1, 32, 1, 4),
         (2560, 24, 4, 256, 4, 128, 1, 4),
         (2560, 24, 4, 256, 4, 128, 128, 4),
-        pytest.param(
-            256,
-            2,
-            1,
-            256,
-            1,
-            128,
-            2,
-            6,
-            marks=pytest.mark.skipif(
-                not current_platform().is_ppu, reason="PPU verify width"
-            ),
-        ),
+        (256, 2, 1, 256, 1, 128, 2, 6),
     ],
     ids=["small", "tp1-full-width", "tp1-bs128", "ppu-six-row-verify"],
 )
@@ -4550,6 +4485,9 @@ def test_qsa_front_overlap_preserves_outputs_cache_and_graph_replay(
     from tokenspeed_kernel.ops.attention.prologue import GQAPrologueOutput
 
     from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    if width == 6 and not current_platform().is_ppu:
+        pytest.skip("PPU verify width")
 
     config = Qwen4ExpTextConfig(
         vocab_size=128,

@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import torch
@@ -57,7 +57,6 @@ from tokenspeed.runtime.layers.moe import (
 from tokenspeed.runtime.layers.ple_lookup import PLELookup
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
-    Mxfp4Config,
     preprocess_mxfp4_checkpoint_weights,
 )
 from tokenspeed.runtime.layers.qwen4_exp_ple import (
@@ -81,6 +80,10 @@ from tokenspeed.runtime.models.qwen3_5 import (
     build_qwen3_5_mlp,
 )
 from tokenspeed.runtime.models.qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
+from tokenspeed.runtime.models.qwen4_exp_dense_fp8 import (
+    _target_quant_config,
+    qwen4_dense_weights,
+)
 from tokenspeed.runtime.models.qwen4_exp_monokernel import (
     DeltaMonokernelLayer,
     QSAMonokernelLayer,
@@ -979,70 +982,6 @@ class _Qwen4ExpAuxCaptureMixin:
                 f"i; got ids {invalid} for {num_layers} target layers."
             )
         return super()._capture_indices(draft, layer_ids)
-
-
-_DENSE_PROJECTIONS = (
-    ".linear_attn.in_proj_qkv",
-    ".linear_attn.in_proj_z",
-    ".linear_attn.out_proj",
-    ".self_attn.q_proj",
-    ".self_attn.k_proj",
-    ".self_attn.v_proj",
-    ".self_attn.o_proj",
-    ".mlp.shared_expert.gate_proj",
-    ".mlp.shared_expert.up_proj",
-    ".mlp.shared_expert.down_proj",
-)
-
-
-def _target_quant_config(
-    config: Qwen4ExpTextConfig, quant_config: QuantizationConfig | None
-) -> tuple[QuantizationConfig | None, frozenset[str]]:
-    if not config.quantize_dense_fp8:
-        return quant_config, frozenset()
-    if (
-        not isinstance(quant_config, Mxfp4Config)
-        or quant_config.quant_method != "mxfp4"
-    ):
-        raise ValueError("quantize_dense_fp8 requires an MXFP4 checkpoint")
-    dense = frozenset(
-        name
-        for name in quant_config.ignored_layers
-        if name.startswith(("model.layers.", "model.language_model.layers."))
-        and name.endswith(_DENSE_PROJECTIONS)
-    )
-    if not dense or quant_config.fp8_layer_patterns:
-        raise ValueError("quantize_dense_fp8 requires unquantized dense projections")
-    mixed = Mxfp4Config(
-        quant_method=quant_config.quant_method,
-        is_checkpoint_mxfp4_serialized=quant_config.is_checkpoint_mxfp4_serialized,
-        use_dynamic_mxfp4_activations=quant_config.use_dynamic_mxfp4_activations,
-        activation_scale_calculation_mode=quant_config.activation_scale_calculation_mode,
-        ignored_layers=[
-            name for name in quant_config.ignored_layers if name not in dense
-        ],
-        fp8_layer_patterns=sorted(dense),
-    )
-    return mixed, frozenset(f"{name}.weight" for name in dense)
-
-
-def qwen4_dense_weights(
-    weights: Iterable[tuple[str, torch.Tensor]], online_fp8: frozenset[str]
-) -> Iterator[tuple[str, torch.Tensor]]:
-    """Quantize full output rows before TP sharding."""
-    if not online_fp8:
-        yield from weights
-        return
-    for name, weight in weights:
-        if name not in online_fp8:
-            yield name, weight
-            continue
-        rows = weight.float()
-        # Match the exporter's FP32 rounding at E4M3 half-way points.
-        scale = rows.abs().amax(dim=1, keepdim=True) * (1.0 / 448.0)
-        scale.masked_fill_(scale == 0, 1.0)
-        yield name, (rows / scale).to(torch.float8_e4m3fn)
-        yield f"{name}_scale", scale
 
 
 class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):

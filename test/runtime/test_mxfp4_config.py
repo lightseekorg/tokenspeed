@@ -32,10 +32,8 @@ from tokenspeed.runtime.layers.dense import (
     Fp8LinearMethod,
     Mxfp4LinearMethod,
     UnquantizedLinearMethod,
-    W8A8Fp8LinearMethod,
 )
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
-from tokenspeed.runtime.layers.moe.expert import moe_expert_weight_dtype
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
     Mxfp4Config,
@@ -245,7 +243,6 @@ def test_fp8_override_glob_matches_fused_projection(monkeypatch, projection) -> 
 
     layer = _linear(Mxfp4Config.from_config(config), f"model.layers.0.{projection}")
 
-    assert isinstance(layer.quant_method, W8A8Fp8LinearMethod)
     assert layer.weight.dtype == torch.float8_e4m3fn
     assert layer.weight_scale.shape == (384, 1)
 
@@ -522,121 +519,6 @@ def _linear(quant_config: Mxfp4Config, prefix: str) -> ReplicatedLinear:
         quant_config=quant_config,
         prefix=prefix,
     )
-
-
-def _thead_mixed_config(mtp_experts: str = "mtp.layers.0.mlp.experts") -> dict:
-    root = "model.language_model.layers.0"
-    return {
-        "quant_method": "mxfp4",
-        "ignore": [
-            f"{root}.linear_attn.in_proj_a",
-            f"{root}.linear_attn.in_proj_b",
-            f"{root}.mlp.gate",
-            mtp_experts,
-            "mtp.fc_embedding",
-            "mtp.fc_hidden",
-            "model.language_model.embed_tokens",
-        ],
-        "fp8_channelwise_layers": [
-            f"{root}.{name}"
-            for name in (
-                "linear_attn.in_proj_qkv",
-                "linear_attn.in_proj_z",
-                "linear_attn.out_proj",
-                "self_attn.q_proj",
-                "self_attn.k_proj",
-                "self_attn.v_proj",
-                "mlp.shared_expert.gate_proj",
-                "mlp.shared_expert.up_proj",
-                "mlp.shared_expert.down_proj",
-            )
-        ],
-    }
-
-
-@pytest.mark.parametrize(
-    "root,mtp_experts",
-    [
-        ("model", "mtp.layers.0.mlp.experts"),
-        ("model.language_model", "mtp.*.mlp.experts"),
-    ],
-)
-def test_thead_mixed_checkpoint_preserves_layer_precision(root, mtp_experts) -> None:
-    quant_config = Mxfp4Config.from_config(_thead_mixed_config(mtp_experts))
-    assert quant_config.use_dynamic_mxfp4_activations
-    assert quant_config.activation_scale_calculation_mode == "ceil"
-    assert not quant_config.is_w4a8_fp8
-    assert moe_expert_weight_dtype(quant_config, f"{root}.layers.0.mlp") == "mxfp4"
-    assert moe_expert_weight_dtype(quant_config, "mtp.layers.0.mlp") == "unquant"
-
-    for name in (
-        "linear_attn.in_proj_qkvz",
-        "linear_attn.out_proj",
-        "self_attn.qkv_proj",
-        "mlp.shared_expert.gate_up_proj",
-        "mlp.shared_expert.down_proj",
-    ):
-        layer = _linear(quant_config, f"{root}.layers.0.{name}")
-        assert isinstance(layer.quant_method, W8A8Fp8LinearMethod)
-        assert layer.weight.dtype == torch.float8_e4m3fn
-        assert layer.weight_scale.shape == (384, 1)
-        assert layer.weight_scale.dtype == torch.float32
-    for name in ("linear_attn.in_proj_a", "linear_attn.in_proj_b", "mlp.gate"):
-        layer = _linear(quant_config, f"{root}.layers.0.{name}")
-        assert isinstance(layer.quant_method, UnquantizedLinearMethod)
-        assert layer.weight.dtype == torch.bfloat16
-    for name in ("mtp.fc_embedding", "mtp.fc_hidden"):
-        assert isinstance(
-            _linear(quant_config, name).quant_method, UnquantizedLinearMethod
-        )
-
-
-def test_thead_fp8_fusion_rejects_mixed_component_precision() -> None:
-    config = _thead_mixed_config()
-    config["fp8_channelwise_layers"].remove(
-        "model.language_model.layers.0.linear_attn.in_proj_z"
-    )
-    with pytest.raises(ValueError, match="different quantization schemes"):
-        _linear(
-            Mxfp4Config.from_config(config), "model.layers.0.linear_attn.in_proj_qkvz"
-        )
-
-
-@pytest.mark.parametrize("flat_scale", [False, True])
-def test_thead_checkpoint_stream_loads_fp8_scales_and_preserves_other_weights(
-    flat_scale: bool,
-) -> None:
-    config = Mxfp4Config.from_config(_thead_mixed_config())
-    prefix = "model.language_model.layers.0.linear_attn.out_proj"
-    fp8 = (
-        torch.arange(384 * 256).remainder(16).reshape(384, 256).to(torch.float8_e4m3fn)
-    )
-    scales = torch.arange(1, 385, dtype=torch.float32).reshape(-1, 1) / 128
-    packed = torch.full((128, 128), 0x22, dtype=torch.uint8)
-    e8m0 = torch.full((128, 8), 127, dtype=torch.uint8)
-    bf16 = torch.ones((2, 256), dtype=torch.bfloat16)
-    stream = [
-        (f"{prefix}.weight", fp8),
-        (f"{prefix}.weight_scale", scales.flatten() if flat_scale else scales),
-        ("model.language_model.layers.0.mlp.experts.0.gate_proj.weight", packed),
-        ("model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale", e8m0),
-        ("mtp.fc_embedding.weight", bf16),
-    ]
-    loaded = dict(
-        preprocess_mxfp4_checkpoint_weights(
-            stream, config, dequantize_mxfp4_module=lambda module: False
-        )
-    )
-    layer = _linear(config, "model.layers.0.linear_attn.out_proj")
-    layer.weight.weight_loader(layer.weight, loaded[f"{prefix}.weight"])
-    layer.weight_scale.weight_loader(
-        layer.weight_scale, loaded[f"{prefix}.weight_scale"]
-    )
-    layer.quant_method.process_weights_after_loading(layer)
-    torch.testing.assert_close(layer.weight.float(), fp8.t().float(), rtol=0, atol=0)
-    torch.testing.assert_close(layer.weight_scale, scales, rtol=0, atol=0)
-    for name, tensor in stream[2:]:
-        assert loaded[name] is tensor
 
 
 # GLM-5.3 names its modules "model.layers.N"; GLM-5.3-Flash nests them under

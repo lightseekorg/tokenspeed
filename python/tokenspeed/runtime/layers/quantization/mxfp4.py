@@ -28,12 +28,10 @@ from typing import Any
 import torch
 from tokenspeed_kernel.platform import current_platform
 
+from tokenspeed.runtime.layers.quantization import mxfp4_thead
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
-from tokenspeed.runtime.layers.quantization.utils import (
-    check_equal_or_regex_match,
-    should_ignore_quant_layer,
-)
+from tokenspeed.runtime.layers.quantization.utils import should_ignore_quant_layer
 from tokenspeed.runtime.layers.quantization.w8a8_fp8 import W8A8Fp8Config
 
 
@@ -168,15 +166,6 @@ def _is_fp8_per_tensor_table_spec(spec: object) -> bool:
 # The block-FP8 layout the runtime's block-FP8 linear and MoE paths implement
 # (the ``weight_scale_inv`` layout of the DeepSeek and GLM FP8 checkpoints).
 _FP8_BLOCK_SIZE = (128, 128)
-
-# Fused runtime projections in MXFP4 checkpoints with channelwise FP8 weights.
-_CHANNELWISE_FUSED_PROJECTIONS = {
-    "gate_up_proj": ["gate_proj", "up_proj"],
-    "qkv_proj": ["q_proj", "k_proj", "v_proj"],
-    "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
-    "in_proj_ba": ["in_proj_b", "in_proj_a"],
-    "in_proj_qkvzba": ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"],
-}
 
 # Runtime modules that fuse several checkpoint modules, keyed by leaf name.
 # A fused module follows its components' scheme, which must be the same.
@@ -392,10 +381,8 @@ class Mxfp4Config(QuantizationConfig):
         self.is_checkpoint_mxfp4_serialized = is_checkpoint_mxfp4_serialized
         self.is_w4a8_fp8 = is_w4a8_fp8
         self.use_dynamic_mxfp4_activations = use_dynamic_mxfp4_activations
-        # Existing dynamic MXFP4 configs use Quark's even scales. T-HEAD's
-        # mixed export explicitly selects ceil (ROUND_UP) instead.
         self.activation_scale_calculation_mode = (
-            activation_scale_calculation_mode or "even"
+            (activation_scale_calculation_mode or "even")
             if use_dynamic_mxfp4_activations
             else None
         )
@@ -439,27 +426,15 @@ class Mxfp4Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config):
         quant_method = str(config.get("quant_method", "")).lower()
-        is_thead_mxfp4 = quant_method == "mxfp4" and "fp8_channelwise_layers" in config
         is_w4a8_fp8 = _is_amd_quark_w_mxfp4_a_fp8(config)
-        use_dynamic_mxfp4_activations = (
-            _is_amd_quark_dynamic_mxfp4(config) or is_thead_mxfp4
-        )
+        use_dynamic_mxfp4_activations = _is_amd_quark_dynamic_mxfp4(config)
         is_checkpoint_mxfp4_serialized = (
             "mxfp4" in quant_method or is_w4a8_fp8 or use_dynamic_mxfp4_activations
         )
 
         raw_ignored = cls.get_from_keys_or(config, ["ignored_layers", "exclude"], None)
-        if raw_ignored is None and quant_method == "mxfp4":
-            # The exporter names the experts, but MoE looks up their parent
-            # block. Expand those names before converting globs to regexes.
-            raw_ignored = list(config.get("ignore") or [])
-            raw_ignored += [
-                name.removesuffix(".experts")
-                for name in raw_ignored
-                if isinstance(name, str)
-                and name.endswith(".experts")
-                and not name.startswith("re:")
-            ]
+        if quant_method == "mxfp4" and raw_ignored is None:
+            raw_ignored = mxfp4_thead.expand_expert_ignores(config.get("ignore"))
         is_amd_quark = _is_amd_quark_mxfp4_checkpoint(config)
         if is_amd_quark and raw_ignored:
             # Fused runtime modules made of excluded components.
@@ -468,7 +443,10 @@ class Mxfp4Config(QuantizationConfig):
         fp8_layer_patterns, fp8_table_patterns, fp8_block_layer_names = (
             _fp8_override_layer_patterns(config) if is_amd_quark else ([], [], [])
         )
-        if is_thead_mxfp4:
+
+        # T-HEAD lists W8A8 projections separately from the W4A4 default.
+        channelwise = quant_method == "mxfp4" and "fp8_channelwise_layers" in config
+        if channelwise:
             fp8_layer_patterns = _normalize_ignored_layer_patterns(
                 config["fp8_channelwise_layers"]
             )
@@ -477,12 +455,12 @@ class Mxfp4Config(QuantizationConfig):
             ignored_layers=ignored_layers,
             is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
             is_w4a8_fp8=is_w4a8_fp8,
-            use_dynamic_mxfp4_activations=use_dynamic_mxfp4_activations,
+            use_dynamic_mxfp4_activations=use_dynamic_mxfp4_activations or channelwise,
+            activation_scale_calculation_mode="ceil" if channelwise else None,
             quant_method=quant_method,
             fp8_layer_patterns=fp8_layer_patterns,
             fp8_table_patterns=fp8_table_patterns,
             fp8_block_layer_names=fp8_block_layer_names,
-            activation_scale_calculation_mode="ceil" if is_thead_mxfp4 else None,
         )
 
     def _is_fp8_block_module(self, module_name: str) -> bool:
@@ -592,21 +570,14 @@ class Mxfp4Config(QuantizationConfig):
             )
         if is_fp8_block:
             return "block"
-        if not self.fp8_layer_patterns:
-            return None
-        if self.quant_method == "mxfp4":
-            matches = check_equal_or_regex_match(
-                module_name, self.fp8_layer_patterns
-            ) or should_ignore_quant_layer(
-                prefix=module_name,
-                ignored_layers=self.fp8_layer_patterns,
-                fused_mapping=_CHANNELWISE_FUSED_PROJECTIONS,
-            )
-        else:
-            matches = should_ignore_quant_layer(
-                prefix=module_name, ignored_layers=self.fp8_layer_patterns
-            )
-        if not matches:
+        matches = (
+            mxfp4_thead.matches_channelwise
+            if self.quant_method == "mxfp4"
+            else should_ignore_quant_layer
+        )
+        if not self.fp8_layer_patterns or not matches(
+            module_name, self.fp8_layer_patterns
+        ):
             return None
         leaf = module_name.rsplit(".", 1)[-1]
         return "dequant" if leaf in _FP8_OVERRIDE_DEQUANT_LEAVES else "w8a8"

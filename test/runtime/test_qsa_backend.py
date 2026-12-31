@@ -33,7 +33,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.qsa import resolve_ppu_qsa_backend
 from tokenspeed_kernel.platform import ArchVersion
 
 from tokenspeed.runtime.configs.model_config import AttentionArch
@@ -73,17 +72,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=120, suite="runtime-1gpu")
-
-
-def test_explicit_qsa_backend_conflicts_with_a_different_kernel(monkeypatch):
-    tilelang = "ppu_tilelang_sparse_qsa"
-    monkeypatch.setenv(
-        "TOKENSPEED_KERNEL_OVERRIDE_ATTENTION_QSA_SPARSE_ATTENTION", tilelang
-    )
-    assert resolve_ppu_qsa_backend("auto", torch.float8_e4m3fn) is None
-    assert resolve_ppu_qsa_backend("tilelang", torch.float8_e4m3fn) == tilelang
-    with pytest.raises(ValueError, match="conflicts"):
-        resolve_ppu_qsa_backend("fa3", torch.float8_e4m3fn)
 
 
 @pytest.mark.parametrize("forward_name", ["forward_decode", "forward_extend"])

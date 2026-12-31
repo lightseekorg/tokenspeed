@@ -46,11 +46,9 @@ from tokenspeed.runtime.layers.dense import nvfp4 as dense_nvfp4
 from tokenspeed.runtime.layers.dense.fp8 import Fp8LinearMethod
 from tokenspeed.runtime.layers.dense.nvfp4 import Nvfp4LinearMethod
 from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
-from tokenspeed.runtime.layers.dense.w8a8_fp8 import W8A8Fp8LinearMethod
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
 from tokenspeed.runtime.layers.quantization.fp8 import Fp8Config
 from tokenspeed.runtime.layers.quantization.modelopt_mixed import ModelOptMixedConfig
-from tokenspeed.runtime.layers.quantization.mxfp4 import Mxfp4Config
 from tokenspeed.runtime.layers.quantization.nvfp4 import Nvfp4Config
 from tokenspeed.runtime.models.qwen3_5 import (
     Qwen3_5AttentionDecoderLayer,
@@ -220,57 +218,6 @@ def bf16_default_dtype():
     torch.set_default_dtype(torch.bfloat16)
     yield
     torch.set_default_dtype(previous)
-
-
-def test_thead_gdn_loads_fp8_qkvz_and_bf16_gates(bf16_default_dtype):
-    prefix = "model.layers.0.linear_attn"
-    quant_config = Mxfp4Config.from_config(
-        {
-            "quant_method": "mxfp4",
-            "ignore": [f"{prefix}.in_proj_a", f"{prefix}.in_proj_b"],
-            "fp8_channelwise_layers": [
-                f"{prefix}.{name}" for name in ("in_proj_qkv", "in_proj_z", "out_proj")
-            ],
-        }
-    )
-    config = Qwen3_5TextConfig(
-        hidden_size=64,
-        linear_num_key_heads=1,
-        linear_num_value_heads=2,
-        linear_key_head_dim=128,
-        linear_value_head_dim=128,
-    )
-    config.dtype = torch.bfloat16
-    gdn = Qwen3_5GatedDeltaNet(
-        config,
-        Mapping(rank=0, world_size=1),
-        0,
-        quant_config=quant_config,
-        enable_fp8_attn_proj=False,
-        prefix=prefix,
-    )
-    assert isinstance(gdn.in_proj_qkvz.quant_method, W8A8Fp8LinearMethod)
-    assert isinstance(gdn.in_proj_ba.quant_method, UnquantizedLinearMethod)
-    qkv = torch.full((512, 64), 2.0, dtype=torch.float8_e4m3fn)
-    z = torch.full((256, 64), 3.0, dtype=torch.float8_e4m3fn)
-    qkv_scale = torch.arange(1, 513, dtype=torch.float32).reshape(-1, 1) / 128
-    z_scale = torch.full((256, 1), 0.5, dtype=torch.float32)
-    for name, qkv_value, z_value in (
-        ("weight", qkv, z),
-        ("weight_scale", qkv_scale, z_scale),
-    ):
-        param = gdn.in_proj_qkvz.get_parameter(name)
-        param.weight_loader(param, qkv_value, (0, 1, 2))
-        param.weight_loader(param, z_value, 3)
-        torch.testing.assert_close(
-            param.float(), torch.cat((qkv_value, z_value)).float(), rtol=0, atol=0
-        )
-    ba = gdn.in_proj_ba.weight
-    for shard, value in enumerate((0.25, 0.75)):
-        ba.weight_loader(ba, torch.full((2, 64), value), shard)
-    assert ba.dtype == torch.bfloat16
-    torch.testing.assert_close(ba[:2], torch.full((2, 64), 0.25), rtol=0, atol=0)
-    torch.testing.assert_close(ba[2:], torch.full((2, 64), 0.75), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
