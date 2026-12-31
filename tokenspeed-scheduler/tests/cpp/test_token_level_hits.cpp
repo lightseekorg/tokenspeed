@@ -23,7 +23,9 @@
 // longest published boundary that is a prefix of theirs, and the admission
 // carries the copy of the block containing that boundary.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include <array>
+#include "scheduler_test.h"
 
 #include <map>
 #include <set>
@@ -70,17 +72,6 @@ std::int32_t OracleHit(const std::vector<PublishedStream>& published, const std:
     return best;
 }
 
-#define ASSERT_NE_RETURN(a, b, ret) \
-    do {                            \
-        EXPECT_NE(a, b);            \
-        if ((a) == (b)) return ret; \
-    } while (false)
-#define ASSERT_EQ_RETURN(a, b, ret) \
-    do {                            \
-        EXPECT_EQ(a, b);            \
-        if ((a) != (b)) return ret; \
-    } while (false)
-
 class TokenLevelHitSuite : public SchedulerTestSuite {
 protected:
     static constexpr std::int32_t kP = 4;
@@ -122,8 +113,8 @@ protected:
         Submit(RequestSpec{.request_id = id, .tokens = prompt, .max_new_tokens = generated + 1});
         const ExecutionPlan prefill = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(prefill);
-        ASSERT_NE_RETURN(batch, nullptr, -1);
-        ASSERT_EQ_RETURN(batch->request_ids, std::vector<std::string>{id}, -1);
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{id});
         const std::int32_t hit = batch->extend_prefix_lens.at(0);
         for (std::int32_t step = 0; step < generated; ++step) {
             SendForwardDone(id, {next_token + step});
@@ -136,10 +127,11 @@ protected:
     }
 };
 
-TEST_F(TokenLevelHitSuite, RandomStreamsResumeAtTheLongestPublishedBoundary) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TokenLevelHitSuite>,
+                 "TokenLevelHitSuite.RandomStreamsResumeAtTheLongestPublishedBoundary") {
     std::mt19937 rng{20261012};
     for (std::int32_t trial = 0; trial < 40; ++trial) {
-        SCOPED_TRACE(trial);
+        INFO(trial);
         SetUp();  // a fresh scheduler per trial
         std::vector<PublishedStream> published;
         std::int32_t next_token = 1000 * (trial + 1);
@@ -162,7 +154,10 @@ TEST_F(TokenLevelHitSuite, RandomStreamsResumeAtTheLongestPublishedBoundary) {
             const auto prompt_len = static_cast<std::int32_t>(prompt.size());
             const std::int32_t expected = OracleHit(published, prompt, prompt_len - 1);
             const std::int32_t hit = Run(id, prompt, generated, next_token);
-            EXPECT_EQ(hit, expected) << id;
+            {
+                INFO(id);
+                CHECK(hit == expected);
+            }
             next_token += generated + 1;
 
             // What this stream published: full pages below its frontier
@@ -196,9 +191,12 @@ TEST_F(TokenLevelHitSuite, RandomStreamsResumeAtTheLongestPublishedBoundary) {
                 Submit(RequestSpec{.request_id = id, .tokens = prompt, .max_new_tokens = 1});
                 const ExecutionPlan plan = PlanOnce();
                 const ForwardBatch* batch = FindForwardBatch(plan);
-                ASSERT_NE(batch, nullptr);
-                ASSERT_EQ(batch->request_ids, std::vector<std::string>{id});
-                EXPECT_EQ(batch->extend_prefix_lens.at(0), expected) << id << " len " << len;
+                REQUIRE(batch != nullptr);
+                REQUIRE(batch->request_ids == std::vector<std::string>{id});
+                {
+                    INFO(id << " len " << len);
+                    CHECK(batch->extend_prefix_lens.at(0) == expected);
+                }
                 // A boundary inside a page arrives with copies of the tail's
                 // blocks -- the page's blocks below the boundary -- whose
                 // destinations are the table's slots for them and not zeroed.
@@ -206,14 +204,17 @@ TEST_F(TokenLevelHitSuite, RandomStreamsResumeAtTheLongestPublishedBoundary) {
                     const std::int32_t block_granularity = group_id == "full" ? 2 : kP;
                     const std::int32_t tail_tokens = expected % kP;
                     const std::int32_t tail_blocks = (tail_tokens + block_granularity - 1) / block_granularity;
-                    ASSERT_EQ(pairs.size(), static_cast<std::size_t>(tail_blocks)) << id << " " << group_id;
+                    {
+                        INFO(id << " " << group_id);
+                        REQUIRE(pairs.size() == static_cast<std::size_t>(tail_blocks));
+                    }
                     const auto row = batch->BlockTables().at(group_id).at(0);
                     const std::int32_t first_slot = (expected - tail_tokens) / block_granularity;
                     for (std::int32_t j = 0; j < tail_blocks; ++j) {
-                        EXPECT_EQ(row.at(static_cast<std::size_t>(first_slot + j)),
-                                  pairs[static_cast<std::size_t>(j)].second);
+                        CHECK(row.at(static_cast<std::size_t>(first_slot + j)) ==
+                              pairs[static_cast<std::size_t>(j)].second);
                         const auto& zeroed = plan.pages_to_zero.at(group_id);
-                        EXPECT_EQ(std::ranges::find(zeroed, pairs[static_cast<std::size_t>(j)].second), zeroed.end());
+                        CHECK(std::ranges::find(zeroed, pairs[static_cast<std::size_t>(j)].second) == zeroed.end());
                     }
                 }
                 SendAbortEvent(id);
@@ -229,7 +230,8 @@ protected:
     bool WithSlidingGroup() const override { return true; }
 };
 
-TEST_F(TokenLevelHitWithSlidingGroupSuite, ASlidingGroupFollowsTheSameBoundaries) {
+TEST_CASE_METHOD(scheduler_test::Prepared<TokenLevelHitWithSlidingGroupSuite>,
+                 "TokenLevelHitWithSlidingGroupSuite.ASlidingGroupFollowsTheSameBoundaries") {
     // With an ample pool every published block of the sliding group stays
     // cached, so its lookback behind any published boundary is intact and the
     // joint boundary equals the closed group's.
@@ -250,7 +252,7 @@ TEST_F(TokenLevelHitWithSlidingGroupSuite, ASlidingGroupFollowsTheSameBoundaries
         const std::int32_t generated = 3;
         const auto prompt_len = static_cast<std::int32_t>(prompt.size());
         const std::int32_t expected = OracleHit(published, prompt, prompt_len - 1);
-        EXPECT_EQ(Run("r" + std::to_string(r), prompt, generated, next_token), expected);
+        CHECK(Run("r" + std::to_string(r), prompt, generated, next_token) == expected);
         std::vector<std::int32_t> tokens = prompt;
         for (std::int32_t step = 0; step <= generated; ++step) {
             tokens.push_back(next_token + step);
@@ -273,9 +275,12 @@ TEST_F(TokenLevelHitWithSlidingGroupSuite, ASlidingGroupFollowsTheSameBoundaries
             Submit(RequestSpec{.request_id = id, .tokens = prompt, .max_new_tokens = 1});
             const ExecutionPlan plan = PlanOnce();
             const ForwardBatch* batch = FindForwardBatch(plan);
-            ASSERT_NE(batch, nullptr);
-            ASSERT_EQ(batch->request_ids, std::vector<std::string>{id});
-            EXPECT_EQ(batch->extend_prefix_lens.at(0), OracleHit(published, prompt, len)) << id;
+            REQUIRE(batch != nullptr);
+            REQUIRE(batch->request_ids == std::vector<std::string>{id});
+            {
+                INFO(id);
+                CHECK(batch->extend_prefix_lens.at(0) == OracleHit(published, prompt, len));
+            }
             SendAbortEvent(id);
             DrainForwardResults(id);
             PlanOnce();
@@ -323,15 +328,19 @@ protected:
     }
 };
 
-TEST_F(GptOssShapeSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastPage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<GptOssShapeSuite>,
+                 "GptOssShapeSuite.APromptOneTokenShorterThanAFinishedOneResumesAtItsLastPage") {
     const std::vector<std::int32_t> prompt = MakeTokens(276);
     Submit(RequestSpec{.request_id = "x", .tokens = prompt, .max_new_tokens = 32});
     const ExecutionPlan prefill = PlanOnce();
-    ASSERT_NE(FindForwardBatch(prefill), nullptr);
+    REQUIRE(FindForwardBatch(prefill) != nullptr);
     std::int32_t next_token = 5000;
     SendForwardDone("x", {next_token++});
     for (std::int32_t step = 0; step < 24; ++step) {
-        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr) << "decode step " << step;
+        {
+            INFO("decode step " << step);
+            REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
+        }
         SendForwardDone("x", {next_token++});
     }
     SendFinish("x");
@@ -345,11 +354,14 @@ TEST_F(GptOssShapeSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastP
     Submit(RequestSpec{.request_id = "xy", .tokens = extended, .max_new_tokens = 8});
     const ExecutionPlan xy_plan = PlanOnce();
     const ForwardBatch* xy = FindForwardBatch(xy_plan);
-    ASSERT_NE(xy, nullptr);
-    EXPECT_EQ(xy->extend_prefix_lens, std::vector<std::int32_t>{276});
+    REQUIRE(xy != nullptr);
+    CHECK(xy->extend_prefix_lens == std::vector<std::int32_t>{276});
     SendForwardDone("xy", {next_token++});
     for (std::int32_t step = 0; step < 4; ++step) {
-        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr) << "xy decode step " << step;
+        {
+            INFO("xy decode step " << step);
+            REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
+        }
         SendForwardDone("xy", {next_token++});
     }
     SendFinish("xy");
@@ -362,9 +374,9 @@ TEST_F(GptOssShapeSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastP
     Submit(RequestSpec{.request_id = "y", .tokens = shorter, .max_new_tokens = 4});
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"y"});
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{256});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"y"});
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{256});
     SendAbortEvent("y");
     PlanOnce();
 
@@ -376,9 +388,9 @@ TEST_F(GptOssShapeSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastP
     Submit(RequestSpec{.request_id = "z", .tokens = cut, .max_new_tokens = 4});
     const ExecutionPlan cut_plan = PlanOnce();
     const ForwardBatch* cut_batch = FindForwardBatch(cut_plan);
-    ASSERT_NE(cut_batch, nullptr);
-    ASSERT_EQ(cut_batch->request_ids, std::vector<std::string>{"z"});
-    EXPECT_EQ(cut_batch->extend_prefix_lens, std::vector<std::int32_t>{0});
+    REQUIRE(cut_batch != nullptr);
+    REQUIRE(cut_batch->request_ids == std::vector<std::string>{"z"});
+    CHECK(cut_batch->extend_prefix_lens == std::vector<std::int32_t>{0});
 }
 
 class GptOssShapeWithWholePagesSuite : public GptOssShapeSuite {
@@ -386,14 +398,18 @@ protected:
     std::int32_t BlockGranularity() const override { return kP; }
 };
 
-TEST_F(GptOssShapeWithWholePagesSuite, APromptOneTokenShorterThanAFinishedOneResumesAtItsLastPage) {
+TEST_CASE_METHOD(scheduler_test::Prepared<GptOssShapeWithWholePagesSuite>,
+                 "GptOssShapeWithWholePagesSuite.APromptOneTokenShorterThanAFinishedOneResumesAtItsLastPage") {
     const std::vector<std::int32_t> prompt = MakeTokens(276);
     Submit(RequestSpec{.request_id = "x", .tokens = prompt, .max_new_tokens = 32});
-    ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr);
+    REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
     std::int32_t next_token = 5000;
     SendForwardDone("x", {next_token++});
     for (std::int32_t step = 0; step < 24; ++step) {
-        ASSERT_NE(FindForwardBatch(PlanOnce()), nullptr) << "decode step " << step;
+        {
+            INFO("decode step " << step);
+            REQUIRE(FindForwardBatch(PlanOnce()) != nullptr);
+        }
         SendForwardDone("x", {next_token++});
     }
     SendFinish("x");
@@ -402,8 +418,8 @@ TEST_F(GptOssShapeWithWholePagesSuite, APromptOneTokenShorterThanAFinishedOneRes
     Submit(RequestSpec{.request_id = "y", .tokens = shorter, .max_new_tokens = 4});
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens, std::vector<std::int32_t>{256});
+    REQUIRE(batch != nullptr);
+    CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{256});
     SendAbortEvent("y");
     PlanOnce();
 
@@ -416,15 +432,21 @@ TEST_F(GptOssShapeWithWholePagesSuite, APromptOneTokenShorterThanAFinishedOneRes
     Submit(RequestSpec{.request_id = "z", .tokens = longer, .max_new_tokens = 4});
     const ExecutionPlan z_plan = PlanOnce();
     const ForwardBatch* z = FindForwardBatch(z_plan);
-    ASSERT_NE(z, nullptr);
-    EXPECT_EQ(z->extend_prefix_lens, std::vector<std::int32_t>{276});
+    REQUIRE(z != nullptr);
+    CHECK(z->extend_prefix_lens == std::vector<std::int32_t>{276});
     const auto swa = z->BlockTables().at("sliding").at(0);
-    ASSERT_GE(swa.size(), 5u);
-    EXPECT_EQ(swa.at(0), 0);
-    EXPECT_EQ(swa.at(1), 0);
-    EXPECT_GT(swa.at(2), 0) << "[128, 192) holds rows 149..191 of the window";
-    EXPECT_GT(swa.at(3), 0);
-    EXPECT_GT(swa.at(4), 0) << "the copied tail block [256, 276)";
+    REQUIRE(swa.size() >= 5u);
+    CHECK(swa.at(0) == 0);
+    CHECK(swa.at(1) == 0);
+    {
+        INFO("[128, 192) holds rows 149..191 of the window");
+        CHECK(swa.at(2) > 0);
+    }
+    CHECK(swa.at(3) > 0);
+    {
+        INFO("the copied tail block [256, 276)");
+        CHECK(swa.at(4) > 0);
+    }
 }
 
 // A pool filled by prompts whose generation budget their admission prepaid
@@ -466,7 +488,8 @@ protected:
     }
 };
 
-TEST_F(ExemptOwnersFillThePoolSuite, FirstDecodesCopyInToTheirReservedBlocks) {
+TEST_CASE_METHOD(scheduler_test::Prepared<ExemptOwnersFillThePoolSuite>,
+                 "ExemptOwnersFillThePoolSuite.FirstDecodesCopyInToTheirReservedBlocks") {
     // Four 23-token prompts with a two-token budget: 2 full blocks (23 + 1
     // decode slot + 1 headroom) + 2 sliding blocks and a copy-in block per
     // group each -> 24 blocks; three more such prompts queue behind them.
@@ -506,10 +529,16 @@ TEST_F(ExemptOwnersFillThePoolSuite, FirstDecodesCopyInToTheirReservedBlocks) {
             }
         }
     }
-    EXPECT_EQ(finished.size(), ids.size()) << "idle rounds: " << idle << ", waiting " << scheduler_->WaitingSize();
-    EXPECT_EQ(copies, 2 * ids.size()) << "every prompt end is published in both groups";
+    {
+        INFO("idle rounds: " << idle << ", waiting " << scheduler_->WaitingSize());
+        CHECK(finished.size() == ids.size());
+    }
+    {
+        INFO("every prompt end is published in both groups");
+        CHECK(copies == 2 * ids.size());
+    }
     PlanOnce();
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
 // The same pool pressure on one full group packed four blocks to a parent and
@@ -518,8 +547,7 @@ TEST_F(ExemptOwnersFillThePoolSuite, FirstDecodesCopyInToTheirReservedBlocks) {
 // one bucket, so at 4 shards the pair needs two parents with a hole in that
 // bucket; the prompt's other block fills a hole the pair leaves. Every request
 // still decodes, publishes its prompt end and finishes.
-class ExemptOwnersFillTheShardedPoolSuite : public SchedulerTestSuite,
-                                            public ::testing::WithParamInterface<std::int32_t> {
+class ExemptOwnersFillTheShardedPoolSuite : public SchedulerTestSuite, public scheduler_test::Parameter<std::int32_t> {
 protected:
     static constexpr std::int32_t kP = 16;
     static constexpr std::int32_t kParents = 4;
@@ -547,9 +575,10 @@ protected:
     }
 };
 
-INSTANTIATE_TEST_SUITE_P(KvShards, ExemptOwnersFillTheShardedPoolSuite, ::testing::Values(1, 2, 4));
+const auto kExemptOwnersFillTheShardedPoolSuiteCases =
+    scheduler_test::NumberedCases<ExemptOwnersFillTheShardedPoolSuite::ParamType>(std::array{1, 2, 4});
 
-TEST_P(ExemptOwnersFillTheShardedPoolSuite, FirstDecodesCopyInToTheirReservedBlocks) {
+PARAMETERIZED_TEST_CASE(ExemptOwnersFillTheShardedPoolSuite, FirstDecodesCopyInToTheirReservedBlocks, "KvShards") {
     // Seven 23-token prompts with a two-token budget, each two blocks and a
     // copy-in block, over 16 slots: five run at once, two wait for their
     // release.
@@ -586,10 +615,16 @@ TEST_P(ExemptOwnersFillTheShardedPoolSuite, FirstDecodesCopyInToTheirReservedBlo
             }
         }
     }
-    EXPECT_EQ(finished.size(), ids.size()) << "idle rounds: " << idle << ", waiting " << scheduler_->WaitingSize();
-    EXPECT_EQ(copies, ids.size()) << "every prompt end is published";
+    {
+        INFO("idle rounds: " << idle << ", waiting " << scheduler_->WaitingSize());
+        CHECK(finished.size() == ids.size());
+    }
+    {
+        INFO("every prompt end is published");
+        CHECK(copies == ids.size());
+    }
     PlanOnce();
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
 }  // namespace

@@ -80,8 +80,9 @@ output:
 - One `running N tests` header.
 - One `test result` summary with no failed, ignored, measured, or filtered-out
   tests.
-- Every one of the suite's five tests present and `ok`. A deleted, renamed,
-  or unexpected test is a failure, never a smaller pass.
+- Every test in `EXPECTED_TEST_NAMES` must appear exactly once and pass.
+  Update the list in `test/ci_system/l3_native_release_validation.py` when
+  the native suite changes. Missing or unexpected tests fail validation.
 - No skip marker. `--nocapture` makes the marker visible in the raw log.
 
 A launch error, an unreadable log, or any unexpected runner error fails the

@@ -149,7 +149,9 @@ class InputLogprobPlan:
 
     Built on the control plane as one ``(row_start, count, position_start)``
     triple per extend slot and captured into the submitted closure as plain
-    tuples, so the plan stays O(slots) whatever the prompt length. The
+    tuples, so the plan stays O(slots) whatever the prompt length; only a
+    plan with token id lists is larger, by one count per gathered row and
+    four bytes per id. The
     forward thread expands the triples into the device row index (an
     ``arange`` per slot) and reads each row's target -- the next prompt
     token -- from the scheduler's shifted input ids, which every prefill
@@ -169,12 +171,20 @@ class InputLogprobPlan:
         top_k: How many most likely next tokens every gathered row also
             returns: the largest ``top_logprobs_num`` among the planned slots
             (each slot keeps its own), 0 for none.
+        token_id_counts: Per gathered row, in plan order, how many of its
+            request's own token ids the row also scores
+            (``token_ids_logprob_rows``); empty when no planned slot has such
+            lists.
+        token_ids: Those token ids as little-endian int32 bytes,
+            concatenated in row order.
     """
 
     row_starts: tuple[int, ...]
     counts: tuple[int, ...]
     position_starts: tuple[int, ...]
     top_k: int = 0
+    token_id_counts: tuple[int, ...] = ()
+    token_ids: bytes = b""
 
     def __post_init__(self) -> None:
         if not len(self.row_starts) == len(self.counts) == len(self.position_starts):
@@ -185,6 +195,10 @@ class InputLogprobPlan:
             raise ValueError("input logprob plan top_k must be non-negative")
         if self.num_rows == 0:
             raise ValueError("an input logprob plan must name at least one row")
+        if self.token_id_counts and len(self.token_id_counts) != self.num_rows:
+            raise ValueError("input logprob plan needs one token id count per row")
+        if len(self.token_ids) != 4 * sum(self.token_id_counts):
+            raise ValueError("input logprob plan token ids do not match their counts")
 
     @property
     def num_rows(self) -> int:
@@ -288,6 +302,7 @@ class ForwardLogprobs:
     input_token_logprobs: torch.Tensor | None = None
     input_top_logprobs_val: torch.Tensor | None = None
     input_top_logprobs_idx: torch.Tensor | None = None
+    input_token_ids_logprobs: torch.Tensor | None = None
     output_top_logprobs_val: torch.Tensor | None = None
     output_top_logprobs_idx: torch.Tensor | None = None
     full_vocab_topk: torch.Tensor | None = None
@@ -300,6 +315,7 @@ class ForwardLogprobs:
             input_token_logprobs=logits_output.input_token_logprobs,
             input_top_logprobs_val=logits_output.input_top_logprobs_val,
             input_top_logprobs_idx=logits_output.input_top_logprobs_idx,
+            input_token_ids_logprobs=logits_output.input_token_ids_logprobs_val,
             output_top_logprobs_val=logits_output.sampled_top_logprobs_val,
             output_top_logprobs_idx=logits_output.sampled_top_logprobs_idx,
             full_vocab_topk=logits_output.full_vocab_topk,
@@ -398,6 +414,9 @@ class ModelExecutionResult:
     # (prefill output order); None when the forward asked for none.
     input_top_logprobs_val: torch.Tensor | None = None
     input_top_logprobs_idx: torch.Tensor | None = None
+    # The logprobs of the plan's token ids (``InputLogprobPlan.token_ids``),
+    # flat fp32 in row then id order; None when the plan named none.
+    input_token_ids_logprobs: torch.Tensor | None = None
     output_top_logprobs_val: torch.Tensor | None = None
     output_top_logprobs_idx: torch.Tensor | None = None
     full_vocab_topk: torch.Tensor | None = None
