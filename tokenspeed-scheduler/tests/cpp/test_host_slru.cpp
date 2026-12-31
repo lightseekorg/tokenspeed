@@ -41,6 +41,7 @@
 #include "cache/coordinator/clean_host_copies.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_policy.h"
+#include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/prefix_index.h"
@@ -7819,6 +7820,174 @@ TEST_CASE("SlruHostCache.DiskCleanSingleStateGroupBulkDemotionStreamsLinearly") 
         CHECK(v2->members.size() == 2u);
         CHECK(coord.ClearCache());
     }
+}
+
+TEST_CASE("SlruHostCache.RollbackPartiallyDiskBackedMultiStatePreservesSiblingCoEvictionAndSlruOrder") {
+    // Regression test: in a multi-State hybrid pool with Disk enabled and
+    // checkpoint aging disabled (`checkpoint_retention_requests == 0`), a
+    // boundary whose Host State siblings are only partially on Disk is skipped
+    // by HostCopyCursor and evicted as one dirty VictimSet via nextCandidate.
+    // Rolling that VictimSet back via RollbackVictimsInPlace must NOT push the
+    // Disk-backed State sibling solo into `unlocked_clean_`: subsequent Fit()
+    // calls must keep dirty Probationary victims ahead of a Protected State
+    // sibling and always co-evict Host State siblings together.
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull,
+                       .cache_blocks_per_lcm_block = 2,
+                       .block_granularity = kPageTokens,
+                       .shard_count = 2},
+        CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    BlockPool device{16, {2, 1, 1}};
+    // 3 Host parents total:
+    //   Parent 1: g1 of B_partial (Probationary @ 10, Disk-backed)
+    //   Parent 2: g2 of B_partial (Protected @ 50, Host-only)
+    //   Parent 3: D in g0 bucket 0 (Probationary @ 20, Host-only) + pinned g0 bucket 1
+    BlockPool host{3, {2, 1, 1}};
+    BlockPool disk{16, {2, 1, 1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, &disk,
+                                 /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                 /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    const auto h_partial = HashPages(TokenRun(kPageTokens, 2800000));
+    const auto h_dirty = HashPages(TokenRun(kPageTokens, 2801000));
+
+    // Keep live Device counterparts so neither boundary is classified dead
+    // (without making B_partial a Device State duplicate or D a KV duplicate).
+    {
+        CacheBlockRef dev_full_partial = device.AcquireBlock(0);
+        REQUIRE(dev_full_partial);
+        coord.Store().Groups()[0].Index().Register(device, dev_full_partial, KeyOf(h_partial[0], 0), 10, 0,
+                                                   CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+        CacheBlockRef dev_state1_dirty = device.AcquireBlock(1);
+        CacheBlockRef dev_state2_dirty = device.AcquireBlock(2);
+        REQUIRE(dev_state1_dirty);
+        REQUIRE(dev_state2_dirty);
+        coord.Store().Groups()[1].Index().Register(device, dev_state1_dirty, KeyOf(h_dirty[0], 1), 20, -1,
+                                                   CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+        coord.Store().Groups()[2].Index().Register(device, dev_state2_dirty, KeyOf(h_dirty[0], 2), 20, -1,
+                                                   CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+    }
+
+    // B_partial: g1 Probationary @ 10 WITH Disk peer; g2 Protected @ 50 Host-only.
+    const CacheKey k_s1 = KeyOf(h_partial[0], 1);
+    const CacheKey k_s2 = KeyOf(h_partial[0], 2);
+    {
+        CacheBlockRef h_s1 = host.AcquireBlock(1);
+        CacheBlockRef d_s1 = disk.AcquireBlock(1);
+        CacheBlockRef h_s2 = host.AcquireBlock(2);
+        REQUIRE(h_s1);
+        REQUIRE(d_s1);
+        REQUIRE(h_s2);
+        const PrefixCacheIndex::CachedBlockMetadata meta_s1{
+            .eviction = {.last_access_epoch = 10,
+                         .logical_block_index = -1,
+                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+        };
+        const PrefixCacheIndex::CachedBlockMetadata meta_s2{
+            .eviction = {.last_access_epoch = 50,
+                         .logical_block_index = -1,
+                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+        };
+        coord.Host().CacheHostBlock(h_s1, k_s1, meta_s1);
+        coord.Disk().CacheDiskBlock(d_s1, k_s1, meta_s1);
+        coord.Host().CacheHostBlock(h_s2, k_s2, meta_s2);
+        // Promote g2 to Protected (slru_tier = 1) while g1 stays Probationary.
+        const CacheBlockRef s2_ref = coord.GroupPrefixIndex(2).Find(host, k_s2);
+        REQUIRE(s2_ref);
+        coord.GroupPrefixIndex(2).TouchExisting(host, std::span{&k_s2, 1}, std::span{&s2_ref, 1}, 50, nullptr,
+                                                /*promote_slru=*/true);
+    }
+    REQUIRE(coord.GroupPrefixIndex(1).Inspect(host, k_s1)->metadata.eviction.slru_tier == 0u);
+    REQUIRE(coord.GroupPrefixIndex(1).Inspect(host, k_s1)->has_disk_peer);
+    REQUIRE(coord.GroupPrefixIndex(2).Inspect(host, k_s2)->metadata.eviction.slru_tier == 1u);
+    REQUIRE_FALSE(coord.GroupPrefixIndex(2).Inspect(host, k_s2)->has_disk_peer);
+
+    // Dirty Probationary Full leaf D in bucket 0 @ epoch 20 + pinned bucket 1.
+    const CacheKey k_dirty = KeyOf(h_dirty[0], 0);
+    CacheBlockRef pin_b1;
+    {
+        auto b0 = host.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{0});
+        auto b1 = host.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{1});
+        REQUIRE(b0.size() == 1u);
+        REQUIRE(b1.size() == 1u);
+        coord.Host().CacheHostBlock(b0[0], k_dirty,
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = 20,
+                                                     .logical_block_index = 0,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+        pin_b1 = std::move(b1[0]);
+    }
+    REQUIRE(host.NumEmptyLcmBlocks() == 0);
+    REQUIRE(host.NumFreeSlots(0) == 0);
+
+    const auto loc_s1 = coord.GroupPrefixIndex(1).LocationOf(host, k_s1);
+    const auto loc_s2 = coord.GroupPrefixIndex(2).LocationOf(host, k_s2);
+    const auto loc_dirty = coord.GroupPrefixIndex(0).LocationOf(host, k_dirty);
+    REQUIRE(loc_s1.has_value());
+    REQUIRE(loc_s2.has_value());
+    REQUIRE(loc_dirty.has_value());
+
+    // 1) Direct TierEvictionPlanner check: failed Fit(4 b0 slots) evicts D and
+    //    {g2, g1} via nextCandidate, then rolls back in place. Next Fit(1 b0)
+    //    must evict dirty Probationary D @ 20 (NOT g1 solo via unlocked_clean_).
+    //    Subsequent Fit(2 b0) must co-evict {g2, g1} together as one VictimSet.
+    {
+        TierEvictionPlanner planner{coord.Store(), CacheCoordinatorTestAccess::History(coord), host, CacheTier::kHost};
+        auto impossible = EmptyBlockDemands(coord.Store());
+        impossible[0].blocks_by_bucket[0] = 4;  // Max reachable is D (1) + 2 parents (2) = 3 < 4.
+        REQUIRE_FALSE(planner.Fit(impossible));
+        REQUIRE(planner.TakenLocations().contains(*loc_s1));
+        REQUIRE(planner.TakenLocations().contains(*loc_s2));
+        REQUIRE(planner.TakenLocations().contains(*loc_dirty));
+        REQUIRE(planner.RollbackVictimsInPlace(0));
+        REQUIRE(planner.Victims().empty());
+
+        auto one_b0 = EmptyBlockDemands(coord.Store());
+        one_b0[0].blocks_by_bucket[0] = 1;
+        REQUIRE(planner.Fit(one_b0));
+        REQUIRE(planner.Victims().size() == 1u);
+        REQUIRE(planner.Victims()[0].members.size() == 1u);
+        CHECK(planner.Victims()[0].members[0].location == *loc_dirty);
+        CHECK_FALSE(planner.TakenLocations().contains(*loc_s1));
+        CHECK_FALSE(planner.TakenLocations().contains(*loc_s2));
+
+        // Now ask for a 2nd b0 slot: Protected g2 must co-evict g1 together
+        // as a single 2-member VictimSet (never g1 solo).
+        auto two_b0 = EmptyBlockDemands(coord.Store());
+        two_b0[0].blocks_by_bucket[0] = 2;
+        REQUIRE(planner.Fit(two_b0));
+        REQUIRE(planner.Victims().size() == 2u);
+        REQUIRE(planner.Victims()[1].members.size() == 2u);
+        CHECK(planner.TakenLocations().contains(*loc_s1));
+        CHECK(planner.TakenLocations().contains(*loc_s2));
+    }
+
+    // 2) End-to-end AcquireHostUnits check: Unit 0 (4 b0 slots) fails and rolls
+    //    back in place; Unit 1 (1 b0 slot) succeeds by evicting dirty D while
+    //    preserving BOTH g1 and g2 on Host.
+    {
+        const std::array<std::uint32_t, 5> unit_groups{0, 0, 0, 0, 0};
+        const std::array<std::int32_t, 5> unit_buckets{0, 0, 0, 0, 0};
+        const std::array<HostCache::HostPlacementUnit, 2> units{
+            HostCache::HostPlacementUnit{.first_row = 0, .past_end_row = 4},
+            HostCache::HostPlacementUnit{.first_row = 4, .past_end_row = 5},
+        };
+        auto batch = coord.Host().AcquireHostUnits(unit_groups, unit_buckets, units);
+        REQUIRE(batch.stats.allocated == 1u);
+        CHECK_FALSE(batch.blocks[0]);
+        CHECK(batch.blocks[4]);
+        CHECK_FALSE(coord.Host().ContainsHostCachedBlock(k_dirty));
+        CHECK(coord.Host().ContainsHostCachedBlock(k_s1));
+        CHECK(coord.Host().ContainsHostCachedBlock(k_s2));
+        batch.blocks.clear();
+    }
+
+    pin_b1.reset();
+    CHECK(coord.ClearCache());
 }
 
 }  // namespace

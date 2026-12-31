@@ -555,7 +555,11 @@ private:
         if (!entry || entry->pinned) {
             return;
         }
-        const bool disk_clean = allow_disk_clean_heap && store_.DiskPool() != nullptr && entry->has_disk_peer;
+        // Never route State members into `unlocked_clean_`: partially
+        // Disk-backed multi-State boundaries must return through `unlocked_`
+        // so `nextCandidate` preserves sibling co-eviction and SLRU deferral.
+        const bool disk_clean = allow_disk_clean_heap && store_.DiskPool() != nullptr &&
+                                !store_.GroupIsState(group_id) && entry->has_disk_peer;
         enqueueCandidate(group, *entry, disk_clean);
     }
 

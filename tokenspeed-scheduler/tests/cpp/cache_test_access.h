@@ -43,6 +43,9 @@ namespace tokenspeed {
 
 struct CacheCoordinatorTestAccess {
     static CacheStore& Store(CacheCoordinator& coordinator) { return coordinator.store_; }
+    static const AdmissionHistory& History(const CacheCoordinator& coordinator) noexcept {
+        return coordinator.history_;
+    }
     static AdmissionResult CommitAdmission(CacheCoordinator& coordinator, AdmissionPlan&& plan,
                                            std::span<const GroupDemand> demands, const RequestProgress& progress,
                                            std::uint64_t access_epoch) {
