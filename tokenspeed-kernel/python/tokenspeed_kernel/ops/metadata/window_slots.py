@@ -22,8 +22,8 @@
 
 A sliding-window read through a sparse decode core takes explicit slots: row
 ``r`` ending at logical length ``n`` reads tokens ``[n - window, n)`` through
-its request's page table. On AMD GPUs one Triton launch writes the slots and
-their count; other devices run the same integer arithmetic as tensor ops.
+its request's page table. On NVIDIA and AMD GPUs one Triton launch writes
+the slots and their counts. Other devices use equivalent tensor operations.
 """
 
 from __future__ import annotations
@@ -103,6 +103,9 @@ def causal_window_slots(
     Row ``r * k + t`` ends at ``max(lengths[r] - (k - 1 - t), 1)`` tokens and
     reads the last ``window`` of them.
 
+    The caller supplies in-range request IDs and sufficient pages for each
+    length. Token counts and physical slot IDs must fit in signed int32.
+
     Args:
         page_table: int32 ``[requests, pages]`` page ids, rows of any stride.
         lengths: Dense int32 or int64 ``[entries]`` token counts, each
@@ -165,7 +168,7 @@ def causal_window_slots(
     "causal_window_slots",
     name="triton_causal_window_slots",
     solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=_SIGNATURES,
     priority=Priority.PERFORMANT,
 )
