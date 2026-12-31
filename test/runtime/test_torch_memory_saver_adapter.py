@@ -1374,7 +1374,7 @@ def _check_compact_qsa_pages_on_cuda():
         qsa_compressed_field,
     )
 
-    os.environ["TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX"] = "1"
+    target_only = os.environ["TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX"] == "1"
     recipe = _qwen4_exp_recipe(
         flat=True,
         device="cuda",
@@ -1389,7 +1389,8 @@ def _check_compact_qsa_pages_on_cuda():
         backup_device_kv=True,
     )
     pages = [arena.field(qsa_compressed_field(layer))[0] for layer in (7, 9)]
-    assert all(page.dtype == torch.float8_e4m3fn for page in pages)
+    assert pages[0].dtype == torch.float8_e4m3fn
+    assert pages[1].dtype == (torch.bfloat16 if target_only else torch.float8_e4m3fn)
     addresses = [page.data_ptr() for page in pages]
     saver = arena.memory_saver_adapter
 
@@ -1445,7 +1446,12 @@ def _check_compact_qsa_pages_on_cuda():
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_compact_qsa_pages_survive_repeated_release():
+@pytest.mark.parametrize("target_only", [False, True])
+def test_compact_qsa_pages_survive_repeated_release(monkeypatch, target_only):
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(int(not target_only)))
+    monkeypatch.setenv(
+        "TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", str(int(target_only))
+    )
     _run_with_cuda_memory_saver(_check_compact_qsa_pages_on_cuda)
 
 
