@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include "cache/allocator/group_allocator.h"
 #include "cache/coordinator/cache_coordinator.h"
@@ -37,7 +37,7 @@
 namespace tokenspeed::test {
 namespace {
 
-TEST(CacheDataFlow, OneConstAllocatorPlacesIndependentTablesInTheirSuppliedPools) {
+TEST_CASE("CacheDataFlow.OneConstAllocatorPlacesIndependentTablesInTheirSuppliedPools") {
     const GroupAllocator allocator{/*cache_blocks_per_lcm_block=*/2, /*group_id=*/0,
                                    /*shard_count=*/1, /*kept_head_blocks=*/0};
     const GroupGeometry geometry{4};
@@ -47,25 +47,25 @@ TEST(CacheDataFlow, OneConstAllocatorPlacesIndependentTablesInTheirSuppliedPools
     BlockTable second;
     const AcquirePlan first_plan = geometry.PlanAcquire(first, /*num_tokens=*/7, /*reserve_tokens=*/3);
     const AcquirePlan second_plan = geometry.PlanAcquire(second, /*num_tokens=*/2, /*reserve_tokens=*/0);
-    ASSERT_TRUE(allocator.Acquire(first_pool, first, first_plan, /*first_placed_slot=*/0, {}));
-    ASSERT_TRUE(allocator.Acquire(second_pool, second, second_plan, /*first_placed_slot=*/0, {}));
-    EXPECT_EQ(first.NumBlocks(), 3);
-    EXPECT_EQ(first.AvailableTokens(), 5);
-    EXPECT_EQ(second.NumBlocks(), 1);
-    EXPECT_EQ(second.AvailableTokens(), 2);
+    REQUIRE(allocator.Acquire(first_pool, first, first_plan, /*first_placed_slot=*/0, {}));
+    REQUIRE(allocator.Acquire(second_pool, second, second_plan, /*first_placed_slot=*/0, {}));
+    CHECK(first.NumBlocks() == 3);
+    CHECK(first.AvailableTokens() == 5);
+    CHECK(second.NumBlocks() == 1);
+    CHECK(second.AvailableTokens() == 2);
     allocator.ConsumeReservedTokens(first, 2);
     allocator.ReclaimExpired(first_pool, first, /*expired_block_end=*/2);
-    EXPECT_EQ(first.AvailableTokens(), 3);
-    EXPECT_EQ(first_pool.NumOccupiedSlots(), 1);
-    EXPECT_EQ(second.AvailableTokens(), 2);
-    EXPECT_EQ(second_pool.NumOccupiedSlots(), 1);
+    CHECK(first.AvailableTokens() == 3);
+    CHECK(first_pool.NumOccupiedSlots() == 1);
+    CHECK(second.AvailableTokens() == 2);
+    CHECK(second_pool.NumOccupiedSlots() == 1);
     allocator.Free(first);
     allocator.Free(second);
-    EXPECT_EQ(first_pool.NumOccupiedSlots(), 0);
-    EXPECT_EQ(second_pool.NumOccupiedSlots(), 0);
+    CHECK(first_pool.NumOccupiedSlots() == 0);
+    CHECK(second_pool.NumOccupiedSlots() == 0);
 }
 
-TEST(CacheDataFlow, HostSuffixReturnsIndependentTierResultsAndLeavesItsInputUnchanged) {
+TEST_CASE("CacheDataFlow.HostSuffixReturnsIndependentTierResultsAndLeavesItsInputUnchanged") {
     BlockPool device_pool{4, {1}};
     BlockPool host_pool{4, {1}};
     const std::vector specs{CacheGroupSpec{.cache_blocks_per_lcm_block = 1, .block_granularity = 4}};
@@ -95,28 +95,28 @@ TEST(CacheDataFlow, HostSuffixReturnsIndependentTierResultsAndLeavesItsInputUnch
     const PromptPrefix prompt{.prefix_hashes = hashes, .tokens = tokens, .max_tokens = 12};
     const auto keys = prober.PreparePrefixKeys(hashes);
     const PrefixProbe::Tier device = prober.ProbeTier(prompt, *keys, store.MatchOrder(), /*claim_partial=*/true);
-    ASSERT_EQ(device.num_common_tokens, 4);
+    REQUIRE(device.num_common_tokens == 4);
     const auto visible = prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/4,
                                                 /*extra_hits=*/nullptr, device);
     const std::unordered_set<CacheKey, CacheKeyHash> assumed{(*keys)[0][2]};
     const auto extended =
         prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/4, &assumed, device);
-    EXPECT_EQ(device.num_common_tokens, 4);
-    EXPECT_EQ(device.full_page_tokens, 4);
-    ASSERT_EQ(device.per_group.size(), 1u);
-    EXPECT_EQ(device.per_group[0].hits, (std::vector<std::uint8_t>{1}));
-    EXPECT_EQ(visible.device.num_common_tokens, 4);
-    EXPECT_EQ(visible.host.num_common_tokens, 8);
-    EXPECT_EQ(visible.host.per_group[0].hits, (std::vector<std::uint8_t>{1}));
-    EXPECT_EQ(extended.device.num_common_tokens, 4);
-    EXPECT_EQ(extended.host.num_common_tokens, 12);
-    EXPECT_EQ(extended.host.per_group[0].hits, (std::vector<std::uint8_t>{1, 1}));
-    EXPECT_EQ(prober.ProbePromptPrefix(prompt).host.num_common_tokens, 8);
-    EXPECT_EQ(device_pool.NumOccupiedSlots(), 1);
-    EXPECT_EQ(host_pool.NumOccupiedSlots(), 1);
+    CHECK(device.num_common_tokens == 4);
+    CHECK(device.full_page_tokens == 4);
+    REQUIRE(device.per_group.size() == 1u);
+    CHECK(device.per_group[0].hits == (std::vector<std::uint8_t>{1}));
+    CHECK(visible.device.num_common_tokens == 4);
+    CHECK(visible.host.num_common_tokens == 8);
+    CHECK(visible.host.per_group[0].hits == (std::vector<std::uint8_t>{1}));
+    CHECK(extended.device.num_common_tokens == 4);
+    CHECK(extended.host.num_common_tokens == 12);
+    CHECK(extended.host.per_group[0].hits == (std::vector<std::uint8_t>{1, 1}));
+    CHECK(prober.ProbePromptPrefix(prompt).host.num_common_tokens == 8);
+    CHECK(device_pool.NumOccupiedSlots() == 1);
+    CHECK(host_pool.NumOccupiedSlots() == 1);
 }
 
-TEST(CacheDataFlow, StoreMetadataKeepsMatchOrderAndGeometryAcrossAllocation) {
+TEST_CASE("CacheDataFlow.StoreMetadataKeepsMatchOrderAndGeometryAcrossAllocation") {
     BlockPool pool{8, {1, 1, 1, 1}};
     const std::vector specs{CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
                                            .sliding_window = 4,
@@ -139,15 +139,15 @@ TEST(CacheDataFlow, StoreMetadataKeepsMatchOrderAndGeometryAcrossAllocation) {
     const CacheStore& store = std::as_const(coordinator).Store();
     for (const bool allocate : {false, true}) {
         auto block = allocate ? pool.AcquireBlock(0) : CacheBlockRef{};
-        EXPECT_EQ(store.MatchOrder(), (std::vector<std::size_t>{1, 0, 2}));
-        EXPECT_EQ(store.RoutingHistoryGroups(), (std::vector<std::size_t>{1}));
-        EXPECT_EQ(store.Geometry()[0].BlockGranularity(), 2);
-        EXPECT_EQ(store.Geometry()[1].BlockGranularity(), 4);
-        EXPECT_FALSE(store.Geometry()[2].HasTokenSpan());
-        EXPECT_EQ(store.CheckpointGranularity(), 2);
-        EXPECT_EQ(store.ReplayWindowTokens(), 8);
-        EXPECT_EQ(store.NumStateGroups(), 1);
-        EXPECT_EQ(store.DevicePool().NumOccupiedSlots(), allocate ? 1 : 0);
+        CHECK(store.MatchOrder() == (std::vector<std::size_t>{1, 0, 2}));
+        CHECK(store.RoutingHistoryGroups() == (std::vector<std::size_t>{1}));
+        CHECK(store.Geometry()[0].BlockGranularity() == 2);
+        CHECK(store.Geometry()[1].BlockGranularity() == 4);
+        CHECK_FALSE(store.Geometry()[2].HasTokenSpan());
+        CHECK(store.CheckpointGranularity() == 2);
+        CHECK(store.ReplayWindowTokens() == 8);
+        CHECK(store.NumStateGroups() == 1);
+        CHECK(store.DevicePool().NumOccupiedSlots() == (allocate ? 1 : 0));
     }
 }
 

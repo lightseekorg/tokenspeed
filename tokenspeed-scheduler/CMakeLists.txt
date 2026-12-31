@@ -161,11 +161,11 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_compile_definitions(tokenspeed_scheduler_core PRIVATE TOKENSPEED_SCHEDULER_TESTING)
     enable_testing()
     FetchContent_Declare(
-        googletest
-        GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG        v1.14.0
+        Catch2
+        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+        GIT_TAG        2b60af89e23d28eefc081bc930831ee9d45ea58b # v3.8.1
     )
-    FetchContent_MakeAvailable(googletest)
+    FetchContent_MakeAvailable(Catch2)
 
     add_executable(tokenspeed_scheduler_tests
         tests/cpp/test_held_write_backs.cpp
@@ -240,8 +240,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_tests
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
-            GTest::gtest_main
+            Catch2::Catch2WithMain
     )
 
     target_include_directories(tokenspeed_scheduler_tests
@@ -250,10 +249,10 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
             tests/cpp
     )
 
-    include(GoogleTest)
+    include("${catch2_SOURCE_DIR}/extras/Catch.cmake")
     # PRE_TEST lists the tests when CTest runs, not at build time, so a build
     # never runs the (possibly sanitized) binary under the build tools.
-    gtest_discover_tests(tokenspeed_scheduler_tests DISCOVERY_MODE PRE_TEST)
+    catch_discover_tests(tokenspeed_scheduler_tests DISCOVERY_MODE PRE_TEST)
 
     # Not registered with CTest: it reports timings on stdout rather than
     # asserting, so it is built on demand and read by a human.
@@ -342,7 +341,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_full_cache_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_aged_cache_benchmark EXCLUDE_FROM_ALL
@@ -352,7 +351,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_aged_cache_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_decode_rounds_benchmark EXCLUDE_FROM_ALL
@@ -362,7 +361,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_decode_rounds_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_host_stats_benchmark EXCLUDE_FROM_ALL
@@ -372,7 +371,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_host_stats_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_waiting_queue_benchmark EXCLUDE_FROM_ALL
@@ -382,7 +381,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_waiting_queue_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 
     add_executable(tokenspeed_scheduler_hit_and_pinned_benchmark EXCLUDE_FROM_ALL
@@ -392,11 +391,11 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
     target_link_libraries(tokenspeed_scheduler_hit_and_pinned_benchmark
         PRIVATE
             tokenspeed_scheduler_core
-            GTest::gtest
+            Catch2::Catch2
     )
 endif()
 
-# Warnings for the scheduler's own targets only: GoogleTest and nanobind build
+# Warnings for the scheduler's own targets only: Catch2 and nanobind build
 # in their own targets and keep their own flags. Designated initializers that
 # leave members at their defaults are idiomatic here, hence
 # -Wno-missing-field-initializers.

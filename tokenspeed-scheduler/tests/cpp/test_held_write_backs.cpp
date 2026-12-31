@@ -20,7 +20,7 @@
 
 #include "scheduler/held_write_backs.h"
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -80,12 +80,12 @@ HeldWriteBacks::FlushContext DecodeOnlyContext(std::int64_t plan_calls) {
     };
 }
 
-TEST(HeldWriteBacksTest, EmptyHoldEdgeCases) {
+TEST_CASE("HeldWriteBacksTest.EmptyHoldEdgeCases") {
     HeldWriteBacks held{/*max_plans=*/4, /*max_blocks=*/16};
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.Size(), 0u);
-    EXPECT_EQ(held.HeldBlocks(), 0u);
-    EXPECT_FALSE(held.HeldSincePlan().has_value());
+    CHECK(held.Empty());
+    CHECK(held.Size() == 0u);
+    CHECK(held.HeldBlocks() == 0u);
+    CHECK_FALSE(held.HeldSincePlan().has_value());
 
     // Flushing while empty with no stream-ordered or newly pinned stores returns empty regardless of triggers.
     const auto idle_empty = held.FlushIfReady({}, std::nullopt,
@@ -94,10 +94,10 @@ TEST(HeldWriteBacksTest, EmptyHoldEdgeCases) {
                                                                            .has_extends = true,
                                                                            .capacity_blocked = true,
                                                                            .has_other_cache_work = true});
-    EXPECT_TRUE(idle_empty.empty());
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.HeldBlocks(), 0u);
-    EXPECT_FALSE(held.HeldSincePlan().has_value());
+    CHECK(idle_empty.empty());
+    CHECK(held.Empty());
+    CHECK(held.HeldBlocks() == 0u);
+    CHECK_FALSE(held.HeldSincePlan().has_value());
 
     // Flushing while empty passes stream-ordered stores through unchanged.
     std::vector<WriteBackOperation> stream_ordered;
@@ -105,10 +105,10 @@ TEST(HeldWriteBacksTest, EmptyHoldEdgeCases) {
     stream_ordered.push_back(MakeStreamOrderedStore(/*op_id=*/11, /*num_transfers=*/1));
     const auto passthrough =
         held.FlushIfReady(std::move(stream_ordered), std::nullopt, DecodeOnlyContext(/*plan_calls=*/2));
-    EXPECT_EQ(OpIdsOf(passthrough), (std::vector<std::uint32_t>{10, 11}));
-    EXPECT_FALSE(passthrough[0].source_pinned);
-    EXPECT_FALSE(passthrough[1].source_pinned);
-    EXPECT_TRUE(held.Empty());
+    CHECK(OpIdsOf(passthrough) == (std::vector<std::uint32_t>{10, 11}));
+    CHECK_FALSE(passthrough[0].source_pinned);
+    CHECK_FALSE(passthrough[1].source_pinned);
+    CHECK(held.Empty());
 
     // Zero limits also pass stream-ordered stores through cleanly when empty.
     HeldWriteBacks immediate{/*max_plans=*/0, /*max_blocks=*/0};
@@ -116,89 +116,84 @@ TEST(HeldWriteBacksTest, EmptyHoldEdgeCases) {
     immediate_stream.push_back(MakeStreamOrderedStore(/*op_id=*/20, /*num_transfers=*/1));
     const auto immediate_out =
         immediate.FlushIfReady(std::move(immediate_stream), std::nullopt, DecodeOnlyContext(/*plan_calls=*/1));
-    EXPECT_EQ(OpIdsOf(immediate_out), (std::vector<std::uint32_t>{20}));
-    EXPECT_TRUE(immediate.Empty());
+    CHECK(OpIdsOf(immediate_out) == (std::vector<std::uint32_t>{20}));
+    CHECK(immediate.Empty());
 }
 
-TEST(HeldWriteBacksTest, HoldsUnderLimitsOnDecodeOnlyPlans) {
+TEST_CASE("HeldWriteBacksTest.HoldsUnderLimitsOnDecodeOnlyPlans") {
     HeldWriteBacks held{/*max_plans=*/4, /*max_blocks=*/10};
 
     // Age 0 < 4, blocks 2 < 10: newly pinned publication stays held on a decode-only plan.
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/1, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/10))
-            .empty());
-    EXPECT_FALSE(held.Empty());
-    EXPECT_EQ(held.Size(), 1u);
-    EXPECT_EQ(held.HeldBlocks(), 2u);
-    EXPECT_EQ(held.HeldSincePlan(), 10);
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/1, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/10))
+              .empty());
+    CHECK_FALSE(held.Empty());
+    CHECK(held.Size() == 1u);
+    CHECK(held.HeldBlocks() == 2u);
+    CHECK(held.HeldSincePlan() == 10);
 
     // Second store at plan 12 keeps the oldest held_since_plan (10) and accumulates blocks.
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/3), DecodeOnlyContext(/*plan_calls=*/12))
-            .empty());
-    EXPECT_EQ(held.Size(), 2u);
-    EXPECT_EQ(held.HeldBlocks(), 5u);
-    EXPECT_EQ(held.HeldSincePlan(), 10);
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/3), DecodeOnlyContext(/*plan_calls=*/12))
+              .empty());
+    CHECK(held.Size() == 2u);
+    CHECK(held.HeldBlocks() == 5u);
+    CHECK(held.HeldSincePlan() == 10);
 
     // Plan 13 (age 3 < 4, blocks 5 < 10) still holds both stores.
-    EXPECT_TRUE(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/13)).empty());
-    EXPECT_EQ(held.Size(), 2u);
-    EXPECT_EQ(held.HeldBlocks(), 5u);
-    EXPECT_EQ(held.HeldSincePlan(), 10);
+    CHECK(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/13)).empty());
+    CHECK(held.Size() == 2u);
+    CHECK(held.HeldBlocks() == 5u);
+    CHECK(held.HeldSincePlan() == 10);
 }
 
-TEST(HeldWriteBacksTest, FlushesAtPlanAgeLimitMeasuredFromOldest) {
+TEST_CASE("HeldWriteBacksTest.FlushesAtPlanAgeLimitMeasuredFromOldest") {
     HeldWriteBacks held{/*max_plans=*/3, /*max_blocks=*/100};
 
     // Finish store between plan 5 and plan 6 stamps plan_calls = 5.
     held.Hold(MakePinnedStore(/*op_id=*/1, /*num_transfers=*/2), /*plan_calls=*/5);
-    EXPECT_TRUE(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/6)).empty());
+    CHECK(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/6)).empty());
 
     // Newer publication at plan 7 does not reset the oldest start plan.
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/1), DecodeOnlyContext(/*plan_calls=*/7))
-            .empty());
-    EXPECT_EQ(held.HeldSincePlan(), 5);
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/1), DecodeOnlyContext(/*plan_calls=*/7))
+              .empty());
+    CHECK(held.HeldSincePlan() == 5);
 
     // Plan 8 hits age 8 - 5 == 3 == max_plans: flushes all held stores and resets counters.
     const auto flushed = held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/8));
-    EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{1, 2}));
-    EXPECT_EQ(flushed[0].transfers.size(), 2u);
-    EXPECT_EQ(flushed[1].transfers.size(), 1u);
-    EXPECT_TRUE(flushed[0].source_pinned);
-    EXPECT_TRUE(flushed[1].source_pinned);
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.Size(), 0u);
-    EXPECT_EQ(held.HeldBlocks(), 0u);
-    EXPECT_FALSE(held.HeldSincePlan().has_value());
+    CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{1, 2}));
+    CHECK(flushed[0].transfers.size() == 2u);
+    CHECK(flushed[1].transfers.size() == 1u);
+    CHECK(flushed[0].source_pinned);
+    CHECK(flushed[1].source_pinned);
+    CHECK(held.Empty());
+    CHECK(held.Size() == 0u);
+    CHECK(held.HeldBlocks() == 0u);
+    CHECK_FALSE(held.HeldSincePlan().has_value());
 }
 
-TEST(HeldWriteBacksTest, FlushesAtBlockLimit) {
+TEST_CASE("HeldWriteBacksTest.FlushesAtBlockLimit") {
     HeldWriteBacks held{/*max_plans=*/100, /*max_blocks=*/5};
 
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/1, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/1))
-            .empty());
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/2))
-            .empty());
-    EXPECT_EQ(held.HeldBlocks(), 4u);
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/1, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/1))
+              .empty());
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/2))
+              .empty());
+    CHECK(held.HeldBlocks() == 4u);
 
     // Reaching exactly max_blocks (5) flushes immediately despite age 2 < 100.
     const auto flushed =
         held.FlushIfReady({}, MakePinnedStore(/*op_id=*/3, /*num_transfers=*/1), DecodeOnlyContext(/*plan_calls=*/3));
-    EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{1, 2, 3}));
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.HeldBlocks(), 0u);
+    CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{1, 2, 3}));
+    CHECK(held.Empty());
+    CHECK(held.HeldBlocks() == 0u);
 
     // A single store exceeding max_blocks flushes in the same plan it starts.
     const auto overshot =
         held.FlushIfReady({}, MakePinnedStore(/*op_id=*/4, /*num_transfers=*/7), DecodeOnlyContext(/*plan_calls=*/4));
-    EXPECT_EQ(OpIdsOf(overshot), (std::vector<std::uint32_t>{4}));
-    EXPECT_TRUE(held.Empty());
+    CHECK(OpIdsOf(overshot) == (std::vector<std::uint32_t>{4}));
+    CHECK(held.Empty());
 }
 
-TEST(HeldWriteBacksTest, FlushesImmediatelyWhenCapacityBlocked) {
+TEST_CASE("HeldWriteBacksTest.FlushesImmediatelyWhenCapacityBlocked") {
     HeldWriteBacks held{/*max_plans=*/100, /*max_blocks=*/100};
 
     // Prior finish store plus newly pinned publication in the blocked round.
@@ -209,13 +204,13 @@ TEST(HeldWriteBacksTest, FlushesImmediatelyWhenCapacityBlocked) {
                                                                         .has_extends = false,
                                                                         .capacity_blocked = true,
                                                                         .has_other_cache_work = false});
-    EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{1, 2}));
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.HeldBlocks(), 0u);
-    EXPECT_FALSE(held.HeldSincePlan().has_value());
+    CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{1, 2}));
+    CHECK(held.Empty());
+    CHECK(held.HeldBlocks() == 0u);
+    CHECK_FALSE(held.HeldSincePlan().has_value());
 }
 
-TEST(HeldWriteBacksTest, FlushesOnPlanTriggersAndZeroLimits) {
+TEST_CASE("HeldWriteBacksTest.FlushesOnPlanTriggersAndZeroLimits") {
     // No forward (idle / paused / frozen round).
     {
         HeldWriteBacks held{/*max_plans=*/100, /*max_blocks=*/100};
@@ -225,8 +220,8 @@ TEST(HeldWriteBacksTest, FlushesOnPlanTriggersAndZeroLimits) {
                                                                             .has_extends = false,
                                                                             .capacity_blocked = false,
                                                                             .has_other_cache_work = false});
-        EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{1}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{1}));
+        CHECK(held.Empty());
     }
 
     // Plan builds extends.
@@ -238,8 +233,8 @@ TEST(HeldWriteBacksTest, FlushesOnPlanTriggersAndZeroLimits) {
                                                                             .has_extends = true,
                                                                             .capacity_blocked = false,
                                                                             .has_other_cache_work = false});
-        EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{2}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{2}));
+        CHECK(held.Empty());
     }
 
     // Plan has other cache work (snapshot store, load-back, restore, or state commit).
@@ -251,8 +246,8 @@ TEST(HeldWriteBacksTest, FlushesOnPlanTriggersAndZeroLimits) {
                                                                             .has_extends = false,
                                                                             .capacity_blocked = false,
                                                                             .has_other_cache_work = true});
-        EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{3}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{3}));
+        CHECK(held.Empty());
     }
 
     // Zero limits never hold across plans, even on a pure decode-only plan at age 0.
@@ -260,12 +255,12 @@ TEST(HeldWriteBacksTest, FlushesOnPlanTriggersAndZeroLimits) {
         HeldWriteBacks held{/*max_plans=*/0, /*max_blocks=*/0};
         const auto flushed = held.FlushIfReady({}, MakePinnedStore(/*op_id=*/4, /*num_transfers=*/1),
                                                DecodeOnlyContext(/*plan_calls=*/1));
-        EXPECT_EQ(OpIdsOf(flushed), (std::vector<std::uint32_t>{4}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(flushed) == (std::vector<std::uint32_t>{4}));
+        CHECK(held.Empty());
     }
 }
 
-TEST(HeldWriteBacksTest, PreservesThreeStageDeterministicMergeOrder) {
+TEST_CASE("HeldWriteBacksTest.PreservesThreeStageDeterministicMergeOrder") {
     // Full 3-stage merge: prior held -> stream-ordered -> newly pinned in this plan.
     {
         HeldWriteBacks held{/*max_plans=*/100, /*max_blocks=*/100};
@@ -284,21 +279,21 @@ TEST(HeldWriteBacksTest, PreservesThreeStageDeterministicMergeOrder) {
 
         // Non-empty stream_ordered triggers emission on an otherwise decode-only plan.
         const auto emitted = held.FlushIfReady(std::move(stream_ordered), newly, DecodeOnlyContext(/*plan_calls=*/2));
-        EXPECT_EQ(OpIdsOf(emitted), (std::vector<std::uint32_t>{10, 11, 20, 21, 30}));
-        ASSERT_EQ(emitted.size(), 5u);
-        EXPECT_TRUE(emitted[0].source_pinned);
-        EXPECT_TRUE(emitted[1].source_pinned);
-        EXPECT_FALSE(emitted[2].source_pinned);
-        EXPECT_FALSE(emitted[3].source_pinned);
-        EXPECT_TRUE(emitted[4].source_pinned);
-        EXPECT_EQ(emitted[0].transfers, prior_0.transfers);
-        EXPECT_EQ(emitted[1].transfers, prior_1.transfers);
-        EXPECT_EQ(emitted[2].transfers, stream_0.transfers);
-        EXPECT_EQ(emitted[3].transfers, stream_1.transfers);
-        EXPECT_EQ(emitted[4].transfers, newly.transfers);
-        EXPECT_TRUE(held.Empty());
-        EXPECT_EQ(held.HeldBlocks(), 0u);
-        EXPECT_FALSE(held.HeldSincePlan().has_value());
+        CHECK(OpIdsOf(emitted) == (std::vector<std::uint32_t>{10, 11, 20, 21, 30}));
+        REQUIRE(emitted.size() == 5u);
+        CHECK(emitted[0].source_pinned);
+        CHECK(emitted[1].source_pinned);
+        CHECK_FALSE(emitted[2].source_pinned);
+        CHECK_FALSE(emitted[3].source_pinned);
+        CHECK(emitted[4].source_pinned);
+        CHECK(emitted[0].transfers == prior_0.transfers);
+        CHECK(emitted[1].transfers == prior_1.transfers);
+        CHECK(emitted[2].transfers == stream_0.transfers);
+        CHECK(emitted[3].transfers == stream_1.transfers);
+        CHECK(emitted[4].transfers == newly.transfers);
+        CHECK(held.Empty());
+        CHECK(held.HeldBlocks() == 0u);
+        CHECK_FALSE(held.HeldSincePlan().has_value());
     }
 
     // Prior held + stream-ordered with no newly pinned store in this plan.
@@ -309,8 +304,8 @@ TEST(HeldWriteBacksTest, PreservesThreeStageDeterministicMergeOrder) {
         stream_ordered.push_back(MakeStreamOrderedStore(/*op_id=*/20, /*num_transfers=*/1));
         const auto emitted =
             held.FlushIfReady(std::move(stream_ordered), std::nullopt, DecodeOnlyContext(/*plan_calls=*/2));
-        EXPECT_EQ(OpIdsOf(emitted), (std::vector<std::uint32_t>{10, 20}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(emitted) == (std::vector<std::uint32_t>{10, 20}));
+        CHECK(held.Empty());
     }
 
     // Stream-ordered + newly pinned with no prior held stores.
@@ -321,8 +316,8 @@ TEST(HeldWriteBacksTest, PreservesThreeStageDeterministicMergeOrder) {
         const auto emitted =
             held.FlushIfReady(std::move(stream_ordered), MakePinnedStore(/*op_id=*/30, /*num_transfers=*/1),
                               DecodeOnlyContext(/*plan_calls=*/2));
-        EXPECT_EQ(OpIdsOf(emitted), (std::vector<std::uint32_t>{20, 30}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(emitted) == (std::vector<std::uint32_t>{20, 30}));
+        CHECK(held.Empty());
     }
 
     // Prior held + newly pinned with no stream-ordered stores (extend triggers flush).
@@ -335,71 +330,69 @@ TEST(HeldWriteBacksTest, PreservesThreeStageDeterministicMergeOrder) {
                                                                             .has_extends = true,
                                                                             .capacity_blocked = false,
                                                                             .has_other_cache_work = false});
-        EXPECT_EQ(OpIdsOf(emitted), (std::vector<std::uint32_t>{10, 30}));
-        EXPECT_TRUE(held.Empty());
+        CHECK(OpIdsOf(emitted) == (std::vector<std::uint32_t>{10, 30}));
+        CHECK(held.Empty());
     }
 }
 
-TEST(HeldWriteBacksTest, ResetsAgeAndBlockCountersAfterFlush) {
+TEST_CASE("HeldWriteBacksTest.ResetsAgeAndBlockCountersAfterFlush") {
     HeldWriteBacks held{/*max_plans=*/3, /*max_blocks=*/5};
 
     // Cycle 1: block-limit flush at plan 11.
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/1, /*num_transfers=*/3), DecodeOnlyContext(/*plan_calls=*/10))
-            .empty());
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/1, /*num_transfers=*/3), DecodeOnlyContext(/*plan_calls=*/10))
+              .empty());
     const auto cycle_1 =
         held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/11));
-    EXPECT_EQ(OpIdsOf(cycle_1), (std::vector<std::uint32_t>{1, 2}));
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.Size(), 0u);
-    EXPECT_EQ(held.HeldBlocks(), 0u);
-    EXPECT_FALSE(held.HeldSincePlan().has_value());
+    CHECK(OpIdsOf(cycle_1) == (std::vector<std::uint32_t>{1, 2}));
+    CHECK(held.Empty());
+    CHECK(held.Size() == 0u);
+    CHECK(held.HeldBlocks() == 0u);
+    CHECK_FALSE(held.HeldSincePlan().has_value());
 
     // Cycle 2: 4 blocks at plan 12 must not inherit cycle 1's blocks (5) or age anchor (10).
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/3, /*num_transfers=*/4), DecodeOnlyContext(/*plan_calls=*/12))
-            .empty());
-    EXPECT_EQ(held.HeldBlocks(), 4u);
-    EXPECT_EQ(held.HeldSincePlan(), 12);
-    EXPECT_TRUE(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/13)).empty());
-    EXPECT_TRUE(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/14)).empty());
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/3, /*num_transfers=*/4), DecodeOnlyContext(/*plan_calls=*/12))
+              .empty());
+    CHECK(held.HeldBlocks() == 4u);
+    CHECK(held.HeldSincePlan() == 12);
+    CHECK(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/13)).empty());
+    CHECK(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/14)).empty());
 
     // Plan 15 hits age 15 - 12 == 3: flushes cycle 2 and resets again.
     const auto cycle_2 = held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/15));
-    EXPECT_EQ(OpIdsOf(cycle_2), (std::vector<std::uint32_t>{3}));
-    EXPECT_TRUE(held.Empty());
-    EXPECT_EQ(held.HeldBlocks(), 0u);
-    EXPECT_FALSE(held.HeldSincePlan().has_value());
+    CHECK(OpIdsOf(cycle_2) == (std::vector<std::uint32_t>{3}));
+    CHECK(held.Empty());
+    CHECK(held.HeldBlocks() == 0u);
+    CHECK_FALSE(held.HeldSincePlan().has_value());
 
     // Cycle 3: fresh block-limit accumulation works cleanly after an age-limit flush.
-    EXPECT_TRUE(
-        held.FlushIfReady({}, MakePinnedStore(/*op_id=*/4, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/20))
-            .empty());
+    CHECK(held.FlushIfReady({}, MakePinnedStore(/*op_id=*/4, /*num_transfers=*/2), DecodeOnlyContext(/*plan_calls=*/20))
+              .empty());
     const auto cycle_3 =
         held.FlushIfReady({}, MakePinnedStore(/*op_id=*/5, /*num_transfers=*/3), DecodeOnlyContext(/*plan_calls=*/21));
-    EXPECT_EQ(OpIdsOf(cycle_3), (std::vector<std::uint32_t>{4, 5}));
-    EXPECT_TRUE(held.Empty());
+    CHECK(OpIdsOf(cycle_3) == (std::vector<std::uint32_t>{4, 5}));
+    CHECK(held.Empty());
 }
 
-TEST(HeldWriteBacksTest, EnforcesPreconditionsOnLimitsAndInputs) {
-    EXPECT_THROW((HeldWriteBacks{/*max_plans=*/-1, /*max_blocks=*/0}), std::runtime_error);
-    EXPECT_THROW((HeldWriteBacks{/*max_plans=*/0, /*max_blocks=*/-1}), std::runtime_error);
-    EXPECT_THROW((HeldWriteBacks{/*max_plans=*/4, /*max_blocks=*/0}), std::runtime_error);
-    EXPECT_THROW((HeldWriteBacks{/*max_plans=*/0, /*max_blocks=*/4}), std::runtime_error);
+TEST_CASE("HeldWriteBacksTest.EnforcesPreconditionsOnLimitsAndInputs") {
+    CHECK_THROWS_AS((HeldWriteBacks{/*max_plans=*/-1, /*max_blocks=*/0}), std::runtime_error);
+    CHECK_THROWS_AS((HeldWriteBacks{/*max_plans=*/0, /*max_blocks=*/-1}), std::runtime_error);
+    CHECK_THROWS_AS((HeldWriteBacks{/*max_plans=*/4, /*max_blocks=*/0}), std::runtime_error);
+    CHECK_THROWS_AS((HeldWriteBacks{/*max_plans=*/0, /*max_blocks=*/4}), std::runtime_error);
 
     HeldWriteBacks held{/*max_plans=*/4, /*max_blocks=*/16};
-    EXPECT_THROW(held.Hold(MakeStreamOrderedStore(/*op_id=*/1, /*num_transfers=*/1), /*plan_calls=*/1),
-                 std::runtime_error);
-    EXPECT_THROW(held.Hold(MakePinnedStore(/*op_id=*/1, /*num_transfers=*/1), /*plan_calls=*/-1), std::runtime_error);
-    EXPECT_THROW(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/-1)), std::runtime_error);
-    EXPECT_THROW(held.FlushIfReady({}, MakeStreamOrderedStore(/*op_id=*/1, /*num_transfers=*/1),
-                                   DecodeOnlyContext(/*plan_calls=*/1)),
-                 std::runtime_error);
+    CHECK_THROWS_AS(held.Hold(MakeStreamOrderedStore(/*op_id=*/1, /*num_transfers=*/1), /*plan_calls=*/1),
+                    std::runtime_error);
+    CHECK_THROWS_AS(held.Hold(MakePinnedStore(/*op_id=*/1, /*num_transfers=*/1), /*plan_calls=*/-1),
+                    std::runtime_error);
+    CHECK_THROWS_AS(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/-1)), std::runtime_error);
+    CHECK_THROWS_AS(held.FlushIfReady({}, MakeStreamOrderedStore(/*op_id=*/1, /*num_transfers=*/1),
+                                      DecodeOnlyContext(/*plan_calls=*/1)),
+                    std::runtime_error);
 
     held.Hold(MakePinnedStore(/*op_id=*/1, /*num_transfers=*/1), /*plan_calls=*/5);
-    EXPECT_THROW(held.Hold(MakePinnedStore(/*op_id=*/2, /*num_transfers=*/1), /*plan_calls=*/4), std::runtime_error);
-    EXPECT_THROW(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/4)), std::runtime_error);
-    EXPECT_THROW(
+    CHECK_THROWS_AS(held.Hold(MakePinnedStore(/*op_id=*/2, /*num_transfers=*/1), /*plan_calls=*/4), std::runtime_error);
+    CHECK_THROWS_AS(held.FlushIfReady({}, std::nullopt, DecodeOnlyContext(/*plan_calls=*/4)), std::runtime_error);
+    CHECK_THROWS_AS(
         held.FlushIfReady({}, MakePinnedStore(/*op_id=*/2, /*num_transfers=*/1), DecodeOnlyContext(/*plan_calls=*/4)),
         std::runtime_error);
 }

@@ -31,7 +31,8 @@
 // is a replayable sliding group (bounded replay): it is never matched, and
 // the scheduler re-feeds its window before every hit instead.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -103,7 +104,7 @@ std::int32_t GroupPrefixBlocks(const CacheCoordinator& coordinator, const BlockP
     return static_cast<std::int32_t>(probe.hits.size());
 }
 
-TEST(JointMatchInvariantsTest, HitImpliesWarmUnderRandomCacheEvictSequences) {
+TEST_CASE("JointMatchInvariantsTest.HitImpliesWarmUnderRandomCacheEvictSequences") {
     constexpr std::int32_t kBlocks = 12;
     constexpr std::int32_t kBlockTokens = 4;
     // full target group + a sliding "draft" group (window 8 -> lookback 2
@@ -167,16 +168,18 @@ TEST(JointMatchInvariantsTest, HitImpliesWarmUnderRandomCacheEvictSequences) {
             // (its KV is recoverable at every exposed boundary).
             for (std::uint32_t group = 0; group < static_cast<std::uint32_t>(specs.size()); ++group) {
                 const std::int32_t own = GroupPrefixBlocks(coordinator, pool, hashes, group, common_blocks);
-                EXPECT_GE(own, common_blocks)
-                    << "round " << round << ": group " << group << " cannot recover the converged boundary (" << own
-                    << " < " << common_blocks << ")";
+                {
+                    INFO("round " << round << ": group " << group << " cannot recover the converged boundary (" << own
+                                  << " < " << common_blocks << ")");
+                    CHECK(own >= common_blocks);
+                }
             }
 
             // Progress sanity: the convergence must not undershoot the
             // trivially-supported joint prefix (min of per-group depths at
             // full bound) by construction of the sweep. (A strict equality
             // is not required — window groups can legally re-shrink.)
-            EXPECT_LE(common_blocks, kBlocks);
+            CHECK(common_blocks <= kBlocks);
         }
     }
 }
@@ -185,7 +188,7 @@ TEST(JointMatchInvariantsTest, HitImpliesWarmUnderRandomCacheEvictSequences) {
 // left out of the joint convergence and re-warmed by the bounded replay the
 // scheduler issues before every hit, so the closed group alone decides the
 // boundary whatever the replayable group has cached (nothing, by contract).
-TEST(JointMatchInvariantsTest, ReplayableGroupIsNotPartOfTheJointInvariant) {
+TEST_CASE("JointMatchInvariantsTest.ReplayableGroupIsNotPartOfTheJointInvariant") {
     constexpr std::int32_t kBlocks = 12;
     constexpr std::int32_t kBlockTokens = 4;
     const std::vector<CacheGroupSpec> specs = {
@@ -221,11 +224,23 @@ TEST(JointMatchInvariantsTest, ReplayableGroupIsNotPartOfTheJointInvariant) {
         }
 
         const auto match = MatchPrefixForTest(coordinator, hashes).device;
-        EXPECT_EQ(match.num_common_tokens, full_depth * kBlockTokens) << "round " << round;
-        EXPECT_EQ(match.per_group[0].NumHitBlocks(), full_depth) << "round " << round;
-        EXPECT_TRUE(match.per_group[1].blocks.empty()) << "round " << round;
+        {
+            INFO("round " << round);
+            CHECK(match.num_common_tokens == full_depth * kBlockTokens);
+        }
+        {
+            INFO("round " << round);
+            CHECK(match.per_group[0].NumHitBlocks() == full_depth);
+        }
+        {
+            INFO("round " << round);
+            CHECK(match.per_group[1].blocks.empty());
+        }
         // The closed group still honours hit => warm on its own.
-        EXPECT_EQ(GroupPrefixBlocks(coordinator, pool, hashes, 0, full_depth), full_depth) << "round " << round;
+        {
+            INFO("round " << round);
+            CHECK(GroupPrefixBlocks(coordinator, pool, hashes, 0, full_depth) == full_depth);
+        }
     }
 }
 
@@ -247,11 +262,12 @@ TEST(JointMatchInvariantsTest, ReplayableGroupIsNotPartOfTheJointInvariant) {
 // Device prefix for no Device-resident key at all. The parameter deals the Full
 // group's pages over that many KV-parallel shards: every load lands in its Host
 // block's bucket.
-class HostSuffixHitInvariantsTest : public ::testing::TestWithParam<std::int32_t> {};
+class HostSuffixHitInvariantsTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::int32_t> {};
 
-INSTANTIATE_TEST_SUITE_P(KvShards, HostSuffixHitInvariantsTest, ::testing::Values(1, 2, 4));
+const auto kHostSuffixHitInvariantsTestCases =
+    scheduler_test::NumberedCases<HostSuffixHitInvariantsTest::ParamType>(std::array{1, 2, 4});
 
-TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDeviceKv) {
+PARAMETERIZED_TEST_CASE(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDeviceKv, "KvShards") {
     constexpr auto kDevice = static_cast<std::size_t>(CacheTier::kDevice);
     constexpr auto kHost = static_cast<std::size_t>(CacheTier::kHost);
     constexpr std::int32_t kP = 4;
@@ -406,34 +422,55 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
 
             PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
             const std::int32_t hit = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
-            EXPECT_EQ(probe.device_only_hit_tokens, device_hit) << "l3=" << l3 << " round " << round;
-            EXPECT_EQ(hit, best) << "l3=" << l3 << " round " << round << ": D=" << device_hit << " L=" << device_kv
-                                 << " C=" << host_kv << " tails@" << tail_boundary[0] << "," << tail_boundary[1]
-                                 << " hinted=" << hinted[0] << hinted[1];
-            EXPECT_GE(hit, device_hit);
+            {
+                INFO("l3=" << l3 << " round " << round);
+                CHECK(probe.device_only_hit_tokens == device_hit);
+            }
+            {
+                INFO("l3=" << l3 << " round " << round << ": D=" << device_hit << " L=" << device_kv << " C=" << host_kv
+                           << " tails@" << tail_boundary[0] << "," << tail_boundary[1] << " hinted=" << hinted[0]
+                           << hinted[1]);
+                CHECK(hit == best);
+            }
+            CHECK(hit >= device_hit);
             const std::int32_t hit_pages = (hit - hit % kP) / kP;
             if (best > device_hit) {
-                EXPECT_EQ(probe.device.full_page_tokens, std::min(device_kv, hit_pages * kP)) << "round " << round;
+                {
+                    INFO("round " << round);
+                    CHECK(probe.device.full_page_tokens == std::min(device_kv, hit_pages * kP));
+                }
             }
             std::vector<BlockTable> tables(4);
             const std::optional<AdmissionResult> result =
                 AdmitForTest(coordinator, tables, PrefixProbe{probe}, GroupDemand{.extent = DenseGrowth{1}});
-            ASSERT_TRUE(result) << "l3=" << l3 << " round " << round;
+            {
+                INFO("l3=" << l3 << " round " << round);
+                REQUIRE(result);
+            }
             for (std::int32_t page = 0; page < hit_pages; ++page) {
-                EXPECT_TRUE(tables[0].Blocks()[static_cast<std::size_t>(page)]) << "round " << round;
+                {
+                    INFO("round " << round);
+                    CHECK(tables[0].Blocks()[static_cast<std::size_t>(page)]);
+                }
             }
             std::size_t checkpoint_loads = 0;
             for (const BlockTransfer& load : result->load_pairs) {
                 const GroupAllocator& allocator = coordinator.Allocator(static_cast<std::int32_t>(load.group_id));
-                EXPECT_EQ(allocator.BucketOf(load.source->Location()), allocator.BucketOf(load.destination->Location()))
-                    << "round " << round;
+                {
+                    INFO("round " << round);
+                    CHECK(allocator.BucketOf(load.source->Location()) ==
+                          allocator.BucketOf(load.destination->Location()));
+                }
                 if (load.group_id != 0) {
                     ++checkpoint_loads;
                     continue;
                 }
                 const auto slot = std::ranges::find(tables[0].Blocks(), load.destination) - tables[0].Blocks().begin();
                 if (slot < hit_pages) {
-                    EXPECT_GE(slot * kP, device_kv) << "round " << round << ": a Device KV page was loaded";
+                    {
+                        INFO("round " << round << ": a Device KV page was loaded");
+                        CHECK(slot * kP >= device_kv);
+                    }
                 }
             }
             std::size_t missing_on_device = 0;
@@ -444,7 +481,10 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
                 missing_on_device = static_cast<std::size_t>(
                     std::ranges::count(std::span<const bool>(present[kDevice][row]).subspan(1), false));
             }
-            EXPECT_EQ(checkpoint_loads, missing_on_device) << "round " << round;
+            {
+                INFO("round " << round);
+                CHECK(checkpoint_loads == missing_on_device);
+            }
 
             if (!l3) {
                 continue;
@@ -453,10 +493,19 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
                 if (!coordinator.GroupPrefixIndex(static_cast<std::int32_t>(key.group_id)).Contains(device, key)) {
                     continue;
                 }
-                EXPECT_FALSE(gapless_device) << "round " << round << ": a gapless Device prefix is asked for";
-                EXPECT_FALSE(coordinator.GroupIsState(key.group_id)) << "round " << round;
+                {
+                    INFO("round " << round << ": a gapless Device prefix is asked for");
+                    CHECK_FALSE(gapless_device);
+                }
+                {
+                    INFO("round " << round);
+                    CHECK_FALSE(coordinator.GroupIsState(key.group_id));
+                }
                 const auto page = std::ranges::find(hashes, key.content_hash.ToString()) - hashes.begin();
-                EXPECT_FALSE(page < device_pages) << "round " << round << ": a page below L is asked for";
+                {
+                    INFO("round " << round << ": a page below L is asked for");
+                    CHECK_FALSE(page < device_pages);
+                }
             }
         }
     }
@@ -472,11 +521,13 @@ TEST_P(HostSuffixHitInvariantsTest, HitsAreRestorableMaximalAndNeverReloadDevice
 // checkpoint boundary under it. K3 shape (P = 4; a Full group, one block per
 // page, four per parent, dealt over the parameter's KV-parallel shards; three
 // State groups) in a Device pool of 24 parents.
-class SegmentEvictionInvariantsTest : public ::testing::TestWithParam<std::int32_t> {};
+class SegmentEvictionInvariantsTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::int32_t> {};
 
-INSTANTIATE_TEST_SUITE_P(KvShards, SegmentEvictionInvariantsTest, ::testing::Values(1, 2, 4));
+const auto kSegmentEvictionInvariantsTestCases =
+    scheduler_test::NumberedCases<SegmentEvictionInvariantsTest::ParamType>(std::array{1, 2, 4});
 
-TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderSegmentEviction) {
+PARAMETERIZED_TEST_CASE(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderSegmentEviction,
+                        "KvShards") {
     constexpr std::int32_t kP = 4;
     const std::vector<CacheGroupSpec> specs = {
         {.attn_kind = AttnKind::kFull,
@@ -488,7 +539,7 @@ TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderS
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
     };
     for (const bool collect : {false, true}) {
-        SCOPED_TRACE(collect);
+        INFO(collect);
         BlockPool device(24, {4, 1, 1, 1});
         BlockPool host(1, {4, 1, 1, 1});
         CacheCoordinator coordinator =
@@ -597,10 +648,12 @@ TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderS
             // several checkpoint boundaries share leave too.
             if (flood(rng)) {
                 std::vector<BlockTable> flood_tables(4);
-                EXPECT_TRUE(AdmitForTest(coordinator, flood_tables, coordinator.Prober().ProbePrefix({}),
-                                         GroupDemand{.extent = DenseGrowth{96 * kP}}, RequestProgress{},
-                                         StateStep{.kind = StateStep::Kind::kKeep}))
-                    << "round " << round;
+                {
+                    INFO("round " << round);
+                    CHECK(AdmitForTest(coordinator, flood_tables, coordinator.Prober().ProbePrefix({}),
+                                       GroupDemand{.extent = DenseGrowth{96 * kP}}, RequestProgress{},
+                                       StateStep{.kind = StateStep::Kind::kKeep}));
+                }
                 coordinator.Free(flood_tables);
                 ++floods;
             }
@@ -617,7 +670,9 @@ TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderS
                 coordinator.CollectDeadEntries();
             }
             const std::vector<std::string> mismatches = CacheCoordinatorTestAccess::BoundaryTreeMismatches(coordinator);
-            ASSERT_TRUE(mismatches.empty()) << "round " << round << ": " << mismatches.front();
+            if (!mismatches.empty()) {
+                FAIL("round " << round << ": " << mismatches.front());
+            }
             peak_checkpoints = std::max(peak_checkpoints, coordinator.Checkpoints().Size());
             const auto on_device = [&](const std::string& hash) {
                 return coordinator.GroupPrefixIndex(0).Contains(device, KeyFor(hash, 0));
@@ -629,35 +684,41 @@ TEST_P(SegmentEvictionInvariantsTest, DeviceCoverageStaysClosedFromTheRootUnderS
                         continue;
                     }
                     if (page > 0) {
-                        EXPECT_TRUE(on_device(published.hashes[page - 1]))
-                            << "round " << round << ": page " << page << " outlives its parent";
+                        {
+                            INFO("round " << round << ": page " << page << " outlives its parent");
+                            CHECK(on_device(published.hashes[page - 1]));
+                        }
                     }
                     if (collect) {
-                        EXPECT_GT(tree.Find(ContentHash{published.hashes[page]})->checkpoint_boundaries_in_subtree[0],
-                                  0)
-                            << "round " << round << ": page " << page << " is dead";
+                        {
+                            INFO("round " << round << ": page " << page << " is dead");
+                            CHECK(tree.Find(ContentHash{published.hashes[page]})->checkpoint_boundaries_in_subtree[0] >
+                                  0);
+                        }
                     }
                 }
                 if (published.tail && on_device(published.tail->hash.ToString())) {
-                    EXPECT_TRUE(on_device(published.hashes.back()))
-                        << "round " << round << ": a tail outlives its prior";
+                    {
+                        INFO("round " << round << ": a tail outlives its prior");
+                        CHECK(on_device(published.hashes.back()));
+                    }
                 }
             }
         }
         // The run resumed on hits, published chunk ends, admitted floods, and
         // evicted under pressure, middle pages with their suffix too; the
         // CheckpointTree tracked the published checkpoints.
-        EXPECT_GT(hits, 0);
-        EXPECT_GT(chunked, 0);
-        EXPECT_GT(floods, 0);
-        EXPECT_GT(peak_checkpoints, 0u);
+        CHECK(hits > 0);
+        CHECK(chunked > 0);
+        CHECK(floods > 0);
+        CHECK(peak_checkpoints > 0u);
         const CacheEvictor::DeviceEvictionStats& evictions = coordinator.DeviceEvictions();
-        EXPECT_GT(evictions.admission.blocks, 0u);
-        EXPECT_GT(evictions.stranded_suffix.blocks, 0u);
+        CHECK(evictions.admission.blocks > 0u);
+        CHECK(evictions.stranded_suffix.blocks > 0u);
     }
 }
 
-TEST(JointMatchInvariantsTest, DraftOnlyGroupJoinsConvergenceAsOrdinaryGroup) {
+TEST_CASE("JointMatchInvariantsTest.DraftOnlyGroupJoinsConvergenceAsOrdinaryGroup") {
     // Three groups: full target, target state-like full group with packing 2,
     // and a draft sliding group. The converged boundary must be supported by
     // all three — no group is special.
@@ -696,13 +757,13 @@ TEST(JointMatchInvariantsTest, DraftOnlyGroupJoinsConvergenceAsOrdinaryGroup) {
 
     const auto match = MatchPrefixForTest(coordinator, hashes).device;
     const std::int32_t common_blocks = match.num_common_tokens / kBlockTokens;
-    EXPECT_EQ(common_blocks, 5);
+    CHECK(common_blocks == 5);
     for (std::uint32_t group = 0; group < 3; ++group) {
-        EXPECT_GE(GroupPrefixBlocks(coordinator, pool, hashes, group, common_blocks), common_blocks);
+        CHECK(GroupPrefixBlocks(coordinator, pool, hashes, group, common_blocks) >= common_blocks);
     }
 }
 
-TEST(JointMatchInvariantsTest, RejectedCheckpointsDoNotKeepHitsAtTheOlderBoundary) {
+TEST_CASE("JointMatchInvariantsTest.RejectedCheckpointsDoNotKeepHitsAtTheOlderBoundary") {
     const std::vector<CacheGroupSpec> specs = {
         {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1},
@@ -724,21 +785,21 @@ TEST(JointMatchInvariantsTest, RejectedCheckpointsDoNotKeepHitsAtTheOlderBoundar
     CacheBlockFor(coordinator, device, hashes[1], 2);
     const PromptPrefix prompt{.prefix_hashes = hashes, .max_tokens = 12};
     const auto older = coordinator.Prober().ProbePromptPrefix(prompt);
-    EXPECT_EQ(older.device.num_common_tokens, 4);
-    EXPECT_EQ(older.device.kv_tokens, 12);
+    CHECK(older.device.num_common_tokens == 4);
+    CHECK(older.device.kv_tokens == 12);
     for (const auto& group : older.device.per_group) {
-        EXPECT_EQ(group.hits, (std::vector<std::uint8_t>{1}));
+        CHECK(group.hits == (std::vector<std::uint8_t>{1}));
     }
 
     CacheBlockFor(coordinator, device, hashes[2], 2);
     const auto newer = coordinator.Prober().ProbePromptPrefix(prompt);
-    EXPECT_EQ(newer.device.num_common_tokens, 12);
+    CHECK(newer.device.num_common_tokens == 12);
     for (std::size_t group : {1u, 2u}) {
-        EXPECT_EQ(newer.device.per_group[group].hits, (std::vector<std::uint8_t>{0, 0, 1}));
+        CHECK(newer.device.per_group[group].hits == (std::vector<std::uint8_t>{0, 0, 1}));
     }
 }
 
-TEST(JointMatchInvariantsTest, AvailabilitySeparatesStateMissingFromFullKvMissing) {
+TEST_CASE("JointMatchInvariantsTest.AvailabilitySeparatesStateMissingFromFullKvMissing") {
     const std::vector<CacheGroupSpec> specs = {
         {.attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
         {.attn_kind = AttnKind::kState, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
@@ -759,22 +820,22 @@ TEST(JointMatchInvariantsTest, AvailabilitySeparatesStateMissingFromFullKvMissin
     const PromptPrefix prompt{.prefix_hashes = hashes, .max_tokens = 12};
     const auto before = coordinator.Prober().ProbePromptPrefix(prompt);
     const auto rows = coordinator.Prober().InspectPrefixAvailability(prompt);
-    ASSERT_EQ(rows.size(), 3u);
-    EXPECT_EQ(rows[0].tokens, 12);
-    EXPECT_EQ(rows[0].union_missing, 1u);  // Both states exist, the Full KV has a hole.
-    EXPECT_EQ(rows[1].tokens, 8);
-    EXPECT_EQ(rows[1].union_missing, 4u);  // Full KV spans the tiers; only state2 is missing.
-    EXPECT_EQ(rows[2].tokens, 4);
-    EXPECT_EQ(rows[2].union_missing, 2u);  // state1 and state2 have no common boundary.
-    EXPECT_EQ(rows[1].device_missing, 5u);
-    EXPECT_EQ(rows[1].host_missing, 7u);
+    REQUIRE(rows.size() == 3u);
+    CHECK(rows[0].tokens == 12);
+    CHECK(rows[0].union_missing == 1u);  // Both states exist, the Full KV has a hole.
+    CHECK(rows[1].tokens == 8);
+    CHECK(rows[1].union_missing == 4u);  // Full KV spans the tiers; only state2 is missing.
+    CHECK(rows[2].tokens == 4);
+    CHECK(rows[2].union_missing == 2u);  // state1 and state2 have no common boundary.
+    CHECK(rows[1].device_missing == 5u);
+    CHECK(rows[1].host_missing == 7u);
     const auto after = coordinator.Prober().ProbePromptPrefix(prompt);
-    EXPECT_EQ(before.host.num_common_tokens, after.host.num_common_tokens);
-    EXPECT_EQ(before.device.num_common_tokens, after.device.num_common_tokens);
-    EXPECT_EQ(after.host.num_common_tokens, 0);
+    CHECK(before.host.num_common_tokens == after.host.num_common_tokens);
+    CHECK(before.device.num_common_tokens == after.device.num_common_tokens);
+    CHECK(after.host.num_common_tokens == 0);
 }
 
-TEST(JointMatchInvariantsTest, AvailabilityChecksSlidingLookbackAndSkipsReplayableGroups) {
+TEST_CASE("JointMatchInvariantsTest.AvailabilityChecksSlidingLookbackAndSkipsReplayableGroups") {
     const std::vector<CacheGroupSpec> specs = {
         {.attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
         {.attn_kind = AttnKind::kSlidingWindow,
@@ -799,14 +860,14 @@ TEST(JointMatchInvariantsTest, AvailabilityChecksSlidingLookbackAndSkipsReplayab
     CacheBlockFor(coordinator, device, hashes[0], 1);
     CacheBlockFor(coordinator, device, hashes[2], 1);
     const auto rows = coordinator.Prober().InspectPrefixAvailability({.prefix_hashes = hashes, .max_tokens = 12});
-    ASSERT_EQ(rows.size(), 3u);
-    EXPECT_EQ(rows[0].union_missing, 2u);  // Last window block alone is insufficient.
-    EXPECT_EQ(rows[1].union_missing, 2u);
-    EXPECT_EQ(rows[2].union_missing, 0u);
-    EXPECT_EQ(rows[2].host_missing, 3u);  // No Host pool; replayable group is still excluded.
+    REQUIRE(rows.size() == 3u);
+    CHECK(rows[0].union_missing == 2u);  // Last window block alone is insufficient.
+    CHECK(rows[1].union_missing == 2u);
+    CHECK(rows[2].union_missing == 0u);
+    CHECK(rows[2].host_missing == 3u);  // No Host pool; replayable group is still excluded.
 }
 
-TEST(JointMatchInvariantsTest, AvailabilityIncludesUnalignedTailAndStateOnAnotherTier) {
+TEST_CASE("JointMatchInvariantsTest.AvailabilityIncludesUnalignedTailAndStateOnAnotherTier") {
     const std::vector<CacheGroupSpec> specs = {
         {.attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
         {.attn_kind = AttnKind::kState, .sliding_window = 0, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
@@ -827,19 +888,19 @@ TEST(JointMatchInvariantsTest, AvailabilityIncludesUnalignedTailAndStateOnAnothe
                               .max_tokens = 6,
                               .tail = TailPublication{.tail_tokens = 2, .hash = ContentHash{tail_hash}}};
     auto rows = coordinator.Prober().InspectPrefixAvailability(prompt);
-    ASSERT_EQ(rows.size(), 2u);
-    EXPECT_EQ(rows[0].tokens, 6);
-    EXPECT_EQ(rows[0].union_missing, 2u);
-    EXPECT_EQ(rows[1].tokens, 4);
-    EXPECT_EQ(rows[1].union_missing, 0u);
+    REQUIRE(rows.size() == 2u);
+    CHECK(rows[0].tokens == 6);
+    CHECK(rows[0].union_missing == 2u);
+    CHECK(rows[1].tokens == 4);
+    CHECK(rows[1].union_missing == 0u);
     CacheBlockFor(coordinator, host, tail_hash, 1);
     rows = coordinator.Prober().InspectPrefixAvailability(prompt);
-    EXPECT_EQ(rows[0].union_missing, 0u);
-    EXPECT_EQ(rows[0].device_missing, 3u);
-    EXPECT_EQ(rows[0].host_missing, 1u);
+    CHECK(rows[0].union_missing == 0u);
+    CHECK(rows[0].device_missing == 3u);
+    CHECK(rows[0].host_missing == 1u);
 }
 
-TEST(JointMatchInvariantsTest, NodeEntriesTrackPartialCheckpointsOnEachTier) {
+TEST_CASE("JointMatchInvariantsTest.NodeEntriesTrackPartialCheckpointsOnEachTier") {
     BlockPool device(16, {1, 1, 1});
     BlockPool host(16, {1, 1, 1});
     const std::array specs{
@@ -863,26 +924,26 @@ TEST(JointMatchInvariantsTest, NodeEntriesTrackPartialCheckpointsOnEachTier) {
     auto host_kv = host.AcquireBlock(0);
     coordinator.CacheDeviceBlock(device_kv, KeyFor("page", 0), 0, CacheBoundaryKind::kChunk, 1);
     coordinator.Host().CacheHostBlock(host_kv, KeyFor("page", 0), std::nullopt);
-    EXPECT_EQ(groups(device), (std::vector<std::uint32_t>{0}));
-    EXPECT_EQ(groups(host), (std::vector<std::uint32_t>{0}));
+    CHECK(groups(device) == (std::vector<std::uint32_t>{0}));
+    CHECK(groups(host) == (std::vector<std::uint32_t>{0}));
 
     // A single State group is still a checkpoint mark, independently per tier.
     auto host_state = host.AcquireBlock(2);
     coordinator.Host().CacheHostBlock(host_state, KeyFor("page", 2), std::nullopt);
-    EXPECT_EQ(groups(host), (std::vector<std::uint32_t>{2, 0}));
-    EXPECT_TRUE(entries(host).front().in_use);
+    CHECK(groups(host) == (std::vector<std::uint32_t>{2, 0}));
+    CHECK(entries(host).front().in_use);
     host_state.reset();
-    EXPECT_FALSE(entries(host).front().in_use);
-    EXPECT_EQ(groups(device), (std::vector<std::uint32_t>{0}));
+    CHECK_FALSE(entries(host).front().in_use);
+    CHECK(groups(device) == (std::vector<std::uint32_t>{0}));
     auto device_state = device.AcquireBlock(1);
     coordinator.CacheDeviceBlock(device_state, KeyFor("page", 1), 0, CacheBoundaryKind::kEndpoint, 2);
-    EXPECT_EQ(groups(device), (std::vector<std::uint32_t>{1, 0}));
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyFor("page", 2)));
-    EXPECT_EQ(groups(host), (std::vector<std::uint32_t>{0}));
-    EXPECT_EQ(groups(device), (std::vector<std::uint32_t>{1, 0}));
+    CHECK(groups(device) == (std::vector<std::uint32_t>{1, 0}));
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyFor("page", 2)));
+    CHECK(groups(host) == (std::vector<std::uint32_t>{0}));
+    CHECK(groups(device) == (std::vector<std::uint32_t>{1, 0}));
 }
 
-TEST(JointMatchInvariantsTest, HostSuffixWithMissingSlidingWindowAndLoweredSplit) {
+TEST_CASE("JointMatchInvariantsTest.HostSuffixWithMissingSlidingWindowAndLoweredSplit") {
     // 2 closed full-history groups (one with 2 blocks/page), 1 sliding-window
     // group (window=2 pages, sink=1 page), and 1 State group.
     const std::vector<CacheGroupSpec> specs = {
@@ -903,7 +964,7 @@ TEST(JointMatchInvariantsTest, HostSuffixWithMissingSlidingWindowAndLoweredSplit
     const auto cache_block_offset = [&](BlockPool& pool, const std::string& hash, std::uint32_t group_id,
                                         std::int32_t page_offset) {
         CacheBlockRef block_ref = pool.AcquireBlock(group_id);
-        ASSERT_TRUE(static_cast<bool>(block_ref));
+        REQUIRE(static_cast<bool>(block_ref));
         CacheKey key = KeyFor(hash, group_id);
         key.page_offset = page_offset;
         coordinator.GroupPrefixIndex(static_cast<std::int32_t>(group_id))
@@ -941,20 +1002,20 @@ TEST(JointMatchInvariantsTest, HostSuffixWithMissingSlidingWindowAndLoweredSplit
 
     const PromptPrefix prompt{.prefix_hashes = hashes, .max_tokens = num_pages * 4};
     const PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
-    EXPECT_EQ(probe.device.num_common_tokens, 20);
-    EXPECT_EQ(probe.device.full_page_tokens, 20);
-    EXPECT_EQ(probe.host.num_common_tokens, 28);
-    EXPECT_EQ(probe.host.full_page_tokens, 28);
-    EXPECT_EQ(probe.device.per_group[0].hits.size(), 5u);
-    EXPECT_EQ(probe.host.per_group[0].hits.size(), 2u);
-    EXPECT_EQ(probe.device.per_group[1].hits.size(), 10u);
-    EXPECT_EQ(probe.host.per_group[1].hits.size(), 4u);
+    CHECK(probe.device.num_common_tokens == 20);
+    CHECK(probe.device.full_page_tokens == 20);
+    CHECK(probe.host.num_common_tokens == 28);
+    CHECK(probe.host.full_page_tokens == 28);
+    CHECK(probe.device.per_group[0].hits.size() == 5u);
+    CHECK(probe.host.per_group[0].hits.size() == 2u);
+    CHECK(probe.device.per_group[1].hits.size() == 10u);
+    CHECK(probe.host.per_group[1].hits.size() == 4u);
 
     // Now also put State at page 6 (boundary 24) and remove SWA page 6 from Host,
     // while keeping SWA {3, 4} on Host and lacking Device SWA page 4.
     // At boundary 24 (page 6), SWA needs {4, 5}: Device lacks 4 -> split drops to 16 (page 4),
     // which requires Host closed group 1 at page 4 (missing sub-block 1) -> must reject boundary 24!
-    ASSERT_TRUE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyFor(hashes[6], 2)));
+    REQUIRE(CacheCoordinatorTestAccess::EvictHostCachedBlock(coordinator, KeyFor(hashes[6], 2)));
     cache_block_offset(host, hashes[3], 2, 0);
     cache_block_offset(host, hashes[5], 3, 0);  // State at boundary 24
     cache_block_offset(host, hashes[4], 3, 0);  // State at boundary 20
@@ -966,11 +1027,11 @@ TEST(JointMatchInvariantsTest, HostSuffixWithMissingSlidingWindowAndLoweredSplit
     cache_block_offset(host, hashes[3], 3, 0);  // State at boundary 16 on Host -> split=16, host=16!
 
     const PrefixProbe after_evict = coordinator.Prober().ProbePromptPrefix(prompt);
-    EXPECT_EQ(after_evict.device.num_common_tokens, 16);
-    EXPECT_EQ(after_evict.host.num_common_tokens, 16);
+    CHECK(after_evict.device.num_common_tokens == 16);
+    CHECK(after_evict.host.num_common_tokens == 16);
 }
 
-TEST(JointMatchInvariantsTest, HostSuffixLongMissingSwaPrefixStaysLinear) {
+TEST_CASE("JointMatchInvariantsTest.HostSuffixLongMissingSwaPrefixStaysLinear") {
     // Mirrors the 144K LongCat Lite + DFlash topology: 4 full-history closed
     // groups + 1 sliding-window group + 1 State group across 1,125 pages.
     // When SWA is absent above an early boundary, ProbeHostSuffix walks ~1,115
@@ -1015,8 +1076,8 @@ TEST(JointMatchInvariantsTest, HostSuffixLongMissingSwaPrefixStaysLinear) {
 
     const PromptPrefix prompt{.prefix_hashes = hashes, .max_tokens = kTotalPages * kPage};
     const PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(prompt);
-    EXPECT_EQ(probe.device.num_common_tokens, (kRecoverPage - 4) * kPage);
-    EXPECT_EQ(probe.host.num_common_tokens, kRecoverPage * kPage);
+    CHECK(probe.device.num_common_tokens == (kRecoverPage - 4) * kPage);
+    CHECK(probe.host.num_common_tokens == kRecoverPage * kPage);
 }
 
 }  // namespace
