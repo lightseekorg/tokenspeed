@@ -62,6 +62,7 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/lone_request_recovery.cpp
     csrc/scheduler/request.cpp
     csrc/scheduler/types.cpp
+    csrc/scheduler/peer_target_leases.cpp
     csrc/scheduler/prefill_decode_pacer.cpp
     csrc/scheduler/prefill_policy.cpp
     csrc/scheduler/prefill_scheduling.cpp
@@ -197,6 +198,7 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
         tests/cpp/test_checkpoint_demotion.cpp
         tests/cpp/test_peer_exports.cpp
         tests/cpp/test_peer_scheduler.cpp
+        tests/cpp/test_peer_target_leases.cpp
         tests/cpp/test_storage_query.cpp
         tests/cpp/test_cleaning_ticket_builder.cpp
         tests/cpp/test_disk_tier.cpp

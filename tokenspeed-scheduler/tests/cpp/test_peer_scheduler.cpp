@@ -489,6 +489,36 @@ TEST_CASE("VersionedPeerLanding.MatchingRetirementReturnsFrozenPagesToTheHostPoo
     }
 }
 
+TEST(VersionedPeerLanding, TargetRetirementBeforeFetchDoneCompletesLandingWithoutFreezing) {
+    auto cfg = PeerConfigFor("reader");
+    cfg.peer_config->versioned_shards = true;
+    Scheduler reader{WithNoStoreHold(cfg)};
+    const auto available = reader.HostPoolFreeBlocks();
+    reader.SubmitRequests(
+        {RequestSpec{.request_id = "r", .peer_holder = "holder", .tokens = MakeAlignedTokens(8, kP)}});
+    Plan(reader);
+    const auto lookups = reader.TakePeerLookups();
+    ASSERT_EQ(lookups.size(), 1u);
+    const auto lease = lookups.front().lease;
+    Send(reader, cache::PeerLookupAnswered{.lease = lease, .num_tokens = 4 * kP});
+    ASSERT_EQ(Plan(reader).peer_fetches.size(), 1u);
+    ASSERT_EQ(reader.GetPeerStats().landing_requests, 1u);
+
+    // Out-of-order retirement before PeerFetchDone must not strand the request
+    // or freeze the target when the late frozen fallback arrives.
+    Send(reader, cache::PeerTargetRetired{.lease = lease});
+    Send(reader, cache::PeerTargetRetired{.lease = lease});
+    Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = 0, .lease = lease, .frozen = true});
+
+    const auto stats = reader.GetPeerStats();
+    EXPECT_EQ(stats.landing_requests, 0u);
+    EXPECT_EQ(stats.frozen_targets, 0u);
+    EXPECT_EQ(stats.frozen_blocks, 0u);
+    EXPECT_EQ(stats.frozen_landings, 0u);
+    EXPECT_EQ(reader.HostPoolFreeBlocks(), available);
+    EXPECT_EQ(PrefillRows(Plan(reader)), (std::vector<std::pair<std::string, std::int32_t>>{{"r", 0}}));
+}
+
 // A Decode cancellation and the stop of its PD room can both arrive before
 // the independent prefix read reports its outcome.
 TEST_CASE("PeerSchedulerCancellation.PdStopDoesNotRetireACancelledHostLanding") {
