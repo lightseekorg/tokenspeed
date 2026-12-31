@@ -587,11 +587,18 @@ prompt becomes unavailable or fails on capacity after the holder's chunk, the
 carry leaves the aging allowance unspent and yields immediately to the ranked
 fill (skipping that failed prompt) so the next oldest eligible prompt can take
 priority before younger carries run; capacity failures on non-priority carries
-still end the carry and skip the fill. It probes
+still end the carry and skip the fill. Under `bypass` aging, if a carried
+admission brings the oldest waiting prompt to the eight-bypass threshold and
+it fits the remaining budget, the carry hands the remaining budget to the
+ranked fill immediately. It probes
 whole-prompt eligibility only while remaining work fits the remaining yield
-budget; for a resident chunk, those pre-admission estimates are not reused by
-the post-admission fill, which re-ranks after publication. A protected prompt
-the carry passes over can still fill the budget the chunk leaves.
+budget, reusing the ranked short list and whole-prompt estimates across
+rejected new-holder attempts while the cache and budget are unchanged
+(excluding candidates removed from selection and invalidating after any
+admission); for a resident chunk, those pre-admission estimates are not
+reused by the post-admission fill, which re-ranks after publication. A
+protected prompt the carry passes over can still fill the budget the chunk
+leaves.
 On the fused role, a first admission granted after capacity retraction also
 counts; a resident chunk granted capacity does not.
 Priority cannot bypass resource or transfer dependencies. In the new-prompt

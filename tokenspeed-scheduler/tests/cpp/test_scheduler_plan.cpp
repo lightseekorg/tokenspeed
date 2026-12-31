@@ -2260,6 +2260,197 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
     CHECK(Round() == (PrefillRows{{"evictor", 0, 12, 12}, {"s15", 0, 15, 15}, {"hit_holder", 16, 20, 42}}));
 }
 
+// Under bypass aging, crossing the eight-bypass threshold inside a single
+// carry hands the remaining budget to ranked Fill so the newly protected
+// oldest waiter runs in the same round if it fits, for both resident and new
+// holders. When the newly protected waiter does not fit the remaining budget,
+// carry continues with the remaining preselected prompts.
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.BypassProtectionThresholdCrossedWithinCarryHandsOffToRankedFill") {
+    // Resident chunk, 32-token budget, 16-token yield, ample slots: an 8-token
+    // waiter followed by sixteen 1-token prompts crosses 8 bypasses after s0..s7
+    // and runs immediately in the remaining 8 tokens.
+    {
+        batch_ = 32;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kBypass;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        SubmitPrompt("resident", MakeTokens(100, 1000));
+        CHECK(Round() == (PrefillRows{{"resident", 0, 32, 100}}));
+        SubmitPrompt("old8", MakeTokens(8, 5000));
+        for (int i = 0; i < 16; ++i) {
+            SubmitPrompt("s" + std::to_string(i), MakeTokens(1, 10000 + 100 * i));
+        }
+        PrefillRows expected;
+        for (int i = 0; i < 8; ++i) {
+            expected.push_back({"s" + std::to_string(i), 0, 1, 1});
+        }
+        expected.push_back({"old8", 0, 8, 8});
+        expected.push_back({"resident", 32, 48, 100});
+        CHECK(Round() == expected);
+    }
+
+    // Leftover budget after the newly protected waiter is still filled by
+    // remaining short prompts in rank order.
+    {
+        batch_ = 32;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kBypass;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        SubmitPrompt("resident", MakeTokens(100, 1000));
+        CHECK(Round() == (PrefillRows{{"resident", 0, 32, 100}}));
+        SubmitPrompt("old6", MakeTokens(6, 5000));
+        for (int i = 0; i < 16; ++i) {
+            SubmitPrompt("s" + std::to_string(i), MakeTokens(1, 10000 + 100 * i));
+        }
+        PrefillRows expected;
+        for (int i = 0; i < 8; ++i) {
+            expected.push_back({"s" + std::to_string(i), 0, 1, 1});
+        }
+        expected.push_back({"old6", 0, 6, 6});
+        expected.push_back({"s8", 0, 1, 1});
+        expected.push_back({"s9", 0, 1, 1});
+        expected.push_back({"resident", 32, 48, 100});
+        CHECK(Round() == expected);
+    }
+
+    // When the newly protected oldest waiter is too large for the remaining 8
+    // tokens, carry finishes the remaining short prompts and leaves the waiter
+    // protected for the next opportunity.
+    {
+        batch_ = 32;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kBypass;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        SubmitPrompt("resident", MakeTokens(68, 1000));
+        CHECK(Round() == (PrefillRows{{"resident", 0, 32, 68}}));
+        SubmitPrompt("old20", MakeTokens(20, 5000));
+        for (int i = 0; i < 16; ++i) {
+            SubmitPrompt("s" + std::to_string(i), MakeTokens(1, 10000 + 100 * i));
+        }
+        PrefillRows expected;
+        for (int i = 0; i < 16; ++i) {
+            expected.push_back({"s" + std::to_string(i), 0, 1, 1});
+        }
+        expected.push_back({"resident", 32, 48, 68});
+        CHECK(Round() == expected);
+        // Next round: resident finishes [48, 68) (20 tokens), leaving 12 tokens;
+        // old20 (20 tokens) is protected and takes the remaining 12 tokens ahead
+        // of a shorter 17-token prompt that cannot be carried.
+        SubmitPrompt("late", MakeTokens(17, 30000));
+        CHECK(Round() == (PrefillRows{{"resident", 48, 68, 68}, {"old20", 0, 12, 20}}));
+    }
+
+    // New-prompt holder that is itself protected: after it takes its first
+    // chunk, the second-oldest prompt becomes the oldest waiter, crosses 8
+    // bypasses mid-carry, and runs immediately via ranked Fill.
+    {
+        batch_ = 32;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kBypass;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        SubmitPrompt("resident", MakeTokens(96, 1000));
+        CHECK(Round() == (PrefillRows{{"resident", 0, 32, 96}}));
+        SubmitPrompt("old_holder", MakeTokens(100, 4000));
+        SubmitPrompt("old8", MakeTokens(8, 5000));
+        for (int round = 0; round < 2; ++round) {
+            PrefillRows expected;
+            for (int i = 0; i < 4; ++i) {
+                const int idx = 4 * round + i;
+                const std::string id = "b" + std::to_string(idx);
+                SubmitPrompt(id, MakeTokens(4, 20000 + 100 * idx));
+                expected.push_back({id, 0, 4, 4});
+            }
+            expected.push_back({"resident", 32 + 16 * round, 48 + 16 * round, 96});
+            CHECK(Round() == expected);
+        }
+        CHECK(Round() == (PrefillRows{{"resident", 64, 96, 96}}));
+        // resident has finished and old_holder has accrued 8 bypasses while old8
+        // is at 0 bypasses.
+        for (int i = 0; i < 16; ++i) {
+            SubmitPrompt("s" + std::to_string(i), MakeTokens(1, 30000 + 100 * i));
+        }
+        PrefillRows expected;
+        for (int i = 0; i < 8; ++i) {
+            expected.push_back({"s" + std::to_string(i), 0, 1, 1});
+        }
+        expected.push_back({"old8", 0, 8, 8});
+        expected.push_back({"old_holder", 0, 16, 100});
+        CHECK(Round() == expected);
+    }
+}
+
+// Reusing ranked carry candidates across rejected new-holder attempts must
+// still exclude candidates already removed from selection and invalidate cached
+// whole-prompt estimates after an admission mutates the cache and budget.
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.RejectedNewHoldersExcludeRemovedCandidatesAndInvalidateCarryAfterAdmission") {
+    // Removed-candidate exclusion: after resident completes [32, 52) leaving
+    // 12 tokens (< yield 16), old_0 fails on capacity while caching old_1
+    // (13 remaining <= yield 16) and fresh_short (2). old_1 is then popped and
+    // fails on capacity. old_2 must exclude removed old_1 from the reused carry
+    // cache and yield only 2 tokens to fresh_short (taking [0, 8) instead of
+    // leaving [0, 12) unyielded for a stale 15-token carry).
+    {
+        batch_ = 16;
+        pages_ = 25;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        config_.short_prefill_wait_seconds = 60;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        const std::vector<std::int32_t> earlier_big = MakeTokens(36, 5000);
+        Publish("earlier_big", earlier_big);
+        SubmitPrompt("res", MakeTokens(52, 1000));
+        CHECK(Round(/*ack=*/false) == (PrefillRows{{"res", 0, 32, 52}}));
+        SubmitPrompt("old_0", Extending(earlier_big, MakeTokens(44, 7000)));
+        SubmitPrompt("old_1", Extending(earlier_big, MakeTokens(13, 8000)));
+        SubmitPrompt("old_2", MakeTokens(40, 2000));
+        SubmitPrompt("fresh_short", MakeTokens(2, 3000));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_0", 60);
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_1", 60);
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_2", 60);
+        CHECK(Round(/*ack=*/false) ==
+              (PrefillRows{{"res", 32, 52, 52}, {"fresh_short", 0, 2, 2}, {"old_2", 0, 8, 40}}));
+    }
+
+    // Cache invalidation after admission: old_blocked fails on capacity after
+    // caching cached_carry (5) and cached_holder (6). evictor then succeeds and
+    // evicts 5 pages (20 tokens) of old_prefix. When cached_carry next runs
+    // Carry, the invalidated cache re-probes cached_holder (now 26 > yield 16),
+    // skips it, and carries cold_short (7) instead.
+    {
+        batch_ = 16;
+        pages_ = 20;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        config_.short_prefill_wait_seconds = 60;
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        const std::vector<std::int32_t> old_prefix = MakeTokens(28, 5000);
+        Publish("old_prefix", old_prefix);
+        Publish("pad", MakeTokens(16, 6000));
+        SubmitPrompt("pin1", MakeTokens(12, 400));
+        SubmitPrompt("pin2", MakeTokens(12, 800));
+        CHECK(Round(/*ack=*/false) == (PrefillRows{{"pin1", 0, 12, 12}, {"pin2", 0, 12, 12}}));
+        CHECK(Round(/*ack=*/false).empty());
+        CHECK(handed_off_ == (std::vector<std::string>{"pin1", "pin2"}));
+        SubmitPrompt("old_blocked", Extending(old_prefix, MakeTokens(36, 7000)));
+        SubmitPrompt("evictor", MakeTokens(16, 1000));
+        SubmitPrompt("cached_carry", Extending(old_prefix, MakeTokens(5, 8000)));
+        SubmitPrompt("cached_holder", Extending(old_prefix, MakeTokens(6, 9000)));
+        SubmitPrompt("cold_short", MakeTokens(7, 2000));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_blocked", 60);
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "evictor", 60);
+        CHECK(Round(/*ack=*/false) ==
+              (PrefillRows{{"evictor", 0, 16, 16}, {"cold_short", 0, 7, 7}, {"cached_carry", 8, 16, 33}}));
+    }
+}
+
 // In submission order and with the knob at 0 too, the fill ends at its first
 // capacity failure. Cut at its junction at 8, the 20-token prompt leaves 24
 // tokens and b0 fills 4 of them; "a" fits the 20 left, but a 28-page pool has

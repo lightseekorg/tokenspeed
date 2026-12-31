@@ -551,5 +551,202 @@ PARAMETERIZED_TEST_CASE(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreve
     CHECK(Round() == (std::vector<PrefillSlice>{{"A", 4096, 8192}}));
 }
 
+class CountingWholePromptContext final : public PrefillSchedulingContext {
+public:
+    CountingWholePromptContext(PrefillSchedulingContext& inner, std::int64_t& probes)
+        : inner_{inner}, probes_{probes} {}
+
+    std::span<Request* const> Candidates() const override { return inner_.Candidates(); }
+    const SchedulerConfig& Config() const override { return inner_.Config(); }
+    PrefillBudget Budget() const override { return inner_.Budget(); }
+    bool Eligible(const Request& request) const override { return inner_.Eligible(request); }
+    bool PrefillAllowed(const Request& request) const override { return inner_.PrefillAllowed(request); }
+    std::int32_t EstimateRemaining(Request& request) override { return inner_.EstimateRemaining(request); }
+    std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
+        ++probes_;
+        return inner_.WholePromptTokens(request, resident_holder);
+    }
+    PrefillAdmission Admit(const PrefillAllocation& allocation) override { return inner_.Admit(allocation); }
+
+private:
+    PrefillSchedulingContext& inner_;
+    std::int64_t& probes_;
+};
+
+class CountingPrefillPolicy final : public PrefillPolicy {
+public:
+    CountingPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, std::int64_t& probes)
+        : inner_{std::move(inner)}, probes_{probes} {}
+
+    void Schedule(PrefillSchedulingContext& context) override {
+        CountingWholePromptContext wrapped{context, probes_};
+        inner_->Schedule(wrapped);
+    }
+    void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
+        inner_->FirstAdmissionSucceeded(fifo, admitted);
+    }
+
+private:
+    std::unique_ptr<PrefillPolicy> inner_;
+    std::int64_t& probes_;
+};
+
+class ShortPrefillCarryReuseTest : public SchedulerTestSuite {
+protected:
+    static constexpr std::int32_t kPage = 4;
+    static constexpr std::int32_t kBudget = 32;
+
+    SchedulerConfig MakeConfig() override {
+        SchedulerConfig cfg{};
+        cfg.role = Role::kP;
+        cfg.prefix_granularity = kPage;
+        cfg.device_allocator.total_pages = pages_;
+        cfg.disable_l2_cache = true;
+        cfg.max_scheduled_tokens = kBudget;
+        cfg.max_batch_size = batch_;
+        cfg.max_resident_requests = batch_;
+        cfg.max_kv_page_num = kv_pages_;
+        cfg.prefill_chunk_yield_tokens = 16;
+        cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+        cfg.short_prefill_aging = ShortPrefillAging::kWaitTime;
+        cfg.short_prefill_wait_seconds = 60;
+        cfg.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full_attention",
+            .block_granularity = kPage,
+            .total_pages = cfg.device_allocator.total_pages,
+            .attn_kind = AttnKind::kFull,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        SetTestSnapshotPool(cfg);
+        return cfg;
+    }
+
+    void RestartWithCounter() {
+        whole_prompt_probes_ = 0;
+        config_ = WithHostPackingFromDevice(MakeConfig());
+        scheduler_ = std::make_unique<Scheduler>(
+            config_,
+            std::make_unique<CountingPrefillPolicy>(
+                MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitTime),
+                whole_prompt_probes_));
+    }
+
+    void Prompt(const std::string& id, std::vector<std::int32_t> tokens) {
+        Submit(RequestSpec{.request_id = id, .tokens = std::move(tokens)});
+        ExecutionEvent event;
+        event.With(pd::BootstrappedEvent{id});
+        scheduler_->Advance(std::move(event));
+    }
+
+    std::vector<PrefillSlice> Round(bool ack = true) {
+        const ExecutionPlan plan = PlanOnce();
+        std::vector<PrefillSlice> rows;
+        if (const ForwardBatch* batch = FindForwardBatch(plan)) {
+            for (std::size_t i = 0; i < batch->NumExtends(); ++i) {
+                rows.push_back({batch->request_ids[i], batch->extend_prefix_lens[i] + batch->extend_replay_lens[i],
+                                batch->extend_prefix_lens[i] + batch->input_lengths[i]});
+            }
+        }
+        if (plan.remote_decode && ack) {
+            for (const std::string& id : plan.remote_decode->request_ids) {
+                ExecutionEvent event;
+                event.With(pd::SucceededEvent{id});
+                scheduler_->Advance(std::move(event));
+            }
+        }
+        for (const PrefillSlice& row : rows) {
+            const auto* batch = FindForwardBatch(plan);
+            const auto it = std::ranges::find(batch->request_ids, row.id);
+            const auto idx = static_cast<std::size_t>(it - batch->request_ids.begin());
+            const bool complete = row.end == batch->prefill_lengths[idx];
+            SendForwardDone(row.id, complete ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
+        }
+        return rows;
+    }
+
+    std::int32_t pages_{10};
+    std::int32_t batch_{64};
+    std::int32_t kv_pages_{0};
+    std::int64_t whole_prompt_probes_{0};
+};
+
+// Across 128 rejected cold overdue holders in a tight pool (3 free 4-token
+// pages), ranked carry reuses the sorted short-prompt list and WholePromptTokens
+// estimates instead of rebuilding and re-probing 128 * 16 = 2,048 times.
+TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
+                 "ShortPrefillCarryReuseTest.ReusesWholePromptEstimatesAcrossRejectedOverdueHolders") {
+    pages_ = 13;  // 12 usable pages (48-token capacity): 9 pinned by transfer, 3 free.
+    batch_ = 64;
+    kv_pages_ = 0;
+    RestartWithCounter();
+
+    Prompt("pin", MakeTokens(32, 500));
+    CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"pin", 0, 32}}));
+    CHECK(Round(/*ack=*/false).empty());
+
+    for (int i = 0; i < 128; ++i) {
+        const std::string id = "old" + std::to_string(i);
+        Prompt(id, MakeTokens(40, 10000 + 200 * i));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, id, 60);
+    }
+    for (int i = 0; i < 128; ++i) {
+        Prompt("s" + std::to_string(i), MakeTokens(1, 50000 + 100 * i));
+    }
+
+    whole_prompt_probes_ = 0;
+    CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"s0", 0, 1}, {"s1", 0, 1}, {"s2", 0, 1}}));
+    CHECK(whole_prompt_probes_ == 16);
+}
+
+// Reusing the carry cache across failed new-holder attempts still reapplies
+// holder-specific KV page limits: a second holder with a looser page budget
+// probes a previously page-skipped candidate once while reusing cached
+// WholePromptTokens results for candidates already probed.
+TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
+                 "ShortPrefillCarryReuseTest.ReappliesHolderPageLimitsWhileReusingCachedProbes") {
+    pages_ = 25;  // 24 usable: 10 pinned (seed_small + decode slot) + 9 evictable (earlier_big) + 5 free.
+    batch_ = 32;
+    kv_pages_ = 24;
+    RestartWithCounter();
+
+    const std::vector<std::int32_t> seed_small = MakeTokens(36, 5000);
+    Prompt("seed_small", seed_small);
+    CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"seed_small", 0, 32}}));
+    CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"seed_small", 32, 36}}));
+    CHECK(Round(/*ack=*/false).empty());
+
+    const std::vector<std::int32_t> earlier_big = MakeTokens(36, 8000);
+    Prompt("earlier_big", earlier_big);
+    CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"earlier_big", 0, 32}}));
+    CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"earlier_big", 32, 36}}));
+    CHECK(Round(/*ack=*/true).empty());
+
+    // old_big (80 tokens = 20 pages, page_budget = 4) skips cached_short
+    // (38 tokens = 10 pages > 4), probes cold_tiny (2 tokens, 1 page), and
+    // fails on capacity (needs 7 pages > 5 free while pinning earlier_big).
+    // old_smaller (44 tokens = 11 pages, page_budget = 13) reuses cold_tiny's
+    // cached probe, probes cached_short once, and carries both.
+    auto old_big_tokens = earlier_big;
+    const auto old_big_tail = MakeTokens(44, 12000);
+    old_big_tokens.insert(old_big_tokens.end(), old_big_tail.begin(), old_big_tail.end());
+    Prompt("old_big", std::move(old_big_tokens));
+
+    Prompt("old_smaller", MakeTokens(44, 20000));
+    Prompt("cold_tiny", MakeTokens(2, 30000));
+
+    auto cached_short_tokens = seed_small;
+    cached_short_tokens.push_back(40001);
+    cached_short_tokens.push_back(40002);
+    Prompt("cached_short", std::move(cached_short_tokens));
+
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_big", 60);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_smaller", 60);
+
+    whole_prompt_probes_ = 0;
+    CHECK(Round(/*ack=*/false) ==
+          (std::vector<PrefillSlice>{{"cold_tiny", 0, 2}, {"cached_short", 36, 38}, {"old_smaller", 0, 28}}));
+    CHECK(whole_prompt_probes_ == 2);
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
