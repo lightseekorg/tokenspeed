@@ -41,6 +41,7 @@ from tokenspeed_kernel.ops.attention.prologue.types import (
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import apply_rope_mla_set_kv_buffer_triton
+from tokenspeed_kernel.ops.kvcache._triton.kv4 import _round_kv4
 from tokenspeed_kernel.ops.kvcache.triton import (
     _fp4_value_scale_offset,
     _quantize_fp4_kv_rows,
@@ -264,7 +265,7 @@ def _gqa_rotated_rows(
     BLOCK: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
 ):
-    # FP4 scales reduce over consecutive channels of the rotated head.
+    # Block quantization groups consecutive channels of the rotated head.
     if half_rotary > 0:
         pairs = tl.join(o1, o2)
         if IS_NEOX:
@@ -286,6 +287,14 @@ def _gqa_rotated_rows(
             rotated = tl.where(channels[None, :] < 2 * half_rotary, rotated, rows)
         return rotated
     return rows
+
+
+@triton.jit
+def _store_kv4(dst, offsets, values, mask, table):
+    dtype = dst.dtype.element_ty
+    raw = values.to(dtype).to(tl.uint8, bitcast=True)
+    rounded = _round_kv4(raw, table).to(dtype, bitcast=True)
+    tl.store(dst[:, None] + offsets[None, :], rounded, mask=mask)
 
 
 @triton.jit
@@ -394,6 +403,7 @@ def _gqa_prologue_kernel(
     half_rotary: tl.constexpr,
     weight_offset: tl.constexpr,
     eps: tl.constexpr,
+    kv4_table,
     HAS_NORM: tl.constexpr,
     ROUND_BEFORE_ROPE: tl.constexpr,
     DIRECT_FP16_ROUNDING: tl.constexpr,
@@ -598,21 +608,6 @@ def _gqa_prologue_kernel(
                 + kv_head * k_cache_stride_h,
                 _CACHE_ROW_ALIGN_BYTES,
             )
-            _gqa_store_tile(
-                k_rows,
-                rows,
-                o1,
-                o2,
-                i1,
-                i2,
-                write_mask,
-                half_mask,
-                k_inv_scale,
-                head_dim,
-                2 * half_rotary,
-                BLOCK,
-                KV_SCALED,
-            )
             v_rows = tl.multiple_of(
                 v_cache_ptr
                 + (slot // cache_page_size) * v_cache_stride_p
@@ -620,10 +615,34 @@ def _gqa_prologue_kernel(
                 + kv_head * v_cache_stride_h,
                 _CACHE_ROW_ALIGN_BYTES,
             )
-            dst = v_rows[:, None] + offs[None, :]
-            if KV_SCALED:
-                value = tl.clamp(value.to(tl.float32) * v_inv_scale, -448.0, 448.0)
-            tl.store(dst, value.to(dst.dtype.element_ty), mask=mask)
+            if kv4_table is not None:
+                keys = _gqa_rotated_rows(
+                    rows, o1, o2, half_rotary, IS_NEOX, BLOCK_T, BLOCK, HALF_BLOCK
+                )
+                # Preserve the ordinary E4M3 conversion before the codebook lookup.
+                live = mask & (slot[:, None] != 0)
+                _store_kv4(k_rows, offs, keys, live, kv4_table)
+                _store_kv4(v_rows, offs, value, live, kv4_table)
+            else:
+                _gqa_store_tile(
+                    k_rows,
+                    rows,
+                    o1,
+                    o2,
+                    i1,
+                    i2,
+                    write_mask,
+                    half_mask,
+                    k_inv_scale,
+                    head_dim,
+                    2 * half_rotary,
+                    BLOCK,
+                    KV_SCALED,
+                )
+                dst = v_rows[:, None] + offs[None, :]
+                if KV_SCALED:
+                    value = tl.clamp(value.to(tl.float32) * v_inv_scale, -448.0, 448.0)
+                tl.store(dst, value.to(dst.dtype.element_ty), mask=mask)
 
 
 @gluon.jit
@@ -962,7 +981,7 @@ def _block_tokens(num_tokens: int, block: int) -> int:
     "gqa_prologue",
     name="triton_gqa_prologue",
     solution="triton",
-    features=frozenset({"materialized_qk_norm"}),
+    features=frozenset({"materialized_qk_norm", "kv4"}),
     capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
     signatures=format_signatures(("q",), "dense", {torch.float16, torch.bfloat16}),
     priority=Priority.PERFORMANT,
@@ -1062,6 +1081,8 @@ def triton_gqa_prologue(
         kernel = _gqa_prologue_fp4_parallel_kernel if parallel else _gqa_prologue_kernel
         launch_options = {"launch_pdl": True} if enable_pdl else {}
         if not parallel:
+            book = cache.kv4_codebook
+            launch_options["kv4_table"] = book.write_table(q.device) if book else None
             # Standalone direct FP16 rounding is verified on gfx950. Keep
             # gfx12 unchanged until its standalone midpoint behavior is checked.
             launch_options["DIRECT_FP16_ROUNDING"] = (

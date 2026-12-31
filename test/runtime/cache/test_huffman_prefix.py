@@ -68,6 +68,7 @@ def _make_scheduler(executor):
     ]
     cfg.num_host_pages = executor.num_host_pages
     cfg.host_group_packing = list(executor.host_group_packing)
+    cfg.snapshot_group_packing = list(executor.snapshot_group_packing)
     if executor.host_tails is not None:
         executor.host_tails.configure_scheduler(cfg)
     cfg.debug_force_retraction_interval = 1
@@ -104,7 +105,7 @@ def _advance(scheduler, event):
 
 def _exercise(
     *,
-    compressed_prefix: bool,
+    codec: str,
     channels: int,
     chunk_blocks: int | None,
     host_parents: int,
@@ -138,7 +139,8 @@ def _exercise(
     saver = TorchMemorySaverAdapter.create(True, device="cuda")
     field_bytes = _BLOCK_TOKENS * channels
     block_bytes = 4 * field_bytes
-    parent_bytes = 2 * block_bytes
+    # KV4 packs five mixed pages in the space of four raw pages.
+    parent_bytes = (4 if codec == "kv4" else 2) * block_bytes
     source = torch.zeros((9, block_bytes), dtype=torch.uint8)
     state = torch.arange(5, dtype=torch.uint8)[:, None].repeat(1, parent_bytes)
     with saver.named_region("cache_transfer"):
@@ -216,8 +218,15 @@ def _exercise(
             self.tracker = tracker
 
     pool, draft_pool = Pool(target), Pool(draft)
-    config = None
-    if compressed_prefix:
+    compression = None
+    if codec == "kv4":
+        from tokenspeed_kernel.ops.kvcache.kv4 import KV4Codebook
+
+        from tokenspeed.runtime.cache.l2.kv4 import KV4Config
+
+        with saver.named_region("cache_transfer"):
+            compression = KV4Config("kv", (0,), KV4Codebook.build(arena.device))
+    elif codec.startswith("huffman"):
         # The first write must contain a compressed and a raw page to test
         # partial tail returns. Online calibration starts with raw writes.
         pages = np.empty((2, 2, 2, 64, channels), dtype=np.uint8)
@@ -229,7 +238,7 @@ def _exercise(
             settings = HuffmanSettings(
                 packing=3, table_path=str(path), chunk_blocks=chunk_blocks
             )
-            config = settings.resolve(
+            compression = settings.resolve(
                 combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
                 specs,
                 parent_bytes=parent_bytes,
@@ -260,7 +269,7 @@ def _exercise(
         nprocs_per_node=1,
         world_cpu_group=None,
         cache_observation_capacity=32,
-        huffman_config=config,
+        compression=compression,
     )
     if channels == 64 and KernelRegistry.get().get_for_operator(
         "kvcache", "plan_huffman_write", platform=current_platform()
@@ -272,12 +281,18 @@ def _exercise(
         host_cache_executor=executor,
         fence_l2_transfers_before_forward=False,
     )
-    assert handle.supports_cache_signals() is (not compressed_prefix)
+    assert handle.supports_cache_signals() == (codec in ("raw", "kv4"))
     assert executor.num_host_pages == host_parents + 1
-    assert executor.host_group_packing == ((3, 1) if compressed_prefix else (2, 1))
-    assert executor.snapshot_storage.group_packing == (2, 1)
+    raw_pages = parent_bytes // block_bytes
+    prefix_pages = {"raw": 2, "kv4": 5}.get(codec, 3)
+    assert executor.host_group_packing == (prefix_pages, 1)
+    assert executor.snapshot_storage.group_packing == (raw_pages, 1)
+    assert executor.snapshot_group_packing == (
+        (raw_pages, 1) if compression is not None else ()
+    )
+    kv4 = compression if codec == "kv4" else None
     scheduler = _make_scheduler(executor)
-    _round_trip(scheduler, executor, pool, draft_pool, kv, aux, cycle=0)
+    _round_trip(scheduler, executor, pool, draft_pool, kv, aux, kv4=kv4, cycle=0)
     if release_host_cache_on_sleep:
         host = executor.host_storage.host_buffer
         address = host.data_ptr()
@@ -291,11 +306,13 @@ def _exercise(
             assert host.is_pinned() and host.data_ptr() == address
             assert not host.any()
             aux.copy_(state)
-            _round_trip(scheduler, executor, pool, draft_pool, kv, aux, cycle=cycle)
+            _round_trip(
+                scheduler, executor, pool, draft_pool, kv, aux, kv4=kv4, cycle=cycle
+            )
     executor.shutdown()
 
 
-def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
+def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, kv4, cycle: int):
     from tokenspeed_engine import scheduler as ts
 
     from tokenspeed.runtime.cache.transfer.ops import (
@@ -305,15 +322,17 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
     )
     from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
 
-    compressed_prefix = executor.host_tails is not None
+    has_tails = executor.host_tails is not None
     host_parents = executor.num_host_pages - 1
+    # KV4 fits all three K/V pages in one parent. Huffman also reserves tails.
+    split_kv = has_tails and host_parents == 2
     saver = pool.memory_saver_adapter
     source = torch.empty_like(kv, device="cpu")
     state = aux.cpu()
     plan = _mixed_store(scheduler)
     [store] = [op for op in plan.cache if isinstance(op, ts.Cache.WriteBackOp)]
     [snapshot] = [op for op in plan.cache if isinstance(op, ts.Cache.SnapshotOp)]
-    if host_parents == 2:
+    if split_kv:
         # One KV block must be restored from the raw snapshot alongside L2 KV.
         assert list(store.group_ids[0]) == [0, 0]
         assert sorted(snapshot.group_ids[0]) == [0, 1, 1]
@@ -337,6 +356,11 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
     source[second] = (
         torch.arange(256, dtype=torch.uint8).roll(cycle).repeat(kv.shape[1] // 256)
     )
+    if kv4 is not None:
+        # Use exact codebook centers for the target and all byte patterns for the draft.
+        source[:, :target_bytes].copy_(
+            torch.arange(len(source), dtype=torch.uint8)[:, None] + 1
+        )
     kv.copy_(source)
     expected = {
         (tier, group, host): (source, state)[group][dev]
@@ -369,14 +393,14 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
     main.synchronize()
     acks = executor.poll_results()
     assert len(acks) == 2
-    if compressed_prefix:
+    if has_tails:
         tails = scheduler.host_tails
         assert tails.occupied == len(kv_hosts) * tails.parts
         with pytest.raises(RuntimeError, match="not ready"):
             tails.read_ids(kv_hosts)
     for event in acks:
         _advance(scheduler, event)
-    if compressed_prefix:
+    if has_tails:
         assert tails.occupied == 2
     assert not executor.poll_results()
 
@@ -405,6 +429,12 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
         assert isinstance(ack, ts.Cache.LoadBackDoneEvent) and ack.op_id == op_id
 
     load_prefix(100)
+    tables = []
+    if kv4 is not None:
+        book = kv4.codebook
+        tables = [
+            (t, t.data_ptr(), t.cpu()) for t in (book.rounded, book.codes, book.levels)
+        ]
     for i in range(2):
         gc.collect()
         torch.cuda.synchronize()
@@ -421,6 +451,9 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
             )
         finally:
             saver.resume(tag="weights")
+        for table, address, content in tables:
+            assert table.data_ptr() == address
+            assert torch.equal(table.cpu(), content)
         load_prefix(101 + i)
 
     # Reuse the tracker slots with two loads in flight. Each upload
@@ -439,7 +472,7 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
     restore_plan = scheduler.next_execution_plan()
     [restore] = restore_plan.cache
     assert set(restore.source_tiers[0]) == {0, 1}
-    if host_parents == 2:
+    if split_kv:
         kv_tiers = {
             tier
             for tier, group in zip(
@@ -470,12 +503,14 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
     assert scheduler.clear_cache()
     # The next plan retires the finished request before the next cycle reuses its ID.
     assert not scheduler.next_execution_plan().cache
-    if compressed_prefix:
+    if has_tails:
         assert tails.occupied == 0
     events, _ = executor.poll_cache_observations()
     hits = [row for row in events if row["kind"] == "prefix_load"]
     assert len(hits) == 5
-    expected_backend = "huffman" if compressed_prefix else "triton"
+    expected_backend = "huffman" if has_tails else "triton"
+    if kv4 is not None:
+        expected_backend = "kv4"
     assert all(row["h2d_batch_timing"]["backend"] == expected_backend for row in hits)
 
 
@@ -491,6 +526,7 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
         ("huffman_chunked", 3),
         ("huffman_sleep", 3),
         ("huffman", 2),
+        ("kv4", 2),
     ],
 )
 def test_mixed_prefix_release_and_resume(storage, host_parents):
@@ -507,7 +543,7 @@ if __name__ == "__main__":
     # With one block of scratch the two-block copy must reuse it on both streams.
     _exercise(
         release_host_cache_on_sleep=sys.argv[1] == "huffman_sleep",
-        compressed_prefix=sys.argv[1] != "raw",
+        codec=sys.argv[1],
         host_parents=int(sys.argv[2]),
         # Exercise direct writes across Host remapping with 32 streams per
         # page. The smaller cases keep the staged writer.

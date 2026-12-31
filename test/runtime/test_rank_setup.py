@@ -77,6 +77,7 @@ def _specs(*, num_host_pages: int, num_snapshot_pages: int, max_retracted: int):
         cache_groups=[],
         cache_storage={},
         host_group_packing=(),
+        snapshot_group_packing=(),
         num_host_pages=num_host_pages,
         num_snapshot_pages=num_snapshot_pages,
         max_retracted_requests=max_retracted,
@@ -126,6 +127,15 @@ def test_an_engine_without_l3_passes_no_prefetch_threshold():
     assert cfg.disable_l2_cache is False and cfg.num_host_pages == 17
     assert cfg.host_write_policy == ts.SchedulerConfig.HostWritePolicy.WriteThrough
     assert (cfg.num_snapshot_pages, cfg.max_retracted_requests) == (5, 8)
+
+
+def test_retraction_snapshot_keeps_raw_packing_with_compressed_prefixes():
+    specs = _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    specs.host_group_packing = (5, 1)
+    specs.snapshot_group_packing = (3, 1)
+    cfg = _config(ServerArgs(model="x", max_num_seqs=8), specs)
+    assert list(cfg.host_group_packing) == [5, 1]
+    assert list(cfg.snapshot_group_packing) == [3, 1]
 
 
 def test_a_shared_l2_pools_write_limits_reach_the_scheduler_config():
@@ -1298,6 +1308,21 @@ def test_host_tail_checkpoint_eviction_starts_hybrid_scheduler(enabled):
     cfg = _config(args, specs)
     assert cfg.evict_host_tail_checkpoints_first is enabled
     ts.Scheduler(cfg)
+
+
+def test_lossy_kv4_requires_local_write_back_and_excludes_huffman():
+    base = ["--model", "x", "--kvstore-write-policy", "write_back"]
+    option = "--kvstore-lossy-kv4"
+    assert not prepare_server_args(base).kvstore_lossy_kv4
+    assert prepare_server_args([*base, option]).kvstore_lossy_kv4
+    for args in (
+        ["--model", "x"],
+        [*base, "--kvstore-io-backend", "direct"],
+        [*base, "--attn-tp-size", "2"],
+        [*base, "--kvstore-huffman-config", '{"packing":3,"table_path":"table.npz"}'],
+    ):
+        with pytest.raises(ValueError, match=option):
+            prepare_server_args([*args, option])
 
 
 def test_huffman_option_is_opt_in_and_requires_local_kernel_write_back():

@@ -217,6 +217,10 @@ def gqa_prologue(
         if isinstance(norm, HeadNorm) and norm.round_before_rope
         else frozenset()
     )
+    if cache.kv4_codebook is not None:
+        if cache.format is not KVCacheFormat.FP8 or head_dim % 16:
+            raise ValueError("KV4 requires unit-scale E4M3 heads in groups of 16")
+        features = features | {"kv4"}
     kernel = _select(
         "gqa_prologue",
         format_signature(q=dense_tensor_format(q.dtype)),

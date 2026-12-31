@@ -292,6 +292,10 @@ to `prepare_sparse_kv_access`. The router's `forward_write_locations` and
 `padded_write_locations` then expose the prepared hot
 slots to the prologue. Index-K continues to address history directly.
 
+With KV4, the prologue and direct scatter round target E4M3 bytes in
+groups of 16 before storing them. Neither reads the destination. Padding
+slot zero is skipped and live K/V outputs keep their original values.
+
 A pool describes its destination with `kv_write_target(layer_id, slots,
 write_mask)`: buffers, scale planes, and whether the write sanitizes. Pools do
 not override the prologue's write.

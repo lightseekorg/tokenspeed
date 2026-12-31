@@ -35,6 +35,7 @@ requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
 )
 
+from tokenspeed.runtime.cache.l2.kv4 import bind_kv4, get_kv4_config
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GroupTableSpec,
@@ -289,9 +290,22 @@ def test_atom_translation_gpu_and_graph(packed, graph):
 
 @requires_cuda
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "dtype,kv4",
+    [
+        (torch.bfloat16, False),
+        (torch.float8_e4m3fn, False),
+        pytest.param(
+            torch.float8_e4m3fn,
+            True,
+            marks=pytest.mark.skipif(
+                torch.version.cuda is None, reason="KV4 requires NVIDIA CUDA"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("kernel_page_size", [64, 256])
-def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph):
+def test_flat_kv_gpu_store_reaches_original_field(dtype, kv4, kernel_page_size, graph):
     grain, heads, dim = 256, 2, 64
     spec = CacheGroupSpec("full_attention", "full_history", grain, 1, replayable=False)
     storage_dtype = "bfloat16" if dtype == torch.bfloat16 else "uint8"
@@ -314,6 +328,8 @@ def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph
     )
     arena = CacheArena(layout.bind(8), "cuda", cache_group_specs=(spec,))
     pool = MHATokenToKVPool(arena, dtype, heads, dim, 2, 0)
+    if kv4:
+        bind_kv4(pool)
     multiplier = pool.atom_pages_per_block(
         spec.group_id, kernel_page_size, write_slot_dtype=torch.int32
     )
@@ -346,6 +362,9 @@ def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph
         for layer_id in range(2)
     ]
     values = [torch.full_like(key, layer_id + 5) for layer_id, key in enumerate(keys)]
+    if kv4:
+        for data in (*keys, *values):
+            data[..., 0] = 8
 
     def run():
         tables.fill(1, 1, {spec.group_id: raw})
@@ -382,9 +401,18 @@ def test_flat_kv_gpu_store_reaches_original_field(dtype, kernel_page_size, graph
             actual = (
                 arena.buffer[byte_offset : byte_offset + row_bytes].view(dtype).float()
             )
-            torch.testing.assert_close(
-                actual, torch.full_like(actual, value), atol=0, rtol=0
-            )
+            expected = torch.full_like(actual, value)
+            if kv4:
+                expected[::dim] = 8 + increment
+                groups = expected.to(dtype).view(torch.uint8).long().view(-1, 16)
+                table = get_kv4_config(pool).codebook.rounded
+                expected = (
+                    table[groups.amax(1, keepdim=True), groups]
+                    .view(dtype)
+                    .float()
+                    .flatten()
+                )
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 def test_flat_kv_rejects_each_misaligned_page_even_when_the_span_aligns():
@@ -960,6 +988,22 @@ def test_flat_kv_pipeline_stages_pack_local_fields(partition, device):
                     expected[offset : offset + field.payload_bytes].fill_(parent + 1)
         assert torch.equal(arena.buffer, expected)
     assert logical_plans[0] == logical_plans[1]
+
+
+def test_kv4_rounding_is_bound_only_to_target_history_writes():
+    _, _, (target, draft) = _qwen4_exp_pool(
+        flat=True, device="cpu", kv_dtype=torch.float8_e4m3fn, draft_num_kv_heads=1
+    )
+    slots = torch.tensor([0, 1])
+    assert target.kv_write_target(7, slots, None).kv4_codebook is None
+    with pytest.raises(RuntimeError, match="not bound"):
+        get_kv4_config(target)
+    bind_kv4(target)
+    config = get_kv4_config(target)
+    for layer in (7, 8):
+        book = target.kv_write_target(layer, slots, None).kv4_codebook
+        assert book.rounded.data_ptr() == config.codebook.rounded.data_ptr()
+    assert draft.kv_write_target(0, slots, None).kv4_codebook is None
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])

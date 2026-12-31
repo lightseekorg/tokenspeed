@@ -586,6 +586,8 @@ def scheduler_config_from_args(
         prefill_chunk_yield_tokens=server_args.scheduler_prefill_chunk_yield_tokens,
         shared_l2_config=shared_l2_config,
     )
+    if specs.num_snapshot_pages > 1:
+        config.snapshot_group_packing = list(specs.snapshot_group_packing)
     config.peer_config = peer_config
     if server_args.short_prefill_aging == "wait-rounds":
         config.short_prefill_aging = SchedulerConfig.ShortPrefillAging.WaitRounds
