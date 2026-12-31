@@ -1229,7 +1229,7 @@ def test_a_narrower_verify_pads_its_outputs_to_the_window() -> None:
         )
 
 
-class _GraphBackend:
+class _GraphBackend(_NoCacheBackend):
     """The target attention backend's decode graph hooks: one variant, and
     no metadata (the stand-in target reads none)."""
 

@@ -52,6 +52,20 @@ class _ExecutionStream:
         return None
 
 
+class _TracedStream:
+    """A stream that records whom it waits for, with or without pending work."""
+
+    def __init__(self, trace, *, idle):
+        self._trace = trace
+        self._idle = idle
+
+    def query(self):
+        return self._idle
+
+    def wait_stream(self, stream):
+        self._trace.append(("wait", self, stream))
+
+
 def test_mixed_batch_resets_only_prefill_lengths(monkeypatch):
     executor = ModelExecutor.__new__(ModelExecutor)
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
@@ -554,7 +568,10 @@ def test_input_allocation_covers_decode(
         )
 
 
-def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatch):
+@pytest.mark.parametrize("default_idle", [True, False])
+def test_rebound_slots_invalidate_cache_residency_on_execution_stream(
+    monkeypatch, default_idle
+):
     import tokenspeed.runtime.execution.model_executor as module
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -573,8 +590,8 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cpu"
     executor.device_module = SimpleNamespace(stream=lambda _s: nullcontext())
-    executor.default_stream = object()
-    executor.execution_stream = _ExecutionStream()
+    executor.default_stream = _TracedStream(calls, idle=default_idle)
+    executor.execution_stream = _TracedStream(calls, idle=False)
     executor.log_step = 0
     executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
@@ -610,7 +627,10 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
             stop_criteria=(),
             admission_ids=(1, 2),
         )
+    # The prologue waits only for work that is pending on the default stream.
+    waits = [("wait", executor.execution_stream, executor.default_stream)]
     assert calls == [
+        *([] if default_idle else waits),
         ("reset_workspace", [3, 5], executor.execution_stream),
         ("invalidate_residency", [3, 5], executor.execution_stream),
     ]

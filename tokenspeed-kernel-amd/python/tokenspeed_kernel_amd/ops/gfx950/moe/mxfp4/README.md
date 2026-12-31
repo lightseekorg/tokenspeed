@@ -38,9 +38,19 @@ The tile height (`block_m`) is 16 routes, except on EP4 from 56 rows,
 where popular experts benefit from 32-route tiles. At capacity 64, EP4
 uses separate specializations for 17-55 and 56-64 rows. Stage 1 also
 specializes on capacity, while stage 2 shares one specialization across
-56-128 rows. For EP4 route tiles at 129-256 rows, stage 1 uses ordinary
-gate and up weight loads for experts spanning multiple groups and streams
-the rest. The GEMMs run a fixed grid over the device-side group count.
+56-128 rows. Most schedules stride over the device-side group count
+with a fixed grid.
+
+At 56-128 rows the EP4 gate/up projection uses `single_job` with
+word-aligned scales. Each of 64 local experts can leave at most 31
+unused slots at the end of a 32-route group. The host therefore launches
+`floor((rows * 8 + 64 * 31) / 32) * 32` workgroups for 32 column tiles
+per group. Each workgroup handles one tile or exits if its group is past
+the actual count. No count needs to be copied back to the host.
+
+For EP4 route tiles at 129-256 rows, stage 1 uses ordinary gate and up
+weight loads for experts spanning multiple groups and streams the rest.
+
 `fused/tuning.py:_ROUTE_TILE_CONFIGS` sets which shapes and rows take this path
 and each GEMM's tile widths, waves, and how many K tiles' loads it keeps in
 flight ahead of the MFMA (`PREFETCH_TILES`); the direct decode stage 1 takes
@@ -51,10 +61,11 @@ package paths that serve the other rows, produce bitwise-identical results.
 With 256 experts and intermediate width 512 per rank, both route-tiled
 GEMMs load two weight scales per lane from one aligned word at 17-128
 rows. With 64 local experts and intermediate width 4096, the gate/up
-projection does this at 56-256 rows and the down projection at 56-128
-rows. The CDNA4 swizzle puts the two 128-element K steps two bytes
-apart. Misaligned scales keep individual byte loads. Activation scales
-and the order of the scaled matrix products are unchanged.
+projection does this at 129-256 rows and the down projection at 56-128
+rows. At 56-128 rows the gate/up projection reads four scales per word,
+covering two N fragments 16 columns apart and two 128-element K steps.
+Misaligned weight scales keep individual byte loads and a fixed grid.
+Activation scales and the order of the scaled matrix products are unchanged.
 
 The package prefill also runs as two calls split at the intermediate:
 `gluon_mxfp4_sorted_gate_up_gfx950` writes sorted E2M1 rows into a caller
@@ -80,6 +91,15 @@ At 257–288 rows, the deferred EP4 path for prequantized E2M1 input
 uses one histogram and prefix scan before scattering the routes. The
 scatter also writes each local route's original slot and −1 for nonlocal
 routes. The two wide GEMMs keep their existing tiles and reduction order.
+
+For full 16,384- or 24,576-row prefill chunks, the deferred EP4 path can
+return half of each owner's rows while the second down projection pass
+runs. Each half holds 16 or 24 chunks of 1,024 routes. The sort visits
+those chunks first for every expert and keeps the original token and
+slot IDs. The first pass completes any 64-row tile that crosses the
+boundary. Both passes share one route buffer and one local route map.
+A second stream writes late tiles while the caller reduces the early
+rows. The caller joins it before consuming late rows or reusing storage.
 
 For the staged package's second GEMM, TP uses direct BF16 atomic accumulation
 through 2048 tokens with E2M1 activations (64 with E4M3), and scratch-plus-FP32

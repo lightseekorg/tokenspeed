@@ -281,6 +281,13 @@ def gluon_kimi_k3_moe_tail_gfx950(
     UNION_BYTES: gl.constexpr = triton.next_power_of_2(
         max((DELTA_AT + DELTA) * 4, EARLY * 2, S * 7184)
     )
+    if GATED_NORM:
+        # The gated norm stages whole chunks of 32 head rows (12 a row), so
+        # its zero rows past the step's must fit the union too
+        # (gated_rows_store).
+        gl.static_assert(
+            gl.cdiv(gl.cdiv(S * 12, 32) * 32, 12) * (1536 + 8) * 2 <= UNION_BYTES
+        )
     union = gl.allocate_shared_memory(gl.uint8, [UNION_BYTES], shared)
     xl = union.reinterpret(gl.bfloat16, [CORE], shared)
     floats = union.reinterpret(gl.float32, [UNION_BYTES // 4], shared)

@@ -49,6 +49,7 @@ and gathers the same.
 import sys
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -238,6 +239,7 @@ def _worker(
         CachePlacement,
         compact_owned_cache_slots,
     )
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -403,7 +405,7 @@ def _worker(
                     plane,
                     metadata=metadata,
                     rider=None,
-                    rider_ready=None,
+                    rider_fork=None,
                     q_scales=scales,
                     out=out,
                     lens_out=lens_out,
@@ -425,30 +427,26 @@ def _worker(
                 # another stream still writes them until the selection waits.
                 rider = rider_of(rows)
                 late = torch.zeros_like(rider)
-                producer = torch.cuda.Stream()
-                producer.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(producer):
-                    torch.cuda._sleep(1 << 24)
-                    late.copy_(rider)
-                waits = []
-
-                def rider_ready():
-                    waits.append(producer)
-                    torch.cuda.current_stream().wait_stream(producer)
-
-                ridden, ridden_counts, gathered = select_owned_dsa_topk(
-                    query,
-                    weights,
-                    plane,
-                    metadata=metadata,
-                    q_scales=scales,
-                    rider=late,
-                    rider_ready=rider_ready,
-                    out=torch.empty_like(out),
-                    lens_out=torch.empty_like(lens_out),
-                    **kwargs,
-                )
-                assert waits == [producer]
+                fork = StreamFork(torch.cuda.Stream())
+                with fork.scope(enable=True):
+                    with fork.branch():
+                        torch.cuda._sleep(1 << 24)
+                        late.copy_(rider)
+                    # Selection must join before reading the rider, not at scope exit.
+                    with patch.object(fork, "join", wraps=fork.join) as join:
+                        ridden, ridden_counts, gathered = select_owned_dsa_topk(
+                            query,
+                            weights,
+                            plane,
+                            metadata=metadata,
+                            q_scales=scales,
+                            rider=late,
+                            rider_fork=fork,
+                            out=torch.empty_like(out),
+                            lens_out=torch.empty_like(lens_out),
+                            **kwargs,
+                        )
+                        join.assert_called_once_with()
                 _assert_same_rows(ridden, expected)
                 torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
                 assert torch.equal(gathered, gathered_riders(rider))
@@ -478,7 +476,7 @@ def _worker(
                     metadata=tiled,
                     q_scales=scales,
                     rider=rider,
-                    rider_ready=None,
+                    rider_fork=None,
                     out=torch.empty_like(out),
                     lens_out=torch.empty_like(lens_out),
                     **kwargs,
@@ -503,7 +501,7 @@ def _worker(
                 metadata=metadata_of(query, weights, plane, table, seq_lens, placement),
                 q_scales=scales,
                 rider=rider,
-                rider_ready=None,
+                rider_fork=None,
                 out=out,
                 lens_out=lens_out,
                 **kwargs,

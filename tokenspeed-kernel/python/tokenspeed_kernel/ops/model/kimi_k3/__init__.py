@@ -152,7 +152,8 @@ class KimiK3MoeTailLayer:
         tail: The tail the layer runs on.
         weights: The layer's weights as the kernel reads them (opaque).
         options: The layer's fixed launch options (opaque but for
-            ``applies_attn_norm``, whether the decode takes ``attn_norm``).
+            ``applies_attn_norm``, whether the model hands the decode
+            ``attn_norm``).
     """
 
     tail: KimiK3MoeTail
@@ -358,8 +359,10 @@ def kimi_k3_moe_tail(
 
 
 def kimi_k3_moe_tail_applies_attn_norm(layer: KimiK3MoeTailLayer) -> bool:
-    """Whether :func:`kimi_k3_moe_tail` can apply a KDA layer's gated output
-    norm to ``layer``'s attention output."""
+    """Whether :func:`kimi_k3_moe_tail` applies a KDA layer's gated output
+    norm to ``layer``'s attention output in place of the norm's own launch.
+    It does not where the KDA verify applies the norm inline at a row count
+    the layer's tail takes."""
     return layer.options.applies_attn_norm
 
 

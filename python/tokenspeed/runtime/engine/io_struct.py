@@ -98,8 +98,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # token only (no prompt logits needed). The ingress resolves -1 and
     # rejects starts past the prompt. Top-k logprobs (``top_logprobs_num``)
     # are taken only for a request whose tokens are all sampled in its
-    # prefill; token-id logprobs are not supported: the ingress refuses
-    # token_ids_logprob.
+    # prefill; the flat ``token_ids_logprob`` is not supported: the ingress
+    # refuses it.
     logprob_start_len: int = -1
     top_logprobs_num: int = 0
     token_ids_logprob: list[int] | None = None
@@ -156,6 +156,10 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Router estimate of additional usable peer tokens beyond the local prefix.
     peer_expected_tokens: int | None = None
     return_full_vocab_topk: bool = False
+    # One list of token ids per scored prompt position (positions
+    # ``[logprob_start_len, len(input_ids) - 1)``; an empty list skips its
+    # position); their logprobs return in ``input_token_ids_logprobs_val``.
+    token_ids_logprob_rows: list[list[int]] | None = None
     # array_like declaration order is the wire contract; append new fields here.
 
 
@@ -235,6 +239,10 @@ class BatchTokenIDOutSlim(BaseBatchReq, kw_only=True):
     output_full_vocab_topk: list[bytes] = []
     estimated_running_prefill_tokens: float | None = None
     estimated_prefill_token_rate: float | None = None
+    # The logprobs of each request's ``token_ids_logprob_rows`` per prompt
+    # position, in the request's id order (None for the first position and
+    # for an empty list); shipped with the prompt logprobs.
+    input_token_ids_logprobs_val: list[list] = []
 
 
 class GetAdmissionReqInput(BaseReq, kw_only=True):

@@ -862,7 +862,15 @@ class DeviceHandle:
                 done.op_id = fence
                 self._state_commits.push(committed, done)
         if pages:
-            executor.zero_cache_pages(pages)
+            # On the default stream only if this plan's copies, stores, loads
+            # or landing fences are there too; else on the forward's stream.
+            on_default = copies or cache_ops or remote_prefill is not None
+            executor.zero_cache_pages(
+                pages,
+                stream=(
+                    executor.default_stream if on_default else executor.execution_stream
+                ),
+            )
         if l2 is not None:
             if cache_ops:
                 # A load's or restore's destination may be a block that a
@@ -1549,7 +1557,7 @@ class DeviceHandle:
                     placement = runner.expert_placement
                     if enabled:
                         placement.reset_load()
-                    placement.load_rows.recording_enabled.fill_(enabled)
+                    placement.load_rows.set_recording_enabled(enabled)
 
     def apply_expert_placement(
         self,
@@ -1889,7 +1897,7 @@ def start_expert_load_window(executor: ModelExecutor) -> None:
         for placement in placements:
             placement.reset_load()
             if placement.load_rows.recording_enabled is not None:
-                placement.load_rows.recording_enabled.fill_(True)
+                placement.load_rows.set_recording_enabled(True)
 
 
 def arm_data_plane_sync_debug(device: str) -> None:
@@ -2373,6 +2381,7 @@ def build_device_side(
         gather_group_value_weight,
         partials_merge_shape,
         prepare_decode_exchange,
+        prepare_decode_multicast,
         reserve_decode_exchange,
         streams_group_value_projection,
         takes_group_value_weight,
@@ -2542,6 +2551,7 @@ def build_device_side(
                     default=0,
                 ),
             )
+            prepare_decode_multicast(kvp_group, dsa_attentions)
             streams = streams_group_value_projection(kvp_group)
             for attention, weight in value_attentions:
                 attention.group_value_streams = streams

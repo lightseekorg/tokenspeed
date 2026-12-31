@@ -420,8 +420,8 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (store_.GroupIsState(key.group_id)) {
         node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
-        node->latest_state_access_epoch =
-            std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+        store_.Boundaries().RaiseLatestStateAccessEpoch(
+            *node, std::max(metadata.eviction.last_access_epoch, metadata.max_access_epoch));
     }
     if (store_.DiskPool() != nullptr && !metadata.demoted && index.Membership(*store_.HostPool()) != prev_membership) {
         if (node == nullptr) {

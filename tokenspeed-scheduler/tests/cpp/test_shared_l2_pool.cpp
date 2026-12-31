@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -136,7 +136,7 @@ bool AllGranted(const SharedL2Pool::Reservation& reservation) {
 void Write(SharedL2Pool& pool, SharedL2Pool::ClientId client, const std::vector<CacheKey>& keys,
            std::optional<CheckpointTree::Checkpoint> checkpoint) {
     const SharedL2Pool::Reservation reservation = Reserve(pool, client, keys);
-    ASSERT_TRUE(AllGranted(reservation));
+    REQUIRE(AllGranted(reservation));
     std::vector<CheckpointTree::Checkpoint> checkpoints;
     if (checkpoint) checkpoints.push_back(std::move(*checkpoint));
     pool.Commit(client, reservation.ticket, checkpoints);
@@ -152,7 +152,7 @@ bool HoldsNone(const SharedL2Pool& pool, const std::vector<CacheKey>& keys) {
     return std::ranges::none_of(keys, [&](const CacheKey& key) { return host.ContainsHostCachedBlock(key); });
 }
 
-TEST(SharedL2Pool, OneClientResumesWhereAnotherPublished) {
+TEST_CASE("SharedL2Pool.OneClientResumesWhereAnotherPublished") {
     HybridPool pool(8);
     const Prompt first{Sequence(10)};
     Write(pool, 1, first.Keys({kState}), first.Checkpoint(1));
@@ -161,46 +161,46 @@ TEST(SharedL2Pool, OneClientResumesWhereAnotherPublished) {
     for (std::int32_t token : Sequence(6, 50)) longer.push_back(token);
     const SharedL2Pool::Hit hit = pool.Lookup(2, Prompt{longer}.Prefix());
 
-    EXPECT_EQ(hit.num_tokens, 10);
-    EXPECT_EQ(hit.kv_tokens, 10);
-    ASSERT_TRUE(hit.tail);
-    EXPECT_EQ(hit.tail->hash, first.tail->hash);
+    CHECK(hit.num_tokens == 10);
+    CHECK(hit.kv_tokens == 10);
+    REQUIRE(hit.tail);
+    CHECK(hit.tail->hash == first.tail->hash);
     std::vector<CacheKey> keys;
     std::set<std::pair<std::uint32_t, std::int32_t>> pages;
     for (const SharedL2Pool::Page& page : hit.pages) {
         keys.push_back(page.key);
         pages.emplace(page.key.group_id, page.pool_page);
-        EXPECT_GE(page.pool_page, 1);
+        CHECK(page.pool_page >= 1);
     }
     std::vector<CacheKey> expected = first.Keys({kState});
     const auto order = [](const CacheKey& key) { return std::pair{key.group_id, key.content_hash.ToString()}; };
     std::ranges::sort(keys, {}, order);
     std::ranges::sort(expected, {}, order);
-    EXPECT_EQ(keys, expected);
-    EXPECT_EQ(pages.size(), hit.pages.size());
-    EXPECT_EQ(pool.GetStats().pinned_blocks, 4);
-    EXPECT_EQ(pool.GetStats().open_lookups, 1u);
+    CHECK(keys == expected);
+    CHECK(pages.size() == hit.pages.size());
+    CHECK(pool.GetStats().pinned_blocks == 4);
+    CHECK(pool.GetStats().open_lookups == 1u);
     pool.Release(2, hit.ticket);
-    EXPECT_EQ(pool.GetStats().pinned_blocks, 0);
-    EXPECT_EQ(pool.GetStats().open_lookups, 0u);
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(SharedL2PoolTestAccess::Cache(pool)).empty());
+    CHECK(pool.GetStats().pinned_blocks == 0);
+    CHECK(pool.GetStats().open_lookups == 0u);
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(SharedL2PoolTestAccess::Cache(pool)).empty());
 }
 
-TEST(SharedL2Pool, ACheckpointWithoutItsStateBlocksGivesNoHit) {
+TEST_CASE("SharedL2Pool.ACheckpointWithoutItsStateBlocksGivesNoHit") {
     HybridPool pool(8);
     const Prompt first{Sequence(10)};
     Write(pool, 1, first.Keys({}), first.Checkpoint(1));
     const SharedL2Pool::Hit hit = pool.Lookup(2, first.Prefix());
-    EXPECT_EQ(hit.num_tokens, 0);
-    EXPECT_EQ(hit.ticket, 0u);
-    EXPECT_TRUE(hit.pages.empty());
+    CHECK(hit.num_tokens == 0);
+    CHECK(hit.ticket == 0u);
+    CHECK(hit.pages.empty());
     // The KV is there: a junction for the rank to cut its first chunk at.
-    EXPECT_EQ(hit.kv_tokens, 10);
-    EXPECT_EQ(pool.GetStats().checkpoints, 0u);
-    EXPECT_EQ(pool.GetStats().pinned_blocks, 0);
+    CHECK(hit.kv_tokens == 10);
+    CHECK(pool.GetStats().checkpoints == 0u);
+    CHECK(pool.GetStats().pinned_blocks == 0);
 }
 
-TEST(SharedL2Pool, KvPastTheLastCheckpointIsReportedWithTheHit) {
+TEST_CASE("SharedL2Pool.KvPastTheLastCheckpointIsReportedWithTheHit") {
     HybridPool pool(8);
     const Prompt checkpoint{Sequence(4)}, longer{Sequence(12)};
     Write(pool, 1, checkpoint.Keys({kState}), checkpoint.Checkpoint(1));
@@ -210,42 +210,42 @@ TEST(SharedL2Pool, KvPastTheLastCheckpointIsReportedWithTheHit) {
     Write(pool, 1, more, std::nullopt);
 
     const SharedL2Pool::Hit hit = pool.Lookup(2, Prompt{Sequence(16)}.Prefix());
-    EXPECT_EQ(hit.num_tokens, 4);
-    EXPECT_EQ(hit.kv_tokens, 12);
+    CHECK(hit.num_tokens == 4);
+    CHECK(hit.kv_tokens == 12);
     // Only the hit is pinned: the pages past the checkpoint are recomputed.
-    EXPECT_EQ(hit.pages.size(), 2u);
+    CHECK(hit.pages.size() == 2u);
     pool.Release(2, hit.ticket);
 }
 
-TEST(SharedL2Pool, BlocksThatArriveBeforeTheirCheckpointAreLinkedByALaterPublication) {
+TEST_CASE("SharedL2Pool.BlocksThatArriveBeforeTheirCheckpointAreLinkedByALaterPublication") {
     HybridPool pool(8);
     const Prompt first{Sequence(8)}, second{Sequence(14)};
     // The first turn's blocks land without their checkpoint (its rank no longer
     // knew it): they match, and rank by their own use.
     Write(pool, 1, first.Keys({kState}), std::nullopt);
-    EXPECT_EQ(pool.GetStats().checkpoints, 0u);
+    CHECK(pool.GetStats().checkpoints == 0u);
     const SharedL2Pool::Hit hit = pool.Lookup(2, second.Prefix());
-    EXPECT_EQ(hit.num_tokens, 8);
+    CHECK(hit.num_tokens == 8);
     pool.Release(2, hit.ticket);
 
     // The next turn's publication runs through the first turn's pages.
     std::vector<CacheKey> more = second.Keys({kState});
     more.erase(more.begin(), more.begin() + 2);
     Write(pool, 2, more, second.Checkpoint(1));
-    EXPECT_EQ(pool.GetStats().checkpoints, 1u);
-    EXPECT_EQ(pool.Lookup(2, Prompt{Sequence(20)}.Prefix()).num_tokens, 14);
+    CHECK(pool.GetStats().checkpoints == 1u);
+    CHECK(pool.Lookup(2, Prompt{Sequence(20)}.Prefix()).num_tokens == 14);
     const CacheCoordinator& cache = SharedL2PoolTestAccess::Cache(pool);
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(cache).empty());
     // Both checkpoints count under the conversation's first page.
     const BoundaryTree::Node* root =
         CacheCoordinatorTestAccess::BoundaryTreeOf(cache).Find(ContentHash{first.hashes.front()});
-    ASSERT_NE(root, nullptr);
-    EXPECT_EQ(root->parent, nullptr);
-    EXPECT_EQ(root->checkpoint_boundaries_in_subtree[BoundaryTree::kHost], 2);
+    REQUIRE(root != nullptr);
+    CHECK(root->parent == nullptr);
+    CHECK(root->checkpoint_boundaries_in_subtree[BoundaryTree::kHost] == 2);
     pool.Disconnect(2);
 }
 
-TEST(SharedL2Pool, APoolMissingAPromptsFirstPageHasNoHit) {
+TEST_CASE("SharedL2Pool.APoolMissingAPromptsFirstPageHasNoHit") {
     HybridPool pool(8);
     const Prompt prompt{Sequence(12)};
     std::vector<CacheKey> keys = prompt.Keys({kState});
@@ -253,83 +253,83 @@ TEST(SharedL2Pool, APoolMissingAPromptsFirstPageHasNoHit) {
     Write(pool, 1, keys, prompt.Checkpoint(1));
 
     const SharedL2Pool::Hit hit = pool.Lookup(2, prompt.Prefix());
-    EXPECT_EQ(hit.num_tokens, 0);
-    EXPECT_EQ(hit.kv_tokens, 0);
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(SharedL2PoolTestAccess::Cache(pool)).empty());
+    CHECK(hit.num_tokens == 0);
+    CHECK(hit.kv_tokens == 0);
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(SharedL2PoolTestAccess::Cache(pool)).empty());
 }
 
-TEST(SharedL2Pool, PinnedPagesAreNotEvictedUntilReleased) {
+TEST_CASE("SharedL2Pool.PinnedPagesAreNotEvictedUntilReleased") {
     // Full packs two blocks per LCM block: the first prompt fills two Full and
     // one State LCM block, leaving one LCM block and one Full slot free.
     HybridPool pool(4);
     const Prompt first{Sequence(10)};
     Write(pool, 1, first.Keys({kState}), first.Checkpoint(1));
     const SharedL2Pool::Hit hit = pool.Lookup(2, first.Prefix());
-    ASSERT_EQ(hit.num_tokens, 10);
+    REQUIRE(hit.num_tokens == 10);
 
     const Prompt second{Sequence(16, 100)};
     const std::vector<CacheKey> second_keys = second.Keys({});
     const SharedL2Pool::Reservation crowded = Reserve(pool, 1, second_keys);
-    EXPECT_EQ(std::ranges::count(crowded.pages, SharedL2Pool::kNoPlacement), 1);
-    EXPECT_TRUE(HoldsAll(pool, first.Keys({kState})));
+    CHECK(std::ranges::count(crowded.pages, SharedL2Pool::kNoPlacement) == 1);
+    CHECK(HoldsAll(pool, first.Keys({kState})));
     pool.Commit(1, crowded.ticket, {});
 
     pool.Release(2, hit.ticket);
     const auto refused = std::ranges::find(crowded.pages, SharedL2Pool::kNoPlacement) - crowded.pages.begin();
     const SharedL2Pool::Reservation retry = Reserve(pool, 1, std::span{second_keys}.subspan(refused, 1));
-    EXPECT_GE(retry.pages.front(), 1);
-    EXPECT_FALSE(HoldsAll(pool, first.Keys({kState})));
+    CHECK(retry.pages.front() >= 1);
+    CHECK_FALSE(HoldsAll(pool, first.Keys({kState})));
     pool.Disconnect(1);
 }
 
-TEST(SharedL2Pool, EachBlockIsWrittenOnce) {
+TEST_CASE("SharedL2Pool.EachBlockIsWrittenOnce") {
     HybridPool pool(8);
     const Prompt prompt{Sequence(8)};
     const std::vector<CacheKey> keys = prompt.Keys({kState});
 
     const SharedL2Pool::Reservation first = Reserve(pool, 1, keys);
-    EXPECT_TRUE(AllGranted(first));
-    EXPECT_EQ(pool.GetStats().reserved_blocks, keys.size());
+    CHECK(AllGranted(first));
+    CHECK(pool.GetStats().reserved_blocks == keys.size());
     const SharedL2Pool::Reservation racing = Reserve(pool, 2, keys);
-    EXPECT_EQ(racing.ticket, 0u);
-    EXPECT_EQ(std::ranges::count(racing.pages, SharedL2Pool::kInFlight), static_cast<std::ptrdiff_t>(keys.size()));
+    CHECK(racing.ticket == 0u);
+    CHECK(std::ranges::count(racing.pages, SharedL2Pool::kInFlight) == static_cast<std::ptrdiff_t>(keys.size()));
 
     pool.Disconnect(1);
-    EXPECT_EQ(pool.GetStats().reserved_blocks, 0u);
+    CHECK(pool.GetStats().reserved_blocks == 0u);
     const SharedL2Pool::Reservation second = Reserve(pool, 2, keys);
-    EXPECT_TRUE(AllGranted(second));
+    CHECK(AllGranted(second));
     pool.Commit(2, second.ticket, std::vector{prompt.Checkpoint(1)});
-    EXPECT_TRUE(HoldsAll(pool, keys));
-    EXPECT_EQ(Reserve(pool, 1, keys).ticket, 0u);
+    CHECK(HoldsAll(pool, keys));
+    CHECK(Reserve(pool, 1, keys).ticket == 0u);
 
     // A key named twice in one reservation gets one page.
     const Prompt other{Sequence(4, 100)};
     const std::vector<CacheKey> twice{other.Keys({}).front(), other.Keys({}).front()};
     const SharedL2Pool::Reservation repeated = Reserve(pool, 1, twice);
-    EXPECT_GE(repeated.pages[0], 1);
-    EXPECT_EQ(repeated.pages[1], SharedL2Pool::kInFlight);
+    CHECK(repeated.pages[0] >= 1);
+    CHECK(repeated.pages[1] == SharedL2Pool::kInFlight);
     pool.Disconnect(1);
 }
 
-TEST(SharedL2Pool, ADisconnectedClientLeavesNothingHeld) {
+TEST_CASE("SharedL2Pool.ADisconnectedClientLeavesNothingHeld") {
     HybridPool pool(8);
     const Prompt first{Sequence(8)};
     Write(pool, 1, first.Keys({kState}), first.Checkpoint(1));
     const Prompt second{Sequence(8, 100)};
-    ASSERT_GT(pool.Lookup(2, first.Prefix()).num_tokens, 0);
+    REQUIRE(pool.Lookup(2, first.Prefix()).num_tokens > 0);
     const SharedL2Pool::Reservation reservation = Reserve(pool, 2, second.Keys({kState}));
-    ASSERT_NE(reservation.ticket, 0u);
+    REQUIRE(reservation.ticket != 0u);
 
     pool.Disconnect(2);
 
     const SharedL2Pool::Stats stats = pool.GetStats();
-    EXPECT_EQ(stats.pinned_blocks, 0);
-    EXPECT_EQ(stats.reserved_blocks, 0u);
-    EXPECT_EQ(stats.open_lookups, 0u);
+    CHECK(stats.pinned_blocks == 0);
+    CHECK(stats.reserved_blocks == 0u);
+    CHECK(stats.open_lookups == 0u);
     // Its late commit finds nothing reserved; another client writes the keys.
-    EXPECT_THROW(pool.Commit(2, reservation.ticket, std::vector{second.Checkpoint(1)}), std::invalid_argument);
-    EXPECT_TRUE(HoldsNone(pool, second.Keys({kState})));
-    EXPECT_NE(Reserve(pool, 3, second.Keys({kState})).ticket, 0u);
+    CHECK_THROWS_AS(pool.Commit(2, reservation.ticket, std::vector{second.Checkpoint(1)}), std::invalid_argument);
+    CHECK(HoldsNone(pool, second.Keys({kState})));
+    CHECK(Reserve(pool, 3, second.Keys({kState})).ticket != 0u);
     pool.Disconnect(3);
 }
 
@@ -346,46 +346,46 @@ struct Lineage {
     }
 };
 
-TEST(SharedL2Pool, EvictionTakesACheckpointLaterTurnsSupersedeBeforeAnOlderLeaf) {
+TEST_CASE("SharedL2Pool.EvictionTakesACheckpointLaterTurnsSupersedeBeforeAnOlderLeaf") {
     for (const std::int64_t retention : {std::int64_t{0}, kRetention}) {
-        SCOPED_TRACE(retention);
+        INFO(retention);
         TwoStatePool pool(8, /*headroom_lcm_blocks=*/0, retention);
         const Lineage lineage(pool);
-        EXPECT_EQ(pool.GetStats().checkpoints, 4u);
+        CHECK(pool.GetStats().checkpoints == 4u);
         const std::vector<CacheKey> next = StateKeys(Prompt{Sequence(16)});
         const SharedL2Pool::Reservation reservation = Reserve(pool, 9, next);
-        EXPECT_TRUE(AllGranted(reservation));
-        EXPECT_EQ(pool.GetStats().evicted_blocks, 2u);
+        CHECK(AllGranted(reservation));
+        CHECK(pool.GetStats().evicted_blocks == 2u);
         if (retention == 0) {
             // Each entry by its own use: the oldest goes.
-            EXPECT_TRUE(HoldsNone(pool, StateKeys(lineage.unrelated)));
-            EXPECT_TRUE(HoldsAll(pool, StateKeys(lineage.a)));
+            CHECK(HoldsNone(pool, StateKeys(lineage.unrelated)));
+            CHECK(HoldsAll(pool, StateKeys(lineage.a)));
         } else {
             // A lies two turns behind the newest checkpoint of its branch.
-            EXPECT_TRUE(HoldsAll(pool, StateKeys(lineage.unrelated)));
-            EXPECT_TRUE(HoldsNone(pool, StateKeys(lineage.a)));
+            CHECK(HoldsAll(pool, StateKeys(lineage.unrelated)));
+            CHECK(HoldsNone(pool, StateKeys(lineage.a)));
         }
-        EXPECT_TRUE(HoldsAll(pool, StateKeys(lineage.b)));
-        EXPECT_TRUE(HoldsAll(pool, StateKeys(lineage.c)));
+        CHECK(HoldsAll(pool, StateKeys(lineage.b)));
+        CHECK(HoldsAll(pool, StateKeys(lineage.c)));
         pool.Disconnect(9);
     }
 }
 
-TEST(SharedL2Pool, AnEvictedCheckpointTakesItsOtherStateBlocksAlong) {
+TEST_CASE("SharedL2Pool.AnEvictedCheckpointTakesItsOtherStateBlocksAlong") {
     TwoStatePool pool(8, /*headroom_lcm_blocks=*/0);
     const Lineage lineage(pool);
     // One page is asked for; a checkpoint resumes only with every State
     // group's block, so both of A's leave.
     const std::vector<CacheKey> next = StateKeys(Prompt{Sequence(16)});
     const SharedL2Pool::Reservation reservation = Reserve(pool, 9, std::span{next}.first(1));
-    ASSERT_GE(reservation.pages.front(), 1);
-    EXPECT_TRUE(HoldsNone(pool, StateKeys(lineage.a)));
-    EXPECT_TRUE(HoldsAll(pool, StateKeys(lineage.unrelated)));
-    EXPECT_EQ(pool.GetStats().checkpoints, 3u);
+    REQUIRE(reservation.pages.front() >= 1);
+    CHECK(HoldsNone(pool, StateKeys(lineage.a)));
+    CHECK(HoldsAll(pool, StateKeys(lineage.unrelated)));
+    CHECK(pool.GetStats().checkpoints == 3u);
     pool.Disconnect(9);
 }
 
-TEST(SharedL2Pool, OneRequestsCheckpointsAreNoTurnApart) {
+TEST_CASE("SharedL2Pool.OneRequestsCheckpointsAreNoTurnApart") {
     // A and B come from one request of one client (an in-forward checkpoint
     // and its prompt end), C from the next turn: A is one turn behind the
     // newest checkpoint, as B is.
@@ -395,74 +395,74 @@ TEST(SharedL2Pool, OneRequestsCheckpointsAreNoTurnApart) {
     Write(pool, 2, StateKeys(b), b.Checkpoint(7));
     Write(pool, 2, StateKeys(c), c.Checkpoint(9));
     const CheckpointTree& tree = SharedL2PoolTestAccess::Cache(pool).Checkpoints();
-    EXPECT_EQ(tree.Distance(a.End()), 1);
-    EXPECT_EQ(tree.Distance(b.End()), 1);
-    EXPECT_EQ(tree.Distance(c.End()), 0);
+    CHECK(tree.Distance(a.End()) == 1);
+    CHECK(tree.Distance(b.End()) == 1);
+    CHECK(tree.Distance(c.End()) == 0);
     // Another client's request under the same epoch is another request.
     Write(pool, 3, StateKeys(d), d.Checkpoint(9));
-    EXPECT_EQ(tree.Distance(c.End()), 1);
-    EXPECT_EQ(tree.Distance(a.End()), 2);
+    CHECK(tree.Distance(c.End()) == 1);
+    CHECK(tree.Distance(a.End()) == 2);
 }
 
-TEST(SharedL2Pool, AReservationRestoresTheHeadroomOldestFirst) {
+TEST_CASE("SharedL2Pool.AReservationRestoresTheHeadroomOldestFirst") {
     TwoStatePool pool(10, /*headroom_lcm_blocks=*/4);
     std::vector<Prompt> prompts;
     for (std::int32_t i = 0; i < 5; ++i) prompts.emplace_back(Sequence(4, 100 * (i + 1)));
     for (std::int32_t i = 0; i < 4; ++i) Write(pool, 1, StateKeys(prompts[i]), prompts[i].Checkpoint(i));
-    EXPECT_EQ(pool.GetStats().empty_lcm_blocks, 2);
+    CHECK(pool.GetStats().empty_lcm_blocks == 2);
 
     const SharedL2Pool::Reservation reservation = Reserve(pool, 2, StateKeys(prompts[4]));
-    ASSERT_TRUE(AllGranted(reservation));
-    EXPECT_EQ(pool.GetStats().empty_lcm_blocks, 4);
-    EXPECT_TRUE(HoldsNone(pool, StateKeys(prompts[0])));
-    EXPECT_TRUE(HoldsNone(pool, StateKeys(prompts[1])));
-    EXPECT_TRUE(HoldsAll(pool, StateKeys(prompts[2])));
-    EXPECT_TRUE(HoldsAll(pool, StateKeys(prompts[3])));
+    REQUIRE(AllGranted(reservation));
+    CHECK(pool.GetStats().empty_lcm_blocks == 4);
+    CHECK(HoldsNone(pool, StateKeys(prompts[0])));
+    CHECK(HoldsNone(pool, StateKeys(prompts[1])));
+    CHECK(HoldsAll(pool, StateKeys(prompts[2])));
+    CHECK(HoldsAll(pool, StateKeys(prompts[3])));
     pool.Disconnect(2);
 }
 
-TEST(SharedL2Pool, AHeadroomRefillReachesItsTargetFromAnyEmptyCount) {
+TEST_CASE("SharedL2Pool.AHeadroomRefillReachesItsTargetFromAnyEmptyCount") {
     TwoStatePool pool(10, /*headroom_lcm_blocks=*/6);
     std::vector<Prompt> prompts;
     for (std::int32_t i = 0; i < 4; ++i) prompts.emplace_back(Sequence(4, 100 * (i + 1)));
     for (std::int32_t i = 0; i < 3; ++i) Write(pool, 1, StateKeys(prompts[i]), prompts[i].Checkpoint(i));
-    ASSERT_EQ(pool.GetStats().empty_lcm_blocks, 4);
+    REQUIRE(pool.GetStats().empty_lcm_blocks == 4);
 
     // Two empty blocks remain after this reservation, below half the headroom:
     // the refill evicts the two oldest checkpoints to get back to six.
     const SharedL2Pool::Reservation reservation = Reserve(pool, 2, StateKeys(prompts[3]));
-    ASSERT_TRUE(AllGranted(reservation));
-    EXPECT_EQ(pool.GetStats().empty_lcm_blocks, 6);
-    EXPECT_TRUE(HoldsNone(pool, StateKeys(prompts[0])));
-    EXPECT_TRUE(HoldsNone(pool, StateKeys(prompts[1])));
-    EXPECT_TRUE(HoldsAll(pool, StateKeys(prompts[2])));
+    REQUIRE(AllGranted(reservation));
+    CHECK(pool.GetStats().empty_lcm_blocks == 6);
+    CHECK(HoldsNone(pool, StateKeys(prompts[0])));
+    CHECK(HoldsNone(pool, StateKeys(prompts[1])));
+    CHECK(HoldsAll(pool, StateKeys(prompts[2])));
     pool.Disconnect(2);
 }
 
-TEST(SharedL2Pool, AClearWaitsForHeldPagesThenEmptiesThePool) {
+TEST_CASE("SharedL2Pool.AClearWaitsForHeldPagesThenEmptiesThePool") {
     HybridPool pool(8);
     const Prompt prompt{Sequence(8)};
     Write(pool, 1, prompt.Keys({kState}), prompt.Checkpoint(1));
     const SharedL2Pool::Hit hit = pool.Lookup(2, prompt.Prefix());
-    ASSERT_GT(hit.num_tokens, 0);
-    EXPECT_FALSE(pool.ClearCache());
-    EXPECT_TRUE(HoldsAll(pool, prompt.Keys({kState})));
+    REQUIRE(hit.num_tokens > 0);
+    CHECK_FALSE(pool.ClearCache());
+    CHECK(HoldsAll(pool, prompt.Keys({kState})));
     pool.Release(2, hit.ticket);
 
     const Prompt writing{Sequence(4, 100)};
     const SharedL2Pool::Reservation reservation = Reserve(pool, 2, writing.Keys({}));
-    EXPECT_FALSE(pool.ClearCache());
+    CHECK_FALSE(pool.ClearCache());
     // The client leaves before it commits.
     pool.Disconnect(2);
 
-    EXPECT_TRUE(pool.ClearCache());
-    EXPECT_EQ(pool.Lookup(2, prompt.Prefix()).num_tokens, 0);
-    EXPECT_EQ(pool.GetStats().empty_lcm_blocks, 8);
-    EXPECT_EQ(pool.GetStats().checkpoints, 0u);
-    EXPECT_THROW(pool.Commit(2, reservation.ticket, {}), std::invalid_argument);
+    CHECK(pool.ClearCache());
+    CHECK(pool.Lookup(2, prompt.Prefix()).num_tokens == 0);
+    CHECK(pool.GetStats().empty_lcm_blocks == 8);
+    CHECK(pool.GetStats().checkpoints == 0u);
+    CHECK_THROWS_AS(pool.Commit(2, reservation.ticket, {}), std::invalid_argument);
 }
 
-TEST(SharedL2Pool, ATouchedEntryOutlivesAnOlderUntouchedOne) {
+TEST_CASE("SharedL2Pool.ATouchedEntryOutlivesAnOlderUntouchedOne") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
     SharedL2Pool pool(specs, kPage, {1}, 2, /*headroom_lcm_blocks=*/0, kRetention, 0);
@@ -475,13 +475,13 @@ TEST(SharedL2Pool, ATouchedEntryOutlivesAnOlderUntouchedOne) {
     pool.Touch(touched);
 
     const SharedL2Pool::Reservation reservation = Reserve(pool, 2, incoming.Keys({}));
-    EXPECT_TRUE(AllGranted(reservation));
-    EXPECT_TRUE(HoldsAll(pool, older.Keys({})));
-    EXPECT_FALSE(HoldsAll(pool, newer.Keys({})));
+    CHECK(AllGranted(reservation));
+    CHECK(HoldsAll(pool, older.Keys({})));
+    CHECK_FALSE(HoldsAll(pool, newer.Keys({})));
     pool.Disconnect(2);
 }
 
-TEST(SharedL2Pool, AReservationKeepsTheKeysItAnswersHeld) {
+TEST_CASE("SharedL2Pool.AReservationKeepsTheKeysItAnswersHeld") {
     // The pool is full and its oldest entries are a prompt's two KV pages; the
     // checkpoint behind them is not there. A rank that computed the prompt
     // again offers the pages with the checkpoint: the pages are held, and the
@@ -490,16 +490,16 @@ TEST(SharedL2Pool, AReservationKeepsTheKeysItAnswersHeld) {
     const Prompt prompt{Sequence(8)}, other{Sequence(16, 100)};
     Write(pool, 1, prompt.Keys({}), std::nullopt);
     Write(pool, 1, other.Keys({}), std::nullopt);
-    ASSERT_EQ(pool.GetStats().empty_lcm_blocks, 0);
+    REQUIRE(pool.GetStats().empty_lcm_blocks == 0);
 
     const SharedL2Pool::Reservation reservation = Reserve(pool, 2, prompt.Keys({kState}));
-    EXPECT_EQ(reservation.pages[0], SharedL2Pool::kHostCached);
-    EXPECT_EQ(reservation.pages[1], SharedL2Pool::kHostCached);
-    ASSERT_GE(reservation.pages[2], 1);
-    EXPECT_TRUE(HoldsAll(pool, prompt.Keys({})));
+    CHECK(reservation.pages[0] == SharedL2Pool::kHostCached);
+    CHECK(reservation.pages[1] == SharedL2Pool::kHostCached);
+    REQUIRE(reservation.pages[2] >= 1);
+    CHECK(HoldsAll(pool, prompt.Keys({})));
     pool.Commit(2, reservation.ticket, std::vector{prompt.Checkpoint(1)});
     const SharedL2Pool::Hit hit = pool.Lookup(3, prompt.Prefix());
-    EXPECT_EQ(hit.num_tokens, 8);
+    CHECK(hit.num_tokens == 8);
     pool.Release(3, hit.ticket);
 
     // Held keys are refreshed also when the reservation asks for no page.
@@ -509,61 +509,61 @@ TEST(SharedL2Pool, AReservationKeepsTheKeysItAnswersHeld) {
     const Prompt older{Sequence(4)}, newer{Sequence(4, 100)}, incoming{Sequence(4, 200)};
     Write(small, 1, older.Keys({}), std::nullopt);
     Write(small, 1, newer.Keys({}), std::nullopt);
-    EXPECT_EQ(Reserve(small, 2, older.Keys({})).ticket, 0u);
-    EXPECT_TRUE(AllGranted(Reserve(small, 2, incoming.Keys({}))));
-    EXPECT_TRUE(HoldsAll(small, older.Keys({})));
-    EXPECT_TRUE(HoldsNone(small, newer.Keys({})));
+    CHECK(Reserve(small, 2, older.Keys({})).ticket == 0u);
+    CHECK(AllGranted(Reserve(small, 2, incoming.Keys({}))));
+    CHECK(HoldsAll(small, older.Keys({})));
+    CHECK(HoldsNone(small, newer.Keys({})));
     small.Disconnect(2);
 }
 
-TEST(SharedL2Pool, EachLookupPinsItsHitUntilItsOwnTicketIsReleased) {
+TEST_CASE("SharedL2Pool.EachLookupPinsItsHitUntilItsOwnTicketIsReleased") {
     HybridPool pool(8);
     const Prompt prompt{Sequence(10)};
     Write(pool, 1, prompt.Keys({kState}), prompt.Checkpoint(1));
 
     const SharedL2Pool::Hit first = pool.Lookup(2, prompt.Prefix());
     const SharedL2Pool::Hit second = pool.Lookup(2, prompt.Prefix());
-    ASSERT_NE(first.ticket, 0u);
-    ASSERT_NE(second.ticket, first.ticket);
-    EXPECT_EQ(pool.GetStats().open_lookups, 2u);
+    REQUIRE(first.ticket != 0u);
+    REQUIRE(second.ticket != first.ticket);
+    CHECK(pool.GetStats().open_lookups == 2u);
 
     pool.Release(2, first.ticket);
     // A ticket is its client's: another client's release is refused, and so
     // is a second release of a ticket.
-    EXPECT_THROW(pool.Release(/*client=*/77, second.ticket), std::invalid_argument);
-    EXPECT_THROW(pool.Release(2, first.ticket), std::invalid_argument);
+    CHECK_THROWS_AS(pool.Release(/*client=*/77, second.ticket), std::invalid_argument);
+    CHECK_THROWS_AS(pool.Release(2, first.ticket), std::invalid_argument);
     // The other lookup still pins the pages.
-    EXPECT_EQ(pool.GetStats().open_lookups, 1u);
-    EXPECT_EQ(pool.GetStats().pinned_blocks, 4);
+    CHECK(pool.GetStats().open_lookups == 1u);
+    CHECK(pool.GetStats().pinned_blocks == 4);
     pool.Release(2, second.ticket);
-    EXPECT_EQ(pool.GetStats().open_lookups, 0u);
-    EXPECT_EQ(pool.GetStats().pinned_blocks, 0);
+    CHECK(pool.GetStats().open_lookups == 0u);
+    CHECK(pool.GetStats().pinned_blocks == 0);
 }
 
-TEST(SharedL2Pool, ABucketIsCarriedPerKeyAndCheckedAgainstItsGroup) {
+TEST_CASE("SharedL2Pool.ABucketIsCarriedPerKeyAndCheckedAgainstItsGroup") {
     HybridPool pool(8);
     const Prompt prompt{Sequence(10)};
     const std::vector<CacheKey> keys = prompt.Keys({kState});
     // Replicated groups have one bucket.
     std::vector<std::int32_t> buckets(keys.size(), 0);
     buckets.back() = 1;
-    EXPECT_THROW(pool.Reserve(1, keys, buckets), std::invalid_argument);
-    EXPECT_THROW(pool.Reserve(1, keys, std::span{buckets}.first(1)), std::invalid_argument);
-    EXPECT_EQ(pool.GetStats().reserved_blocks, 0u);
+    CHECK_THROWS_AS(pool.Reserve(1, keys, buckets), std::invalid_argument);
+    CHECK_THROWS_AS(pool.Reserve(1, keys, std::span{buckets}.first(1)), std::invalid_argument);
+    CHECK(pool.GetStats().reserved_blocks == 0u);
 
     Write(pool, 1, keys, prompt.Checkpoint(1));
     const SharedL2Pool::Hit hit = pool.Lookup(2, prompt.Prefix());
-    ASSERT_EQ(hit.pages.size(), keys.size());
-    for (const SharedL2Pool::Page& page : hit.pages) EXPECT_EQ(page.bucket, 0);
+    REQUIRE(hit.pages.size() == keys.size());
+    for (const SharedL2Pool::Page& page : hit.pages) CHECK(page.bucket == 0);
     pool.Release(2, hit.ticket);
 
     std::vector<CacheGroupSpec> sharded = HybridSpecs();
     sharded.front().shard_count = 2;
-    EXPECT_THROW(SharedL2Pool(sharded, kPage, {2, 1}, 8, 0, kRetention, 0), std::invalid_argument);
-    EXPECT_THROW(SharedL2Pool(HybridSpecs(), kPage, {2}, 8, 0, kRetention, 0), std::invalid_argument);
+    CHECK_THROWS_AS(SharedL2Pool(sharded, kPage, {2, 1}, 8, 0, kRetention, 0), std::invalid_argument);
+    CHECK_THROWS_AS(SharedL2Pool(HybridSpecs(), kPage, {2}, 8, 0, kRetention, 0), std::invalid_argument);
 }
 
-TEST(SharedL2Pool, MisusedCallsAreRefusedBeforeAnythingChanges) {
+TEST_CASE("SharedL2Pool.MisusedCallsAreRefusedBeforeAnythingChanges") {
     HybridPool pool(8);
     const Prompt prompt{Sequence(10)};
     const std::vector<CacheKey> keys = prompt.Keys({kState});
@@ -572,67 +572,67 @@ TEST(SharedL2Pool, MisusedCallsAreRefusedBeforeAnythingChanges) {
     // Tokens that do not cover the pages and the tail.
     CheckpointTree::Checkpoint short_tokens = prompt.Checkpoint(1);
     short_tokens.tokens.pop_back();
-    EXPECT_THROW(pool.Commit(1, reservation.ticket, std::vector{short_tokens}), std::invalid_argument);
-    EXPECT_EQ(pool.GetStats().reserved_blocks, keys.size());
+    CHECK_THROWS_AS(pool.Commit(1, reservation.ticket, std::vector{short_tokens}), std::invalid_argument);
+    CHECK(pool.GetStats().reserved_blocks == keys.size());
     pool.Commit(1, reservation.ticket, std::vector{prompt.Checkpoint(1)});
 
     const std::vector<CacheKey> unknown_group{CacheKey{.group_id = 2, .content_hash = prompt.End()}};
-    EXPECT_THROW(Reserve(pool, 1, unknown_group), std::invalid_argument);
-    EXPECT_THROW(pool.Touch(unknown_group), std::invalid_argument);
+    CHECK_THROWS_AS(Reserve(pool, 1, unknown_group), std::invalid_argument);
+    CHECK_THROWS_AS(pool.Touch(unknown_group), std::invalid_argument);
     const std::vector<CacheKey> unhashed{CacheKey{.group_id = kFull}};
-    EXPECT_THROW(Reserve(pool, 1, unhashed), std::invalid_argument);
+    CHECK_THROWS_AS(Reserve(pool, 1, unhashed), std::invalid_argument);
     const std::vector<CacheKey> other_namespace{
         CacheKey{.namespace_id = 1, .group_id = kFull, .content_hash = prompt.End()}};
-    EXPECT_THROW(Reserve(pool, 1, other_namespace), std::invalid_argument);
-    EXPECT_THROW(HybridPool(8, /*headroom_lcm_blocks=*/8), std::invalid_argument);
+    CHECK_THROWS_AS(Reserve(pool, 1, other_namespace), std::invalid_argument);
+    CHECK_THROWS_AS(HybridPool(8, /*headroom_lcm_blocks=*/8), std::invalid_argument);
     // A group's pages are int32 block ids: a pool one page past that range is
     // refused, so the headroom's blocks, fewer than the pool's, fit as well.
-    EXPECT_THROW(SharedL2Pool(HybridSpecs(), kPage, {1 << 16, 1}, 1 << 15, 0, kRetention, 0), std::runtime_error);
+    CHECK_THROWS_AS(SharedL2Pool(HybridSpecs(), kPage, {1 << 16, 1}, 1 << 15, 0, kRetention, 0), std::runtime_error);
 
     // A lookup whose tokens do not reach its bound, or whose bound is negative.
     PromptPrefix lookup = prompt.Prefix();
     lookup.max_tokens += 1;
-    EXPECT_THROW(pool.Lookup(2, lookup), std::invalid_argument);
+    CHECK_THROWS_AS(pool.Lookup(2, lookup), std::invalid_argument);
     lookup.max_tokens = -kPage;
-    EXPECT_THROW(pool.Lookup(2, lookup), std::invalid_argument);
-    EXPECT_EQ(pool.GetStats().open_lookups, 0u);
+    CHECK_THROWS_AS(pool.Lookup(2, lookup), std::invalid_argument);
+    CHECK(pool.GetStats().open_lookups == 0u);
     lookup.max_tokens = static_cast<std::int32_t>(prompt.tokens.size());
     const SharedL2Pool::Hit hit = pool.Lookup(2, lookup);
-    EXPECT_EQ(hit.num_tokens, 10);
+    CHECK(hit.num_tokens == 10);
     pool.Release(2, hit.ticket);
 }
 
-TEST(SharedL2Pool, StateOnlyLookupClaimsHostCheckpointsWithoutADevicePrefix) {
+TEST_CASE("SharedL2Pool.StateOnlyLookupClaimsHostCheckpointsWithoutADevicePrefix") {
     for (const std::int32_t tokens : {1, 3, 4, 5, 8}) {
-        SCOPED_TRACE(tokens);
+        INFO(tokens);
         TwoStatePool pool(4, /*headroom_lcm_blocks=*/0);
         const Prompt prompt{Sequence(tokens)};
         const auto keys = StateKeys(prompt);
         Write(pool, 1, keys, prompt.Checkpoint(1));
 
         const auto probe = SharedL2PoolTestAccess::Cache(pool).Prober().ProbePromptPrefix(prompt.Prefix());
-        EXPECT_EQ(probe.device.num_common_tokens, 0);
-        EXPECT_EQ(probe.device.full_page_tokens, 0);
-        EXPECT_EQ(probe.host.num_common_tokens, tokens);
+        CHECK(probe.device.num_common_tokens == 0);
+        CHECK(probe.device.full_page_tokens == 0);
+        CHECK(probe.host.num_common_tokens == tokens);
 
         const auto hit = pool.Lookup(2, prompt.Prefix());
-        EXPECT_EQ(hit.num_tokens, tokens);
-        ASSERT_EQ(hit.pages.size(), keys.size());
-        for (std::size_t i = 0; i < keys.size(); ++i) EXPECT_EQ(hit.pages[i].key, keys[i]);
-        EXPECT_EQ(pool.GetStats().pinned_blocks, keys.size());
+        CHECK(hit.num_tokens == tokens);
+        REQUIRE(hit.pages.size() == keys.size());
+        for (std::size_t i = 0; i < keys.size(); ++i) CHECK(hit.pages[i].key == keys[i]);
+        CHECK(pool.GetStats().pinned_blocks == std::ssize(keys));
         pool.Release(2, hit.ticket);
-        EXPECT_EQ(pool.GetStats().pinned_blocks, 0);
+        CHECK(pool.GetStats().pinned_blocks == 0);
     }
 }
 
-TEST(SharedL2Pool, EveryLookupCountsOneRequestOfTheRetentionWindow) {
+TEST_CASE("SharedL2Pool.EveryLookupCountsOneRequestOfTheRetentionWindow") {
     // The window is four requests. Until four lookups have arrived, every
     // entry counts as used within it, and A, which B supersedes, leaves before
     // the oldest entry. From the fourth on A ranks as if last used four
     // requests ago, or at its own use, which is older: the oldest entry leaves
     // first. A lookup counts whether it hits or not.
     for (const std::uint64_t lookups : {std::uint64_t{3}, std::uint64_t{4}}) {
-        SCOPED_TRACE(lookups);
+        INFO(lookups);
         TwoStatePool pool(8, /*headroom_lcm_blocks=*/0, /*retention=*/4);
         const Prompt stale{{90, 91, 92, 93}}, recent{{80, 81, 82, 83}}, a{Sequence(4)}, b{Sequence(8)};
         std::uint64_t access_epoch = 0;
@@ -641,18 +641,18 @@ TEST(SharedL2Pool, EveryLookupCountsOneRequestOfTheRetentionWindow) {
         }
         for (std::uint64_t lookup = 1; lookup <= lookups; ++lookup) {
             if (lookup % 2 == 1) {
-                EXPECT_EQ(pool.Lookup(2, Prompt{Sequence(4, 500)}.Prefix()).ticket, 0u);
+                CHECK(pool.Lookup(2, Prompt{Sequence(4, 500)}.Prefix()).ticket == 0u);
                 continue;
             }
             const SharedL2Pool::Hit hit = pool.Lookup(2, recent.Prefix());
-            ASSERT_NE(hit.ticket, 0u);
+            REQUIRE(hit.ticket != 0u);
             pool.Release(2, hit.ticket);
         }
-        ASSERT_TRUE(AllGranted(Reserve(pool, 3, StateKeys(Prompt{Sequence(4, 600)}))));
-        EXPECT_EQ(HoldsNone(pool, StateKeys(a)), lookups < 4);
-        EXPECT_EQ(HoldsNone(pool, StateKeys(stale)), lookups == 4);
-        EXPECT_TRUE(HoldsAll(pool, StateKeys(recent)));
-        EXPECT_TRUE(HoldsAll(pool, StateKeys(b)));
+        REQUIRE(AllGranted(Reserve(pool, 3, StateKeys(Prompt{Sequence(4, 600)}))));
+        CHECK(HoldsNone(pool, StateKeys(a)) == (lookups < 4));
+        CHECK(HoldsNone(pool, StateKeys(stale)) == (lookups == 4));
+        CHECK(HoldsAll(pool, StateKeys(recent)));
+        CHECK(HoldsAll(pool, StateKeys(b)));
         pool.Disconnect(3);
     }
 }
@@ -679,11 +679,11 @@ struct LocalHostTier {
             const std::vector<std::uint32_t> groups{0, 1};
             const std::vector<std::int32_t> buckets{0, 0};
             batch = cache.Host().AcquireHostBlocks(groups, buckets);
-            ASSERT_EQ(batch.stats.allocated, keys.size());
+            REQUIRE(batch.stats.allocated == keys.size());
         }
         std::vector<BlockTable> tables(2);
         auto admission = AdmitForTest(cache, tables, 0);
-        ASSERT_TRUE(admission);
+        REQUIRE(admission);
         cache.CacheCompletedBlocks(
             tables,
             RequestProgress{.completed_pages = CompletedPages{.tokens = point.tokens,
@@ -702,7 +702,7 @@ struct LocalHostTier {
                                        *point.tail);
         }
         admission.reset();
-        ASSERT_TRUE(cache.ClearDeviceCache());
+        REQUIRE(cache.ClearDeviceCache());
     }
     // A new request resumes at the probe's Host hit and leaves.
     void Resume(const PromptPrefix& prefix) {
@@ -710,11 +710,11 @@ struct LocalHostTier {
             std::vector<BlockTable> tables(2);
             auto admission = AdmitForTest(cache, tables, cache.Prober().ProbePromptPrefix(prefix),
                                           GroupDemand{.extent = DenseGrowth{0}});
-            ASSERT_TRUE(admission);
+            REQUIRE(admission);
             admission.reset();
             cache.Free(tables);
         }
-        ASSERT_TRUE(cache.ClearDeviceCache());
+        REQUIRE(cache.ClearDeviceCache());
     }
     bool HoldsAll(const Prompt& point) const {
         return std::ranges::all_of(StateKeys(point),
@@ -729,15 +729,14 @@ struct LocalHostTier {
 // The same publications, hits, touches and checkpoints computed and offered
 // again reach a pool and a rank's own Host tier; whatever room either then
 // makes, both keep the same checkpoints. The windows compared never move.
-TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
+TEST_CASE("SharedL2Pool.EvictsAsARanksOwnHostTierGivenTheSameSequence") {
     constexpr std::int32_t kBlocks = 24;
     std::size_t evictions_compared = 0;
     std::size_t reoffers_held = 0;
     for (const std::int64_t retention : {std::int64_t{0}, kRetention}) {
         for (const std::int32_t leaf_distance : {0, 1}) {
             for (const std::uint32_t seed : {1u, 2u, 3u, 4u, 5u}) {
-                SCOPED_TRACE(testing::Message()
-                             << "retention " << retention << ", leaf distance " << leaf_distance << ", seed " << seed);
+                INFO("retention " << retention << ", leaf distance " << leaf_distance << ", seed " << seed);
                 SharedL2Pool pool(TwoStateSpecs(), kPage, {1, 1}, kBlocks, /*headroom_lcm_blocks=*/0, retention,
                                   leaf_distance);
                 LocalHostTier local(kBlocks, retention, leaf_distance);
@@ -751,8 +750,14 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                 std::uint64_t request = 0;
                 const auto compare = [&] {
                     for (const Prompt& point : published) {
-                        ASSERT_EQ(HoldsAll(pool, StateKeys(point)), local.HoldsAll(point)) << point.tokens.size();
-                        ASSERT_EQ(HoldsNone(pool, StateKeys(point)), local.HoldsNone(point)) << point.tokens.size();
+                        {
+                            INFO(point.tokens.size());
+                            REQUIRE(HoldsAll(pool, StateKeys(point)) == local.HoldsAll(point));
+                        }
+                        {
+                            INFO(point.tokens.size());
+                            REQUIRE(HoldsNone(pool, StateKeys(point)) == local.HoldsNone(point));
+                        }
                     }
                 };
                 for (std::int32_t step = 0; step < 40; ++step) {
@@ -769,7 +774,7 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                         }
                         const Prompt point{std::move(tokens)};
                         const SharedL2Pool::Reservation reservation = Reserve(pool, 1, StateKeys(point));
-                        ASSERT_TRUE(AllGranted(reservation));
+                        REQUIRE(AllGranted(reservation));
                         pool.Commit(1, reservation.ticket, std::vector{point.Checkpoint(++request)});
                         local.Publish(point);
                         turns.push_back(published.size());
@@ -786,8 +791,8 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                         if (hit.ticket != 0) {
                             pool.Release(2, hit.ticket);
                         }
-                        ASSERT_EQ(hit.num_tokens,
-                                  local.cache.Prober().ProbePromptPrefix(prefix).host.num_common_tokens);
+                        REQUIRE(hit.num_tokens ==
+                                local.cache.Prober().ProbePromptPrefix(prefix).host.num_common_tokens);
                         if (hit.num_tokens > 0) {
                             local.Resume(prefix);
                         }
@@ -801,9 +806,9 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                         // meanwhile, it is written again.
                         const Prompt& point = published[turns[random() % turns.size()]];
                         const SharedL2Pool::Reservation reservation = Reserve(pool, 1, StateKeys(point));
-                        ASSERT_EQ(reservation.ticket == 0, local.HoldsAll(point));
+                        REQUIRE((reservation.ticket == 0) == local.HoldsAll(point));
                         if (reservation.ticket != 0) {
-                            ASSERT_TRUE(AllGranted(reservation));
+                            REQUIRE(AllGranted(reservation));
                             pool.Commit(1, reservation.ticket, std::vector{point.Checkpoint(++request)});
                         }
                         reoffers_held += reservation.ticket == 0 ? 1 : 0;
@@ -814,26 +819,26 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                 evictions_compared += pool.GetStats().evicted_blocks;
                 // Then room is made two blocks at a time until nothing is left.
                 for (std::int32_t round = 0; round < kBlocks / 2; ++round) {
-                    ASSERT_TRUE(AllGranted(Reserve(pool, 3, StateKeys(Prompt{Sequence(4, 900000 + 10 * round)}))));
+                    REQUIRE(AllGranted(Reserve(pool, 3, StateKeys(Prompt{Sequence(4, 900000 + 10 * round)}))));
                     const std::vector<std::uint32_t> groups{0, 1};
                     const std::vector<std::int32_t> buckets{0, 0};
                     HostCache::HostAllocationBatch batch = local.cache.Host().AcquireHostBlocks(groups, buckets);
-                    ASSERT_EQ(batch.stats.allocated, 2u);
+                    REQUIRE(batch.stats.allocated == 2u);
                     for (CacheBlockRef& block : batch.blocks) {
                         local_reserved.push_back(std::move(block));
                     }
                     compare();
                 }
-                EXPECT_EQ(pool.GetStats().cached_blocks, 0);
+                CHECK(pool.GetStats().cached_blocks == 0);
                 evictions_compared += pool.GetStats().evicted_blocks;
-                EXPECT_EQ(pool.GetStats().evicted_blocks, local.cache.Evictor().HostEvictions().lru.blocks);
+                CHECK(pool.GetStats().evicted_blocks == local.cache.Evictor().HostEvictions().lru.blocks);
                 pool.Disconnect(3);
             }
         }
     }
     // The sequences did put both under pressure, and offered held checkpoints again.
-    EXPECT_GT(evictions_compared, 400u);
-    EXPECT_GT(reoffers_held, 40u);
+    CHECK(evictions_compared > 400u);
+    CHECK(reoffers_held > 40u);
 }
 
 // A Device-only coordinator and a Host-only one holding the same entries:
@@ -852,7 +857,7 @@ struct TierPair {
     void Publish(const Prompt& prompt, bool state) {
         std::vector<BlockTable> tables(2);
         auto admission = AdmitForTest(on_device, tables, static_cast<std::int32_t>(prompt.tokens.size()));
-        ASSERT_TRUE(admission);
+        REQUIRE(admission);
         on_device.CacheCompletedBlocks(
             tables,
             RequestProgress{.completed_pages = CompletedPages{.tokens = prompt.tokens,
@@ -867,7 +872,7 @@ struct TierPair {
              prompt.Keys(state ? std::vector<std::uint32_t>{kState} : std::vector<std::uint32_t>{})) {
             if (on_host.Host().ContainsHostCachedBlock(key)) continue;
             CacheBlockRef block = on_host.Host().AcquireHostBlock(key.group_id, 0);
-            ASSERT_TRUE(block);
+            REQUIRE(block);
             on_host.Host().CacheHostBlock(block, key, std::nullopt);
         }
         if (prompt.tail) {
@@ -877,7 +882,7 @@ struct TierPair {
     }
 };
 
-TEST(SharedL2Pool, AProbeOfAnEmptyDeviceMatchesTheHostTierAlone) {
+TEST_CASE("SharedL2Pool.AProbeOfAnEmptyDeviceMatchesTheHostTierAlone") {
     TierPair tiers;
     // A conversation with a checkpoint inside a page, a page-aligned one, a
     // chunk end past them (KV with no checkpoint) and a branch.
@@ -901,33 +906,37 @@ TEST(SharedL2Pool, AProbeOfAnEmptyDeviceMatchesTheHostTierAlone) {
     for (const std::vector<std::int32_t>& tokens : queries) {
         for (const std::int32_t bound :
              {static_cast<std::int32_t>(tokens.size()), static_cast<std::int32_t>(tokens.size()) - 1}) {
-            SCOPED_TRACE(testing::Message()
-                         << tokens.size() << " tokens from " << tokens.front() << ", bound " << bound);
+            INFO(tokens.size() << " tokens from " << tokens.front() << ", bound " << bound);
             const Prompt prompt{tokens};
             PromptPrefix prefix = prompt.Prefix();
             prefix.max_tokens = bound;
             const PrefixProbe::Tier device = tiers.on_device.Prober().ProbePromptPrefix(prefix).device;
             const PrefixProbe host_probe = tiers.on_host.Prober().ProbePromptPrefix(prefix);
             const PrefixProbe::Tier& host = host_probe.host;
-            EXPECT_EQ(host_probe.device.num_common_tokens, 0);
-            EXPECT_EQ(host.num_common_tokens, device.num_common_tokens);
-            EXPECT_EQ(host.kv_tokens, device.kv_tokens);
+            CHECK(host_probe.device.num_common_tokens == 0);
+            CHECK(host.num_common_tokens == device.num_common_tokens);
+            CHECK(host.kv_tokens == device.kv_tokens);
             if (device.num_common_tokens == 0) {
                 continue;
             }
-            EXPECT_EQ(host.full_page_tokens, device.full_page_tokens);
-            ASSERT_EQ(host.tail.has_value(), device.tail.has_value());
+            CHECK(host.full_page_tokens == device.full_page_tokens);
+            REQUIRE(host.tail.has_value() == device.tail.has_value());
             if (device.tail) {
-                EXPECT_EQ(host.tail->tail_tokens, device.tail->tail_tokens);
-                EXPECT_EQ(host.tail->hash, device.tail->hash);
-                EXPECT_EQ(host.tail->group_keys, device.tail->group_keys);
+                CHECK(host.tail->tail_tokens == device.tail->tail_tokens);
+                CHECK(host.tail->hash == device.tail->hash);
+                CHECK(host.tail->group_keys == device.tail->group_keys);
             }
-            ASSERT_EQ(host.per_group.size(), device.per_group.size());
+            REQUIRE(host.per_group.size() == device.per_group.size());
             for (std::size_t group = 0; group < device.per_group.size(); ++group) {
-                EXPECT_EQ(host.per_group[group].hits, device.per_group[group].hits) << "group " << group;
+                {
+                    INFO("group " << group);
+                    CHECK(host.per_group[group].hits == device.per_group[group].hits);
+                }
                 if (device.tail) {
-                    EXPECT_EQ(host.tail->per_group[group].hits, device.tail->per_group[group].hits)
-                        << "group " << group;
+                    {
+                        INFO("group " << group);
+                        CHECK(host.tail->per_group[group].hits == device.tail->per_group[group].hits);
+                    }
                 }
             }
         }
@@ -937,7 +946,7 @@ TEST(SharedL2Pool, AProbeOfAnEmptyDeviceMatchesTheHostTierAlone) {
 // A rank's store candidates, which its pool writes take a bounded number of
 // at a time: they leave oldest first across takes, new ones queue behind
 // those left, and a flush drops the ones no take took.
-TEST(SharedL2Pool, BoundedTakesOfARanksStoreCandidatesKeepTheirOrder) {
+TEST_CASE("SharedL2Pool.BoundedTakesOfARanksStoreCandidatesKeepTheirOrder") {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
     BlockPool device{16, {1}};
@@ -947,7 +956,7 @@ TEST(SharedL2Pool, BoundedTakesOfARanksStoreCandidatesKeepTheirOrder) {
     const Prompt prompt{Sequence(10 * kPage)};
     std::vector<BlockTable> tables(1);
     auto admission = AdmitForTest(cache, tables, 10 * kPage);
-    ASSERT_TRUE(admission);
+    REQUIRE(admission);
     cache.CacheCompletedBlocks(
         tables,
         RequestProgress{.completed_pages = CompletedPages{.tokens = prompt.tokens,
@@ -957,7 +966,7 @@ TEST(SharedL2Pool, BoundedTakesOfARanksStoreCandidatesKeepTheirOrder) {
         admission->access_epoch);
     cache.Free(tables);
     admission.reset();
-    ASSERT_FALSE(cache.Host().HasPendingStores());
+    REQUIRE_FALSE(cache.Host().HasPendingStores());
 
     std::vector<std::string> taken;
     const auto take = [&](std::size_t max_candidates) {
@@ -970,14 +979,14 @@ TEST(SharedL2Pool, BoundedTakesOfARanksStoreCandidatesKeepTheirOrder) {
     cache.Host().QueueCachedBlocksForStore(std::span{prompt.hashes}.first(2));
     take(3);
     take(2);
-    EXPECT_EQ(taken, std::vector<std::string>(prompt.hashes.begin(), prompt.hashes.begin() + 8));
-    EXPECT_TRUE(cache.Host().HasPendingStores());
+    CHECK(taken == std::vector<std::string>(prompt.hashes.begin(), prompt.hashes.begin() + 8));
+    CHECK(cache.Host().HasPendingStores());
 
     // Pages 8 and 9 and the two queued again are left.
-    ASSERT_TRUE(cache.ClearDeviceCache());
-    EXPECT_EQ(cache.Host().StoreCandidatesDroppedByFlush(), 4u);
-    EXPECT_FALSE(cache.Host().HasPendingStores());
-    EXPECT_TRUE(cache.Host().TakePendingStores(1).empty());
+    REQUIRE(cache.ClearDeviceCache());
+    CHECK(cache.Host().StoreCandidatesDroppedByFlush() == 4u);
+    CHECK_FALSE(cache.Host().HasPendingStores());
+    CHECK(cache.Host().TakePendingStores(1).empty());
 }
 
 // A rank's Host tier standing for the pool, each waiting prompt's answer
@@ -987,7 +996,7 @@ TEST(SharedL2Pool, BoundedTakesOfARanksStoreCandidatesKeepTheirOrder) {
 // tiers: a ninth prompt ending inside the same page drops the hint of the one
 // answered first, which then matches nothing at its admission. Its blocks
 // stay while it holds them and leave once it lets go.
-TEST(SharedL2Pool, ATailPastThePerPageCapCostsTheOldestWaitingPromptItsHit) {
+TEST_CASE("SharedL2Pool.ATailPastThePerPageCapCostsTheOldestWaitingPromptItsHit") {
     BlockPool device{4, {2, 1}};
     BlockPool host{32, {2, 1}};
     CacheCoordinator rank{MakeCoordinator(HybridSpecs(), kPage, device, false, &host, /*disk_pool=*/nullptr, nullptr,
@@ -1003,7 +1012,7 @@ TEST(SharedL2Pool, ATailPastThePerPageCapCostsTheOldestWaitingPromptItsHit) {
             CacheBlockRef block = rank.Store().AcquireHostCachedBlock(key);
             if (!block) {
                 block = rank.Host().AcquireHostBlock(key.group_id, 0);
-                ASSERT_TRUE(block);
+                REQUIRE(block);
                 rank.Host().CacheHostBlock(block, key, std::nullopt);
             }
             blocks.push_back(std::move(block));
@@ -1012,25 +1021,27 @@ TEST(SharedL2Pool, ATailPastThePerPageCapCostsTheOldestWaitingPromptItsHit) {
     }
 
     for (std::size_t i = 1; i < prompts.size(); ++i) {
-        EXPECT_EQ(rank.Prober().ProbePromptPrefix(prompts[i].Prefix()).host.num_common_tokens, kPage + 1) << i;
+        {
+            INFO(i);
+            CHECK(rank.Prober().ProbePromptPrefix(prompts[i].Prefix()).host.num_common_tokens == kPage + 1);
+        }
     }
     const Prompt& oldest = prompts.front();
     const PrefixProbe probe = rank.Prober().ProbePromptPrefix(oldest.Prefix());
-    EXPECT_EQ(probe.host.num_common_tokens, 0);
-    EXPECT_EQ(probe.host.kv_tokens, kPage);
+    CHECK(probe.host.num_common_tokens == 0);
+    CHECK(probe.host.kv_tokens == kPage);
     const std::vector<CacheKey> keys = oldest.Keys({kState});
-    EXPECT_TRUE(
-        std::ranges::all_of(keys, [&](const CacheKey& key) { return rank.Host().ContainsHostCachedBlock(key); }));
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(rank).empty());
+    CHECK(std::ranges::all_of(keys, [&](const CacheKey& key) { return rank.Host().ContainsHostCachedBlock(key); }));
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(rank).empty());
 
     held.front().clear();
     // The page is the other prompts' too; the tail's block and the checkpoint go.
-    EXPECT_FALSE(rank.Host().TryEvictHostEntry(keys[0]));
-    EXPECT_TRUE(rank.Host().TryEvictHostEntry(keys[1]));
-    EXPECT_TRUE(rank.Host().TryEvictHostEntry(keys[2]));
-    EXPECT_FALSE(rank.Host().ContainsHostCachedBlock(keys[1]));
-    EXPECT_FALSE(rank.Host().ContainsHostCachedBlock(keys[2]));
-    EXPECT_TRUE(CacheCoordinatorTestAccess::BoundaryTreeMismatches(rank).empty());
+    CHECK_FALSE(rank.Host().TryEvictHostEntry(keys[0]));
+    CHECK(rank.Host().TryEvictHostEntry(keys[1]));
+    CHECK(rank.Host().TryEvictHostEntry(keys[2]));
+    CHECK_FALSE(rank.Host().ContainsHostCachedBlock(keys[1]));
+    CHECK_FALSE(rank.Host().ContainsHostCachedBlock(keys[2]));
+    CHECK(CacheCoordinatorTestAccess::BoundaryTreeMismatches(rank).empty());
     held.clear();
 }
 
