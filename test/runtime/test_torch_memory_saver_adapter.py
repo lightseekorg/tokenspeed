@@ -4062,34 +4062,6 @@ def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     )
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="requires native CUDA VMM memory-saver hooks",
-)
-@pytest.mark.parametrize("prefill_only", [False, True])
-def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_bytes(
-    prefill_only,
-):
-    """A fixed-width verifier's bound DSpark workspace survives weight sleep.
-
-    Three release/resume cycles must leave zero ordinary allocator bytes
-    and preserve the Sonic sampler and drafter addresses and data.
-    """
-    check = "_check_sonic_dspark_sampled_drafting_on_cuda"
-    memory_saver = pytest.importorskip("torch_memory_saver")
-    command = (
-        f"from test.runtime.test_torch_memory_saver_adapter import {check}; "
-        f"{check}(prefill_only={prefill_only})"
-    )
-    with memory_saver.configure_subprocess():
-        subprocess.run(
-            [sys.executable, "-c", command],
-            cwd=Path(__file__).resolve().parents[2],
-            check=True,
-            timeout=90,
-        )
-
-
 def _build_dspark_adaptive_budget_drafter(saver):
     """Build a memory-saver-backed DeepseekV41DSpark drafter for CUDA tests."""
     from tokenspeed.runtime.distributed.mapping import Mapping

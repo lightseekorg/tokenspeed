@@ -1507,6 +1507,11 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
     from unittest.mock import patch
 
     from tokenspeed_kernel.ops.sampling.triton import deepinfer_ops
+    from tokenspeed_kernel.platform import current_platform
+
+    platform = current_platform()
+    if not (platform.is_nvidia or platform.is_amd):
+        pytest.skip("DeepInfer Triton helper kernels are registered only on NVIDIA/AMD")
 
     backend = _backend(device, "prefill", 4, logprobs=False)
     backend.prepare_step([11, 12], [1, 2], [SamplingParams(seed=7)] * 2, 1)
@@ -1533,8 +1538,8 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
             stack.enter_context(patch.object(k, "_do_compile", wraps=k._do_compile))
             for k in kernels
         ]
-        # First live prefill (int32 extend_lengths, matching runtime) and
-        # ordinary decode (extend_lengths=None).
+        # First live prefill (int32 extend_lengths, matching runtime),
+        # grammar-masked prefill (FP32-cast logits), and ordinary decode (None).
         prefill_info = _info(device, [1, 2], [10, 12])
         prefill_info.extend_lengths = torch.tensor(
             [4, 3], dtype=torch.int32, device=device
@@ -1542,6 +1547,21 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
         backend.sample(
             LogitsProcessorOutput(_scores(device, 2, [0.0, 2.0]).to(torch.bfloat16)),
             prefill_info,
+        )
+        masked_info = _info(device, [1, 2], [10, 12])
+        masked_info.extend_lengths = torch.tensor(
+            [4, 3], dtype=torch.int32, device=device
+        )
+        masked_info.vocab_mask = torch.zeros(
+            (2, _VOCAB), dtype=torch.bool, device=device
+        )
+        masked_info.vocab_mask[:, 0] = True
+        masked_info.apply_vocab_mask = (
+            lambda *, logits, vocab_mask: logits.masked_fill_(vocab_mask, -torch.inf)
+        )
+        backend.sample(
+            LogitsProcessorOutput(_scores(device, 2, [5.0, 2.0]).to(torch.bfloat16)),
+            masked_info,
         )
         decode_info = _info(device, [1, 2], [14, 15])
         backend.sample(

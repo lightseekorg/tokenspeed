@@ -337,6 +337,16 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             local_cols=None,
             width=1,
         )
+        if row_logits.dtype != torch.float32:
+            # Grammar masking casts target logits to FP32 before score prep.
+            self._prepare_target_scores(
+                row_logits.float(),
+                row_slots,
+                candidates=None,
+                owners=None,
+                local_cols=None,
+                width=1,
+            )
         ids, _, _ = self.plan.kernel(
             scores,
             temperatures,
