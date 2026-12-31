@@ -1486,7 +1486,20 @@ def _launch_mxfp4_route_tiles(
             BLOCK_M=block_m,
             num_warps=4,
         )
-    gluon_mxfp4_moe_stage1_route_tiles_gfx950[(2048,)](
+    pair_scales = config.stage1.pair_scales and _can_load_scale_pairs(w13_scale)
+    single_job = config.single_job and pair_scales
+    programs = 2048
+    if single_job:
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.moe_sorting import (
+            _max_padded_route_capacity,
+        )
+
+        max_rows_padded = _max_padded_route_capacity(
+            n_tokens * top_k, num_local_experts, block_m
+        )
+        max_groups = max_rows_padded // block_m
+        programs = max_groups * (2 * inter_dim // config.stage1.block_n)
+    gluon_mxfp4_moe_stage1_route_tiles_gfx950[(programs,)](
         q_hidden,
         q_hidden_scale,
         w13_runtime,
@@ -1519,7 +1532,8 @@ def _launch_mxfp4_route_tiles(
         NUM_EXPERTS=num_local_experts,
         MAX_ROWS=max_rows,
         PREGROUPED=pregrouped,
-        PAIR_SCALES=config.stage1.pair_scales and _can_load_scale_pairs(w13_scale),
+        PAIR_SCALES=pair_scales,
+        SINGLE_JOB=single_job,
         PACK_MEMBERS=config.pack_members,
         num_warps=config.stage1.num_warps,
     )
@@ -1753,7 +1767,7 @@ def _maybe_precomputed_mxfp4_direct_mfma_decode(
             expert_start=expert_start,
             top_k=top_k,
             config=route_tile_config,
-            # As many persistent programs as stage 1 launches.
+            # Stage 2 still strides over the device-side group count.
             stage2_programs=2048,
             stage2_single_round_jobs=_select_route_tile_stage2_single_round_jobs(
                 n_tokens,

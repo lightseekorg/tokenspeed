@@ -881,15 +881,12 @@ class GlmDsaSparseAttentionMixin:
         *,
         logical_num_tokens: int | None = None,
         query_rider: torch.Tensor | None = None,
-        rider_ready: Callable[[], None] | None = None,
+        rider_fork: StreamFork | None = None,
     ) -> GlmDsaDecodeTopK | None:
-        """The decode rows' top-k. ``query_rider`` (the backend's
-        ``dcp_decode_query_rider``) rides an owned top-k's score gather,
-        every rank's rows coming back as ``gathered_query``; a top-k
-        selected otherwise leaves the query to its core's own gather.
-        ``rider_ready`` orders the current stream after the rider's producer
-        once the scores are enqueued, or is None when the rider is ordered or
-        absent."""
+        """The decode rows' top-k. Owned selection gathers ``query_rider``
+        and returns every rank's rows as ``gathered_query``. Other paths
+        leave the query gather to the decode core. ``rider_fork`` is the
+        fork producing the query, or None if already ordered or absent."""
         metadata = getattr(ctx.attn_backend, "forward_decode_metadata", None)
         if metadata is None or metadata.page_table is None:
             return None
@@ -929,7 +926,7 @@ class GlmDsaSparseAttentionMixin:
             num_decode_tokens=decode_window.num_tokens,
             topk=topk,
             query_rider=query_rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
         )
 
     def _compute_decode_topk_indices_portable(
@@ -944,7 +941,7 @@ class GlmDsaSparseAttentionMixin:
         num_decode_tokens: int,
         topk: int,
         query_rider: torch.Tensor | None = None,
-        rider_ready: Callable[[], None] | None = None,
+        rider_fork: StreamFork | None = None,
     ) -> GlmDsaDecodeTopK:
         index_k_cache = ctx.token_to_kv_pool.get_index_k_buffer(self.attn_mqa.layer_id)
         placement = ctx.attn_backend.cache_placement(self.attn_mqa)
@@ -1071,7 +1068,7 @@ class GlmDsaSparseAttentionMixin:
                     initial_tokens=0,
                     local_tokens=0,
                     rider=query_rider,
-                    rider_ready=rider_ready,
+                    rider_fork=rider_fork,
                     q_scales=q_scales,
                     out=topk_slice,
                     lens_out=topk_lens_slice,
@@ -2484,16 +2481,16 @@ class GlmDsaSparseAttentionMixin:
                     # After the index-K write; joined before attention reads it.
                     with self.decode_topk_fork.branch_after_main():
                         decode_topk = self._compute_decode_topk_indices(
-                            indexer_output, ctx, query_rider=None, rider_ready=None
+                            indexer_output, ctx, query_rider=None, rider_fork=None
                         )
                 else:
-                    # Beside the absorption; a rider joins it after scoring.
+                    # Owned selection can continue the gather on the absorption stream.
                     decode_topk = self._compute_decode_topk_indices(
                         indexer_output,
                         ctx,
                         query_rider=query_rider,
-                        rider_ready=(
-                            None if query_rider is None else self.decode_topk_fork.join
+                        rider_fork=(
+                            None if query_rider is None else self.decode_topk_fork
                         ),
                     )
                 if decode_topk is not None and decode_topk.gathered_query is not None:

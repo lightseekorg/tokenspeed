@@ -285,7 +285,8 @@ class _RouteTileConfig(NamedTuple):
     change any row's K order, so results are bitwise identical across values.
     Both are compile-time parameters, fixed per table entry at server start.
     ``pack_members`` selects a prefix scan over 16-slot runs for stage 1
-    when it groups routes directly from the top-k IDs.
+    when it groups routes directly from the top-k IDs. With aligned weight
+    scales, ``single_job`` assigns at most one gate/up tile to each program.
     """
 
     route_capacity: int
@@ -293,6 +294,7 @@ class _RouteTileConfig(NamedTuple):
     stage2: _RouteTileStage
     block_m: int
     pack_members: bool
+    single_job: bool
 
 
 _WIDE_STAGE1 = _RouteTileStage(128, 256, 1, 4, pair_scales=False)
@@ -332,7 +334,12 @@ _ID_ROUTE_TILES = (
         4,
         16,
         _RouteTileConfig(
-            16, _ID_GROUPS_STAGE, _ID_GROUPS_STAGE, block_m=16, pack_members=False
+            16,
+            _ID_GROUPS_STAGE,
+            _ID_GROUPS_STAGE,
+            block_m=16,
+            pack_members=False,
+            single_job=False,
         ),
     ),
 )
@@ -352,6 +359,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
             _RouteTileStage(64, 256, 1, 1, pair_scales=False),
             block_m=16,
             pack_members=False,
+            single_job=False,
         ),
     ),
     (
@@ -363,6 +371,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
             _RouteTileStage(64, 128, 1, 1, pair_scales=False),
             block_m=16,
             pack_members=False,
+            single_job=False,
         ),
     ),
     # More routes per expert favor the longer down-projection K tile.
@@ -375,6 +384,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
             _RouteTileStage(64, 256, 1, 1, pair_scales=False),
             block_m=16,
             pack_members=False,
+            single_job=False,
         ),
     ),
 )
@@ -398,6 +408,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _RouteTileStage(128, 128, 1, 1, pair_scales=False),
             block_m=16,
             pack_members=False,
+            single_job=False,
         ),
     ),
     # Packing the lookup saved 1.07–2.19% at 56–128 rows on these 32-route
@@ -411,6 +422,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _EP4_VERIFY_STAGE2,
             block_m=32,
             pack_members=True,
+            single_job=True,
         ),
     ),
     (
@@ -422,6 +434,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _EP4_VERIFY_STAGE2,
             block_m=32,
             pack_members=True,
+            single_job=True,
         ),
     ),
     # 129-256 rows: 32-route tiles. A popular expert holds more than 16 routes
@@ -436,6 +449,7 @@ _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
             _RouteTileStage(128, 128, 1, 1, pair_scales=False),
             block_m=32,
             pack_members=False,
+            single_job=False,
         ),
     ),
 )
@@ -453,7 +467,12 @@ _ROUTE_TILE_CONFIGS = {
             10,
             16,
             _RouteTileConfig(
-                16, _ID_GROUPS_STAGE, _EP1_ID_STAGE2, block_m=16, pack_members=False
+                16,
+                _ID_GROUPS_STAGE,
+                _EP1_ID_STAGE2,
+                block_m=16,
+                pack_members=False,
+                single_job=False,
             ),
         ),
         # Stage 1's grouping cost grows with the route capacity, so 17-32
@@ -462,21 +481,36 @@ _ROUTE_TILE_CONFIGS = {
             17,
             32,
             _RouteTileConfig(
-                32, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+                32,
+                _EP1_STAGE,
+                _EP1_STAGE2,
+                block_m=16,
+                pack_members=True,
+                single_job=False,
             ),
         ),
         (
             33,
             64,
             _RouteTileConfig(
-                64, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+                64,
+                _EP1_STAGE,
+                _EP1_STAGE2,
+                block_m=16,
+                pack_members=True,
+                single_job=False,
             ),
         ),
         (
             65,
             128,
             _RouteTileConfig(
-                128, _EP1_STAGE, _EP1_STAGE2, block_m=16, pack_members=True
+                128,
+                _EP1_STAGE,
+                _EP1_STAGE2,
+                block_m=16,
+                pack_members=True,
+                single_job=False,
             ),
         ),
     ),
@@ -486,6 +520,18 @@ assert all(
     and config.block_m in (16, 32)
     and config.block_m <= config.route_capacity
     and config.route_capacity >= max_rows
+    and (
+        not config.single_job
+        or (
+            config.pack_members
+            and config.block_m == 32
+            and config.route_capacity <= 128
+            and config.stage1.pair_scales
+            and config.stage1.block_n == 256
+            and config.stage1.block_k == 256
+            and config.stage1.num_warps == 4
+        )
+    )
     and all(
         not stage.pair_scales or stage.block_k == 256
         for stage in (config.stage1, config.stage2)
