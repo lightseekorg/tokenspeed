@@ -35,18 +35,16 @@ cuda_wheel_index() {
     fi
 
     # Keep the existing index selection for jobs without an image pin.
+    # Torch 2.16 publishes cu132/cu134/cu135 wheels, but FlashInfer 0.7.8 has
+    # no cu132 JIT cache and there is no cu130 Torch wheel; CUDA 13.0 and 13.2
+    # images install the supported cu134 Torch and cache pair instead.
     case "${torch_cuda}" in
         12.9*) echo 129 ;;
-        13.0*) echo 130 ;;
-        13.2*) echo 132 ;;
-        13.4*) echo 134 ;;
         13.5*) echo 135 ;;
+        13.*) echo 134 ;;
         *)
             case "${toolkit}" in
                 12.9*) echo 129 ;;
-                13.0*|13.1*) echo 130 ;;
-                13.2*|13.3*) echo 132 ;;
-                13.4*) echo 134 ;;
                 13.5*) echo 135 ;;
                 *)     echo 134 ;;
             esac

@@ -228,6 +228,13 @@ def _package_version() -> str:
     return f"{BASE_VERSION}.dev{_version_date()}+git{_git_sha()}"
 
 
+def _requirement_name(requirement: str) -> str:
+    match = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", requirement)
+    if match is None:
+        raise ValueError(f"Invalid requirement: {requirement!r}")
+    return re.sub(r"[-_.]+", "-", match.group(0)).lower()
+
+
 def _selected_install_requires() -> list[str]:
     backend = _selected_backend()
     requirements = _read_requirements(REQUIREMENTS_DIR / f"{backend}.txt")
@@ -243,17 +250,31 @@ def _selected_install_requires() -> list[str]:
         and os.environ.get("TOKENSPEED_KERNEL_CUDA_VARIANT") == "cu129"
     ):
         cu129_overrides = {
-            "torch==2.16.0": "torch==2.14.0+cu126",
-            "torchvision==0.29.2": "torchvision==0.29.0+cu126",
-            "tokenspeed-deepgemm==2.9.4.post20261230": "tokenspeed-deepgemm==2.9.4.post20261126",
-            "tokenspeed-flashmla==1.0.0.post20261230": "tokenspeed-flashmla==1.0.0.post20260924",
-            "tokenspeed-fast-hadamard-transform==1.1.0.post20261230": "tokenspeed-fast-hadamard-transform==1.1.0.post20260920",
+            "torch": "torch==2.14.0+cu126",
+            "torchvision": "torchvision==0.29.0+cu126",
+            "tokenspeed-deepgemm": "tokenspeed-deepgemm==2.9.4.post20261126",
+            "tokenspeed-flashmla": "tokenspeed-flashmla==1.0.0.post20260924",
+            "tokenspeed-fast-hadamard-transform": "tokenspeed-fast-hadamard-transform==1.1.0.post20260920",
         }
+        overridden = set()
+        updated = []
+        for requirement in requirements:
+            name = _requirement_name(requirement)
+            if name in cu129_overrides:
+                updated.append(cu129_overrides[name])
+                overridden.add(name)
+            else:
+                updated.append(requirement)
+        missing = sorted(cu129_overrides.keys() - overridden)
+        if missing:
+            raise ValueError(
+                f"cu129 requirements are missing expected packages: {', '.join(missing)}"
+            )
         requirements = [
-            cu129_overrides.get(requirement, requirement)
-            .replace("nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl")
-            .replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
-            for requirement in requirements
+            requirement.replace(
+                "nvidia-cutlass-dsl[cu13]", "nvidia-cutlass-dsl"
+            ).replace("nvidia-cutlass-dsl-libs-cu13", "nvidia-cutlass-dsl-libs-cu12")
+            for requirement in updated
         ]
 
     deduped = []

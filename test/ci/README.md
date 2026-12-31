@@ -642,10 +642,11 @@ pip configuration for externally managed Python environments.
 Platform dispatch, nightly wheel staging, source builds and final verification
 stay in the job. A preinstalled image never skips those checks.
 
-An image can set `TOKENSPEED_CI_TORCH_CUDA` to its Torch CUDA runtime
-(`major.minor`, e.g. `13.4`). The index must match the imported Torch runtime
-even if nvcc is newer. Leave it unset on existing images to preserve the
-current cu129/cu134 selection.
+An image can set `TOKENSPEED_CI_TORCH_CUDA` to assert its Torch CUDA runtime
+(`major.minor`, e.g. `13.4`); the imported runtime must match. Without it, the
+helper selects cu129 for CUDA 12.9, cu135 for CUDA 13.5, and the cu134 Torch and
+FlashInfer JIT-cache pair for other CUDA 13 runtimes, because Torch 2.16 has no
+cu130 wheel and FlashInfer 0.7.8 has no cu132 cache.
 
 ## Registration-level kernel benchmarks
 

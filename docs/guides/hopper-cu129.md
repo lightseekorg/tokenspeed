@@ -74,15 +74,22 @@ has no cu129 wheels. Its Python CUDA runtime packages use CUDA 12.6.3, while
 `CUDA_HOME` and the native kernel compiler remain on CUDA Toolkit 12.9.
 Native TokenSpeed wheels still come from the LightSeek cu129 index.
 
-The installer uses the existing checkout's kernel versions, switches the CuTe
-runtime to cu12, and omits the CUDA-13-only CuteDSL KDA AOT package. It adds its
-own version constraints, and each installation step selects its package index
-explicitly. The installer excludes global pip configuration,
+The installer replaces the checkout's Torch `2.16.0` and torchvision `0.29.2`
+pins with Torch `2.14.0+cu126` and torchvision `0.29.0+cu126`, and replaces
+`tokenspeed-deepgemm`, `tokenspeed-flashmla`, and
+`tokenspeed-fast-hadamard-transform` with builds for that Torch
+(`2.9.4.post20261126`, `1.0.0.post20260924`, and `1.1.0.post20260920`). These
+cu129 pins are maintained in `_selected_install_requires` in
+`tokenspeed-kernel/python/setup.py`; the Torch and torchvision constraints are
+also enforced by `test/ci_system/install_deps_cu129.py`. The installer switches
+the CuTe runtime to cu12, and omits the CUDA-13-only CuteDSL KDA AOT package.
+It adds its own version constraints, and each installation step selects its
+package index explicitly. The installer excludes global pip configuration,
 environment-supplied requirements files, and extra package indexes, so pip
 cannot choose native wheels with identical public versions from a cu134 source.
 The installer process clears environment flags that force reinstallation,
 ignore installed packages, or redirect pip outside the active environment. The
-normal checkout pins remain authoritative, including the `tokenspeed-mla`
+other checkout pins remain authoritative, including the `tokenspeed-mla`
 version.
 
 The kernel build uses the adjusted dependency metadata, skips its default

@@ -85,10 +85,10 @@ def registrable_device_pool(
     the first of ``ib_devices`` unless ``MC_HIP_GEM_PIN_NIC`` names another,
     so it pins like the registrations that follow.
 
-    Allocate under ``torch.cuda.use_mem_pool(pool)``. The pool keeps its
-    segments until it is dropped; drop it once its allocations are freed to
-    return their memory to the device. The memory saver cannot remap these
-    buffers at fixed addresses, so callers that release and resume memory
+    Allocate under ``torch.cuda.use_mem_pool(pool, device_index)``. The pool
+    keeps its segments until it is dropped; drop it once its allocations are
+    freed to return their memory to the device. The memory saver cannot remap
+    these buffers at fixed addresses, so callers that release and resume memory
     must not allocate from this pool.
 
     Args:

@@ -333,8 +333,10 @@ export PYTORCH_TUNABLEOP_TUNING=0
 ```
 
 PyTorch substitutes the device ordinal for `%d` and validates the device,
-PyTorch version (2.14.0) and cuBLASLt version (13.8.1) in the file. This
-profile contains one GEMM key. With tuning disabled, other GEMMs use the
+PyTorch version (2.14.0) and cuBLASLt version (13.8.1) in the file. The shipped
+profile is qualified only for PyTorch 2.14.0 builds; on Torch 2.16.0 its test
+skips until the profile is requalified. This profile contains one GEMM key.
+With tuning disabled, other GEMMs use the
 PyTorch default. Selecting this external profile also skips TokenSpeed's
 160/192-row startup search. If the worker already uses a TunableOp file,
 keep that configuration and add the GEMM row only when all validators match.

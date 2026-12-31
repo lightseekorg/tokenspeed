@@ -112,9 +112,18 @@ def test_the_arena_refuses_a_pool_under_the_memory_saver() -> None:
 @requires_gpu
 def test_a_charged_rank_registers_its_arena_through_the_host_at_one_charge() -> None:
     devices = _rdma_devices()
-    index = torch.cuda.current_device()
+    current = torch.cuda.current_device()
     if not current_platform().is_amd or not devices:
         pytest.skip("requires an AMD GPU and an RDMA device")
+    # Build the arena on a non-current device when another is visible.
+    index = next(
+        (
+            candidate
+            for candidate in range(torch.cuda.device_count())
+            if candidate != current
+        ),
+        current,
+    )
     if not device_registration_charges_memory(index, devices[:1]):
         pytest.skip("this driver charges RDMA registration once")
     tokenspeed_engine = pytest.importorskip("tokenspeed_engine")
@@ -128,16 +137,15 @@ def test_a_charged_rank_registers_its_arena_through_the_host_at_one_charge() -> 
         )
     plan = _arena_plan()
     free_before = torch.cuda.mem_get_info(index)[0]
-    arena = make_arena(
-        plan,
-        device,
-        device_pool=cache_arena_pool(
-            disaggregation_mode="prefill",
-            ib_device=devices[0],
-            enable_memory_saver=False,
-            device=device,
-        ),
+    pool = cache_arena_pool(
+        disaggregation_mode="prefill",
+        ib_device=devices[0],
+        enable_memory_saver=False,
+        device=device,
     )
+    assert pool is not None
+    assert pool.allocator_device == index
+    arena = make_arena(plan, device, device_pool=pool)
     # The Rust host's own load of the TokenSpeed entry points and its
     # registration call (ts_mooncake_register).
     engine = tokenspeed_engine.TransferEngine(

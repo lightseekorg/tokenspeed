@@ -198,6 +198,38 @@ def test_cuda_install_requires_include_runtime_dependencies(monkeypatch) -> None
     assert str(requirements["nvidia-cudnn-frontend"].specifier) == "==1.34.0"
 
 
+def test_cu129_install_requires_keep_cuda12_stack(monkeypatch) -> None:
+    monkeypatch.setenv("TOKENSPEED_KERNEL_CUDA_VARIANT", "cu129")
+    install_requires = _capture_install_requires(monkeypatch, "cuda")
+
+    requirements = _requirements_by_name(install_requires)
+    assert str(requirements["torch"].specifier) == "==2.14.0+cu126"
+    assert str(requirements["torchvision"].specifier) == "==0.29.0+cu126"
+    assert str(requirements["tokenspeed-deepgemm"].specifier) == "==2.9.4.post20261126"
+    assert str(requirements["tokenspeed-flashmla"].specifier) == "==1.0.0.post20260924"
+    assert (
+        str(requirements["tokenspeed-fast-hadamard-transform"].specifier)
+        == "==1.1.0.post20260920"
+    )
+    assert requirements["nvidia-cutlass-dsl"].extras == set()
+    assert "nvidia-cutlass-dsl-libs-cu12" in requirements
+    assert "nvidia-cutlass-dsl-libs-cu13" not in requirements
+
+
+def test_cu129_install_requires_reject_missing_override_package(monkeypatch) -> None:
+    monkeypatch.setenv("TOKENSPEED_KERNEL_BACKEND", "cuda")
+    monkeypatch.setenv("TOKENSPEED_KERNEL_CUDA_VARIANT", "cu129")
+    monkeypatch.setattr(setuptools, "setup", lambda **_kwargs: None)
+    namespace = runpy.run_path(str(SETUP_PY))
+    monkeypatch.setitem(
+        namespace["_selected_install_requires"].__globals__,
+        "_read_requirements",
+        lambda path: ["torch==2.16.0"] if path.name == "cuda.txt" else [],
+    )
+    with pytest.raises(ValueError, match="missing expected packages"):
+        namespace["_selected_install_requires"]()
+
+
 def test_cuda_thirdparty_requirements_are_exactly_pinned() -> None:
     requirements = _requirements_by_name(
         _direct_requirements(REQUIREMENTS_DIR / "cuda-thirdparty.txt")

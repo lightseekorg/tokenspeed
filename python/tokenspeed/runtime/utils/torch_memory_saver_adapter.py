@@ -537,8 +537,7 @@ class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
         device = torch.cuda.current_device()
         pool = _UNMANAGED_KERNEL_STATE_POOLS.get(device)
         if pool is None:
-            with torch.cuda.device(device):
-                pool = _UNMANAGED_KERNEL_STATE_POOLS[device] = torch.cuda.MemPool()
+            pool = _UNMANAGED_KERNEL_STATE_POOLS[device] = torch.cuda.MemPool()
         # Torch records to one pool once; nested kernel state already lands in it.
         if _active_buffer_pool.get() is pool:
             yield
