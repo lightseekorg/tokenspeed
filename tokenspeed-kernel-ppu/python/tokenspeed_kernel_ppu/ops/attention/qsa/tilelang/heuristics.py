@@ -277,7 +277,8 @@ def layout_support(
     # The PPU tile kernel gathers contiguous pools and uses unit-scale MMA.
     # The 32-bit Q/output and index offsets must cover the full batch.
     supported = (
-        (scale is None or scale > 0)
+        q.is_cuda
+        and (scale is None or scale > 0)
         and k_cache.is_contiguous()
         and v_cache.is_contiguous()
         and selected_slots.dtype in (torch.int32, torch.int64)

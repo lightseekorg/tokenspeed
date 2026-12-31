@@ -434,7 +434,7 @@ register_triton_warmup(
     name="triton_ple_device_gather",
     solution="triton",
     signatures=format_signatures("table", "dense", {torch.float8_e4m3fn}),
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd", "thead"})),
     priority=Priority.PORTABLE,
 )
 def triton_ple_device_gather(table, ids, out, scale, shard_range):
