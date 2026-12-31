@@ -4065,7 +4065,16 @@ def _warmup_query_projections(
 class DeepseekV41MoE(DeepseekV4MoE):
     """V4 expert execution with V4.1 routing and lossless MegaMoE alignment."""
 
-    def __init__(self, config, mapping, quant_config, layer_index, prefix, aux_stream):
+    def __init__(
+        self,
+        config,
+        mapping,
+        quant_config,
+        layer_index,
+        prefix,
+        aux_stream,
+        load_stream: torch.cuda.Stream | None,
+    ):
         expert_config = config
         mega_moe = get_moe_backend().is_mega_moe()
         # Parameters are allocated before moe_plan can select a kernel. Match
@@ -4085,7 +4094,13 @@ class DeepseekV41MoE(DeepseekV4MoE):
             )
             expert_config.n_shared_experts = None
         super().__init__(
-            expert_config, mapping, quant_config, layer_index, prefix, aux_stream
+            expert_config,
+            mapping,
+            quant_config,
+            layer_index,
+            prefix,
+            aux_stream,
+            load_stream=load_stream,
         )
         self.routed_fp8_input_buffers = self.experts.plan.get(
             "routed_fp8_input_buffers", False
@@ -4745,6 +4760,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         aux_stream,
         hc_stream: torch.cuda.Stream | None,
         engram_storage: EngramStorage,
+        eplb_load_stream: torch.cuda.Stream | None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -4772,6 +4788,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             layer_id,
             add_prefix("ffn", prefix),
             aux_stream=aux_stream,
+            load_stream=eplb_load_stream,
         )
         self.comm_manager = CommManager(
             mapping=mapping,
@@ -6083,6 +6100,12 @@ class DeepseekV41Model(nn.Module):
         self.hc_stream = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
         )
+        # Dedicated stream for staged EPLB load updates so joining inside a
+        # fused MegaMoE layer never stalls unjoined cross-layer work on
+        # aux_stream.
+        self.eplb_load_stream = (
+            torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
         self.layers = nn.ModuleList(
             [
                 DeepseekV41DecoderLayer(
@@ -6095,6 +6118,7 @@ class DeepseekV41Model(nn.Module):
                     self.aux_stream,
                     self.hc_stream,
                     engram_storage,
+                    eplb_load_stream=self.eplb_load_stream,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]

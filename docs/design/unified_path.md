@@ -746,6 +746,12 @@ dependencies, and with two it waits for both to finish. `StreamFork` therefore
 waits once per branch: a join with no unjoined branch work, including a scope's
 closing join after an explicit one, adds nothing.
 
+Staged EPLB expert-load recording in fused DeepSeek V4.1 MegaMoE layers uses
+its own `eplb_load_stream` (`DeepseekV4MoE.load_stream_fork`), separate from
+`aux_stream`, so joining before `forward_mega_moe` returns protects
+`staging.routing_out` reuse without prematurely serializing unjoined
+cross-layer decode index work on `aux_stream`.
+
 AMD GPUs have no hardware graph scheduler. The HIP runtime submits a linear
 graph as one batch of the dispatch packets it captured at instantiation, but
 replays a graph with concurrent branches segment by segment across several

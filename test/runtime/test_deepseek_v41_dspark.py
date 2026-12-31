@@ -1765,7 +1765,13 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
         for module in (v41, v4, expert_module):
             ordinary.setattr(module, "get_moe_backend", lambda: MoeBackend.TRITON)
         layer = v41.DeepseekV41MoE(
-            adapter.model.config, mapping, _quant(), 0, "ordinary", None
+            adapter.model.config,
+            mapping,
+            _quant(),
+            0,
+            "ordinary",
+            None,
+            load_stream=None,
         )
     adapter.model.layers[0].ffn = layer
     with pytest.raises(ValueError, match="target and draft MegaMoE"):
