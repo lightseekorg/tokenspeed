@@ -46,6 +46,7 @@ controller; the controller then measures those rounds as they ran.
     {"version": 1, "config": {...}, "graph": {"<bs>": entry, ...}}
 
     entry: {"verify": {"<w>": [a, b], ...}, "depth": [a, b] or null,
+            "prev": {"verify": {"<w>": [a, b], ...}, "depth": [a, b] or null},
             "caps": {"<C>": {"depth": mean depth, "mix": {"<w>": share}}},
             "samples": rounds fitted}
 
@@ -53,7 +54,14 @@ controller; the controller then measures those rounds as they ran.
 platform, TP, dtypes, backends, decode graphs; the sweep's :class:`RoundTimer`
 header holds it). A file merges only rounds of its own config, and a server
 of another config reads none of it. ``caps``: the measured rounds' depth and
-verify widths per verify cap, the controller's priors.
+verify widths per verify cap, the controller's priors. ``prev``: the lines a
+later run of the key replaced.
+
+A run merges into the file only the lines it fitted, each line it replaces
+kept as its key's ``prev``, and a reader checks the lines against their
+neighbours', reading a key's ``prev`` (or between its neighbours) in place of
+a line off them: no line is lost, whatever order the round passes of one
+sweep split across GPUs write in.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -76,6 +84,7 @@ import logging
 import os
 import statistics
 import time
+import uuid
 from collections.abc import Iterable
 
 import torch
@@ -158,7 +167,9 @@ class RoundCosts:
     at that last key; with none held nearer the key, that last key's line.
     A reference width at or below zero there or at the key is passed over,
     and a width at or below zero at that last key reads that line unscaled:
-    no ratio turns a line pricing nothing into a cost."""
+    no ratio turns a line pricing nothing into a cost. A key's line off its
+    neighbours' reads as :func:`_read_lines` tells; ``passed_over``: per key,
+    the terms (``"width <w>"``, ``"depth"``) whose own line it passes over."""
 
     def __init__(self, data: dict) -> None:
         if data.get("version") != _VERSION:
@@ -166,45 +177,45 @@ class RoundCosts:
                 f"EAGLE-Harness round costs version {data.get('version')}, "
                 f"expected {_VERSION}"
             )
-        self._entries = {int(k): v for k, v in data.get("graph", {}).items()}
-        # The keys holding each width's verify line, the depth line and each
-        # cap's priors, ascending: the entries never change, and a plan reads
-        # them many times.
-        verify = collections.defaultdict(list)
+        graph = data.get("graph", {})
+        self._entries = {int(k): v for k, v in graph.items()}
+        # The lines each width and the depth read per key, and the keys
+        # holding them and each cap's priors, ascending: the entries never
+        # change, and a plan reads them many times.
+        lines, self.passed_over = _read_lines(graph)
+        self._verify = {int(t): v for t, v in lines.items() if t != "depth" and v}
+        self._depth = lines.get("depth", {})
+        self._verify_held = {w: sorted(v) for w, v in self._verify.items()}
+        self._depth_held = sorted(self._depth)
         priors = collections.defaultdict(list)
         for key, entry in sorted(self._entries.items()):
-            for width, line in entry["verify"].items():
-                if line:
-                    verify[int(width)].append(key)
             for cap in entry.get("caps", {}):
                 priors[int(cap)].append(key)
-        self._verify_held: dict[int, list[int]] = dict(verify)
-        self._depth_held = [
-            k for k, e in sorted(self._entries.items()) if e.get("depth")
-        ]
         self._prior_held: dict[int, list[int]] = dict(priors)
 
-    def _term(self, key: int, held: list[int], pick) -> tuple[float, float] | None:
-        """``pick(entry)``'s line at ``key``, interpolated linearly in the key
-        between the ``held`` keys (ascending) holding one."""
+    @staticmethod
+    def _term(
+        key: int, lines: dict[int, list], held: list[int]
+    ) -> tuple[float, float] | None:
+        """The line at ``key``, interpolated linearly in the key between the
+        ``held`` keys (ascending) of ``lines``."""
         if not held:
             return None
-        entries = self._entries
         i = bisect.bisect_left(held, key)
         if i < len(held) and held[i] == key:
-            return tuple(pick(entries[key]))
+            return tuple(lines[key])
         if i == 0 or i == len(held):
-            return tuple(pick(entries[held[min(i, len(held) - 1)]]))
+            return tuple(lines[held[min(i, len(held) - 1)]])
         lo, hi = held[i - 1], held[i]
         t = (key - lo) / (hi - lo)
-        (a0, b0), (a1, b1) = pick(entries[lo]), pick(entries[hi])
+        (a0, b0), (a1, b1) = lines[lo], lines[hi]
         return a0 + t * (a1 - a0), b0 + t * (b1 - b0)
 
     def _held(self, width: int) -> list[int]:
         return self._verify_held.get(width, [])
 
     def _verify_line(self, key: int, ctx: float, width: int) -> float:
-        line = self._term(key, self._held(width), lambda e: e["verify"][str(width)])
+        line = self._term(key, self._verify[width], self._held(width))
         return line[0] + line[1] * ctx / 1000.0
 
     def verify(self, key: int, ctx: float, width: int) -> float | None:
@@ -222,10 +233,9 @@ class RoundCosts:
             return at_edge
         # Per width the edge holds: how far short of the key its keys stop.
         short = {}
-        for w in self._entries[edge]["verify"]:
-            if int(w) != width:
-                ref_held = self._held(int(w))
-                short[int(w)] = max(ref_held[0] - key, key - ref_held[-1], 0)
+        for w, ref_held in self._verify_held.items():
+            if w != width and edge in self._verify[w]:
+                short[w] = max(ref_held[0] - key, key - ref_held[-1], 0)
         for ref in sorted(short, key=lambda w: (short[w], abs(w - width))):
             if short[ref] >= abs(key - edge):
                 break
@@ -239,7 +249,7 @@ class RoundCosts:
 
     def depth(self, key: int, ctx: float) -> float | None:
         """One draft depth (ms) at mean context ``ctx``."""
-        line = self._term(key, self._depth_held, lambda e: e["depth"])
+        line = self._term(key, self._depth, self._depth_held)
         return None if line is None else line[0] + line[1] * ctx / 1000.0
 
     def prior(self, key: int, cap: int) -> dict | None:
@@ -283,33 +293,46 @@ def load_round_costs(cost_dir: str, config: dict) -> RoundCosts | None:
 
 
 def _merge_graph(old: dict[str, dict], new: dict[str, dict]) -> dict[str, dict]:
-    """``new``'s entries merged into ``old``'s, line by line: a key measured
-    again takes its new verify widths' lines, depth line and caps' priors,
-    and keeps each old one its new rounds did not price (too few of them, or
-    off their neighbours). One run's fit checks its keys against each other
-    alone, so with any old key the merged graph is checked again
-    (:func:`_drop_off_neighbours`): a disturbed run of a few keys reads
-    between the others' instead."""
+    """``new``'s entries (a run's fit) merged into ``old``'s (the file's),
+    losing no line: a key measured again takes each line the run fitted,
+    the line it replaces kept as the key's ``prev`` (where the file read the
+    key's ``prev`` in its place, that stays), and keeps the lines the run did
+    not fit (off its neighbours'); the run's caps' priors replace the file's.
+    """
     graph = copy.deepcopy(old)
+    read, _ = _read_lines(old, warn=False)
     for key, entry in copy.deepcopy(new).items():
-        prev = graph.get(key)
-        if prev is not None:
-            entry["verify"] = {**prev["verify"], **entry["verify"]}
-            entry["depth"] = entry.get("depth") or prev.get("depth")
-            entry["caps"] = {**prev.get("caps", {}), **entry.get("caps", {})}
-        graph[key] = entry
-    if old:
-        _drop_off_neighbours(graph)
+        was = graph.get(key)
+        if was is None:
+            graph[key] = entry
+            continue
+        prev = was.get("prev") or {"verify": {}, "depth": None}
+        for term in _terms({key: entry}):
+            line, own = _get(entry, term), _get(was, term)
+            if not line:
+                continue
+            kept = _get(prev, term)
+            if own and own != line:
+                # Where the file read the key's prev in place of its own
+                # line, the prev stays.
+                if not kept or kept == own or read[term].get(int(key)) != kept:
+                    _set(prev, term, own)
+            _set(was, term, line)
+        if prev["verify"] or prev["depth"]:
+            was["prev"] = prev
+        was["caps"] = {**was.get("caps", {}), **entry.get("caps", {})}
+        if "samples" in entry:
+            was["samples"] = entry["samples"]
     return graph
 
 
 def write_round_costs(cost_dir: str, fitted: dict) -> str:
     """Write ``fitted`` (:func:`fit_round_costs`), merged into the existing
     file of its config (:func:`_merge_graph`: a key measured again takes the
-    new lines, keeps the old ones its new rounds dropped, and the merged keys
-    are checked against their neighbours); a file of another config is
-    replaced. Writers read, merge and write one at a time (an exclusive lock
-    on ``round_costs.json.lock``): each keeps the keys the others added.
+    new lines, and keeps the ones they replace as its ``prev``, and the old
+    ones its new rounds dropped); a file of another config is replaced.
+    Writers read, merge and write one at a time (an exclusive lock on
+    ``round_costs.json.lock``): each keeps the keys the others added.
 
     Raises:
         ValueError: ``fitted`` prices no decode graph.
@@ -499,70 +522,145 @@ def fit_round_costs(records: list[dict]) -> dict:
     return fitted
 
 
-def _drop_off_neighbours(graph: dict[str, dict]) -> None:
-    """Drop from ``graph``, in place and with a warning, keys' lines (a
-    width's, the depth's) further than ``_OFF_NEIGHBOURS`` off the line
-    between their held neighbours' at an anchor context, the furthest first.
-    A key off its neighbours beside the first (last) key, yet on the line of
-    the two keys past it, was thrown off by that first (last) key, which goes
-    instead. A line at or below zero (past a disturbed key) holds no key.
-    Three keys off each other cannot tell which one is: they are kept, with
-    a warning. A dropped key reads between its neighbours; a dropped depth
-    is ``None``."""
-    entries = {int(k): e for k, e in graph.items()}
+def _terms(*graphs: dict[str, dict]) -> list[str]:
+    """The line terms ``graphs``' entries hold: each verify width (its
+    ``"<w>"``), ascending, then ``"depth"``."""
+    widths = {w for graph in graphs for e in graph.values() for w in e["verify"]}
+    return sorted(widths, key=int) + ["depth"]
+
+
+def _name(term: str) -> str:
+    return term if term == "depth" else f"width {term}"
+
+
+def _get(entry: dict, term: str) -> list | None:
+    return entry.get("depth") if term == "depth" else entry["verify"].get(term)
+
+
+def _set(entry: dict, term: str, line: list | None) -> None:
+    if term == "depth":
+        entry["depth"] = line
+    elif line:
+        entry["verify"][term] = line
+    else:
+        entry["verify"].pop(term, None)
+
+
+def _lines(graph: dict[str, dict], term: str) -> dict[int, list]:
+    """``term``'s line (:func:`_terms`) per key of ``graph`` holding one."""
+    out = {}
+    for key, entry in graph.items():
+        line = _get(entry, term)
+        if line:
+            out[int(key)] = line
+    return out
+
+
+def _off_keys(lines: dict[int, list], name: str, warn: bool = True) -> list[int]:
+    """The keys whose line of one term (``lines``, per key) is further than
+    ``_OFF_NEIGHBOURS`` off the line between their held neighbours' at an
+    anchor context, in the order they go, the furthest first. A key off its
+    neighbours' line, yet on the line of the two keys on one side of it, was
+    thrown off by its neighbour on the other side, which goes instead (a
+    disturbed first or last key, or the first of disturbed keys side by
+    side). A line at or below zero (past a disturbed key) holds no key.
+    Three keys off each other cannot tell which one is: none goes (with a
+    warning, if ``warn``)."""
 
     def at(line, ctx):
         return line[0] + line[1] * ctx / 1000.0
 
-    def off(pick, k, a, b):
+    def off(k, a, b):
         # Key k's line off the line across keys a and b (past them too), at
         # its worst anchor context.
         t = (k - a) / (b - a)
         worst = 0.0
         for ctx in _ANCHOR_CTX:
-            ref = (1 - t) * at(pick(entries[a]), ctx) + t * at(pick(entries[b]), ctx)
+            ref = (1 - t) * at(lines[a], ctx) + t * at(lines[b], ctx)
             if ref <= 0:
                 return float("inf")
-            worst = max(worst, abs(at(pick(entries[k]), ctx) / ref - 1))
+            worst = max(worst, abs(at(lines[k], ctx) / ref - 1))
         return worst
 
-    terms = [
-        (
-            f"width {w}",
-            lambda e, w=w: e["verify"].get(w),
-            lambda e, w=w: e["verify"].pop(w),
-        )
-        for w in sorted({w for e in entries.values() for w in e["verify"]}, key=int)
-    ]
-    terms.append(("depth", lambda e: e["depth"], lambda e: e.update(depth=None)))
-    for name, pick, drop in terms:
-        held = sorted(k for k, e in entries.items() if pick(e))
-        while True:
-            worst, i = _OFF_NEIGHBOURS, None
-            for j in range(1, len(held) - 1):
-                o = off(pick, held[j], held[j - 1], held[j + 1])
-                if o > worst:
-                    worst, i = o, j
-            if i is None:
-                break
-            if len(held) < 4:
+    held = sorted(lines)
+    out = []
+    while True:
+        worst, i = _OFF_NEIGHBOURS, None
+        for j in range(1, len(held) - 1):
+            o = off(held[j], held[j - 1], held[j + 1])
+            if o > worst:
+                worst, i = o, j
+        if i is None:
+            return out
+        if len(held) < 4:
+            if warn:
                 logger.warning(
                     f"EAGLE-Harness round costs: the {name} lines of keys {held} "
                     f"are {worst:.0%} off each other, too few to tell which: kept"
                 )
-                break
-            last = len(held) - 1
-            if i == 1 and off(pick, held[1], held[2], held[3]) <= _OFF_NEIGHBOURS:
-                i = 0
-            elif i == last - 1:
-                if off(pick, held[i], held[i - 2], held[i - 1]) <= _OFF_NEIGHBOURS:
-                    i = last
-            key = held.pop(i)
-            drop(entries[key])
+            return out
+        k = held[i]
+        if i + 2 < len(held) and off(k, held[i + 1], held[i + 2]) <= _OFF_NEIGHBOURS:
+            i -= 1
+        elif i >= 2 and off(k, held[i - 2], held[i - 1]) <= _OFF_NEIGHBOURS:
+            i += 1
+        out.append(held.pop(i))
+
+
+def _drop_off_neighbours(graph: dict[str, dict]) -> None:
+    """Drop from ``graph`` (one run's fit), in place and with a warning,
+    each term's lines off their neighbours' (:func:`_off_keys`). A dropped
+    key reads between its neighbours; a dropped depth is ``None``."""
+    for term in _terms(graph):
+        lines = _lines(graph, term)
+        for key in _off_keys(lines, _name(term)):
+            del lines[key]
             logger.warning(
-                f"EAGLE-Harness round costs: dropped key {key}'s {name} line, "
-                "off its neighbours'"
+                f"EAGLE-Harness round costs: dropped key {key}'s {_name(term)} "
+                "line, off its neighbours'"
             )
+        for key, entry in graph.items():
+            _set(entry, term, lines.get(int(key)))
+
+
+def _read_lines(
+    graph: dict[str, dict], warn: bool = True
+) -> tuple[dict[str, dict[int, list]], dict[int, list[str]]]:
+    """The lines a reader of ``graph`` (a file's) reads: per term
+    (:func:`_terms`), each key's own line, or where that is off its
+    neighbours' (:func:`_off_keys`) the key's ``prev`` line, checked in its
+    place, or with none (or that off too) none, the key reading between its
+    neighbours; and per key, the terms (``"width <w>"``, ``"depth"``) whose
+    own line it passes over (with a warning, if ``warn``)."""
+    prevs = {k: e["prev"] for k, e in graph.items() if e.get("prev")}
+    read: dict[str, dict[int, list]] = {}
+    passed: dict[int, list[str]] = collections.defaultdict(list)
+    for term in _terms(graph, prevs):
+        name = _name(term)
+        own, back = _lines(graph, term), _lines(prevs, term)
+        lines = dict(own)
+        while True:
+            # The keys that go before the first one with a line to try in
+            # its place, then that one's: checked again.
+            off = _off_keys(lines, name, warn)
+            first = next((i for i, k in enumerate(off) if k in back), len(off))
+            for key in off[:first]:
+                del lines[key]
+            if first == len(off):
+                break
+            lines[off[first]] = back.pop(off[first])
+        read[term] = lines
+        for key in sorted(own):
+            if lines.get(key) == own[key]:
+                continue
+            passed[key].append(name)
+            if warn:
+                logger.warning(
+                    f"EAGLE-Harness round costs: key {key}'s {name} line is off "
+                    "its neighbours': reading "
+                    + ("its previous one" if key in lines else "between them")
+                )
+    return read, dict(passed)
 
 
 class RoundTimer:
@@ -571,16 +669,19 @@ class RoundTimer:
     round's open), each depth, the finalize and the gap to the next
     forward's start, from CUDA events read back once the next forward has
     started (``Event.query``, never a synchronization). Writes JSON lines to
-    ``<directory>/samples_<pid>.jsonl``: a header (``"t": "h"``, the time and
-    the server's ``config``) and a round (``"r"``) per timed forward.
+    ``<directory>/samples_<pid>_<uuid>.jsonl`` (engines in other containers
+    or hosts sharing the directory may run under the same PID): a header
+    (``"t": "h"``, the time and the server's ``config``) and a round
+    (``"r"``) per timed forward.
     :meth:`close` (or leaving a ``with`` block) closes the file."""
 
     def __init__(self, directory: str, header: dict) -> None:
         os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(
-            directory, f"{ROUND_SAMPLES_PREFIX}{os.getpid()}.jsonl"
+            directory,
+            f"{ROUND_SAMPLES_PREFIX}{os.getpid()}_{uuid.uuid4().hex}.jsonl",
         )
-        self._file = open(self.path, "w", buffering=1)
+        self._file = open(self.path, "x", buffering=1)
         self._write({"t": "h", "time": time.time(), **header})
         self._pool: list[torch.cuda.Event] = []
         self._pending: collections.deque[dict] = collections.deque()

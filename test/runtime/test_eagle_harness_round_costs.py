@@ -25,6 +25,7 @@ the round timer (device)."""
 from __future__ import annotations
 
 import concurrent.futures
+import itertools
 import json
 import logging
 import os
@@ -195,6 +196,19 @@ def _slow(key: int) -> list[dict]:
         {**r, "cycle": r["cycle"] + _f(r["vw"], r["ctx"])}
         for r in _records(key)
         if r.get("t") == "r"
+    ]
+
+
+def _scaled(key: int, scale: float) -> list[dict]:
+    """``key``'s records, every round ``scale`` times as long, its depths too
+    (no spread to tell by)."""
+    return [
+        (
+            {**r, "ds": [d * scale for d in r["ds"]], "cycle": r["cycle"] * scale}
+            if r.get("t") == "r"
+            else r
+        )
+        for r in _records(key)
     ]
 
 
@@ -495,29 +509,111 @@ def test_write_round_costs_writers_at_once_keep_every_key(tmp_path) -> None:
 def test_write_round_costs_checks_merged_keys_against_their_neighbours(
     tmp_path,
 ) -> None:
-    """One run's fit checks its keys against each other alone. Merged, a
-    disturbed run of one key is checked against the file's keys and reads
-    between them; a run whose fit dropped a key's lines keeps the file's."""
+    """One run's fit checks its keys against each other alone; the file's
+    reader checks them all. A disturbed run of one key, written as it ran,
+    reads between the file's keys, as one run of them all reads it; a run
+    whose fit dropped a key's lines keeps the file's."""
     header = {"t": "h", "time": 0.0, "config": _CONFIG}
+    widths = ["width 4", "width 8", "width 16"]
     cost_dir = str(tmp_path / "split")
     write_round_costs(
         cost_dir, fit_round_costs(_records(8) + _records(24) + _records(32))
     )
     write_round_costs(cost_dir, fit_round_costs([header, *_slow(16)]))
     with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
-        assert json.load(f)["graph"]["16"]["verify"] == {}
+        written = json.load(f)["graph"]["16"]["verify"]
+    assert sorted(written, key=int) == ["4", "8", "16"]
     costs = load_round_costs(cost_dir, _CONFIG)
-    assert costs.verify(16, 2000, 8) == pytest.approx(_f(8, 2000))
+    one = fit_round_costs(_records(8) + _slow(16) + _records(24) + _records(32))
+    once = RoundCosts({"version": 1, **one}).verify(16, 2000, 8)
+    assert costs.verify(16, 2000, 8) == pytest.approx(once)
+    assert once == pytest.approx(_f(8, 2000))
+    assert costs.passed_over == {16: widths}
     cost_dir = str(tmp_path / "again")
     clean = fit_round_costs(sum((_records(key) for key in (8, 16, 24, 32)), []))
     write_round_costs(cost_dir, clean)
-    write_round_costs(
-        cost_dir,
-        fit_round_costs(_records(8) + _slow(16) + _records(24) + _records(32)),
-    )
+    write_round_costs(cost_dir, one)
     with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
         assert json.load(f)["graph"]["16"]["verify"] == clean["graph"]["16"]["verify"]
     assert sorted(clean["graph"]["16"]["verify"], key=int) == ["4", "8", "16"]
+    assert load_round_costs(cost_dir, _CONFIG).passed_over == {}
+
+
+def test_round_costs_read_a_key_measured_again_off_its_neighbours_as_before(
+    tmp_path,
+) -> None:
+    """A disturbed run of one key the file holds (too few keys to check
+    itself) is written as it ran, the lines it replaces kept as the key's
+    ``prev``: off their neighbours', its new lines read those. Disturbed
+    again, the key still reads its clean lines; measured again within its
+    neighbours', its new ones."""
+    cost_dir = str(tmp_path)
+    clean = fit_round_costs(sum((_records(key) for key in (8, 16, 24, 32)), []))
+    write_round_costs(cost_dir, clean)
+    for scale in (2.0, 3.0):
+        write_round_costs(cost_dir, fit_round_costs(_scaled(32, scale)))
+        with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+            entry = json.load(f)["graph"]["32"]
+        assert entry["depth"] == pytest.approx([0.5 * scale, 0.1 * scale])
+        assert entry["prev"]["depth"] == pytest.approx([0.5, 0.1])
+        assert entry["prev"]["verify"] == clean["graph"]["32"]["verify"]
+        costs = load_round_costs(cost_dir, _CONFIG)
+        assert costs.verify(32, 2000, 8) == pytest.approx(_f(8, 2000))
+        assert costs.depth(32, 2000) == pytest.approx(_dep(2000))
+        assert costs.passed_over == {32: ["width 4", "width 8", "width 16", "depth"]}
+    write_round_costs(cost_dir, fit_round_costs(_scaled(32, 1.1)))
+    costs = load_round_costs(cost_dir, _CONFIG)
+    assert costs.verify(32, 2000, 8) == pytest.approx(1.1 * _f(8, 2000))
+    assert costs.passed_over == {}
+
+
+def test_round_costs_pass_over_disturbed_keys_side_by_side(tmp_path) -> None:
+    """Two disturbed keys side by side past the file's last: the first throws
+    the clean key beside it off, which is on its other neighbours' line, so
+    the disturbed ones are passed over, in one run's fit as in the file, and
+    the clean keys read their own costs."""
+    header = {"t": "h", "time": 0.0, "config": _CONFIG}
+    clean = sum((_records(key) for key in (8, 16, 24, 32)), [])
+    fitted = fit_round_costs(clean + _slow(40) + _slow(48))
+    assert fitted["graph"]["40"]["verify"] == fitted["graph"]["48"]["verify"] == {}
+    for key in ("8", "16", "24", "32"):
+        assert sorted(fitted["graph"][key]["verify"], key=int) == ["4", "8", "16"]
+    cost_dir = str(tmp_path)
+    write_round_costs(cost_dir, fit_round_costs(clean))
+    write_round_costs(cost_dir, fit_round_costs([header, *_slow(40), *_slow(48)]))
+    costs = load_round_costs(cost_dir, _CONFIG)
+    for key in (8, 16, 24, 32, 40, 48):
+        assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
+    widths = ["width 4", "width 8", "width 16"]
+    assert costs.passed_over == {40: widths, 48: widths}
+
+
+def test_write_round_costs_keeps_a_ladder_measured_again_in_split_passes(
+    tmp_path,
+) -> None:
+    """Measured again 0.7 times as long (other software or another GPU of
+    the config), a ladder split into round passes keeps every key's new
+    lines, whatever order the passes write in."""
+    keys = [8, 16, 24, 32, 40, 48, 56, 64]
+    passes = [[8, 16, 24], [32, 40, 48], [56, 64]]
+    old = fit_round_costs(sum((_records(key) for key in keys), []))
+    new = [fit_round_costs(sum((_scaled(k, 0.7) for k in p), [])) for p in passes]
+    fitted = {k: e for n in new for k, e in n["graph"].items()}
+    for order in itertools.permutations(range(len(passes))):
+        cost_dir = str(tmp_path / "".join(map(str, order)))
+        write_round_costs(cost_dir, old)
+        for i in order:
+            write_round_costs(cost_dir, new[i])
+        with open(os.path.join(cost_dir, ROUND_COSTS_FILE)) as f:
+            graph = json.load(f)["graph"]
+        for key in keys:
+            for term in ("verify", "depth"):
+                assert graph[str(key)][term] == fitted[str(key)][term]
+        costs = load_round_costs(cost_dir, _CONFIG)
+        assert costs.passed_over == {}
+        for key in keys:
+            assert costs.verify(key, 2000, 8) == pytest.approx(0.7 * _f(8, 2000))
+            assert costs.depth(key, 2000) == pytest.approx(0.7 * _dep(2000))
 
 
 def test_round_timer_closes_its_file(tmp_path) -> None:
@@ -529,6 +625,21 @@ def test_round_timer_closes_its_file(tmp_path) -> None:
     timer.close()
     (header,) = read_round_samples([timer.path])
     assert header["t"] == "h" and header["config"] == _CONFIG
+
+
+def test_round_timers_of_one_pid_keep_their_own_files(tmp_path, monkeypatch) -> None:
+    """Engines in other containers or hosts sharing the sample directory may
+    run under one PID: each timer's file stays its own."""
+    monkeypatch.setattr(os, "getpid", lambda: 1)
+    timers = [RoundTimer(str(tmp_path), {"config": _CONFIG, "sweep": s}) for s in "ab"]
+    for timer in timers:
+        timer.close()
+    assert timers[0].path != timers[1].path
+    for timer, sweep in zip(timers, "ab"):
+        name = os.path.basename(timer.path)
+        assert name.startswith("samples_1_") and name.endswith(".jsonl")
+        (header,) = read_round_samples([timer.path])
+        assert header["sweep"] == sweep
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
