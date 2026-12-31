@@ -41,6 +41,13 @@ before it stores anything that a rank needs to finish this launch
 (:func:`clear`, then any poll or ``_extern.wait_vmem``, then the stores).
 A local region's zeros only have to land before the launch ends.
 
+So do those of one peer region, the parts of the FFN's result:
+``ffn_reduce.pull``, their only reader, zeroes the copy that it has just read,
+not the other one. Another rank stores into that copy again in launch
+``count + 2``. It starts that one after it finished launch ``count + 1``, which
+needs this rank's part of it, and this rank stores that part after launch
+``count`` ended here.
+
 The zeros cover the words of ``dims.MAX_ROWS`` rows, since the launch before
 can have served another row count; a region's place does not depend on the
 rows.

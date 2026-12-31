@@ -251,7 +251,9 @@ before it used. Nothing waits for these zeros: the last launch has ended on
 this rank, and no writer of the next one has started, since a rank can be one
 launch ahead of another but not two. Only the zeros of a peer region have an
 order: they land before this rank sends the part that lets its peers finish
-the launch. The copy follows from a count of the launches that each CTA keeps
+the launch. One region needs none: the only reader of the ranks' parts of an
+FFN's result zeroes the copy that it has just read, which a peer writes again two
+launches later. The copy follows from a count of the launches that each CTA keeps
 in device memory, so no host value enters it. The launches that share a buffer
 therefore share its counters and its regions: a launch with other regions,
 such as one half of a joined launch, has a buffer and counters of its own.
