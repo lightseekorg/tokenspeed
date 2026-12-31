@@ -248,3 +248,10 @@ boundaries switch to DeepGEMM's `MegaMHC`; FP8 attention with stream overlap
 uses local HC for 337–384 rows and switches to `MegaMHC` from 385 rows. Global
 row offsets are widened to `int64`, and the CuTe compile cache keys only on
 static shape, output-mode, and layout invariants.
+
+## Hy4-flash Identity Hyper-Connections (iHC)
+
+`ihc.py` implements Hy4-flash's Identity Hyper-Connections (`ihc_pre`, `ihc_post`,
+`ihc_head`) over `hc_mult` parallel residual streams without Sinkhorn mixing,
+keeping RMS normalization and stream weighting in FP32 and token counts as
+runtime `int64` scalars.
