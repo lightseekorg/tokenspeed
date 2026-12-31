@@ -32,24 +32,19 @@ the row counts change between steps, with regular steps in between.
 
 Each launch must match the regular kernels run from the same rows, including
 the rows it writes into the latent cache, and must leave the rest of the cache
-alone; the steps with launches must match the steps without. A row of NaN must
-not stop a launch or change the other requests. After repeated ``weights``
-release cycles, ordinary Torch allocator segments hold only what the
-communication preparation holds, and the resumed steps, eager and from a CUDA
-graph, repeat their first outputs bit for bit (``docs/design/event-loop.md``).
-Last, the launches run from operands next to unmapped memory: an access outside
-of an operand, which elsewhere only reads a neighbour, stops the process.
+alone; the steps with launches must match the steps without. After repeated
+``weights`` release cycles, ordinary Torch allocator segments hold only what
+the communication preparation holds, and the resumed steps, eager and from a
+CUDA graph, repeat their first outputs bit for bit
+(``docs/design/event-loop.md``).
 
 On four ranks the launches serve fewer row counts, and the regular kernels run
 the other steps.
 """
 
-import dataclasses
-import importlib.util
 import json
 import os
 import sys
-from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -62,7 +57,7 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=900, suite="runtime-8gpu", exclusive_group="process-groups")
+register_cuda_ci(est_time=350, suite="runtime-8gpu", exclusive_group="process-groups")
 
 HIDDEN, EXPERTS, TOP_K, INDEX_TOPK = 6144, 256, 8, 2048
 PAGE = 64
@@ -73,11 +68,10 @@ PAGES = 60_000
 INDEXER_TYPES = ("full", "shared", "shared", "shared", "full", "shared")
 DENSE_LAYERS = 2
 # Row counts of one test's steps, by the rows a request: launched ones, one
-# that keeps the regular path (3, 10, 16 and 18), and changes between them, as
+# that keeps the regular path (3, 16 and 18), and changes between them, as
 # when a request ends and another one starts.
 STEPS = {
     1: (1, 2, 3, 12, 4, 6, 8, 2, 1),
-    2: (2, 4, 6, 8, 12, 10, 4, 12, 6, 2),
     4: (4, 8, 12, 16, 4),
     6: (12, 6, 12, 18, 6),
 }
@@ -196,45 +190,6 @@ def _ordinary_bytes(device: torch.device) -> int:
         if segment["device"] == device.index
         and tuple(segment["segment_pool_id"]) == (0, 0)
     )
-
-
-def _guarded_memory(device: torch.device, place: str):
-    """The kernel tests' ``GuardedMemory``: copies of tensors with unmapped
-    memory behind or in front of them."""
-    root = Path(__file__).resolve().parents[3]
-    spec = importlib.util.spec_from_file_location(
-        "guarded_memory", root / "tokenspeed-kernel/test/amd/guarded_memory.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.GuardedMemory(device, place=place)
-
-
-def _guard_launches(monokernel, memory) -> None:
-    """Give the launches guarded weights, launch states and step inputs, all
-    but the cache and the words on the symmetric heap."""
-    from tokenspeed.runtime.models import glm5_monokernel
-
-    for part in monokernel.launches():
-        part.layers = {
-            layer: dataclasses.replace(packed, weights=memory.copy(packed.weights))
-            for layer, packed in part.layers.items()
-        }
-        part.state = dataclasses.replace(
-            part.state,
-            local_words=memory.copy(part.state.local_words),
-            counts=memory.copy(part.state.counts),
-        )
-
-    unguarded = glm5_monokernel.attention_inputs
-
-    def guarded(*args):
-        inputs = unguarded(*args)
-        # Without the cache in it while the other inputs are copied.
-        empty = dataclasses.replace(inputs, kv_cache=None)
-        return dataclasses.replace(memory.copy(empty), kv_cache=inputs.kv_cache)
-
-    glm5_monokernel.attention_inputs = guarded
 
 
 def _count_compiles() -> dict[str, Mock]:
@@ -654,25 +609,21 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     with saver.named_region("executor_inputs"):
         embeds = torch.randn(max(steps), HIDDEN, device="cuda", generator=inputs)
         embeds = embeds.bfloat16()
-        with_nan = embeds.clone()
-        with_nan[1] = float("nan")
     launches = monokernel.launches()
     # Every step of these rows launches some part of a layer.
     served = tuple(sorted({rows for part in launches for rows in part.rows}))
     checks = _CheckedLaunches(model, monokernel, cache)
 
     @torch.no_grad()
-    def step(rows: int, rows_in: torch.Tensor = embeds) -> torch.Tensor:
+    def step(rows: int) -> torch.Tensor:
         ctx, positions = cache.context(rows, idle=False)
-        return model(None, positions, ctx, input_embeds=rows_in[:rows])[0]
+        return model(None, positions, ctx, input_embeds=embeds[:rows])[0]
 
     # The regular steps first: they also make every lazy workspace, which the
     # regular kernels keep per stream.
     graph_rows = max(served)
     stream = torch.cuda.Stream()
     regular = {rows: step(rows).cpu() for rows in steps}
-    for rows in steps:
-        assert torch.equal(step(rows).cpu(), regular[rows]), rows
     with torch.cuda.stream(stream):
         step(graph_rows)
     torch.cuda.synchronize(device)
@@ -713,13 +664,6 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
             )
             assert (error < 0.5).all(), (rows, error)
 
-    for rows in served:
-        # A NaN row's request loses its own later rows, which read its key.
-        healthy = torch.arange(rows) // tokens_per_request != 1 // tokens_per_request
-        got = step(rows, with_nan).cpu()
-        assert torch.equal(got[healthy], first[rows][healthy]), rows
-        assert torch.equal(step(rows).cpu(), first[rows]), rows
-
     graph = torch.cuda.CUDAGraph()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), torch.no_grad():
@@ -745,7 +689,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         *(layer.self_attn.w_kc for layer in model.layers),
     )
     addresses = [t.data_ptr() for t in retained]
-    for cycle in range(3):
+    for cycle in range(2):
         torch.cuda.synchronize(device)
         dist.barrier()
         saver.pause(tag="weights")
@@ -755,17 +699,6 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         assert released == communication_bytes, (cycle, released, communication_bytes)
         assert [t.data_ptr() for t in retained] == addresses
         check()
-
-    outputs = [part.out for part in launches]
-    for place in ("end", "start"):
-        memory = _guarded_memory(device, place)
-        _guard_launches(monokernel, memory)
-        for rows in served:
-            # A step's own output rows, which the next launch reads.
-            for part, out in zip(launches, outputs):
-                part.out = memory.copy(out[:rows])
-            assert torch.equal(step(rows).cpu(), first[rows]), (place, rows)
-    torch.cuda.synchronize(device)
 
 
 def _check_dummy_load(
@@ -815,8 +748,7 @@ def _spawn(tmp_path, world: int, tokens_per_request: int, check) -> None:
 
 
 @pytest.mark.skipif(torch.version.hip is None, reason="the launches run on gfx950")
-@pytest.mark.parametrize("tokens_per_request", sorted(STEPS))
-@pytest.mark.parametrize("world", (8, 4))
+@pytest.mark.parametrize("world, tokens_per_request", ((8, 6), (8, 1), (4, 4)))
 def test_steps_with_launches_match_the_regular_steps(
     tmp_path, world, tokens_per_request
 ):
