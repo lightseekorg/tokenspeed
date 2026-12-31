@@ -54,6 +54,9 @@ const Api& GetApi();
 
 bool IsHip();
 
+// True when the bound runtime is AscendCL, which serves an NPU through the same table; IsHip() is false then.
+bool IsNpu();
+
 Result<> Check(Error error, const char* call, std::source_location location = std::source_location::current());
 
 class Stream {

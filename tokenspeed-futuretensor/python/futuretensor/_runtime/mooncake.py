@@ -12,8 +12,9 @@ import sys
 import tempfile
 import threading
 
-import torch
 import torch.distributed as dist
+
+from futuretensor._runtime.devices import device_module
 
 # Store keys are immutable. Keep individual transfers below the Store segment size.
 _CHUNK_BYTES = 16 << 20
@@ -66,10 +67,11 @@ def _numa_node(device_path):
 
 
 def _gpu_numa_node(device):
-    properties = torch.cuda.get_device_properties(device)
+    properties = device_module(device).get_device_properties(device)
     try:
         address = f"{properties.pci_domain_id:04x}:{properties.pci_bus_id:02x}:{properties.pci_device_id:02x}.0"
     except AttributeError:
+        # Not every accelerator reports a PCI address.
         return -1
     return _numa_node(Path("/sys/bus/pci/devices") / address)
 

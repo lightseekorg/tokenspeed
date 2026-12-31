@@ -12,6 +12,8 @@ namespace futuretensor::dlpack {
 enum DeviceType : std::int32_t {
   kCuda = 2,
   kRocm = 10,
+  // PyTorch maps its privateuse1 device, which torch_npu registers for Ascend NPUs, to kDLExtDev.
+  kExtDev = 12,
 };
 
 struct Device {

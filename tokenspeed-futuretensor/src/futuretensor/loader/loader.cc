@@ -34,6 +34,11 @@ Result<std::unique_ptr<Loader>> Loader::Create(LoaderConfig config) {
 Result<> Loader::Open() {
   stats_.created_ns = MonotonicNanoseconds();
   co_await cuda::Init();
+  // NPU runtimes have no host RMA collective, so every rank reads its own tensors on its own loader.
+  if (config_.world_size > 1 && cuda::IsNpu()) {
+    co_return InvalidArgument("Unsupported world_size={} on an NPU, open one loader per rank with world_size=1",
+                              config_.world_size);
+  }
   if (config_.world_size > 1 && (config_.communicator == nullptr || !nccl::Init().ok())) {
     co_return InvalidArgument("Distributed loading requires NCCL or RCCL and a valid communicator");
   }

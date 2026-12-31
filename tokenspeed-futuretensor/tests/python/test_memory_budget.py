@@ -126,7 +126,7 @@ VERDICTS = {
     }, "staging_buffer_size=0, must be at least"),
     "device memory unknown": (16, {
         1: dict(device_free=RuntimeError("no device"))
-    }, "Fail to query CUDA memory"),
+    }, "Fail to query device memory"),
 }
 
 

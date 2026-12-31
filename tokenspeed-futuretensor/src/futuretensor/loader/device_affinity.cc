@@ -18,6 +18,7 @@ namespace {
 
 std::optional<cpu_set_t> DeviceLocalCpus(int device) {
   char bus_id[32] = {};
+  // Runtimes that do not report a PCI bus id leave the caller's affinity as it is.
   if (cuda::GetApi().device_get_pci_bus_id(bus_id, sizeof(bus_id), device) != cuda::kSuccess) {
     return std::nullopt;
   }

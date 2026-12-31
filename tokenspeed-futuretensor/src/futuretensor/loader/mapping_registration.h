@@ -14,6 +14,10 @@ namespace futuretensor {
 
 // Some devices require the read-only flag for file mappings. Others reject it.
 inline StatusOr<std::optional<unsigned>> ProbeMappingRegistration(const cuda::Api& api, const char* mapping) {
+  // A runtime without host registration copies every tensor through staging instead.
+  if (api.host_register == nullptr || api.host_unregister == nullptr) {
+    return std::nullopt;
+  }
   char* page = const_cast<char*>(mapping);
   for (const unsigned flags : {cuda::kHostRegisterDefault, cuda::kHostRegisterReadOnly}) {
     if (api.host_register(page, PageSize(), flags) == cuda::kSuccess) {

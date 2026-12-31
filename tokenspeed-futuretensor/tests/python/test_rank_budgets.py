@@ -69,7 +69,7 @@ def test_group_budget_is_the_smallest_share(negotiate, ranks, budget):
     (reporting(memory_fraction=0.5), ValueError, "free_memory_fraction must be identical on every rank"),
     *((reporting(memory_fraction=fraction), ValueError, r"free_memory_fraction must be in \(0, 1\] on every rank")
       for fraction in (0.0, -0.1, 1.1, math.nan, math.inf)),
-    (reporting(gpu_available=-1), RuntimeError, "Fail to query CUDA memory on at least one rank"),
+    (reporting(gpu_available=-1), RuntimeError, "Fail to query device memory on at least one rank"),
     (reporting(open_failed=True), RuntimeError, "Fail to open on rank=1, see the error of that rank"),
 ])
 def test_what_another_rank_reports_can_fail_the_open(negotiate, other_rank, error, reason):
@@ -122,6 +122,6 @@ def test_the_same_cgroup_inode_on_two_hosts_is_two_scopes(monkeypatch):
     monkeypatch.setattr(resources.torch.cuda, "mem_get_info", lambda device: (1000, 2000))
     for host in ("a", "a", "b"):
         monkeypatch.setattr(resources, "current_boot_uuid", lambda host=host: host)
-        reports.append(resources.inspect_rank(0, memory_fraction=0.5))
+        reports.append(resources.inspect_rank("cuda:0", memory_fraction=0.5))
     keys = [{scope.key for scope in report.scopes} for report in reports]
     assert keys[0] == keys[1] and keys[0].isdisjoint(keys[2]) and len(keys[0]) == 4

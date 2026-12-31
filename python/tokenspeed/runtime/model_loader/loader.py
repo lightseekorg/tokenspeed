@@ -364,10 +364,10 @@ def validate_futuretensor_environment(
     collective: bool,
 ) -> None:
     """Fail fast on unsupported device, missing FutureTensor, or old NCCL/RCCL."""
-    if device is not None and device.type != "cuda":
+    if device is not None and device.type not in ("cuda", "npu"):
         raise ValueError(
-            f"--load-format {load_format.value} requires CUDA (or ROCm/HIP), "
-            f"got device {str(device)!r}"
+            f"--load-format {load_format.value} requires CUDA (or ROCm/HIP) or "
+            f"Ascend NPU, got device {str(device)!r}"
         )
     try:
         import futuretensor  # noqa: F401
@@ -379,6 +379,9 @@ def validate_futuretensor_environment(
             f"--load-format {load_format.value} requires the futuretensor>=1.0.1 "
             "package (install with `pip install 'futuretensor>=1.0.1'`)."
         ) from exc
+    if device is not None and device.type == "npu":
+        # Ascend NPU ranks load independently and use no NCCL/RCCL communicator.
+        return
     if (
         collective
         and torch.cuda.is_available()
@@ -515,6 +518,21 @@ def _futuretensor_local_limits(
     return selected_backend, staging_buffer_size, io_depth
 
 
+def _futuretensor_device() -> torch.device:
+    """Return this rank's current device for a FutureTensor load.
+
+    An Ascend NPU where torch_npu is PyTorch's accelerator, otherwise CUDA (or
+    ROCm/HIP).
+    """
+    accelerator = torch.accelerator.current_accelerator()
+    device_type = (
+        "npu" if accelerator is not None and accelerator.type == "npu" else "cuda"
+    )
+    return torch.device(
+        device_type, torch.get_device_module(device_type).current_device()
+    )
+
+
 def _prepend_weight_prefix(
     prefix: str,
     weights_iterator: Generator[tuple[str, torch.Tensor], None, None],
@@ -586,6 +604,12 @@ def futuretensor_weights_iterator(
             return
         files = matched_files
 
+    device = _futuretensor_device()
+    if device.type == "npu":
+        # FutureTensor shares reads over NCCL/RCCL host RMA only. Ascend NPU ranks
+        # load independently, so divide host staging like any load without a group.
+        process_group = None
+
     selected_backend: Any = None
     staging_buffer_size: int | None = None
     io_depth: int | None = None
@@ -610,7 +634,7 @@ def futuretensor_weights_iterator(
             try:
                 stream = safe_open(
                     files,
-                    device=torch.cuda.current_device(),
+                    device=device,
                     process_group=process_group,
                     backend=selected_backend if reader is None else reader,
                     tensor_filter=tensor_filter,
@@ -662,8 +686,9 @@ def futuretensor_weights_iterator(
                     yield name, shard.parameter
     finally:
         part = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        device_module = torch.get_device_module(device)
+        if device_module.is_available():
+            device_module.empty_cache()
 
 
 class DefaultModelLoader(BaseModelLoader):

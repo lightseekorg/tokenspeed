@@ -14,6 +14,10 @@ namespace futuretensor {
 Result<> Loader::InitDeviceBuffer() {
   if (config_.adopted_window) {
     const TransferWindow& adopted = *config_.adopted_window;
+    // A sole rank never registers a window, so it could neither use nor release an adopted one.
+    if (config_.world_size == 1) {
+      co_return InvalidArgument("Unsupported transfer window for world_size=1, release it before loading");
+    }
     if (adopted.communicator != config_.communicator || adopted.size != config_.device_buffer_size) {
       co_return InvalidArgument(
           "Invalid adopted transfer window, communicator mismatch or size={} differs from "
