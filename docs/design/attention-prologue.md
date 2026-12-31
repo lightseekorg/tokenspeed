@@ -486,6 +486,18 @@ store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
 CUDA GQA solution remains. Without a norm the two solutions agree byte for byte
 on a native cache, since both round once.
 
+A packed FP8 decode projection may fold the GQA prologue into its own
+launches, through its own operator:
+`("attention", "fp8_projection_prologue")` takes the FP8 rows and the packed
+`Q | K | V | gate` weight, and its prologue launch sums the GEMM's split-K
+parts itself, so the projection's own sum costs no launch. It returns the query
+and the gate and writes K/V with the bits of the FP8 projection followed by
+`gqa_prologue`. A model takes it where `fp8_projection_prologue_folds` finds a
+kernel, with the head steps, cache target and query dtype its attention layer
+states (`PagedAttention.prologue_request`), and otherwise runs the two
+operators. An override of `gqa_prologue` also selects the two operators, since
+the folded launch would bypass the kernel it names.
+
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a
 native, FP8, or per-token-head FP8 cache; expanded (non-absorbed) prefill also
