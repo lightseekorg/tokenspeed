@@ -432,12 +432,17 @@ class GlmDsaIndexer(nn.Module):
     def set_wk_weights_proj_loaded(self, loaded: bool = True) -> None:
         self._wk_weights_proj_loaded = bool(loaded)
 
-    def merged_key_weights(self) -> torch.Tensor:
-        """``[index_head_dim + index_n_heads, hidden]``: ``wk`` and
-        ``weights_proj`` as the one projection that loading made of them."""
-        if not self._wk_weights_proj_loaded:
-            raise ValueError("the indexer's wk and weights_proj were not merged")
-        return self.wk_weights_proj.weight
+    def merge_wk_weights_proj(self) -> None:
+        """Fill the merged projection if the loader skipped ``load_weights``."""
+        if self._wk_weights_proj_loaded:
+            return
+        wk = self.wk.weight
+        if wk.dtype == torch.float8_e4m3fn:
+            block = self.wk.quant_method.quant_config.weight_block_size
+            wk = block_dequant(wk, self.wk.weight_scale_inv, block)
+        merged = torch.cat((wk.to(torch.bfloat16), self.weights_proj.weight))
+        self.wk_weights_proj.weight.data.copy_(merged)
+        self.set_wk_weights_proj_loaded()
 
     def _project(
         self,

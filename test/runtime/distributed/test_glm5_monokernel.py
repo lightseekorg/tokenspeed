@@ -825,6 +825,7 @@ def _check_dummy_load(
     from tokenspeed.runtime.configs.load_config import LoadConfig
     from tokenspeed.runtime.engine.rank_setup import load_model_config
     from tokenspeed.runtime.model_loader import get_model
+    from tokenspeed.runtime.utils.env import global_server_args_dict
 
     args, _ = _start_rank(path, rank, world, tokens_per_request, 1, device)
     model = get_model(
@@ -834,6 +835,12 @@ def _check_dummy_load(
     )
     parts = {part.sample.part for part in model.monokernel.launches()}
     assert parts == {"attention", "index_select"}
+    # The joined launch keeps the slots in the order that it selected them.
+    global_server_args_dict["dsa_slot_order"] = "sorted"
+    ordered = model.build_monokernel()
+    ordered.pack()
+    parts = {part.sample.part for part in ordered.launches()}
+    assert parts == {"attention", "index_front"}
 
 
 def _worker(rank: int, path: str, world: int, tokens_per_request: int, check) -> None:

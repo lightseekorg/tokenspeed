@@ -620,13 +620,17 @@ class Glm5Monokernel:
     def _pack_index_front(self, layer) -> Glm5Part:
         """Raises ValueError or NoKernelFoundError when no launch serves it."""
         indexer = layer.self_attn.indexer
+        if indexer.rotary_emb.is_neox_style:
+            raise ValueError("the index keys rotate channel halves, not channel pairs")
+        # Loading a checkpoint did this already, dummy weights did not.
+        indexer.merge_wk_weights_proj()
         weights, constants = self._pack_query_side(layer, wq_b=indexer.wq_b)
         return prepare_glm5_index_front(
             weights=weights
             | {
                 "index_q": indexer.wq_b.weight,
                 "index_q_scales": indexer.wq_b.weight_scale_inv,
-                "index_key": indexer.merged_key_weights(),
+                "index_key": indexer.wk_weights_proj.weight,
                 "key_norm": indexer.k_norm.weight,
                 "key_bias": indexer.k_norm.bias,
             },
