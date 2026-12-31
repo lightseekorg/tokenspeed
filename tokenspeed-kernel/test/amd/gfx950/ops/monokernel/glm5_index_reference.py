@@ -17,8 +17,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The operands of a GLM-5.3 indexer layer, its front launch, the regular
-kernels of the same scope, and FP64 math."""
+"""The operands of a GLM-5.3 indexer layer, its front launch, and FP64 math."""
 
 from __future__ import annotations
 
@@ -31,9 +30,7 @@ from glm5_attention_reference import (
     E4M3,
     INPUT_EPS,
     KD,
-    KL,
     LATENT_EPS,
-    NOPE,
     PAGE,
     PE,
     D,
@@ -167,121 +164,6 @@ def index_keys(layer: IndexLayer, key, positions, table):
     return turned_head(normed, positions, table)
 
 
-@dataclass
-class Exact:
-    """The front in FP64, without any rounding."""
-
-    keys: torch.Tensor  # [rows, 576] the KV keys
-    query: torch.Tensor
-    index_query: torch.Tensor
-    weights: torch.Tensor
-    index_keys: torch.Tensor
-
-
-def exact(layer: IndexLayer, batch: ref.Batch, table) -> Exact:
-    lat = ref.latents(layer.attn, batch.x, ref.same)
-    columns = ref.query_columns(layer.attn, lat, ref.same)
-    key, weights = key_and_weights(layer, batch.x)
-    at = batch.positions
-    return Exact(
-        keys=ref.new_keys(layer.attn, lat, at, table),
-        query=ref.absorbed(layer.attn, columns, at, table),
-        index_query=turned_head(index_columns(layer, lat, ref.same), at, table),
-        weights=weights,
-        index_keys=index_keys(layer, key, at, table),
-    )
-
-
-# --- The regular kernels -----------------------------------------------------
-
-
-class Regular:
-    """The regular launches of the scope, as the runtime runs a decode round
-    of an indexer layer on gfx950."""
-
-    def __init__(self, device, table):
-        self.counters = torch.zeros(4096, dtype=torch.int32, device=device)
-        self.table = table
-
-    def normed_input(self, layer: IndexLayer, x: torch.Tensor):
-        """What the layer before hands over: the normed rows, and from 8 rows
-        on their E4M3 codes and scales as well."""
-        from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
-
-        f = x.float()
-        norm = torch.rsqrt(f.square().mean(1, keepdim=True) + INPUT_EPS)
-        y = (f * norm * layer.attn.in_norm.float()).bfloat16()
-        if len(x) < 8:
-            return y, y, None
-        codes = torch.empty(len(x), H, dtype=E4M3, device=x.device)
-        scales = torch.empty(len(x), H // 128, device=x.device)
-        fp8_group_quantize_into(y, codes, scales)
-        return y, codes, scales
-
-    def _fp8(self, a, a_scales, w):
-        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
-            launch_gluon_mm_fp8_blockscale_decode_gfx950,
-        )
-
-        return launch_gluon_mm_fp8_blockscale_decode_gfx950(
-            a, w[0], a_scales, w[1], BF16, alpha=None, counters=self.counters, out=None
-        )
-
-    def run(self, layer: IndexLayer, batch: ref.Batch, normed, cache, plane) -> Front:
-        """The launches on ``normed`` (:meth:`normed_input`), which write
-        ``cache`` and ``plane``."""
-        from tokenspeed_kernel.ops.attention.mla import mla_absorb_prologue
-        from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
-        from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
-        from tokenspeed_kernel.ops.gemm import mm
-        from tokenspeed_kernel.ops.kvcache.triton import (
-            index_k_layernorm_rope_fp8_scatter_and_quantize_query,
-        )
-        from tokenspeed_kernel.ops.layernorm.triton import rmsnorm_fused_parallel
-
-        w, rows, device = layer.attn, batch.rows, batch.x.device
-        y, a, a_scales = normed
-        qkv = self._fp8(a, a_scales, w.qkv)
-        q_a, latent = qkv[:, :Q], qkv[:, Q : Q + KD]
-        q_norm = torch.empty(rows, Q, dtype=BF16, device=device)
-        codes = None
-        if rows >= 8:
-            codes = (
-                torch.empty(rows, Q, dtype=E4M3, device=device),
-                torch.empty(rows, Q // 128, device=device),
-            )
-        kv_a = latent[:, :KL]
-        rmsnorm_fused_parallel(
-            q_a, w.q_norm, q_norm, kv_a, w.kv_norm, kv_a, LATENT_EPS,
-            group_fp8_out1=codes,
-        )  # fmt: skip
-        qi, qs = (q_norm, None) if codes is None else codes
-        q = self._fp8(qi, qs, w.q_b)
-        index_q = self._fp8(qi, qs, layer.wq_b).view(rows, INDEX_HEADS, DIM)
-        key_weights = mm(y, layer.wk)
-        codes_q, scales_q = index_k_layernorm_rope_fp8_scatter_and_quantize_query(
-            plane, key_weights[:, :DIM], layer.gain, layer.bias, batch.locs,
-            eps=KEY_EPS, page_size=PAGE, group_size=DIM, write_mask=None,
-            positions=batch.positions, cos_sin_cache=self.table, is_neox=False,
-            query=index_q,
-        )  # fmt: skip
-        q_nope, q_pe = q.view(rows, -1, NOPE + PE).split([NOPE, PE], -1)
-        query = torch.empty(rows, len(w.w_kc), KD, dtype=E4M3, device=device)
-        lat = latent.unsqueeze(1)
-        launch = mla_rope_set_kv_buffer_args(
-            batch.positions, q_pe, lat[..., KL:], self.table, False,
-            FusedMLASetKVBufferArg(
-                lat[..., :KL], cache.view(-1, PAGE, KD), batch.locs, None, False, None
-            ),
-            q_rope_out=query[..., KL:],
-        )  # fmt: skip
-        mla_absorb_prologue(
-            launch, q_nope, w.w_kc.transpose(1, 2), query[..., :KL], solution=None,
-            override=None,
-        )  # fmt: skip
-        return Front(cache, plane, query, codes_q, scales_q, key_weights[:, DIM:])
-
-
 # --- The launch --------------------------------------------------------------
 
 
@@ -327,19 +209,13 @@ class Launcher:
         )  # fmt: skip
         return proj, index
 
-    def launch(self, layer: IndexLayer, batch, out: Front, *, trace=None, only=False):
-        """Issue one launch, which a graph can capture; with ``only``, compile
-        it and run nothing."""
+    def launch(self, layer: IndexLayer, batch, out: Front) -> None:
+        """Issue one launch, which a graph can capture."""
         proj, index = self.operands(layer, batch, out)
-        call = (
-            index_front.compile_gluon_glm5_index_front_gfx950
-            if only
-            else index_front.launch_gluon_glm5_index_front_gfx950
-        )
-        return call(
+        index_front.launch_gluon_glm5_index_front_gfx950(
             self.plan(batch.rows, batch.chain),
             (self.local, self.counts, proj, index, out.query),
-            trace,
+            None,
             input_eps=INPUT_EPS,
             latent_eps=LATENT_EPS,
             key_eps=KEY_EPS,

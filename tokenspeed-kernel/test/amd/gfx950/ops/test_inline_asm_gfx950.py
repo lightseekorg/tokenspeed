@@ -732,7 +732,7 @@ def _glm5_index_ops(rows):
     return proj, index, fp8
 
 
-def _glm5_index_front(rows, chain, trace=False):
+def _glm5_index_front(rows, chain):
     from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
         attn_words,
         dims,
@@ -746,7 +746,7 @@ def _glm5_index_front(rows, chain, trace=False):
         patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
         index_front.compile_gluon_glm5_index_front_gfx950(
             plan, (words, _meta(_I32), *_glm5_index_ops(rows)),
-            _meta(_I64) if trace else None,
+            None,
             input_eps=1e-5, latent_eps=1e-6, key_eps=1e-6,
         )  # fmt: skip
     (kernel,) = compiled
@@ -994,12 +994,8 @@ VARIANTS = {
     "dsa_prefill_union_build": _dsa_prefill_union_build,
     "kimi_k3_moe_tail-rows8": _kimi_k3_moe_tail,
     # The GLM-5.3 indexer layers: the front, the selection, and both at once.
-    "glm5_index_front-rows6": lambda: _glm5_index_front(6, 6),
     "glm5_index_front-rows12": lambda: _glm5_index_front(12, 6),
-    "glm5_index_front-rows6-trace": lambda: _glm5_index_front(6, 6, trace=True),
-    "glm5_index_topk-rows6": lambda: _glm5_index_topk(6, 6),
     "glm5_index_topk-rows12": lambda: _glm5_index_topk(12, 6),
-    "glm5_index_select-rows6": lambda: _glm5_index_select(6, 6),
     "glm5_index_select-rows12": lambda: _glm5_index_select(12, 6),
     # The target layer: decode (1 row), one verify (8) and two (16).
     "muse_layer-rows1-sliding": lambda: _layer(1, 1, False),

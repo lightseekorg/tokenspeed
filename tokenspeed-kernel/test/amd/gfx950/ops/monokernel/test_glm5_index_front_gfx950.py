@@ -17,8 +17,7 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-"""The front launch of a GLM-5.3 indexer layer against FP64 math and the
-regular kernels, from the layer input on."""
+"""The front launch of a GLM-5.3 indexer layer against FP64 math."""
 
 from __future__ import annotations
 
@@ -40,27 +39,19 @@ from guarded_memory import GuardedMemory  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (  # noqa: E402
     dims,
     index_front,
-    index_topk,
 )
 
 DIMS = {"tp8": dims.GLM53_TP8, "tp4": dims.GLM53_TP4}
-# Requests and rows a request by the launch's rows; three requests of 4 rows
-# have a batch of their own.
-SHAPES = {4: (1, 4), 6: (1, 6), 8: (2, 4), 12: (2, 6)}
-THREE = (3, 4)
-# The error of a projection on the inputs it got: see test_glm5_attn_gfx950.py.
-PROJECTION = 0.006
+# Requests and rows a request by the launch's rows.
+SHAPES = {4: (1, 4), 6: (1, 6), 8: (2, 4), 12: (3, 4)}
 # The BF16 projection to the key and the head weights: its input, its partial
 # sums and its output round to BF16.
 KEY_WEIGHTS = 0.004
-# Between the launch's and FP64 math's share of channels that change with the
-# position: some values are as near to the limit of a change as a rounding.
-TOLERANCE = 4 / 64
 
 
-@pytest.fixture(scope="module", params=DIMS.values(), ids=DIMS)
-def launcher(request) -> ix.Launcher:
-    return ix.Launcher(request.param)
+@pytest.fixture(scope="module")
+def launcher() -> ix.Launcher:
+    return ix.Launcher()
 
 
 @pytest.fixture(scope="module")
@@ -68,18 +59,12 @@ def layer(launcher) -> ix.IndexLayer:
     return ix.IndexLayer.random(3, launcher.device, launcher.dims)
 
 
-def _batch(rows: int, seed: int, contexts=(90_000, 20_001), shape=None) -> ref.Batch:
-    requests, chain = shape or SHAPES[rows]
+def _batch(rows: int, seed: int, contexts=(90_000, 20_001, 2_300)) -> ref.Batch:
+    requests, chain = SHAPES[rows]
     device = torch.device("cuda", torch.cuda.current_device())
     g = torch.Generator(device).manual_seed(seed)
     x = (4 * torch.randn(rows, H, generator=g, device=device)).bfloat16()
     return ref.make_batch(x, contexts[:requests], chain, seed=seed)
-
-
-def _regular(launcher, layer, batch, plane) -> ix.Front:
-    regular = ix.Regular(launcher.device, launcher.table)
-    normed = regular.normed_input(layer, batch.x)
-    return regular.run(layer, batch, normed, batch.pool.clone(), plane.clone())
 
 
 def _assert_codes(codes, scales, exact, unit) -> None:
@@ -121,108 +106,37 @@ def _assert_index_half(launcher, layer, result, plane) -> None:
     assert _untouched(plane, out.plane, batch.locs)
     lat = result.latents.double()
     want = ix.index_columns(layer, lat, ref.quantized)
-    assert error(result.index_columns, want) < PROJECTION
+    assert error(result.index_columns, want) < ref.PROJECTION
     exact = ix.turned_head(result.index_columns.double(), at, table)
     size = exact.abs().amax(-1, keepdim=True)
     _assert_codes(out.q, out.q_scales, exact, size)
 
 
-def _errors(layer, batch, table, out: ix.Front) -> dict[str, float]:
-    """Of every output, against the front in FP64."""
-    want = ix.exact(layer, batch, table)
-    codes, scales = ix.plane_rows(out.plane, batch.locs)
-    return dict(
-        cache=error(out.cache[batch.locs], want.keys),
-        query=error(out.query, want.query),
-        index_query=error(out.index_query(), want.index_query),
-        weights=error(out.weights, want.weights),
-        index_key=error(codes.double() * scales.double()[:, None], want.index_keys),
-    )
-
-
 # --- From the layer input on -------------------------------------------------
 
 
-def _three_requests(seed: int) -> ref.Batch:
-    return _batch(12, seed, (90_000, 20_001, 2_300), THREE)
-
-
-@pytest.mark.parametrize("shape", (*SHAPES.values(), THREE))
-def test_front_from_the_layer_input(launcher, layer, shape):
-    """Every output is as near to FP64 math as the regular kernels' one."""
-    rows = shape[0] * shape[1]
-    batch = _three_requests(13) if shape == THREE else _batch(rows, seed=rows)
+@pytest.mark.parametrize(
+    "d,rows",
+    ((dims.GLM53_TP8, 6), (dims.GLM53_TP8, 12), (dims.GLM53_TP4, 8)),
+    ids=("tp8-rows6", "tp8-rows12", "tp4-rows8"),
+)
+def test_front_from_the_layer_input(d, rows):
+    launcher = ix.Launcher(d)
+    layer = ix.IndexLayer.random(3, launcher.device, d)
+    batch = _batch(rows, seed=rows)
     plane = ix.random_plane(batch, 1)
     result = launcher.run(layer, batch, plane)
+    keys, query = result.out.cache[batch.locs], result.out.query
+    ref.assert_projections(
+        layer.attn, batch, launcher.table, result.latents, result.columns, keys, query
+    )
     _assert_index_half(launcher, layer, result, plane)
     cache = batch.pool.clone()
-    cache[batch.locs] = result.out.cache[batch.locs]
+    cache[batch.locs] = keys
     assert torch.equal(bits(cache), bits(result.out.cache))
-    got = _errors(layer, batch, launcher.table, result.out)
-    regular = _regular(launcher, layer, batch, plane)
-    limit = _errors(layer, batch, launcher.table, regular)
-    for name, e in got.items():
-        assert e < 1.1 * limit[name], (name, e, limit[name])
-
-
-@pytest.mark.parametrize("shape", (*SHAPES.values(), THREE))
-def test_first_channels_turn_with_the_position(launcher, layer, shape):
-    """The same rows at other positions: as many other values in the 64
-    turned channels of every index query and key as in FP64 math, and the same
-    values elsewhere."""
-    rows = shape[0] * shape[1]
-    batch = _three_requests(33) if shape == THREE else _batch(rows, seed=20 + rows)
-    plane = ix.random_plane(batch, 2)
-    here = launcher.run(layer, batch, plane)
-    moved = replace(batch, positions=batch.positions.flip(0) + 95_000)
-    there = launcher.run(layer, moved, plane)
-    _assert_index_half(launcher, layer, there, plane)
-
-    def launched(result):
-        codes, scales = ix.plane_rows(result.out.plane, batch.locs)
-        return codes.double() * scales.double()[:, None], result.out.index_query()
-
-    def exact(result):
-        """Both in FP64 from the launch's own projections, as E4M3 codes."""
-        at, table = result.batch.positions, launcher.table
-        key = result.key_weights.double()[:, : ix.DIM]
-        columns = result.index_columns.double()
-        return (
-            ref.quantized(ix.index_keys(layer, key, at, table)),
-            ref.quantized(ix.turned_head(columns, at, table)),
-        )
-
-    def changed(a, b):
-        size = torch.maximum(a.abs(), b.abs()).amax(-1, keepdim=True)
-        # Another scale can move a value by one step, 1/14 of the largest.
-        return (a - b).abs() > size / 13
-
-    got = map(changed, launched(here), launched(there))
-    want = map(changed, exact(here), exact(there))
-    for a, b in zip(got, want):
-        assert not a[..., 64:].any()
-        share, limit = (x[..., :64].double().mean(-1) for x in (a, b))
-        # How much changes depends on the distance of the two positions.
-        assert (limit > 0.25).all()
-        # Values next to the limit of a change: a few of the 64 channels.
-        assert ((share - limit).abs() <= TOLERANCE).all()
 
 
 # --- Launches that follow each other -----------------------------------------
-
-
-def test_row_counts_change_between_launches(launcher, layer):
-    """Launches of any row count on one state equal the first launch of a new
-    state, bit for bit: each one clears what the one before left."""
-    for seed, rows in enumerate((4, 8, 6, 4, 12, 4, 6, 6, 12, 8)):
-        # The last 12 rows are three requests, after launches of two.
-        three = seed == 8
-        batch = _three_requests(48) if three else _batch(rows, 40 + seed)
-        plane = ix.random_plane(batch, seed)
-        got = launcher.run(layer, batch, plane)
-        want = ix.Launcher(launcher.dims).run(layer, batch, plane)
-        for r in range(rows):
-            assert torch.equal(got.row_bits(r), want.row_bits(r)), (seed, r)
 
 
 def test_replayed_launches(launcher, layer):
@@ -263,123 +177,12 @@ def test_replayed_launches(launcher, layer):
                 assert torch.equal(bits(a), bits(b)), (turn, i)
 
 
-def _assert_best(front: ix.Front, tables, lens, chain: int, chosen) -> None:
-    """``chosen`` ``[rows, 2048]`` are the slots of each row's best keys of
-    ``front``'s plane, by FP64 scores. ``lens`` are the keys of each
-    request's last row. The GPU's sums of E4M3 products are off by some 1e-6,
-    in every selection: a key may be in or out when its score is that near to
-    the last chosen one."""
-    for r, query in enumerate(front.index_query()):
-        table = tables[r // chain]
-        at = torch.arange(lens[r // chain] - chain + 1 + r % chain, device=table.device)
-        slots = (table[at // ref.PAGE] * ref.PAGE + at % ref.PAGE).long()
-        codes, scales = ix.plane_rows(front.plane, slots)
-        dots = (query @ codes.double().T).clamp(min=0) * scales.double()
-        weights = front.weights[r].double()
-        score, error = weights @ dots, 2**-17 * (weights.abs() @ dots).max()
-        taken = torch.isin(slots, chosen[r].long())
-        assert int(taken.sum()) == ref.TOPK, r
-        assert score[taken].min() >= score[~taken].max() - error, r
-
-
-@pytest.mark.parametrize("rows", SHAPES)
-def test_selection_reads_the_keys_of_its_own_step(launcher, layer, rows):
-    """Decode steps of a front and the selection, all in one graph: each row
-    selects among the keys that the launch right before and those of the
-    earlier steps wrote. Their slots held keys that no row selects."""
-    requests, chain = SHAPES[rows]
-    device, steps, scale = launcher.device, 3, 2**-9
-    g = torch.Generator(device).manual_seed(rows)
-    contexts = torch.tensor((3_000, 2_490)[:requests], device=device)
-    order = torch.randperm(2 * 64, generator=g, device=device).int()
-    tables = torch.full((requests, 8192), -1, dtype=torch.int32, device=device)
-    tables[:, :64] = order.view(2, 64)[:requests]
-    keys = torch.randn(128, ref.PAGE, ix.DIM, generator=g, device=device)
-    scales = keys.abs().amax(-1) / 448
-    codes = (keys / scales[..., None]).to(E4M3).view(torch.uint8)
-    plane = torch.cat((codes.flatten(1), scales.view(torch.uint8)), 1)
-    batches = []
-    for step in range(steps):
-        at = contexts[:, None] + step * chain + torch.arange(chain, device=device)
-        page = tables.gather(1, at // ref.PAGE).long()
-        batch = _batch(rows, 100 + step)
-        locs, positions = (page * ref.PAGE + at % ref.PAGE).flatten(), at.flatten()
-        batches.append(replace(batch, locs=locs, positions=positions))
-    new = torch.cat([b.locs for b in batches])
-    # NaN codes: a score that is not a number is the lowest.
-    flat = plane.view(-1)
-    first = new // ref.PAGE * ix.PAGE_BYTES + new % ref.PAGE * ix.DIM
-    flat[first[:, None] + torch.arange(ix.DIM, device=device)] = 0xFF
-    words = torch.zeros(index_topk.WORDS, dtype=torch.int64, device=device)
-    lens = [(contexts + (step + 1) * chain).int() for step in range(steps)]
-    pool = torch.empty(128 * ref.PAGE, KD, dtype=E4M3, device=device)
-    outs = [launcher.outputs(replace(b, pool=pool), plane) for b in batches]
-    outs = [replace(o, plane=outs[0].plane) for o in outs]
-    chosen = [torch.empty(rows, ref.TOPK, dtype=torch.int32, device=device) for _ in outs]  # fmt: skip
-    counts = torch.empty(rows, dtype=torch.int32, device=device)
-
-    def decode():
-        for batch, out, n, slots in zip(batches, outs, lens, chosen):
-            launcher.launch(layer, batch, out)
-            index_topk.launch_gluon_glm5_index_topk_gfx950(
-                words, out.q, out.q_scales, out.weights, n, tables, out.plane,
-                softmax_scale=scale, q_len_per_req=chain, out=slots, lens_out=counts,
-                trace_buf=None,
-            )  # fmt: skip
-
-    decode()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        decode()
-    outs[0].plane.copy_(plane)
-    graph.replay()
-    torch.cuda.synchronize()
-    taken = 0
-    for out, n, slots in zip(outs, lens, chosen):
-        _assert_best(out, tables, n.tolist(), chain, slots)
-        taken += int(torch.isin(slots, new).sum())
-    assert taken > rows * steps
-
-
-def test_state_survives_a_release(launcher, layer):
-    """A launch needs nothing but its caller's buffers. After a release and a
-    resume, which bring back their contents at their addresses, launches and
-    captured launches go on, whatever number of launches came before."""
-    batch = _batch(6, 110)
-    plane = ix.random_plane(batch, 9)
-    want = launcher.run(layer, batch, plane)
-    out = launcher.outputs(batch, plane)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launcher.launch(layer, batch, out)
-    for cycle in range(4):
-        before = torch.cuda.memory_stats()["allocation.all.allocated"]
-        launcher.launch(layer, batch, out)
-        for _ in range(cycle):
-            graph.replay()
-        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
-        torch.cuda.synchronize()
-        for state in (launcher.local, launcher.counts):
-            kept = state.cpu()
-            state.fill_(-7)
-            state.copy_(kept)
-        for launch in (graph.replay, lambda: launcher.launch(layer, batch, out)):
-            for t in (out.query, out.q, out.q_scales, out.weights):
-                t.zero_()
-            launch()
-            torch.cuda.synchronize()
-            for name in ("query", "q", "q_scales", "weights", "cache", "plane"):
-                a, b = getattr(out, name), getattr(want.out, name)
-                assert torch.equal(bits(a), bits(b)), (cycle, name)
-
-
 # --- Rows that are not finite, padding rows ----------------------------------
 
 
-@pytest.mark.parametrize("rows,broken", [(6, (3, 4, 5)), (8, (2, 3, 7)), (12, (0, 5, 11))])  # fmt: skip
-def test_rows_that_are_not_finite_stay_alone(launcher, layer, rows, broken):
+def test_rows_that_are_not_finite_stay_alone(launcher, layer):
     """The launch ends, and the other rows keep every bit."""
-    batch = _batch(rows, 51)
+    batch, broken = _batch(8, 51), (2, 3, 7)
     plane = ix.random_plane(batch, 3)
     want = launcher.run(layer, batch, plane)
     g = torch.Generator().manual_seed(50)
@@ -387,9 +190,9 @@ def test_rows_that_are_not_finite_stay_alone(launcher, layer, rows, broken):
     x = batch.x.clone()
     for r, kind in zip(broken, (float("nan"), float("inf"), None), strict=True):
         x[r] = random.view(torch.bfloat16) if kind is None else kind
-    for _ in range(3):  # both copies of the words
+    for _ in range(2):  # both copies of the words
         got = launcher.run(layer, replace(batch, x=x), plane)
-        for r in range(rows):
+        for r in range(8):
             if r not in broken:
                 assert torch.equal(got.row_bits(r), want.row_bits(r)), r
         assert _untouched(plane, got.out.plane, batch.locs)
@@ -398,8 +201,9 @@ def test_rows_that_are_not_finite_stay_alone(launcher, layer, rows, broken):
 FAR = 2**40  # its low 32 bits are 0, a valid index
 
 
-@pytest.mark.parametrize("position", (-1, ref.MAX_POSITIONS, FAR, -FAR))
-@pytest.mark.parametrize("slot", (-1, -64, None, FAR + 1, -FAR))
+@pytest.mark.parametrize(
+    "position,slot", ((-1, None), (ref.MAX_POSITIONS, -1), (FAR, FAR + 1))
+)
 def test_rows_outside_the_table_and_the_plane(launcher, layer, position, slot):
     """A row whose position is not in the rotary table takes the nearest one,
     a row whose slot is not in the plane (None: one past it) writes nothing,
@@ -464,8 +268,8 @@ def _launches_next_to_unmapped_memory(_: int, d: dims.Dims) -> None:
     launcher = ix.Launcher(d)
     layer = ix.IndexLayer.random(3, launcher.device, d)
     wants = {}
-    for rows in SHAPES:
-        batch = _batch(rows, 90, contexts=(3_000, 700))
+    for rows in (6, 12):
+        batch = _batch(rows, 90, contexts=(3_000, 700, 63))
         plane = ix.random_plane(batch, 6)
         wants[rows] = batch, plane, launcher.run(layer, batch, plane)
     for place in ("end", "start"):

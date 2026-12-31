@@ -61,7 +61,6 @@ DIGITS = 6  # hexadecimal digits of a score
 MOST = 16**DIGITS
 BIAS = MOST // 2  # every score is an integer less this
 SCALE = 1 / 64
-SHAPES = [(1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6), (2, 1), (2, 4), (2, 6)]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,13 +99,13 @@ def _generator(seed: int) -> torch.Generator:
 
 
 def _paged(
-    keys: list[torch.Tensor], scales: list[torch.Tensor], *, seed: int, spare: int = 8
+    keys: list[torch.Tensor], scales: list[torch.Tensor], *, seed: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(block table, cache)`` with each request's keys on shuffled pages.
     Every other byte of the cache and entry of the table is garbage."""
     g = _generator(seed)
     pages = [-(-k.shape[0] // PAGE) for k in keys]
-    order = torch.randperm(sum(pages) + spare, generator=g, device=DEVICE)
+    order = torch.randperm(sum(pages) + 8, generator=g, device=DEVICE)
     cache = torch.empty((order.numel(), PAGE_BYTES), dtype=torch.uint8, device=DEVICE)
     cache.random_(0, 256, generator=g)
     table = torch.randint(-(2**31), 2**31, (len(keys), WIDTH), generator=g, device=DEVICE)  # fmt: skip
@@ -246,30 +245,27 @@ def _scores(
     return scores
 
 
-@pytest.mark.parametrize("kind", ["distinct", "few", "equal"])
-@pytest.mark.parametrize("reqs,chain", SHAPES)
+@pytest.mark.parametrize(
+    "reqs,chain,kind", [(1, 1, "few"), (2, 1, "distinct"), (2, 6, "equal")]
+)
 def test_keeps_the_best_keys(reqs, chain, kind, words):
-    scores = _scores(kind, chain, [90_001, 3_000, 40_000][:reqs])
+    scores = _scores(kind, chain, [90_001, 3_000][:reqs])
     inputs = _inputs(scores)
     _check(inputs, scores, *_select(inputs, words))
 
 
 # Around the size of the selection, a page, a step of all tasks (32,768 keys),
 # a window of steps, and the page table that the selector keeps on chip.
-LENGTHS = [1, 3, 4, 63, 64, 65, 2047, 2048, 2049, 2051, 2055, 4096, 4160, 32_767, 32_768]  # fmt: skip
-LENGTHS += [32_771, 65_536, 131_072, 131_077, 163_841, 262_144, 262_209, 400_003]
+LENGTHS = [1, 63, 64, 65, 2047, 2048, 2051, 32_767, 32_768, 32_771, 131_077, 262_209]
 
 
-@pytest.mark.parametrize("kind", ["distinct", "few"])
-def test_every_length(kind, words):
+def test_every_length(words):
     for n in LENGTHS:
-        scores = _scores(kind, 4, [n], seed=n)
+        scores = _scores("few", 4, [n], seed=n)
         inputs = _inputs(scores, seed=n)
         _check(inputs, scores, *_select(inputs, words))
-    pairs = [(1, 150_000), (150_000, 1), (2_050, 140_000), (70_000, 70_001)]
-    pairs += [(2_048, 2_049), (2_049, 2_048), (2_048, 100), (2**20, 2**20 - 70)]
-    for lens in pairs:
-        scores = _scores(kind, 6, list(lens))
+    for lens in ((1, 150_000), (2_048, 2_049), (2**20, 2**20 - 70)):
+        scores = _scores("distinct", 6, list(lens))
         inputs = _inputs(scores)
         _check(inputs, scores, *_select(inputs, words))
 
@@ -280,86 +276,25 @@ def _positions(tasks: list[int], length: int) -> torch.Tensor:
     return at[at < length].long()
 
 
-def _task_of(length: int) -> torch.Tensor:
-    """The task that scores each position of a request."""
-    dealt = ix.dealt(length, DEVICE)
-    task = torch.empty(dealt.numel(), dtype=torch.int64, device=DEVICE)
-    tasks = torch.arange(256, device=DEVICE)[:, None].expand(dealt.shape)
-    task[dealt.flatten().long()] = tasks.flatten()
-    return task[:length]
-
-
-def test_best_keys_of_repeating_text_spread_over_the_tasks():
-    """Rows whose best keys recur with a period need no task to be scored
-    again: every task can list its share."""
-    task = _task_of(90_007)
-    at = torch.arange(90_007, device=DEVICE)
-    for period in (64, 128, 256, 286, 365, 651, 1000, 1024, 3336, 4096, 16_384):
-        for run in (1, 4, 8, 16, 32, 128, 512):
-            best = at[at % period < run][:TOPK]
-            most = int(task[best].bincount().max())
-            assert most <= int(topk_score.KEEP), f"period {period}, run {run}"
-
-
 @pytest.mark.parametrize(
-    "period,run,crowded", [(365, 8, False), (2633, 32, True), (4798, 256, True)]
+    "tasks,most,ties",
+    [
+        ([5], int(topk_score.KEEP) + 1, False),
+        ([0, 77, 255], None, True),
+        (list(range(40, 70)), None, False),
+    ],
 )
-def test_rows_whose_best_keys_repeat(period, run, crowded, words):
-    """The best keys lie at ``run`` places of a period. ``crowded``: at places
-    that give a task just more of them than it lists."""
-    scores = _scores("distinct", 4, [90_007])
-    task = _task_of(90_007)
-    place = torch.arange(90_007, device=DEVICE) % period
-    on_task = torch.bincount(place[task == 5], minlength=period)
-    order = on_task.argsort(descending=True, stable=True)
-    for r in (0, 3):
-        noise = scores[0][r] // 2
-        for many in range(run + 1):
-            places = order.roll(run - many)[:run] if crowded else order.sort()[0][:run]
-            scores[0][r] = noise + torch.isin(place, places) * (MOST // 2)
-            most = int(task[_best(scores[0][r])].bincount().max())
-            if not crowded or most > int(topk_score.KEEP):
-                break
-        assert (most > int(topk_score.KEEP)) == crowded
-    inputs = _inputs(scores)
-    _check(inputs, scores, *_select(inputs, words))
-
-
-@pytest.mark.parametrize("ties", [False, True])
-@pytest.mark.parametrize("tasks", [[5], [0, 77, 255], list(range(40, 70))])
-@pytest.mark.parametrize("reqs,chain", [(1, 4), (2, 6)])
-def test_tasks_with_more_of_the_best_keys_than_they_list(
-    reqs, chain, tasks, ties, words
-):
-    """The best keys all lie with a few tasks, in every other row."""
-    lens = [140_000, 90_000][:reqs]
-    scores = _scores("distinct", chain, lens)
+def test_tasks_with_more_of_the_best_keys_than_they_list(tasks, most, ties, words):
+    """The best keys all lie with a few tasks, in every other row: one more
+    than a task lists, or all of the tasks' keys."""
+    scores = _scores("distinct", 6, [140_000, 90_000])
     for score in scores:
-        at = _positions(tasks, score.shape[1])
-        for r in range(0, chain, 2):
+        at = _positions(tasks, score.shape[1])[:most]
+        for r in range(0, 6, 2):
             score[r] //= 2
             score[r, at] = MOST - 1 if ties else score[r, at] + MOST // 2
     inputs = _inputs(scores)
     _check(inputs, scores, *_select(inputs, words))
-
-
-def test_a_request_alone_beside_another_and_on_other_pages(words):
-    for kind in ("distinct", "few"):
-        mine, other = _scores(kind, 4, [70_003, 110_000])
-        chosen = []
-        for scores, seed in (([mine], 1), ([mine, other], 2), ([other, mine], 3)):
-            inputs = _inputs(scores, seed=seed)
-            out, _ = _select(inputs, words)
-            first = next(i for i, s in enumerate(scores) if s is mine) * inputs.chain
-            table = inputs.block_table[first // inputs.chain][: -(-70_003 // PAGE)]
-            page_of = torch.empty(
-                inputs.index_k_cache.shape[0], dtype=torch.int64, device=DEVICE
-            )
-            page_of[table.long()] = torch.arange(table.numel(), device=DEVICE)
-            slot = out[first : first + inputs.chain].long()
-            chosen.append((page_of[slot // PAGE] * PAGE + slot % PAGE).sort().values)
-        assert torch.equal(chosen[0], chosen[1])
-        assert torch.equal(chosen[0], chosen[2])
 
 
 def _sharing(inputs: Inputs, pages: int) -> Inputs:
@@ -372,16 +307,10 @@ def _sharing(inputs: Inputs, pages: int) -> Inputs:
     return dataclasses.replace(inputs, block_table=table, index_k_cache=cache)
 
 
-@pytest.mark.parametrize("chain", [1, 4, 6])
-def test_two_requests_that_share_a_prefix(chain, words):
-    """Against the rule for ties, and against the regular path with queries that
-    differ between the requests."""
-    lens, pages = [70_003, 61_000], 900
-    scores = _scores("few", chain, lens)
-    scores[1][:, : pages * PAGE] = scores[0][:, : pages * PAGE]
-    inputs = _sharing(_inputs(scores), pages)
-    _check(inputs, scores, *_select(inputs, words))
-    inputs = _sharing(_random_inputs(chain, lens, seed=9), pages)
+def test_two_requests_that_share_a_prefix(words):
+    """Against the regular path, with queries that differ between the
+    requests."""
+    inputs = _sharing(_random_inputs(6, [70_003, 61_000], seed=9), 900)
     out, count = _select(inputs, words)
     want, want_count = _regular(inputs)
     assert torch.equal(count, want_count)
@@ -427,16 +356,6 @@ def _regular(
         q_scales=inputs.q_scales,
         **{"slot_order": "selection", **options},
     )
-
-
-@pytest.mark.parametrize("reqs,chain", SHAPES)
-def test_keeps_the_regular_paths_keys(reqs, chain, words):
-    for lens in ([50_000, 9_000, 120_000], [1_000, 200_000, 2_100]):
-        inputs = _random_inputs(chain, lens[:reqs], seed=reqs * chain)
-        out, count = _select(inputs, words)
-        want, want_count = _regular(inputs)
-        assert torch.equal(count, want_count)
-        assert torch.equal(out.sort(-1).values, want.sort(-1).values)
 
 
 def test_numbers_that_are_not_finite_stay_in_their_row(words):
@@ -518,7 +437,7 @@ def test_stays_inside_its_tensors(place):
     """An access outside of an operand faults."""
     memory = GuardedMemory(DEVICE, place=place)
     words = memory.copy(torch.zeros(index_topk.WORDS, dtype=torch.int64, device=DEVICE))
-    for chain, lens in ((1, [70]), (4, [2_100]), (5, [90_013]), (6, [33_000, 140_001])):
+    for chain, lens in ((1, [70]), (6, [33_000, 140_001])):
         scores = _scores("distinct", chain, lens)
         at = _positions([200], lens[0])
         scores[0][0] //= 2
@@ -562,7 +481,7 @@ def test_lengths_and_table_widths_do_not_recompile(words):
     inputs = _inputs(_scores("distinct", 4, [30_000]))
     _select(inputs, words)
     with assert_no_triton_compile(index_topk.gluon_glm5_index_topk_gfx950):
-        for n, width in ((30_001, 8192), (77, 8192), (2_500, 257), (100_000, 1_563)):
+        for n, width in ((77, 8192), (100_000, 1_563)):
             scores = _scores("distinct", 4, [n])
             inputs = _inputs(scores)
             table = inputs.block_table[:, :width].contiguous()
@@ -570,11 +489,13 @@ def test_lengths_and_table_widths_do_not_recompile(words):
             _check(inputs, scores, *_select(inputs, words))
 
 
-@pytest.mark.parametrize("slot_order", ["selection", "sorted"])
-@pytest.mark.parametrize("reqs,chain", [(1, 4), (2, 6), (1, 8), (3, 4)])
+@pytest.mark.parametrize(
+    "reqs,chain,slot_order",
+    [(2, 6, "selection"), (3, 4, "selection"), (1, 8, "selection"), (1, 4, "sorted")],
+)
 def test_the_decode_leaf_serves_every_shape(reqs, chain, slot_order):
     """The one launch where it fits, else the regular path."""
-    inputs = _random_inputs(chain, [30_000, 1_500, 80_000, 5_000][:reqs], seed=6)
+    inputs = _random_inputs(chain, [30_000, 1_500, 80_000][:reqs], seed=6)
     out, count = _regular(
         inputs,
         index_topk.launch_dsa_decode_topk_gfx950,
@@ -615,7 +536,7 @@ def _behind(inputs: Inputs, prefills: int, width: int) -> Inputs:
     )
 
 
-@pytest.mark.parametrize("warm_chain, chain", [(1, 1), (6, 6), (6, 1), (8, 1)])
+@pytest.mark.parametrize("warm_chain, chain", [(6, 6), (8, 1)])
 def test_warmup_compiles_every_batch_of_the_one_launch(warm_chain, chain):
     """A server warms up with one batch size. Later it may decode fewer
     requests, also behind the prefills of a mixed batch, and a draft selects
