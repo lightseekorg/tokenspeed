@@ -147,6 +147,13 @@ def launched_attention_layers(config) -> tuple[int, ...]:
     )
 
 
+def cache_size(cache: torch.Tensor) -> tuple[int, int]:
+    """What the binary of a launch depends on in a cache: its slots, as the
+    offsets of a large cache need more than 32 bits, and the bytes of its
+    storage, as Triton compiles other loads for a tensor of up to 2 GB."""
+    return cache.shape[0], cache.untyped_storage().nbytes()
+
+
 class Glm5PartLaunches:
     """The launches of one part in all of its layers, with the launch state
     and the outputs that they share. The number of a launch selects the
@@ -170,8 +177,9 @@ class Glm5PartLaunches:
         self.rows = rows
         self.cpu_group = cpu_group
         self.sample = next(iter(layers.values()))
-        # The layer id and the rows of each launch that has run.
-        self.started: set[tuple[int, int]] = set()
+        # The layer id, the rows and the caches' sizes (:func:`cache_size`) of
+        # each launch that has run.
+        self.started: set[tuple[int, int, tuple[tuple[int, int], ...]]] = set()
         # Set by allocate().
         self.state: Glm5LaunchState | None = None
         self.out: torch.Tensor | None = None
@@ -180,23 +188,30 @@ class Glm5PartLaunches:
         return takes_launch(rows, ctx, self.rows)
 
     def before_first(
-        self, layer_id: int, rows: int, compile_launch: Callable[[], object]
+        self,
+        layer_id: int,
+        rows: int,
+        caches: tuple[torch.Tensor, ...],
+        compile_launch: Callable[[], object],
     ) -> None:
-        """Before the first launch of layer ``layer_id`` at ``rows`` rows,
-        compile it with ``compile_launch`` and wait until every rank has come
-        this far.
+        """Before the first launch of layer ``layer_id`` at ``rows`` rows with
+        ``caches`` of this size, compile it with ``compile_launch`` and wait
+        until every rank has come this far. ``caches`` are the launch's tensors
+        whose size selects the binary.
 
         A launch waits for its peers, but only for a bounded time. In the first
         step of a row count (one of the startup's warm-up steps, except with
         ``--enforce-eager``), a rank compiles its launches and the regular
         kernels between them. The ranks take different times for that, most of
         all when only some of them find the binaries in a cache, and no launch
-        may wait for it."""
-        if (layer_id, rows) in self.started:
+        may wait for it. The startup warms up twice, on a small cache and on the
+        served one, and the second one can need other binaries."""
+        key = layer_id, rows, tuple(map(cache_size, caches))
+        if key in self.started:
             return
         compile_launch()
         dist.barrier(group=self.cpu_group)
-        self.started.add((layer_id, rows))
+        self.started.add(key)
 
     def allocate(
         self,
@@ -311,7 +326,10 @@ class Glm5AttentionLaunches(Glm5PartLaunches):
         inputs = attention_inputs(attn, positions, ctx)
         operands = part, self.state, inputs, x, out
         self.before_first(
-            layer_id, x.shape[0], partial(glm5_attention_compile, *operands)
+            layer_id,
+            x.shape[0],
+            (inputs.kv_cache,),
+            partial(glm5_attention_compile, *operands),
         )
         glm5_attention_decode(*operands)
         return out

@@ -30,6 +30,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
@@ -144,20 +145,30 @@ def _launch_first_steps(rank: int, path: str) -> None:
                 time.sleep(0.5)
                 (Path(path) / name).touch()
 
-        for layer, rows in ((3, 6), (4, 6), (3, 4), (4, 4)):
+        # The startup warms up on a small cache, then on the served one.
+        steps = [
+            (layer, rows, slots)
+            for slots in (64, 256)
+            for rows in (6, 4)
+            for layer in (3, 4)
+        ]
+        for layer, rows, slots in steps:
+            step = f"{layer}-{rows}-{slots}"
             # A regular kernel's compile, then the launch's own.
-            slow(f"regular-{layer}-{rows}")
+            slow(f"regular-{step}")
 
             def compile_launch() -> None:
-                slow(f"launch-{layer}-{rows}")
-                compiled.append((layer, rows))
+                slow(f"launch-{step}")
+                compiled.append((layer, rows, slots))
 
             for _ in range(2):
-                launches.before_first(layer, rows, compile_launch)
+                launches.before_first(
+                    layer, rows, (torch.empty(slots, 8),), compile_launch
+                )
                 # From here the rank launches.
                 for kernel in ("regular", "launch"):
-                    assert (Path(path) / f"{kernel}-{layer}-{rows}").exists()
-        assert compiled == [(3, 6), (4, 6), (3, 4), (4, 4)]
+                    assert (Path(path) / f"{kernel}-{step}").exists()
+        assert compiled == steps
     finally:
         dist.destroy_process_group()
 
@@ -165,8 +176,8 @@ def _launch_first_steps(rank: int, path: str) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo unavailable")
 def test_no_rank_launches_while_a_peer_compiles(tmp_path) -> None:
     """A launch waits for its peers for a bounded time. In the first step of a
-    row count, no rank launches a layer before the slowest one has compiled
-    what comes up to that launch."""
+    row count on a cache of some size, no rank launches a layer before the
+    slowest one has compiled what comes up to that launch."""
     mp.spawn(_launch_first_steps, args=(str(tmp_path),), nprocs=2, join=True)
 
 

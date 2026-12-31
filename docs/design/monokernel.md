@@ -290,16 +290,18 @@ compile can be later than that, and the ranks' compile times differ, so no
 launch may wait for one: every rank compiles a launch, then the ranks meet on
 the host before the first one runs. GLM-5.3 does so before every launch of the
 first step of a row count, as regular kernels compile between two launches of
-that step. Those steps are the warm-up steps of the decode graphs, so only the
-row counts of the graphs launch: another count would compile while serving. A
-worker that only prefills has no such graphs, and nothing launches there. With
+that step, and again once the cache has another size, as the startup warms up
+on a small cache before the served one and the binary depends on the size.
+Those steps are the warm-up steps of the decode graphs, so only the row counts
+of the graphs launch: another count would compile while serving. A worker that
+only prefills has no such graphs, and nothing launches there. With
 `--enforce-eager` there are no graphs either: every row count that a kernel
 serves then launches, and compiles at its first step. Given a stuck-poll record
 buffer, a poll that gives up first writes what it waited for (the tag, the
 pair, what it saw, the clocks) where the host can read it after the process
-stops. A stall leaves records on every CTA downstream of it; the
-decoder groups them by wait and prints the earliest stage in plan order first,
-which by the deadlock rule is the one whose producer is missing.
+stops. A stall leaves records on every CTA downstream of it; the decoder groups
+them by wait and prints the earliest stage in plan order first, which by the
+deadlock rule is the one whose producer is missing.
 
 **A launch first reads its own code.** A layer kernel's code can be larger
 than the instruction cache, and the weights that stream through the caches

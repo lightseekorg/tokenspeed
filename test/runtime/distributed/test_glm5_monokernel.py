@@ -252,7 +252,7 @@ def _check_compiles(launches, compiles: dict[str, Mock]) -> None:
     """One binary a row count: a launch found the one that every rank had
     compiled when the ranks met, so none compiled while a peer waited."""
     for part in launches:
-        rows = {rows for _, rows in part.started}
+        rows = {rows for _, rows, _ in part.started}
         assert compiles[part.sample.part].call_count == len(rows), part.sample.part
 
 
