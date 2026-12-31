@@ -23,20 +23,29 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.numerics.torch.quantization import (
+    quantize_fp8_ue8m0_groups,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
+    quantize_fp8_group32_packed_concat,
     quantize_fp8_with_scale,
     quantize_mxfp4,
     quantize_mxfp8,
     quantize_nvfp4,
 )
 from tokenspeed_kernel.ops.quantization import triton as quant_triton
-from tokenspeed_kernel.ops.quantization.triton import fp8_quantize
+from tokenspeed_kernel.ops.quantization.triton import (
+    _fp8_group32_ue8m0_quantize_packed_kernel,
+    fp8_quantize,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import (
     assert_fp8_same_or_adjacent_at_midpoint,
+    assert_no_triton_compile,
     kernel_supported,
     make_mxfp4_scale_ladder,
 )
@@ -975,3 +984,86 @@ def test_quantize_nvfp4_shape_and_scale(
     assert out.shape[:-1] == x.shape[:-1]
     assert out.shape[-1] == x.shape[-1] // 2
     assert scale.numel() > 0
+
+
+def test_quantize_fp8_group32_packed_ue8m0_and_concat_parity(
+    device: str, require
+) -> None:
+    """Verify packed group-32 UE8M0 quantization matches reference exactly."""
+    require("quantization", "fp8_group32_packed_concat", "triton", torch.bfloat16, "x")
+    torch.manual_seed(17)
+
+    # Warmup one tiny tensor so all subsequent M/K/stride shapes trigger zero
+    # Triton recompilations.
+    warm = torch.zeros((16, 128), dtype=torch.bfloat16, device=device)
+    quantize_fp8_group32_packed_concat((warm,), enable_pdl=False)
+
+    with assert_no_triton_compile(_fp8_group32_ue8m0_quantize_packed_kernel):
+        for rows in (1, 17, 144, 264):
+            taps = tuple(
+                torch.randn((rows, 512), dtype=torch.bfloat16, device=device)
+                for _ in range(3)
+            )
+            cat_x = torch.cat(taps, dim=-1)
+            ref_codes, ref_exp = quantize_fp8_ue8m0_groups(cat_x, 32, min_amax=1e-4)
+
+            got_codes, got_scales = quantize_fp8(
+                cat_x,
+                granularity="token_group",
+                group_size=32,
+                scale_encoding="packed_ue8m0",
+            )
+            cat_codes, cat_scales = quantize_fp8_group32_packed_concat(
+                taps, enable_pdl=False
+            )
+
+            assert got_scales.dtype == torch.int32
+            assert got_scales.stride() == (1, (rows + 3) // 4 * 4)
+            assert cat_scales.dtype == torch.int32
+            assert cat_scales.stride() == (1, (rows + 3) // 4 * 4)
+
+            torch.testing.assert_close(
+                got_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                cat_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                unpack_ue8m0_words(got_scales, cat_x.shape[1] // 32),
+                ref_exp.to(torch.uint8),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                unpack_ue8m0_words(cat_scales, cat_x.shape[1] // 32),
+                ref_exp.to(torch.uint8),
+                rtol=0,
+                atol=0,
+            )
+
+    # Exercise non-contiguous row stride (> 2**31 elements) without int32 wrap.
+    # Placed outside assert_no_triton_compile because Triton widens the stride
+    # argument type from i32 to i64 once it exceeds INT32_MAX.
+    far_stride = 2**31 + 128
+    backing = torch.empty((far_stride + 128,), dtype=torch.bfloat16, device=device)
+    row0 = torch.randn((128,), dtype=torch.bfloat16, device=device)
+    row1 = torch.randn((128,), dtype=torch.bfloat16, device=device)
+    backing[:128].copy_(row0)
+    backing[far_stride : far_stride + 128].copy_(row1)
+    strided_x = backing.as_strided((2, 128), (far_stride, 1))
+    far_codes, far_scales = quantize_fp8_group32_packed_concat(
+        (strided_x,), enable_pdl=False
+    )
+    ref_far_codes, ref_far_exp = quantize_fp8_ue8m0_groups(
+        torch.stack((row0, row1), dim=0), 32, min_amax=1e-4
+    )
+    torch.testing.assert_close(
+        far_codes.view(torch.uint8), ref_far_codes.view(torch.uint8), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        unpack_ue8m0_words(far_scales, 128 // 32),
+        ref_far_exp.to(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    del backing

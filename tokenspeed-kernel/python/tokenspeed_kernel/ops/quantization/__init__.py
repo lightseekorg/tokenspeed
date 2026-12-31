@@ -16,6 +16,7 @@
 # SOFTWARE.
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,6 +30,7 @@ __all__ = [
     "mxfp8_swizzled_scale_count",
     "dequantize_fp8_block",
     "quantize_fp8",
+    "quantize_fp8_group32_packed_concat",
     "output_fp8_quant_pack",
     "try_output_fp8_quant_pack",
     "quantize_fp8_with_gate",
@@ -622,6 +624,44 @@ def select_fp8_token_quantizer(
         override=override,
         required_features=required_features,
     )
+
+
+def quantize_fp8_group32_packed_concat(
+    tensors: Sequence[torch.Tensor],
+    *,
+    enable_pdl: bool,
+    override: str | None = None,
+    solution: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize and concatenate 2D tensors into packed group-32 UE8M0 FP8.
+
+    Writes each input tensor directly into its column slice of the contiguous
+    E4M3 code matrix and TMA-aligned MN-major int32 scale matrix consumed by
+    ``fp8_projection``, eliminating an intermediate BF16/FP16 ``torch.cat``.
+
+    Args:
+        tensors: Non-empty sequence of 2D ``[M, K_i]`` tensors sharing rows,
+            dtype, and device, with unit inner stride and ``K_i % 128 == 0``.
+        enable_pdl: Request Programmatic Dependent Launch where supported.
+        override: Optional exact registered kernel override.
+        solution: Optional registered backend solution name.
+
+    Returns:
+        Contiguous E4M3 codes ``[M, sum(K_i)]`` and MN-major packed int32
+        UE8M0 scales ``[M, sum(K_i) // 128]`` strided ``(1, round_up(M, 4))``.
+    """
+    if not tensors:
+        raise ValueError("quantize_fp8_group32_packed_concat requires >= 1 tensor")
+    first = tensors[0]
+    kernel = select_kernel(
+        "quantization",
+        "fp8_group32_packed_concat",
+        dense_format_signature(("x",), (first.dtype,)),
+        traits={},
+        solution=solution,
+        override=override,
+    )
+    return kernel(tensors, enable_pdl=enable_pdl)
 
 
 def quantize_fp8_with_scale(

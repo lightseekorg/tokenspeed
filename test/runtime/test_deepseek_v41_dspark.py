@@ -793,6 +793,9 @@ def test_draft_forward_graph_and_context_seeding(
     # fused main_norm + context_wkv projection agrees with the unfused path and
     # each stage's own wkv columns.
     kv = model._context_kv(hidden)
+    taps = tuple(hidden.split(config.hidden_size, dim=-1))
+    kv_from_taps = model._context_kv(taps)
+    torch.testing.assert_close(kv_from_taps, kv, rtol=0, atol=0)
     main_x = model._main_input(hidden)
     unfused_kv, _ = model.context_wkv(main_x, block_scale=None, output_dtype=None)
     torch.testing.assert_close(kv, unfused_kv, rtol=0.02, atol=0.02)
