@@ -143,7 +143,7 @@ _OWNED_INDEX_COLUMN_ALIGN = 16
 # Sparse prefills of at least this many rows attend every head on a row shard;
 # at TP8 the exchanges cost less than the core saves above ~3k rows on GB300.
 _ROW_SHARD_MIN_ROWS = 4096
-# The gfx950 minimum where a split at least halves the core's 16-head tiles.
+# The gfx950 minimum where a split at least halves the count of 16-head tiles.
 # Served GLM-5.4 (64 heads, TP8, MI350X): a fresh prompt loses at 2816 rows and
 # gains at 3072; with 32k cached tokens it gains from 2560, the lowest measured.
 _GFX950_ROW_SHARD_MIN_ROWS = 3072
@@ -495,8 +495,9 @@ class DSABackend(PagedAttentionBackend):
         self._row_shard_prefill = (
             row_shard and len(self.kvp_group) == 1 and platform.is_nvidia
         )
-        # The gfx950 core reads the selection once per tile of 16 heads. This
-        # checks its geometry; configure_runtime asks the registry for the core.
+        # Estimate the gfx950 core's reads as one per tile of 16 heads; a 64-head
+        # BF16 prefill shares one read across all heads. This checks the core's
+        # geometry; configure_runtime asks the registry for the core.
         split_tiles = math.ceil(self.num_attention_heads / 16)
         local_tiles = spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
         self._gfx950_row_shard = (
