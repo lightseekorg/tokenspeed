@@ -939,6 +939,36 @@ def test_unbound_selector_refuses_to_publish_a_greedy_chain():
         )
 
 
+@pytest.mark.parametrize(
+    "prefill_only, points, launches",
+    [(False, True, 0), (True, True, 1), (True, False, 0)],
+)
+def test_only_a_prefill_worker_warms_the_draft_publish(
+    monkeypatch, prefill_only, points, launches
+):
+    """A decode warmup already reaches the publish of the other roles."""
+    from tokenspeed.runtime.execution import model_executor
+
+    seen = []
+    publish = model_executor.publish_point_window
+
+    def record_publish(slots, window, future, samples, ready):
+        publish(slots, window, future, samples, ready)
+        seen.append((window.dtype, tuple(window.shape)))
+
+    monkeypatch.setattr(model_executor, "publish_point_window", record_publish)
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.config = SimpleNamespace(prefill_only=prefill_only)
+    states = executor.runtime_states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
+    if points:
+        states.init_point_proposals(N)
+    before = states.future_input_map.clone(), states.spec_candidates_ready.clone()
+    executor._warmup_draft_publish(torch.full((1,), POOL, dtype=torch.int64))
+    assert seen == [(torch.int32, (1, N))] * launches
+    assert torch.equal(states.future_input_map, before[0])
+    assert torch.equal(states.spec_candidates_ready, before[1])
+
+
 def _executor_config(spec_algo: str | None) -> ModelExecutorConfig:
     """Build a chain-drafting executor config with speculative sampling on."""
     return ModelExecutorConfig(

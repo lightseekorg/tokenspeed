@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.metadata import (
     apply_stop_conditions,
     bind_stop_rows,
     fuses_admission_rows,
+    publish_point_window,
     reset_request_rows,
 )
 
@@ -799,7 +800,15 @@ class RuntimeStates:
         """Publish to the slots captured before the draft tail released the stream."""
         ids = window.to(torch.int32)
         if proposed and self.point_proposals:
-            self.record_draft_samples(slots, ids[:, 1:], step=0)
+            assert self.draft_sample_ids is not None
+            publish_point_window(
+                slots,
+                ids,
+                self.future_input_map,
+                self.draft_sample_ids,
+                self.spec_candidates_ready,
+            )
+            return
         self.future_input_map[slots] = ids
         if proposed:
             self.mark_spec_candidates_drafted(slots)

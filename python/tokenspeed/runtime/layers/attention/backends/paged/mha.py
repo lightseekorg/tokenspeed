@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_window_attention,
 )
 from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
+from tokenspeed_kernel.ops.metadata import broadcast_block_lengths
 from tokenspeed_kernel.ops.quantization import quantize_mxfp8
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -250,6 +251,7 @@ class MHAAttnBackend(PagedAttentionBackend):
         # and which (layer, query rows per request) calls read it.
         self.decode_schedule_buf: torch.Tensor | None = None
         self._packed_seq_lens_buf: torch.Tensor | None = None
+        self._block_end_lens: torch.Tensor | None = None
         self._schedule_stale = True
         self._layer_reads_schedule: dict[tuple[int, int], bool] = {}
 
@@ -259,9 +261,15 @@ class MHAAttnBackend(PagedAttentionBackend):
         self.forward_extend_metadata = None
         self.decode_schedule_buf = None
         self._packed_seq_lens_buf = None
+        self._block_end_lens = None
 
     def init_cuda_graph_state(self, max_bs: int) -> None:
         super().init_cuda_graph_state(max_bs)
+        self._block_end_lens = (
+            self.seq_lens_buf.new_full((max_bs,), self.spec_num_tokens)
+            if self.block_decode_expansion > 1
+            else None
+        )
         self._packed_seq_lens_buf = None
         # One header row and one row per request (mha_decode_schedule).
         self.decode_schedule_buf = torch.zeros(
@@ -468,6 +476,35 @@ class MHAAttnBackend(PagedAttentionBackend):
         if self.draft_block_causal:
             return 1
         return super().block_decode_expansion
+
+    def fused_block_length_buffers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Use the same two destinations as fill_block_decode_seq_lens."""
+        return self.decode_seq_lens_buffer, self._block_end_lens
+
+    def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
+        """Publish both the request lengths and the per-position MHA lengths."""
+        if self._block_end_lens is None:
+            super().fill_block_decode_seq_lens(bs, block_seq_lens)
+            return
+        expansion = self.block_decode_expansion
+        broadcast_block_lengths(
+            block_seq_lens[:bs].contiguous(),
+            self.spec_num_tokens,
+            self.max_context_len,
+            causal=False,
+            rows_out=self._block_end_lens[:bs],
+            entries_out=self.decode_seq_lens_buffer[: bs * expansion].view(
+                bs, expansion
+            ),
+        )
+
+    def block_request_lengths(self, bs: int) -> torch.Tensor:
+        """Return contiguous block-end lengths, one per request in this forward."""
+        if self._block_end_lens is None:
+            return self.decode_seq_lens_buffer[:bs]
+        return self._block_end_lens[:bs]
 
     def refresh_decode_metadata(
         self,
