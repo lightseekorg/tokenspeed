@@ -70,6 +70,9 @@ from tokenspeed.runtime.distributed.comm_ops import (
     prepare_all_reduce_lane,
 )
 from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
+from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
+    lend_head_row_workspace,
+)
 from tokenspeed.runtime.layers.layernorm import RMSNorm, _get_process_group
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -463,6 +466,14 @@ class K3AttnComm:
                 timeout_ns=in_kernel_wait_timeout_ns(
                     global_server_args_dict["distributed_timeout_seconds"]
                 ),
+            )
+            # Its gather buffer is idle from a DSA core's output to the value projection that reads the exchanged rows.
+            junction = K3AttnComm.row_junction
+            lend_head_row_workspace(
+                tuple(self.mapping.attn.tp_group),
+                junction.gathered,
+                junction.gathered_peers,
+                junction.gathered_handle,
             )
         logger.info(f"K3 AttnRes row junctions prepared through M={staged[1]}")
         return True
