@@ -58,8 +58,7 @@ _PREFILL_MIN_ROWS = 64
 _BALANCE_MIN_REQUESTS = 3
 _BALANCE_SMALL_BATCH = 16
 _BALANCE_MAX_REQUESTS = 64
-# mxfp4 verify groups instead take a power-of-two count of programs per
-# request, about two per CU in all and at least 16 each.
+# MXFP4 verify groups share two programs per CU, at least 16 per request.
 _MXFP4_GROUP_PROGRAMS_PER_CU = 2
 _MXFP4_GROUP_MIN_SPLITS = 16
 
@@ -235,19 +234,10 @@ def launch_gluon_dsa_index_candidates_gfx950(
     if mxfp4_groups:
         # Each program scans its share of the request's live span, so the
         # grid follows the GPU, not the compact list's width.
-        splits = min(
-            chunks,
-            max(
-                _MXFP4_GROUP_MIN_SPLITS,
-                triton.next_power_of_2(
-                    triton.cdiv(
-                        _MXFP4_GROUP_PROGRAMS_PER_CU
-                        * _device_compute_units(device_index),
-                        requests,
-                    )
-                ),
-            ),
-        )
+        # Rounding up leaves a partial third round of programs on the
+        # critical path when the batch does not divide the two rounds.
+        programs = _MXFP4_GROUP_PROGRAMS_PER_CU * _device_compute_units(device_index)
+        splits = min(chunks, max(_MXFP4_GROUP_MIN_SPLITS, programs // requests))
     else:
         splits = _fp8_rows_decode_splits(requests, chunks, waves, q.device)
     grid, work_target, batch_pad = (requests, splits), 0, 0
@@ -290,10 +280,26 @@ def launch_gluon_dsa_index_candidates_gfx950(
         query_group_size,
     )
 
+    # The register scorer splits wide 32-head windows over both MFMA axes.
+    # Five and six rows share a four-plus-two tile. At 64 heads its extra
+    # register pressure slows short windows, so keep the normal tiles.
+    use_buffer_load = _fp8_rows_buffer_load(index_k_cache)
+    use_buffer_store = logits.nbytes < 2**31
+    split_keys = (
+        index_k_format == "mxfp4"
+        and q.shape[1] == 32
+        and use_buffer_load
+        and use_buffer_store
+    )
+    if split_keys and 5 <= query_group_size <= 6:
+        rows = 6
+
     def options(rows, chunk_loop, batch_pad):
         warps_m, warps_n, block_n, waves = _fp8_rows_decode_shape(
             rows, q.shape[1], q_fp8=q_fp8
         )
+        if split_keys and rows >= 6:
+            warps_m, warps_n = 2, 2
         return dict(
             PAGE_SIZE=page_size,
             PAGE_STRIDE_BYTES=page_stride,
@@ -308,8 +314,8 @@ def launch_gluon_dsa_index_candidates_gfx950(
                 _FP8_ROWS_DECODE_NUM_STAGES if q_fp8 else _BF16_DECODE_NUM_STAGES
             ),
             Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
-            USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
-            USE_BUFFER_STORE=logits.nbytes < 2**31,
+            USE_BUFFER_LOAD=use_buffer_load,
+            USE_BUFFER_STORE=use_buffer_store,
             CHUNK_LOOP=chunk_loop,
             explicit_row_lens=lengths,
             NONFINITE_TO_NEG_INF=True,
@@ -322,7 +328,8 @@ def launch_gluon_dsa_index_candidates_gfx950(
 
     if warm_variants:
         balanced_pads = (_BALANCE_SMALL_BATCH, _BALANCE_MAX_REQUESTS)
-        for group_rows in (1, 2, 4, 8):
+        row_tiles = (1, 2, 4, 6, 8) if split_keys else (1, 2, 4, 8)
+        for group_rows in row_tiles:
             # mxfp4 groups never balance runs over the batch.
             pads = () if index_k_format == "mxfp4" and group_rows > 1 else balanced_pads
             for loop, pad in ((False, 0), (True, 0), *((True, pad) for pad in pads)):

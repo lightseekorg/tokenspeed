@@ -8151,6 +8151,18 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
     warps_m, warps_n, block_n, waves_per_eu = _fp8_rows_decode_shape(
         rows, q.shape[1], q_fp8=q_scales is not None
     )
+    use_buffer_load = _fp8_rows_buffer_load(index_k_cache)
+    use_buffer_store = logits.nbytes < 2**31
+    if (
+        index_k_format == "mxfp4"
+        and q.shape[1] == 32
+        and rows == 8
+        and use_buffer_load
+        and use_buffer_store
+    ):
+        # Each wave scores half a page against four rows. Keep all 32
+        # heads of each row together to preserve their reduction order.
+        warps_m, warps_n = 2, 2
     num_stages = (
         _BF16_DECODE_NUM_STAGES if q_scales is None else _FP8_ROWS_DECODE_NUM_STAGES
     )
@@ -8193,8 +8205,8 @@ def launch_gluon_dsa_decode_topk_fp8_rows_gfx950(
         WARPS_N=warps_n,
         NUM_STAGES=num_stages,
         Q_FORMAT=_ROWS_Q_FORMATS[q.dtype],
-        USE_BUFFER_LOAD=_fp8_rows_buffer_load(index_k_cache),
-        USE_BUFFER_STORE=logits.nbytes < 2**31,
+        USE_BUFFER_LOAD=use_buffer_load,
+        USE_BUFFER_STORE=use_buffer_store,
         CHUNK_LOOP=grid[1] < chunks,
         RUN_CHUNK_N=_FP8_ROWS_DECODE_RUN_CHUNK_N if grid[1] < chunks else 0,
         RUN_NUM_STAGES=_FP8_ROWS_DECODE_RUN_NUM_STAGES,

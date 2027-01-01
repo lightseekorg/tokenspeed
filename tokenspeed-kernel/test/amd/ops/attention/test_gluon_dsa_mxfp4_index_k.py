@@ -140,6 +140,10 @@ def test_writer_matches_dsv41_codec(masked):
     [
         pytest.param(1, 32, id="1-32"),
         pytest.param(4, 32, id="4-32"),
+        pytest.param(5, 32, id="5-32"),
+        pytest.param(6, 32, id="6-32"),
+        pytest.param(7, 32, id="7-32"),
+        pytest.param(8, 32, id="8-32"),
         pytest.param(1, 64, id="1-64"),
         pytest.param(8, 64, id="8-64"),
     ],
@@ -409,7 +413,7 @@ def test_owned_page_scores(rows, requests):
     _assert_scores(torch.where(live, logits, 0.0), torch.where(live, want, 0.0))
 
 
-@pytest.mark.parametrize("group,requests", [(6, 3), (6, 24), (4, 40)])
+@pytest.mark.parametrize("group,requests", [(5, 7), (6, 3), (6, 24), (8, 6), (4, 40)])
 def test_owned_page_verify_groups_score_alike_over_any_split(
     group, requests, monkeypatch
 ):
@@ -463,3 +467,55 @@ def test_owned_page_verify_groups_score_alike_over_any_split(
         slots = (table[row].long()[:, None] * _PAGE + offsets).reshape(-1)[:visible]
         want = _reference(values[row : row + 1], weights[row : row + 1], keys[slots])
         _assert_scores(split[row, :visible], want[0])
+
+
+def test_owned_verify_widths_share_warmup_and_match_one_row():
+    """The grouped register scorer must preserve each row's exact scores,
+    including the last row of a partially filled two-row tile."""
+    torch.manual_seed(31)
+    pages, rows = 128, 8 * 6
+    plane, _ = _mxfp4_plane(
+        torch.randn(pages * _PAGE, _DIM, device="cuda", dtype=torch.bfloat16)
+    )
+    q, scales, _ = _mxfp4_query(rows, 32)
+    weights = torch.randn(rows, 160, device="cuda")[:, -32:]
+    # The wide table changes the split count between three and six requests.
+    table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(rows, 8)
+    lengths = torch.zeros(rows, device="cuda", dtype=torch.int32)
+
+    def score(shape, warm=False):
+        requests, group = shape
+        n = requests * group
+        return launch_gluon_dsa_index_candidates_gfx950(
+            q[:n],
+            scales[:n],
+            weights[:n],
+            plane,
+            table[:n],
+            lengths[:n],
+            page_size=_PAGE,
+            softmax_scale=_SCALE,
+            query_group_size=group,
+            query_requests=None,
+            request_count=None,
+            index_k_format="mxfp4",
+            warm_variants=warm,
+        )
+
+    def check(shape):
+        requests, group = shape
+        n = requests * group
+        offsets = torch.arange(group, device="cuda", dtype=torch.int32)
+        lens = 64 * torch.arange(requests, device="cuda", dtype=torch.int32)[:, None]
+        lengths[:n] = (lens + offsets[None, :] // 2).flatten()
+        got = score(shape)
+        expected = score((n, 1))
+        live = torch.arange(got.shape[1], device="cuda")[None] < lengths[:n, None]
+        torch.testing.assert_close(got[live], expected[live], rtol=0, atol=0)
+
+    assert_warmup_covers(
+        (sparse_mla.gluon_dsa_decode_topk_fp8_rows_gfx950,),
+        lambda: score((1, 1), warm=True),
+        check,
+        ((b, t) for b in (3, 6) for t in range(2, 9)),
+    )

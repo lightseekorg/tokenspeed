@@ -1655,6 +1655,16 @@ the ReLU and head-weight sums); without them the copy pipeline streams close
 to the HBM rate. A request's lengths, page ids and keys are three dependent
 global round trips before the first page is scored.
 
+### gfx950 MXFP4 DSA decode scoring
+
+The MXFP4 register scorer caches the query operands that each split of
+a request reads. It loads the scale words before the workgroup exchanges
+head weights through LDS. With 32 heads and five to eight query rows, the
+standard-cache scorer splits four waves over two row groups and two halves
+of the 64-key page. Each wave reuses its half across four query rows and
+reduces the same 32 heads in the original order. The causal bounds mask
+padding rows and the last partial page.
+
 ### gfx950 standard-cache DSA scoring over a BF16 index-K plane
 
 `gluon_dsa_decode_topk_bf16_gfx950` and `gluon_dsa_prefill_topk_bf16_gfx950`
@@ -2615,7 +2625,20 @@ kept candidate in candidate order.
 - Registers: 118 VGPRs for 32 candidates per lane, two 8-warp programs per
   CU. 64 per lane on 8 warps took 217 VGPRs and ran up to 14% slower.
 
-### gfx950 KVP decode owned-page candidates
+### gfx950 KVP owned-page candidates
+
+For MXFP4 verify groups, `launch_gluon_dsa_index_candidates_gfx950`
+shares two programs per CU evenly over the requests, rounding down and
+clamping to at least 16 splits per request and at most its chunk count.
+Each program strides over the request's live pages by this split count.
+Rounding up to a power of two can add a partial round of programs.
+
+At 32 heads, the register scorer splits its four waves across two row
+groups and two halves of a 64-key page for windows of five to eight rows.
+For five or six rows, it uses a four-row tile and a two-row tile that
+share each half-page of key codes and scales. This saves two rows of MFMA
+and head reduction per page. A five-row window masks the sixth row.
+The scorer preserves the per-row head reduction order and visible spans.
 
 `gluon_dsa_row_bounded_candidates_gfx950` in `dsa/sparse_mla.py` selects
 each row's top-k over the scores of the pages its KVP rank owns, compacted
