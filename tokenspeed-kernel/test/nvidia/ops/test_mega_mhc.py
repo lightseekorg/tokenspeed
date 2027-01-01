@@ -21,12 +21,14 @@
 """Shifted MegaMHC arithmetic, fallback contracts and graph input refresh."""
 
 from types import SimpleNamespace
+from typing import Optional
 
 import pytest
 import torch
 import torch.nn.functional as F
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.ops.residual import (
+    mhc_shifted_supports_elided_y_bf16,
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
     try_mhc_decode_boundary_quantize_fp8,
@@ -208,7 +210,9 @@ def test_packed_decode_mhc_fp8_matches_reference_and_skips_y_bf16():
             ref = _reference(dict(case, weight=weight))
             for got, expected in zip(with_bf16[:5], ref, strict=True):
                 torch.testing.assert_close(got, expected, atol=0.02, rtol=0.01)
-            mega = try_mhc_shifted_post_pre_norm_quantize_fp8(**case, weight=weight)
+            mega = try_mhc_shifted_post_pre_norm_quantize_fp8(
+                **case, weight=weight, store_y_bf16=True
+            )
             if mega is not None:
                 for got, expected in zip(with_bf16[:5], mega[:5], strict=True):
                     torch.testing.assert_close(got, expected, atol=0.02, rtol=0.01)
@@ -541,10 +545,14 @@ def test_packed_decode_mhc_fp8_exact_ue8m0_boundaries():
     "tokens,hidden", [(1, 1024), (17, 5120), (257, 5120), (2048, 5120)]
 )
 def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
+    """Verify MegaMHC FP8 parity and bit-exact y_bf16 elision."""
     args = _inputs(tokens, hidden, 20)
     plain = try_mhc_shifted_post_pre_norm(**args)
-    actual = try_mhc_shifted_post_pre_norm_quantize_fp8(**args)
-    assert plain is not None and actual is not None
+    actual = try_mhc_shifted_post_pre_norm_quantize_fp8(**args, store_y_bf16=True)
+    elided = try_mhc_shifted_post_pre_norm_quantize_fp8(**args, store_y_bf16=False)
+    assert plain is not None and actual is not None and elided is not None
+    assert mhc_shifted_supports_elided_y_bf16(args["residual"], args["weight"])
+    assert actual[1] is not None and elided[1] is None
     for got, ref in zip(actual[:5], plain, strict=True):
         torch.testing.assert_close(got, ref, atol=0.02, rtol=0.01)
     y, codes, packed = actual[1], actual[5], actual[6]
@@ -558,6 +566,11 @@ def test_shifted_mhc_quantize_fp8_matches_group32_reference(tokens, hidden):
     torch.testing.assert_close(exponent, expected_exponent, atol=0, rtol=0)
     torch.testing.assert_close(
         codes.view(torch.uint8), expected_codes.view(torch.uint8), atol=0, rtol=0
+    )
+    for idx in (0, 2, 3, 4, 6):
+        torch.testing.assert_close(elided[idx], actual[idx], atol=0, rtol=0)
+    torch.testing.assert_close(
+        elided[5].view(torch.uint8), actual[5].view(torch.uint8), atol=0, rtol=0
     )
 
 
@@ -579,14 +592,22 @@ def test_shifted_mhc_refresh_on_two_streams(tokens):
         stream.synchronize()
 
 
-@pytest.mark.parametrize("quantize_fp8", [False, True], ids=["bf16", "fp8"])
-def test_shifted_mhc_consecutive_graph_replays(quantize_fp8):
+@pytest.mark.parametrize(
+    ("quantize_fp8", "store_y_bf16"),
+    [(False, True), (True, True), (True, False)],
+    ids=["bf16", "fp8", "fp8_no_bf16"],
+)
+def test_shifted_mhc_consecutive_graph_replays(quantize_fp8, store_y_bf16):
+    """Verify MegaMHC consecutive graph replays for BF16, FP8, and no-BF16."""
     args = _inputs(33, 5120, 20)
-    join = (
-        try_mhc_shifted_post_pre_norm_quantize_fp8
-        if quantize_fp8
-        else try_mhc_shifted_post_pre_norm
-    )
+
+    def join(**kwargs):
+        if quantize_fp8:
+            return try_mhc_shifted_post_pre_norm_quantize_fp8(
+                **kwargs, store_y_bf16=store_y_bf16
+            )
+        return try_mhc_shifted_post_pre_norm(**kwargs)
+
     residual = args["residual"]
     inputs = (residual.clone(), -residual)
     stream = torch.cuda.Stream()
@@ -599,10 +620,15 @@ def test_shifted_mhc_consecutive_graph_replays(quantize_fp8):
         with torch.cuda.graph(graph, stream=stream):
             outputs = join(**args)
         assert outputs is not None
+        if quantize_fp8 and not store_y_bf16:
+            assert outputs[1] is None
         for i in range(32):
             residual.copy_(inputs[i % 2])
             graph.replay()
             for actual, ref in zip(outputs, expected[i % 2], strict=True):
+                if actual is None:
+                    assert ref is None
+                    continue
                 if actual.dtype == torch.float8_e4m3fn:
                     actual, ref = actual.view(torch.uint8), ref.view(torch.uint8)
                 torch.testing.assert_close(actual, ref, rtol=0, atol=0)
@@ -752,24 +778,38 @@ def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
     )
     monkeypatch.setattr(real_api, "mega_mhc", legacy_mega_mhc)
     native.is_mega_mhc_direct_staging_available.cache_clear()
+    native.is_mega_mhc_optional_y_bf16_available.cache_clear()
     try:
         assert not native.is_mega_mhc_direct_staging_available()
+        assert not native.is_mega_mhc_optional_y_bf16_available()
+        assert not mhc_shifted_supports_elided_y_bf16(args["residual"], args["weight"])
         assert try_mhc_shifted_post_pre_norm(**args) is not None
         assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args) is not None
+        assert (
+            try_mhc_shifted_post_pre_norm_quantize_fp8(**args, store_y_bf16=False)
+            is None
+        )
         assert calls == [False, True]
-        assert try_mhc_shifted_post_pre_norm_quantize_fp8(**args, **staging) is None
+        assert (
+            try_mhc_shifted_post_pre_norm_quantize_fp8(
+                **args, store_y_bf16=True, **staging
+            )
+            is None
+        )
         assert calls == [False, True]
         with pytest.raises(ValueError, match="together"):
             try_mhc_shifted_post_pre_norm_quantize_fp8(
-                **args, y_fp8_out=staging["y_fp8_out"]
+                **args, store_y_bf16=True, y_fp8_out=staging["y_fp8_out"]
             )
         with pytest.raises(ValueError, match="together"):
             native.shifted_post_pre_norm_quantize_fp8(
-                **args, y_fp8_out=staging["y_fp8_out"]
+                **args, store_y_bf16=True, y_fp8_out=staging["y_fp8_out"]
             )
         with pytest.raises(ValueError, match="together"):
             native.shifted_post_pre_norm_quantize_fp8(
-                **args, shared_sf_block_m=staging["shared_sf_block_m"]
+                **args,
+                store_y_bf16=True,
+                shared_sf_block_m=staging["shared_sf_block_m"],
             )
 
         for doc, available in (
@@ -783,5 +823,51 @@ def test_shifted_mhc_direct_staging_needs_a_capable_mega_mhc(monkeypatch):
             monkeypatch.setattr(real_api, "mega_mhc", DocumentedBinding(doc))
             native.is_mega_mhc_direct_staging_available.cache_clear()
             assert native.is_mega_mhc_direct_staging_available() is available
+
+        def opt_annotated_wrapper(y_bf16: Optional[torch.Tensor]):
+            return y_bf16
+
+        def unannotated_opt_wrapper(y_bf16):
+            """mega_mhc(..., y_bf16: typing.Optional[torch.Tensor]) -> None"""
+            return y_bf16
+
+        def req_annotated_wrapper(y_bf16: torch.Tensor):
+            return y_bf16
+
+        for binding, available in (
+            (
+                DocumentedBinding("mega_mhc(..., y_bf16: torch.Tensor | None = None)"),
+                True,
+            ),
+            (
+                DocumentedBinding(
+                    "mega_mhc(..., y_bf16: typing.Optional[torch.Tensor])"
+                ),
+                True,
+            ),
+            (DocumentedBinding("mega_mhc(..., y_bf16: None | torch.Tensor)"), True),
+            (
+                DocumentedBinding(
+                    "mega_mhc(..., y_bf16: torch.Tensor, y_fp8: torch.Tensor | None = None)"
+                ),
+                False,
+            ),
+            (
+                DocumentedBinding(
+                    "mega_mhc(\n"
+                    "    y_bf16: torch.Tensor,\n"
+                    "    y_fp8: torch.Tensor | None = None,\n"
+                    ")"
+                ),
+                False,
+            ),
+            (opt_annotated_wrapper, True),
+            (unannotated_opt_wrapper, True),
+            (req_annotated_wrapper, False),
+        ):
+            monkeypatch.setattr(real_api, "mega_mhc", binding)
+            native.is_mega_mhc_optional_y_bf16_available.cache_clear()
+            assert native.is_mega_mhc_optional_y_bf16_available() is available
     finally:
         native.is_mega_mhc_direct_staging_available.cache_clear()
+        native.is_mega_mhc_optional_y_bf16_available.cache_clear()

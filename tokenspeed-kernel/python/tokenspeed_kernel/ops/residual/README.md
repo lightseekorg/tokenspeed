@@ -297,6 +297,11 @@ The DeepSeek V4.1 model applies its own decode cutoffs on top of the kernel's
 multi-wave support: it uses single-wave packed CuTe up to 336 rows for FP8
 attention and FFN and up to 16 rows for BF16 attention. Above 336 rows, FFN
 boundaries switch to DeepGEMM's `MegaMHC`; FP8 attention with stream overlap
-uses local HC for 337–384 rows and switches to `MegaMHC` from 385 rows. Global
-row offsets are widened to `int64`, and the CuTe compile cache keys only on
-static shape, output-mode, and layout invariants.
+uses local HC for 337–384 rows and switches to `MegaMHC` from 385 rows. On
+SM100-family GPUs whose installed DeepGEMM build accepts `y_bf16=None`,
+`try_mhc_shifted_post_pre_norm_quantize_fp8` also accepts `store_y_bf16=False`,
+passing `y_bf16=None` to `deep_gemm.mega_mhc` to skip allocating and writing
+the unused BF16 normalized input on FP8-only attention boundaries during both
+prefill and decode (and warming both `store_y_bf16` variants at startup).
+Global row offsets are widened to `int64`, and the CuTe compile cache keys only
+on static shape, output-mode, and layout invariants.
