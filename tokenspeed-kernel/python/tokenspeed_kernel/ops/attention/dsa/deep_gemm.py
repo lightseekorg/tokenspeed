@@ -1149,6 +1149,82 @@ if _HAS_DEEP_GEMM:
             scores_out=scores_out,
         )
 
+    # DeepGEMM's sm100_mqa_logits takes query rows in blocks of 4 (its BLOCK_Q), one block per CTA.
+    _RAGGED_BLOCK_Q = 4
+
+    def _ragged_rows() -> int:
+        """Rows of one request from which the ragged leaf serves a call: one
+        block per SM, below which the ragged kernel leaves SMs idle while the
+        paged one spreads every row's keys over all of them."""
+        return _RAGGED_BLOCK_Q * platform.sm_count
+
+    def _deep_gemm_dsa_index_candidates_ragged(
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        *,
+        page_size: int,
+        topk: int,
+        initial_tokens: int,
+        local_tokens: int,
+        pages: DSAIndexCandidatePages | None,
+        scores_out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The FP8 candidate leaf for one request's many rows, as ragged scoring.
+
+        The request's owned Index-K rows are gathered once, in its compact
+        pages' column order, into a transient workspace, and every row is
+        scored over it with DeepGEMM's ragged kernel, whose logits equal the
+        paged kernel's bit for bit. ``q_fp8`` is ``[rows, heads, dim]`` E4M3
+        with its scales in ``weights``; ``index_k_cache`` the ``[slots,
+        row_bytes]`` page-planar plane.
+        """
+        if pages is None:
+            page_table, positions, lengths = index_candidates.compact_index_pages(
+                local_page_table, query_requests, causal_lens, page_size, query_group_size=1
+            )
+        else:
+            page_table, positions, lengths = pages.pages, pages.positions, pages.lengths
+        # The last row lists every page the earlier rows do (compact_index_pages), so its table serves them all.
+        slots = page_table[-1:].t() * page_size + torch.arange(
+            page_size, dtype=torch.int32, device=q_fp8.device
+        )
+        row_bytes = index_k_cache.shape[-1]
+        codes, scale_words = gather_index_k_workspace(
+            index_k_cache.view(-1, page_size * row_bytes),
+            slots.view(-1),
+            page_size=page_size,
+            code_bytes=row_bytes - 4,
+        )
+        if deep_gemm.get_pdl() != pdl_enabled():
+            deep_gemm.set_pdl(pdl_enabled())
+        # Every row's keys start at the workspace's first row.
+        logits = deep_gemm.fp8_fp4_mqa_logits(
+            (q_fp8, _query_scales(q_fp8)),
+            (
+                codes.view(q_fp8.dtype),
+                scale_words if _MX_SCORING else scale_words.view(torch.float32),
+            ),
+            weights,
+            _zero_row_starts(q_fp8.shape[0], q_fp8.device),
+            lengths.view(-1),
+            max_seqlen_k=page_table.shape[1] * page_size,
+        )
+        return _select_dcp_index_candidates(
+            _widen_logits_rows(logits),
+            positions,
+            lengths,
+            causal_lens,
+            page_size=page_size,
+            topk=topk,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            scores_out=scores_out,
+        )
+
     def deep_gemm_dsa_index_candidates(
         q: torch.Tensor,
         weights: torch.Tensor,
@@ -1178,6 +1254,28 @@ if _HAS_DEEP_GEMM:
             softmax_scale,
             weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
         )
+        # One request's prefill rows, a block per SM or more, score over its keys once (sm100's kernels, checked bitwise).
+        if (
+            _MX_SCORING
+            and query_group_size == 1
+            and schedule is None
+            and local_page_table.shape[0] == 1
+            and q.shape[0] >= _ragged_rows()
+        ):
+            return _deep_gemm_dsa_index_candidates_ragged(
+                q_fp8,
+                weights,
+                index_k_cache,
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size=page_size,
+                topk=topk,
+                initial_tokens=initial_tokens,
+                local_tokens=local_tokens,
+                pages=pages,
+                scores_out=scores_out,
+            )
         q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[2])
         return _deep_gemm_dsa_index_candidates_impl(
             (q_fp8, _query_scales(q_fp8)),
