@@ -34,7 +34,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.distributed as dist
-import torch.distributed._symmetric_memory as symm_mem
 from tokenspeed_kernel.ops.communication import (
     AllReduceFusionPattern,
     AllReduceFusionWorkspace,
@@ -469,11 +468,12 @@ class K3AttnComm:
                 ),
             )
             # Its gather buffer is idle from a DSA core's output to the o-projection that reads the exchanged rows.
-            gathered = K3AttnComm.row_junction.gathered
+            junction = K3AttnComm.row_junction
             lend_head_row_workspace(
                 tuple(self.mapping.attn.tp_group),
-                gathered,
-                symm_mem.rendezvous(gathered, group),
+                junction.gathered,
+                junction.gathered_peers,
+                junction.gathered_handle,
             )
         logger.info(f"K3 AttnRes row junctions prepared through M={staged[1]}")
         return True

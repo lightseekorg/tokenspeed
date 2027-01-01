@@ -115,23 +115,18 @@ def _push_head_rows_kernel(
 ):
     # Every rank starts on a different peer, so no receiver takes all ranks' stores at once.
     peer = (tl.program_id(1) + rank) % world
-    row = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    first = tl.program_id(0) * BLOCK_ROWS
+    row = tl.arange(0, BLOCK_ROWS)
+    source += first.to(tl.int64) * source_row_stride + peer * width
     base = tl.load(peers + peer).to(tl.pointer_type(source.dtype.element_ty))
+    base += (first_row + first).to(tl.int64) * width
     for start in range(0, width, BLOCK_COLUMNS):
         column = start + tl.arange(0, BLOCK_COLUMNS)
-        mask = (row[:, None] < rows) & (column[None, :] < width)
+        mask = (first + row[:, None] < rows) & (column[None, :] < width)
         values = tl.load(
-            source
-            + row[:, None].to(tl.int64) * source_row_stride
-            + peer * width
-            + column[None, :],
-            mask=mask,
+            source + row[:, None] * source_row_stride + column[None, :], mask=mask
         )
-        tl.store(
-            base + (first_row + row)[:, None].to(tl.int64) * width + column[None, :],
-            values,
-            mask=mask,
-        )
+        tl.store(base + row[:, None] * width + column[None, :], values, mask=mask)
 
 
 def triton_push_head_rows(
@@ -152,17 +147,20 @@ def triton_push_head_rows(
     """
     rows, padded_heads, dim = attended.shape
     world = peers.numel()
+    # The fastest tile and warp count of a sweep over 8000 rows on 8 ranks.
+    block_rows = 8
     if (
         attended.stride(2) != 1
         or attended.stride(1) != dim
         or world * heads > padded_heads
         or peers.dtype != torch.int64
         or not 0 <= rank < world
+        # Row offsets inside a tile stay int32.
+        or (block_rows - 1) * attended.stride(0) >= 2**31
     ):
         raise ValueError("Incompatible head-row push")
     if rows == 0:
         return
-    block_rows = 8
     _push_head_rows_kernel[(triton.cdiv(rows, block_rows), world)](
         attended,
         attended.stride(0),

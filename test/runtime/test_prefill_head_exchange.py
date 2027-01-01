@@ -20,6 +20,7 @@
 
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -230,26 +231,65 @@ def test_row_exchange_pads_every_rank_heads_and_hands_them_back(
 
 
 def test_nccl_returns_the_rows_outside_a_lent_workspace(monkeypatch):
-    # The push serves only a lent group's BF16 outputs that fit its workspace.
+    # The push serves only a lent group's outputs that fit its workspace.
     monkeypatch.setattr(exchange, "_HEAD_ROW_WORKSPACES", {})
+    monkeypatch.setattr(exchange.dist, "get_rank", lambda: 5)
     group, heads, dim = (4, 5), 2, 5
     out = torch.zeros(3, 4, dim, dtype=torch.bfloat16)
+    buffer = torch.zeros(6 * heads * dim, dtype=torch.bfloat16)
 
-    class Handle:
-        buffer_ptrs = (16, 32)
+    def peers(base):
+        return torch.tensor([16, base], dtype=torch.int64)
 
     assert exchange.head_row_workspace(out, heads, group, [3, 3]) is None
-    exchange.lend_head_row_workspace(
-        group, torch.zeros(6 * heads * dim, dtype=torch.bfloat16), Handle()
-    )
+    exchange.lend_head_row_workspace(group, buffer, peers(buffer.data_ptr()), None)
     assert exchange.head_row_workspace(out, heads, group, [3, 3]) is not None
-    assert exchange.head_row_workspace(out.float(), heads, group, [3, 3]) is None
     assert exchange.head_row_workspace(out, heads, group, [3, 4]) is None
     assert exchange.head_row_workspace(out, heads, (4, 5, 6), [3, 3, 0]) is None
-    with pytest.raises(ValueError):
-        exchange.lend_head_row_workspace(
-            (4, 5, 6), torch.zeros(4, dtype=torch.bfloat16), Handle()
-        )
+    with pytest.raises(ValueError, match="holds torch.bfloat16 rows"):
+        exchange.head_row_workspace(out.float(), heads, group, [3, 3])
+
+    # return_head_rows pushes wherever the workspace serves, else takes the all-to-all.
+    taken = []
+    monkeypatch.setattr(
+        exchange, "_push_head_rows", lambda *args: taken.append("push") or out
+    )
+    monkeypatch.setattr(
+        exchange, "all_to_all_single", lambda *args, **kwargs: taken.append("nccl")
+    )
+    exchange.return_head_rows(out, heads, group, [3, 3])
+    exchange.return_head_rows(out, heads, group, [3, 4])
+    assert taken == ["push", "nccl"]
+
+
+def test_a_workspace_is_this_rank_base_of_a_buffer_over_the_group(monkeypatch):
+    monkeypatch.setattr(exchange, "_HEAD_ROW_WORKSPACES", {})
+    monkeypatch.setattr(exchange.dist, "get_rank", lambda: 5)
+    buffer = torch.zeros(64, dtype=torch.bfloat16)
+    base = buffer.data_ptr()
+    for peers, lent in (
+        (torch.tensor([16, base, 32], dtype=torch.int64), buffer),
+        (torch.tensor([16, 32], dtype=torch.int32), buffer),
+        (torch.tensor([16, base], dtype=torch.int64), buffer[8:]),
+        (torch.tensor([base, 16], dtype=torch.int64), buffer),
+    ):
+        with pytest.raises(ValueError, match="this rank's base"):
+            exchange.lend_head_row_workspace((4, 5), lent, peers, None)
+    assert not exchange._HEAD_ROW_WORKSPACES
+
+
+def test_a_forward_reload_keeps_the_lent_workspaces(monkeypatch, request):
+    from tokenspeed_kernel.hot_reload import SourceTracker, reload_modules
+
+    lent = object()
+    monkeypatch.setitem(exchange._HEAD_ROW_WORKSPACES, (0, 1), lent)
+    tracker = SourceTracker([exchange.__name__], loaded_at=time.time())
+    tracker.remember_bindings([exchange.__name__])
+
+    report = reload_modules(tracker.read([exchange.__name__]))
+    request.addfinalizer(report.revert)
+
+    assert exchange._HEAD_ROW_WORKSPACES[(0, 1)] is lent
 
 
 def test_the_row_exchange_connects_with_a_byte_per_peer(monkeypatch):

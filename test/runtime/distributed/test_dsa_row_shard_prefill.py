@@ -172,10 +172,10 @@ def _worker(rank: int, rendezvous: str) -> None:
 
         dsa.exchange_query_rows_padded = counted
 
-        def attend():
+        def attend(query=q):
             return (
                 leaf.forward_sparse_prefill(
-                    q=q,
+                    q=query,
                     layer=layer,
                     token_to_kv_pool=pool,
                     kv_seq_lens=visible,
@@ -202,11 +202,47 @@ def _worker(rank: int, rendezvous: str) -> None:
         workspace = symm_mem.empty(
             (_ROWS * local_heads * 512,), dtype=torch.bfloat16, device="cuda"
         )
-        prefill_head_exchange.lend_head_row_workspace(
-            (0, 1), workspace, symm_mem.rendezvous(workspace, dist.group.WORLD)
-        )
+        handle = symm_mem.rendezvous(workspace, dist.group.WORLD)
+        peers = torch.tensor(handle.buffer_ptrs, dtype=torch.int64, device="cuda")
+        loans = prefill_head_exchange._HEAD_ROW_WORKSPACES
+
+        def lend():
+            prefill_head_exchange.lend_head_row_workspace(
+                (0, 1), workspace, peers, handle
+            )
+
+        # NaN everywhere first, so only the push's stores can match the exchange.
+        workspace.fill_(float("nan"))
+        handle.barrier(channel=0)
+        lend()
         pushed = attend()
         assert torch.equal(pushed, sharded)
+        landed = workspace.view(_ROWS, local_heads, 512).float()
+        assert torch.equal(landed, pushed)
+        # A second forward with other queries reuses the barriers and overwrites every row.
+        other = torch.randn_like(q)
+        loans.pop((0, 1))
+        sharded_other = attend(other)
+        lend()
+        assert torch.equal(attend(other), sharded_other)
+        # Uneven shares, one of them empty, against the all-to-all.
+        padded, dim = 2 * local_heads + 4, 512
+        for counts in ([3, 4], [5, 0], [0, 6]):
+            generator = torch.Generator(device="cuda").manual_seed(31 + rank)
+            core_out = torch.randn(
+                (counts[rank], padded, dim), generator=generator, device="cuda"
+            ).bfloat16()
+            loans.pop((0, 1))
+            expected = prefill_head_exchange.return_head_rows(
+                core_out, local_heads, (0, 1), counts
+            )
+            lend()
+            got = prefill_head_exchange.return_head_rows(
+                core_out, local_heads, (0, 1), counts
+            )
+            assert got.data_ptr() == workspace.data_ptr()
+            assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+        loans.pop((0, 1))
     finally:
         dist.destroy_process_group()
 

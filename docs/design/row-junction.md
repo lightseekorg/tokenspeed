@@ -145,12 +145,23 @@ waits on and the addresses decode graphs captured stay valid. Those rows and
 `gather_owned`'s parities exist only where the residual stays row-owned
 (`residual_rows_stay_owned`, the junction's `keeps_rows`), and the column
 blocks only on eight ranks. Its mailboxes and gather buffers are symmetric and
-keep the communication lifecycle.
+keep the communication lifecycle. The peer table of `gathered` (below) is an
+ordinary tensor in the same `runtime_states` region.
 
-The row junction's gather buffer (`gathered`) is also lent to the DSA prefill's
-inverse row exchange (`lend_head_row_workspace`): every rank stores its rows of
-each peer's attention heads straight into that peer's copy, between two
-barriers of the buffer's symmetric handle, and the rows it returns are a view
-the o-projection reads. The buffer is idle then: a gather starts with a barrier
-of every rank's launch, which follows each rank's earlier o-projection on its
-stream, so no gather overlaps the exchange or the rows' reader.
+## Lending the gather buffer
+
+Kimi-K3 lends the row junction's gather buffer (`gathered`) to the DSA
+prefill's inverse row exchange (`lend_head_row_workspace` in
+`prefill_head_exchange.py`), with the junction's peer table and symmetric
+handle for it. After the sparse core of a row-sharded prefill, every rank
+stores its rows of each peer's attention heads straight into that peer's copy,
+between two barriers of the handle: the first waits until every rank is past
+its previous use of the buffer, the second until every store landed. The rows
+the exchange returns are a view of the buffer that the o-projection reads.
+
+The buffer is idle from the core's output to that read. Its only writer is the
+junction's `gather`, which starts with a barrier of every rank's launch, and
+each rank launches it after its earlier o-projection on the same stream, so no
+gather overlaps the exchange or the rows' reader; `K3AttnComm.gather_rows`
+clones the gathered rows. Forwards with more rows than the junction stages
+keep the NCCL exchange. The loan is module state that a forward reload keeps.
