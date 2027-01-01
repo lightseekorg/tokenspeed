@@ -372,7 +372,7 @@ def test_weekly_schedule_and_failure_resume_contract():
         assert set(pipeline.get("on") or pipeline.get(True)) == {"workflow_dispatch"}
         assert pipeline["concurrency"] == workflow["concurrency"]
         jobs = {"version": "", "publish": f"{component}-version"}
-        if component == "mla":
+        if component in ("mla", "futuretensor"):
             jobs["dependency"] = f"{component}-publish"
         assert pipeline["jobs"].keys() == jobs.keys()
         for job, previous in jobs.items():
@@ -381,7 +381,7 @@ def test_weekly_schedule_and_failure_resume_contract():
             assert stage["with"]["stage"] == f"{component}-{job}"
             assert stage["with"]["previous"] == previous
         assert pipeline["jobs"]["publish"]["needs"] == "version"
-        if component == "mla":
+        if "dependency" in jobs:
             assert pipeline["jobs"]["dependency"]["needs"] == "publish"
 
 
@@ -1149,7 +1149,7 @@ def test_version_pr_ignores_closed_pr_from_previous_attempt(
     assert release_module.read_version(package) == version
 
 
-@pytest.mark.parametrize("component", ["mla"])
+@pytest.mark.parametrize("component", ["mla", "futuretensor"])
 def test_component_metadata_prs_replay_exact_diffs_without_downstream_version_bump(
     release_module, version_repository, tmp_path, monkeypatch, component
 ):
@@ -1157,10 +1157,10 @@ def test_component_metadata_prs_replay_exact_diffs_without_downstream_version_bu
     command = release_module.command
     base = command("git", "rev-parse", "HEAD")
     controller_type = {
-        "scheduler": release_module.SchedulerRelease,
+        "futuretensor": release_module.FutureTensorRelease,
         "mla": release_module.MLARelease,
     }[component]
-    package = f"tokenspeed-{component}"
+    package = controller_type.package
     current = release_module.read_version(package)
     version = release_module.next_version(current, current, "")
     runtime = release_module.read_version("tokenspeed")
@@ -1189,9 +1189,10 @@ def test_component_metadata_prs_replay_exact_diffs_without_downstream_version_bu
     dependency.phase["base"] = head
     dependency.update_metadata(dependency.stage)
     assert command("git", "diff", "--name-only").splitlines() == [dependency_path]
+    operator = ">=" if component == "futuretensor" else "=="
     assert (
         str(release_module.requirements(dependency_path)[package].specifier)
-        == f"{'>=' if component == 'scheduler' else '=='}{version}"
+        == f"{operator}{version}"
     )
     assert release_module.read_version("tokenspeed") == runtime
     assert release_module.read_version("tokenspeed-kernel") == kernel
@@ -1200,21 +1201,45 @@ def test_component_metadata_prs_replay_exact_diffs_without_downstream_version_bu
     dependency.verify_version_diff(
         dependency.stage, head, command("git", "rev-parse", "HEAD")
     )
-    if component == "mla":
-        path = Path(dependency_path)
-        # Verification restores the base, whose pin can lag the package version.
-        path.write_text(
-            path.read_text().replace(
-                f"tokenspeed-mla{dependency.state['initial_dependency']}",
-                "tokenspeed-mla==0.0.0",
-            )
+    path = Path(dependency_path)
+    # Verification restores the base, whose requirement can lag the package version.
+    path.write_text(
+        path.read_text().replace(
+            f"{package}{dependency.state['initial_dependency']}",
+            f"{package}{operator}0.0.0",
         )
-        assert (
-            str(release_module.requirements(dependency_path)[package].specifier)
-            == "==0.0.0"
-        )
-        with pytest.raises(RuntimeError, match="dependency changed outside"):
-            dependency.update_metadata(dependency.stage)
+    )
+    assert (
+        str(release_module.requirements(dependency_path)[package].specifier)
+        == f"{operator}0.0.0"
+    )
+    with pytest.raises(RuntimeError, match="dependency changed outside"):
+        dependency.update_metadata(dependency.stage)
+
+
+def test_futuretensor_dependency_rejects_unpublished_source_changes(
+    release_module, version_repository, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    command = release_module.command
+    command("git", "remote", "add", "origin", str(version_repository))
+    controller = release_module.FutureTensorRelease(
+        tmp_path / "state.json", "futuretensor-dependency"
+    )
+    controller.state["versions"] = {
+        "futuretensor": release_module.read_version("futuretensor")
+    }
+    controller.state["stages"]["futuretensor-version"] = {
+        "sha": command("git", "rev-parse", "HEAD")
+    }
+    controller.state["stages"]["futuretensor-publish"] = {"complete": True}
+    Path("tokenspeed-futuretensor/new.py").write_text("# unpublished change\n")
+    command("git", "add", ".")
+    command("git", "commit", "-s", "-m", "unpublished change")
+    with pytest.raises(
+        RuntimeError, match="Unreleased changes under tokenspeed-futuretensor"
+    ):
+        controller.gate()
 
 
 @pytest.mark.parametrize("component", ["scheduler", "mla"])

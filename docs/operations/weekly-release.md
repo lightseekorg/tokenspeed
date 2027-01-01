@@ -315,7 +315,7 @@ To start a FutureTensor release:
    and published versions. Leave it blank to increment the greater version's
    patch.
 4. Select **Run workflow**, wait for the run to finish, and then confirm that
-   both stages succeed.
+   all three stages succeed.
 
 The workflow completes these stages in order:
 
@@ -325,17 +325,19 @@ The workflow completes these stages in order:
    `tokenspeed-futuretensor` compatibility distribution, publishes both to PyPI
    and the `futuretensor-v<version>` wheelhouse release, and waits for the
    source provenance, artifact hashes, and both pip indexes to match.
+3. Raise only the `futuretensor>=<version>` minimum in `python/pyproject.toml`
+   through a second signed metadata PR. The TokenSpeed version stays unchanged.
 
-The metadata PR merges without waiting for main or PR CI, using the same bot
+Both metadata PRs merge without waiting for main or PR CI, using the same bot
 exemption and exact-diff lease as the scheduler and MLA pipelines. Publication
 checks remain mandatory. The three pipelines share a concurrency group and the
 existing token and publisher.
 
 ### Recover a FutureTensor release
 
-If publication fails, recover the recorded run instead of starting a new release:
+If publication or the dependency update fails, recover the recorded run:
 
-1. Inspect the recorded child run and repair the failure.
+1. Inspect the failed stage and repair the failure.
 2. In **FutureTensor release pipeline**, select **Re-run failed jobs**.
 
 The `weekly-state-futuretensor-*` artifacts retain the reserved version, PRs,

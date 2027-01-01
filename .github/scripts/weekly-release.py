@@ -49,7 +49,11 @@ IDENTITY = "243258330+lightseek-bot@users.noreply.github.com"
 STAGES = ("plan", "amd", "kernel", "engine", "tokenspeed", "index", "docker", "release")
 SCHEDULER_STAGES = ("scheduler-version", "scheduler-publish")
 MLA_STAGES = ("mla-version", "mla-publish", "mla-dependency")
-FUTURETENSOR_STAGES = ("futuretensor-version", "futuretensor-publish")
+FUTURETENSOR_STAGES = (
+    "futuretensor-version",
+    "futuretensor-publish",
+    "futuretensor-dependency",
+)
 FUTURETENSOR_DISTRIBUTIONS = ("futuretensor", "tokenspeed-futuretensor")
 PACKAGES = {
     "amd": "tokenspeed-kernel-amd",
@@ -1729,7 +1733,10 @@ class ComponentRelease(Release):
                 raise RuntimeError(
                     f"{self.package} dependency requires a completed publication of the current version"
                 )
-            check_tree(self.state["stages"][self.stages[0]]["sha"], self.package)
+            check_tree(
+                self.state["stages"][self.stages[0]]["sha"],
+                str(Path(PROJECTS[self.package]).parent),
+            )
             if self.files() != self.state["publication_files"]:
                 raise RuntimeError(
                     f"{self.package} publication changed before the dependency merge"
@@ -1859,9 +1866,32 @@ class FutureTensorRelease(ComponentRelease):
     package = "futuretensor"
     distributions = FUTURETENSOR_DISTRIBUTIONS
     stages = FUTURETENSOR_STAGES
-    packages_by_stage = {"futuretensor-version": "futuretensor"}
-    pr_files = {"futuretensor-version": [PROJECTS["futuretensor"]]}
-    pr_body = "Set the FutureTensor version to publish under both distribution names.\n"
+    packages_by_stage = {
+        "futuretensor-version": "futuretensor",
+        "futuretensor-dependency": "futuretensor",
+    }
+    pr_files = {
+        "futuretensor-version": [PROJECTS["futuretensor"]],
+        "futuretensor-dependency": [PROJECTS["tokenspeed"]],
+    }
+    pr_body = (
+        "Publish both FutureTensor distributions before raising TokenSpeed's "
+        "minimum requirement.\n"
+    )
+
+    def update_metadata(self, stage):
+        if stage == "futuretensor-version":
+            return super().update_metadata(stage)
+        version = self.state["versions"][self.package]
+        path = self.pr_files[stage][0]
+        specifier = requirements(path)[self.package].specifier
+        if str(specifier) not in (self.state["initial_dependency"], f">={version}"):
+            raise RuntimeError("FutureTensor dependency changed outside this release")
+        if version not in specifier:
+            raise RuntimeError(
+                "FutureTensor release does not satisfy the current requirement"
+            )
+        replace(path, r'"futuretensor>=\d+\.\d+\.\d+"', f'"futuretensor>={version}"')
 
     def published_version(self):
         return str(max(Version(latest_version(name)) for name in self.distributions))
