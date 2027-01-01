@@ -2386,6 +2386,7 @@ def gdn_replay_commit(
     selected_requests: torch.Tensor | None,
     request_workspace: torch.Tensor | None = None,
     draft_token_num: int,
+    verify_window: int | None = None,
     geometry: tuple[int, int, int, int],
     state_dtype: torch.dtype,
     rows_aligned: bool,
@@ -2422,6 +2423,10 @@ def gdn_replay_commit(
         request_workspace: Optional device int32 [B+1] compaction scratch.
             Omission allocates scratch for this call. Requires request_mask.
         draft_token_num: Number of verify positions per request (``T``).
+        verify_window: The verify window that ``T`` narrows, at least ``T``
+            (``None``: ``T``). The solution picks its kernel from the window,
+            so every narrower verify of a window replays on the kernel the
+            window's verify compiled.
         geometry: ``(num_k_heads, num_v_heads, head_k_dim, head_v_dim)``.
         state_dtype: Element dtype shared by all recurrent-state pools.
         rows_aligned: Whether every pool base address and row stride is a
@@ -2434,6 +2439,10 @@ def gdn_replay_commit(
         solution: Optional registered solution name.
     """
     _validate_gdp_params(num_householder, decay_lower_bound)
+    if verify_window is not None and verify_window < draft_token_num:
+        raise ValueError(
+            f"verify_window {verify_window} is below draft_token_num {draft_token_num}"
+        )
     if not validate_replay_commit_args(
         payload,
         parameters,
@@ -2515,6 +2524,7 @@ def gdn_replay_commit(
             request_workspace=request_workspace,
             selected_requests=selected_requests,
             draft_token_num=draft_token_num,
+            verify_window=verify_window,
             num_k_heads=num_k_heads,
             num_v_heads=num_v_heads,
             head_k_dim=head_k_dim,
