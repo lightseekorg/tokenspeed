@@ -42,9 +42,13 @@ Such a layer may still launch the part before its experts when the regular
 expert code takes that launch's complete output. Muse Spark does this in both
 boundary layers, in steps of one request: both front launches run or neither,
 so the launches' mailbox copies keep alternating from step to step.
+In such a step the launch before the last layer hands over to the front as to
+any other launch (the owned residual columns and, past one row, the QKV
+projection), and the front returns the layer's complete output up to the
+experts. In every other step the boundary layers run only regular code.
 Every other layer follows the same all-or-none rule. The first launch after a
 boundary layer takes that layer's complete output, and the last launch before
-one returns the regular layer's boundary, so no pending state crosses
+a regular layer returns the regular layer's boundary, so no pending state crosses
 between a launch and a regular layer. A draft model that takes the switch
 (see the following **One switch** rule) is a backbone of its own and follows
 the same rule as the target: its layers, and its other launches (a context
