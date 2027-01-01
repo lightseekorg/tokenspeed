@@ -290,14 +290,20 @@ class MHATokenToKVPool(CachePool):
             cache_v = cache_v.view(self.store_dtype)
         # This scatter has one cross-platform entry and no registry op.
         # Its slots index the same layer view that get_key_buffer serves.
-        store_kv_cache(
-            cache_k,
-            cache_v,
-            self._layer_row_view(self.k_buffer[layer_id], layer_id),
-            self._layer_row_view(self.v_buffer[layer_id], layer_id),
-            loc,
-            kv4_codebook=self._kv4_codebook(layer_id),
-        )
+        k_buf = self._layer_row_view(self.k_buffer[layer_id], layer_id)
+        v_buf = self._layer_row_view(self.v_buffer[layer_id], layer_id)
+        codebook = self._kv4_codebook(layer_id)
+        if codebook is None:
+            store_kv_cache(cache_k, cache_v, k_buf, v_buf, loc)
+        else:
+            store_kv_cache(
+                cache_k,
+                cache_v,
+                k_buf,
+                v_buf,
+                loc,
+                kv4_codebook=codebook,
+            )
 
 
 class MHATokenToKVPoolMXFP8(MHATokenToKVPool):

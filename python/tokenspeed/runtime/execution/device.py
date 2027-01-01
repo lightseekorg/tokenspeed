@@ -2699,7 +2699,7 @@ def build_device_side(
             reuse_target_backend=reuse_target_backend,
             reuse_draft_backend=reuse_draft_backend,
         )
-        if server_args.kvstore_lossy_kv4:
+        if server_args.enable_kvstore and server_args.kvstore_lossy_kv4:
             from tokenspeed.runtime.cache.l2.kv4 import bind_kv4
 
             if prefill_archive is not None:

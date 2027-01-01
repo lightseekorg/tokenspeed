@@ -25,7 +25,7 @@ from tokenspeed_kernel.ops.kvcache.kv4 import (
     KV4Pages,
 )
 from tokenspeed_kernel.ops.kvcache.triton import store_kv_cache
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, is_nvidia
 
 
 def test_kv4_nearest_centers_preserve_scale_and_round_only_once():
@@ -42,9 +42,7 @@ def test_kv4_nearest_centers_preserve_scale_and_round_only_once():
     assert torch.equal(book.codes.long(), error.argmin(-1))
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires mapped CUDA Host memory"
-)
+@pytest.mark.skipif(not is_nvidia(), reason="requires NVIDIA mapped CUDA Host memory")
 def test_kv4_write_and_reload_in_consumer_order():
     from tokenspeed_kernel.ops.kvcache._triton.kv4 import _transfer
     from tokenspeed_kernel.ops.kvcache.triton import _store_kv_cache_kernel
@@ -92,7 +90,7 @@ def test_kv4_write_and_reload_in_consumer_order():
     assert (parent[:, 1600:] == 37).all()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not is_nvidia(), reason="requires NVIDIA GPU")
 def test_kv4_prologue_rounds_after_rotary_and_replays_with_new_slots():
     from tokenspeed_kernel.ops.attention.prologue import (
         HeadKVCache,
@@ -145,7 +143,7 @@ def test_kv4_prologue_rounds_after_rotary_and_replays_with_new_slots():
         run(3, rounded, book)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not is_nvidia(), reason="requires NVIDIA GPU")
 def test_kv4_far_slot_and_block_address():
     # Touch only the last two fields. Both slot*width and block*stride exceed int32.
     width = 64
