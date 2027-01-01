@@ -84,6 +84,8 @@ __all__ = [
     "dspark_markov_sample_workspace",
     "dspark_markov_softmax",
     "dspark_markov_softmax_inplace",
+    "dspark_markov_softmax_untracked",
+    "dspark_markov_softmax_inplace_untracked",
     "dspark_probs_sample_direct",
     "dspark_probs_scatter_and_sample",
     "dspark_probs_scatter_filtered",
@@ -894,7 +896,6 @@ def dspark_markov_softmax(
     prepare_step_inputs: bool,
     write_slots: _torch.Tensor | None = None,
     draft_probs: _torch.Tensor | None = None,
-    track_any_filtered: bool,
 ) -> _torch.Tensor:
     """Compute normalized probabilities for one sampled DSpark Markov step.
 
@@ -918,8 +919,6 @@ def dspark_markov_softmax(
         draft_probs: FP32 proposal table for direct recording. Supply both
             outputs only with a workspace prepared for a fused filter that
             leaves greedy and unfiltered rows untouched.
-        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
-            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]``. In direct recording mode only rows
@@ -943,7 +942,73 @@ def dspark_markov_softmax(
         prepare_step_inputs=prepare_step_inputs,
         write_slots=write_slots,
         draft_probs=draft_probs,
-        track_any_filtered=track_any_filtered,
+        track_any_filtered=True,
+    )
+
+
+def dspark_markov_softmax_untracked(
+    base_logits: _torch.Tensor,
+    step: int,
+    anchor_ids: _torch.Tensor,
+    embedding: _torch.Tensor,
+    projection: _torch.Tensor,
+    slots: _torch.Tensor,
+    temperature_pool: _torch.Tensor,
+    top_k_pool: _torch.Tensor,
+    top_p_pool: _torch.Tensor,
+    seed_pool: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: _torch.Tensor | None = None,
+    draft_probs: _torch.Tensor | None = None,
+) -> _torch.Tensor:
+    """Compute DSpark Markov probabilities without ``any_filtered`` tracking.
+
+    Matches :func:`dspark_markov_softmax` while skipping ``any_filtered``
+    flag writes during step-0 metadata gather for uncut CUDA graph variants.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` read-only step logits.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            :func:`dspark_markov_sample_workspace`.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Whether to gather per-row scalars and anchor
+            embeddings before running the step (required on ``step == 0``).
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]``.
+    """
+    return _dispatch_dspark_markov_softmax(
+        "dspark_markov_softmax",
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
+        track_any_filtered=False,
     )
 
 
@@ -964,7 +1029,6 @@ def dspark_markov_softmax_inplace(
     prepare_step_inputs: bool,
     write_slots: _torch.Tensor | None = None,
     draft_probs: _torch.Tensor | None = None,
-    track_any_filtered: bool,
 ) -> _torch.Tensor:
     """Compute DSpark Markov probabilities, mutating ``base_logits`` in place.
 
@@ -992,8 +1056,6 @@ def dspark_markov_softmax_inplace(
             embeddings before running the step (required on ``step == 0``).
         write_slots: Destination slot per row for direct recording.
         draft_probs: FP32 proposal table for direct recording.
-        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
-            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]``. In direct recording mode only rows
@@ -1017,7 +1079,75 @@ def dspark_markov_softmax_inplace(
         prepare_step_inputs=prepare_step_inputs,
         write_slots=write_slots,
         draft_probs=draft_probs,
-        track_any_filtered=track_any_filtered,
+        track_any_filtered=True,
+    )
+
+
+def dspark_markov_softmax_inplace_untracked(
+    base_logits: _torch.Tensor,
+    step: int,
+    anchor_ids: _torch.Tensor,
+    embedding: _torch.Tensor,
+    projection: _torch.Tensor,
+    slots: _torch.Tensor,
+    temperature_pool: _torch.Tensor,
+    top_k_pool: _torch.Tensor,
+    top_p_pool: _torch.Tensor,
+    seed_pool: _torch.Tensor,
+    workspace: DsparkMarkovSampleWorkspace,
+    vocab_size: int,
+    *,
+    prepare_step_inputs: bool,
+    write_slots: _torch.Tensor | None = None,
+    draft_probs: _torch.Tensor | None = None,
+) -> _torch.Tensor:
+    """Compute in-place DSpark Markov probabilities without filter tracking.
+
+    Matches :func:`dspark_markov_softmax_inplace` while skipping
+    ``any_filtered`` flag writes during step-0 metadata gather for uncut CUDA
+    graph variants.
+
+    Args:
+        base_logits: ``[rows, block, local_vocab]`` precomputed step logits
+            whose ``step`` slice may be overwritten in place.
+        step: Block step in ``[0, block)``.
+        anchor_ids: ``[rows]`` anchor tokens preceding ``step == 0``.
+        embedding: ``[embed_vocab, rank]`` bigram embedding weights.
+        projection: ``[proj_vocab, rank]`` bigram projection weights.
+        slots: ``[rows]`` request pool indices selecting sampling metadata.
+        temperature_pool: Pool-indexed FP32 sampling temperatures.
+        top_k_pool: Pool-indexed int32 Top-K cutoffs (``1`` denotes greedy).
+        top_p_pool: Pool-indexed FP32 Top-P cutoffs.
+        seed_pool: Pool-indexed int64 Philox seeds.
+        workspace: Static batch-sized workspace from
+            :func:`dspark_markov_sample_workspace`.
+        vocab_size: Valid vocabulary width (``<= local_vocab``).
+        prepare_step_inputs: Whether to gather per-row scalars and anchor
+            embeddings before running the step (required on ``step == 0``).
+        write_slots: Destination slot per row for direct recording.
+        draft_probs: FP32 proposal table for direct recording.
+
+    Returns:
+        FP32 ``workspace.probs[:rows]``.
+    """
+    return _dispatch_dspark_markov_softmax(
+        "dspark_markov_softmax_inplace",
+        base_logits,
+        step,
+        anchor_ids,
+        embedding,
+        projection,
+        slots,
+        temperature_pool,
+        top_k_pool,
+        top_p_pool,
+        seed_pool,
+        workspace,
+        vocab_size,
+        prepare_step_inputs=prepare_step_inputs,
+        write_slots=write_slots,
+        draft_probs=draft_probs,
+        track_any_filtered=False,
     )
 
 

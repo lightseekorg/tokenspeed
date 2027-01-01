@@ -526,17 +526,20 @@ class DeepseekV41DSpark(BaseDrafter):
             return
         # Packing changes the target layout only. The Markov walk always
         # writes every conditional proposal in the fixed-width slot.
-        sampling_backend.enable_dspark_uncut_graph_variant()
         vocab_size = int(self.vocab_size)
+        max_rows = int(self.input_buffers.max_bs)
+        topk_topp_workspace_bytes = sampling_backend.dspark_topk_topp_workspace_size(
+            max_rows, vocab_size
+        )
+        if topk_topp_workspace_bytes > 0:
+            sampling_backend.enable_dspark_uncut_graph_variant()
         self._sampled_workspace = dspark_sampled_workspace(
-            max_rows=int(self.input_buffers.max_bs),
+            max_rows=max_rows,
             vocab_size=vocab_size,
             rank=int(self.model.markov_embedding.embedding_dim),
             embed_dtype=self.model.markov_embedding.weight.dtype,
             pools=sampling_backend.speculative_sampling_pools(),
-            topk_topp_workspace_bytes=sampling_backend.dspark_topk_topp_workspace_size(
-                int(self.input_buffers.max_bs), vocab_size
-            ),
+            topk_topp_workspace_bytes=topk_topp_workspace_bytes,
             renorm_probs=sampling_backend.renorm_dspark_probabilities,
             device=self.device,
             is_batch_uncut=sampling_backend.dspark_batch_all_uncut,

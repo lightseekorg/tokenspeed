@@ -4799,8 +4799,16 @@ def test_dspark_markov_workspace_and_conditional_if_guards(monkeypatch):
     monkeypatch.setattr(
         dspark_heads,
         "dspark_markov_softmax_inplace",
-        lambda _b, step, *_a, prepare_step_inputs, track_any_filtered, **_k: (
-            events.append(("softmax", step, capture_graph.depth, track_any_filtered))
+        lambda _b, step, *_a, prepare_step_inputs, **_k: (
+            events.append(("softmax", step, capture_graph.depth, True))
+            or ws_direct.probs[:2]
+        ),
+    )
+    monkeypatch.setattr(
+        dspark_heads,
+        "dspark_markov_softmax_inplace_untracked",
+        lambda _b, step, *_a, prepare_step_inputs, **_k: (
+            events.append(("softmax", step, capture_graph.depth, False))
             or ws_direct.probs[:2]
         ),
     )

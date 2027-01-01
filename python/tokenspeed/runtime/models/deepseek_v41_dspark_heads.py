@@ -35,6 +35,8 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
     dspark_markov_softmax_inplace,
+    dspark_markov_softmax_inplace_untracked,
+    dspark_markov_softmax_untracked,
     dspark_probs_sample_direct,
     dspark_probs_scatter_and_sample,
     dspark_probs_scatter_filtered,
@@ -486,9 +488,16 @@ def _sample_dspark_block_sampled_impl(
         and workspace.topk_topp_ws is not None
         else None
     )
-    softmax_op = (
-        dspark_markov_softmax_inplace if mutate_logits else dspark_markov_softmax
-    )
+    if skip_filter:
+        softmax_op = (
+            dspark_markov_softmax_inplace_untracked
+            if mutate_logits
+            else dspark_markov_softmax_untracked
+        )
+    else:
+        softmax_op = (
+            dspark_markov_softmax_inplace if mutate_logits else dspark_markov_softmax
+        )
     for step in range(block):
         probs = softmax_op(
             base_logits,
@@ -506,7 +515,6 @@ def _sample_dspark_block_sampled_impl(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots if direct else None,
             draft_probs=draft_probs if direct else None,
-            track_any_filtered=not skip_filter,
         )
         if direct:
             if not skip_filter:

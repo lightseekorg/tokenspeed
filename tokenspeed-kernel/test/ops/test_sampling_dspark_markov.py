@@ -30,6 +30,8 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_markov_sample_workspace,
     dspark_markov_softmax,
     dspark_markov_softmax_inplace,
+    dspark_markov_softmax_inplace_untracked,
+    dspark_markov_softmax_untracked,
     dspark_probs_sample_direct,
     dspark_probs_scatter_and_sample,
     dspark_probs_scatter_filtered,
@@ -256,7 +258,6 @@ def test_dspark_markov_softmax_and_scatter_match_reference(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots if record_uncut else None,
             draft_probs=draft_probs if record_uncut else None,
-            track_any_filtered=True,
         )
         # All rows are greedy or temperature-only. They must be complete
         # before scatter, and sampling must never read the old scratch.
@@ -326,6 +327,11 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
         {"write_slots": write_slots, "draft_probs": draft_probs} if record_uncut else {}
     )
     softmax_op = dspark_markov_softmax_inplace if inplace else dspark_markov_softmax
+    untracked_softmax_op = (
+        dspark_markov_softmax_inplace_untracked
+        if inplace
+        else dspark_markov_softmax_untracked
+    )
 
     empty_out = softmax_op(
         base_logits[:0],
@@ -341,7 +347,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
         ws,
         2048,
         prepare_step_inputs=True,
-        track_any_filtered=True,
         **(
             {"write_slots": write_slots[:0], "draft_probs": draft_probs}
             if record_uncut
@@ -369,7 +374,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
                 ws,
                 2048,
                 prepare_step_inputs=(step == 0),
-                track_any_filtered=True,
                 **direct_kw,
             )
             dspark_probs_scatter_and_sample(
@@ -434,7 +438,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
                     ws,
                     2048,
                     prepare_step_inputs=(step == 0),
-                    track_any_filtered=True,
                     **row_direct_kw,
                 )
                 dspark_probs_scatter_and_sample(
@@ -472,7 +475,7 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
         )
         if ws.any_filtered is not None:
             ws.any_filtered.fill_(True)
-        got_untracked = softmax_op(
+        got_untracked = untracked_softmax_op(
             untracked_base,
             0,
             anchors[:4],
@@ -486,7 +489,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
             ws,
             2048,
             prepare_step_inputs=True,
-            track_any_filtered=False,
             **untracked_direct_kw,
         )
         if ws.any_filtered is not None:
@@ -506,7 +508,6 @@ def test_dspark_markov_no_triton_recompilation_and_empty_rows(
                 ws,
                 2048,
                 prepare_step_inputs=True,
-                track_any_filtered=True,
                 **tracked_direct_kw,
             )
             torch.testing.assert_close(
@@ -556,7 +557,6 @@ def test_dspark_markov_inplace_skips_overlapping_expanded_steps():
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=draft_probs,
-            track_any_filtered=True,
         )
         dspark_probs_scatter_and_sample(
             p_in,
@@ -592,7 +592,6 @@ def test_dspark_markov_inplace_skips_overlapping_expanded_steps():
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=ref_probs,
-            track_any_filtered=True,
         )
         dspark_probs_scatter_and_sample(
             p_ref,
@@ -716,7 +715,6 @@ def test_dspark_markov_scatter_beyond_2gb_and_matches_sample_probs(record_uncut)
             workspace,
             vocab,
             prepare_step_inputs=True,
-            track_any_filtered=True,
             **kwargs,
         )
 
@@ -820,7 +818,6 @@ def test_dspark_markov_softmax_matches_matmul_across_dtypes(dtype: torch.dtype):
         ws,
         vocab,
         prepare_step_inputs=True,
-        track_any_filtered=True,
     )
     emb = embedding[anchors.long()]
     bias = emb.float() @ projection[:vocab].float().T
@@ -887,7 +884,6 @@ def _run_bf16_inplace_block(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots,
             draft_probs=draft_probs,
-            track_any_filtered=True,
         )
         if step == 0:
             assert ws.any_filtered is not None
