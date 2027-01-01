@@ -603,7 +603,7 @@ def _check_stage_slab_memory_saver_on_cuda() -> None:
     torch.cuda.synchronize()
 
     for _ in range(2):
-        adapter.pause("executor_inputs")
+        adapter.pause(tag="weights")
         gc.collect()
         torch.cuda.empty_cache()
         ordinary = sum(
@@ -613,7 +613,7 @@ def _check_stage_slab_memory_saver_on_cuda() -> None:
             and tuple(seg["segment_pool_id"]) == (0, 0)
         )
         assert ordinary == 0
-        adapter.resume("executor_inputs")
+        adapter.resume(tag="weights")
         assert ib._staged_batch_rows.data_ptr() == slab_ptr
         assert ib.input_lengths_buf[:2].tolist() == [7, 7]
 
