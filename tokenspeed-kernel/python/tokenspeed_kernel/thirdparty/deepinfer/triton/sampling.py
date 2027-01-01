@@ -46,7 +46,7 @@ from tokenspeed_kernel.thirdparty.deepinfer.triton._transform import (
 # CANN rejects a launch whose total coreDim exceeds this hardware limit.
 _MAX_CORE_DIM = 65535
 
-# Keep every explicit FP32 operation in order on GPU; explicit tl.fma remains fused.
+# Disable implicit FP32 fusion on ROCm. Explicit tl.fma remains fused.
 _LAUNCH_OPTIONS = {"enable_fp_fusion": False} if torch.version.hip else {}
 
 

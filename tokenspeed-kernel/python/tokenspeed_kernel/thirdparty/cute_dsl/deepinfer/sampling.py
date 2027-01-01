@@ -48,10 +48,8 @@ _CHUNK_TILES = 2
 _DIGIT0_PRIV_COPIES = 2
 
 
-def _split_geometry(
-    vocab: int, chunk_tiles: int = _CHUNK_TILES
-) -> tuple[int, int, int, int]:
-    """Return static (num_splits, groups, slots, hist_width) from vocab alone."""
+def _split_geometry(vocab: int, chunk_tiles: int) -> tuple[int, int, int, int]:
+    """Return static (num_splits, groups, slots, hist_width) for the launch and scratch buffers."""
     total_tiles = (vocab + 8191) // 8192
     num_splits = (total_tiles + chunk_tiles - 1) // chunk_tiles
     groups = 2048 if vocab >= 8192 else max(2048, 1 << (vocab - 1).bit_length())
@@ -95,13 +93,9 @@ def _launch(
     stream: CUstream,
 ):
     vocab = cutlass.const_expr(logits.shape[1])
-    total_tiles = cutlass.const_expr((vocab + 8191) // 8192)
-    num_splits = cutlass.const_expr((total_tiles + chunk_tiles - 1) // chunk_tiles)
-    groups = cutlass.const_expr(
-        2048 if vocab >= 8192 else max(2048, 1 << (vocab - 1).bit_length())
+    num_splits, groups, slots, hist_width = cutlass.const_expr(
+        _split_geometry(vocab, chunk_tiles)
     )
-    slots = cutlass.const_expr(1 << ((vocab - 1) // groups).bit_length())
-    hist_width = cutlass.const_expr(max(2048, groups))
 
     block = (THREADS, 1, 1)
     grid_split = (chunk_rows, num_splits, 1)

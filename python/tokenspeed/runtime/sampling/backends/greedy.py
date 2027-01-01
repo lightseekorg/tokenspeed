@@ -445,14 +445,16 @@ class GreedySamplingBackend(SamplingBackend):
             sampling_info.apply_vocab_mask(
                 logits=logits, vocab_mask=sampling_info.vocab_mask
             )
-        bs = logits.shape[0] if shard is None else shard.logits.shape[0]
         if shard is not None:
+            bs = shard.logits.shape[0]
             tokens = self._vocab_shard_argmax(
                 shard, sampling_info.vocab_mask, self._sample_token_buf[:bs]
             )
         elif logits_output.next_token_ids is not None:
+            bs = logits_output.next_token_ids.shape[0]
             tokens = self._sample_token_buf[:bs].copy_(logits_output.next_token_ids)
         else:
+            bs = logits.shape[0]
             tokens = sampling_argmax(logits, out=self._sample_token_buf[:bs])
 
         # TP-rank sync (rank 0 wins).
@@ -519,12 +521,9 @@ class GreedySamplingBackend(SamplingBackend):
         # Per-draft-position grammar bitmask. Full-width masks are request-major;
         # the executor has already gathered packed masks into target-logit order.
         # A vocabulary shard applies the mask while it selects.
-        if shard is None and sampling_info.vocab_mask is not None:
-            sampling_info.apply_vocab_mask(
-                logits=logits,
-                vocab_mask=sampling_info.vocab_mask,
-            )
-        if shard is not None:
+        if logits_output.deferred_argmax is not None:
+            target_predict = logits_output.deferred_argmax(sampling_info.vocab_mask)
+        elif shard is not None:
             assert self._vocab_shard_ids is not None
             target_predict = self._vocab_shard_argmax(
                 shard,
@@ -532,8 +531,17 @@ class GreedySamplingBackend(SamplingBackend):
                 self._vocab_shard_ids[: shard.logits.shape[0]],
             )
         elif logits_output.next_token_ids is not None:
+            if sampling_info.vocab_mask is not None:
+                raise ValueError(
+                    "precomputed greedy IDs cannot apply a vocabulary mask"
+                )
             target_predict = logits_output.next_token_ids
         else:
+            if sampling_info.vocab_mask is not None:
+                sampling_info.apply_vocab_mask(
+                    logits=logits,
+                    vocab_mask=sampling_info.vocab_mask,
+                )
             target_predict = sampling_argmax(logits)
         if query_start_loc is None:
             target_predict = target_predict.reshape(bs, num_tokens_per_req)

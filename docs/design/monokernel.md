@@ -115,7 +115,8 @@ the number of a launch, which each CTA counts on the device, selects its copy of
 the words. Only the kinds that some layer runs get state and binaries. A part
 without a launch on so many ranks, or at a step's row count, keeps the regular
 code; the kernels' table of row counts decides that before a layer is packed.
-The model's kernel README names the parts and the joined launches.
+The model's kernel README names the parts, the joined launches and the launches
+of the MTP draft. A draft whose steps no launch serves keeps the regular code.
 
 **Same caches, same layouts.** A monokernel reads and writes the KV cache,
 the recurrent state pages, and the other per-request caches exactly as the
@@ -151,10 +152,25 @@ when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
-Spark target, the MTP drafts of Qwen3.8 and GLM Loop targets) and follows the
+Spark target, the MTP drafts of Qwen3.8, GLM Loop and GLM-5.3 targets) and follows the
 same rule: when a piece of it cannot be packed, startup fails and names each
 piece and why. Every other draft keeps the regular path. The model's layer loop is the
 same with and without the switch.
+
+The Muse Spark greedy target head can use the BF16 shard already tiled
+for DFlash2. The sampler must need only IDs. The target's scale, rounding
+and softcap still apply before resolving ties by token ID. The two heads
+have independent launch counts, so each has its own tagged scratch.
+For one or two whole verify blocks the head can return IDs directly,
+leaving hidden-state capture to the logits processor. With a grammar,
+the greedy verifier launches the head after the mask stream joins.
+It indexes the mask by global token ID, including at unaligned shard
+boundaries. Banned tokens become negative infinity before NaN handling.
+Prompt scoring, full logits, NaN auditing and unsupported shapes keep
+the regular projection and reduction.
+
+Muse Spark refuses live weight updates with the switch on. Its launches,
+and the graphs that captured them, read weights packed once after loading.
 
 **Deadlock freedom comes from the plan.** Each stage reads only regions that
 an earlier stage writes, and the plan checks this when it is constructed.
@@ -171,6 +187,11 @@ launches; the CTA that draws the last ticket resets it. A ticket's work must
 not depend on the CTA that draws it: every CTA derives it from the same
 published inputs with the same arithmetic (GLM-5.3-Flash's experts group the
 routes into units this way, each CTA building the same table).
+
+Two stages may also take turns on a CTA: GLM-5.3 runs the down projection of
+the first experts between the up projections of later ones. The rule then
+holds for the turns instead of the stages: every CTA runs the same list of
+turns in the same order, and a turn waits only for results of earlier ones.
 
 **Tags make scratch reuse safe.** A mailbox pair is `(payload, tag)`, and the
 tag encodes the step and the layer. The kernel stores and loads each pair as
@@ -238,19 +259,21 @@ count. The rules for the stages that write, read and zero them are in one
 place, "Zero-sentinel words" in the monokernel package's `README.md`, with
 what the plan checks and what a stage's author must make sure of.
 
-**With two copies, no stage has to zero the words.** The hand-offs of a
-GLM-5.3 launch are zero-sentinel words of 64 bits in regions of two copies. (Not
-those inside the index selection, which their one reader zeroes after the read.)
-A launch writes and reads one copy and zeroes the other, which the launch
-before it used. Nothing waits for these zeros: the last launch has ended on
-this rank, and no writer of the next one has started, since a rank can be one
-launch ahead of another but not two. Only the zeros of a peer region have an
-order: they land before this rank sends the part that lets its peers finish
-the launch. The copy follows from a count of the launches that each CTA keeps
-in device memory, so no host value enters it. The launches that share a buffer
-therefore share its counters and its regions: a launch with other regions,
-such as an index front without its selection, has a buffer and counters of its
-own.
+**With two copies, no stage has to zero the words.** The hand-offs of a GLM-5.3
+launch are zero-sentinel words of 64 bits in regions of two copies. (Not those
+inside the index selection, which their one reader zeroes after the read, nor
+those of the draft's head, which are tagged.) A launch writes and reads one copy
+and zeroes the other, which the launch before it used. Nothing waits for these
+zeros: the last launch has ended on this rank, and no writer of the next one has
+started, since a rank can be one launch ahead of another but not two. Only the
+zeros of a peer region have an order: they land before this rank sends the part
+that lets its peers finish the launch. One region needs none: the only reader of
+the ranks' parts of an FFN's result zeroes the copy that it has just read, which
+a peer writes again two launches later. The copy follows from a count of the
+launches that each CTA keeps in device memory, so no host value enters it. The
+launches that share a buffer therefore share its counters and its regions: a
+launch with other regions, such as one half of a joined launch, has a buffer and
+counters of its own.
 
 **What a launch writes reaches its readers as words.** Plain cached loads merge
 the reads of a value that many CTAs need, but no cache is coherent within a
@@ -297,8 +320,9 @@ first step of a row count, as regular kernels compile between two launches of
 that step, and again once the cache has another size, as the startup warms up
 on a small cache before the served one and the binary depends on the size.
 Those steps are the warm-up steps of the decode graphs, so only the row counts
-of the graphs launch: another count would compile while serving. A worker that
-only prefills has no such graphs, and nothing launches there. With
+of the graphs launch: a draft round after a prompt has one row for each prompt
+that ended, and another count would compile while serving. A worker that only
+prefills has no such graphs, and nothing launches there. With
 `--enforce-eager` there are no graphs either: every row count that a kernel
 serves then launches, and compiles at its first step. Given a stuck-poll record
 buffer, a poll that gives up first writes what it waited for (the tag, the

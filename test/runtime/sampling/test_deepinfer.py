@@ -1400,6 +1400,7 @@ def _release_resume():
     saver = TorchMemorySaverAdapter.create(True, device="cuda")
     with saver.named_region("runtime_states"):
         backend = _backend("cuda", "null", 8, logprobs=False)
+        assert backend.plan.spec.solution == "cute_dsl"
         states = _state("cuda", 8)
         buffers = InputBuffers(4, 32, _POOL, device="cuda")
         buffers.req_pool_indices_buf[0] = 1
@@ -1518,6 +1519,17 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
     backend._counts[1, 3] = 5
     before_counts = backend._counts.clone()
 
+    kernels = (
+        deepinfer_ops._deepinfer_prepare_verify_meta_kernel,
+        deepinfer_ops._deepinfer_prepare_target_scores_kernel,
+        deepinfer_ops._deepinfer_finalize_verify_kernel,
+        deepinfer_ops._deepinfer_commit_counts_kernel,
+    )
+    torch.get_device_module(device).synchronize()
+    # Earlier samples can otherwise hide a missing warmup specialization.
+    for kernel in kernels:
+        kernel.device_caches.clear()
+
     warm_logits = torch.zeros((2, _VOCAB), dtype=torch.bfloat16, device=device)
     backend.warmup_prefill_sampling(warm_logits)
     assert torch.bfloat16 in backend._prefill_warmed_dtypes
@@ -1526,12 +1538,6 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
     backend.warmup_prefill_sampling(warm_logits)
     assert torch.equal(backend._counts, before_counts)
 
-    kernels = (
-        deepinfer_ops._deepinfer_prepare_verify_meta_kernel,
-        deepinfer_ops._deepinfer_prepare_target_scores_kernel,
-        deepinfer_ops._deepinfer_finalize_verify_kernel,
-        deepinfer_ops._deepinfer_commit_counts_kernel,
-    )
     torch.get_device_module(device).synchronize()
     with ExitStack() as stack:
         mocks = [
@@ -1573,11 +1579,42 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
         assert mock.call_count == 0, f"{kernel.fn.__name__} compiled during live sample"
 
 
-def test_packed_verify_capabilities(device):
+def test_packed_verify_admission(device):
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.sampling.packed_verify import packed_sampling_supported
+
+    class Target:
+        mapping = Mapping(rank=0, world_size=1)
+
     backend = _backend(device, "decode", 4, logprobs=False)
-    assert backend.supports_packed_verify is True
-    assert backend.supports_packed_verify_filters is True
-    assert backend.packed_verify_kinds() == frozenset(("dense",))
+    drafter = DFlash.__new__(DFlash)
+    drafter.device = torch.device(device)
+    drafter.spec_num_tokens = 4
+    drafter.input_buffers = InputBuffers(4, 16, _POOL, device=device)
+    drafter.target_model = Target()
+    drafter._adaptive_sampler = backend
+    provider = backend.create_dflash_verify(drafter).provider
+    participants = (provider.supports_packed_verify, backend.supports_packed_verify)
+    kinds = backend.packed_verify_kinds()
+    provider.validate(
+        participants=participants, sampler_kinds=kinds, proposal_kind="dense"
+    )
+    with pytest.raises(ValueError, match="packed sparse"):
+        provider.validate(
+            participants=participants, sampler_kinds=kinds, proposal_kind="sparse"
+        )
+
+    def admitted(**kwargs):
+        return packed_sampling_supported(
+            SamplingParams(**kwargs),
+            allow_filters=backend.supports_packed_verify_filters,
+        )
+
+    assert admitted(top_k=20, top_p=0.95)
+    assert not admitted(min_p=0.1)
+    assert not admitted(frequency_penalty=0.5)
+    assert not admitted(logit_bias={"1": 1.0})
 
 
 if __name__ == "__main__":

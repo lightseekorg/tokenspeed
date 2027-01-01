@@ -357,7 +357,7 @@ def test_deepinfer_upstream_bits(device):
             assert torch.equal(out, full[:3])
 
 
-def test_deepinfer_batch_invariance_across_batch_sizes(device):
+def test_deepinfer_batch_invariance_across_batch_sizes(device, monkeypatch):
     """Row outputs must be bit-identical across bs=1, 4, 20, and 128 without recompile."""
     vocab = 163840
     base_rows = 8
@@ -436,6 +436,13 @@ def test_deepinfer_batch_invariance_across_batch_sizes(device):
             verify=v_mask128,
             eos_token_id=2,
         )
+
+        if current_platform().is_nvidia:
+            from tokenspeed_kernel.thirdparty.cute_dsl.deepinfer import sampling
+
+            # Compare a partial last tile and reused scratch with the single
+            # launch above. Offset by seven so each tile sees different rows.
+            monkeypatch.setattr(sampling, "_row_tile_limit", lambda splits, width: 7)
 
         for bs in (1, 4, 20):
             lb, tb, pb, kb, gb, sb, posb = tile_to(bs)

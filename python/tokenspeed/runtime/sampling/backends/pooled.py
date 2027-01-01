@@ -181,9 +181,7 @@ class PooledSamplingBackend(SamplingBackend):
         group = self.config.tp_group
         rows = padded_sampling_rows(max_rows, len(group) if group else 1)
         self._predict_max = rows * max_n
-        self._output_pack_buf = torch.zeros(
-            self._predict_max + rows, dtype=torch.int32, device=self.config.device
-        )
+        self._allocate_output_pack(self._predict_max + rows, rows)
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[self._predict_max :]
         self._accept_index_buf = torch.zeros_like(self._predict_buf)

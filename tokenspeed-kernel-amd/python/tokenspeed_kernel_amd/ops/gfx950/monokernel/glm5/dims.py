@@ -21,7 +21,9 @@
 
 A plan carries its :class:`Dims` (``Plan.dims``), and the stages read them at
 compile time (``schedule.dims(plan)``), so each tensor-parallel size compiles
-its own launches from one source.
+its own launches from one source. The model's own constants (256 routed
+experts, the top 8 with one shared expert, the routed scale) stay constants of
+the stage modules, and the packing checks them on the weights.
 """
 
 from __future__ import annotations
@@ -32,21 +34,28 @@ GRID = 256  # CTAs of a launch: one per CU
 NUM_WARPS = 8
 VALUE_DIM = 256  # value columns of an attention head
 MAX_ROWS = 12  # most token rows a launch serves; past them the regular path runs
+EXPERTS = 256  # routed experts
+TOP_K = 8  # routes a row
+ROUTED_SCALE = 2.5  # routed_scaling_factor
+RMS_EPS = 1e-5  # the checkpoint's rms_norm_eps
 
 
 @dataclass(frozen=True)
 class Dims:
-    """One rank's dimensions of a GLM-5.3 decoder layer (attention TP =
-    ``world``).
+    """One rank's dimensions of a GLM-5.3 decoder layer (attention TP = MoE
+    TP = ``world``, MoE EP 1).
 
     Args:
         hidden: Model width; every rank holds whole rows of the residual.
+        inter: Intermediate width of an expert (routed and shared) a rank
+            holds.
         attn: Width of this rank's attention output (its heads times
             ``v_head_dim``), the input of ``o_proj``.
         world: Ranks of the tensor-parallel group.
     """
 
     hidden: int
+    inter: int
     attn: int
     world: int
 
@@ -54,8 +63,11 @@ class Dims:
         if (
             self.hidden % (8 * GRID)
             or self.tile > 32  # two blocks of 16 output columns
+            or self.inter % 256
             or self.attn % (2 * VALUE_DIM)
             or self.world not in (4, 8)
+            # The kernels address an experts' bank with int32 byte offsets.
+            or EXPERTS * self.inter * self.hidden >= 2**31
         ):
             raise ValueError(f"unsupported GLM-5.3 dimensions {self}")
 
@@ -70,16 +82,21 @@ class Dims:
         return self.attn // VALUE_DIM
 
 
-# GLM-5.3 at TP8 and TP4: hidden 6144, 64 heads of 256 value dims.
-GLM53_TP8 = Dims(hidden=6144, attn=2048, world=8)
-GLM53_TP4 = Dims(hidden=6144, attn=4096, world=4)
+# GLM-5.3 at TP8 and TP4: hidden 6144, expert width 2048, 64 heads of 256
+# value dims.
+GLM53_TP8 = Dims(hidden=6144, inter=256, attn=2048, world=8)
+GLM53_TP4 = Dims(hidden=6144, inter=512, attn=4096, world=4)
 
 __all__ = [
+    "EXPERTS",
     "GLM53_TP4",
     "GLM53_TP8",
     "GRID",
     "MAX_ROWS",
     "NUM_WARPS",
+    "RMS_EPS",
+    "ROUTED_SCALE",
+    "TOP_K",
     "VALUE_DIM",
     "Dims",
 ]

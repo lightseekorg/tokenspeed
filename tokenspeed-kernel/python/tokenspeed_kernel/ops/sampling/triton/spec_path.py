@@ -148,9 +148,10 @@ def _dflash2_sample_path_kernel(
         take_sample = sampled & finite
         proposal = proposal & finite
         if take_sample:
-            scaled = row / temperature
-            scaled_max = tl.max(scaled, axis=0)
-            weights = tl.where(lane_ok, tl.exp(scaled - scaled_max), 0.0)
+            # At low temperatures a large common offset can round away the
+            # Gumbel noise and bias tied scores toward the smaller token id.
+            scaled = (row - row_max) / temperature
+            weights = tl.where(lane_ok, tl.exp(scaled), 0.0)
             q_out = weights / tl.sum(weights, axis=0)
             uniform = tl.maximum(
                 tl.rand(tl.randint(seed, draft_offset + step), ids), 1.0e-7

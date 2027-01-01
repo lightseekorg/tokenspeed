@@ -47,8 +47,6 @@ class Request {
 public:
     Request(const RequestSpec& spec, std::int32_t prefix_granularity, bool awaits_bootstrap);
 
-    // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
-    const char* peer_local_reason{nullptr};
     std::chrono::steady_clock::time_point SubmittedAt() const { return submitted_at_; }
     const std::string& Id() const { return id_; }
     std::uint64_t AdmissionId() const { return admission_id_; }
@@ -103,28 +101,23 @@ public:
         }
     }
 
-    // Decode rounds in which the prefill/decode interval held this prompt
-    // back (Submitted or Prefilling). Never reset by default, so the
-    // interval's bound on it spans every chunk; with
-    // max_consecutive_prefill_rounds the scheduler restarts it whenever one
-    // of the prompt's chunks runs, so the bound applies per chunk.
-    std::int32_t PrefillDeferredRounds() const { return prefill_deferred_rounds_; }
-    void NotePrefillDeferred() { ++prefill_deferred_rounds_; }
-    void ResetPrefillDeferred() { prefill_deferred_rounds_ = 0; }
-
-    // Rounds in which this prompt's chunk gave way to carried prompts
-    // (prefill_chunk_yield_tokens): it was cut shorter or a carried prompt
-    // ran beside it. Never reset, so prefill_chunk_yield_max_rounds bounds
-    // the prompt across all its chunks.
-    std::int32_t PrefillRoundsGivenWay() const { return prefill_rounds_given_way_; }
-    void NotePrefillGaveWay() { ++prefill_rounds_given_way_; }
-
-    // P role, deferred decode allocation: a pd::DestinationReadyEvent
-    // arrived, so every Decode rank allocated the destination. Until then a
-    // computed prompt waits for it in PrefillAwaitingDestination instead of
-    // sending its KV.
-    bool DestinationReady() const { return destination_ready_; }
-    void MarkDestinationReady() { destination_ready_ = true; }
+    // Policy reads the counters only for a candidate. A retraction can
+    // intervene before the round records which candidates were held back.
+    const fsm::PrefillPacing& PrefillPacing() const {
+        if (const auto* pending = GetIf<fsm::Submitted>()) return pending->admission.prefill.pacing;
+        return std::get<fsm::Prefilling>(state_).prefill.pacing;
+    }
+    void NotePrefillDeferred() {
+        if (auto* admission = AdmissionResourcesPtr()) {
+            ++admission->prefill.pacing.deferred_rounds;
+        } else if (auto* chunk = GetIf<fsm::Prefilling>()) {
+            ++chunk->prefill.pacing.deferred_rounds;
+        } else if (auto* suspended = GetIf<fsm::Retracted>()) {
+            if (auto* resuming = std::get_if<fsm::ResumePrefilling>(&suspended->shape)) {
+                ++resuming->pacing.deferred_rounds;
+            }
+        }
+    }
 
     // True when the last admission's headroom already covers every token
     // this request could still generate. Retracting such a request is pure
@@ -157,7 +150,16 @@ public:
     // the admission's whole life where RemainingNewTokens() shrinks with
     // every decode.
     std::int32_t RemainingNewTokensAtAdmission() const {
-        return std::max(0, max_new_tokens_ - generated_tokens_at_admission_);
+        const auto generated = std::visit(
+            Overloaded{
+                [](const fsm::HoldsForwardResources auto& state) {
+                    return state.resources.cache_progress.generated_tokens_at_admission;
+                },
+                [](const fsm::Retracted& state) { return state.cache_progress.generated_tokens_at_admission; },
+                [](const auto&) -> std::int32_t { return 0; },
+            },
+            state_);
+        return std::max(0, max_new_tokens_ - generated);
     }
 
     // Longest prompt prefix the admission probe may claim from the prefix
@@ -168,13 +170,6 @@ public:
 
     template <typename Event>
     void Apply(Event&& event) {
-        // An admission that secures headroom records the generation budget it
-        // saw, so the retraction exemption is judged against that budget and
-        // not today's remainder.
-        if constexpr (std::same_as<std::remove_cvref_t<Event>, fsm::SchedulePrefillFirstChunkEvent> ||
-                      std::same_as<std::remove_cvref_t<Event>, fsm::ScheduleRestoreEvent>) {
-            generated_tokens_at_admission_ = GeneratedTokens();
-        }
         state_ = std::visit(
             [&event](auto&& state) -> fsm::State {
                 return fsm::ToState(std::forward<Event>(event)(std::forward<decltype(state)>(state)));
@@ -319,10 +314,6 @@ public:
 
     std::int32_t TokenSize() const { return token_container_.Size(); }
     std::int32_t LastToken() const { return token_container_.LastToken(); }
-    // P role: the drafter candidates that arrived with the final chunk's
-    // ExtendResult, held until the remote-decode operation carries them out.
-    void StoreSpecCandidates(std::vector<std::int32_t> ids) { spec_candidate_ids_ = std::move(ids); }
-    std::vector<std::int32_t> TakeSpecCandidates() { return std::exchange(spec_candidate_ids_, {}); }
     std::int32_t PrefillSize() const { return token_container_.PrefillSize(); }
     PrefillInfo CurrentPrefillInfo() const;
     // Tokens whose KV and state the ordered forward stream has written, or
@@ -396,10 +387,6 @@ public:
         return std::visit(
             Overloaded{
                 [](const fsm::PrefillDone& state) { return state.ReserveNumTokensInNextScheduleEvent(); },
-                [](const fsm::PrefillAwaitingResult& state) { return state.ReserveNumTokensInNextScheduleEvent(); },
-                [](const fsm::PrefillAwaitingDestination& state) {
-                    return state.ReserveNumTokensInNextScheduleEvent();
-                },
                 [](const fsm::Decoding& state) { return state.ReserveNumTokensInNextScheduleEvent(); },
                 [this](const auto&) -> std::int32_t {
                     throw std::logic_error(
@@ -457,12 +444,6 @@ private:
     std::int32_t max_cached_prefix_tokens_{std::numeric_limits<std::int32_t>::max()};
     std::int32_t retraction_count_{0};
     std::int32_t forced_retraction_count_{0};
-    std::int32_t prefill_deferred_rounds_{0};
-    std::int32_t prefill_rounds_given_way_{0};
-    // GeneratedTokens() when the current admission was granted.
-    std::int32_t generated_tokens_at_admission_{0};
-    std::vector<std::int32_t> spec_candidate_ids_;
-    bool destination_ready_{false};
     std::int32_t prefix_granularity_{};
     std::optional<std::vector<std::string>> prompt_prefix_hashes_{};
     std::size_t kv_event_block_hash_begin_{0};

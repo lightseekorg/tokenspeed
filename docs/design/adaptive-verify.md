@@ -158,8 +158,10 @@ streams. Dense block and packed chain trajectories may differ, so compare
 their distributions.
 
 Adaptive DFlash requires `flashinfer`, `triton`, or `deepinfer` (dense
-proposals). Under `--numerics rl-bitwise`, only `deepinfer` is admitted among
-the adaptive DFlash samplers (`flashinfer` and `triton` are rejected).
+proposals). Adaptive DFlash is unavailable under `--numerics rl-bitwise`.
+Batch composition and measured costs can move the bonus draw to a position
+where a wider round would test a draft proposal. Even with position-keyed
+randomness, the same seed can then produce different tokens.
 
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so

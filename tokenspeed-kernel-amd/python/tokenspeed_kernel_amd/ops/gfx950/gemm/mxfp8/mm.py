@@ -42,6 +42,7 @@ from typing import Callable, NamedTuple
 import torch
 from tokenspeed_kernel_amd._scratch import growing_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     gluon_mm_fp8_blockscale_decode_num_counters_gfx950,
     gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
@@ -448,6 +449,7 @@ def _preload_scales(
 # batch shares one binary per scale/output class. The split stride stays
 # specialized: it is 0 or M * N with N % 16 == 0, and its alignment keeps the
 # output stores vectorized.
+@cached_launch
 @gluon.jit(
     launch_metadata=_mxfp8_launch_metadata,
     do_not_specialize=("M", "GRID_MN", "SPLITS"),
@@ -2347,6 +2349,7 @@ def _mxfp8_reduce_launch_metadata(grid, kernel, args):
 
 
 # The partial stride (M * N with N % 16 == 0) stays specialized for vector loads.
+@cached_launch
 @gluon.jit(
     launch_metadata=_mxfp8_reduce_launch_metadata,
     do_not_specialize=("M", "SPLITS"),

@@ -33,14 +33,23 @@ the row counts change between steps, with regular steps in between.
 Each launch must match the regular kernels run from the same rows, including
 the rows it writes into the latent cache and the index keys, and must leave
 the rest of them alone; an index front must also lead the selection to the
-regular one's slots; the steps with launches must match the steps without.
-After repeated ``weights`` release cycles, ordinary Torch allocator segments
-hold only what the communication preparation holds, and the resumed steps,
-eager and from a CUDA graph, repeat their first outputs bit for bit
+regular one's slots; the launch of a whole layer must equal the launches of its
+two parts; the steps with launches must match the steps without. After repeated
+``weights`` release cycles, ordinary Torch allocator segments hold only what
+the communication preparation holds, and the resumed steps, eager and from a
+CUDA graph, repeat their first outputs bit for bit
 (``docs/design/event-loop.md``).
 
 On four ranks the launches serve fewer row counts, and the regular kernels run
 the other steps.
+
+The MTP draft runs a round of the drafter on its own cache: the first step over
+the verify's rows, narrowed to one a request, and the steps after it launch the
+FFN, then the final norm and the LM head, whose tokens must be those of the
+regular head for the launch's own normed rows. After a prompt, the second step
+selects slots again. Last, the served drafter runs the rounds of prompts and
+verifies in turn. Before all of that, the executor's warm-up rounds after dummy
+prompts must have compiled everything that the first prompts' rounds run.
 """
 
 import dataclasses
@@ -61,14 +70,16 @@ sys.path.insert(
 )
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=500, suite="runtime-8gpu", exclusive_group="process-groups")
+register_cuda_ci(est_time=900, suite="runtime-8gpu", exclusive_group="process-groups")
 
 HIDDEN, EXPERTS, TOP_K, INDEX_TOPK = 6144, 256, 8, 2048
 PAGE = 64
 # Cache pages of the served deployment: 2.2 GB of latents a layer.
 PAGES = 60_000
-# The launches of the layers below: an attention launch and an index front, whose
-# attention ends with regular kernels, each before a dense MLP and before a MoE.
+# The launches of the layers below: a dense MLP after an attention launch and
+# after an index front, whose attention ends with regular kernels, whole MoE
+# layers, the second over its input rows, a MoE layer from its core on, and
+# launches after regular parts and after launches.
 INDEXER_TYPES = ("full", "shared", "shared", "shared", "full", "shared")
 DENSE_LAYERS = 2
 # Row counts of one test's steps, by the rows a request: launched ones, one
@@ -85,6 +96,13 @@ STARTS = (
     *(20_479, 3_000, 700, 9_023, 5_002, 2_100),
     *(4_031, 640, 2_047, 8_100, 260, 3_333),
 )
+# The draft's rounds, by the ranks: the requests, launched ones and a count that
+# keeps the regular path (3), and whether the round's steps reuse the first
+# one's selection.
+DRAFT_ROUNDS = {
+    8: ((1, True), (3, True), (2, False)),
+    4: ((4, True), (3, True), (4, False)),
+}
 
 # The checkpoint's formats, in AMD Quark's export: MXFP4 (W4A4) experts and
 # MLPs, block-FP8 attention projections.
@@ -204,6 +222,10 @@ def _count_compiles() -> dict[str, Mock]:
         "attention": gluon._attn.gluon_glm5_attn_gfx950,
         "index_front": gluon._front.gluon_glm5_index_front_gfx950,
         "index_select": gluon._index_select.gluon_glm5_index_select_gfx950,
+        "ffn": gluon._ffn.gluon_glm5_ffn_gfx950,
+        "layer": gluon._layer.gluon_glm5_layer_gfx950,
+        "layer_back": gluon._layer.gluon_glm5_layer_back_gfx950,
+        "head": gluon._head.gluon_glm5_head_gfx950,
     }
     return {
         part: patch.object(kernel, "_do_compile", wraps=kernel._do_compile).start()
@@ -271,6 +293,7 @@ def _build_model(model_cls, model_config, mapping, rank: int, **kwargs):
     shards = torch.Generator(device="cuda").manual_seed(100 + rank)
     replicated = torch.Generator(device="cuda").manual_seed(99)
     split = ("q_b_proj", "kv_b_proj", "o_proj", "experts", "gate_up_proj", "down_proj")
+    split += ("lm_head",)
     for name, param in model.named_parameters():
         generator = shards if any(part in name for part in split) else replicated
         noise = torch.randn(param.shape, device="cuda", generator=generator)
@@ -309,12 +332,14 @@ def _build_model(model_cls, model_config, mapping, rank: int, **kwargs):
     return model.eval()
 
 
-def _attention(args, model_config, width: int, rank: int, device):
-    """The served attention backend and cache pool."""
+def _attention(args, model_config, draft_config, width: int, rank: int, device):
+    """The served attention backends and cache pools of a target and its
+    draft (None for a target alone)."""
     from tokenspeed.runtime.layers.attention.registry import create_attn_components
 
+    layers = len(INDEXER_TYPES) + (draft_config is not None)
     # Latents and index keys: the plan gives every layer both.
-    row_bytes = (576 + 132) * len(INDEXER_TYPES)
+    row_bytes = (576 + 132) * layers
     return create_attn_components(
         args,
         model_config,
@@ -322,7 +347,7 @@ def _attention(args, model_config, width: int, rank: int, device):
         rank=rank,
         gpu_memory=0.0,
         enable_memory_saver=True,
-        draft_model_config=None,
+        draft_model_config=draft_config,
         decode_input_tokens=width,
         graph_reserve_bytes=0,
         post_profile_bytes=0,
@@ -499,6 +524,18 @@ def _order_selections(layers) -> None:
             layer.self_attn._compute_decode_topk_indices = ordered(layer.self_attn)
 
 
+def _routes_apart(layer, x: torch.Tensor) -> torch.Tensor:
+    """``[rows]``: whether no rounding of the router decides the row's
+    experts: the eighth and ninth keys are further apart than the roundings
+    of two BF16 scores and logits near 1. On the CPU: a double product on the
+    GPU keeps a BLAS workspace in an ordinary segment."""
+    gate = layer.mlp.gate
+    logits = x.double().cpu() @ gate.weight.double().cpu().T
+    keys = torch.sigmoid(logits) + gate.e_score_correction_bias.double().cpu()
+    top = keys.topk(TOP_K + 1, dim=1).values
+    return top[:, -2] - top[:, -1] > 2**-7
+
+
 def _relative_error(got, want, base) -> torch.Tensor:
     """``[rows]``: the error of ``got`` over what ``want`` adds to
     ``base``."""
@@ -516,10 +553,16 @@ class _CheckedLaunches:
             "attention": self.check_attention,
             "index_front": partial(self.check_front, "index_front"),
             "index_select": partial(self.check_front, "index_select"),
+            "ffn": self.check_ffn,
+            "layer": self.check_layer,
+            "layer_back": self.check_layer_back,
         }
         # The unchecked launches, by part.
         self.run = {p.sample.part: p.run for p in monokernel.launches()}
         self.checked: list[tuple[str, int]] = []
+        self.apart = 0
+        # The context of the step that runs, set by the step.
+        self.ctx = None
 
     def __enter__(self) -> "_CheckedLaunches":
         for part in self.monokernel.launches():
@@ -539,6 +582,12 @@ class _CheckedLaunches:
                 stack.enter_context(patch.object(layer, name, None))
             rows, residual = layer.attend(positions, x, ctx, None, None)
         return layer.comm_manager.post_attn_reduce_norm(rows, residual, ctx)[1]
+
+    def _regular_ffn(self, layer, a, ctx) -> torch.Tensor:
+        """The complete rows after the layer's MoE by the regular kernels."""
+        x = layer.post_attention_layernorm(a)
+        part = layer.mlp(x, *layer.comm_manager.get_num_tokens(ctx))
+        return layer.comm_manager.post_mlp_comm(part, a, ctx)[0] + a
 
     def _same_on_all_ranks(self, out: torch.Tensor) -> None:
         gathered = [torch.empty_like(out) for _ in range(dist.get_world_size())]
@@ -637,6 +686,62 @@ class _CheckedLaunches:
         self.checked.append((part, layer_id))
         return out
 
+    def check_ffn(self, layer_id, a) -> torch.Tensor:
+        layer = self.model.layers[layer_id]
+        out = self.run["ffn"](layer_id, a)
+        want = self._regular_ffn(layer, a, self.ctx)
+        x = layer.post_attention_layernorm(a)
+        error, apart = _relative_error(out, want, a), _routes_apart(layer, x)
+        # Each path rounds the sum with the residual, here over three times the
+        # MoE part, to BF16 once, and the regular router rounds its weights.
+        assert (error[apart] < 0.015).all(), (len(a), layer_id, error)
+        self._same_on_all_ranks(out)
+        self.apart += int(apart.sum())
+        self.checked.append(("ffn", layer_id))
+        return out
+
+    def _check_joined(self, part: str, layer_id: int, out, a, x) -> None:
+        """``out`` of a launch that joins ``part``'s two halves, with ``a`` the
+        complete rows between them by other kernels, from the rows ``x``."""
+        want = self._regular_ffn(self.model.layers[layer_id], a, self.ctx)
+        # MXFP4 inputs turn the rounding of ``a`` into other 4-bit codes, and near
+        # ties into other experts: see the bound of the whole step.
+        error = _relative_error(out, want, x)
+        assert (error < 0.5).all(), (part, len(x), layer_id, error)
+        self._same_on_all_ranks(out)
+        self.checked.append((part, layer_id))
+
+    def check_layer(self, layer_id, attn, x, positions, ctx) -> torch.Tensor:
+        layer, plane = self.model.layers[layer_id], self.cache.planes[layer_id]
+        slots, x = self.cache.write_slots(positions), x.clone()
+        rest = self.cache.rest(layer_id, slots)
+        plane[slots] = 0x7F  # NaN codes, as for an index front
+        out = self.run["layer"](layer_id, attn, x, positions, ctx)
+        got = plane[slots].clone()
+        assert (got != 0x7F).all()
+        assert torch.equal(self.cache.rest(layer_id, slots), rest)
+        if "ffn" in self.run:
+            a = self.run["attention"](layer_id, attn, x, positions, ctx)
+            assert torch.equal(plane[slots], got), (len(x), layer_id)
+            two = self.run["ffn"](layer_id, a)
+            assert torch.equal(out, two), (len(x), layer_id)
+        a = self._regular_attention(layer, positions, x, ctx)
+        self._check_joined("layer", layer_id, out, a, x)
+        return out
+
+    def check_layer_back(self, layer_id, attn, front, x, ctx) -> torch.Tensor:
+        layer, x = self.model.layers[layer_id], x.clone()
+        cached = self.cache.planes[layer_id].view(torch.int32).sum()
+        out = self.run["layer_back"](layer_id, attn, front, x, ctx)
+        assert self.cache.planes[layer_id].view(torch.int32).sum() == cached
+        # The regular core over the same query, keys and slots. The kernel's own test
+        # (test_glm5_layer_gfx950.py) compares this launch bit for bit with the
+        # launches of its two halves.
+        rows = attn.core_from_front(front, ctx)
+        a = layer.comm_manager.post_attn_reduce_norm(rows, x, ctx)[1]
+        self._check_joined("layer_back", layer_id, out, a, x)
+        return out
+
 
 def _start_rank(
     path: str, rank: int, world: int, tokens_per_request: int, requests: int, device
@@ -674,6 +779,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     from tokenspeed.runtime.models.glm5_monokernel import (
         Glm5Monokernel,
         launched_attention_layers,
+        launched_ffn_layers,
         launched_front_layers,
     )
 
@@ -687,11 +793,16 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
             GlmMoeDsaModel, model_config, mapping, rank, prefix="model"
         )
     config = model_config.hf_text_config
+    layers = dict(enumerate(model.layers))
     monokernel = Glm5Monokernel(
+        "GLM-5.3",
         config,
-        dict(enumerate(model.layers)),
+        layers,
         attention_layers=launched_attention_layers(config),
         front_layers=launched_front_layers(config),
+        ffn_layers=launched_ffn_layers(layers),
+        head=None,
+        required=True,
         mapping=mapping,
         tokens_per_request=tokens_per_request,
     )
@@ -707,7 +818,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         for layer in model.layers:
             layer.self_attn.reserve_decode_topk_workspace(max(steps), device)
     _order_selections(model.layers)
-    built = _attention(args, model_config, tokens_per_request, rank, device)
+    built = _attention(args, model_config, None, tokens_per_request, rank, device)
     cache = _Cache(
         args,
         built.attn_backend,
@@ -729,8 +840,8 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
 
     @torch.no_grad()
     def step(rows: int) -> torch.Tensor:
-        ctx, positions = cache.context(rows, idle=False)
-        return model(None, positions, ctx, input_embeds=embeds[:rows])[0]
+        checks.ctx, positions = cache.context(rows, idle=False)
+        return model(None, positions, checks.ctx, input_embeds=embeds[:rows])[0]
 
     # The regular steps first: they also make every lazy workspace, which the
     # regular kernels keep per stream.
@@ -744,6 +855,10 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
     communication_bytes = _ordinary_bytes(device)
     monokernel.prepare_launches(device)
     compiles = _count_compiles()
+    if monokernel.ffn is not None:
+        # The checks also launch the FFN alone at the joined rows.
+        with saver.named_region("runtime_states"):
+            monokernel.ffn.out = monokernel.ffn.outputs(max(served), HIDDEN, device)
     # A server's first launches run in the idle steps that warm its graphs up.
     for rows in served:
         ctx, positions = cache.context(rows, idle=True)
@@ -758,8 +873,16 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         }
         selects = monokernel.select is not None and rows in monokernel.select.rows
         index = "index_select" if selects else "index_front"
-        parts = ["attention" if kind == "shared" else index for kind in INDEXER_TYPES]
-        return [(part, layer) for layer, part in enumerate(parts) if part in kinds]
+        order = []
+        for layer, kind in enumerate(INDEXER_TYPES):
+            shares, moe = kind == "shared", layer >= DENSE_LAYERS
+            joined = "layer" if shares else "layer_back"
+            if not (moe and joined in kinds):
+                parts = ("attention" if shares else index, *(("ffn",) if moe else ()))
+            else:
+                parts = (joined,) if shares else (index, joined)
+            order += [(part, layer) for part in parts if part in kinds]
+        return order
 
     first = {}
     with checks:
@@ -779,6 +902,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
                 first[rows], regular[rows], torch.zeros_like(regular[rows])
             )
             assert (error < 0.5).all(), (rows, error)
+    assert checks.apart or monokernel.ffn is None
 
     graph = torch.cuda.CUDAGraph()
     stream.wait_stream(torch.cuda.current_stream())
@@ -804,6 +928,7 @@ def _check(path: str, rank: int, world: int, tokens_per_request: int, device) ->
         *(part.out for part in launches if part not in index_parts),
         *(rows for part in index_parts for rows in vars(part.out).values()),
         *(layer.self_attn.w_kc for layer in model.layers),
+        *(layer.mlp.experts.w13_weight for layer in model.layers[DENSE_LAYERS:]),
     )
     addresses = [t.data_ptr() for t in retained]
     for cycle in range(2):
@@ -834,13 +959,410 @@ def _check_dummy_load(
         device_config=DeviceConfig("cuda"),
     )
     parts = {part.sample.part for part in model.monokernel.launches()}
-    assert parts == {"attention", "index_select"}
+    assert parts == {"attention", "index_select", "layer", "layer_back"}
     # The joined launch keeps the slots in the order that it selected them.
     global_server_args_dict["dsa_slot_order"] = "sorted"
     ordered = model.build_monokernel()
     ordered.pack()
     parts = {part.sample.part for part in ordered.launches()}
-    assert parts == {"attention", "index_front"}
+    assert parts == {"attention", "index_front", "layer", "layer_back"}
+
+
+def _launched(launches, requests: int) -> list[str]:
+    """The parts of a draft step that launch, in order."""
+    return [part for part, launch in launches.items() if requests in launch.rows]
+
+
+def _check_draft(
+    path: str, rank: int, world: int, tokens_per_request: int, device
+) -> None:
+    from tokenspeed_kernel.ops.model.glm5.monokernel import gluon
+
+    from tokenspeed.runtime.distributed.comm_backend.registry import (
+        initialize_comm_backend,
+    )
+    from tokenspeed.runtime.distributed.comm_ops import prepare_all_reduce_runtime
+    from tokenspeed.runtime.engine.rank_setup import load_model_config
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.drafter.eagle import AcceptedPrefixPublisher
+    from tokenspeed.runtime.execution.forward_batch_info import (
+        CaptureHiddenMode,
+        ForwardMode,
+    )
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.logits_processor import (
+        LogitsMetadata,
+        prepare_logits_communication,
+    )
+    from tokenspeed.runtime.models.glm_moe_dsa_nextn import GlmMoeDsaForCausalLMNextN
+
+    rounds = DRAFT_ROUNDS[world]
+    most_requests = max(requests for requests, _ in rounds)
+    args, saver = _start_rank(
+        path, rank, world, tokens_per_request, most_requests, device
+    )
+    target_config = load_model_config(args, path, draft_of=None)
+    draft_config = load_model_config(args, path, draft_of=target_config)
+    assert draft_config.hf_text_config.decode_monokernel
+    with saver.region(tag="weights", enable_cpu_backup=True):
+        draft = _build_model(
+            GlmMoeDsaForCausalLMNextN, draft_config, args.mapping, rank
+        )
+    layer = draft.model.decoder
+    draft.post_quant_warmup()
+    initialize_comm_backend()
+    assert draft.prepare_communication_runtime(0)
+    assert prepare_all_reduce_runtime(
+        args.mapping.all_reduce_groups, torch.bfloat16, backend=None
+    )
+    prepare_logits_communication(draft, max_tokens=most_requests)
+    most = most_requests * tokens_per_request
+    with saver.named_region("runtime_states"):
+        layer.self_attn.reserve_decode_topk_workspace(most, device)
+    _order_selections([layer])
+    built = _attention(
+        args, target_config, draft_config, tokens_per_request, rank, device
+    )
+    cache = _Cache(
+        args,
+        built.draft_attn_backend,
+        built.draft_token_to_kv_pool,
+        draft,
+        tokens_per_request,
+        (True,),
+        device,
+    )
+    backend, share = cache.backend, cache.backend.sparse_topk
+    accepted = torch.tensor((4, 1, tokens_per_request, 2), device=device)
+    accepted = accepted[:most_requests]
+    inputs = torch.Generator(device="cuda").manual_seed(7)
+    with saver.named_region("executor_inputs"):
+        tokens = torch.randint(0, 1024, (most,), device="cuda", generator=inputs)
+        captured = torch.randn(most, HIDDEN, device="cuda", generator=inputs)
+        captured = captured.bfloat16()
+    assert layer.attention_launches is layer.layer_launches is None
+    # All that the kernels have on so many ranks, in a step's order.
+    launches = {"ffn": layer.ffn_launches, "head": draft.monokernel.head}
+    assert {part for part, launch in launches.items() if launch is None} == {
+        part for part in launches if world not in gluon._ROWS[part]
+    }
+    launches = {p: launch for p, launch in launches.items() if launch is not None}
+    ran = []
+    for part, launch in launches.items():
+        run = launch.run
+        launch.run = lambda *a, part=part, run=run: (ran.append(part), run(*a))[1]
+
+    def outputs(ctx, output) -> tuple[torch.Tensor, torch.Tensor]:
+        """A step's normed rows and tokens, which the next step overwrites."""
+        rows, tokens = output.hidden_states, output.next_token_ids
+        want = draft.logits_processor(
+            None, rows, draft.lm_head, LogitsMetadata.from_forward_context(ctx)
+        )
+        assert torch.equal(tokens, want.next_token_ids)
+        return rows.cpu(), tokens.cpu()
+
+    @torch.no_grad()
+    def drafts(requests: int, reuse: bool, *, idle: bool) -> list[torch.Tensor]:
+        """The normed rows and the tokens of a round's steps, a pair a step,
+        each step from the same input, so that a step's error is its own.
+        Without ``reuse`` the second step starts without a selection, as after a
+        prompt."""
+        rows = requests * tokens_per_request
+        ctx, positions = cache.context(rows, idle=idle)
+        starts = positions[::tokens_per_request]
+        frontier = (starts + accepted[:requests]).to(torch.int32)
+        live = torch.arange(requests, device=device) * tokens_per_request
+        live += accepted[:requests] - 1
+        first = dataclasses.replace(
+            ctx,
+            gather_ids=live,
+            output_layout=ForwardOutputLayout(0, 0, requests, 1),
+            draft_narrowing=AcceptedPrefixPublisher(backend, frontier),
+            capture_hidden_mode=CaptureHiddenMode.LAST,
+        )
+        out = [*outputs(first, draft(first, tokens[:rows], positions, captured[:rows]))]
+        selection = draft.prepare_dsa_topk_for_mtp_decode(
+            (share.prefill, share.decode), live
+        )
+        if not reuse:
+            selection = (None, None)
+        for step in (1, 2):
+            backend.advance_draft_forward_metadata(frontier + step)
+            backend.publish_draft_step_locations(
+                cache_start=frontier + step - 1, num_tokens=1
+            )
+            share.prefill, share.decode = selection
+            ctx = ForwardContext(
+                attn_backend=backend,
+                token_to_kv_pool=cache.pool,
+                bs=requests,
+                num_extends=0,
+                input_num_tokens=requests,
+                forward_mode=ForwardMode.DECODE,
+                output_layout=ForwardOutputLayout(0, 0, requests, 1),
+                capture_hidden_mode=CaptureHiddenMode.LAST,
+            )
+            positions = frontier + step - 1
+            rows_in = captured[step : step + requests]
+            out += outputs(ctx, draft(ctx, tokens[:requests], positions, rows_in))
+            selection = share.prefill, share.decode
+        return out
+
+    startup, after_prompt, after_verify = _served_rounds(
+        draft, cache, tokens, captured, accepted
+    )
+    compiles = _count_compiles()
+    _check_first_prompts(startup, after_prompt)
+    ran.clear()
+
+    # The head launches after a launch of the FFN only.
+    layer.ffn_launches = None
+    regular = {case: drafts(*case, idle=False) for case in rounds}
+    assert not ran
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    ordinary = _ordinary_bytes(device)
+    layer.ffn_launches = launches["ffn"]
+    # A server's first launches run in the idle rounds that warm its graphs up.
+    for requests in (r for r in launches["ffn"].rows if r <= most_requests):
+        drafts(requests, True, idle=True)
+        assert ran.count("ffn") == 3
+        ran.clear()
+    first = {}
+    for case in rounds:
+        ran.clear()
+        first[case] = drafts(*case, idle=False)
+        requests, _ = case
+        parts = _launched(launches, requests)
+        assert ran == parts * 3, case
+        if not parts:
+            assert all(map(torch.equal, first[case], regular[case]))
+            continue
+        for step, (got, want) in enumerate(zip(first[case][::2], regular[case][::2])):
+            # As in the target's steps: only a wrong hand-over exceeds this.
+            error = _relative_error(got, want, torch.zeros_like(want))
+            assert (error < 0.5).all(), (case, step, error)
+    for _ in range(2):
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        saver.pause(tag="weights")
+        torch.cuda.empty_cache()
+        released = _ordinary_bytes(device)
+        saver.resume(tag="weights")
+        assert released == ordinary, (released, ordinary)
+        for case in rounds:
+            again = drafts(*case, idle=False)
+            assert all(map(torch.equal, again, first[case])), case
+    _check_compiles(launches.values(), compiles)
+    vocab = draft.config.vocab_size
+    counts = [requests for requests, _ in rounds if _launched(launches, requests)]
+    _check_drafter(
+        launches, ran, counts, after_prompt, after_verify, cache.width, vocab
+    )
+
+
+class _Startup:
+    """What the executor's rounds after dummy prompts read, around the served
+    drafter: there is no target here, so ``hidden`` are its rows, and
+    ``prepare`` lays out prompts for the draft."""
+
+    def __init__(self, drafter, requests: list[int], hidden, prepare) -> None:
+        self.drafter = drafter
+        self.input_buffers = drafter.input_buffers
+        self.draft_attn_backend = drafter.attn_backend
+        self.device = hidden.device
+        self.hidden = hidden
+        self.prepare = prepare
+        # The two parts of an executor that the rounds call.
+        self.forward_step = self.prefill_graph = self
+        self.capture_bs = requests
+
+    def max_dummy_requests(self) -> int:
+        return max(self.capture_bs)
+
+    def make_dummy_draft_batch(self, num_tokens: int, bs: int, backend):
+        from tokenspeed.runtime.execution.context import ForwardContext
+        from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+        from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+
+        assert num_tokens == bs and backend is self.draft_attn_backend
+        ones = [1] * bs
+        self.prepare(ones, [0] * bs, torch.ones(bs, dtype=torch.int64))
+        return ForwardContext(
+            # Holds no token selection now, like a target that made none.
+            attn_backend=backend,
+            token_to_kv_pool=None,
+            bs=bs,
+            num_extends=bs,
+            input_num_tokens=bs,
+            forward_mode=ForwardMode.EXTEND,
+            output_layout=ForwardOutputLayout(bs, bs, 0, 1),
+        )
+
+    def _forward_dummy_extend(self, ctx, num_tokens: int):
+        from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+        return LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=self.hidden[:num_tokens]
+        )
+
+
+def _served_rounds(draft, cache: _Cache, tokens, hidden, accepted):
+    """The served drafter's rounds after a prompt and after a verify, as
+    functions of the request count, and its startup. ``tokens``, ``hidden`` and
+    ``accepted`` are the target's outputs of a round."""
+    from test.runtime.drafter_prefill_graph_test_utils import (
+        ToyRunner,
+        extend_input,
+        prepare_extend,
+    )
+
+    from tokenspeed.runtime.execution.drafter.eagle import Eagle, EagleDraftInput
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    width, most, device = cache.width, len(accepted), tokens.device
+    vocab = draft.config.vocab_size
+    buffers = InputBuffers(
+        max_bs=most,
+        max_num_tokens=most * width,
+        state_write_padding_pool_index=most,
+        device=device,
+    )
+    drafter = Eagle(
+        spec_num_tokens=width,
+        spec_num_steps=width - 1,
+        draft_model_runner=ToyRunner(draft, device, world_size=dist.get_world_size()),
+        attn_backend=cache.backend,
+        token_to_kv_pool=cache.pool,
+        runtime_states=RuntimeStates(
+            req_pool_size=most + 1,
+            input_vocab_size=vocab,
+            vocab_size=vocab,
+            device=device,
+            output_length=width,
+        ),
+        input_buffers=buffers,
+        vocab_size=vocab,
+    )
+    starts = torch.tensor(STARTS[:most], device=device)
+    drafter.runtime_states.valid_cache_lengths[:most] = starts
+
+    def prepare(lengths: list[int], prefixes: list[int], ids: torch.Tensor) -> None:
+        requests = len(lengths)
+        tables = {cache.group: cache.tables[:requests]}
+        prepare_extend(
+            drafter,
+            cache.backend,
+            lengths,
+            prefixes,
+            final=True,
+            ids=ids,
+            extend_with_prefix=any(prefixes),
+            extend_seq_lens_cpu=torch.tensor(lengths),
+            extend_prefix_lens_cpu=torch.tensor(prefixes),
+            extend_replay_lens_cpu=torch.zeros(requests, dtype=torch.int64),
+            extend_prompt_lens_cpu=torch.tensor(prefixes) + torch.tensor(lengths),
+            query_shard=None,
+            block_tables=tables,
+            block_tables_cpu={name: table.cpu() for name, table in tables.items()},
+        )
+
+    def after_prompt(requests: int) -> torch.Tensor:
+        lengths, prefixes = [width] * requests, list(STARTS[:requests])
+        prepare(lengths, prefixes, tokens[: requests * width])
+        sampled, rows = tokens[:requests].int(), hidden[: requests * width]
+        return drafter.draft(
+            extend_input(drafter, lengths, sampled=sampled, hidden=rows)
+        )
+
+    def after_verify(requests: int) -> torch.Tensor:
+        rows = requests * width
+        _, positions = cache.context(rows, idle=False)
+        buffers.positions_buf[:rows].copy_(positions)
+        buffers.seq_lens_buf[:requests].copy_(starts[:requests] + width)
+        buffers.req_pool_indices_buf[:requests].copy_(
+            torch.arange(requests, device=device)
+        )
+        return drafter.draft(
+            EagleDraftInput(
+                input_num_tokens=rows,
+                num_extends=0,
+                forward_mode=ForwardMode.DECODE,
+                base_model_output=tokens[:rows].int(),
+                accept_lengths=accepted[:requests].int(),
+                base_out_hidden_states=hidden[:rows],
+            )
+        )
+
+    startup = _Startup(drafter, list(range(1, most + 1)), hidden, prepare)
+    return startup, after_prompt, after_verify
+
+
+@torch.no_grad()
+def _check_first_prompts(startup: _Startup, after_prompt) -> None:
+    """After the startup's rounds the draft steps behind the first prompts
+    compile nothing. The draft's pass over a prompt itself may: a server runs it
+    in a prefill graph and with the target's selection, which this test has not."""
+    from tokenspeed_kernel.compile_monitor import (
+        compile_stats,
+        install_compile_monitor,
+        mark_serving,
+        reopen_startup,
+        uninstall_compile_monitor,
+    )
+
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    runner = startup.drafter.draft_model_runner
+    run = runner.forward
+
+    def forward(ctx, *args, **kwargs):
+        if ctx.forward_mode.is_decode():
+            return run(ctx, *args, **kwargs)
+        reopen_startup(())
+        output = run(ctx, *args, **kwargs)
+        mark_serving()
+        return output
+
+    install_compile_monitor(on_violation="warn")
+    try:
+        assert startup.drafter.warms_prompt_rounds
+        ModelExecutor._warm_prompt_rounds(startup)
+        assert compile_stats().startup_compiles > 0
+        mark_serving()
+        with patch.object(runner, "forward", forward):
+            for requests in startup.capture_bs:
+                after_prompt(requests)
+                assert compile_stats().serving_compiles == 0, requests
+    finally:
+        reopen_startup(())
+        uninstall_compile_monitor()
+
+
+@torch.no_grad()
+def _check_drafter(
+    launches, ran, counts: list[int], after_prompt, after_verify, width, vocab
+) -> None:
+    """Rounds of the served drafter for ``counts`` of requests: after a prompt no
+    step has a selection to start from, and the round after it starts with a
+    verify again. ``ran`` gets the parts that launch."""
+    for requests in counts:
+        step = _launched(launches, requests)
+        # The prompt's own rows do not launch.
+        for draw, want in (
+            (after_prompt, step * (width - 2)),
+            (after_verify, step * (width - 1)),
+            (after_prompt, step * (width - 2)),
+        ):
+            ran.clear()
+            window = draw(requests)
+            assert ran == want, (requests, draw.__name__)
+            assert ((window >= 0) & (window < vocab)).all()
+            windows = [torch.empty_like(window) for _ in range(dist.get_world_size())]
+            dist.all_gather(windows, window)
+            assert all(torch.equal(other, window) for other in windows)
 
 
 def _worker(rank: int, path: str, world: int, tokens_per_request: int, check) -> None:
@@ -884,3 +1406,9 @@ def test_dummy_weights_pack(tmp_path):
     """``--load-format dummy`` skips ``load_weights``, but packs the launches as
     a checkpoint does."""
     _spawn(tmp_path, 4, 6, _check_dummy_load)
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="the launches run on gfx950")
+@pytest.mark.parametrize("world", sorted(DRAFT_ROUNDS, reverse=True))
+def test_draft_rounds_with_launches_match_the_regular_rounds(tmp_path, world):
+    _spawn(tmp_path, world, 6, _check_draft)

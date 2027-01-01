@@ -20,25 +20,36 @@
 
 """GLM-5.3 decode monokernels (``docs/design/monokernel.md``).
 
-Parts of a layer's decode step have a persistent launch of their own:
+A layer's decode step has parts, each with a persistent launch of its own:
 
 * attention: the input norm, the latent projections and their norms, the
   rotary embedding, the KV write, the sparse core over slots that an earlier
   layer selected, the output projection, its all-reduce and the residual add;
 * index front, for a layer that selects its own slots: the same up to the
   query of the sparse core, with the index query, its head weights and the
-  write of the index keys. The selection follows with the regular kernels;
-* index select: the index front and the selection, joined in one launch.
+  write of the index keys;
+* FFN: a MoE layer's norm, router, routed and shared MXFP4 experts, their
+  all-reduce and the residual add.
 
-The regular kernels run the rest of the step.
+Two parts can run joined, in one launch:
+
+* index select: the index front, then the selection, for one or two requests.
+  Otherwise the regular kernels select;
+* layer, for a MoE layer: the attention, then the FFN;
+* layer back, for a MoE layer that selects its own slots: the attention from
+  the sparse core on, then the FFN. It follows the index front and the selection.
 
 The runtime packs a layer's part once after loading (``prepare_glm5_*``),
 compiles its launches on every rank (``glm5_*_compile``) and runs them each
 decode step (``glm5_*_decode``).
 
-Launches take a layer boundary without its norm: BF16 rows that are complete
-(every rank holds the same whole rows, the residual added). The attention
-returns such rows too, and an index front :class:`Glm5IndexFrontOutputs`.
+Launches take and return a layer boundary without its norm: BF16 rows that are
+complete (every rank holds the same whole rows, the residual added). The index
+front returns :class:`Glm5IndexFrontOutputs` instead, and the head its tokens.
+
+The head launch ends the step of a model whose tokens are greedy: from the last
+layer's boundary, it runs the final norm and the LM head, and takes each row's
+best token over the ranks (``prepare_glm5_head``, ``glm5_head_*``).
 """
 
 from __future__ import annotations
@@ -52,6 +63,7 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "Glm5AttentionInputs",
+    "Glm5CoreInputs",
     "Glm5IndexFrontInputs",
     "Glm5IndexFrontOutputs",
     "Glm5IndexSelectInputs",
@@ -60,15 +72,27 @@ __all__ = [
     "Glm5Part",
     "glm5_attention_compile",
     "glm5_attention_decode",
+    "glm5_ffn_compile",
+    "glm5_ffn_decode",
+    "glm5_head_compile",
+    "glm5_head_decode",
     "glm5_index_front_compile",
     "glm5_index_front_decode",
     "glm5_index_front_outputs",
     "glm5_index_select_compile",
     "glm5_index_select_decode",
     "glm5_launch_rows",
+    "glm5_layer_back_compile",
+    "glm5_layer_back_decode",
+    "glm5_layer_compile",
+    "glm5_layer_decode",
     "prepare_glm5_attention",
+    "prepare_glm5_ffn",
+    "prepare_glm5_head",
     "prepare_glm5_index_front",
     "prepare_glm5_index_select",
+    "prepare_glm5_layer",
+    "prepare_glm5_layer_back",
 ]
 
 
@@ -123,7 +147,8 @@ class Glm5Part:
     """One part of a layer packed for its launches.
 
     Attributes:
-        part: ``"attention"``, ``"index_front"`` or ``"index_select"``.
+        part: ``"attention"``, ``"index_front"``, ``"index_select"``,
+            ``"ffn"``, ``"layer"``, ``"layer_back"`` or ``"head"``.
         decode: The selected launch kernel.
         compile: The selected compile-only kernel.
         weights: The kernel's operands, read in place (opaque to the caller).
@@ -164,6 +189,25 @@ class Glm5AttentionInputs:
     selected_counts: torch.Tensor
     positions: torch.Tensor
     cos_sin: torch.Tensor
+
+
+@dataclass(frozen=True)
+class Glm5CoreInputs:
+    """What a launch from the sparse core on reads besides its rows and
+    weights. The rows' keys are in the cache already.
+
+    Attributes:
+        query: E4M3 ``[rows, heads, 576]``: the sparse core's query
+            (:attr:`Glm5IndexFrontOutputs.query`).
+        kv_cache, write_slots, selected, selected_counts: As for
+            :class:`Glm5AttentionInputs`.
+    """
+
+    query: torch.Tensor
+    kv_cache: torch.Tensor
+    write_slots: torch.Tensor
+    selected: torch.Tensor
+    selected_counts: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -285,8 +329,9 @@ def prepare_glm5_attention(
     tokens_per_request: int,
     world: int,
 ) -> Glm5Part:
-    """Pack the attention part of a layer that reads the slots of an earlier one.
-    The launches read the regular path's weights in place, so no weight is stored
+    """Pack a layer's attention part. A layer that selects its own slots has no
+    launch of this part alone, but :func:`prepare_glm5_layer_back` takes it. The
+    launches read the regular path's weights in place, so no weight is stored
     twice.
 
     Args:
@@ -521,6 +566,289 @@ def glm5_index_select_compile(
     """:func:`glm5_index_front_compile` for :func:`glm5_index_select_decode`."""
     _check_launch(part, "index_select", state, x.shape[0])
     part.compile(weights=part.weights, state=state, inputs=inputs, x=x, out=out)
+
+
+def prepare_glm5_ffn(
+    *,
+    norm: torch.Tensor,
+    gate: torch.Tensor,
+    bias: torch.Tensor,
+    experts: torch.nn.Module,
+    constants: dict[str, Any],
+    world: int,
+) -> Glm5Part:
+    """Pack a MoE layer's FFN part. The launches read the regular path's
+    weights in place, so no weight is stored twice.
+
+    Args:
+        norm: The FFN norm's BF16 weight ``[H]``.
+        gate: The router's BF16 weight ``[E, H]``.
+        bias: The FP32 ``e_score_correction_bias`` ``[E]``.
+        experts: The routed experts' MoE layer, with the shared expert that
+            its routed launch runs (the gfx950 A4W4 MXFP4 banks).
+        constants: The model constants that the kernel bakes in, checked
+            against them: ``norm_eps``, ``routed_scale``, ``top_k``,
+            ``n_group``, ``topk_group``, ``norm_topk_prob``,
+            ``scoring_func`` and ``swiglu_limit``.
+        world: Ranks of the tensor-parallel group.
+
+    Returns:
+        The packed part.
+
+    Raises:
+        NoKernelFoundError: No registered kernel serves this platform.
+        ValueError: A weight's dtype, shape or layout, or a model constant,
+            is not the one the kernel supports.
+    """
+    weights, rows, sizes = _select("glm5_ffn_prepare")(
+        norm=norm,
+        gate=gate,
+        bias=bias,
+        experts=experts,
+        constants=constants,
+        world=world,
+    )
+    return Glm5Part(
+        part="ffn",
+        decode=_select("glm5_ffn_decode"),
+        compile=_select("glm5_ffn_compile"),
+        weights=weights,
+        rows=rows,
+        sizes=sizes,
+    )
+
+
+def glm5_ffn_decode(
+    part: Glm5Part, state: Glm5LaunchState, a: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Run a packed FFN part (every rank of the TP group runs it at once).
+
+    Args:
+        part: From :func:`prepare_glm5_ffn`.
+        state: The FFN launches' state.
+        a: BF16 ``[rows, H]``: the rows after the attention's all-reduce and
+            residual add, before the FFN norm.
+        out: BF16 ``[rows, H]``, written: ``a`` plus the experts' output,
+            before the next layer's norm. It may be ``a``.
+    """
+    _check_launch(part, "ffn", state, a.shape[0])
+    part.decode(weights=part.weights, state=state, a=a, out=out)
+
+
+def glm5_ffn_compile(part: Glm5Part, state: Glm5LaunchState, rows: int) -> None:
+    """Compile the FFN launch for ``rows`` rows without running it. A launch
+    waits for the other ranks, so every rank compiles every launch, and then
+    the ranks synchronize, before the first launch.
+
+    Args:
+        part: From :func:`prepare_glm5_ffn`; all layers share the binaries.
+        state: The FFN launches' state (neither read nor written).
+        rows: The launch's token rows.
+    """
+    _check_launch(part, "ffn", state, rows)
+    part.compile(weights=part.weights, state=state, rows=rows)
+
+
+def _prepare_joined(name: str, attention: Glm5Part, ffn: Glm5Part) -> Glm5Part:
+    if (attention.part, ffn.part) != ("attention", "ffn"):
+        raise ValueError(
+            f"the {name} launch joins an attention and an ffn part, got "
+            f"{attention.part} and {ffn.part}"
+        )
+    packed, rows, sizes = _select(f"glm5_{name}_prepare")(
+        attention=attention.weights, ffn=ffn.weights
+    )
+    return Glm5Part(
+        part=name,
+        decode=_select(f"glm5_{name}_decode"),
+        compile=_select(f"glm5_{name}_compile"),
+        weights=packed,
+        rows=rows,
+        sizes=sizes,
+    )
+
+
+def prepare_glm5_layer(*, attention: Glm5Part, ffn: Glm5Part) -> Glm5Part:
+    """Join the packed attention and FFN of a MoE layer that reads the slots an
+    earlier layer selected.
+
+    Args:
+        attention: From :func:`prepare_glm5_attention`.
+        ffn: From :func:`prepare_glm5_ffn`, for the same layer and group.
+
+    Returns:
+        The packed part. Its launches have a state of their own, apart from
+        those of the two parts, and may serve fewer row counts.
+    """
+    return _prepare_joined("layer", attention, ffn)
+
+
+def prepare_glm5_layer_back(*, attention: Glm5Part, ffn: Glm5Part) -> Glm5Part:
+    """:func:`prepare_glm5_layer` for a MoE layer that selects its own slots:
+    the launch starts with the sparse core."""
+    return _prepare_joined("layer_back", attention, ffn)
+
+
+def glm5_layer_decode(
+    part: Glm5Part,
+    state: Glm5LaunchState,
+    inputs: Glm5AttentionInputs,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Run a whole layer (every rank of the TP group runs it at once), with the
+    bits of :func:`glm5_attention_decode` and then :func:`glm5_ffn_decode`.
+
+    Args:
+        part: From :func:`prepare_glm5_layer`.
+        state: The state of the launches of whole layers.
+        inputs: The step's cache, slots and positions.
+        x: BF16 ``[rows, H]``: the complete rows before the input norm.
+        out: BF16 ``[rows, H]``, written: the complete rows before the next
+            layer's norm. It may be ``x``.
+    """
+    _check_launch(part, "layer", state, x.shape[0])
+    part.decode(weights=part.weights, state=state, inputs=inputs, x=x, out=out)
+
+
+def glm5_layer_compile(
+    part: Glm5Part,
+    state: Glm5LaunchState,
+    inputs: Glm5AttentionInputs,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """:func:`glm5_attention_compile` for :func:`glm5_layer_decode`."""
+    _check_launch(part, "layer", state, x.shape[0])
+    part.compile(weights=part.weights, state=state, inputs=inputs, x=x, out=out)
+
+
+def glm5_layer_back_decode(
+    part: Glm5Part,
+    state: Glm5LaunchState,
+    inputs: Glm5CoreInputs,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """Run a layer from the sparse core on (every rank of the TP group runs it
+    at once).
+
+    Args:
+        part: From :func:`prepare_glm5_layer_back`.
+        state: The state of these launches.
+        inputs: The index front's query, the layer's cache and its selection.
+        x: BF16 ``[rows, H]``: the complete rows before the input norm, for the
+            residual.
+        out: As for :func:`glm5_layer_decode`.
+    """
+    _check_launch(part, "layer_back", state, x.shape[0])
+    part.decode(weights=part.weights, state=state, inputs=inputs, x=x, out=out)
+
+
+def glm5_layer_back_compile(
+    part: Glm5Part,
+    state: Glm5LaunchState,
+    inputs: Glm5CoreInputs,
+    x: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """:func:`glm5_attention_compile` for :func:`glm5_layer_back_decode`."""
+    _check_launch(part, "layer_back", state, x.shape[0])
+    part.compile(weights=part.weights, state=state, inputs=inputs, x=x, out=out)
+
+
+def prepare_glm5_head(
+    *, vocab_rows: int, hidden: int, norm_eps: float, world: int
+) -> Glm5Part:
+    """Plan the head launch of a model. It keeps no weight: a launch takes the
+    norm's and the head's, because a draft gets its target's head after it is
+    packed.
+
+    Args:
+        vocab_rows: The vocabulary rows of each rank's LM head shard, all of
+            them tokens. Rank ``r`` holds the tokens from ``r * vocab_rows``.
+        hidden: Columns of the LM head.
+        norm_eps: The final norm's epsilon.
+        world: Ranks of the tensor-parallel group.
+
+    Returns:
+        The part.
+
+    Raises:
+        NoKernelFoundError: No registered kernel serves this platform.
+        ValueError: The kernel does not support the shape or the epsilon.
+    """
+    plan, rows, sizes = _select("glm5_head_prepare")(
+        vocab_rows=vocab_rows, hidden=hidden, norm_eps=norm_eps, world=world
+    )
+    return Glm5Part(
+        part="head",
+        decode=_select("glm5_head_decode"),
+        compile=_select("glm5_head_compile"),
+        weights=plan,
+        rows=rows,
+        sizes=sizes,
+    )
+
+
+def glm5_head_decode(
+    part: Glm5Part,
+    state: Glm5LaunchState,
+    norm: torch.Tensor,
+    head: torch.Tensor,
+    a: torch.Tensor,
+    normed: torch.Tensor,
+    tokens: torch.Tensor,
+) -> None:
+    """Run the head launch (every rank of the TP group runs it at once).
+
+    Args:
+        part: From :func:`prepare_glm5_head`.
+        state: The head launches' state.
+        norm: The final norm's BF16 weight ``[H]``.
+        head: BF16 ``[vocab_rows, H]``: this rank's LM head shard.
+        a: BF16 ``[rows, H]``: the last layer's complete rows, before the
+            final norm.
+        normed: BF16 ``[rows, H]``, written: the normed rows. It must not be
+            ``a``.
+        tokens: int64 ``[rows]``, written: each row's token with the largest
+            BF16 logit over the whole vocabulary, the lowest among equal ones,
+            and -1 for a row without a logit that is a number.
+    """
+    _check_launch(part, "head", state, a.shape[0])
+    part.decode(
+        weights=part.weights,
+        state=state,
+        norm=norm,
+        head=head,
+        a=a,
+        normed=normed,
+        tokens=tokens,
+    )
+
+
+def glm5_head_compile(
+    part: Glm5Part,
+    state: Glm5LaunchState,
+    norm: torch.Tensor,
+    head: torch.Tensor,
+    a: torch.Tensor,
+    normed: torch.Tensor,
+    tokens: torch.Tensor,
+) -> None:
+    """Compile the launch that :func:`glm5_head_decode` runs for the same
+    arguments without running it. A launch waits for the other ranks, so every
+    rank compiles, and then the ranks synchronize, before the first launch."""
+    _check_launch(part, "head", state, a.shape[0])
+    part.compile(
+        weights=part.weights,
+        state=state,
+        norm=norm,
+        head=head,
+        a=a,
+        normed=normed,
+        tokens=tokens,
+    )
 
 
 # Register the backends (side-effect imports).

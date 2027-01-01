@@ -28,6 +28,7 @@ import sys
 from functools import partial
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -92,6 +93,7 @@ def _check_on_cuda():
         states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
         buffers = InputBuffers(rows, rows * width, pool, "cuda")
         walk = DFlash2.__new__(DFlash2)
+        walk.model = SimpleNamespace(monokernel_state=None)
         walk.runtime_states = RuntimeStates(pool, vocab, vocab, width, "cuda")
         walk.input_buffers = buffers
         walk.spec_num_tokens = width

@@ -260,6 +260,7 @@ DRAFT_LM_HEAD_QUANTIZATION_ARCHITECTURES = (
 DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
     "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
+    "GlmMoeDsaForCausalLMNextN": ("GlmMoeDsaForCausalLM",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
     # draft's architecture to it).
     "Qwen4ExpForCausalLMNextN": (
@@ -1373,6 +1374,11 @@ class ServerArgs:
             ):
                 raise ValueError("adaptive verification requires real acceptance")
         if self.enable_adaptive_verify and self.speculative_algorithm == "DFLASH":
+            if self.numerics in BITWISE_ENVELOPES:
+                raise ValueError(
+                    f"adaptive DFlash is incompatible with --numerics {self.numerics} "
+                    "because the verify width can change the sampled trajectory"
+                )
             if self.linear_attn_history_capacity is not None:
                 raise ValueError(
                     "adaptive DFlash does not support --linear-attn-history-capacity"

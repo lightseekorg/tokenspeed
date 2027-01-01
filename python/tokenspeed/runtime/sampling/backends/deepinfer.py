@@ -152,6 +152,11 @@ class DeepInferSamplingBackend(FullSamplingBackendBase):
             self._temperature_pool, self._top_k_pool, self._top_p_pool, self._seed_pool
         )
 
+    def create_dflash_verify(self, drafter):
+        if drafter.device.type == "npu":
+            return drafter._create_ascend_adaptive_verify()
+        return super().create_dflash_verify(drafter)
+
     def packed_verify_kinds(self) -> frozenset[str]:
         return frozenset(("dense",))
 

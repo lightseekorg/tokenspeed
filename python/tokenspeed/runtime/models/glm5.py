@@ -142,6 +142,7 @@ from tokenspeed.runtime.models.glm5_monokernel import (
     Glm5Monokernel,
     Glm5MonokernelLayer,
     launched_attention_layers,
+    launched_ffn_layers,
     launched_front_layers,
 )
 from tokenspeed.runtime.utils import add_prefix, set_weight_attrs
@@ -3498,7 +3499,7 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
 
     def post_quant_warmup(self) -> None:
         """Pack the decode launches (``--decode-monokernel``) once the loaded
-        state is final."""
+        state is final: the routed launch then holds the shared expert."""
         if not self.config.decode_monokernel:
             return
         if self.monokernel is None:
@@ -3507,11 +3508,16 @@ class GlmMoeDsaForCausalLM(DeepseekV3ForCausalLM):
 
     def build_monokernel(self) -> Glm5Monokernel:
         """The decode launches of this model's layers."""
+        layers = dict(enumerate(self.model.layers))
         return Glm5Monokernel(
+            "GLM-5.3",
             self.config,
-            dict(enumerate(self.model.layers)),
+            layers,
             attention_layers=launched_attention_layers(self.config),
             front_layers=launched_front_layers(self.config),
+            ffn_layers=launched_ffn_layers(layers),
+            head=None,
+            required=True,
             mapping=self.mapping,
             tokens_per_request=self.config.decode_tokens_per_request,
         )

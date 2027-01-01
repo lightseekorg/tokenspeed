@@ -89,9 +89,14 @@ std::unique_ptr<Loader> MakeLoader(const IndexedLoadPlan& plan, int device, int 
       .mooncake_reader = MakeMooncakeReader(std::move(mooncake_reader), staging_buffer_size),
   };
   if (adopted_window != nullptr) {
-    config.adopted_window = std::exchange(*adopted_window, futuretensor::TransferWindow{});
+    config.adopted_window = *adopted_window;
   }
-  return Unwrap(Core([&] { return Loader::Create(std::move(config)); }));
+  std::unique_ptr<Loader> loader = Unwrap(Core([&] { return Loader::Create(std::move(config)); }));
+  // Only a loader that opened owns the window; a failed open leaves it with the caller.
+  if (adopted_window != nullptr) {
+    *adopted_window = futuretensor::TransferWindow{};
+  }
+  return loader;
 }
 
 ReadyEntry WaitForEntry(Loader& loader) {

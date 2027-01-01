@@ -691,6 +691,7 @@ def sigmoid_mul(
     return x
 
 
+@cached_launch
 @triton.jit
 def _silu_and_mul_kernel(
     x_ptr,

@@ -461,13 +461,15 @@ def prepare_extend(
     *,
     final: bool,
     ids: torch.Tensor | None = None,
+    **metadata,
 ) -> None:
     """Lay out an extend of ``lengths`` new tokens after ``prefixes`` in the
     input buffers and prepare the draft metadata, as the forward's input fill
     and metadata prep (``prepare_draft_extend_metadata``) do.
 
     ``ids`` are the shifted prompt ids (random when omitted); a final chunk's
-    last shifted id becomes the round's sampled token.
+    last shifted id becomes the round's sampled token. ``metadata``: what a
+    served backend's metadata needs beyond the toy's.
     """
     ib = drafter.input_buffers
     device = ib.seq_lens_buf.device
@@ -501,6 +503,7 @@ def prepare_extend(
         forward_mode=ForwardMode.EXTEND,
         extend_seq_lens=ib.extend_seq_lens_buf[:bs],
         extend_prefix_lens=ib.extend_prefix_lens_buf[:bs],
+        **metadata,
     )
 
 

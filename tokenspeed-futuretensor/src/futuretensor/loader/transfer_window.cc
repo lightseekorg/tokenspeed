@@ -74,7 +74,8 @@ Result<> Loader::DestroyDeviceBuffer() {
     if (outcome_.PipelineFailed()) {
       co_return OkStatus();
     }
-    if (config_.keep_window) {
+    // An open cancelled before transfers gives an adopted window back, so no rank deregisters it alone.
+    if (config_.keep_window || (config_.adopted_window && !transfers_started_)) {
       kept_window_ = TransferWindow{.buffer = device_buffer_,
                                     .size = config_.device_buffer_size,
                                     .window = transfer_window_,
