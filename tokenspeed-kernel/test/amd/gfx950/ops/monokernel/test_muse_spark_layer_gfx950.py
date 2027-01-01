@@ -751,9 +751,7 @@ def _front_worker(
         )
         # A front shares the layers' scratch, in the same places.
         for own_qkvg in (True, False):
-            other = front.front_plan(
-                full=full, rows=rows, chain=rows, own_qkvg=own_qkvg
-            )
+            other = front.front_plan(full=full, rows=rows, own_qkvg=own_qkvg)
             assert other.scratch_pairs == plan.scratch_pairs
             assert _layout(other) == _layout(plan)
         scratch = ctx.zeros((plan.scratch_pairs,), dtype=torch.int64)
@@ -851,7 +849,6 @@ def _front_worker(
                 proj_in=proj_in,
                 full=full,
                 rows=rows,
-                chain=rows,
                 rank=rank,
                 own_qkvg=proj_in is None,
                 compile_only=compile_only,

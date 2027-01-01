@@ -83,6 +83,9 @@ if _muse_spark_layer is not None:
     # two requests' (up to 16), a compile-time row count.
     _MUSE_TRAITS = {"rows": frozenset(range(1, _muse_spark_layer.MAX_ROWS + 1))}
 
+    # A front launch serves one request's rows.
+    _MUSE_FRONT_TRAITS = {"rows": frozenset(range(1, _muse_spark_front.MAX_ROWS + 1))}
+
     @register_kernel(
         "monokernel",
         "muse_spark_front_prepare",
@@ -91,7 +94,7 @@ if _muse_spark_layer is not None:
         capability=_MUSE_GFX950,
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
-        traits=_MUSE_TRAITS,
+        traits=_MUSE_FRONT_TRAITS,
     )
     def gluon_muse_spark_front_prepare_gfx950(
         *, tensors: dict[str, Any], max_rows: int
@@ -101,7 +104,6 @@ if _muse_spark_layer is not None:
             _muse_spark_front.front_plan(
                 full=weights.full,
                 rows=rows,
-                chain=rows,
                 own_qkvg=True,
             ).scratch_pairs
             for rows in range(1, max_rows + 1)
@@ -116,7 +118,7 @@ if _muse_spark_layer is not None:
         capability=_MUSE_GFX950,
         signatures=format_signatures("h", "dense", {torch.bfloat16}),
         priority=Priority.SPECIALIZED,
-        traits=_MUSE_TRAITS,
+        traits=_MUSE_FRONT_TRAITS,
     )
     def gluon_muse_spark_front_gfx950(
         *,
@@ -137,7 +139,6 @@ if _muse_spark_layer is not None:
         step: torch.Tensor,
         peer_bases: torch.Tensor,
         layer_index: int,
-        chain: int,
         proj_in: torch.Tensor | None,
         stuck_rec: torch.Tensor | None,
         compile_only: bool,
@@ -176,7 +177,6 @@ if _muse_spark_layer is not None:
             proj_in=proj_in,
             full=weights.full,
             rows=h.shape[0],
-            chain=chain,
             rank=weights.rank,
             own_qkvg=proj_in is None,
             stuck_rec=stuck_rec,

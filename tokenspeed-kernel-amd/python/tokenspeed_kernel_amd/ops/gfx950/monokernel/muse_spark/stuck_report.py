@@ -121,7 +121,6 @@ def plans_of(
                 plan = front_plan(
                     full=kind["full"],
                     rows=rows,
-                    chain=chain,
                     own_qkvg=served["own_qkvg"],
                 )
             else:

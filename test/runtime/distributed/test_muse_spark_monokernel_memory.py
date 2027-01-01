@@ -165,7 +165,7 @@ def _pack(layers: list[_Layer], rank: int, device: torch.device, shared: dict) -
         prepare_muse_spark_layer,
     )
 
-    from tokenspeed.runtime.models.muse_spark_monokernel import MAX_ROWS
+    from tokenspeed.runtime.models.muse_spark_monokernel import CHAIN_ROWS, MAX_ROWS
 
     shard = layer_rank_weights(rank, PAGE)
 
@@ -200,7 +200,7 @@ def _pack(layers: list[_Layer], rank: int, device: torch.device, shared: dict) -
         full = index % 2 == 0
         if index in (0, len(layers) - 1):
             layer.front = prepare_muse_spark_front(
-                tensors=dict(front, full=full), max_rows=MAX_ROWS
+                tensors=dict(front, full=full), max_rows=CHAIN_ROWS
             )
             assert layer.front is not None
         else:

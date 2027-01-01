@@ -116,7 +116,8 @@ def prepare_muse_spark_front(
     *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
 ) -> FusedDecodeLayer | None:
     """Pack one TP8 rank's Muse Spark boundary layer (L0 / L61) for its fused
-    front launch."""
+    front launch, which serves one request of up to ``max_rows`` (at most 8)
+    rows."""
     return _prepare("muse_spark_front", max_rows, solution, tensors=tensors)
 
 
@@ -139,13 +140,12 @@ def muse_spark_front_decode(
     step: torch.Tensor,
     peer_bases: torch.Tensor,
     layer_index: int,
-    chain: int,
     proj_in: torch.Tensor | None,
     stuck_rec: torch.Tensor | None,
     compile_only: bool,
 ) -> None:
     """Run one TP8 rank's front launch of a Muse Spark boundary layer: all of
-    the layer before its experts.
+    the layer before its experts, for the ``rows`` rows of one request.
 
     Args:
         layer: The packed layer (:func:`prepare_muse_spark_front`).
@@ -181,7 +181,6 @@ def muse_spark_front_decode(
         step=step,
         peer_bases=peer_bases,
         layer_index=layer_index,
-        chain=chain,
         proj_in=proj_in,
         stuck_rec=stuck_rec,
         compile_only=compile_only,

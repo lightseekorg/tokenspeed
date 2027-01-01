@@ -56,12 +56,13 @@ regular layer after it. The regular boundary's third value, the next
 attention input's per-row FP8 copy, is always None at a launch's rows: the
 dense FP8 projections (``--dense-fp8-small-m``) start past ``MAX_ROWS``
 (startup refuses a window that does not), and a launch refuses an FP8 copy
-rather than drop it. Layers 0 and 61 keep the regular code: a forward mixes
-them with the launches, which the design doc allows for a model's
-boundary layers. They are the first and last layers (they hand over to the
-embedding and the LM head) and this checkpoint's layers with BF16 routed
-experts. Fusing them changes their summation order, a numerics change that
-needs accuracy evidence first, and a fused build gave no clear served gain.
+rather than drop it. Layers 0 and 61 have no whole launch: a forward mixes
+their regular code with the launches, which the design doc allows for a
+model's boundary layers. They are the first and last layers (they hand over to
+the embedding and the LM head) and this checkpoint's layers with BF16 routed
+experts. In a step of one request their part before the experts is one launch
+(:meth:`MuseSparkMonokernelLayer.decode_front`), and the regular expert
+kernels run after it.
 """
 
 from __future__ import annotations
@@ -228,12 +229,9 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     """Pack decoder layer ``index`` of ``model`` for the monokernel, or say
     why not (a list of reasons)."""
     layers = model.layers
-    # TODO(bangtianliu): layers 0 and 61 (the first and last; they hand over
-    # to the embedding and the LM head, and are this checkpoint's layers with
-    # BF16 routed experts) keep the regular path for now. Fusing them changes
-    # their summation order, a numerics change that needs accuracy evidence
-    # first, and a fused build gave no clear served gain. Revisit with
-    # accuracy evidence.
+    # The first and last layer have no whole launch, only one up to their
+    # experts (prepare_front): they hand over to the embedding and the LM
+    # head, and are this checkpoint's layers with BF16 routed experts.
     if index == 0 or index == len(layers) - 1:
         return [BOUNDARY_LAYER]
     layer = layers[index]
@@ -309,7 +307,7 @@ def prepare_front(model: torch.nn.Module, index: int) -> FusedDecodeLayer | None
             "pool": pool,
             "pre_exp_gain": pre_exp_gain,
         },
-        max_rows=MAX_ROWS,
+        max_rows=CHAIN_ROWS,
     )
 
 
@@ -835,7 +833,6 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
                 "drop"
             )
         index, front = self.layer_id, self.front
-        chain = rows // ctx.bs
         if attention_input is None:
             norm = self.input_layernorm
             attention_input = norm(hidden_states, norm.weight.dtype)
@@ -854,18 +851,17 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             topk_ids_out=route_ids,
             topk_weights_out=route_weights,
             h_mid_out=residual,
-            **self._attention_operands(rows, chain, ctx),
+            **self._attention_operands(rows, rows, ctx),
             scratch=state.scratch,
             step=state.step[:1],
             peer_bases=state.bases,
             layer_index=state.launch_number(index, ctx.bs),
-            chain=chain,
             proj_in=proj_in,
             stuck_rec=state.stuck.tensor,
         )
-        if state.compiled.first(index, rows, chain, False, False):
+        if state.compiled.first(index, rows, rows, False, False):
             muse_spark_front_decode(front, compile_only=True, **operands)
-            state.meet_after_compile(rows, chain)
+            state.meet_after_compile(rows, rows)
         state.launched = True
         muse_spark_front_decode(front, compile_only=False, **operands)
         return residual, (expert_input, route_weights, route_ids)

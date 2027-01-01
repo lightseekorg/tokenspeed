@@ -20,7 +20,7 @@
 
 """Fused front monokernel for Muse Spark BF16 boundary layers (L0 and L61).
 
-Runs everything before the external BF16 expert kernels (``stage1 | stage2``)
+Serves one request of 1 to 8 rows. Runs everything before the external BF16 expert kernels (``stage1 | stage2``)
 in one persistent launch: ``code`` -> [``qkvg`` (L0)] -> ``gate`` + ``head`` +
 ``attn`` -> ``merge`` -> ``oproj`` -> ``tail1`` + ``tail2`` -> ``router`` +
 ``topk`` || ``pool`` -> ``xnorm``.
@@ -49,7 +49,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel import (
     trace,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
-    attention,
     attn_tail,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import layer as layer_mod
@@ -58,7 +57,6 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
     moe_pool,
     moe_route,
     moe_tail,
-    qkvg,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     HIDDEN,
@@ -70,17 +68,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.layer import (
     CODE_TASKS,
     GRID,
-    HANDED_ON_HEAD_BASE,
-    MAX_ROWS,
-    PAIRED_HEAD_BASE,
     WAVES,
     WINDOW,
     _bases,
-    _gate_halves,
-    _head,
-    _head_after_attn,
-    _merge_heads,
-    _paired_splits,
     attn_splits,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
@@ -88,7 +78,14 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import (
     Stage,
 )
 
-XNORM_BASE = 192  # off pool's CTAs (64..127) and topk's CTAs (0..15)
+# One request's rows: serving keeps the regular code of these layers for more.
+MAX_ROWS = 8
+
+# The xnorm tasks (up to 32, CTAs 192 .. 223). Past one row at most a router
+# task runs there after the attention, and no pool task: behind one, an xnorm
+# poll would also wait for its cg puts to land. One row's 4 tasks follow pool
+# tasks.
+XNORM_BASE = 192
 
 
 @gluon.jit
@@ -102,7 +99,7 @@ def xnorm_stage(mb, task, pre_gain, pooled_out, h_mid_out, STAGE: gl.constexpr):
     G: gl.constexpr = moe_experts.xq_rows(R)
     KSPLIT: gl.constexpr = moe_experts.KSPLIT
     K_SLICE: gl.constexpr = moe_experts.K_SLICE
-    H_SLICE: gl.constexpr = HIDDEN // KSPLIT  # 512 FP32 cols per ks
+    H_SLICE: gl.constexpr = HIDDEN // KSPLIT  # 2048 FP32 columns per ks
     ks = task % KSPLIT
     grp = task // KSPLIT
     nw: gl.constexpr = gl.num_warps()
@@ -154,59 +151,21 @@ def xnorm_stage(mb, task, pre_gain, pooled_out, h_mid_out, STAGE: gl.constexpr):
 
 
 @lru_cache(maxsize=64)
-def front_plan(
-    *,
-    full: bool,
-    rows: int,
-    chain: int,
-    own_qkvg: bool,
-) -> Plan:
-    """Build the persistent plan for a boundary layer's fused front launch."""
+def front_plan(*, full: bool, rows: int, own_qkvg: bool) -> Plan:
+    """The plan of a boundary layer's front launch: one request of ``rows``
+    rows. ``full`` and ``own_qkvg`` are :func:`layer.layer_plan`'s."""
     if not 1 <= rows <= MAX_ROWS:
-        raise ValueError(f"rows must be in 1..{MAX_ROWS}, got {rows}")
-    if rows % chain != 0:
-        raise ValueError(f"chain {chain} must divide rows {rows}")
-
-    splits = attn_splits(full)
-    paired = _paired_splits(full, rows, chain)
-    wide_only = full and not paired
-    gate_halves = _gate_halves(full, rows, chain)
-    head_last = (not own_qkvg) and (not full) and rows > 8 and gate_halves == 1
-
-    front_bases = _bases(rows, False, "head", "attn", "merge", wide_only=wide_only)
-    if head_last:
-        front_bases = {**front_bases, "head": HANDED_ON_HEAD_BASE}
-    elif paired:
-        tasks = rows // chain * int(attention.KV_HEADS) * splits // 2
-        front_bases = {**front_bases, "head": PAIRED_HEAD_BASE, "attn": GRID - tasks}
-    elif not full and rows == chain and 2 < rows <= 8:
-        front_bases = {
-            **front_bases,
-            "head": front_bases["attn"] + int(attention.KV_HEADS) * splits,
-        }
-
-    head, *attn, merge = attention.stages(
-        front_bases,
-        splits,
-        rows,
-        chain,
-        own_qkvg,
-        _merge_heads(rows),
-        zs=not full and attention.zs_handoff(rows, chain),
-        paired=paired,
-    )
-
+        raise ValueError(
+            f"a front launch serves one request of 1 to {MAX_ROWS} rows, got {rows}"
+        )
     rp = triton.next_power_of_2(rows)
     xnorm_tasks = int(moe_experts.KSPLIT) * (rp // moe_experts.xq_rows(rows))
 
     stages = (
         (Stage("code", CODE_TASKS, 0),)
-        + qkvg.stages(
-            _bases(rows, False, "qkvg", "gate", wide_only=wide_only),
-            own_qkvg,
-            gate_halves,
+        + layer_mod.attention_stages(
+            full=full, rows=rows, chain=rows, own_qkvg=own_qkvg, next_qkvg=False
         )
-        + ((*attn, head, merge) if head_last else (head, *attn, merge))
         + tuple(
             (
                 Stage(
@@ -220,7 +179,7 @@ def front_plan(
                 else st
             )
             for st in attn_tail.stages(
-                _bases(rows, False, "oproj", "tail", wide_only=wide_only), rows
+                _bases(rows, False, "oproj", "tail", wide_only=False), rows
             )
         )
         + tuple(
@@ -230,10 +189,10 @@ def front_plan(
                 else st
             )
             for st in moe_route.stages(
-                _bases(rows, False, "router", "topk", wide_only=wide_only), rows
+                _bases(rows, False, "router", "topk", wide_only=False), rows
             )
         )
-        + moe_pool.stages(_bases(rows, False, "pool", wide_only=wide_only), rows)
+        + moe_pool.stages(_bases(rows, False, "pool", wide_only=False), rows)
         + (
             Stage(
                 "xnorm",
@@ -252,7 +211,7 @@ def front_plan(
         stages=stages,
         regions=layer_mod._regions(rows, False),
         rows=rows,
-        chain=chain,
+        chain=rows,
         world=int(WORLD),
         peers=(
             layer_mod.PEERS
@@ -263,7 +222,6 @@ def front_plan(
         flags=layer_mod.FLAGS,
         fixed=layer_mod.FIXED,
         fixed_base=layer_mod.FIXED_BASE,
-        flag_poll_loop=rows > 8,
         words=layer_mod.WORDS,
     )
 
@@ -325,107 +283,10 @@ def gluon_muse_spark_front_gfx950(
             "code",
         )
 
-    (
-        w_qkvg,
-        a_in,
-        seq_len,
-        slot,
-        page_table,
-        k_cache,
-        v_cache,
-        cos_sin,
-        w_o,
-        h_in,
-        alpha1,
-        beta1,
-        pre_gain,
-    ) = attn_ops
-
-    OWN: gl.constexpr = schedule.has_stage(PLAN, "qkvg")
-    if OWN:
-        task, active = schedule.stage_task(PLAN, "qkvg")
-        if active:
-            qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN, "qkvg")
-
-    pair = attention.paired_lengths(PLAN, seq_len, SPLITS)
-    length = gl.load(seq_len)
-    HEAD_FIRST: gl.constexpr = (not OWN) and qkvg.gate_halves(PLAN) == 2
-    HEAD_LAST: gl.constexpr = _head_after_attn(PLAN)
-    if HEAD_FIRST:
-        task, active = schedule.stage_task(PLAN, "head")
-        if active:
-            _head(
-                mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
-            )
-    task, active = schedule.stage_task(PLAN, "gate")
-    if active:
-        qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN, "gate")
-    if not (HEAD_FIRST or HEAD_LAST):
-        task, active = schedule.stage_task(PLAN, "head")
-        if active:
-            _head(
-                mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
-            )
-
-    if attention.has_paired_splits(PLAN, SPLITS):
-        FP8: gl.constexpr = attention.is_fp8(k_cache.dtype.element_ty)
-        task, half, active = attention.attn_task(PLAN, length, FP8)
-        if active:
-            attention.attn_stage(
-                mb,
-                task,
-                half,
-                seq_len,
-                pair,
-                page_table,
-                table_stride,
-                k_cache,
-                v_cache,
-                cos_sin,
-                proj_in,
-                ROPE,
-                OWN,
-                SPLITS,
-                WIN,
-                "attn",
-            )
-    else:
-        G: gl.constexpr = schedule.grid(PLAN)
-        attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
-        for i in range(attn_rounds):
-            attention.attn_stage(
-                mb,
-                attn_task + i * G,
-                0,
-                seq_len,
-                pair,
-                page_table,
-                table_stride,
-                k_cache,
-                v_cache,
-                cos_sin,
-                proj_in,
-                ROPE,
-                OWN,
-                SPLITS,
-                WIN,
-                "attn",
-            )
-
-    if HEAD_LAST:
-        task, active = schedule.stage_task(PLAN, "head")
-        if active:
-            _head(
-                mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN
-            )
-
-    task, active = schedule.stage_task(PLAN, "merge")
-    if active:
-        attention.merge_stage(mb, task, SPLITS, "merge")
-
-    task, active = schedule.stage_task(PLAN, "oproj")
-    if active:
-        attn_tail.oproj_stage(mb, task, w_o, RANK, "oproj")
+    layer_mod.run_attention(
+        mb, attn_ops, table_stride, proj_in, RANK, SPLITS, WIN, ROPE
+    )
+    h_in, alpha1, beta1, pre_gain = attn_ops[9:]
 
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
@@ -438,7 +299,7 @@ def gluon_muse_spark_front_gfx950(
             pre_gain,
             None,
             RANK,
-            h_mid_out=h_mid_out,
+            FRONT=True,
         )
 
     task, active = schedule.stage_task(PLAN, "router")
@@ -488,7 +349,6 @@ def launch_gluon_muse_spark_front_gfx950(
     proj_in: torch.Tensor | None,
     full: bool,
     rows: int,
-    chain: int,
     rank: int,
     own_qkvg: bool,
     trace_buf: torch.Tensor | None = None,
@@ -496,7 +356,7 @@ def launch_gluon_muse_spark_front_gfx950(
     compile_only: bool = False,
 ):
     """Launch ``gluon_muse_spark_front_gfx950``."""
-    plan = front_plan(full=full, rows=rows, chain=chain, own_qkvg=own_qkvg)
+    plan = front_plan(full=full, rows=rows, own_qkvg=own_qkvg)
     proj_arg = scratch.view(torch.int32) if proj_in is None else proj_in
 
     def _kargs(code: tuple[int, int]) -> tuple:

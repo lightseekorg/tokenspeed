@@ -82,10 +82,10 @@ def test_the_report_rebuilds_the_fronts_and_the_layers_beside_them():
             check_parity=False,
         )
 
-    assert plan_of(0) == [front.front_plan(full=False, rows=8, chain=8, own_qkvg=True)]
+    assert plan_of(0) == [front.front_plan(full=False, rows=8, own_qkvg=True)]
     assert plan_of(1) == [layer_plan(True, True, True)]
     assert plan_of(60) == [layer_plan(False, False, True)]
-    assert plan_of(61) == [front.front_plan(full=True, rows=8, chain=8, own_qkvg=False)]
+    assert plan_of(61) == [front.front_plan(full=True, rows=8, own_qkvg=False)]
 
 
 def test_the_report_counts_a_two_request_steps_launches_from_layer_1():
