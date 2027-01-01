@@ -22,16 +22,19 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.residual import column_block_add_
 from tokenspeed_kernel.ops.residual._triton.column_block_add import (
     _column_block_add_kernel,
 )
-from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.platform import PlatformInfo, current_platform
+from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from tokenspeed_kernel.signature import dense_format_signature
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, recorded_triton_launches
 
 platform = current_platform()
 
@@ -42,11 +45,14 @@ pytestmark = pytest.mark.skipif(
 
 HIDDEN = 7168
 WIDTH = 896
+KERNEL = "_column_block_add_kernel"
 
 
-def _wide(rows: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
+def _wide(
+    rows: int, dtype: torch.dtype, seed: int, width: int = HIDDEN
+) -> torch.Tensor:
     g = torch.Generator(device="cuda").manual_seed(seed)
-    return torch.randn((rows, HIDDEN), device="cuda", generator=g).to(dtype)
+    return torch.randn((rows, width), device="cuda", generator=g).to(dtype)
 
 
 def _sources(rows: int, dtype: torch.dtype, start: int) -> dict[str, torch.Tensor]:
@@ -56,18 +62,39 @@ def _sources(rows: int, dtype: torch.dtype, start: int) -> dict[str, torch.Tenso
     return {"contiguous": contiguous, "column block": block}
 
 
+def _launched(launches: list[str]) -> bool:
+    return any(KERNEL in name for name in launches)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("rows", [1, 17, 256, 8192])
 @pytest.mark.parametrize("start", [0, 3 * WIDTH, HIDDEN - WIDTH])
 def test_matches_torch_bit_for_bit(dtype, rows, start):
     for name, source in _sources(rows, dtype, start).items():
-        wide = _wide(rows, dtype, 1)
+        # Rows past the target's stay untouched too, so a missing row mask shows.
+        wide = _wide(rows + 5, dtype, 1)
         expected = wide.clone()
-        expected[:, start : start + WIDTH] += source
-        returned = column_block_add_(wide[:, start : start + WIDTH], source)
-        # The other column blocks stay untouched, and every element has torch's bits.
+        expected[:rows, start : start + WIDTH] += source
+        with recorded_triton_launches() as launches:
+            returned = column_block_add_(wide[:rows, start : start + WIDTH], source)
+        assert _launched(launches), name
         assert torch.equal(wide, expected), name
         assert returned.data_ptr() == wide[:, start:].data_ptr()
+
+
+@pytest.mark.parametrize("width", [1, 100, 448, 1000])
+@pytest.mark.parametrize("start", [0, 7, 901])
+def test_partial_tiles_and_unaligned_blocks_match_torch(width, start):
+    """Widths off the 128-column tile and unaligned blocks touch only the block's own elements."""
+    rows = 37
+    wide = _wide(rows + 3, torch.bfloat16, 4, width=start + width + 9)
+    source = _wide(rows, torch.bfloat16, 5, width=width + 3)[:, 3:]
+    expected = wide.clone()
+    expected[:rows, start : start + width] += source
+    with recorded_triton_launches() as launches:
+        column_block_add_(wide[:rows, start : start + width], source)
+    assert _launched(launches)
+    assert torch.equal(wide, expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -88,8 +115,42 @@ def test_selects_the_triton_kernel_and_both_solutions_agree(dtype):
     assert torch.equal(by_triton, by_torch)
 
 
+def test_npus_select_the_torch_solution(h100_platform: PlatformInfo):
+    registry = KernelRegistry.get()
+    ascend = dataclasses.replace(h100_platform, vendor="ascend", device_name="Ascend")
+
+    def names(on: PlatformInfo) -> set[str]:
+        return {
+            spec.name
+            for spec in registry.get_for_operator(
+                "residual", "column_block_add", platform=on
+            )
+        }
+
+    assert names(ascend) == {"torch_column_block_add"}
+    assert "triton_column_block_add" in names(h100_platform)
+
+
+def test_cpu_tensors_add_without_a_kernel_unless_one_is_requested():
+    wide = torch.randn((9, HIDDEN)).to(torch.bfloat16)
+    source = torch.randn((9, WIDTH)).to(torch.bfloat16)
+    expected = wide.clone()
+    expected[:, WIDTH : 2 * WIDTH] += source
+    with recorded_triton_launches() as launches:
+        column_block_add_(wide[:, WIDTH : 2 * WIDTH], source)
+    assert not _launched(launches)
+    assert torch.equal(wide, expected)
+    # An explicit kernel request goes through selection rather than being dropped.
+    with pytest.raises(NoKernelFoundError):
+        column_block_add_(wide[:, :WIDTH], source, override="no_such_kernel")
+    column_block_add_(wide[:, :WIDTH], source, solution="torch")
+    expected[:, :WIDTH] += source
+    assert torch.equal(wide, expected)
+
+
 def test_no_triton_recompile_across_row_counts_and_blocks():
     """Row counts vary per batch and must not recompile; neither do the 16-aligned blocks and strides of serving."""
+    _column_block_add_kernel.device_caches.clear()
     max_rows = 4099
     wide = _wide(max_rows, torch.bfloat16, 1)
     sources = _sources(max_rows, torch.bfloat16, 2 * WIDTH)
@@ -105,21 +166,57 @@ def test_no_triton_recompile_across_row_counts_and_blocks():
         torch.cuda.synchronize()
 
 
+def test_graph_replay_and_source_aliasing_target_match_torch():
+    """The add serves inside CUDA graphs (with PDL where enabled), and source may be target itself."""
+    rows, start = 256, 2 * WIDTH
+    wide = _wide(rows, torch.bfloat16, 1)
+    source = _sources(rows, torch.bfloat16, start)["contiguous"]
+    block = wide[:, start : start + WIDTH]
+    column_block_add_(block, source)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        column_block_add_(block, source)
+    expected = wide.clone()
+    expected[:, start : start + WIDTH] += source
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(wide, expected)
+    expected[:, start : start + WIDTH] += expected[:, start : start + WIDTH].clone()
+    column_block_add_(block, block)
+    assert torch.equal(wide, expected)
+
+
 def test_int64_row_offsets_exceeding_int32():
-    """A row offset past 2**31 elements must not wrap; only the far row is touched."""
-    stride = (2**31 // 128 + 2) * 128
+    """A row index times an int32 row stride past 2**31 elements must not wrap; only the far rows are touched."""
+    stride = 2**30 + 16
+    rows = 3
+    # The stride fits int32 (the serving specialization), so only an int64 row index keeps row 2's offset right.
+    assert stride < 2**31 and (rows - 1) * stride > 2**31
     free_bytes, _ = torch.cuda.mem_get_info()
-    if free_bytes < (stride + WIDTH) * 2 + (512 << 20):
+    if free_bytes < ((rows - 1) * stride + WIDTH) * 2 + (512 << 20):
         pytest.skip("insufficient GPU memory for a >2**31-element backing buffer")
-    buf = torch.zeros(stride + WIDTH, dtype=torch.bfloat16, device="cuda")
-    target = buf.as_strided((2, WIDTH), (stride, 1))
+    buf = torch.empty((rows - 1) * stride + WIDTH, dtype=torch.bfloat16, device="cuda")
+    target = buf.as_strided((rows, WIDTH), (stride, 1))
     g = torch.Generator(device="cuda").manual_seed(5)
-    target.copy_(torch.randn((2, WIDTH), device="cuda", generator=g).to(torch.bfloat16))
-    source = torch.randn((2, WIDTH), device="cuda", generator=g).to(torch.bfloat16)
-    assert (target.shape[0] - 1) * target.stride(0) > 2**31
+    target.copy_(
+        torch.randn((rows, WIDTH), device="cuda", generator=g).to(torch.bfloat16)
+    )
+    source = torch.randn((rows, WIDTH), device="cuda", generator=g).to(torch.bfloat16)
     expected = target.clone() + source
     column_block_add_(target, source)
     assert torch.equal(target, expected)
+
+
+def test_zero_width_and_zero_rows_launch_nothing():
+    wide = _wide(8, torch.bfloat16, 1)
+    expected = wide.clone()
+    with recorded_triton_launches() as launches:
+        empty_width = column_block_add_(wide[:, 5:5], wide[:, 9:9])
+        no_rows = column_block_add_(wide[:0, :WIDTH], wide[:0, WIDTH : 2 * WIDTH])
+    assert not _launched(launches)
+    assert empty_width.shape == (8, 0) and no_rows.shape == (0, WIDTH)
+    assert torch.equal(wide, expected)
 
 
 def test_rejects_mismatched_inputs():

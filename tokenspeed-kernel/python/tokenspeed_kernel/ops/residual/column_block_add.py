@@ -45,11 +45,13 @@ def column_block_add_(
 
     Args:
         target: ``[rows, width]`` tensor with unit column stride and any row
-            stride, such as a column block of a wider tensor. Updated in place.
-            Tensors off the GPU take ``target += source`` without kernel
-            selection.
+            stride, such as a column block of a wider tensor, whose elements do
+            not overlap each other. Updated in place. Tensors off the GPU take
+            ``target += source`` without kernel selection unless the call
+            passes ``override`` or ``solution``.
         source: ``[rows, width]`` tensor of ``target``'s dtype and device with
-            unit column stride and any row stride.
+            unit column stride and any row stride. It may be ``target`` itself
+            but must not otherwise overlap it.
         override: Optional exact registered kernel name.
         solution: Optional registered solution name.
 
@@ -72,9 +74,10 @@ def column_block_add_(
             f"{source.device} and {target.dtype} on {target.device}"
         )
     rows, width = target.shape
-    if rows == 0:
+    if rows == 0 or width == 0:
         return target
-    if target.device.type not in ("cuda", "npu"):
+    requested = override is not None or solution is not None
+    if target.device.type not in ("cuda", "npu") and not requested:
         target += source
         return target
     traits = {"num_tokens": rows, "hidden_size": width}

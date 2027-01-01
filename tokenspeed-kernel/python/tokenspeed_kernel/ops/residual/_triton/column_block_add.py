@@ -24,14 +24,18 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
-from tokenspeed_kernel.platform import current_platform, pdl_enabled
+from tokenspeed_kernel.platform import (
+    CapabilityRequirement,
+    current_platform,
+    pdl_enabled,
+)
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 _FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 _SIGNATURES = format_signatures(("target", "source"), "dense", _FLOAT_DTYPES)
 
-# 16 x 128 tiles: one 16-byte vector per thread at BF16.
+# 16 x 128 tiles over 4 warps: 16 elements per thread, in 16-byte vectors.
 _BLOCK_ROWS = 16
 _BLOCK_COLS = 128
 
@@ -69,6 +73,7 @@ def _column_block_add_kernel(
     "column_block_add",
     name="triton_column_block_add",
     solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
     signatures=_SIGNATURES,
     priority=Priority.PERFORMANT,
 )

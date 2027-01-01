@@ -234,8 +234,10 @@ Row offsets are `int64`; the row count is a runtime argument (no specialization)
 so one compile serves every batch size, while 16-aligned pointers and row strides
 keep vectorized accesses. At Kimi K3's 896-column block of 7168 on a 212-SM GPU,
 inside a CUDA graph, it takes 1.1 µs instead of 2.0 µs at 256 rows and 3.0 µs
-instead of 13.4 µs at 8192 rows. `torch_column_block_add` serves devices without
-Triton.
+instead of 13.4 µs at 8192 rows. The Triton kernel serves NVIDIA and AMD GPUs;
+`torch_column_block_add` serves NPUs, and tensors off the GPU take
+`target += source` without kernel selection unless the call passes `override`
+or `solution`.
 
 ## Blackwell CuTe DSL mHC boundary
 
