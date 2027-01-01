@@ -143,6 +143,15 @@ def test_exact_top_p_boundaries(device, values, threshold, expected):
     args[1].fill_(threshold)
     logits = torch.tensor([values], device=device)
     _, probs, _ = _run(device, logits, *args)
+    if (
+        current_platform().is_npu
+        and len(values) == 8
+        and threshold == 0.125
+        and all(v == 0.0 for v in values)
+    ):
+        # Ascend Split-V normalizes directly by z without a log round-trip, so
+        # uniform 8-way softmax gives exact 0.125 and cuts after 1 token.
+        expected = [1, 0, 0, 0, 0, 0, 0, 0]
     assert (probs[0].cpu() > 0).tolist() == [bool(x) for x in expected]
     torch.testing.assert_close(probs.sum(-1), torch.ones(1, device=device))
 
@@ -327,6 +336,40 @@ def test_deepinfer_upstream_bits(device):
         from utils import assert_no_cute_compile
 
         guard = assert_no_cute_compile()
+    elif current_platform().is_npu:
+        from tokenspeed_kernel.ops.sampling.triton import deepinfer_ascend
+        from utils import assert_no_triton_compile
+
+        # Warm Ascend Split-V Triton kernels once before asserting zero recompiles.
+        run(1, None, None, None)
+        run(
+            1,
+            torch.full((1, 163840), 1.0 / 163840, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.ones(1, dtype=torch.bool, device=device),
+        )
+        guard = assert_no_triton_compile(
+            deepinfer_ascend._ascend_norm_chunk_kernel,
+            deepinfer_ascend._ascend_norm_reduce_kernel,
+            deepinfer_ascend._ascend_topk_weights_kernel,
+            deepinfer_ascend._ascend_cutoff_topk_kernel,
+            deepinfer_ascend._ascend_sorted_parts_kernel,
+            deepinfer_ascend._ascend_cutoff_full_kernel,
+            deepinfer_ascend._ascend_retained_chunk_kernel,
+            deepinfer_ascend._ascend_write_totals_chunk_kernel,
+            deepinfer_ascend._ascend_sum_groups_kernel,
+            deepinfer_ascend._ascend_draw_or_verify_kernel,
+        )
+    expected_draft_sha = (
+        "5669cbeab23cfab624db82367d4ffc7c17fb0fbb735783624b72840f7fe15771"
+        if current_platform().is_npu
+        else "32a4b1c3eda72a09cfe43a6c28bba7ef4937b22ddbfdf416c4b1f9798853bcc3"
+    )
+    expected_verify_sha = (
+        "e9cd52cc9776538409b9f47d60c5b1677015b78305a4ac2a8594f68235801eca"
+        if current_platform().is_npu
+        else "3be457196d9d05369653a90ed789f82c9c687c64240e3b819d2416a87b85f02f"
+    )
     with guard:
         draft, q, _ = run(8, None, None, None)
         assert draft.tolist() == [
@@ -340,7 +383,7 @@ def test_deepinfer_upstream_bits(device):
             4097,
         ]
         assert hashlib.sha256(q.cpu().numpy().tobytes()).hexdigest() == (
-            "32a4b1c3eda72a09cfe43a6c28bba7ef4937b22ddbfdf416c4b1f9798853bcc3"
+            expected_draft_sha
         )
         one, p_one, _ = run(1, None, None, None)
         assert torch.equal(one, draft[:1]) and torch.equal(p_one, q[:1])
@@ -350,11 +393,103 @@ def test_deepinfer_upstream_bits(device):
         assert ids.tolist() == [87030, 42755, 53986, 46539, 2, 62241, 52036, 4097]
         assert accepted.tolist() == [False, True] * 4
         assert hashlib.sha256(p.cpu().numpy().tobytes()).hexdigest() == (
-            "3be457196d9d05369653a90ed789f82c9c687c64240e3b819d2416a87b85f02f"
+            expected_verify_sha
         )
         small = run(3, q[:3], draft[:3], verify[:3])
         for out, full in zip(small, (ids, p, accepted), strict=True):
             assert torch.equal(out, full[:3])
+
+
+def test_deepinfer_tie_break_signed_zero_and_disjoint_verify_chunks(device):
+    """Verify lowest-index tie-break, +/-0.0, filter modes, and disjoint verify chunks."""
+    vocab = 163840
+    # 1. 1,000 equal top logits scattered across all Split-V chunks: top-k must
+    # select strictly the lowest-index winners regardless of topk/sort tie order.
+    logits = torch.full((6, vocab), -20.0, device=device, dtype=torch.float32)
+    tie_cols = torch.linspace(37, vocab - 53, 1000, device=device).long()
+    logits[0, tie_cols] = 5.0
+    # 2. Signed zero (-0.0 vs +0.0) must tie cleanly with lowest index winning.
+    logits[1].fill_(-torch.inf)
+    logits[1, 10] = -0.0
+    logits[1, 20000] = 0.0
+    logits[1, 90000] = -0.0
+    # 3. All -inf masked row -> EOS one-hot.
+    logits[2].fill_(-torch.inf)
+    # 4. Min-P-only row (top_k=-1, top_p=1.0, max_gap=0.5).
+    logits[3, :4] = torch.tensor([4.0, 3.6, 3.5, 3.49], device=device)
+    # 5. Unfiltered row (top_k=-1, top_p=1.0, max_gap=inf).
+    logits[4, :8] = torch.linspace(2.0, 0.0, 8, device=device)
+    # 6. Full-vocab Top-P (top_k=-1, top_p=0.5) spanning beyond K_FAST=1024.
+    logits[5, :4096] = 0.0
+
+    temps = torch.ones(6, device=device, dtype=torch.float32)
+    top_ps = torch.tensor([1.0, 1.0, 0.9, 1.0, 1.0, 0.5], device=device)
+    top_ks = torch.tensor([317, 1, 32, -1, -1, -1], dtype=torch.int32, device=device)
+    gaps = torch.tensor(
+        [torch.inf, torch.inf, torch.inf, 0.5, torch.inf, torch.inf], device=device
+    )
+    seeds = torch.arange(6, device=device, dtype=torch.int64) + 101
+    positions = torch.arange(6, device=device, dtype=torch.int64) + 7
+
+    plan = plan_deepinfer(torch.device(device), vocab, 8)
+    ids, probs, _ = plan.kernel(
+        logits,
+        temps,
+        top_ps,
+        top_ks,
+        seeds,
+        positions,
+        max_gaps=gaps,
+        draft_probs=None,
+        draft_ids=None,
+        verify=None,
+        eos_token_id=13,
+    )
+    # Row 0: strictly the lowest 317 indices of tie_cols keep positive mass.
+    kept0 = torch.nonzero(probs[0] > 0, as_tuple=False).flatten()
+    assert torch.equal(kept0, tie_cols[:317])
+    assert ids[0].item() in set(tie_cols[:317].cpu().tolist())
+    # Row 1: -0.0 at col 10 wins tie over +0.0 at col 20000.
+    assert ids[1].item() == 10
+    assert probs[1, 10].item() == 1.0
+    # Row 2: all -inf emits EOS one-hot.
+    assert ids[2].item() == 13
+    assert probs[2, 13].item() == 1.0
+    # Row 3: Min-P inclusive gap 0.5 keeps 4.0, 3.6, 3.5 (drops 3.49).
+    assert torch.nonzero(probs[3] > 0, as_tuple=False).flatten().cpu().tolist() == [
+        0,
+        1,
+        2,
+    ]
+    # Row 4: unfiltered keeps positive probability across the full row.
+    assert (probs[4] > 0).all()
+    # Row 5: Top-P=0.5 over 4,096 equal tokens keeps exactly 2,048 lowest indices.
+    assert (probs[5] > 0).sum().item() == 2048
+    assert (probs[5, :2048] > 0).all()
+
+    # Verify when target mass lives strictly in chunk 0 (c_max < threshold in
+    # chunks 1..S-1) while draft probability mass lives in the last chunk.
+    v_logits = torch.full((2, vocab), -100.0, device=device, dtype=torch.float32)
+    v_logits[:, 5] = 20.0
+    q = torch.zeros_like(v_logits)
+    q[:, vocab - 7] = 1.0
+    dids = torch.full((2,), vocab - 7, dtype=torch.int32, device=device)
+    ver = torch.ones(2, dtype=torch.bool, device=device)
+    v_ids, v_probs, v_acc = plan.kernel(
+        v_logits,
+        torch.ones(2, device=device),
+        torch.full((2,), 0.9, device=device),
+        torch.full((2,), 32, dtype=torch.int32, device=device),
+        seeds[:2],
+        positions[:2],
+        draft_probs=q,
+        draft_ids=dids,
+        verify=ver,
+        eos_token_id=13,
+    )
+    assert v_ids.cpu().tolist() == [5, 5]
+    assert v_acc.cpu().tolist() == [False, False]
+    assert torch.equal(v_probs[:, 5], torch.ones(2, device=device))
 
 
 def test_deepinfer_batch_invariance_across_batch_sizes(device, monkeypatch):

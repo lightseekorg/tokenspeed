@@ -28,10 +28,15 @@ from tokenspeed_kernel.platform import CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
-_GPU_CAPABILITY = CapabilityRequirement(vendors=frozenset({"nvidia", "amd"}))
+_DEVICE_CAPABILITY = CapabilityRequirement(
+    vendors=frozenset({"nvidia", "amd", "ascend"})
+)
 _FLT32_MAX = tl.constexpr(3.4028234663852886e38)
 _MIN_DRAFT_MASS = tl.constexpr(4.6566128730773926e-10)  # exact 2**-31 in FP32
 _BLOCK_V = 2048
+_NPU_CHUNK_V = 16384
+_NPU_SIMPLE_BLOCK_V = 4096
+_GPU_DRAFT_CHUNK_V = 8192
 
 
 @triton.jit(
@@ -80,15 +85,15 @@ def _deepinfer_prepare_target_scores_kernel(
     row_slots_stride,
     owners_stride,
     local_cols_stride,
+    CHUNK_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
     HAS_CANDIDATES: tl.constexpr,
     PACKED: tl.constexpr,
     SANITIZE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
-    cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = cols < vocab_size
+    split = tl.program_id(1).to(tl.int64)
+    start0 = split * CHUNK_V
 
     slot = tl.load(row_slots_ptr + row * row_slots_stride).to(tl.int64)
     rep = tl.load(rep_pen_pool_ptr + slot).to(tl.float32)
@@ -97,43 +102,151 @@ def _deepinfer_prepare_target_scores_kernel(
     has_bias = tl.load(has_bias_pool_ptr + slot) != 0
     has_pen = (rep != 1.0) | (freq != 0.0) | (pres != 0.0)
 
-    x = tl.load(logits_ptr + row * logits_row_stride + cols, mask=mask, other=0.0).to(
-        tl.float32
-    )
+    offs = tl.arange(0, BLOCK_V)
+    logits_base = logits_ptr + row * logits_row_stride
+    out_base = out_ptr + row * out_row_stride
+
+    if not has_pen and not has_bias:
+        # Hoist the common no-penalty/no-bias fast path outside the chunk loop
+        # so Ascend BiShengIR vectorizes and pipelines the cast+sanitize loop.
+        for off in range(0, CHUNK_V, BLOCK_V):
+            cols = start0 + off + offs
+            mask = cols < vocab_size
+            x = tl.load(logits_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if SANITIZE:
+                x = tl.where(x == x, x, float("-inf"))
+                x = tl.where(x == float("inf"), _FLT32_MAX, x)
+            tl.store(out_base + cols, x, mask=mask)
+    else:
+        counts_base = counts_ptr + slot * counts_row_stride
+        bias_base = logit_bias_ptr + slot * bias_row_stride
+        for off in range(0, CHUNK_V, BLOCK_V):
+            cols = start0 + off + offs
+            mask = cols < vocab_size
+            x = tl.load(logits_base + cols, mask=mask, other=0.0).to(tl.float32)
+            if has_pen:
+                c = tl.load(counts_base + cols, mask=mask, other=0)
+                active = c > 0
+                c_f = c.to(tl.float32)
+                a_f = active.to(tl.float32)
+                scale = tl.where(active, rep, 1.0)
+                x = tl.where(x > 0.0, tl.div_rn(x, scale), x * scale)
+                x = x - (freq * c_f)
+                x = x - (pres * a_f)
+            if has_bias:
+                b = tl.load(bias_base + cols, mask=mask, other=0.0).to(tl.float32)
+                x = x + b
+            if SANITIZE:
+                x = tl.where(x == x, x, float("-inf"))
+                x = tl.where(x == float("inf"), _FLT32_MAX, x)
+            tl.store(out_base + cols, x, mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "vocab_size",
+        "width",
+        "logits_row_stride",
+        "counts_row_stride",
+        "bias_row_stride",
+        "out_row_stride",
+        "cand_row_stride",
+        "cand_col_stride",
+        "row_slots_stride",
+        "owners_stride",
+        "local_cols_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "logits_ptr",
+        "counts_ptr",
+        "logit_bias_ptr",
+        "candidates_ptr",
+        "out_ptr",
+    ],
+)
+def _deepinfer_patch_candidate_penalties_kernel(
+    logits_ptr,
+    row_slots_ptr,
+    counts_ptr,
+    logit_bias_ptr,
+    rep_pen_pool_ptr,
+    freq_pen_pool_ptr,
+    pres_pen_pool_ptr,
+    has_bias_pool_ptr,
+    candidates_ptr,
+    owners_ptr,
+    local_cols_ptr,
+    out_ptr,
+    vocab_size,
+    width,
+    logits_row_stride,
+    counts_row_stride,
+    bias_row_stride,
+    out_row_stride,
+    cand_row_stride,
+    cand_col_stride,
+    row_slots_stride,
+    owners_stride,
+    local_cols_stride,
+    BLOCK_W: tl.constexpr,
+    PACKED: tl.constexpr,
+    SANITIZE: tl.constexpr,
+):
+    """Patch only the <= width-1 prefix candidate columns for active-penalty rows."""
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(row_slots_ptr + row * row_slots_stride).to(tl.int64)
+    rep = tl.load(rep_pen_pool_ptr + slot).to(tl.float32)
+    freq = tl.load(freq_pen_pool_ptr + slot).to(tl.float32)
+    pres = tl.load(pres_pen_pool_ptr + slot).to(tl.float32)
+    has_pen = (rep != 1.0) | (freq != 0.0) | (pres != 0.0)
 
     if has_pen:
-        c = tl.load(counts_ptr + slot * counts_row_stride + cols, mask=mask, other=0)
-        if HAS_CANDIDATES:
-            if PACKED:
-                owner = tl.load(owners_ptr + row * owners_stride).to(tl.int64)
-                raw_col = tl.load(local_cols_ptr + row * local_cols_stride).to(tl.int32)
-                col_idx = tl.minimum(tl.maximum(raw_col, 0), width - 1)
-            else:
-                owner = row // width
-                col_idx = (row % width).to(tl.int32)
-            cand_base = candidates_ptr + owner * cand_row_stride
-            for j in range(1, col_idx + 1):
-                tok = tl.load(cand_base + j.to(tl.int64) * cand_col_stride).to(tl.int64)
-                c += (cols == tok).to(tl.int32)
-        active = c > 0
-        c_f = c.to(tl.float32)
-        a_f = active.to(tl.float32)
-        scale = tl.where(active, rep, 1.0)
-        x = tl.where(x > 0.0, tl.div_rn(x, scale), x * scale)
-        x = x - (freq * c_f)
-        x = x - (pres * a_f)
+        if PACKED:
+            owner = tl.load(owners_ptr + row * owners_stride).to(tl.int64)
+            raw_col = tl.load(local_cols_ptr + row * local_cols_stride).to(tl.int32)
+            col_idx = tl.minimum(tl.maximum(raw_col, 0), width - 1)
+        else:
+            owner = row // width
+            col_idx = (row % width).to(tl.int32)
 
-    if has_bias:
-        b = tl.load(
-            logit_bias_ptr + slot * bias_row_stride + cols, mask=mask, other=0.0
-        ).to(tl.float32)
-        x = x + b
+        has_bias = tl.load(has_bias_pool_ptr + slot) != 0
+        cand_base = candidates_ptr + owner * cand_row_stride
+        logits_base = logits_ptr + row * logits_row_stride
+        counts_base = counts_ptr + slot * counts_row_stride
+        bias_base = logit_bias_ptr + slot * bias_row_stride
+        out_base = out_ptr + row * out_row_stride
 
-    if SANITIZE:
-        x = tl.where(x != x, float("-inf"), x)
-        x = tl.where(x == float("inf"), _FLT32_MAX, x)
-
-    tl.store(out_ptr + row * out_row_stride + cols, x, mask=mask)
+        offs_w = tl.arange(0, BLOCK_W)
+        for base_j in range(1, width, BLOCK_W):
+            j = base_j + offs_w
+            in_prefix = j <= col_idx
+            toks = tl.load(
+                cand_base + j.to(tl.int64) * cand_col_stride,
+                mask=in_prefix,
+                other=-1,
+            ).to(tl.int64)
+            valid = in_prefix & (toks >= 0) & (toks < vocab_size)
+            safe_toks = tl.where(valid, toks, 0)
+            c = tl.load(counts_base + safe_toks, mask=valid, other=0).to(tl.int32)
+            for k in range(1, col_idx + 1):
+                other_tok = tl.load(cand_base + k.to(tl.int64) * cand_col_stride).to(
+                    tl.int64
+                )
+                c = c + (valid & (other_tok == toks)).to(tl.int32)
+            x = tl.load(logits_base + safe_toks, mask=valid, other=0.0).to(tl.float32)
+            active = c > 0
+            scale = tl.where(active, rep, 1.0)
+            x = tl.where(x > 0.0, tl.div_rn(x, scale), x * scale)
+            x = x - (freq * c.to(tl.float32))
+            x = x - (pres * active.to(tl.float32))
+            if has_bias:
+                x = x + tl.load(bias_base + safe_toks, mask=valid, other=0.0).to(
+                    tl.float32
+                )
+            if SANITIZE:
+                x = tl.where(x == x, x, float("-inf"))
+                x = tl.where(x == float("inf"), _FLT32_MAX, x)
+            tl.store(out_base + safe_toks, x, mask=valid)
 
 
 @register_kernel(
@@ -141,7 +254,7 @@ def _deepinfer_prepare_target_scores_kernel(
     "deepinfer_prepare_target_scores",
     name="triton_deepinfer_prepare_target_scores",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures(
         "logits", "dense", {torch.bfloat16, torch.float16, torch.float32}
     ),
@@ -174,7 +287,8 @@ def triton_deepinfer_prepare_target_scores(
     has_candidates = candidates is not None and width > 1
     packed = owners is not None
     dummy = row_slots
-    grid = (rows, triton.cdiv(vocab_size, _BLOCK_V))
+    chunk_v = _NPU_CHUNK_V if logits.device.type == "npu" else _BLOCK_V
+    grid = (rows, triton.cdiv(vocab_size, chunk_v))
     _deepinfer_prepare_target_scores_kernel[grid](
         logits,
         row_slots,
@@ -199,6 +313,7 @@ def triton_deepinfer_prepare_target_scores(
         row_slots.stride(0),
         owners.stride(0) if packed else 0,
         local_cols.stride(0) if packed else 0,
+        CHUNK_V=chunk_v,
         BLOCK_V=_BLOCK_V,
         HAS_CANDIDATES=has_candidates,
         PACKED=packed,
@@ -206,6 +321,37 @@ def triton_deepinfer_prepare_target_scores(
         num_warps=8,
         enable_fp_fusion=False,
     )
+    if has_candidates:
+        _deepinfer_patch_candidate_penalties_kernel[(rows,)](
+            logits,
+            row_slots,
+            counts,
+            logit_bias,
+            rep_pen_pool,
+            freq_pen_pool,
+            pres_pen_pool,
+            has_bias_pool,
+            candidates,
+            owners if packed else dummy,
+            local_cols if packed else dummy,
+            out,
+            vocab_size,
+            width,
+            logits.stride(0),
+            counts.stride(0),
+            logit_bias.stride(0),
+            out.stride(0),
+            candidates.stride(0),
+            candidates.stride(1),
+            row_slots.stride(0),
+            owners.stride(0) if packed else 0,
+            local_cols.stride(0) if packed else 0,
+            BLOCK_W=16,
+            PACKED=packed,
+            SANITIZE=sanitize,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
     return out
 
 
@@ -371,7 +517,7 @@ def _deepinfer_prepare_verify_meta_kernel(
     "deepinfer_prepare_verify_meta",
     name="triton_deepinfer_prepare_verify_meta",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("temp_pool", "dense", {torch.float32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -527,6 +673,7 @@ def _deepinfer_gather_draft_probs_kernel(
     out_row_stride,
     row_slots_stride,
     local_cols_stride,
+    CHUNK_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
     PACKED: tl.constexpr,
 ):
@@ -539,15 +686,16 @@ def _deepinfer_gather_draft_probs_kernel(
         col_idx = tl.minimum(tl.maximum(col_idx, 0), width - 1)
     else:
         col_idx = row % width
-    tile = tl.program_id(1).to(tl.int64)
-    cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = cols < vocab_size
-    vals = tl.load(
-        table_ptr + slot * table_slot_stride + col_idx * table_step_stride + cols,
-        mask=mask,
-        other=0.0,
-    )
-    tl.store(out_ptr + row * out_row_stride + cols, vals, mask=mask)
+    split = tl.program_id(1).to(tl.int64)
+    start0 = split * CHUNK_V
+    offs = tl.arange(0, BLOCK_V)
+    src_base = table_ptr + slot * table_slot_stride + col_idx * table_step_stride
+    dst_base = out_ptr + row * out_row_stride
+    for off in range(0, CHUNK_V, BLOCK_V):
+        cols = start0 + off + offs
+        mask = cols < vocab_size
+        vals = tl.load(src_base + cols, mask=mask, other=0.0)
+        tl.store(dst_base + cols, vals, mask=mask)
 
 
 @register_kernel(
@@ -555,7 +703,7 @@ def _deepinfer_gather_draft_probs_kernel(
     "deepinfer_gather_draft_probs",
     name="triton_deepinfer_gather_draft_probs",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("table", "dense", {torch.float32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -575,7 +723,10 @@ def triton_deepinfer_gather_draft_probs(
     if rows == 0 or vocab_size == 0:
         return out
     packed = local_cols is not None
-    grid = (rows, triton.cdiv(vocab_size, _BLOCK_V))
+    is_npu = table.device.type == "npu"
+    chunk_v = _NPU_CHUNK_V if is_npu else _BLOCK_V
+    block_v = _NPU_SIMPLE_BLOCK_V if is_npu else _BLOCK_V
+    grid = (rows, triton.cdiv(vocab_size, chunk_v))
     _deepinfer_gather_draft_probs_kernel[grid](
         table,
         row_slots,
@@ -589,7 +740,8 @@ def triton_deepinfer_gather_draft_probs(
         out.stride(0),
         row_slots.stride(0),
         local_cols.stride(0) if packed else 0,
-        BLOCK_V=_BLOCK_V,
+        CHUNK_V=chunk_v,
+        BLOCK_V=block_v,
         PACKED=packed,
         num_warps=8,
     )
@@ -660,7 +812,7 @@ def _deepinfer_finalize_verify_kernel(
     "deepinfer_finalize_verify",
     name="triton_deepinfer_finalize_verify",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("ids", "dense", {torch.int32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -769,7 +921,7 @@ def _deepinfer_commit_counts_kernel(
     "deepinfer_commit_counts",
     name="triton_deepinfer_commit_counts",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("counts", "dense", {torch.int32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -869,7 +1021,7 @@ def _deepinfer_gather_pool_params_kernel(
     "deepinfer_gather_pool_params",
     name="triton_deepinfer_gather_pool_params",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("temp_pool", "dense", {torch.float32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -943,6 +1095,7 @@ def _deepinfer_init_draft_step_kernel(
 @triton.jit(
     do_not_specialize=[
         "vocab_size",
+        "num_splits",
         "logits_row_stride",
         "bias_row_stride",
         "out_row_stride",
@@ -951,62 +1104,89 @@ def _deepinfer_init_draft_step_kernel(
         "logits_ptr",
         "bias_ptr",
         "out_ptr",
-        "row_flags_ptr",
+        "split_flags_ptr",
     ],
 )
 def _deepinfer_prepare_draft_logits_kernel(
     logits_ptr,
     bias_ptr,
     out_ptr,
-    row_flags_ptr,
+    split_flags_ptr,
     vocab_size,
+    num_splits,
     logits_row_stride,
     bias_row_stride,
     out_row_stride,
+    CHUNK_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
     HAS_BIAS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
-    cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = cols < vocab_size
+    split = tl.program_id(1).to(tl.int64)
+    start0 = split * CHUNK_V
+    offs = tl.arange(0, BLOCK_V)
+    logits_base = logits_ptr + row * logits_row_stride
+    bias_base = bias_ptr + row * bias_row_stride
+    out_base = out_ptr + row * out_row_stride
 
-    val = tl.load(logits_ptr + row * logits_row_stride + cols, mask=mask, other=0.0).to(
-        tl.float32
+    # Pure-FP32 NaN/+inf/finite detection without global atomics or masked
+    # bool reductions (which scalarize on Ascend vector cores):
+    # - Out-of-bounds lanes load -inf (+ 0.0 bias), contributing neither bad_hi
+    #   nor finite.
+    # - Replacing NaN with +inf makes max == +inf iff any lane is NaN or +inf,
+    #   and min(|val|) < +inf iff any lane is finite.
+    chunk_max = tl.full((), float("-inf"), dtype=tl.float32)
+    chunk_min_abs = tl.full((), float("inf"), dtype=tl.float32)
+    for off in range(0, CHUNK_V, BLOCK_V):
+        cols = start0 + off + offs
+        mask = cols < vocab_size
+        val = tl.load(logits_base + cols, mask=mask, other=float("-inf")).to(tl.float32)
+        if HAS_BIAS:
+            val = val + tl.load(bias_base + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out_base + cols, val, mask=mask)
+        val_no_nan = tl.where(val == val, val, float("inf"))
+        chunk_max = tl.maximum(chunk_max, tl.max(val_no_nan, axis=0))
+        chunk_min_abs = tl.minimum(chunk_min_abs, tl.min(tl.abs(val_no_nan), axis=0))
+
+    has_bad_hi = (chunk_max == float("inf")).to(tl.int32)
+    has_fin = (chunk_min_abs < float("inf")).to(tl.int32)
+    tl.store(
+        split_flags_ptr + row * num_splits + split,
+        has_bad_hi | (has_fin << 1),
     )
-    if HAS_BIAS:
-        val = val + tl.load(
-            bias_ptr + row * bias_row_stride + cols, mask=mask, other=0.0
-        ).to(tl.float32)
-    tl.store(out_ptr + row * out_row_stride + cols, val, mask=mask)
-
-    bad_hi = mask & ((val != val) | (val == float("inf")))
-    is_fin = mask & (val == val) & (val != float("inf")) & (val != float("-inf"))
-    has_bad_hi = tl.sum(bad_hi.to(tl.int32), axis=0) > 0
-    has_fin = tl.sum(is_fin.to(tl.int32), axis=0) > 0
-    tile_flag = has_bad_hi.to(tl.int32) | (has_fin.to(tl.int32) << 1)
-    if tile_flag != 0:
-        tl.atomic_or(row_flags_ptr + row, tile_flag, sem="relaxed")
 
 
 @triton.jit(
-    do_not_specialize=["vocab_size", "out_row_stride"],
-    do_not_specialize_on_alignment=["out_ptr", "row_flags_ptr"],
+    do_not_specialize=["vocab_size", "num_splits", "out_row_stride"],
+    do_not_specialize_on_alignment=["out_ptr", "split_flags_ptr", "row_flags_ptr"],
 )
 def _deepinfer_mask_invalid_draft_rows_kernel(
     out_ptr,
+    split_flags_ptr,
     row_flags_ptr,
     vocab_size,
+    num_splits,
     out_row_stride,
+    CHUNK_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    if (tl.load(row_flags_ptr + row) & 1) == 0:
+    split = tl.program_id(1).to(tl.int64)
+    flag = tl.full((), 0, dtype=tl.int32)
+    split_base = split_flags_ptr + row * num_splits
+    for s in range(num_splits):
+        flag = flag | tl.load(split_base + s)
+    if split == 0:
+        tl.store(row_flags_ptr + row, flag)
+    if (flag & 1) == 0:
         return
-    tile = tl.program_id(1).to(tl.int64)
-    cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = cols < vocab_size
-    tl.store(out_ptr + row * out_row_stride + cols, float("-inf"), mask=mask)
+    start0 = split * CHUNK_V
+    offs = tl.arange(0, BLOCK_V)
+    out_base = out_ptr + row * out_row_stride
+    for off in range(0, CHUNK_V, BLOCK_V):
+        cols = start0 + off + offs
+        mask = cols < vocab_size
+        tl.store(out_base + cols, float("-inf"), mask=mask)
 
 
 @register_kernel(
@@ -1014,7 +1194,7 @@ def _deepinfer_mask_invalid_draft_rows_kernel(
     "deepinfer_prepare_draft_logits",
     name="triton_deepinfer_prepare_draft_logits",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures(
         "logits", "dense", {torch.bfloat16, torch.float16, torch.float32}
     ),
@@ -1049,39 +1229,52 @@ def triton_deepinfer_prepare_draft_logits(
         return out_logits, row_flags
 
     update_pos = base_positions is not None and step_positions is not None
-    block_r = 128
-    _deepinfer_init_draft_step_kernel[(triton.cdiv(rows, block_r),)](
-        row_flags,
-        base_positions if update_pos else row_flags,
-        step_positions if update_pos else row_flags,
-        rows,
-        pos_delta,
-        base_positions.stride(0) if update_pos else 0,
-        BLOCK_R=block_r,
-        UPDATE_POS=update_pos,
-        num_warps=4,
-    )
+    if update_pos:
+        block_r = 128
+        _deepinfer_init_draft_step_kernel[(triton.cdiv(rows, block_r),)](
+            row_flags,
+            base_positions,
+            step_positions,
+            rows,
+            pos_delta,
+            base_positions.stride(0),
+            BLOCK_R=block_r,
+            UPDATE_POS=True,
+            num_warps=4,
+        )
     has_bias = bias is not None
-    grid = (rows, triton.cdiv(vocab_size, _BLOCK_V))
+    is_npu = logits.device.type == "npu"
+    chunk_v = _NPU_CHUNK_V if is_npu else _GPU_DRAFT_CHUNK_V
+    block_v = _NPU_SIMPLE_BLOCK_V if is_npu else _BLOCK_V
+    num_splits = triton.cdiv(vocab_size, chunk_v)
+    split_flags = torch.empty(
+        (rows, num_splits), dtype=torch.int32, device=logits.device
+    )
+    grid = (rows, num_splits)
     _deepinfer_prepare_draft_logits_kernel[grid](
         logits,
         bias if has_bias else logits,
         out_logits,
-        row_flags,
+        split_flags,
         vocab_size,
+        num_splits,
         logits.stride(0),
         bias.stride(0) if has_bias else 0,
         out_logits.stride(0),
-        BLOCK_V=_BLOCK_V,
+        CHUNK_V=chunk_v,
+        BLOCK_V=block_v,
         HAS_BIAS=has_bias,
         num_warps=8,
     )
     _deepinfer_mask_invalid_draft_rows_kernel[grid](
         out_logits,
+        split_flags,
         row_flags,
         vocab_size,
+        num_splits,
         out_logits.stride(0),
-        BLOCK_V=_BLOCK_V,
+        CHUNK_V=chunk_v,
+        BLOCK_V=block_v,
         num_warps=8,
     )
     return out_logits, row_flags
@@ -1126,12 +1319,13 @@ def _deepinfer_publish_draft_probs_kernel(
     write_slots_stride,
     out_ids_row_stride,
     out_ids_col_stride,
+    CHUNK_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
     WRITE_IDS: tl.constexpr,
     MULTI_STEP: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    tile = tl.program_id(1).to(tl.int64)
+    split = tl.program_id(1).to(tl.int64)
     if MULTI_STEP:
         step_idx = row // bs
         req = row % bs
@@ -1141,7 +1335,7 @@ def _deepinfer_publish_draft_probs_kernel(
         req = row
         step_col = step_offset
 
-    if WRITE_IDS and tile == 0:
+    if WRITE_IDS and split == 0:
         tok = tl.load(ids_ptr + row)
         tl.store(
             out_ids_ptr + req * out_ids_row_stride + step_idx * out_ids_col_stride,
@@ -1155,20 +1349,25 @@ def _deepinfer_publish_draft_probs_kernel(
     flag = tl.load(row_flags_ptr + row)
     is_invalid = ((flag & 1) != 0) | ((flag & 2) == 0)
 
-    cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = cols < vocab_size
+    start0 = split * CHUNK_V
+    offs = tl.arange(0, BLOCK_V)
+    probs_base = probs_ptr + row * probs_row_stride
+    table_base = table_ptr + dst_slot * table_slot_stride + step_col * table_step_stride
     if is_invalid:
-        vals = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        zeros = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        for off in range(0, CHUNK_V, BLOCK_V):
+            cols = start0 + off + offs
+            mask = cols < vocab_size
+            tl.store(table_base + cols, zeros, mask=mask)
     else:
-        vals = tl.minimum(
-            tl.load(probs_ptr + row * probs_row_stride + cols, mask=mask, other=0.0),
-            1.0,
-        )
-    tl.store(
-        table_ptr + dst_slot * table_slot_stride + step_col * table_step_stride + cols,
-        vals,
-        mask=mask,
-    )
+        for off in range(0, CHUNK_V, BLOCK_V):
+            cols = start0 + off + offs
+            mask = cols < vocab_size
+            vals = tl.minimum(
+                tl.load(probs_base + cols, mask=mask, other=0.0),
+                1.0,
+            )
+            tl.store(table_base + cols, vals, mask=mask)
 
 
 @register_kernel(
@@ -1176,7 +1375,7 @@ def _deepinfer_publish_draft_probs_kernel(
     "deepinfer_publish_draft_probs",
     name="triton_deepinfer_publish_draft_probs",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("probs", "dense", {torch.float32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -1201,7 +1400,10 @@ def triton_deepinfer_publish_draft_probs(
     sink_slot = table.shape[0] - 1
     out_ids_row_stride = out_ids.stride(0) if write_ids else 0
     out_ids_col_stride = out_ids.stride(1) if (write_ids and out_ids.ndim == 2) else 0
-    grid = (rows, triton.cdiv(vocab_size, _BLOCK_V))
+    is_npu = probs.device.type == "npu"
+    chunk_v = _NPU_CHUNK_V if is_npu else _BLOCK_V
+    block_v = _NPU_SIMPLE_BLOCK_V if is_npu else _BLOCK_V
+    grid = (rows, triton.cdiv(vocab_size, chunk_v))
     _deepinfer_publish_draft_probs_kernel[grid](
         probs,
         row_flags,
@@ -1219,7 +1421,8 @@ def triton_deepinfer_publish_draft_probs(
         write_slots.stride(0),
         out_ids_row_stride,
         out_ids_col_stride,
-        BLOCK_V=_BLOCK_V,
+        CHUNK_V=chunk_v,
+        BLOCK_V=block_v,
         WRITE_IDS=write_ids,
         MULTI_STEP=multi_step,
         num_warps=8,
@@ -1235,22 +1438,31 @@ def _deepinfer_sanitize_draft_probs_inplace_kernel(
     row_flags_ptr,
     vocab_size,
     probs_row_stride,
+    CHUNK_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     flag = tl.load(row_flags_ptr + row)
     is_invalid = ((flag & 1) != 0) | ((flag & 2) == 0)
-    tile = tl.program_id(1).to(tl.int64)
-    cols = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-    mask = cols < vocab_size
+    split = tl.program_id(1).to(tl.int64)
+    start0 = split * CHUNK_V
+    offs = tl.arange(0, BLOCK_V)
+    probs_base = probs_ptr + row * probs_row_stride
     if is_invalid:
-        vals = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        zeros = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        for off in range(0, CHUNK_V, BLOCK_V):
+            cols = start0 + off + offs
+            mask = cols < vocab_size
+            tl.store(probs_base + cols, zeros, mask=mask)
     else:
-        vals = tl.minimum(
-            tl.load(probs_ptr + row * probs_row_stride + cols, mask=mask, other=0.0),
-            1.0,
-        )
-    tl.store(probs_ptr + row * probs_row_stride + cols, vals, mask=mask)
+        for off in range(0, CHUNK_V, BLOCK_V):
+            cols = start0 + off + offs
+            mask = cols < vocab_size
+            vals = tl.minimum(
+                tl.load(probs_base + cols, mask=mask, other=0.0),
+                1.0,
+            )
+            tl.store(probs_base + cols, vals, mask=mask)
 
 
 @register_kernel(
@@ -1258,7 +1470,7 @@ def _deepinfer_sanitize_draft_probs_inplace_kernel(
     "deepinfer_sanitize_draft_probs_inplace",
     name="triton_deepinfer_sanitize_draft_probs_inplace",
     solution="triton",
-    capability=_GPU_CAPABILITY,
+    capability=_DEVICE_CAPABILITY,
     signatures=format_signatures("probs", "dense", {torch.float32}),
     features={"batch_invariant", "cuda_graph"},
     priority=Priority.PERFORMANT,
@@ -1270,12 +1482,16 @@ def triton_deepinfer_sanitize_draft_probs_inplace(
     rows, vocab_size = probs.shape
     if rows == 0 or vocab_size == 0:
         return
-    grid = (rows, triton.cdiv(vocab_size, _BLOCK_V))
+    is_npu = probs.device.type == "npu"
+    chunk_v = _NPU_CHUNK_V if is_npu else _BLOCK_V
+    block_v = _NPU_SIMPLE_BLOCK_V if is_npu else _BLOCK_V
+    grid = (rows, triton.cdiv(vocab_size, chunk_v))
     _deepinfer_sanitize_draft_probs_inplace_kernel[grid](
         probs,
         row_flags,
         vocab_size,
         probs.stride(0),
-        BLOCK_V=_BLOCK_V,
+        CHUNK_V=chunk_v,
+        BLOCK_V=block_v,
         num_warps=8,
     )
