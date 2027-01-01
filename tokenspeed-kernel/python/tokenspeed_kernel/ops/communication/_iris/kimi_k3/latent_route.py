@@ -29,6 +29,12 @@ waiting on the shared SiTU input write the shared experts' down projection.
 
 from tokenspeed_kernel._triton import gl, gluon
 from tokenspeed_kernel.ops.communication._iris.synchronization import wait_vmem
+from tokenspeed_kernel.ops.moe._gluon.kimi3_routing import (
+    _k3_add,
+    _k3_ordered_key,
+    _k3_popcount,
+    _k3_top16,
+)
 
 K3_ROUTE_EXPERTS = gl.constexpr(896)
 K3_ROUTE_TOPK = gl.constexpr(16)
@@ -37,62 +43,6 @@ K3_ROUTE_TOPK = gl.constexpr(16)
 # arrival counters and the launch epoch.
 K3_ROUTE_SELF_MASKS = gl.constexpr(896 * 16 + 16)
 K3_ROUTE_SCRATCH_WORDS = 896 * 16 + 16 + 2 * 896 + 16
-
-
-@gluon.jit
-def _k3_add(a, b):
-    return a + b
-
-
-@gluon.jit
-def _k3_max_pair(key_a, index_a, key_b, index_b):
-    return gl.maximum(key_a, key_b), gl.maximum(index_a, index_b)
-
-
-@gluon.jit
-def _k3_order_pairs(keys, index, flip, AXIS: gl.constexpr, DIMS: gl.constexpr):
-    """Order the pairs of hypercube ``keys`` along its ``AXIS``-th inner axis.
-
-    ``triton.language.standard._compare_and_swap``: a pair's left key becomes
-    the larger where ``flip`` holds and the smaller elsewhere. Bit
-    ``AXIS + 2`` of ``index`` is a key's position along the axis.
-    """
-    bits = keys.to(gl.int64, bitcast=True)
-    partner = bits ^ gl.xor_sum(bits, DIMS - 1 - AXIS, keep_dims=True)
-    partner = partner.to(gl.uint64, bitcast=True)
-    right = ((index >> (AXIS + 2)) & 1) != 0
-    return gl.where((keys > partner) != (flip ^ right), partner, keys)
-
-
-@gluon.jit
-def _k3_top16(keys, index):
-    """Return the 16 largest of 1024 distinct ``keys``, in descending order.
-
-    ``triton.language.standard.sort_impl``'s bitonic top-k on a hypercube of
-    ``keys``, which hold their position ``index`` four to a thread. The
-    runs of 16 lie along lane bits 0-3 (``index`` bits 2-5), so pairs meet
-    by lane swizzles, and the first two halvings fold a thread's registers,
-    so it holds one key from then on. Flips and sides are bits of ``index``.
-    """
-    cube = gl.permute(gl.reshape(keys, [2] * 10), [0, 1, 2, 3, 8, 9, 4, 5, 6, 7])
-    index = gl.permute(gl.reshape(index, [2] * 10), [0, 1, 2, 3, 8, 9, 4, 5, 6, 7])
-    # Sort runs of 16, alternately ascending and descending; the flip of
-    # stage 4 is the first halved axis, ``index`` bit 0.
-    for stage in gl.static_range(1, 5):
-        flip = ((index >> ((stage + 2) * (stage < 4))) & 1) != 0
-        for i in gl.static_range(stage):
-            cube = _k3_order_pairs(cube, index, flip, stage - 1 - i, 10)
-    # The larger halves of two opposite runs form a run holding their top 16.
-    # Halvings take ``index`` bits 0, 1, 6, 7, 8 and 9 in turn.
-    for i in gl.static_range(5, 11):
-        cube, index = gl.reduce((cube, index), 10 - i, _k3_max_pair)
-        if i < 10:
-            flip = ((index >> (i - 4 + 4 * (i >= 6))) & 1) != 0
-        else:
-            flip = True
-        for j in gl.static_range(4):
-            cube = _k3_order_pairs(cube, index, flip, 3 - j, 14 - i)
-    return gl.reshape(cube, [16])
 
 
 @gluon.jit
@@ -121,40 +71,6 @@ def _k3_await_count(counter, target):
         arrived = gl.atomic_add(counter, 0, sem="relaxed", scope="gpu")
     gl.atomic_add(counter, 0, sem="acquire", scope="gpu")
     gl.barrier()
-
-
-@gluon.jit
-def _k3_ordered_key(value):
-    """Map FP32 ``value`` to a uint32 key that compares as unsigned in the
-    same order as the floats, for ``_k3_top16``'s packed keys.
-
-    FP32 bits are sign and magnitude. Setting the sign bit of a non-negative
-    value puts it above every negative one, keeping magnitude order; inverting
-    every bit of a negative value clears its sign bit and reverses its
-    magnitude order, so a more negative value gets a smaller key.
-    """
-    bits = value.to(gl.uint32, bitcast=True)
-    sign = gl.full_like(bits, 0x80000000)
-    return bits ^ gl.where((bits & sign) != 0, gl.full_like(bits, 0xFFFFFFFF), sign)
-
-
-@gluon.jit
-def _k3_popcount(words):
-    """Count the set bits in each 32-bit lane of the expert arrival ``words``.
-
-    The SWAR population count: each step adds neighboring fields of the
-    previous width in parallel, so every field holds the count of its bits.
-    The int32 result is each lane's count.
-    """
-    bits = words.to(gl.uint32, bitcast=True)
-    # Each 2-bit field: its count of set bits (0..2), as pair - (pair >> 1).
-    bits = bits - ((bits >> 1) & 0x55555555)
-    # Each 4-bit field: the sum of its two 2-bit counts (0..4).
-    bits = (bits & 0x33333333) + ((bits >> 2) & 0x33333333)
-    # Each byte: the sum of its two 4-bit counts (0..8), which cannot carry.
-    bits = (bits + (bits >> 4)) & 0x0F0F0F0F
-    # Multiplying by 0x01010101 sums the four byte counts into the top byte.
-    return ((bits * 0x01010101) >> 24).to(gl.int32)
 
 
 @gluon.jit
