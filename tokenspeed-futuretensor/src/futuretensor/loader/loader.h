@@ -152,6 +152,7 @@ class Loader {
   Result<> InitDeviceBuffer();
   Result<> DestroyBuffers();
   Result<> DestroyDeviceBuffer();
+  void ReleaseHostRmaState();
   void StartHostWorkers();
   void StartCudaWorkers();
   void JoinWorkers();
@@ -187,6 +188,7 @@ class Loader {
   cuda::Event window_setup_done_;
   void* device_buffer_{nullptr};
   bool device_buffer_from_nccl_{false};
+  bool host_rma_load_acquired_{false};
   std::optional<TransferWindow> kept_window_;
   bool reads_drained_{true};
   bool staging_drained_{true};

@@ -207,6 +207,16 @@ bool Loader::AwaitEveryRank() {
   return config_.world_size == 1 || coordinator_ended_.WaitForNotificationWithTimeout(kNextPatience);
 }
 
+void Loader::ReleaseHostRmaState() {
+  if (!host_rma_load_acquired_) {
+    return;
+  }
+  host_rma_load_acquired_ = false;
+  if (nccl::GetApi().release_host_rma_state != nullptr) {
+    nccl::GetApi().release_host_rma_state();
+  }
+}
+
 Result<> Loader::Close() {
   RequestClose();
   if (!closed_) {
@@ -227,14 +237,16 @@ Result<> Loader::Close() {
     if (outcome_.PipelineFailed() && config_.world_size > 1 && nccl::GetApi().poison_host_rma != nullptr) {
       nccl::GetApi().poison_host_rma();
     }
-    if (Status released = DestroyBuffers(); !released.ok()) {
+    const Status released_buffers = DestroyBuffers();
+    ReleaseHostRmaState();
+    if (!released_buffers.ok()) {
       // Report cleanup failures even during cancellation.
       const Status failure = outcome_.CheckError();
       if (failure.ok() || failure.code() == StatusCode::kCancelled) {
-        co_return released;
+        co_return released_buffers;
       }
       co_return Status{failure.code(),
-                       fmt::format("{} (Fail to release buffers: {})", failure.message(), released.message())};
+                       fmt::format("{} (Fail to release buffers: {})", failure.message(), released_buffers.message())};
     }
     stats_.destroy_buffers_ns = MonotonicNanoseconds() - joined;
     if (io_backend_) {

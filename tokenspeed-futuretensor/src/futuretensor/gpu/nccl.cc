@@ -38,6 +38,7 @@ inline constexpr Error kAllocationFailed = 1;
 inline constexpr Error kInvalidPeer = 2;
 inline constexpr Error kInvalidArgument = 3;
 inline constexpr Error kPoisoned = 4;
+inline constexpr Error kLoadAlreadyActive = 5;
 
 // ACLSHMEM_SIGNAL_SET: the signal word carries a count, so the sender sets it rather than adding to it.
 inline constexpr int kSignalSet = 0;
@@ -79,8 +80,11 @@ struct HostRma {
 };
 
 // Set after a failed or aborted load: remote signal words and in-flight puts remain owned by peers, so a later
-// open must not reuse the counters or words. Atomic because concurrent loaders of the process read and set it.
+// open must not reuse the counters or words. The transfer load guard below allows one active transfer load per
+// process; the flag is atomic so a closing loader can poison the state while another loader checks it.
 std::atomic<bool> host_rma_poisoned{false};
+// One multi-rank NPU load with transfers at a time: the signal words and sent/waited counters are process-wide.
+std::atomic<bool> host_rma_load_active{false};
 
 HostRma& GetHostRma() {
   static HostRma state = [] {
@@ -113,6 +117,23 @@ Error HostRmaStateError() {
 }
 
 void HostRmaPoison() { host_rma_poisoned.store(true, std::memory_order_release); }
+
+Error HostRmaAcquireLoad() {
+  if (host_rma_load_active.load(std::memory_order_acquire)) {
+    return kLoadAlreadyActive;
+  }
+  if (const Error error = HostRmaStateError(); error != kSuccess) {
+    return error;
+  }
+  bool expected = false;
+  if (!host_rma_load_active.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+    return kLoadAlreadyActive;
+  }
+  return kSuccess;
+}
+
+void HostRmaReleaseLoad() { host_rma_load_active.store(false, std::memory_order_release); }
 
 Error RaiseSignal(HostRma& state, int peer, cuda::StreamHandle stream) {
   std::int32_t& sent = state.sent[static_cast<std::size_t>(peer)];
@@ -231,6 +252,8 @@ const char* HostRmaGetErrorString(Error error) {
       return "Invalid null pointer for ACLSHMEM host RMA";
     case kPoisoned:
       return "ACLSHMEM host RMA state is unusable after an earlier failed or aborted load";
+    case kLoadAlreadyActive:
+      return "Another multi-rank FutureTensor NPU load with transfers is already active in this process";
     default:
       return "ACLSHMEM host RMA error";
   }
@@ -256,6 +279,8 @@ Result<Api> BindAclshmem(const dl::DynamicLibrary& library) {
       .wait_signal = HostRmaWaitSignal,
       .abort_revokes_inflight_puts = false,
       .poison_host_rma = HostRmaPoison,
+      .acquire_host_rma_state = HostRmaAcquireLoad,
+      .release_host_rma_state = HostRmaReleaseLoad,
   };
 }
 

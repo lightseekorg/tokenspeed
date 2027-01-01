@@ -12,6 +12,10 @@
 namespace futuretensor {
 
 Result<> Loader::InitDeviceBuffer() {
+  if (needs_transfers_ && nccl::GetApi().acquire_host_rma_state != nullptr) {
+    co_await nccl::Check(nccl::GetApi().acquire_host_rma_state(), "acquireHostRmaState");
+    host_rma_load_acquired_ = true;
+  }
   if (config_.adopted_window) {
     const TransferWindow& adopted = *config_.adopted_window;
     if (adopted.communicator != config_.communicator || adopted.size != config_.device_buffer_size) {

@@ -75,10 +75,12 @@ heap. By default the heap holds the negotiated device buffer size plus the
 signal words and a margin, rounded up to ACLSHMEM's 2 MiB heap alignment. Set
 `FUTURETENSOR_SHMEM_HEAP_BYTES` to the same value on every rank for a larger
 heap; a smaller value has no effect. A later load in the same process that
-needs more than the initialized heap reports an error. After a failed or
-aborted multi-rank NPU load, ACLSHMEM signal state can no longer be trusted;
-later FutureTensor multi-rank NPU loads in that process report an error, so
-restart the process before retrying.
+needs more than the initialized heap reports an error. Only one multi-rank
+NPU load with transfers may be active per process; a second overlapping load
+fails with an explicit error. After a failed or aborted multi-rank NPU load,
+ACLSHMEM signal state can no longer be trusted; later FutureTensor multi-rank
+NPU loads in that process report an error, so restart the process before
+retrying.
 
 ## Weight loading benchmark
 
