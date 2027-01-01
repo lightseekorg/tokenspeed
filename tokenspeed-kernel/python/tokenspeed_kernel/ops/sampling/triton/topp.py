@@ -31,7 +31,105 @@ from tokenspeed_kernel._triton import tl, triton
 
 _TOP_P_PARALLEL_BLOCK_SIZE = 1024
 _TOP_P_PARALLEL_NUM_ATTEMPTS = 3
-_TOP_P_REPAIR_NUM_ATTEMPTS = 8
+# The proposal sequence is part of the seeded draw, independent of launch width.
+_FIRST_PRUNED_ATTEMPT = tl.constexpr(4)
+
+
+@triton.jit
+def _ranks_before(logit, token, cutoff, cutoff_id):
+    return (logit > cutoff) | ((logit == cutoff) & (token < cutoff_id))
+
+
+@triton.jit
+def _proposal_uniform(position_seed, attempt, cols):
+    # Keep attempt zero identical to the unfiltered draw. Retries use the
+    # high counter word, never another position's seed or another token's lane.
+    counter = (attempt.to(tl.uint64) << 32) | cols.to(tl.uint64)
+    return tl.maximum(tl.rand(position_seed, counter), 1.0e-7)
+
+
+@triton.jit
+def _sample_top_p_row(
+    row_ptr,
+    temperature,
+    top_p,
+    min_logit,
+    position_seed,
+    row_max,
+    row_argmax,
+    row_total,
+    attempt,
+    cutoff,
+    cutoff_id,
+    vocab_size: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    token_offsets = tl.arange(0, BLOCK_SIZE)
+    token = row_argmax
+    searching = (row_max > -float("inf")) & (row_max < float("inf"))
+    while searching:
+        best_score = tl.full((), float("-inf"), tl.float32)
+        best_id = tl.full((), 2147483647, tl.int32)
+        best_logit = tl.full((), float("-inf"), tl.float32)
+
+        for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
+            cols = start + token_offsets
+            mask = cols < vocab_size
+            vals = tl.load(
+                row_ptr + cols,
+                mask=mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            vals = vals / temperature
+            eligible = _ranks_before(vals, cols, cutoff, cutoff_id)
+            uniform = _proposal_uniform(position_seed, attempt, cols)
+            gumbel = -tl.log(-tl.log(uniform))
+            scores = tl.where(mask & eligible, vals + gumbel, float("-inf"))
+            block_score = tl.max(scores, axis=0)
+            block_id = tl.min(tl.where(scores == block_score, cols, 2147483647), axis=0)
+            block_logit = tl.max(
+                tl.where(cols == block_id, vals, float("-inf")), axis=0
+            )
+            better = (block_score > best_score) | (
+                (block_score == best_score) & (block_id < best_id)
+            )
+            best_score = tl.where(better, block_score, best_score)
+            best_id = tl.where(better, block_id, best_id)
+            best_logit = tl.where(better, block_logit, best_logit)
+
+        if row_total is None:
+            total = tl.full((), 0.0, tl.float32)
+        else:
+            total = row_total
+        before = tl.full((), 0.0, tl.float32)
+        for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
+            cols = start + token_offsets
+            mask = cols < vocab_size
+            vals = tl.load(
+                row_ptr + cols,
+                mask=mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            vals = vals / temperature
+            weights = tl.exp(vals - row_max)
+            weights = tl.where(mask, weights, 0.0)
+            if row_total is None:
+                total += tl.sum(weights, axis=0)
+            before_mask = _ranks_before(vals, cols, best_logit, best_id)
+            before += tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
+
+        token = best_id
+        accepted = (before < top_p * total) & (best_logit >= min_logit)
+        searching = ~accepted & (best_id != row_argmax)
+        # Match the parallel sampler's initial independent proposals. After
+        # that, a rejected token and everything ranked below it are outside
+        # both filters' intersection. Each retry strictly shrinks the proposal
+        # set without changing the relative odds of any retained tokens.
+        if attempt + 1 >= _FIRST_PRUNED_ATTEMPT:
+            cutoff = best_logit
+            cutoff_id = best_id
+        attempt += 1
+    return token
 
 
 @triton.jit
@@ -88,9 +186,9 @@ def _top_p_parallel_stage1_kernel(
     tl.store(local_sum_ptr + block_base, block_sum)
     tl.store(local_argmax_ptr + block_base, block_argmax)
 
+    position_seed = tl.randint(seed, offset)
     for attempt in tl.static_range(0, NUM_ATTEMPTS):
-        attempt_seed = tl.randint(seed, offset + attempt)
-        uniform = tl.maximum(tl.rand(attempt_seed, cols), 1.0e-7)
+        uniform = _proposal_uniform(position_seed, tl.full((), attempt, tl.int32), cols)
         gumbel = -tl.log(-tl.log(uniform))
         scores = tl.where(mask, vals + gumbel, float("-inf"))
         best_score = tl.max(scores, axis=0)
@@ -205,9 +303,7 @@ def _top_p_parallel_stage3_kernel(
         row_candidate_offset = row * NUM_ATTEMPTS + attempt
         candidate_logit = tl.load(row_candidate_logits_ptr + row_candidate_offset)
         candidate_id = tl.load(row_candidate_ids_ptr + row_candidate_offset)
-        before_mask = (vals > candidate_logit) | (
-            (vals == candidate_logit) & (cols < candidate_id)
-        )
+        before_mask = _ranks_before(vals, cols, candidate_logit, candidate_id)
         before = tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
         out_offset = (row * num_blocks + block) * NUM_ATTEMPTS + attempt
         tl.store(partial_before_ptr + out_offset, before)
@@ -218,7 +314,7 @@ def _top_p_parallel_stage4_kernel(
     top_p_pool_ptr,
     req_pool_indices_ptr,
     row_total_ptr,
-    row_argmax_ptr,
+    row_candidate_logits_ptr,
     row_candidate_ids_ptr,
     partial_before_ptr,
     accepted_ptr,
@@ -235,8 +331,12 @@ def _top_p_parallel_stage4_kernel(
     target_mass = top_p * tl.load(row_total_ptr + row)
     block_offsets = tl.arange(0, NUM_BLOCKS_PAD)
     block_mask = block_offsets < num_blocks
-    token = tl.load(row_argmax_ptr + row)
-    found = tl.full((), 0, tl.int32)
+    # Parallel tree reduction and serial addition can round opposite ways.
+    # Replay close calls in serial order. Allow one FP32 epsilon per block
+    # plus 32 levels of block reduction, for each of the two sums.
+    margin = target_mass * (2.0**-22 * (num_blocks + 32))
+    next_attempt = tl.full((), 0, tl.int32)
+    token = tl.full((), 0, tl.int32)
 
     for attempt in tl.static_range(0, NUM_ATTEMPTS):
         before_base = (row * num_blocks + block_offsets) * NUM_ATTEMPTS + attempt
@@ -244,14 +344,26 @@ def _top_p_parallel_stage4_kernel(
             tl.load(partial_before_ptr + before_base, mask=block_mask, other=0.0),
             axis=0,
         )
-        accepted = before < target_mass
-        candidate_id = tl.load(row_candidate_ids_ptr + row * NUM_ATTEMPTS + attempt)
-        take = (found == 0) & accepted
+        candidate = row * NUM_ATTEMPTS + attempt
+        candidate_id = tl.load(row_candidate_ids_ptr + candidate)
+        usable = (next_attempt == attempt) & (tl.abs(before - target_mass) > margin)
+        if attempt >= _FIRST_PRUNED_ATTEMPT:
+            # An unrestricted winner is also the restricted winner iff it
+            # survives the previous rejection. Otherwise replay this attempt.
+            usable &= _ranks_before(
+                tl.load(row_candidate_logits_ptr + candidate),
+                candidate_id,
+                tl.load(row_candidate_logits_ptr + candidate - 1),
+                tl.load(row_candidate_ids_ptr + candidate - 1),
+            )
+        take = usable & (before < target_mass)
         token = tl.where(take, candidate_id, token)
-        found = tl.where(take, 1, found)
+        next_attempt = tl.where(usable, tl.where(take, -1, attempt + 1), next_attempt)
 
-    tl.store(accepted_ptr + row, found)
-    tl.store(out_ptr + row, token)
+    # An unresolved row has no token yet. Pass its resume index in that slot.
+    found = next_attempt < 0
+    tl.store(accepted_ptr + row, found.to(tl.int32))
+    tl.store(out_ptr + row, tl.where(found, token, next_attempt))
 
 
 @triton.jit
@@ -265,23 +377,29 @@ def _top_p_parallel_repair_kernel(
     row_max_ptr,
     row_total_ptr,
     row_argmax_ptr,
+    row_candidate_logits_ptr,
+    row_candidate_ids_ptr,
     accepted_ptr,
     out_ptr,
     logits_row_stride: tl.constexpr,
     vocab_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    START_ATTEMPT: tl.constexpr,
-    NUM_ATTEMPTS_TOTAL: tl.constexpr,
+    NUM_ATTEMPTS: tl.constexpr,
     NUM_TOKENS_PER_REQ: tl.constexpr,
 ):
     row = tl.program_id(0)
-    accepted_found = tl.load(accepted_ptr + row)
-    accepted_token = tl.load(out_ptr + row)
+    if tl.load(accepted_ptr + row) != 0:
+        return
+    attempt = tl.load(out_ptr + row)
+    cutoff = tl.full((), float("-inf"), tl.float32)
+    cutoff_id = tl.full((), 0, tl.int32)
+    if attempt >= _FIRST_PRUNED_ATTEMPT:
+        previous = row * NUM_ATTEMPTS + attempt - 1
+        cutoff = tl.load(row_candidate_logits_ptr + previous)
+        cutoff_id = tl.load(row_candidate_ids_ptr + previous)
     req_row = row // NUM_TOKENS_PER_REQ
     spec_pos = row - req_row * NUM_TOKENS_PER_REQ
     pool_idx = tl.load(req_pool_indices_ptr + req_row)
-    token_offsets = tl.arange(0, BLOCK_SIZE)
-
     temperature = tl.maximum(
         tl.load(temperature_pool_ptr + pool_idx).to(tl.float32), 1.0e-20
     )
@@ -290,64 +408,26 @@ def _top_p_parallel_repair_kernel(
     offset = tl.load(offsets_pool_ptr + pool_idx).to(tl.int64) + spec_pos
     row_max = tl.load(row_max_ptr + row)
     total = tl.load(row_total_ptr + row)
-    target_mass = top_p * total
-    row_argmax = tl.load(row_argmax_ptr + row)
-
-    attempt = tl.full((), START_ATTEMPT, tl.int32)
-    while (attempt < NUM_ATTEMPTS_TOTAL) & (accepted_found == 0):
-        attempt_seed = tl.randint(seed, offset + attempt)
-        best_score = tl.full((), float("-inf"), tl.float32)
-        best_id = tl.full((), 2147483647, tl.int32)
-        best_logit = tl.full((), float("-inf"), tl.float32)
-
-        for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
-            cols = start + token_offsets
-            mask = cols < vocab_size
-            vals = tl.load(
-                logits_ptr + row.to(tl.int64) * logits_row_stride + cols,
-                mask=mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            vals = vals / temperature
-            uniform = tl.maximum(tl.rand(attempt_seed, cols), 1.0e-7)
-            gumbel = -tl.log(-tl.log(uniform))
-            scores = tl.where(mask, vals + gumbel, float("-inf"))
-            block_score = tl.max(scores, axis=0)
-            block_id = tl.min(tl.where(scores == block_score, cols, 2147483647), axis=0)
-            block_logit = tl.max(
-                tl.where(cols == block_id, vals, float("-inf")), axis=0
-            )
-            better = (block_score > best_score) | (
-                (block_score == best_score) & (block_id < best_id)
-            )
-            best_score = tl.where(better, block_score, best_score)
-            best_id = tl.where(better, block_id, best_id)
-            best_logit = tl.where(better, block_logit, best_logit)
-
-        before = tl.full((), 0.0, tl.float32)
-        for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
-            cols = start + token_offsets
-            mask = cols < vocab_size
-            vals = tl.load(
-                logits_ptr + row.to(tl.int64) * logits_row_stride + cols,
-                mask=mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            vals = vals / temperature
-            weights = tl.exp(vals - row_max)
-            before_mask = (vals > best_logit) | (
-                (vals == best_logit) & (cols < best_id)
-            )
-            before += tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
-
-        accepted = before < target_mass
-        accepted_token = tl.where(accepted, best_id, accepted_token)
-        accepted_found = tl.where(accepted, 1, accepted_found)
-        attempt += 1
-
-    token = tl.where(accepted_found != 0, accepted_token, row_argmax)
+    token = _sample_top_p_row(
+        logits_ptr + row.to(tl.int64) * logits_row_stride,
+        temperature,
+        top_p,
+        -float("inf"),
+        tl.randint(seed, offset),
+        row_max,
+        tl.load(row_argmax_ptr + row),
+        total,
+        attempt,
+        cutoff,
+        cutoff_id,
+        vocab_size,
+        BLOCK_SIZE,
+    )
+    # Even an all-masked row must finish reading its resume state on every
+    # warp before the stores reuse those slots.
+    tl.debug_barrier()
     tl.store(out_ptr + row, token)
-    tl.store(accepted_ptr + row, accepted_found)
+    tl.store(accepted_ptr + row, 1)
 
 
 def gumbel_sample_top_p_parallel_from_pools(
@@ -375,7 +455,7 @@ def gumbel_sample_top_p_parallel_from_pools(
     num_attempts: int = _TOP_P_PARALLEL_NUM_ATTEMPTS,
     num_tokens_per_req: int = 1,
 ) -> torch.Tensor:
-    """Block-parallel top-p-only Gumbel sampler."""
+    """Sample top-p rows. num_attempts controls parallel work only."""
     if logits.ndim != 2:
         raise ValueError("gumbel_sample_top_p_parallel_from_pools expects 2D logits")
     if logits.device.type != "cuda":
@@ -540,7 +620,7 @@ def gumbel_sample_top_p_parallel_from_pools(
         top_p_pool,
         req_pool_indices,
         row_total,
-        row_argmax,
+        row_candidate_logits,
         row_candidate_ids,
         local_scores,
         accepted,
@@ -552,26 +632,26 @@ def gumbel_sample_top_p_parallel_from_pools(
         num_warps=8,
         num_stages=3,
     )
-    if num_attempts < _TOP_P_REPAIR_NUM_ATTEMPTS:
-        _top_p_parallel_repair_kernel[(rows,)](
-            logits,
-            req_pool_indices,
-            temperature_pool,
-            top_p_pool,
-            seed_pool,
-            offsets_pool,
-            row_max,
-            row_total,
-            row_argmax,
-            accepted,
-            out,
-            logits_row_stride=logits.stride(0),
-            vocab_size=vocab_size,
-            BLOCK_SIZE=block_size,
-            START_ATTEMPT=num_attempts,
-            NUM_ATTEMPTS_TOTAL=_TOP_P_REPAIR_NUM_ATTEMPTS,
-            NUM_TOKENS_PER_REQ=num_tokens_per_req,
-            num_warps=4,
-            num_stages=3,
-        )
+    _top_p_parallel_repair_kernel[(rows,)](
+        logits,
+        req_pool_indices,
+        temperature_pool,
+        top_p_pool,
+        seed_pool,
+        offsets_pool,
+        row_max,
+        row_total,
+        row_argmax,
+        row_candidate_logits,
+        row_candidate_ids,
+        accepted,
+        out,
+        logits_row_stride=logits.stride(0),
+        vocab_size=vocab_size,
+        BLOCK_SIZE=block_size,
+        NUM_ATTEMPTS=num_attempts,
+        NUM_TOKENS_PER_REQ=num_tokens_per_req,
+        num_warps=4,
+        num_stages=3,
+    )
     return out[:rows]

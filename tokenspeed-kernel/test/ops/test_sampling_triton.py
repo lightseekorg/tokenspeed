@@ -801,6 +801,134 @@ def test_gumbel_top_k_top_p_qrita_verify_idx_mapping_matches_expanded_rows(
     torch.testing.assert_close(mapped, expanded)
 
 
+@pytest.mark.parametrize("parallel_attempts", [None, 3, 8])
+@pytest.mark.parametrize("keep", [128, 8])
+def test_gumbel_top_p_retry_distribution(
+    device: str, parallel_attempts: int | None, keep: int
+) -> None:
+    # One stream of consecutive positions, including offsets within a verify row.
+    rows, width, vocab_size = 8192, 4, 256
+    logits = torch.zeros((rows, vocab_size), device=device)
+    slots = torch.arange(rows // width, dtype=torch.int32, device=device)
+    temperature = torch.ones_like(slots, dtype=torch.float32)
+    top_p = torch.full_like(temperature, keep / vocab_size)
+    seeds = torch.full_like(slots, 424242, dtype=torch.int64)
+    offsets = slots.long() * width
+    if parallel_attempts is None:
+        samples = gumbel_sample_from_pools_generic(
+            logits,
+            slots,
+            temperature,
+            torch.full_like(slots, _TOP_K_DISABLED),
+            top_p,
+            seeds,
+            offsets,
+            torch.empty(rows, dtype=torch.int32, device=device),
+            num_tokens_per_req=width,
+        )
+    else:
+        block_size = 128
+        samples = gumbel_sample_top_p_parallel_from_pools(
+            logits,
+            slots,
+            temperature,
+            top_p,
+            seeds,
+            offsets,
+            *_top_p_parallel_scratch(
+                rows, vocab_size, block_size, parallel_attempts, device
+            ),
+            block_size=block_size,
+            num_attempts=parallel_attempts,
+            num_tokens_per_req=width,
+        )
+
+    # Equal logits retain the lowest IDs. Reusing the next position's noise
+    # inflates repeats, while falling back to argmax overweights token zero.
+    assert ((samples >= 0) & (samples < keep)).all()
+    expected = 1 / keep
+    tolerance = 6 * (expected * (1 - expected) / rows) ** 0.5
+    repeats = (samples[1:] == samples[:-1]).float().mean().item()
+    assert abs(repeats - expected) < tolerance
+    assert abs((samples == 0).float().mean().item() - expected) < tolerance
+
+
+def test_gumbel_top_p_parallel_attempt_count_preserves_seeded_draws(
+    device: str,
+) -> None:
+    # Compare consecutive decode positions with the same positions grouped
+    # into verify rows. A small nucleus exercises retries past the fourth draw.
+    rows, width, vocab_size = 512, 8, 4097
+    rng = torch.Generator(device=device).manual_seed(1234)
+    logits = torch.randn((rows, vocab_size), generator=rng, device=device)
+    logits = (logits * 2).bfloat16().float()
+    slots = torch.arange(rows, dtype=torch.int32, device=device)
+    temperature = torch.ones(rows, device=device)
+    top_p = torch.full_like(temperature, 0.1)
+    seeds = torch.full_like(slots, 424242, dtype=torch.int64)
+    offsets = slots.long() + 10000
+
+    def sample(attempts: int, positions: int) -> torch.Tensor:
+        return gumbel_sample_top_p_parallel_from_pools(
+            logits,
+            slots[::positions].contiguous(),
+            temperature,
+            top_p,
+            seeds,
+            offsets,
+            *_top_p_parallel_scratch(rows, vocab_size, 1024, attempts, device),
+            block_size=1024,
+            num_attempts=attempts,
+            num_tokens_per_req=positions,
+        )
+
+    def check_widths() -> None:
+        expected = sample(3, 1)
+        for attempts in (4, 1, 8):
+            torch.testing.assert_close(
+                sample(attempts, width), expected, rtol=0, atol=0
+            )
+
+    check_widths()
+
+    # Put a CDF boundary across blocks. Each group of eight positions
+    # shares the same probabilities and top-p, including a ragged last block.
+    peaks = torch.randn((rows // width, 5), device=device, generator=rng)
+    logits.fill_(-torch.inf)
+    logits[:, ::1024] = peaks.repeat_interleave(width, dim=0)
+    ranked = peaks.double().softmax(-1).sort(descending=True).values
+    top_p.copy_(ranked[:, :3].sum(-1).repeat_interleave(width))
+    check_widths()
+
+    # Pruning equal logits must also use the rejected token's ID.
+    logits.zero_()
+    top_p.fill_(0.01)
+    check_widths()
+
+
+def test_gumbel_generic_min_p_retries_preserve_relative_weights(device: str) -> None:
+    rows = 4096
+    logits = torch.full((rows, 257), -2.0, device=device)
+    # Only two tokens survive min-p, with odds 2:1 and little original mass.
+    logits[:, 0] = 0.0
+    logits[:, -1] = -0.69314718
+    slots = torch.arange(rows, dtype=torch.int32, device=device)
+    temperature = torch.ones(rows, device=device)
+    samples = gumbel_sample_from_pools_generic(
+        logits,
+        slots,
+        temperature,
+        torch.full_like(slots, _TOP_K_DISABLED),
+        torch.ones_like(temperature),
+        torch.full_like(slots, 424242, dtype=torch.int64),
+        slots.long(),
+        torch.empty_like(slots),
+        min_p_pool=torch.full_like(temperature, 0.4),
+    )
+    assert ((samples == 0) | (samples == 256)).all()
+    assert abs((samples == 0).float().mean().item() - 2 / 3) < 0.04
+
+
 def test_gumbel_top_p_parallel_samples_allowed_set(device: str) -> None:
     torch.manual_seed(456)
     rows, vocab_size = 6, 4097

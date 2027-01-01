@@ -1,5 +1,24 @@
 # Sampling kernels
 
+## Triton Gumbel retries
+
+With top-k disabled, the generic and parallel top-p samplers derive a seed
+from the request seed and absolute position. The high and low words of the
+random counter encode the attempt and token ID. Attempt zero preserves the
+unfiltered draw, and retries cannot consume the next position's draw.
+
+The first four proposals use the full vocabulary regardless of parallel
+width. Starting with the fourth rejection, each rejected candidate excludes
+itself and all lower-ranked tokens from the next proposal. A parallel
+winner outside that prefix is recomputed with the same noise on the
+remaining tokens. Close CDF comparisons use serial summation so rounding
+cannot make the acceptance decision depend on the parallel width. Top-p
+and min-p both retain prefixes in descending logit order with lower IDs
+first on ties. This strictly shrinks the search without removing any valid
+token or changing their relative weights. Top-p always uses the original
+row mass. There is no fixed retry limit that would bias the result toward
+the highest logit.
+
 ## Packed grammar masks on Ascend
 
 The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation
@@ -138,20 +157,45 @@ arithmetic and residual scan, replacing the batch gather with 64-bit row
 addressing so every sampling backend (chain, block, synthetic, and full) reads
 the proposal pool directly without a gather buffer.
 
-For draft-probability chain verification at large vocabularies
-(`vocab_size >= 32768` and `2 <= num_draft <= 8`),
+For draft-probability chain verification with `vocab_size >= 32768`,
+`2 <= num_draft <= 8` and at most 65535 vocabulary tiles,
 `tokenspeed_kernel.ops.sampling.cuda.chain_speculative_sampling_target_only`
-dispatches to a three-launch tiled Triton path (`BLOCK_V = 4096`) with PDL
-synchronization and `evict_first` streaming loads instead of FlashInfer's
-single-CTA-per-row loop. Launch 1 evaluates per-row prefix acceptance; launch 2
-parallelizes per-tile `max(q - p, 0)` (or bonus `q`) mass reductions across
-`(batch_size, tiles)` CTAs; launch 3 locates the winning tile and draws the
-final token with 64-bit row/slot offsets and fresh per-call `tile_mass`
-scratch, reserving `vocab_size - 1` for genuinely zero residual mass and
-falling back on FP32 scan misses to the last positive tile and token. Because
-every row reduces over fixed tiles independently of batch size, the path is
-batch-invariant across all row counts. Smaller vocabularies and target-only
-verification stay on the FlashInfer CUDA kernel.
+dispatches three Triton kernels with optional PDL synchronization. The first
+evaluates prefix acceptance per row. The second uses `evict_first` loads to
+sum `max(target - draft, 0)` or bonus target probabilities per tile. The third
+reads the per-call `tile_mass` scratch, locates the winning tile and draws the
+final token. The last two kernels use 4 warps and fixed 2048-token tiles to
+limit FP64 scan cost and keep reductions independent of batch size.
+Other geometries and target-only verification use the FlashInfer CUDA kernel.
+Its probabilistic acceptance step rejects zero-probability proposals even
+when the coin is zero. The explicit direct-accept threshold is unchanged.
+
+For residual and bonus draws, the dense CUDA chain kernel, tiled Triton path
+and `chain_verify_draft_probs` preserve small tail increments using FP64 for
+tile masses, the scaled draw and the inclusive CDF. On SM103, where FP64
+throughput is low, they first accumulate normalized weights in signed 64-bit
+integers with 62 fractional bits (Q62). The sparse CUDA chain kernel uses
+Q62 on all architectures so it can sum tiles independently of reduction order.
+When the tile count exceeds the block's thread count, the sparse draw
+reduces the row total and scans the existing tile masses in chunks. Only the
+cutoff, winning tile and preceding mass need to survive the scan, so shared
+memory stays bounded as the vocabulary grows.
+
+Truncation loses less than one unit per weight. If the integer mass vanishes
+or the draw is within a vocabulary's worth of units of a bin boundary, these
+paths rescan that row in FP64 with the same coin. Outside SM103 the sparse
+kernel widens this margin to cover rounding in the dense FP64 reduction.
+Deferred targets use FP64 directly because the rescan requires a materialized
+probability row.
+
+The first positive weight with `CDF > draw` wins. If a tile sum crosses
+the draw but the scan misses due to rounding,
+the last positive token in that tile wins. If no tile crosses, the last
+positive token in the row wins. FP32 rounding can leave no positive
+residual after rejecting a recorded positive-probability proposal. In that
+case these paths select the lowest token ID maximizing the target probability.
+Empty FlashInfer rows without a valid proposal or positive target retain
+`vocab_size - 1`.
 
 When a `DeferredTargetProbs` descriptor accompanies `target_probs` (via
 `try_verify_softmax_deferred` and `triton_large_vocab_softmax_deferred`),
@@ -169,8 +213,10 @@ raises `ValueError` rather than falling back to FlashInfer CUDA.
 
 For finite top-k, Triton's `target_probs_from_pools` clears each tile of the
 dense target row while selecting that tile's candidates. The next launch
-merges candidates, applies top-p and scatters the normalized probabilities.
-This keeps excluded tokens at zero when the output buffer is reused.
+merges candidates, applies top-p and divides the retained max-shifted weights
+by their sum before scattering. This avoids losing the normalization term
+when the temperature is small and keeps the total bounded for Q62 draws.
+Excluded tokens stay zero when the output buffer is reused.
 
 ## Packed probability sampling
 
@@ -439,11 +485,11 @@ outside bitwise envelopes (and without output logprobs),
 `triton_large_vocab_softmax_deferred`. Pass 1 is unchanged; pass 2 early-exits
 non-zero tiles of greedy and uncut rows, reduces tile 0 into per-row
 `row_state` and `row_stats` (`(gshift, inv_t, inv_sum)`), and materializes
-dense FP32 probabilities only for filtered rows. When FP32 rounding leaves zero
-positive residual mass after a deferred chain rejection, the verifier falls
-back to the target distribution so it never emits a zero-probability or
-grammar-masked token. All per-row descriptors and partial buffers are allocated
-per call so no device memory is retained after release.
+dense FP32 probabilities only for filtered rows. Per-tile target maxima let
+deferred chain verification recover the same lowest-ID maximum on an empty
+residual without reading unmaterialized rows. All per-row descriptors and
+partial buffers are allocated per call so no device memory is retained after
+release.
 
 ## Vocabulary-parallel top-k
 

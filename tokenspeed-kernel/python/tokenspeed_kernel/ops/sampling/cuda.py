@@ -75,14 +75,22 @@ fused_topk_topp_available = False
 sparse_speculative_sampling_available = False
 
 # Tiled Triton chain verification splits large vocabularies across CTAs to
-# raise SM occupancy while keeping fixed-tile FP32 reductions batch-invariant.
-_CHAIN_VERIFY_BLOCK_V = 4096
+# raise SM occupancy while keeping fixed-tile reductions batch-invariant.
+_CHAIN_VERIFY_BLOCK_V = 2048
 _CHAIN_VERIFY_MIN_VOCAB = 32768
 _CHAIN_VERIFY_MAX_DRAFT = 8
 
 if current_platform().is_nvidia:
     try:
         from tokenspeed_kernel._triton import tl, triton
+        from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
+            _chain_bin,
+            _chain_cut,
+            _chain_mass,
+            _draw_chain_row,
+            _empty_residual_target_mode,
+            _use_fixed_chain_mass,
+        )
         from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
             block_speculative_sampling_sparse_q,
             chain_speculative_sampling_sparse_q,
@@ -226,21 +234,21 @@ if current_platform().is_nvidia:
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
 
-        # Keep model-fixed vocab and aligned 2D/3D table pointers/strides
-        # alignment-specialized so Triton emits 128-bit vectorized loads for
-        # BF16/FP16 logits and FP32 probability rows; runtime per-batch scalars
-        # and 1D per-row pointers stay unspecialized so batch-size changes
-        # never recompile.
+        # Keep the FP64 reduction and scan order independent of input alignment.
+        # Vectorized loads can round a near-boundary tile mass down to the draw.
         @triton.jit(
             do_not_specialize=[
                 "tiles",
                 "reject_thresh",
             ],
             do_not_specialize_on_alignment=[
+                "target_probs_ptr",
+                "draft_probs_ptr",
+                "logits_ptr",
                 "pool_idx_ptr",
                 "accept_num_ptr",
                 "tile_mass_ptr",
-                "target_mass_ptr",
+                "target_peak_ptr",
                 "row_state_ptr",
                 "row_stats_ptr",
                 "tiles",
@@ -252,7 +260,7 @@ if current_platform().is_nvidia:
             pool_idx_ptr,
             accept_num_ptr,
             tile_mass_ptr,
-            target_mass_ptr,
+            target_peak_ptr,
             logits_ptr,
             row_state_ptr,
             row_stats_ptr,
@@ -313,7 +321,7 @@ if current_platform().is_nvidia:
                         tile_sum = target_sum
                     tl.store(tile_mass_ptr + row * tiles + tile, tile_sum)
                     if acc < num_draft - 1:
-                        tl.store(target_mass_ptr + row * tiles + tile, target_sum)
+                        tl.store(target_peak_ptr + row * tiles + tile, target_sum)
                     if enable_pdl:
                         tl.extra.cuda.gdc_launch_dependents()
                     return
@@ -380,10 +388,14 @@ if current_platform().is_nvidia:
                 p = tl.where(p > reject_thresh, 0.0, p)
                 diff = tl.maximum(q - p, 0.0)
                 if has_deferred:
-                    tl.store(target_mass_ptr + row * tiles + tile, tl.sum(q, axis=0))
+                    tl.store(target_peak_ptr + row * tiles + tile, tl.max(q, axis=0))
             else:
                 diff = q
-            tl.store(tile_mass_ptr + row * tiles + tile, tl.sum(diff, axis=0))
+            fixed: tl.constexpr = tile_mass_ptr.dtype.element_ty == tl.int64
+            tl.store(
+                tile_mass_ptr + row * tiles + tile,
+                tl.sum(_chain_mass(diff, fixed), axis=0),
+            )
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
 
@@ -394,11 +406,15 @@ if current_platform().is_nvidia:
             ],
             do_not_specialize_on_alignment=[
                 "predicts_ptr",
+                "candidates_ptr",
+                "target_probs_ptr",
+                "draft_probs_ptr",
+                "logits_ptr",
                 "pool_idx_ptr",
                 "accept_num_ptr",
                 "final_coins_ptr",
                 "tile_mass_ptr",
-                "target_mass_ptr",
+                "target_peak_ptr",
                 "row_state_ptr",
                 "row_stats_ptr",
                 "tiles",
@@ -406,13 +422,14 @@ if current_platform().is_nvidia:
         )
         def _triton_chain_verify_sample(
             predicts_ptr,
+            candidates_ptr,
             target_probs_ptr,
             draft_probs_ptr,
             pool_idx_ptr,
             accept_num_ptr,
             final_coins_ptr,
             tile_mass_ptr,
-            target_mass_ptr,
+            target_peak_ptr,
             logits_ptr,
             row_state_ptr,
             row_stats_ptr,
@@ -442,125 +459,137 @@ if current_platform().is_nvidia:
                 tile_mass_ptr + row * tiles + t_offs, mask=t_mask, other=0.0
             )
             total = tl.sum(masses, axis=0)
-            if has_deferred:
-                # FP32 rounding can leave zero positive residual mass after
-                # rejection even on valid support; fall back to the target law
-                # (as block verification does) instead of emitting vocab - 1.
-                use_target_fallback = (acc < num_draft - 1) & (total <= 0.0)
-                if use_target_fallback:
-                    masses = tl.load(
-                        target_mass_ptr + row * tiles + t_offs,
-                        mask=t_mask,
-                        other=0.0,
-                    )
-                    total = tl.sum(masses, axis=0)
-            else:
-                use_target_fallback = False
             cum = tl.cumsum(masses, axis=0)
-            u = tl.load(final_coins_ptr + row).to(tl.float32) * total
-            hit = t_mask & (masses > 0.0) & (cum > u)
-            blk = tl.min(tl.where(hit, t_offs, tiles), axis=0)
-            last_tile = tl.max(tl.where(t_mask & (masses > 0.0), t_offs, -1), axis=0)
+            fixed: tl.constexpr = tile_mass_ptr.dtype.element_ty == tl.int64
+            coin = tl.load(final_coins_ptr + row)
+            u = _chain_cut(coin, total, fixed)
+            tile_hit = t_mask & (masses > 0) & (cum > u)
+            blk = tl.min(tl.where(tile_hit, t_offs, tiles), axis=0)
+            last_tile = tl.max(tl.where(t_mask & (masses > 0), t_offs, -1), axis=0)
             blk = tl.where(blk < tiles, blk, last_tile)
-            sampled = (vocab_size - 1) + tl.zeros((), dtype=tl.int32)
-            if (total > 0.0) & (blk >= 0):
+            target_base = target_probs_ptr + row * tp_row_stride + acc * tp_step_stride
+            slot = row
+            if has_pool_idx:
+                slot = tl.load(pool_idx_ptr + row).to(tl.int64)
+            draft_base = draft_probs_ptr + slot * dp_slot_stride + acc * dp_step_stride
+            sampled = tl.full((), -1, tl.int32)
+            if has_deferred:
+                # Unmaterialized rows cannot be rescanned through target_probs.
+                # Find the first tile containing the mode, then its first maximum.
+                use_mode = (acc < num_draft - 1) & (total == 0.0)
+                if use_mode:
+                    draft_id = tl.load(candidates_ptr + row * num_draft + acc + 1)
+                    proposal = tl.load(draft_base + draft_id)
+                    peaks = tl.load(
+                        target_peak_ptr + row * tiles + t_offs, mask=t_mask, other=0.0
+                    )
+                    valid = (proposal > 0.0) & (proposal <= reject_thresh)
+                    best = tl.max(peaks, axis=0)
+                    first = tl.min(tl.where(peaks == best, t_offs, tiles), axis=0)
+                    blk = tl.where(valid & (best > 0.0), first, -1)
+            else:
+                use_mode = False
+            if (blk >= 0) & ((total > 0) | use_mode):
+                flat_row = row * num_draft + acc
                 if has_deferred:
-                    flat_row = row * num_draft + acc
                     state = tl.load(row_state_ptr + flat_row)
                     is_greedy = state >= 0
+                    is_uncut = state == _DEFERRED_UNCUT
                 else:
-                    flat_row = row * num_draft + acc
-                    state = tl.zeros((), dtype=tl.int32)
                     is_greedy = False
+                    is_uncut = False
+                    state = tl.zeros((), dtype=tl.int32)
                 if is_greedy:
-                    sampled = state.to(tl.int32)
+                    sampled = state
                 else:
-                    before = tl.sum(tl.where(t_offs == blk - 1, cum, 0.0), axis=0)
                     cols = blk * block_v + tl.arange(0, block_v)
                     mask = cols < vocab_size
-                    if has_deferred:
-                        if state == _DEFERRED_UNCUT:
-                            stats_base = flat_row * 3
-                            gshift = tl.load(row_stats_ptr + stats_base)
-                            inv_t = tl.load(row_stats_ptr + stats_base + 1)
-                            inv_sum = tl.load(row_stats_ptr + stats_base + 2)
-                            logits_base = logits_ptr + flat_row * logits_row_stride
-                            x = tl.load(
-                                logits_base + cols,
-                                mask=mask,
-                                other=-float("inf"),
-                            ).to(tl.float32)
-                            has_mass = inv_sum == inv_sum
-                            q = tl.where(
-                                mask,
+                    if is_uncut:
+                        stats_base = flat_row * 3
+                        gshift = tl.load(row_stats_ptr + stats_base)
+                        inv_t = tl.load(row_stats_ptr + stats_base + 1)
+                        inv_sum = tl.load(row_stats_ptr + stats_base + 2)
+                        logits_base = logits_ptr + flat_row * logits_row_stride
+                        x = tl.load(
+                            logits_base + cols,
+                            mask=mask,
+                            other=-float("inf"),
+                        ).to(tl.float32)
+                        has_mass = inv_sum == inv_sum
+                        q = tl.where(
+                            mask,
+                            tl.where(
+                                has_mass,
                                 tl.where(
-                                    has_mass,
-                                    tl.where(
-                                        x != -float("inf"),
-                                        tl.exp2((x - gshift) * inv_t) * inv_sum,
-                                        0.0,
-                                    ),
-                                    float("nan"),
+                                    x != -float("inf"),
+                                    tl.exp2((x - gshift) * inv_t) * inv_sum,
+                                    0.0,
                                 ),
-                                0.0,
-                            ).to(tl.float32)
-                        else:
-                            target_base = (
-                                target_probs_ptr
-                                + row * tp_row_stride
-                                + acc * tp_step_stride
-                            )
-                            q = tl.load(
-                                target_base + cols,
+                                float("nan"),
+                            ),
+                            0.0,
+                        ).to(tl.float32)
+                    else:
+                        q = tl.load(target_base + cols, mask=mask, other=0.0).to(
+                            tl.float32
+                        )
+                    if use_mode:
+                        best = tl.max(q, axis=0)
+                        sampled = tl.min(
+                            tl.where(mask & (q == best), cols, vocab_size), axis=0
+                        )
+                    else:
+                        before = tl.sum(tl.where(t_offs == blk - 1, cum, 0), axis=0)
+                        if acc < num_draft - 1:
+                            p = tl.load(
+                                draft_base + cols,
                                 mask=mask,
                                 other=0.0,
                             ).to(tl.float32)
-                    else:
-                        target_base = (
-                            target_probs_ptr
-                            + row * tp_row_stride
-                            + acc * tp_step_stride
-                        )
-                        q = tl.load(
-                            target_base + cols,
-                            mask=mask,
-                            other=0.0,
-                        ).to(tl.float32)
-                    if has_deferred:
-                        use_residual = (acc < num_draft - 1) & (~use_target_fallback)
-                    else:
-                        use_residual = acc < num_draft - 1
-                    if use_residual:
-                        if has_pool_idx:
-                            slot = tl.load(pool_idx_ptr + row).to(tl.int64)
+                            p = tl.where(p > reject_thresh, 0.0, p)
+                            diff = tl.maximum(q - p, 0.0)
                         else:
-                            slot = row
-                        draft_base = (
-                            draft_probs_ptr
-                            + slot * dp_slot_stride
-                            + acc * dp_step_stride
-                        )
-                        p = tl.load(
-                            draft_base + cols,
-                            mask=mask,
-                            other=0.0,
-                        ).to(tl.float32)
-                        p = tl.where(p > reject_thresh, 0.0, p)
-                        diff = tl.maximum(q - p, 0.0)
-                    else:
-                        diff = q
-                    prefix = before + tl.cumsum(diff, axis=0)
-                    cand = tl.min(
-                        tl.where(mask & (diff > 0.0) & (prefix > u), cols, vocab_size),
-                        axis=0,
+                            diff = q
+                        weights = _chain_mass(diff, fixed)
+                        prefix = before + tl.cumsum(weights, axis=0)
+                        last_tok = tl.full((), -1, tl.int32)
+                        if fixed:
+                            hit = mask & _chain_bin(
+                                prefix, weights, u, vocab_size, True
+                            )
+                        else:
+                            # Reuse the FP32 validity mask for the scan and recovery.
+                            positive = mask & (diff > 0.0)
+                            hit = positive & (prefix > u)
+                            last_tok = tl.max(tl.where(positive, cols, -1), axis=0)
+                        cand = tl.min(tl.where(hit, cols, vocab_size), axis=0)
+                        sampled = tl.where(cand < vocab_size, cand, last_tok)
+            if fixed:
+                if sampled < 0:
+                    q_cols = tl.where(acc < num_draft - 1, vocab_size, 0)
+                    sampled = _draw_chain_row(
+                        target_base,
+                        draft_base,
+                        q_cols,
+                        vocab_size,
+                        reject_thresh,
+                        coin,
+                        block_v,
+                        False,
                     )
-                    last_tok = tl.max(tl.where(mask & (diff > 0.0), cols, -1), axis=0)
-                    sampled = tl.where(
-                        cand < vocab_size,
-                        cand,
-                        tl.where(last_tok >= 0, last_tok, vocab_size - 1),
-                    ).to(tl.int32)
-            tl.store(predicts_ptr + row * num_draft + acc, sampled)
+            if not has_deferred:
+                if (sampled < 0) & (acc < num_draft - 1):
+                    # Only a recorded proposal can lose its residual to FP32 rounding.
+                    # Keep the sentinel for padding and absent proposals.
+                    draft_id = tl.load(candidates_ptr + row * num_draft + acc + 1)
+                    proposal = tl.load(draft_base + draft_id)
+                    if (proposal > 0.0) & (proposal <= reject_thresh):
+                        best, token = _empty_residual_target_mode(
+                            target_base, vocab_size, block_v
+                        )
+                        sampled = tl.where(best > 0.0, token, sampled)
+            sampled = tl.where(sampled >= 0, sampled, vocab_size - 1)
+            tl.store(predicts_ptr + row * num_draft + acc, sampled.to(tl.int32))
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
 
@@ -618,6 +647,8 @@ if current_platform().is_nvidia:
                 batch_size <= 0
                 or not 2 <= num_draft <= _CHAIN_VERIFY_MAX_DRAFT
                 or vocab_size < _CHAIN_VERIFY_MIN_VOCAB
+                # One CTA per vocabulary tile on CUDA's 16-bit grid.y axis.
+                or vocab_size > 65535 * _CHAIN_VERIFY_BLOCK_V
             ):
                 return False
             if device.type != "cuda":
@@ -864,12 +895,14 @@ if current_platform().is_nvidia:
                 logits_row_stride = 0
             thresh = float(reject_draft_prob_threshold)
             with torch.cuda.device(target_probs.device):
+                # The fixed-point boundary rescan needs a materialized target row.
+                fixed = not has_deferred and _use_fixed_chain_mass()
                 tile_mass = torch.empty(
                     (batch_size, tiles),
-                    dtype=torch.float32,
+                    dtype=torch.int64 if fixed else torch.float64,
                     device=target_probs.device,
                 )
-                target_mass = (
+                target_peak = (
                     torch.empty(
                         (batch_size, tiles),
                         dtype=torch.float32,
@@ -910,7 +943,7 @@ if current_platform().is_nvidia:
                     pool_ptr,
                     accept_token_num,
                     tile_mass,
-                    target_mass,
+                    target_peak,
                     logits_ptr,
                     row_state_ptr,
                     row_stats_ptr,
@@ -927,18 +960,19 @@ if current_platform().is_nvidia:
                     has_deferred=has_deferred,
                     block_v=_CHAIN_VERIFY_BLOCK_V,
                     enable_pdl=use_pdl,
-                    num_warps=8,
+                    num_warps=4,
                     **pdl_kw,
                 )
                 _triton_chain_verify_sample[(batch_size,)](
                     predicts,
+                    candidates,
                     target_probs,
                     draft_probs,
                     pool_ptr,
                     accept_token_num,
                     uniform_samples_for_final_sampling,
                     tile_mass,
-                    target_mass,
+                    target_peak,
                     logits_ptr,
                     row_state_ptr,
                     row_stats_ptr,
@@ -956,7 +990,7 @@ if current_platform().is_nvidia:
                     block_v=_CHAIN_VERIFY_BLOCK_V,
                     pad_tiles=pad_tiles,
                     enable_pdl=use_pdl,
-                    num_warps=8,
+                    num_warps=4,
                     **pdl_kw,
                 )
 
@@ -983,9 +1017,9 @@ if current_platform().is_nvidia:
 
             Large-vocabulary draft-probability verification
             (``vocab_size >= 32768`` and ``2 <= num_draft <= 8``) runs a
-            three-launch tiled Triton reduction that is batch-invariant across
-            all row counts. Smaller vocabularies and target-only verification
-            use the FlashInfer CUDA kernel.
+            three-launch tiled Triton reduction when the tiles fit grid.y.
+            It is batch-invariant across all row counts. Other geometries and
+            target-only verification use the FlashInfer CUDA kernel.
 
             Args:
                 predicts: ``[bs * N]`` int32 output tokens written in place for

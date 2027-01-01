@@ -670,11 +670,15 @@ even with a fixed seed. With `enable_output_logprobs`, standard chain
 verification stays on the materialized renormalized path, while block and
 synthetic verification still reuse the FP32 softmax for unfiltered rows. Greedy
 rows use the lowest ID with a maximal logit. Filtered stochastic rows retain
-their usual Top-K and Top-P normalization. Deferred standard chain verification
-falls back to the target distribution if FP32 rounding leaves zero positive
-residual mass after rejection, matching block verification so a rejected row
-never emits a masked token. Materialized standard chain verification and
-bitwise envelopes keep the second normalization for every verification method.
+their usual Top-K and Top-P normalization. Materialized standard chain
+verification and bitwise envelopes keep the second normalization.
+
+When FP32 rounding leaves no positive residual after rejecting a recorded
+positive-probability proposal, FlashInfer standard chain verification selects
+the lowest ID with maximal target probability. This applies to dense and
+sparse proposals and to deferred targets. Empty targets keep the last-ID
+sentinel. A missing proposal samples the full target without subtracting a
+draft. Block verification still samples the target on an empty residual.
 
 Sampled DSpark drafts can record greedy and unfiltered proposals directly
 when the fused filter skips those rows. With direct recording on the CUDA

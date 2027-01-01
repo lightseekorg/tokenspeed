@@ -29,10 +29,10 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.sampling.triton.common import TOP_K_DISABLED
+from tokenspeed_kernel.ops.sampling.triton.topp import _sample_top_p_row
 
 _GENERIC_GUMBEL_BLOCK_SIZE = 2048
 _GENERIC_GUMBEL_TOP_K_PAD = 128
-_GENERIC_GUMBEL_NUM_ATTEMPTS = 8
 
 
 @triton.jit
@@ -50,7 +50,6 @@ def _gumbel_sample_generic_pool_kernel(
     vocab_size: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     TOPK_PAD: tl.constexpr,
-    NUM_ATTEMPTS: tl.constexpr,
     TOP_K_DISABLED: tl.constexpr,
     NUM_TOKENS_PER_REQ: tl.constexpr,
 ):
@@ -138,6 +137,26 @@ def _gumbel_sample_generic_pool_kernel(
             top_ids = tl.where(replace, cand_id, top_ids)
             remaining = tl.where(cols == cand_id, float("-inf"), remaining)
 
+    position_seed = tl.randint(seed, offset)
+    if top_k_disabled:
+        token = _sample_top_p_row(
+            logits_ptr + row.to(tl.int64) * logits_row_stride,
+            temperature,
+            top_p,
+            tl.where(min_p > 0, row_max + min_p_log_threshold, -float("inf")),
+            position_seed,
+            row_max,
+            row_argmax,
+            None,
+            tl.full((), 0, tl.int32),
+            tl.full((), float("-inf"), tl.float32),
+            tl.full((), 0, tl.int32),
+            vocab_size,
+            BLOCK_SIZE,
+        )
+        tl.store(out_ptr + row, token)
+        return
+
     sorted_vals = tl.full((TOPK_PAD,), float("-inf"), tl.float32)
     sorted_ids = tl.full((TOPK_PAD,), 2147483647, tl.int32)
     work_vals = top_vals
@@ -170,81 +189,16 @@ def _gumbel_sample_generic_pool_kernel(
         & (sorted_vals >= top_max + min_p_log_threshold)
     )
 
-    finite_seed = tl.randint(seed, offset)
     finite_rand_offsets = tl.where(top_keep, sorted_ids, 0)
-    finite_uniform = tl.maximum(tl.rand(finite_seed, finite_rand_offsets), 1.0e-7)
+    finite_uniform = tl.maximum(tl.rand(position_seed, finite_rand_offsets), 1.0e-7)
     finite_gumbel = -tl.log(-tl.log(finite_uniform))
     finite_scores = tl.where(top_keep, sorted_vals + finite_gumbel, float("-inf"))
     finite_score = tl.max(finite_scores, axis=0)
-    finite_token = tl.min(
+    token = tl.min(
         tl.where(finite_scores == finite_score, sorted_ids, 2147483647),
         axis=0,
     )
 
-    disabled_token = tl.full((), 2147483647, tl.int32)
-    disabled_found = tl.full((), 0, tl.int32)
-    # The attempts serve only a disabled top-k, and only until one accepts
-    # (later ones never take).
-    attempts = tl.where(top_k_disabled, NUM_ATTEMPTS, 0)
-    attempt = tl.full((), 0, tl.int32)
-    while (attempt < attempts) & (disabled_found == 0):
-        attempt_seed = tl.randint(seed, offset + attempt)
-        best_score = tl.full((), float("-inf"), tl.float32)
-        best_id = tl.full((), 2147483647, tl.int32)
-        best_logit = tl.full((), float("-inf"), tl.float32)
-
-        for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
-            cols = start + token_offsets
-            mask = cols < vocab_size
-            vals = tl.load(
-                logits_ptr + row.to(tl.int64) * logits_row_stride + cols,
-                mask=mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            vals = vals / temperature
-            uniform = tl.maximum(tl.rand(attempt_seed, cols), 1.0e-7)
-            gumbel = -tl.log(-tl.log(uniform))
-            scores = tl.where(mask, vals + gumbel, float("-inf"))
-            block_score = tl.max(scores, axis=0)
-            block_id = tl.min(tl.where(scores == block_score, cols, 2147483647), axis=0)
-            block_logit = tl.max(
-                tl.where(cols == block_id, vals, float("-inf")), axis=0
-            )
-            better = (block_score > best_score) | (
-                (block_score == best_score) & (block_id < best_id)
-            )
-            best_score = tl.where(better, block_score, best_score)
-            best_id = tl.where(better, block_id, best_id)
-            best_logit = tl.where(better, block_logit, best_logit)
-
-        total = tl.full((), 0.0, tl.float32)
-        before = tl.full((), 0.0, tl.float32)
-        for start in tl.range(0, vocab_size, BLOCK_SIZE, num_stages=3):
-            cols = start + token_offsets
-            mask = cols < vocab_size
-            vals = tl.load(
-                logits_ptr + row.to(tl.int64) * logits_row_stride + cols,
-                mask=mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            vals = vals / temperature
-            weights = tl.exp(vals - row_max)
-            weights = tl.where(mask, weights, 0.0)
-            total += tl.sum(weights, axis=0)
-            before_mask = (vals > best_logit) | (
-                (vals == best_logit) & (cols < best_id)
-            )
-            before += tl.sum(tl.where(mask & before_mask, weights, 0.0), axis=0)
-
-        min_p_accept = best_logit >= row_max + min_p_log_threshold
-        accepted = (before < (top_p * total)) & min_p_accept
-        take = accepted
-        disabled_token = tl.where(take, best_id, disabled_token)
-        disabled_found = tl.where(accepted, 1, disabled_found)
-        attempt += 1
-
-    disabled_token = tl.where(disabled_found != 0, disabled_token, row_argmax)
-    token = tl.where(top_k_disabled, disabled_token, finite_token)
     tl.store(out_ptr + row, token)
 
 
@@ -321,7 +275,6 @@ def gumbel_sample_from_pools_generic(
         vocab_size=vocab_size,
         BLOCK_SIZE=_GENERIC_GUMBEL_BLOCK_SIZE,
         TOPK_PAD=_GENERIC_GUMBEL_TOP_K_PAD,
-        NUM_ATTEMPTS=_GENERIC_GUMBEL_NUM_ATTEMPTS,
         TOP_K_DISABLED=TOP_K_DISABLED,
         NUM_TOKENS_PER_REQ=num_tokens_per_req,
         num_warps=8,

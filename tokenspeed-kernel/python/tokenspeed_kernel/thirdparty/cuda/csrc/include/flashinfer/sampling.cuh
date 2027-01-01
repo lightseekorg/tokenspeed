@@ -116,12 +116,12 @@ struct Float2SoftmaxReduceOp {
 };
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
-          BlockReduceAlgorithm REDUCE_ALGORITHM>
+          BlockReduceAlgorithm REDUCE_ALGORITHM, typename AccumT = float>
 struct SamplingTempStorage {
   union {
-    float deterministic_scan[BLOCK_THREADS / 32];
-    typename BlockScan<float, BLOCK_THREADS, SCAN_ALGORITHM>::TempStorage scan;
-    typename BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage reduce;
+    AccumT deterministic_scan[BLOCK_THREADS / 32];
+    typename BlockScan<AccumT, BLOCK_THREADS, SCAN_ALGORITHM>::TempStorage scan;
+    typename BlockReduce<AccumT, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage reduce;
     typename BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage reduce_int;
     typename BlockReduce<ValueCount<float>, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage
         reduce_value_count;
@@ -132,7 +132,7 @@ struct SamplingTempStorage {
     int32_t last_valid_id;
     float max_val;
     union {
-      float value;
+      AccumT value;
       ValueCount<float> pair;
     } block_aggregate;
   };
@@ -161,37 +161,37 @@ struct PartialSoftmaxResult {
  * \note This implementation is slower than the cub::BlockScan, but it is deterministic.
  */
 template <uint32_t VEC_SIZE, uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
-          BlockReduceAlgorithm REDUCE_ALGORITHM>
+          BlockReduceAlgorithm REDUCE_ALGORITHM, typename AccumT>
 __device__ __forceinline__ void DeterministicInclusiveSum(
-    const float* in_data, float* out_data,
-    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>* temp_storage) {
-  float* smem_prefix_sum = temp_storage->block_prim.deterministic_scan;
-  float thread_data[VEC_SIZE];
-  float thread_sum = 0;
+    const AccumT* in_data, AccumT* out_data,
+    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, AccumT>* temp_storage) {
+  AccumT* smem_prefix_sum = temp_storage->block_prim.deterministic_scan;
+  AccumT thread_data[VEC_SIZE];
+  AccumT thread_sum = 0;
 #pragma unroll
   for (uint32_t i = 0; i < VEC_SIZE; ++i) {
     thread_sum += in_data[i];
     thread_data[i] = thread_sum;
   }
 
-  float thread_exclusive_prefix_sum = thread_sum;
+  AccumT thread_exclusive_prefix_sum = thread_sum;
 
 #pragma unroll
   for (uint32_t offset = 1; offset < 32; offset *= 2) {
-    float tmp = __shfl_up_sync(0xffffffff, thread_exclusive_prefix_sum, offset);
+    AccumT tmp = __shfl_up_sync(0xffffffff, thread_exclusive_prefix_sum, offset);
     if ((threadIdx.x + 1) % (offset * 2) == 0) {
       thread_exclusive_prefix_sum += tmp;
     }
   }
 
-  float warp_sum = __shfl_sync(0xffffffff, thread_exclusive_prefix_sum, threadIdx.x | 0xffffffff);
   if (threadIdx.x % 32 == 31) {
+    smem_prefix_sum[threadIdx.x / 32] = thread_exclusive_prefix_sum;
     thread_exclusive_prefix_sum = 0;
   }
 
 #pragma unroll
   for (uint32_t offset = 16; offset >= 1; offset /= 2) {
-    float tmp = __shfl_xor_sync(0xffffffff, thread_exclusive_prefix_sum, offset);
+    AccumT tmp = __shfl_xor_sync(0xffffffff, thread_exclusive_prefix_sum, offset);
     if ((threadIdx.x + 1) % (offset * 2) == 0) {
       thread_exclusive_prefix_sum = tmp + thread_exclusive_prefix_sum;
     }
@@ -200,16 +200,15 @@ __device__ __forceinline__ void DeterministicInclusiveSum(
     }
   }
 
-  smem_prefix_sum[threadIdx.x / 32] = warp_sum;
   __syncthreads();
 
   if (threadIdx.x < 32) {
-    float warp_exclusive_prefix_sum =
+    AccumT warp_exclusive_prefix_sum =
         (threadIdx.x < BLOCK_THREADS / 32) ? smem_prefix_sum[threadIdx.x] : 0;
 
 #pragma unroll
     for (uint32_t offset = 1; offset < 32; offset *= 2) {
-      float tmp = __shfl_up_sync(0xffffffff, warp_exclusive_prefix_sum, offset);
+      AccumT tmp = __shfl_up_sync(0xffffffff, warp_exclusive_prefix_sum, offset);
       if ((threadIdx.x + 1) % (offset * 2) == 0) {
         warp_exclusive_prefix_sum += tmp;
       }
@@ -221,7 +220,7 @@ __device__ __forceinline__ void DeterministicInclusiveSum(
 
 #pragma unroll
     for (uint32_t offset = 16; offset >= 1; offset /= 2) {
-      float tmp = __shfl_xor_sync(0xffffffff, warp_exclusive_prefix_sum, offset);
+      AccumT tmp = __shfl_xor_sync(0xffffffff, warp_exclusive_prefix_sum, offset);
       if ((threadIdx.x + 1) % (offset * 2) == 0) {
         warp_exclusive_prefix_sum = tmp + warp_exclusive_prefix_sum;
       }
@@ -592,24 +591,45 @@ __global__ void OnlineSoftmaxReduceKernel(DType* logits, DType* output,
 #endif
 }
 
+// Q62 leaves a bit of headroom for normalized FP32 probabilities. The
+// positive residual is bounded by the target. Each truncation costs < 1 tick.
+template <typename AccumT>
+__device__ __forceinline__ AccumT SamplingMass(float x) {
+  if constexpr (std::is_same_v<AccumT, int64_t>) {
+    // floor(x * 2^62) from the FP32 significand, avoiding slow float-to-int64
+    // conversion on SM103. A right shift by 63 clears zeros and subnormals.
+    const unsigned bits = __float_as_uint(x);
+    const unsigned shift = min(127u - (bits >> 23), 63u);
+    const int64_t mantissa = (bits & 0x7fffff) | 0x800000;
+    return (mantissa << 39) >> shift;
+  } else {
+    return x;
+  }
+}
+
+// The high half gives floor(coin * total) without rounding a 62-bit sum.
+__device__ __forceinline__ int64_t ChainDrawCutoff(float coin, int64_t total) {
+  return coin >= 1 ? total : __umul64hi(__float2ull_rz(coin * 0x1p64f), total);
+}
+
 template <uint32_t VEC_SIZE, uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, bool DETERMINISTIC, bool TRACK_LAST_VALID,
-          typename Predicate>
+          typename Predicate, typename AccumT>
 __device__ __forceinline__ void DeviceSamplingFromProb(
-    uint32_t i, uint32_t d, Predicate pred, float u, vec_t<float, VEC_SIZE> prob_vec,
-    float& aggregate,
-    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>* temp_storage) {
+    uint32_t i, uint32_t d, Predicate pred, AccumT u, vec_t<float, VEC_SIZE> prob_vec,
+    AccumT& aggregate,
+    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, AccumT>* temp_storage) {
   const uint32_t tx = threadIdx.x;
-  float prob_greater_than_threshold[VEC_SIZE];
-  float inclusive_cdf[VEC_SIZE];
+  AccumT prob_greater_than_threshold[VEC_SIZE];
+  AccumT inclusive_cdf[VEC_SIZE];
   bool greater_than_u[VEC_SIZE], valid[VEC_SIZE];
 #pragma unroll
   for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-    prob_greater_than_threshold[j] = pred(prob_vec[j]) ? prob_vec[j] : 0;
+    prob_greater_than_threshold[j] = pred(prob_vec[j]) ? SamplingMass<AccumT>(prob_vec[j]) : 0;
     valid[j] = pred(prob_vec[j]) && (i * BLOCK_THREADS + tx) * VEC_SIZE + j < d;
   }
-  float aggregate_local =
-      BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage->block_prim.reduce)
+  AccumT aggregate_local =
+      BlockReduce<AccumT, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage->block_prim.reduce)
           .template Sum<VEC_SIZE>(prob_greater_than_threshold);
   if (tx == 0) {
     temp_storage->block_aggregate.value = aggregate_local;
@@ -622,15 +642,29 @@ __device__ __forceinline__ void DeviceSamplingFromProb(
       DeterministicInclusiveSum<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>(
           prob_greater_than_threshold, inclusive_cdf, temp_storage);
     } else {
-      BlockScan<float, BLOCK_THREADS, SCAN_ALGORITHM>(temp_storage->block_prim.scan)
+      BlockScan<AccumT, BLOCK_THREADS, SCAN_ALGORITHM>(temp_storage->block_prim.scan)
           .template InclusiveSum<VEC_SIZE>(prob_greater_than_threshold, inclusive_cdf);
-
-      __syncthreads();
     }
+    // Both scans read block_prim. Finish before adjacent differences reuse it.
+    __syncthreads();
 
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      greater_than_u[j] = (inclusive_cdf[j] + aggregate > u) && valid[j];
+      const AccumT end = inclusive_cdf[j] + aggregate;
+      if constexpr (std::is_same_v<AccumT, int64_t>) {
+        // Only accept a bin if every possible unrounded draw lies inside it.
+        // A miss asks the caller to rescan just this row with FP64.
+        int64_t margin = d;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 1030
+        // Sparse tiles reduce independently. Also cover the dense FP64 reduction
+        // order: for mass < 2 each addition costs at most 2^-52 (1024 ticks).
+        // Allow d additions each for the prefix and total, plus scaling and truncation.
+        margin *= 4096;
+#endif
+        greater_than_u[j] = end - prob_greater_than_threshold[j] <= u - margin && end > u + margin;
+      } else {
+        greater_than_u[j] = (end > u) && valid[j];
+      }
     }
 
     bool greater_than_u_diff[VEC_SIZE];
@@ -652,7 +686,6 @@ __device__ __forceinline__ void DeviceSamplingFromProb(
     __syncthreads();
   }
 
-  // Target-only chain sampling never reads this fallback index.
   if constexpr (TRACK_LAST_VALID) {
     int valid_index[VEC_SIZE];
 #pragma unroll
@@ -2134,6 +2167,95 @@ inline cudaError_t VerifyChainGreedy(
     return cudaSuccess;
 }
 
+// A genuine rejection can have no residual after FP32 normalization. Only
+// then reread the target, breaking ties by lowest token ID. Only lane 0
+// consumes the block result.
+template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+          BlockReduceAlgorithm REDUCE_ALGORITHM, typename DType>
+__device__ __forceinline__ int EmptyResidualTargetMode(
+    const DType* target, uint32_t d,
+    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, double>& storage) {
+  float best = 0;
+  int best_id = static_cast<int>(d - 1);
+  for (uint32_t i = threadIdx.x; i < d; i += BLOCK_THREADS) {
+    const float prob = target[i];
+    if (prob > best) {
+      best = prob;
+      best_id = static_cast<int>(i);
+    }
+  }
+  const double max_prob =
+      BlockReduce<double, BLOCK_THREADS, REDUCE_ALGORITHM>(storage.block_prim.reduce)
+          .Reduce(static_cast<double>(best), MaxReduceOp{});
+  if (threadIdx.x == 0) storage.max_val = static_cast<float>(max_prob);
+  __syncthreads();
+  return BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>(storage.block_prim.reduce_int)
+      .Reduce(best == storage.max_val ? best_id : static_cast<int>(d - 1), MinReduceOp{});
+}
+
+// Scan only through the crossing tile. Fixed-point draws return d when
+// truncation could change the chosen token, including a sub-tick residual.
+template <uint32_t VEC_SIZE, bool DETERMINISTIC, typename LoadResidual,
+          uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+          BlockReduceAlgorithm REDUCE_ALGORITHM, typename AccumT>
+__device__ __forceinline__ int DrawChainToken(
+    LoadResidual load_residual, uint32_t d, float coin,
+    SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, AccumT>& storage) {
+  constexpr bool fixed = std::is_same_v<AccumT, int64_t>;
+  const uint32_t tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
+  AccumT thread_mass = 0;
+  for (uint32_t i = 0; i < tiles; ++i) {
+    auto r = load_residual(i);
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      thread_mass += SamplingMass<AccumT>(r[j]);
+    }
+  }
+  const AccumT mass = BlockReduce<AccumT, BLOCK_THREADS, REDUCE_ALGORITHM>(storage.block_prim.reduce)
+                          .Sum(thread_mass);
+  if (threadIdx.x == 0) {
+    storage.block_aggregate.value = mass;
+    storage.sampled_id = d;
+  }
+  __syncthreads();
+  const AccumT total = storage.block_aggregate.value;
+  if (total == 0) return d;
+  AccumT u;
+  if constexpr (fixed) {
+    u = ChainDrawCutoff(coin, total);
+  } else {
+    u = coin * total;
+  }
+
+  AccumT running = 0;
+  int last_positive = -1;
+  for (uint32_t i = 0; i < tiles; ++i) {
+    auto r = load_residual(i);
+    if constexpr (!fixed) {
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        if (r[j] > 0) last_positive = (i * BLOCK_THREADS + threadIdx.x) * VEC_SIZE + j;
+      }
+    }
+    DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
+                           DETERMINISTIC, false>(
+        i, d, [](float x) { return x > 0; }, u, r, running, &storage);
+    if (running > u) break;
+  }
+  __syncthreads();
+  int token = storage.sampled_id;
+  if constexpr (!fixed) {
+    if (token == d) {
+      const int last = BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>(storage.block_prim.reduce_int)
+                           .Reduce(last_positive, MaxReduceOp{});
+      if (threadIdx.x == 0) storage.sampled_id = last;
+      __syncthreads();
+      token = storage.sampled_id;
+    }
+  }
+  return token;
+}
+
 // Chain speculative verification over one draft chain per CTA. Two accept
 // rules share the output layout (predicts / accept_index / accept_token_num)
 // and the residual sampler:
@@ -2169,10 +2291,9 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
     DType threshold_acc,
     DType reject_draft_prob_threshold) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
-  extern __shared__ __align__(alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
-      uint8_t smem_sampling[];
-  auto& temp_storage =
-      reinterpret_cast<SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>&>(smem_sampling);
+  using Storage = SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, double>;
+  extern __shared__ __align__(alignof(Storage)) uint8_t smem_chain_sampling[];
+  auto& temp_storage = reinterpret_cast<Storage&>(smem_chain_sampling);
 
   uint32_t num_accepted_tokens = 0;
   uint32_t num_speculative_steps = num_draft_tokens - 1;
@@ -2186,7 +2307,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   asm volatile("griddepcontrol.wait;");
 #endif
 
-  // Slot indirection changes only addresses, preserving the existing FP32 scan.
+  // Slot indirection changes only the proposal row address.
   const uint64_t draft_base =
       uint64_t(draft_pool_indices ? draft_pool_indices[bx] : bx) * num_draft_tokens * d;
   DType coin = uniform_samples[uint64_t(bx) * num_draft_tokens];
@@ -2200,6 +2321,7 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   // accepted). Draft-prob mode never sets it: relu(p - q) is already zero at
   // the rejected lane.
   IdType rejected_id = IdType(-1);
+  bool rejected_proposal = false;
 
   for (uint32_t i = 1; i < num_draft_tokens; i++) {
     // Get drafted next token.
@@ -2221,14 +2343,14 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
         cur_index++;
         accept_index[uint64_t(bx) * num_draft_tokens + i] = cur_index;
       } else {
+        rejected_proposal = draft_prob > 0;
         pos = i - 1;
         break;
       }
     } else {
-      // If target_porb is bigger than threshold_single, accept this token directly.
-      // Otherwise, accept this token with prob target_prob / threshold_acc. coin
-      // is a uniform random number in [0, 1).
-      if (target_prob >= threshold_single || coin <= target_prob / threshold_acc) {
+      // A zero coin must not accept a masked proposal through the probabilistic rule.
+      if (target_prob >= threshold_single ||
+          (target_prob > 0 && coin <= target_prob / threshold_acc)) {
         // accept the draft models output
         predicts[uint64_t(bx) * num_draft_tokens + i - 1] = draft_id;
         // get next coin and next token's prob offset
@@ -2258,173 +2380,44 @@ __global__ void ChainSpeculativeSamplingKernelTargetOnlyFastPath(
   const bool use_draft_probs =
       (draft_probs != nullptr) && (num_accepted_tokens != num_speculative_steps);
 
-  // sample from relu(target_probs - draft_probs)
-  DType sum_relu_q_minus_p(0);
-  vec_t<DType, VEC_SIZE> q_vec, p_vec;
-  DType relu_q_minus_p[VEC_SIZE];
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
-    q_vec.fill(DType(0));
-    p_vec.fill(DType(0));
-    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (use_draft_probs) {
-        // there is no draft_probs for the bonus token
-        p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      }
-    }
-    if constexpr (USE_DRAFT_PROB) {
-      // A sentinel row contributes nothing, so relu(q - 0) = q samples the
-      // full target distribution.
-#pragma unroll
-      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        p_vec[j] = (p_vec[j] > reject_draft_prob_threshold) ? DType(0) : p_vec[j];
-      }
-    } else {
-      // Register-level rejection mask: force p_vec[lane] = q_vec[lane] at the
-      // rejected token's lane so relu(q - p) = 0 there. Replaces the
-      // line-2181-style GMEM write+readback with a per-thread compare.
-      if (rejected_id != IdType(-1)) {
-#pragma unroll
-        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-          uint32_t global_idx = i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE + j;
-          if (global_idx == static_cast<uint32_t>(rejected_id)) {
-            p_vec[j] = q_vec[j];
-          }
-        }
-      }
+  const DType* target = target_probs + cur_prob_offset;
+  const DType* draft = use_draft_probs
+                           ? draft_probs + draft_base + (cur_prob_offset - target_base)
+                           : nullptr;
+  auto load_residual = [&](uint32_t tile) {
+    const uint32_t base = (tile * BLOCK_THREADS + tx) * VEC_SIZE;
+    vec_t<DType, VEC_SIZE> q, p;
+    q.fill(DType(0));
+    p.fill(DType(0));
+    if (base < d) {
+      q.load(target + base);
+      if (draft != nullptr) p.load(draft + base);
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      relu_q_minus_p[j] = max(q_vec[j] - p_vec[j], DType(0));
-    }
-    sum_relu_q_minus_p += BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-                              .Sum<VEC_SIZE>(relu_q_minus_p);
-    __syncthreads();
-  }
-  if (tx == 0) {
-    temp_storage.block_aggregate.value = sum_relu_q_minus_p;
-    temp_storage.sampled_id = d;
-  }
-  __syncthreads();
-  sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-
-  const bool fallback_target =
-      USE_DRAFT_PROB && use_draft_probs &&
-      (!(sum_relu_q_minus_p > DType(0)) || !isfinite(sum_relu_q_minus_p));
-  if (fallback_target) {
-    sum_relu_q_minus_p = DType(0);
-    for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
-      q_vec.fill(DType(0));
-      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      }
-#pragma unroll
-      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        relu_q_minus_p[j] = max(q_vec[j], DType(0));
-      }
-      sum_relu_q_minus_p +=
-          BlockReduce<DType, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce)
-              .Sum<VEC_SIZE>(relu_q_minus_p);
-      __syncthreads();
-    }
-    if (tx == 0) {
-      temp_storage.block_aggregate.value = sum_relu_q_minus_p;
-    }
-    __syncthreads();
-    sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-  }
-  const bool subtract_draft_probs = use_draft_probs && !fallback_target;
-  DType u = coin * sum_relu_q_minus_p;
-
-  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
-  uint32_t recovery_tiles = num_tiles;
-  DType aggregate_relu_q_minus_p(0);
-  for (uint32_t i = 0; i < num_tiles; ++i) {
-    q_vec.fill(DType(0));
-    p_vec.fill(DType(0));
-    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      if (subtract_draft_probs) {
-        // there is no draft_probs for the bonus token
-        p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      }
-    }
-    if constexpr (USE_DRAFT_PROB) {
-#pragma unroll
-      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        p_vec[j] = (p_vec[j] > reject_draft_prob_threshold) ? DType(0) : p_vec[j];
-      }
-    } else {
-      if (rejected_id != IdType(-1)) {
-#pragma unroll
-        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-          uint32_t global_idx = i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE + j;
-          if (global_idx == static_cast<uint32_t>(rejected_id)) {
-            p_vec[j] = q_vec[j];
-          }
-        }
-      }
-    }
-
-    vec_t<DType, VEC_SIZE> relu_q_minus_p_vec;
-#pragma unroll
-    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], DType(0));
-    }
-
-    // Keep TRACK_LAST_VALID false on the hot path (PR #1607); recover below
-    // only on the rare case where FP32 scan rounding misses the draw.
-    DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
-                           DETERMINISTIC, false>(
-        i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
-    if (aggregate_relu_q_minus_p > u) {
-      recovery_tiles = i + 1;
-      break;
-    }
-  }
-  __syncthreads();
-
-  int sampled_id = temp_storage.sampled_id;
-  if (sampled_id == static_cast<int>(d)) {
-    int thread_last = -1;
-    for (uint32_t i = 0; i < recovery_tiles; ++i) {
-      q_vec.fill(DType(0));
-      p_vec.fill(DType(0));
-      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        q_vec.load(target_probs + cur_prob_offset + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-        if (subtract_draft_probs) {
-          p_vec.load(draft_probs + draft_base + (cur_prob_offset - target_base) + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-        }
-      }
       if constexpr (USE_DRAFT_PROB) {
-#pragma unroll
-        for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-          p_vec[j] = (p_vec[j] > reject_draft_prob_threshold) ? DType(0) : p_vec[j];
-        }
-      } else {
-        if (rejected_id != IdType(-1)) {
-#pragma unroll
-          for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-            uint32_t global_idx = i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE + j;
-            if (global_idx == static_cast<uint32_t>(rejected_id)) {
-              p_vec[j] = q_vec[j];
-            }
-          }
-        }
+        if (p[j] > reject_draft_prob_threshold) p[j] = 0;
+      } else if (base + j == static_cast<uint32_t>(rejected_id)) {
+        p[j] = q[j];
       }
-#pragma unroll
-      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        uint32_t global_idx = i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE + j;
-        if (global_idx < d && max(q_vec[j] - p_vec[j], DType(0)) > DType(0)) {
-          thread_last = static_cast<int>(global_idx);
-        }
-      }
+      q[j] = max(q[j] - p[j], DType(0));
     }
-    int max_valid =
-        BlockReduce<int, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage.block_prim.reduce_int)
-            .Reduce(thread_last, MaxReduceOp{});
-    if (tx == 0) {
-      sampled_id = (max_valid >= 0) ? max_valid : static_cast<int>(d - 1);
+    return q;
+  };
+
+  int sampled_id = d;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1030
+  // SM103 has low FP64 throughput. Try a bounded integer draw first.
+  using FixedStorage = SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, int64_t>;
+  static_assert(sizeof(FixedStorage) <= sizeof(Storage) && alignof(FixedStorage) <= alignof(Storage));
+  auto& fixed = reinterpret_cast<FixedStorage&>(smem_chain_sampling);
+  sampled_id = DrawChainToken<VEC_SIZE, DETERMINISTIC>(load_residual, d, coin, fixed);
+  __syncthreads();
+#endif
+  if (sampled_id == d) {
+    sampled_id = DrawChainToken<VEC_SIZE, DETERMINISTIC>(load_residual, d, coin, temp_storage);
+    if (sampled_id == d) {
+      sampled_id = rejected_proposal ? EmptyResidualTargetMode(target, d, temp_storage) : d - 1;
     }
   }
   if (tx == 0) {
@@ -2473,7 +2466,8 @@ cudaError_t ChainSpeculativeSamplingTargetOnly(
   constexpr uint32_t BLOCK_THREADS = 1024;
   const uint32_t vec_size = std::gcd(16 / sizeof(DType), d);
 
-  const uint32_t smem_size = sizeof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO>);
+  const uint32_t smem_size =
+      sizeof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, double>);
   float capped_threshold_acc = fmaxf(threshold_acc, 1e-9f);
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(batch_size);

@@ -41,7 +41,7 @@ struct SparseChainInputs {
   const int32_t* draft_q_slot;
   const int32_t* draft_q_pos;
   const int32_t* draft_pool_indices;
-  float* partial;
+  int64_t* partial;
   uint32_t batch_size;
   uint32_t num_draft_tokens;
   uint32_t draft_q_nodes;
@@ -68,7 +68,7 @@ __device__ __forceinline__ void load_target_vec(const float* ptr, bool aligned,
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE>
 __device__ __forceinline__ void sparse_subtract_tile(
     const SparseChainInputs& a, uint32_t b, uint32_t pool_idx, uint32_t r,
-    uint32_t tile, float* map, vec_t<float, VEC_SIZE>& dst, bool subtract_q = true) {
+    uint32_t tile, float* map, vec_t<float, VEC_SIZE>& dst) {
   constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
   const uint32_t tx = threadIdx.x;
   const uint32_t start = tile * TILE_SIZE;
@@ -81,7 +81,7 @@ __device__ __forceinline__ void sparse_subtract_tile(
         a.target_aligned, dst);
   }
 
-  if (!subtract_q || r >= a.num_draft_tokens - 1) {
+  if (r >= a.num_draft_tokens - 1) {
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       dst[j] = max(dst[j], 0.0f);
@@ -148,7 +148,7 @@ __device__ __forceinline__ float lookup_sparse_q(
 }
 
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE>
-__global__ void SparseChainVerifySumsKernel(SparseChainInputs a) {
+__global__ void __launch_bounds__(BLOCK_THREADS) SparseChainVerifySumsKernel(SparseChainInputs a) {
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -161,7 +161,7 @@ __global__ void SparseChainVerifySumsKernel(SparseChainInputs a) {
 
   __shared__ uint32_t chosen;
   __shared__ __align__(16) float map[TILE_SIZE];
-  __shared__ typename sampling::BlockReduce<float, BLOCK_THREADS, sampling::REDUCE_ALGO>::TempStorage
+  __shared__ typename sampling::BlockReduce<int64_t, BLOCK_THREADS, sampling::REDUCE_ALGO>::TempStorage
       reduce;
 
   if (a.num_draft_tokens <= 32) {
@@ -235,132 +235,152 @@ __global__ void SparseChainVerifySumsKernel(SparseChainInputs a) {
 
   vec_t<float, VEC_SIZE> v;
   sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(a, b, pool_idx, chosen, tile, map, v);
-  float src[VEC_SIZE];
+  int64_t src[VEC_SIZE];
 #pragma unroll
   for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-    src[j] = v[j];
+    src[j] = sampling::SamplingMass<int64_t>(v[j]);
   }
-  float mass =
-      sampling::BlockReduce<float, BLOCK_THREADS, sampling::REDUCE_ALGO>(reduce)
+  int64_t mass =
+      sampling::BlockReduce<int64_t, BLOCK_THREADS, sampling::REDUCE_ALGO>(reduce)
           .template Sum<VEC_SIZE>(src);
   if (tx == 0) {
     a.partial[static_cast<uint64_t>(b) * a.num_tiles + tile] = mass;
   }
 }
 
-template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, bool DETERMINISTIC>
-__global__ void SparseChainVerifyDrawKernel(SparseChainInputs a) {
-  constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
-  using Tmp =
-      sampling::SamplingTempStorage<BLOCK_THREADS, sampling::SCAN_ALGO, sampling::REDUCE_ALGO>;
-  const uint32_t b = blockIdx.x;
+struct SparseTileDraw {
+  int64_t cutoff;
+  int64_t prefix;
+  uint32_t tile;
+};
+
+template <uint32_t BLOCK_THREADS, typename Storage>
+__device__ __forceinline__ SparseTileDraw SelectSparseTile(
+    const int64_t* partial, uint32_t num_tiles, float coin, Storage& work, void* scratch) {
   const uint32_t tx = threadIdx.x;
-  const uint32_t pool_idx =
-      a.draft_pool_indices ? static_cast<uint32_t>(a.draft_pool_indices[b]) : b;
-
-  extern __shared__ __align__(16) uint8_t smem[];
-  auto* work = reinterpret_cast<Tmp*>(smem);
-  size_t map_off = round_up(sizeof(Tmp), static_cast<size_t>(16));
-  auto* map = reinterpret_cast<float*>(smem + map_off);
-  size_t cdf_off = round_up(map_off + TILE_SIZE * sizeof(float), static_cast<size_t>(16));
-  auto* cdf = reinterpret_cast<float*>(smem + cdf_off);
-  __shared__ float u;
-  __shared__ int fallback_target;
-  __shared__ int32_t sh_last_pos_tile;
-
-  for (uint32_t i = tx; i < a.num_tiles; i += BLOCK_THREADS) {
-    cdf[i] = a.partial[static_cast<uint64_t>(b) * a.num_tiles + i];
-  }
-  __syncthreads();
-
-  const uint32_t r = static_cast<uint32_t>(a.accept_token_num[b]);
-  if (tx == 0) {
-    float x = 0.0f;
-    int32_t last_pos_tile = -1;
-    for (uint32_t i = 0; i < a.num_tiles; ++i) {
-      float m_i = cdf[i];
-      if (m_i > 0.0f) {
-        last_pos_tile = static_cast<int32_t>(i);
-      }
-      x = __fadd_rn(x, m_i);
-      cdf[i] = x;
-    }
-    fallback_target = (!(x > 0.0f) || !isfinite(x)) ? 1 : 0;
-    sh_last_pos_tile = last_pos_tile;
-    u = __fmul_rn(x, a.uniform_samples_for_final_sampling[b]);
-    work->sampled_id = static_cast<int32_t>(a.vocab_size);
-    work->last_valid_id = -1;
-  }
-  __syncthreads();
-
-  if (fallback_target && r < a.num_draft_tokens - 1) {
-    // Degenerate zero-residual rejection caused by FP32 rounding (e.g. q > 1
-    // slightly above a one-hot target): rebuild CDF from the full target row.
-    for (uint32_t tile = 0; tile < a.num_tiles; ++tile) {
-      vec_t<float, VEC_SIZE> v;
-      sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(
-          a, b, pool_idx, r, tile, map, v, /*subtract_q=*/false);
-      float src[VEC_SIZE];
-#pragma unroll
-      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-        src[j] = v[j];
-      }
-      float mass =
-          sampling::BlockReduce<float, BLOCK_THREADS, sampling::REDUCE_ALGO>(work->block_prim.reduce)
-              .template Sum<VEC_SIZE>(src);
-      if (tx == 0) {
-        cdf[tile] = mass;
-      }
-      __syncthreads();
-    }
+  if (num_tiles > BLOCK_THREADS) {
+    // Q62 addition is exact in any reduction order. Reduce the full row first,
+    // then scan one tile per thread at a time, carrying the preceding mass.
+    auto& draw = *static_cast<SparseTileDraw*>(scratch);
+    int64_t local = 0;
+    for (uint32_t i = tx; i < num_tiles; i += BLOCK_THREADS) local += partial[i];
+    const int64_t total =
+        sampling::BlockReduce<int64_t, BLOCK_THREADS, sampling::REDUCE_ALGO>(work.block_prim.reduce)
+            .Sum(local);
     if (tx == 0) {
-      float x = 0.0f;
-      int32_t last_pos_tile = -1;
-      for (uint32_t i = 0; i < a.num_tiles; ++i) {
-        float m_i = cdf[i];
-        if (m_i > 0.0f) {
-          last_pos_tile = static_cast<int32_t>(i);
-        }
-        x = __fadd_rn(x, m_i);
-        cdf[i] = x;
-      }
-      sh_last_pos_tile = last_pos_tile;
-      u = __fmul_rn(x, a.uniform_samples_for_final_sampling[b]);
+      draw = {sampling::ChainDrawCutoff(coin, total), 0, num_tiles};
     }
     __syncthreads();
+
+    int64_t running = 0;
+    for (uint32_t base = 0; base < num_tiles; base += BLOCK_THREADS) {
+      const uint32_t tile = base + tx;
+      const int64_t mass = tile < num_tiles ? partial[tile] : 0;
+      int64_t before, chunk_mass;
+      sampling::BlockScan<int64_t, BLOCK_THREADS, sampling::SCAN_ALGO>(work.block_prim.scan)
+          .ExclusiveSum(mass, before, chunk_mass);
+      __syncthreads();
+      before += running;
+      running += chunk_mass;
+      if (running > draw.cutoff) {
+        if (before <= draw.cutoff && draw.cutoff < before + mass) {
+          draw.prefix = before;
+          draw.tile = tile;
+        }
+        __syncthreads();
+        break;
+      }
+    }
+    return draw;
   }
 
+  auto* cdf = static_cast<int64_t*>(scratch);
+  auto& u = cdf[num_tiles];
+
+  if (tx < num_tiles) cdf[tx] = partial[tx];
+  __syncthreads();
+  if (tx == 0) {
+    int64_t total = 0;
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+      total += cdf[i];
+      cdf[i] = total;
+    }
+    u = sampling::ChainDrawCutoff(coin, total);
+  }
+  __syncthreads();
+
   uint32_t lo = 0;
-  uint32_t hi = a.num_tiles;
+  uint32_t hi = num_tiles;
   while (lo < hi) {
-    uint32_t mid = (lo + hi) >> 1;
+    const uint32_t mid = (lo + hi) >> 1;
     if (cdf[mid] > u) {
       hi = mid;
     } else {
       lo = mid + 1;
     }
   }
-  if (lo == a.num_tiles && sh_last_pos_tile >= 0) {
-    lo = static_cast<uint32_t>(sh_last_pos_tile);
-  }
-  if (lo < a.num_tiles) {
-    float prefix = lo > 0 ? cdf[lo - 1] : 0.0f;
-    vec_t<float, VEC_SIZE> v;
-    sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(
-        a, b, pool_idx, r, lo, map, v, /*subtract_q=*/!fallback_target);
-    sampling::DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, sampling::SCAN_ALGO,
-                                     sampling::REDUCE_ALGO, DETERMINISTIC, true>(
-        lo, a.vocab_size, PositiveProb{}, u, v, prefix, work);
-  }
-  __syncthreads();
+  return {u, lo > 0 ? cdf[lo - 1] : 0, lo};
+}
 
-  if (tx == 0) {
-    int32_t sampled = work->sampled_id;
-    if (sampled == static_cast<int32_t>(a.vocab_size)) {
-      sampled = (work->last_valid_id >= 0) ? work->last_valid_id
-                                           : static_cast<int32_t>(a.vocab_size - 1);
+template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, bool DETERMINISTIC>
+__global__ void __launch_bounds__(BLOCK_THREADS) SparseChainVerifyDrawKernel(SparseChainInputs a) {
+  constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
+  using Fixed = sampling::SamplingTempStorage<BLOCK_THREADS, sampling::SCAN_ALGO,
+                                              sampling::REDUCE_ALGO, int64_t>;
+  using FP64 = sampling::SamplingTempStorage<BLOCK_THREADS, sampling::SCAN_ALGO,
+                                             sampling::REDUCE_ALGO, double>;
+  static_assert(sizeof(FP64) <= sizeof(Fixed) && alignof(FP64) <= alignof(Fixed));
+  const uint32_t b = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t pool_idx =
+      a.draft_pool_indices ? static_cast<uint32_t>(a.draft_pool_indices[b]) : b;
+  const uint32_t r = static_cast<uint32_t>(a.accept_token_num[b]);
+  const uint64_t row = static_cast<uint64_t>(b) * a.num_draft_tokens + r;
+  const float coin = a.uniform_samples_for_final_sampling[b];
+
+  extern __shared__ __align__(16) uint8_t smem[];
+  auto* work = reinterpret_cast<Fixed*>(smem);
+  const size_t map_off = round_up(sizeof(Fixed), static_cast<size_t>(16));
+  auto* map = reinterpret_cast<float*>(smem + map_off);
+  if (tx == 0) work->sampled_id = static_cast<int32_t>(a.vocab_size);
+  const auto* partial = a.partial + static_cast<uint64_t>(b) * a.num_tiles;
+  auto draw = SelectSparseTile<BLOCK_THREADS>(partial, a.num_tiles, coin, *work, map + TILE_SIZE);
+  auto load_residual = [&](uint32_t tile) {
+    vec_t<float, VEC_SIZE> v;
+    sparse_subtract_tile<BLOCK_THREADS, VEC_SIZE>(a, b, pool_idx, r, tile, map, v);
+    return v;
+  };
+  if (draw.tile < a.num_tiles) {
+    sampling::DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, sampling::SCAN_ALGO,
+                                     sampling::REDUCE_ALGO, DETERMINISTIC, false>(
+        draw.tile, a.vocab_size, PositiveProb{}, draw.cutoff, load_residual(draw.tile),
+        draw.prefix, work);
+  }
+  int sampled = work->sampled_id;
+  if (sampled == a.vocab_size) {
+    // Reuse the dense FP64 reduction order for boundary draws and sub-tick rows.
+    __syncthreads();
+    auto& fp64 = *reinterpret_cast<FP64*>(smem);
+    sampled = sampling::DrawChainToken<VEC_SIZE, DETERMINISTIC>(
+        load_residual, a.vocab_size, coin, fp64);
+    if (sampled == a.vocab_size) {
+      bool rejected_proposal = false;
+      if (r + 1 < a.num_draft_tokens) {
+        const int32_t slot =
+            a.draft_q_slot[static_cast<uint64_t>(pool_idx) * a.draft_q_nodes + r + 1];
+        const int32_t id = a.candidates[row + 1];
+        rejected_proposal = static_cast<uint32_t>(slot) < a.num_slots &&
+                            static_cast<uint32_t>(id) < a.vocab_size &&
+                            lookup_sparse_q(a, pool_idx, r, slot, id) > 0;
+      }
+      sampled = rejected_proposal
+                    ? sampling::EmptyResidualTargetMode(a.target_probs + row * a.vocab_size,
+                                                        a.vocab_size, fp64)
+                    : a.vocab_size - 1;
     }
-    a.predicts[static_cast<uint64_t>(b) * a.num_draft_tokens + r] = sampled;
+  }
+  if (tx == 0) {
+    a.predicts[row] = sampled;
   }
 }
 
@@ -389,10 +409,13 @@ cudaError_t LaunchSparseChainVerify(const SparseChainInputs& inputs, bool enable
                                     cudaStream_t stream) {
   constexpr uint32_t TILE_SIZE = BLOCK_THREADS * VEC_SIZE;
   using Tmp =
-      sampling::SamplingTempStorage<BLOCK_THREADS, sampling::SCAN_ALGO, sampling::REDUCE_ALGO>;
+      sampling::SamplingTempStorage<BLOCK_THREADS, sampling::SCAN_ALGO, sampling::REDUCE_ALGO, int64_t>;
   const size_t map_off = round_up(sizeof(Tmp), static_cast<size_t>(16));
   const size_t cdf_off = round_up(map_off + TILE_SIZE * sizeof(float), static_cast<size_t>(16));
-  const size_t draw_smem = cdf_off + static_cast<size_t>(inputs.num_tiles) * sizeof(float);
+  const size_t tile_scratch = inputs.num_tiles > BLOCK_THREADS
+                                  ? sizeof(SparseTileDraw)
+                                  : (inputs.num_tiles + 1) * sizeof(int64_t);
+  const size_t draw_smem = cdf_off + tile_scratch;
 
   auto sums_kernel = SparseChainVerifySumsKernel<BLOCK_THREADS, VEC_SIZE>;
   auto draw_kernel = SparseChainVerifyDrawKernel<BLOCK_THREADS, VEC_SIZE, DETERMINISTIC>;
@@ -1203,7 +1226,6 @@ ValidatedSparseMeta ValidateSparseVerifyTensors(
   TVM_FFI_ICHECK_EQ(draft_q_ids.dtype(), dl_int32);
   TVM_FFI_ICHECK_EQ(draft_q_slot.dtype(), dl_int32);
   TVM_FFI_ICHECK_EQ(draft_q_pos.dtype(), dl_int32);
-  TVM_FFI_ICHECK_EQ(scratch.dtype(), dl_float32);
 
   const uint32_t batch_size = static_cast<uint32_t>(candidates.size(0));
   const uint32_t num_draft_tokens = static_cast<uint32_t>(candidates.size(1));
@@ -1282,6 +1304,7 @@ void chain_speculative_sampling_sparse_q(
   constexpr uint32_t BLOCK_THREADS = 1024;
   const uint32_t vec_size = std::gcd(16u / static_cast<uint32_t>(sizeof(float)), meta.vocab_size);
   const uint32_t num_tiles = ceil_div(meta.vocab_size, BLOCK_THREADS * vec_size);
+  TVM_FFI_ICHECK_EQ(scratch.dtype(), dl_int64);
   TVM_FFI_ICHECK_EQ(scratch.size(0), meta.batch_size);
   TVM_FFI_ICHECK_GE(scratch.size(1), static_cast<int64_t>(num_tiles));
 
@@ -1300,7 +1323,7 @@ void chain_speculative_sampling_sparse_q(
       static_cast<const int32_t*>(draft_q_slot.data_ptr()),
       static_cast<const int32_t*>(draft_q_pos.data_ptr()),
       meta.draft_pool_indices_ptr,
-      static_cast<float*>(scratch.data_ptr()),
+      static_cast<int64_t*>(scratch.data_ptr()),
       meta.batch_size,
       meta.num_draft_tokens,
       meta.draft_q_nodes,
@@ -1358,6 +1381,7 @@ void block_speculative_sampling_sparse_q(
   const uint32_t num_tiles = ceil_div(meta.vocab_size, BLOCK_THREADS * vec_size);
   const uint32_t header_size = round_up(meta.num_draft_tokens + 3u, 4u);
   const uint32_t row_stride = header_size + meta.num_draft_tokens * num_tiles;
+  TVM_FFI_ICHECK_EQ(scratch.dtype(), dl_float32);
   TVM_FFI_ICHECK_EQ(scratch.size(0), meta.batch_size);
   TVM_FFI_ICHECK_GE(scratch.size(1), static_cast<int64_t>(row_stride));
 

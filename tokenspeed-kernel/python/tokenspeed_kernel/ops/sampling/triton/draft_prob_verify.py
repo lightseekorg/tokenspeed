@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
     _merge_top_k_candidates,
     _top_k_top_p_candidates_stage1_kernel,
 )
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 
 __all__ = [
     "chain_verify_draft_probs",
@@ -99,9 +100,10 @@ def _target_probs_top_k_kernel(
     probs = weights / tl.maximum(tl.sum(weights, axis=0), 1.0e-20)
     cumulative_before = tl.cumsum(probs) - probs
     keep = (rank_offsets < top_k) & (cumulative_before < top_p)
-    kept_weights = tl.where(keep, tl.exp(scaled_logits - max_logit), 0.0)
-    lse = max_logit + tl.log(tl.sum(kept_weights, axis=0))
-    kept_p = tl.where(keep, tl.exp(scaled_logits - lse), 0.0)
+    # At low temperatures adding log(sum) to max_logit can round away the
+    # entire normalization term in FP32. Stay in the shifted domain.
+    kept_weights = tl.where(keep, weights, 0.0)
+    kept_p = kept_weights / tl.maximum(tl.sum(kept_weights, axis=0), 1.0e-20)
 
     out_row = out_ptr + row.to(tl.int64) * out_row_stride
     tl.store(out_row + top_ids, kept_p, mask=keep)
@@ -220,6 +222,115 @@ def _row_coin(seed, offset, lane, COIN_SALT: tl.constexpr):
     return tl.rand(tl.randint(seed, COIN_SALT + offset), lane)
 
 
+@triton.jit
+def _empty_residual_target_mode(p_row, vocab_size, BLOCK: tl.constexpr):
+    """Find the target maximum and its lowest token ID on a rounded-away residual."""
+    best = tl.full((), float("-inf"), tl.float32)
+    best_id = tl.full((), 0, tl.int32)
+    for start in range(0, vocab_size, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        p = tl.load(p_row + cols, mask=cols < vocab_size, other=float("-inf"))
+        block_best = tl.max(p, axis=0)
+        block_id = tl.min(tl.where(p == block_best, cols, 2147483647), axis=0)
+        better = block_best > best
+        best_id = tl.where(better, block_id, best_id)
+        best = tl.where(better, block_best, best)
+    return best, best_id
+
+
+def _use_fixed_chain_mass() -> bool:
+    # SM103 has low FP64 throughput. Keep the direct FP64 scan elsewhere.
+    platform = current_platform()
+    return platform.is_nvidia and platform.arch_version == ArchVersion(10, 3)
+
+
+@triton.jit
+def _chain_mass(r, FIXED: tl.constexpr):
+    if FIXED:
+        # Q62 has a spare bit for rounding in a normalized FP32 distribution.
+        # Each nonnegative residual is bounded by the target weight.
+        # For a positive normal x = significand * 2^(exponent - 127 - 23).
+        # Shift by 62 - 23 first. A shift back by 63 clears tiny values
+        # including zero and subnormals, without a float-to-int64 conversion.
+        bits = r.to(tl.int32, bitcast=True)
+        shift = tl.minimum(127 - (bits >> 23), 63)
+        mantissa = (bits & 0x7FFFFF) | 0x800000
+        return (mantissa.to(tl.int64) << 39) >> shift
+    else:
+        return r.to(tl.float64)
+
+
+@triton.jit
+def _chain_cut(coin, total, FIXED: tl.constexpr):
+    if FIXED:
+        # High 64 bits of coin * 2^64 * total. Avoid converting 2^64 to uint64.
+        scaled = tl.where(coin < 1.0, coin, 0.0) * (2.0**64)
+        cut = tl.umulhi(scaled.to(tl.uint64), total.to(tl.uint64))
+        return tl.where(coin < 1.0, cut.to(tl.int64), total)
+    else:
+        return coin.to(tl.float64) * total
+
+
+@triton.jit
+def _chain_bin(prefix, weights, cut, vocab_size, FIXED: tl.constexpr):
+    if FIXED:
+        # Each weight loses < 1 tick. Both the exact prefix and the scaled
+        # draw are within V ticks of their integer lower bounds. Require
+        # both extremes to select this bin, otherwise retry the row in FP64.
+        return (prefix - weights <= cut - vocab_size) & (prefix > cut + vocab_size)
+    else:
+        return (weights > 0.0) & (prefix > cut)
+
+
+@triton.jit
+def _draw_chain_row(
+    p_row,
+    q_row,
+    q_cols,
+    vocab_size,
+    reject_threshold,
+    coin,
+    BLOCK: tl.constexpr,
+    FIXED: tl.constexpr,
+):
+    """Return the draw, or -1 for an ambiguous fixed-point bin or empty row."""
+    cols = tl.arange(0, BLOCK)
+    dtype: tl.constexpr = tl.int64 if FIXED else tl.float64
+    total = tl.zeros((BLOCK,), dtype)
+    for start in range(0, vocab_size, BLOCK):
+        mask = start + cols < vocab_size
+        p = tl.load(p_row + start + cols, mask=mask, other=0.0)
+        q = tl.load(q_row + start + cols, mask=start + cols < q_cols, other=0.0)
+        q = tl.where(q > reject_threshold, 0.0, q)
+        total += _chain_mass(tl.maximum(p - q, 0.0), FIXED)
+    target = _chain_cut(coin, tl.sum(total, axis=0), FIXED)
+
+    token = tl.full((), -1, tl.int32)
+    last_positive = tl.full((), -1, tl.int32)
+    running = tl.zeros((), dtype)
+    start = tl.full((), 0, tl.int32)
+    while (running <= target) & (start < vocab_size):
+        mask = start + cols < vocab_size
+        p = tl.load(p_row + start + cols, mask=mask, other=0.0)
+        q = tl.load(q_row + start + cols, mask=start + cols < q_cols, other=0.0)
+        q = tl.where(q > reject_threshold, 0.0, q)
+        r = _chain_mass(tl.maximum(p - q, 0.0), FIXED)
+        end = running + tl.sum(r, axis=0)
+        if not FIXED:
+            last_positive = tl.maximum(
+                last_positive, tl.max(tl.where(r > 0.0, start + cols, -1), axis=0)
+            )
+        if end > target:
+            # Do not advance past the crossing tile on a rounded scan miss.
+            cum = running + tl.cumsum(r, axis=0)
+            hit = _chain_bin(cum, r, target, vocab_size, FIXED)
+            first_hit = tl.min(tl.where(hit, start + cols, 2147483647), axis=0)
+            token = tl.where(first_hit < 2147483647, first_hit, last_positive)
+        running = end
+        start += BLOCK
+    return tl.where(token < 0, last_positive, token)
+
+
 @triton.jit(
     do_not_specialize=[
         "num_tokens",
@@ -250,6 +361,7 @@ def _chain_verify_draft_probs_kernel(
     accept_index_row_stride,
     COIN_SALT: tl.constexpr,
     BLOCK: tl.constexpr,
+    FIXED: tl.constexpr,
 ):
     b = tl.program_id(0)
     pool_idx = tl.load(req_pool_indices_ptr + b).to(tl.int64)
@@ -292,53 +404,16 @@ def _chain_verify_draft_probs_kernel(
     # Columns of q to subtract: none for the last row (no draft follows it).
     q_cols = tl.where(pos < num_tokens - 1, vocab_size, 0)
     coin = _row_coin(seed, offset + pos, tl.full((), 1, tl.int32), COIN_SALT)
-    cols = tl.arange(0, BLOCK)
-    total = tl.zeros((BLOCK,), tl.float32)
-    for start in range(0, vocab_size, BLOCK):
-        mask = start + cols < vocab_size
-        p = tl.load(p_row + start + cols, mask=mask, other=0.0)
-        q = tl.load(q_row + start + cols, mask=start + cols < q_cols, other=0.0)
-        q = tl.where(q > reject_threshold, 0.0, q)
-        total += tl.maximum(p - q, 0.0)
-    target = coin * tl.sum(total, axis=0)
-
-    # Inverse CDF: the first token whose running sum passes the target; the
-    # last positive token when rounding leaves the target unreached.
-    token = tl.full((), -1, tl.int32)
-    last_positive = tl.full((), -1, tl.int32)
-    running = tl.zeros((), tl.float32)
-    start = tl.full((), 0, tl.int32)
-    while (token < 0) & (start < vocab_size):
-        mask = start + cols < vocab_size
-        p = tl.load(p_row + start + cols, mask=mask, other=0.0)
-        q = tl.load(q_row + start + cols, mask=start + cols < q_cols, other=0.0)
-        q = tl.where(q > reject_threshold, 0.0, q)
-        r = tl.maximum(p - q, 0.0)
-        cum = running + tl.cumsum(r, axis=0)
-        hit = (r > 0.0) & (cum > target)
-        first_hit = tl.min(tl.where(hit, start + cols, 2147483647), axis=0)
-        token = tl.where(first_hit < 2147483647, first_hit, token)
-        last_positive = tl.maximum(
-            last_positive, tl.max(tl.where(r > 0.0, start + cols, -1), axis=0)
-        )
-        running += tl.sum(r, axis=0)
-        start += BLOCK
-    token = tl.where(token < 0, last_positive, token)
-    if token < 0:
-        # p <= q everywhere only through rounding: take the target's mode.
-        best = tl.full((), float("-inf"), tl.float32)
-        best_id = tl.full((), 0, tl.int32)
-        for start2 in range(0, vocab_size, BLOCK):
-            mask = start2 + cols < vocab_size
-            p = tl.load(p_row + start2 + cols, mask=mask, other=float("-inf"))
-            block_best = tl.max(p, axis=0)
-            block_id = tl.min(
-                tl.where(p == block_best, start2 + cols, 2147483647), axis=0
+    token = _draw_chain_row(
+        p_row, q_row, q_cols, vocab_size, reject_threshold, coin, BLOCK, FIXED
+    )
+    if FIXED:
+        if token < 0:
+            token = _draw_chain_row(
+                p_row, q_row, q_cols, vocab_size, reject_threshold, coin, BLOCK, False
             )
-            better = block_best > best
-            best_id = tl.where(better, block_id, best_id)
-            best = tl.where(better, block_best, best)
-        token = best_id
+    if token < 0:
+        _, token = _empty_residual_target_mode(p_row, vocab_size, BLOCK)
     tl.store(predicts_ptr + row0 + pos, token)
 
 
@@ -415,6 +490,7 @@ def chain_verify_draft_probs(
         raise ValueError("chain_verify_draft_probs: reject_threshold must be >= 1")
     if bs == 0:
         return
+    fixed = _use_fixed_chain_mass()
     _chain_verify_draft_probs_kernel[(bs,)](
         target_probs,
         draft_probs,
@@ -434,8 +510,9 @@ def chain_verify_draft_probs(
         candidates.stride(0),
         accept_index.stride(0),
         COIN_SALT=COIN_OFFSET_SALT,
-        BLOCK=_RESIDUAL_BLOCK,
-        num_warps=8,
+        BLOCK=8192 if fixed else _RESIDUAL_BLOCK,
+        FIXED=fixed,
+        num_warps=16 if fixed else 8,
     )
 
 
