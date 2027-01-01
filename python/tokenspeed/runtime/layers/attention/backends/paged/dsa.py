@@ -48,6 +48,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     plan_dsa_topk,
     select_dsa_prefill_topk_for_rows,
 )
+from tokenspeed_kernel.ops.attention.dsa._triton.lse import mask_empty_lse_rows
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
@@ -769,10 +770,10 @@ class DSABackend(PagedAttentionBackend):
 
         The composed warmup covers the child backends. Under KVP the sparse
         prefill's local steps follow: the owned-slot compaction of a top-k row,
-        under the row-sharded arm a segment's compaction and partial
-        normalization, and, for a padded trtllm-gen query, the gathered heads'
-        token-major layout, each on scratch rows; the gather itself is a
-        collective and does not run.
+        under the row-sharded arm a segment's compaction, LSE masking and
+        partial normalization, and, for a padded trtllm-gen query, the
+        gathered heads' token-major layout, each on scratch rows; the gather
+        itself is a collective and does not run.
         """
         super().warmup_prefill_kernels()
         placement = self.cache_placement(None)
@@ -797,16 +798,18 @@ class DSABackend(PagedAttentionBackend):
                 first_page=0,
                 segment_pages=1,
             )
+            lse = torch.zeros((1, core_heads), dtype=torch.float32, device=self.device)
             normalize_dcp_partials(
                 torch.zeros(
                     (1, core_heads, self.kv_lora_rank),
                     dtype=torch.bfloat16,
                     device=self.device,
                 ),
-                torch.zeros((1, core_heads), dtype=torch.float32, device=self.device),
+                lse,
                 lens,
                 None,
             )
+            mask_empty_lse_rows(lse, lens, core_heads)
         if (
             self.kvp_prefill_query_layout
             and self._dcp_padded_query
@@ -1260,11 +1263,6 @@ class DSABackend(PagedAttentionBackend):
         self._history_workspace = HistoryGatherWorkspace(
             rows=rows, kv=kv, index_k=index_k, index_k_format=self.index_k_format
         )
-        if self._history_rows_sharded and self._history_kv_segment_pages() == 0:
-            raise ValueError(
-                f"a {rows}-row history workspace holds no latent segment for each "
-                f"of {len(self.kvp_group)} page owners"
-            )
         return self._history_workspace.nbytes
 
     def history_gather_workspace(self) -> HistoryGatherWorkspace | None:
@@ -1896,6 +1894,8 @@ class DSABackend(PagedAttentionBackend):
                 "preallocate_history_gather_workspace did not run"
             )
         # A larger gather keeps the sharded arm rather than land in a transient buffer.
+        if self._history_kv_segment_pages() == 0:
+            return False
         landing = self._history_index_k_landing()
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
         capacity = landing.nbytes // (self.kernel_page_size * row_bytes)

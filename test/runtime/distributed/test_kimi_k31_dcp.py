@@ -442,19 +442,17 @@ def _segmented_prefix_case(rank: int, kv_cache_dtype, fraction: float):
         _extend_over_a_cached_prefix,
     )
 
+    from tokenspeed_kernel.selection import kernel_override
+
     from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
 
-    stacks = [
-        _sharded_layer(
-            rank,
-            kv_cache_dtype=kv_cache_dtype,
-            spec_width=1,
-            index_topk=512,
-            dsa_kernel_solution=None,
-        )
-        for _ in range(3)
-    ]
-    stacks[0][2].preallocate_history_gather_workspace(512)
+    segments = []
+    attend = DSABackend._attend_history_segments
+
+    def record(self, layer, query, pool, group, *args):
+        segments.append(-(-group.send_pages // self._history_kv_segment_pages()))
+        return attend(self, layer, query, pool, group, *args)
+
     hidden = torch.randn(
         1200,
         256,
@@ -463,20 +461,26 @@ def _segmented_prefix_case(rank: int, kv_cache_dtype, fraction: float):
         generator=torch.Generator(device="cuda").manual_seed(7),
     )
     blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
-    segments = []
-    attend = DSABackend._attend_history_segments
-
-    def record(self, layer, query, pool, group, *args):
-        segments.append(-(-group.send_pages // self._history_kv_segment_pages()))
-        return attend(self, layer, query, pool, group, *args)
-
-    with patch.object(DSABackend, "_attend_history_segments", record):
-        segmented, expected = _extend_over_a_cached_prefix(
-            stacks[0], stacks[1], hidden, prefix=640, blocks=blocks
+    # Only a core that shards rows takes the row-sharded arm; SM100's default prefill core does not.
+    with kernel_override("attention", "dsa_prefill", "flashinfer_trtllm_dsa_prefill"):
+        stacks = [
+            _sharded_layer(
+                rank,
+                kv_cache_dtype=kv_cache_dtype,
+                spec_width=1,
+                index_topk=512,
+                dsa_kernel_solution=None,
+            )
+            for _ in range(3)
+        ]
+        stacks[0][2].preallocate_history_gather_workspace(512)
+        with patch.object(DSABackend, "_attend_history_segments", record):
+            segmented, expected = _extend_over_a_cached_prefix(
+                stacks[0], stacks[1], hidden, prefix=640, blocks=blocks
+            )
+        single, _ = _extend_over_a_cached_prefix(
+            stacks[2], stacks[1], hidden, prefix=640, blocks=blocks
         )
-    single, _ = _extend_over_a_cached_prefix(
-        stacks[2], stacks[1], hidden, prefix=640, blocks=blocks
-    )
     # The prefill's 640-token history gathers in two segments, the extend's 1200 in three.
     assert segments == [2, 3]
     _assert_close_to_reference(segmented, expected.float(), fraction)

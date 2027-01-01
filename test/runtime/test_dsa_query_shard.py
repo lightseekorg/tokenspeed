@@ -883,8 +883,10 @@ def test_index_k_gathers_fill_the_whole_workspace_the_latent_rows_share():
     # Each of three owners sends a third of the workspace's 32 pages per segment.
     backend.kvp_group = (0, 1, 2)
     assert backend._history_kv_segment_pages() == 10
-    with pytest.raises(ValueError, match="no latent segment"):
-        backend.preallocate_history_gather_workspace(4)
+    # Fewer pages than owners hold no segment: every history keeps the sharded arm.
+    backend.preallocate_history_gather_workspace(4)
+    assert backend._history_kv_segment_pages() == 0
+    assert not backend._history_fits_workspace(_owners([1, 1, 1]))
 
 
 def _reference_sparse_core(
