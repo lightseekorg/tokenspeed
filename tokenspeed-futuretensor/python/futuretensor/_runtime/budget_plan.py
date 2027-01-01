@@ -137,14 +137,38 @@ def agree_io(length, can_uring, can_mmap, process_group, device):
     return width, not no_uring, not no_mmap
 
 
+_WORD_BYTES = 4  # Records travel as int32 words, the type agree_io already reduces.
+
+
+def place_record(record, rank, world_size):
+    """Return this rank's all-reduce contribution: zeros for ``world_size`` records, with ``record`` in slot ``rank``.
+
+    Each slot is the record padded with zeros to whole int32 words.
+    """
+    slot_bytes = -(-len(record) // _WORD_BYTES) * _WORD_BYTES
+    slots = bytearray(world_size * slot_bytes)
+    slots[rank * slot_bytes:rank * slot_bytes + len(record)] = record
+    # Reinterpreting the bytes, not converting their values, keeps every bit pattern, a set sign bit included.
+    return torch.frombuffer(slots, dtype=torch.int32)
+
+
+def split_records(slots, length, world_size):
+    """Return the ``world_size`` records of ``length`` bytes in the summed contributions, in rank order."""
+    raw = bytes(slots.cpu().view(torch.uint8).tolist())
+    slot_bytes = len(raw) // world_size
+    return [raw[offset:offset + length] for offset in range(0, len(raw), slot_bytes)]
+
+
 def collect_records(record, process_group, device):
     """Return every rank's record, in rank order. The records are bytes of one length on all ranks."""
     length, world_size = len(record), dist.get_world_size(process_group)
-    buffer = torch.empty(world_size * length, dtype=torch.uint8, device=device)
-    host_record = torch.frombuffer(bytearray(record), dtype=torch.uint8)
-    dist.all_gather_into_tensor(buffer, host_record.to(device, non_blocking=True), group=process_group)
-    raw = bytes(buffer.tolist())
-    return [raw[offset:offset + length] for offset in range(0, len(raw), length)]
+    # An all-gather would do, but the first one of a process takes seconds to set up on some backends (HCCL), and
+    # the ranks have already made an all-reduce. Only one rank is nonzero in each word, so the sum is that rank's
+    # word exactly and cannot overflow.
+    host_slots = place_record(record, dist.get_rank(process_group), world_size)
+    slots = host_slots.to(device, non_blocking=True)
+    dist.all_reduce(slots, op=dist.ReduceOp.SUM, group=process_group)
+    return split_records(slots, length, world_size)
 
 
 def _check_reports(reports, device):
