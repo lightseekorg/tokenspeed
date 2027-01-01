@@ -39,11 +39,12 @@ kernels) of the deterministic Split-V CuTe DSL sampler (`V = 163840`, `CHUNK_V =
      `chunk_f32`, `chunk_u32`, `hist_c`/`part_p`, `hist_m`/`part_q`, and `probs`, and across
      all `local_row` CTAs for `row_f32`, `row_u32`, `ids`, and `accepted`, plus inter-CTA
      shared-memory `Loc` isolation.
-5. **64-Bit `global_row` Arithmetic, Row-Tile Bijection & `rl-bitwise` Batch-Invariance**:
+5. **64-Bit `global_row` Arithmetic, Row-Tile Bijection & Batch-Size Invariance**:
    - Exact PTX `Int64(row_offset) + Int64(local_row)` and `global_row * 655360` non-overflow.
    - Bijective row-tile coverage of `[0, total_rows)` with stride `2048`.
-   - Batch- and tile-invariance via `Sampling.SplitV.splitV_row_batch_invariant` and static
-     `splitCount 163840 16384 = 10`.
+   - Batch-size and tiling invariance of the split geometry and row addressing: static
+     `splitCount 163840 16384 = 10`, a unique tile decomposition of every global row, and the
+     exact 64-bit row byte offset `g * 655360` whatever the tile.
 -/
 
 namespace SplitV.Contract
@@ -1198,7 +1199,7 @@ theorem splitV_hist_reuse_stream_ordered :
       sRadix < sTotals := by
   decide
 
-/-! ## 6. 64-Bit `global_row` Indexing, Wide-Offset Safety & `rl-bitwise` Batch-Invariance -/
+/-! ## 6. 64-Bit `global_row` Indexing, Wide-Offset Safety & Batch-Size Invariance -/
 
 /-- **Exact PTX `Int64` `global_row` & Matrix Row Byte-Offset Arithmetic**:
 Matches `cvt.s64.s32` + `cvt.u64.u32` + `add.s64` (`global_row = Int64(row_offset) + Int64(local_row)`)
@@ -1270,21 +1271,37 @@ theorem row_tile_bijection (totalRows g : Nat) (hg : g < totalRows) :
     rw [Nat.add_comm, Nat.mul_comm, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hr']
   exact ⟨by rw [← hdiv, heq], by rw [← hmod, heq]⟩
 
-/-- **`rl-bitwise` Batch-Size & Row-Tiling Invariance**:
-Because `splitCount vocabSize chunkWidth = 10` depends strictly on static `(vocabSize, chunkWidth)`,
-any two matching rows `(r₁, B₁)` and `(r₂, B₂)` across arbitrary batch sizes and tile offsets
-execute the exact same 10-split decomposition and fixed-order `0..9` merge, producing
-bit-identical outputs. -/
-theorem splitV_batch_and_tile_invariant {RowData ChunkOut RowOut : Type*}
-    (stage1 : RowData → Nat → ChunkOut)
-    (stage2 : (Nat → ChunkOut) → Nat → RowOut)
-    {B₁ B₂ : Nat} (batch₁ : Fin B₁ → RowData) (batch₂ : Fin B₂ → RowData)
-    (r₁ : Fin B₁) (r₂ : Fin B₂) (hrow : batch₁ r₁ = batch₂ r₂) :
+/-- **Batch-Size & Row-Tiling Invariance of the Split Geometry and Row Addressing**:
+The split count is fixed by the static `(vocabSize, chunkWidth)`, so no batch size changes the
+10-split decomposition or the fixed `0..9` merge order. For a global row `g < 2^31` of any batch,
+`(g / 2048, g % 2048)` is the only tile decomposition with `localRow < 2048`, and the 64-bit PTX
+row arithmetic recovers `g` and its byte offset `g * rowBytes` from it. With the zero `nctaid`
+reads of all 12 kernels, a launch therefore addresses a row's logits by its global index alone.
+That each launch touches only its own row and `(row, split)` scratch cells rests on the per-cell
+`Loc` disjointness above; it is not a whole-kernel footprint proof. -/
+theorem splitV_batch_and_tile_invariant (totalRows g : Nat) (hg : g < totalRows)
+    (hg31 : g < 2 ^ 31) :
+    let rowOffset := g / rowTileLimit * rowTileLimit
+    let localRow := g % rowTileLimit
     splitCount vocabSize chunkWidth = 10 ∧
-    stage2 (fun s => stage1 (batch₁ r₁) s) (splitCount vocabSize chunkWidth) =
-      stage2 (fun s => stage1 (batch₂ r₂) s) (splitCount vocabSize chunkWidth) :=
-  ⟨by unfold splitCount vocabSize chunkWidth; decide,
-   splitV_row_batch_invariant vocabSize chunkWidth stage1 stage2 batch₁ batch₂ r₁ r₂ hrow⟩
+    (∀ t r, r < rowTileLimit → t * rowTileLimit + r = g →
+      t = g / rowTileLimit ∧ r = localRow) ∧
+    alu (.add 64) [alu (.cvt 64 32 true) [rowOffset], alu (.cvt 64 32 false) [localRow]] = g ∧
+    alu (.mulLo 64) [g, rowBytes] = g * rowBytes ∧
+    g * rowBytes < 2 ^ 63 := by
+  intro rowOffset localRow
+  have hb := row_tile_bijection totalRows g hg
+  have hlr : localRow < rowTileLimit := Nat.mod_lt g (by unfold rowTileLimit; decide)
+  have hroff : rowOffset < 2 ^ 31 := by
+    have : rowOffset ≤ g := Nat.div_mul_le_self g rowTileLimit
+    omega
+  have hsum : rowOffset + localRow = g := hb.2.2.1
+  have hgr := global_row_int64_exact rowOffset localRow hroff hlr
+  refine ⟨by unfold splitCount vocabSize chunkWidth; decide, fun t r hr heq => hb.2.2.2 t r hr heq,
+    ?_, ?_, ?_⟩
+  · rw [hgr.1, hgr.2.1, hgr.2.2.1, hsum]
+  · rw [← hsum]; exact hgr.2.2.2.2.2.2.1
+  · rw [← hsum]; exact hgr.2.2.2.2.2.2.2
 
 /-! ## 7. Concrete Non-Vacuity Witnesses (Standard Batch & Wide `> 2^31` Row-Offset) -/
 

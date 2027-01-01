@@ -187,7 +187,7 @@ theorem stream_disjoint (mem : Memory) (a₁ a₂ : Bank) {p₁ p₂ : Nat}
 
 /-! ## Exact cutoff windows and `Sampling.IntegerBounds.cutoff` equality -/
 
-private theorem max64_pos {m : Nat} (hpos : 0 < m) (hlt : m < 2 ^ 63) :
+theorem max64_pos {m : Nat} (hpos : 0 < m) (hlt : m < 2 ^ 63) :
     AluOp.apply (.max 64 true) [m, 1] = m := by
   simp only [AluOp.apply, Cmp.on, Cmp.test, ite_true,
     toInt64_of_lt hlt, toInt64_of_lt (show 1 < 2 ^ 63 by decide)]
@@ -290,13 +290,13 @@ def narrowLatchCode : List Op := [
 theorem narrowLatch_pinned : window drawNarrow.program 149 10 = narrowLatchCode := by
   rw [window_of_body drawNarrow.line drawNarrow.body _ _ (by decide)]; rfl
 
-private theorem and3_eq_mod4 (x : Nat) : AluOp.apply (.and 64) [x, 3] = x % 4 := by
+theorem and3_eq_mod4 (x : Nat) : AluOp.apply (.and 64) [x, 3] = x % 4 := by
   change (x &&& 3) % 2 ^ 64 = x % 4
   have e : (3 : Nat) = 2 ^ 2 - 1 := by decide
   rw [e, Nat.and_two_pow_sub_one_eq_mod]
   exact Nat.mod_eq_of_lt (lt_of_lt_of_le (Nat.mod_lt _ (by decide)) (by decide))
 
-private theorem eq64_small {x y : Nat} (hx : x < 4) (hy : y < 4) :
+theorem eq64_small {x y : Nat} (hx : x < 4) (hy : y < 4) :
     AluOp.apply (.setp .eq 64 false) [x, y] = if x = y then 1 else 0 := by
   simp only [AluOp.apply, Cmp.on, Cmp.test, Bool.false_eq_true, ite_false,
     Nat.mod_eq_of_lt (show x < 2 ^ 64 by omega),

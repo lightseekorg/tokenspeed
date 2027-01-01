@@ -27,6 +27,9 @@ SPLITV_MODS=(
   SplitVEndToEnd
 )
 
+# Lean reads the extracted slices; the manifest ties them to the pinned multi-entry exports.
+(cd ptx && sha256sum --check --quiet MANIFEST.sha256)
+
 if [ -n "${LACHESIS_BUILD:-}" ] && [ -n "${THEORY_BUILD:-}" ]; then
   # Offline / prebuilt-cache verification path using existing Lachesis + theory + Mathlib builds.
   BUILD_DIR="${BUILD_DIR:-$PWD/build}"
@@ -55,5 +58,8 @@ else
   fi
   # lakefile.toml makes warnings errors in this bundle only; dependency linters stay warnings.
   lake "${args[@]}" build
-  lake "${args[@]}" env leanchecker -v "${SPLITV_MODS[@]}"
+  # Replay the Layer-2 Sampling modules too, as the offline path does; build the ones the bundle does not import.
+  lake "${args[@]}" build +Sampling
+  SMODS=$(cd ../../theory && find Sampling -name "*.lean" | sed 's|\.lean$||; s|/|.|g' | sort)
+  lake "${args[@]}" env leanchecker -v Sampling $SMODS "${SPLITV_MODS[@]}"
 fi

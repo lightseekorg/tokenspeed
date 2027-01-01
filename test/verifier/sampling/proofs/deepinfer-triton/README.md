@@ -2,13 +2,13 @@
 
 End-to-end white-box PTX verification of all **11 NVIDIA Blackwell (`sm_103a`, `enable_fp_fusion=False`) DeepInfer Triton kernel instantiations** (`ptx_nofuse/*.ptx`) using Lean 4.37.0, [Lachesis `b8e726c`](https://github.com/builtin-pb/Lachesis/tree/b8e726c91b202bf1ec0018fac19bfa127c65c0a2), and the hardware-agnostic Layer-2 `Sampling.*` theory library in [../../theory](../../theory).
 
-## Modules (9 Lean modules, 9,875 LOC)
+## Modules (9 Lean modules, 10,036 LOC)
 
 | Module | Covered PTX Kernels | Key Verified Properties |
 |---|---|---|
 | `TritonCommon.lean` | Shared kit | `Triton.Certified` (`decodeKernelText`, `sm_103a`, `.reqntid 128`, `unfused = 0`, `guardedUni = 0`), instruction census, straight-line projection |
 | `TritonDrawPhilox.lean` | `draw_kernel_wide_{false,true}.ptx` | Narrow (`3*pos`) & wide (`3*pos+2`) stream disjointness, retry back-edge `counter += 1` without mutating `seq`, rejection-modulo cutoff uniformity |
-| `TritonDrawGrouped.lean` | `group_mass_kernel.ptx`, `grouped_draw_kernel.ptx` | Exact `_fixed` Q31 quantization, `uint32 → int64` zero-extension, padded-slot masking (`80` active + `48` zero-pad), two-level refinement, positive-weight support (`grouped_ordinary_positive_weight`) |
+| `TritonDrawGrouped.lean` | `group_mass_kernel.ptx`, `grouped_draw_kernel.ptx` | Exact `_fixed` Q31 quantization, `uint32 → int64` zero-extension, padded-slot masking (`80` active + `48` zero-pad), two-level refinement, positive-weight support (`grouped_ordinary_positive_weight`), and the inlined rejection-modulo cutoff, retry latch and remainder of the draw (`grouped_cutoff_uniform`, `groupedLatch_eval`, `groupedRem_eval`) |
 | `TritonDrawPairing.lean` | `tree_kernel.ptx`, `slot_kernel.ptx` | Signed `int64` height-tree ticket & 11+7 descent refinement to `Sampling.Pairing.descend`, exact target marginal preservation, unified accept/reject positive target support (`triton_verify_both_branches_positive_target`) |
 | `TritonMath.lean` | Shared math | Dekker/Knuth compensated `_fma` (`enable_fp_fusion=False`), exhaustive Q23 `_exp` table bounds, scalar `_log`, capped `_prob_weight`, butterfly/tile bijections, explicit `DivFullErrorEnvelope` |
 | `TritonTransformLSE.lean` | `lse_kernel.ptx`, `filter_stats_kernel.ptx` | Exact sole `approx` isolation (`lse_kernel` PC 15 `div.full.f32`), zero `approx` in `filter_stats_kernel`, log epilogue windows, row TV bound |
@@ -23,7 +23,6 @@ Requires Lean 4.37.0 (pinned by [lean-toolchain](lean-toolchain)). `lakefile.tom
 ```sh
 cd proofs/deepinfer-triton
 lake exe cache get
-lake --wfail build
 ./check.sh
 ```
 

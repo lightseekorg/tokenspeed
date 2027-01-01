@@ -12,7 +12,7 @@ Run the first command on an NVIDIA host with TokenSpeed and its sampling depende
 python3 -m tools.streams execute plans/streams.json out/streams
 ```
 
-Copy the entire output directory to a host with Lean. Run the following commands at the repository root.
+Copy the entire output directory to a host with Lean. Run the following commands in `test/verifier/sampling/`.
 
 ```sh
 lake build samplecheck
@@ -33,7 +33,7 @@ Each target declares a backend, a stream and a filtering rule. Use `batch` for e
 | `sequential` | Mass of the Top-K set |
 | `joint` | Mass of all active tokens, then intersect the nucleus with Top-K |
 
-The plan follows [TokenSpeed's FlashInfer batch call](https://github.com/lightseekorg/tokenspeed/blob/afcaac935406d2e934d809121ce85a2dbb3cfe81/python/tokenspeed/runtime/sampling/backends/flashinfer.py#L692-L701) for joint filtering. The other sample targets use sequential filtering. When both filters are active, the report includes an `alternative` computed from the same tokens. Only the declared rule determines alerts. `order_sensitive` means the two reference supports differ.
+The `flashinfer` and `deepinfer` targets use joint filtering: the first follows [TokenSpeed's FlashInfer batch call](https://github.com/lightseekorg/tokenspeed/blob/afcaac935406d2e934d809121ce85a2dbb3cfe81/python/tokenspeed/runtime/sampling/backends/flashinfer.py#L692-L701), and DeepInfer caps the full-row nucleus at Top-K in the same way. The `triton` and `sonic` targets use sequential filtering. When both filters are active, the report includes an `alternative` computed from the same tokens. Only the declared rule determines alerts. `order_sensitive` means the two reference supports differ.
 
 ## Interpret the evidence
 

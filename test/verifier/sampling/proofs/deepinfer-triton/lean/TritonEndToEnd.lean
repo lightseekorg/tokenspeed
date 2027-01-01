@@ -37,8 +37,8 @@ Triton kernels in `ptx_nofuse/*.ptx`:
 2. **`triton_ordinary_end_to_end_tv`**: Full ordinary sampling pipeline composing
    explicit `DivFullErrorEnvelope` (`lse_kernel` PC 15) and `DivFullSpec`
    (`cutoff_kernel` PC 2898) hypotheses with `fixedPTX` quantization, strided
-   `2048 × 80 → 2048 × 128` two-level packing, `draw_kernel(wide=False)` PTX
-   rejection-modulo cutoff uniformity, exact parity with `FixedSelection.draw` /
+   `2048 × 80 → 2048 × 128` two-level packing, the `grouped_draw_kernel` PTX
+   rejection-modulo cutoff, retry latch and remainder, exact parity with `FixedSelection.draw` /
    `cuda`, end-to-end TV error bound against ideal real softmax, and positive
    weight / non-padding support exclusion (`tok < 163840`, `0 < fixedPTX (b tok)`,
    `2^(-31) ≤ f32Val (b tok)`).
@@ -318,12 +318,13 @@ chains all ordinary sampling stages (`lse_kernel` → `cutoff_kernel` →
    zero-padding equivalence.
 2. Proves `cutoff_kernel` tie-quota stability (`tieQuota ratio = k + 1`) and
    retained mass coverage (`targetMass - eps * unit ≤ beforeMass + (k + 1) * unit`).
-3. Proves that `draw_kernel_wide_false.ptx` PC 17..20 evaluates deterministically
-   to a cutoff `b_draw 19 ∈ [1, 2^32 - 1]` on which Triton's two-level
-   `ascendGroup / ascendSlot 7` selector agrees **identically** with CUDA's
+3. Proves that the inlined draw of `grouped_draw_kernel.ptx`, the kernel ordinary sampling
+   launches, evaluates at PC 19..22 to a cutoff `b_draw 21 ∈ [1, 2^32 - 1]` on which Triton's
+   two-level `ascendGroup / ascendSlot 7` selector agrees **identically** with CUDA's
    `cuda / cuda` selector and achieves the exact end-to-end total-variation error
    bound against ideal real softmax (`β = 1 / f32Val tempBits`) for **every**
-   event `s : Finset (Fin 163840)`.
+   event `s : Finset (Fin 163840)`; its retry latch (PC 151..160) leaves the loop exactly on
+   a word below the cutoff, and its remainder (PC 161..165) reduces that word modulo `Z`.
 4. Proves that every draw `r < Z` selects `(i, j)` whose PTX token-join output
    `tok = i + 2048 * j` (`grouped_draw_kernel.ptx` PC 452..458) satisfies
    `tok < 163840`, `0 < fixedPTX (b tok)`, and `(1 : ℝ) / 2^31 ≤ f32Val (b tok)`. -/
@@ -366,20 +367,33 @@ theorem triton_ordinary_end_to_end_tv
     -- (2) `cutoff_kernel` PC 2898 tie-quota stability & mass coverage
     (TritonCutoff.tieQuota ratio = k + 1 ∧
      targetMass - eps * unit ≤ beforeMass + (TritonCutoff.tieQuota ratio : ℝ) * unit) ∧
-    -- (3) PTX `draw_kernel(wide=False)` PC 17..20 cutoff + exact parity + end-to-end TV bound
-    (∀ (mem : Triton.Memory) (a_reg : Triton.Bank),
+    -- (3) PTX `grouped_draw_kernel` PC 19..22 cutoff + exact parity + end-to-end TV bound, with the
+    --     retry latch (PC 151..160) accepting exactly the words below the cutoff and the
+    --     remainder (PC 161..165) reducing the accepted word modulo `Z`
+    ((∀ (mem : Triton.Memory) (a_reg : Triton.Bank),
       ∃ b_draw,
-        Triton.project mem (Triton.window Triton.DrawPhilox.drawNarrow.program 17 4)
-          (Triton.put a_reg 15 Z) = some (b_draw, none) ∧
-        0 < b_draw 19 ∧ b_draw 19 ≤ 2 ^ 32 - 1 ∧
+        Triton.project mem (Triton.window Triton.DrawGrouped.groupedDraw.program 19 4)
+          (Triton.put a_reg 11 Z) = some (b_draw, none) ∧
+        0 < b_draw 21 ∧ b_draw 21 ≤ 2 ^ 32 - 1 ∧
         ∀ s : Finset (Fin 163840),
-          Sampling.EndToEnd.chance (fun x => f_triton (x % Z)) (b_draw 19) s =
-            Sampling.EndToEnd.chance (fun x => f_cuda (x % Z)) (b_draw 19) s ∧
-          |Sampling.EndToEnd.chance (fun x => f_triton (x % Z)) (b_draw 19) s -
+          Sampling.EndToEnd.chance (fun x => f_triton (x % Z)) (b_draw 21) s =
+            Sampling.EndToEnd.chance (fun x => f_cuda (x % Z)) (b_draw 21) s ∧
+          |Sampling.EndToEnd.chance (fun x => f_triton (x % Z)) (b_draw 21) s -
             (∑ i ∈ s, Sampling.ErrorBudget.idealMass m β c (a i)) /
               (∑ i, Sampling.ErrorBudget.idealMass m β c (a i))| ≤
             (∑ i, Sampling.ErrorBudget.budget m β c B eb (a i)) /
               (∑ i, Sampling.ErrorBudget.idealMass m β c (a i))) ∧
+     (∀ (mem : Triton.Memory) (a_l : Triton.Bank),
+        a_l 144 < 2 ^ 32 → a_l 145 < 2 ^ 32 → a_l 149 < 2 ^ 32 → a_l 150 < 2 ^ 32 →
+        a_l 21 < 2 ^ 32 →
+        ∃ b, Triton.project mem (Triton.window Triton.DrawGrouped.groupedDraw.program 151 10) a_l =
+            some (b, some (51, if a_l 21 ≤ Triton.DrawPhilox.pick4 (a_l 144) (a_l 145) (a_l 149)
+              (a_l 150) (a_l 50) then 1 else 0)) ∧
+          b 157 = Triton.DrawPhilox.pick4 (a_l 144) (a_l 145) (a_l 149) (a_l 150) (a_l 50)) ∧
+     (∀ (mem : Triton.Memory) (a_r : Triton.Bank) (word : Nat), word < 2 ^ 32 →
+        a_r 157 = word → a_r 19 = Z →
+        ∃ b, Triton.project mem (Triton.window Triton.DrawGrouped.groupedDraw.program 161 5) a_r =
+            some (b, none) ∧ b 163 = word % Z)) ∧
     -- (4) Positive-weight & non-padding support exclusion + PTX join window PC 452..458
     (∀ r < Z,
       ∃ i j, i < 2048 ∧ j < 128 ∧
@@ -421,15 +435,15 @@ theorem triton_ordinary_end_to_end_tv
     linarith
   have hcov : targetMass - eps * unit ≤ beforeMass + (TritonCutoff.tieQuota ratio : ℝ) * unit :=
     TritonCutoff.tieQuota_mass_coverage hdiv_cutoff hratio_le_vocab
-  refine ⟨⟨hpos_Z, hlt_Z, hcons, hscan, hpad⟩, ⟨hquota, hcov⟩, ?_, ?_⟩
+  refine ⟨⟨hpos_Z, hlt_Z, hcons, hscan, hpad⟩, ⟨hquota, hcov⟩, ⟨?_, ?_, ?_⟩, ?_⟩
   · intro mem a_reg
     obtain ⟨b_draw, hproj, hcut_pos, hcut_le, _⟩ :=
-      Triton.DrawPhilox.narrow_cutoff_uniform f_triton mem a_reg hpos_Z hlt_Z (∅ : Finset (Fin 163840))
+      Triton.DrawGrouped.grouped_cutoff_uniform f_triton mem a_reg hpos_Z hlt_Z (∅ : Finset (Fin 163840))
     refine ⟨b_draw, hproj, hcut_pos, hcut_le, fun s => ?_⟩
     obtain ⟨b1, hproj1, _, _, hch_triton⟩ :=
-      Triton.DrawPhilox.narrow_cutoff_uniform f_triton mem a_reg hpos_Z hlt_Z s
+      Triton.DrawGrouped.grouped_cutoff_uniform f_triton mem a_reg hpos_Z hlt_Z s
     obtain ⟨b2, hproj2, _, _, hch_cuda⟩ :=
-      Triton.DrawPhilox.narrow_cutoff_uniform f_cuda mem a_reg hpos_Z hlt_Z s
+      Triton.DrawGrouped.grouped_cutoff_uniform f_cuda mem a_reg hpos_Z hlt_Z s
     have hb1 : b1 = b_draw := (Prod.mk.inj (Option.some.inj (hproj1.symm.trans hproj))).1
     have hb2 : b2 = b_draw := (Prod.mk.inj (Option.some.inj (hproj2.symm.trans hproj))).1
     rw [hb1] at hch_triton
@@ -438,6 +452,11 @@ theorem triton_ordinary_end_to_end_tv
     rw [hlen, hcons] at hpar htv
     rw [hch_triton, hch_cuda]
     exact ⟨hpar.symm, by rw [← hpar]; exact htv⟩
+  · intro mem a_l h0 h1 h2 h3 hc
+    obtain ⟨b, hb, h157, _⟩ := Triton.DrawGrouped.groupedLatch_eval mem a_l h0 h1 h2 h3 hc
+    exact ⟨b, hb, h157⟩
+  · intro mem a_r word hword h157 h19
+    exact Triton.DrawGrouped.groupedRem_eval mem a_r hword hpos_Z hlt_Z h157 h19
   · intro r hr
     exact Triton.DrawGrouped.grouped_ordinary_positive_weight b hb r hr
 
@@ -473,7 +492,8 @@ theorem heightPath_valid_of_step (P Q : ℕ → ℕ) (H : Nat → Int) (bot top 
 
 /-- **Full Speculative Verification End-to-End Target Marginal & Both-Branch
 Support Theorem**: composes 64-bit signed height overflow freedom,
-`draw_kernel(wide=True)` PTX rejection-modulo uniformity, two-stage
+`draw_kernel(wide=True)` PTX rejection-modulo uniformity of each live candidate's
+rejection draw (modulus `Zp * qW x`; a candidate with zero draft weight is outside it), two-stage
 `tree_kernel` (11 rounds) + `slot_kernel` (7 rounds) refinement to
 `Sampling.Pairing.descend`, exact target marginal preservation
 (`Sampling.Marginal.target_marginal`), and unified accept + reject positive
@@ -481,7 +501,7 @@ target support (`tok < 163840 ∧ 0 < pW tok`) with `slot_kernel` PC 146..154
 PTX token emission. -/
 theorem triton_verify_end_to_end_marginal
     (pW qW : Nat → Nat) (Zp Zq : Nat) (H : Nat → Int) (bot top : Int)
-    (hZp_pos : 0 < Zp) (hZq_pos : 0 < Zq)
+    (hZp_pos : 0 < Zp)
     (hZp_cap : Zp ≤ 3000000000) (hZq_cap : Zq ≤ 3000000000)
     (hp_pad : ∀ t ≥ 163840, pW t = 0)
     (h0 : H 0 = 0) (hN : H 262144 = 0)
@@ -495,15 +515,16 @@ theorem triton_verify_end_to_end_marginal
        (0 ≤ p ∧ p ≤ 9000000000000000000) →
        (0 ≤ q ∧ q ≤ 9000000000000000000) →
        -(2 ^ 63) ≤ p - q ∧ p - q < 2 ^ 63)) ∧
-    -- (2) PTX `draw_kernel(wide=True)` PC 17..19 cutoff + exact zero-bias 64-bit uniformity
-    (∀ (mem : Triton.Memory) (a_reg : Triton.Bank),
+    -- (2) PTX `draw_kernel(wide=True)` PC 17..19 cutoff + exact zero-bias 64-bit uniformity of
+    --     the rejection draw of every live candidate `x`, whose modulus is `Zp * qW x`
+    (∀ x, 0 < qW x → qW x ≤ Zq → ∀ (mem : Triton.Memory) (a_reg : Triton.Bank),
       ∃ b_wide,
         Triton.project mem (Triton.window Triton.DrawPhilox.drawWide.program 17 3)
-          (Triton.put a_reg 15 (Zp * Zq)) = some (b_wide, none) ∧
+          (Triton.put a_reg 15 (Zp * qW x)) = some (b_wide, none) ∧
         0 < b_wide 18 ∧ b_wide 18 ≤ 2 ^ 64 - 1 ∧
         ∀ {n : Nat} (g : Nat → Option Nat) (s : Finset (Fin n)),
-          Sampling.EndToEnd.chance (fun x => g (x % (Zp * Zq))) (b_wide 18) s =
-            Sampling.EndToEnd.chance g (Zp * Zq) s) ∧
+          Sampling.EndToEnd.chance (fun r => g (r % (Zp * qW x))) (b_wide 18) s =
+            Sampling.EndToEnd.chance g (Zp * qW x) s) ∧
     -- (3) Exact two-stage `tree_kernel` (11) + `slot_kernel` (7) refinement to `Pairing.descend`
     (∀ h : Int,
       (Triton.DrawPairing.bisectIter 1 H h 7
@@ -538,7 +559,6 @@ theorem triton_verify_end_to_end_marginal
           Triton.result (Triton.window Triton.DrawPairing.slotKern.program 146 9) mem
             (Triton.put (Triton.put (Triton.put a_slot 131 lo) 20 (lo / 128)) 14 1) 145 =
             some tok)) := by
-  have hprod_pos : 0 < Zp * Zq := Nat.mul_pos hZp_pos hZq_pos
   have hvalid : Sampling.Marginal.valid (fun t => Zq * pW t) (fun t => Zp * qW t)
       bot top (Triton.DrawPairing.heightPath H 18 0) 0 0 := by
     have hv := heightPath_valid_of_step (fun t => Zq * pW t) (fun t => Zp * qW t) H bot top 18 0
@@ -553,13 +573,15 @@ theorem triton_verify_end_to_end_marginal
       A H bot top hvalid,
     fun x s hx hs => Triton.DrawPairing.triton_verify_both_branches_positive_target
       pW qW Zp Zq x s H hp_pad hx hs h0 hN hstep⟩
-  intro mem a_reg
+  intro x hqx hqx_le mem a_reg
+  have hcand_pos : 0 < Zp * qW x := Nat.mul_pos hZp_pos hqx
+  have hqx_cap : qW x ≤ 3000000000 := le_trans hqx_le hZq_cap
   obtain ⟨b_wide, hproj, hpos, hle, _⟩ :=
     Triton.DrawPhilox.wide_cutoff_uniform (n := 1) (fun _ => none) mem a_reg
-      hprod_pos hZp_cap hZq_cap (∅ : Finset (Fin 1))
+      hcand_pos hZp_cap hqx_cap (∅ : Finset (Fin 1))
   refine ⟨b_wide, hproj, hpos, hle, fun g s => ?_⟩
   obtain ⟨b', hproj', _, _, hch⟩ :=
-    Triton.DrawPhilox.wide_cutoff_uniform g mem a_reg hprod_pos hZp_cap hZq_cap s
+    Triton.DrawPhilox.wide_cutoff_uniform g mem a_reg hcand_pos hZp_cap hqx_cap s
   have hbeq : b' = b_wide := (Prod.mk.inj (Option.some.inj (hproj'.symm.trans hproj))).1
   rwa [hbeq] at hch
 
@@ -730,10 +752,10 @@ theorem nonvacuity_ordinary_end_to_end :
     Z = 2 ^ 31 ∧
     TritonCutoff.tieQuota (121 / 100 : ℝ) = 2 ∧
     (∃ b_draw,
-      Triton.project (fun _ => 0) (Triton.window Triton.DrawPhilox.drawNarrow.program 17 4)
-        (Triton.put (fun _ => 0) 15 Z) = some (b_draw, none) ∧
-      0 < b_draw 19 ∧ b_draw 19 ≤ 2 ^ 32 - 1 ∧
-      |Sampling.EndToEnd.chance (fun x => f_triton (x % Z)) (b_draw 19)
+      Triton.project (fun _ => 0) (Triton.window Triton.DrawGrouped.groupedDraw.program 19 4)
+        (Triton.put (fun _ => 0) 11 Z) = some (b_draw, none) ∧
+      0 < b_draw 21 ∧ b_draw 21 ≤ 2 ^ 32 - 1 ∧
+      |Sampling.EndToEnd.chance (fun x => f_triton (x % Z)) (b_draw 21)
           ({⟨0, by decide⟩} : Finset (Fin 163840)) - (1 : ℝ) / 2| ≤
         (2 : ℝ) / 2147483648) ∧
     (∃ i j, i < 2048 ∧ j < 128 ∧
@@ -855,7 +877,7 @@ theorem nonvacuity_ordinary_end_to_end :
     simp_rw [hterm, ← Finset.sum_filter, Finset.filter_mem_eq_inter, Finset.univ_inter]
     rw [Finset.sum_pair (by decide : (⟨0, by decide⟩ : Fin 163840) ≠ ⟨1, by decide⟩)]
     decide
-  obtain ⟨⟨hpos_Z, _, _, _, _⟩, ⟨hquota, _⟩, hdraw_all, hsupp_all⟩ := hmain
+  obtain ⟨⟨hpos_Z, _, _, _, _⟩, ⟨hquota, _⟩, ⟨hdraw_all, _, _⟩, hsupp_all⟩ := hmain
   obtain ⟨b_draw, hproj, hcut_pos, hcut_le, htv_all⟩ := hdraw_all (fun _ => 0) (fun _ => 0)
   have htv0 := (htv_all ({⟨0, by decide⟩} : Finset (Fin 163840))).2
   rw [Finset.sum_singleton, hideal_term ⟨0, by decide⟩,
@@ -873,10 +895,10 @@ theorem nonvacuity_verify_end_to_end :
     let pW : Nat → Nat := fun t => if t = 0 then 1 else if t = 1 then 3 else 0
     let qW : Nat → Nat := fun t => if t = 0 then 3 else if t = 1 then 1 else 0
     let H : Nat → Int := fun l => if l = 0 then 0 else if l ≤ 128 then -8 else 0
-    -- Wide PTX cutoff window evaluates on `Zp * Zq = 16`
+    -- Wide PTX cutoff window evaluates on candidate `0`'s modulus `Zp * qW 0 = 12`
     (∃ b_wide,
       Triton.project (fun _ => 0) (Triton.window Triton.DrawPhilox.drawWide.program 17 3)
-        (Triton.put (fun _ => 0) 15 16) = some (b_wide, none) ∧
+        (Triton.put (fun _ => 0) 15 12) = some (b_wide, none) ∧
       0 < b_wide 18 ∧ b_wide 18 ≤ 2 ^ 64 - 1) ∧
     -- Target marginal equality for event `A = (· == 1)`
     (Sampling.Marginal.charge (fun t => decide (t = 1)) (fun t => min (4 * pW t) (4 * qW t))
@@ -930,8 +952,8 @@ theorem nonvacuity_verify_end_to_end :
           simp only [h1, h2, h3, ite_false]; omega
   obtain ⟨_, hwide_all, _, hmarg_all, hbranch_all⟩ :=
     triton_verify_end_to_end_marginal pW qW 4 4 H (-8) 0
-      (by decide) (by decide) (by decide) (by decide) hp_pad h0 hN hbounds hstep
-  obtain ⟨b_wide, hproj, hpos, hle, _⟩ := hwide_all (fun _ => 0) (fun _ => 0)
+      (by decide) (by decide) (by decide) hp_pad h0 hN hbounds hstep
+  obtain ⟨b_wide, hproj, hpos, hle, _⟩ := hwide_all 0 (by decide) (by decide) (fun _ => 0) (fun _ => 0)
   have hmarg := hmarg_all (fun t => decide (t = 1))
   obtain ⟨d1, base1, hd1, hb1, _, _, _, hpos1, hacc1, _, _⟩ :=
     hbranch_all 0 2 (by decide) (by decide)
@@ -1005,7 +1027,7 @@ structure TritonEndToEndCertificate : Prop where
   nonvacuity_verify :
     ∃ b_wide,
       Triton.project (fun _ => 0) (Triton.window Triton.DrawPhilox.drawWide.program 17 3)
-        (Triton.put (fun _ => 0) 15 16) = some (b_wide, none) ∧
+        (Triton.put (fun _ => 0) 15 12) = some (b_wide, none) ∧
       0 < b_wide 18 ∧ b_wide 18 ≤ 2 ^ 64 - 1
   nonvacuity_philox :
     (Sampling.IntegerBounds.emittedPositions 100 [3, 1, 4]).Nodup ∧

@@ -21,7 +21,7 @@ if [ -n "${LACHESIS_BUILD:-}" ]; then
     done
   fi
   export LEAN_PATH="$LP${LEAN_PATH:+:$LEAN_PATH}"
-  # Build any missing modules in topological dependency order, then replay all 73.
+  # Rebuild every bundle module in topological dependency order, then replay all 73.
   TOPO_MODS=$(python3 -c '
 import pathlib, re
 root = pathlib.Path("proof")
@@ -46,11 +46,9 @@ print("\n".join(order))
   for mod in $TOPO_MODS; do
     rel="${mod//.//}"
     out="$BUILD_DIR/${rel}.olean"
-    if [ ! -f "$out" ] && [ ! -f "$LACHESIS_BUILD/${rel}.olean" ]; then
-      mkdir -p "$(dirname "$out")"
-      rm -f "${out}"*
-      lean -DwarningAsError=true -s 131072 -R "$PWD/proof" -o "$out" "$PWD/proof/${rel}.lean"
-    fi
+    mkdir -p "$(dirname "$out")"
+    rm -f "${out}"*
+    lean -DwarningAsError=true -s 131072 -R "$PWD/proof" -o "$out" "$PWD/proof/${rel}.lean"
   done
   leanchecker -v $ALL_MODS
 else

@@ -4,7 +4,7 @@
 
 Use a **schedule** to specify the arithmetic of a tiled inverse CDF sampler. You can simulate a particular draw, prove a budget for every draw on a fixed row, or ask a solver to find a failing row. These commands use your description of the arithmetic. To test an implementation without specifying its internals, use a [black-box audit](workflow.md).
 
-Run the commands from the repository root with Lean and Lake installed. Only the search step needs Z3.
+Run the commands from `test/verifier/sampling/` with Lean and Lake installed. Only the search step needs Z3.
 
 ## Compare two fallback policies
 

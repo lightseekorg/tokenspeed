@@ -6,7 +6,7 @@ A tiny rounding error can change which tokens survive a filter. This guide asks 
 
 ## Run the five searches
 
-Run from the repository root with Lean, Lake and Z3. Each command needs a fresh output directory. You may append `TIMEOUT_MS` and then `SEED` after the output directory. The defaults are 20,000 ms and 0.
+Run from `test/verifier/sampling/` with Lean, Lake and Z3. Each command needs a fresh output directory. You may append `TIMEOUT_MS` and then `SEED` after the output directory. The defaults are 20,000 ms and 0.
 
 ```sh
 lake exe samplecheck topk 4 2 out/k

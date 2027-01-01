@@ -14,7 +14,7 @@ An audit has three stages. The host prepares questions, a device runs the sample
 | [Ascend](../plans/ascend.json) | Installed TokenSpeed probability, filter and target-only chain kernels |
 | [Blind search](../plans/blind.json) | CUDA inverse CDF without a schedule or a known failing row |
 
-The host needs Lean, Lake and Python 3.11+. Install Z3 on the host for solver-guided queries. The execution machine needs Python 3.11+, PyTorch and the selected adapter's dependencies. Run commands from the repository root. Use a fresh output directory for each experiment.
+The host needs Lean, Lake and Python 3.11+. Install Z3 on the host for solver-guided queries. The execution machine needs Python 3.11+, PyTorch and the selected adapter's dependencies. Run commands from `test/verifier/sampling/`. Use a fresh output directory for each experiment.
 
 ## Define the contract and the device
 

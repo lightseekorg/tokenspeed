@@ -1,4 +1,5 @@
 import TritonCommon
+import TritonDrawPhilox
 import Sampling.Quantization
 import Sampling.FixedSelection
 import Sampling.TwoLevel
@@ -946,6 +947,140 @@ def groupedCutoffCode : List Op := [
 theorem groupedCutoff_pinned : window groupedDraw.program 19 4 = groupedCutoffCode := by
   rw [window_of_body groupedDraw.line groupedDraw.body _ _ (by decide)]; rfl
 
+/-- The inlined `_randint(..., WIDE=False)` cutoff of `grouped_draw_kernel`: from the row mass
+`m` in `r11` it forms `max(m, 1)` in `r19` and `cutoff (2^32 - 1) m` in `r21`. -/
+theorem groupedCutoff_eval (mem : Memory) (a : Bank) {m : Nat}
+    (hpos : 0 < m) (hlt : m < 2 ^ 32) :
+    ∃ b, project mem (window groupedDraw.program 19 4) (put a 11 m) = some (b, none) ∧
+      b 19 = m ∧
+      b 21 = Sampling.IntegerBounds.cutoff (2 ^ 32 - 1) m := by
+  rw [groupedCutoff_pinned]
+  have hm63 : m < 2 ^ 63 := by omega
+  have hmax : AluOp.apply (.max 64 true) [m, 1] = m := Triton.DrawPhilox.max64_pos hpos hm63
+  have hcvt : AluOp.apply (.cvt 32 64 false) [m] = m := by
+    change alu (.cvt 32 64 false) [m] = m
+    rw [cvt_lo, Nat.mod_eq_of_lt hlt]
+  have hne : m % 2 ^ 32 ≠ 0 := by rw [Nat.mod_eq_of_lt hlt]; omega
+  have hrem : AluOp.apply (.rem 32 false) [4294967295, m] = (2 ^ 32 - 1) % m :=
+    rem32 (by decide) hlt
+  have hrem_lt : (2 ^ 32 - 1) % m < 2 ^ 32 := lt_trans (Nat.mod_lt _ hpos) hlt
+  have hnot : AluOp.apply (.not 32) [(2 ^ 32 - 1) % m] =
+      Sampling.IntegerBounds.cutoff (2 ^ 32 - 1) m := by
+    rw [Sampling.IntegerBounds.cutoff_eq_sub_mod]
+    exact not32 hrem_lt
+  unfold groupedCutoffCode
+  rw [project_alu (xs := [m, 1]) (by simp [readArg, put]) rfl rfl, hmax]
+  rw [project_alu (xs := [m]) (by simp [readArg, put]) rfl rfl, hcvt]
+  rw [project_alu (xs := [4294967295, m]) (by simp [readArg, put]) rfl (rem_unspec_none hne), hrem]
+  rw [project_alu (xs := [(2 ^ 32 - 1) % m]) (by simp [readArg, put]) rfl rfl, hnot]
+  rw [project_nil]
+  exact ⟨_, rfl, by simp [put], by simp [put]⟩
+
+/-- Exact zero-bias uniformity of the draw `grouped_draw_kernel` runs: its PTX cutoff is a
+positive multiple of the mass `Z`, so reducing a uniform word below it modulo `Z` is uniform. -/
+theorem grouped_cutoff_uniform {n : Nat} (g : Nat → Option Nat)
+    (mem : Memory) (a : Bank) {Z : Nat} (hpos : 0 < Z) (hZ : Z < 2 ^ 32)
+    (s : Finset (Fin n)) :
+    ∃ b, project mem (window groupedDraw.program 19 4) (put a 11 Z) = some (b, none) ∧
+      0 < b 21 ∧ b 21 ≤ 2 ^ 32 - 1 ∧
+      Sampling.EndToEnd.chance (fun x => g (x % Z)) (b 21) s =
+        Sampling.EndToEnd.chance g Z s := by
+  obtain ⟨b, hproj, _, hcut⟩ := groupedCutoff_eval mem a hpos hZ
+  have hpc := Sampling.IntegerBounds.positive_cut (2 ^ 32 - 1) Z hpos (by omega)
+  have hch := Sampling.IntegerBounds.chance_mod_cutoff g (2 ^ 32 - 1) Z hpos (by omega) s
+  exact ⟨b, hproj, hcut ▸ hpc.1, hcut ▸ hpc.2, hcut ▸ hch⟩
+
+/-- The inlined rejection retry latch of `grouped_draw_kernel` (`PC 151..160`): it picks word
+`attempt % 4` of the Philox block into `r157`, advances `attempt` in `r50`, and branches back to
+`PC 51` exactly when the word is at or above the cutoff in `r21`. -/
+def groupedLatchCode : List Op := [
+  (none, .alu (.and 64) 151 [.reg 50, .imm 3]),
+  (none, .alu (.setp .eq 64 false) 152 [.reg 151, .imm 0]),
+  (none, .alu (.setp .eq 64 false) 153 [.reg 151, .imm 1]),
+  (none, .alu (.setp .eq 64 false) 154 [.reg 151, .imm 2]),
+  (none, .alu .selp 155 [.reg 149, .reg 150, .reg 154]),
+  (none, .alu .selp 156 [.reg 145, .reg 155, .reg 153]),
+  (none, .alu .selp 157 [.reg 144, .reg 156, .reg 152]),
+  (none, .alu (.add 64) 50 [.reg 50, .imm 1]),
+  (none, .alu (.setp .ge 32 false) 158 [.reg 157, .reg 21]),
+  (some (158, true), .bra 51)
+]
+
+theorem groupedLatch_pinned : window groupedDraw.program 151 10 = groupedLatchCode := by
+  rw [window_of_body groupedDraw.line groupedDraw.body _ _ (by decide)]; rfl
+
+theorem groupedLatch_eval (mem : Memory) (a : Bank)
+    (hw0 : a 144 < 2 ^ 32) (hw1 : a 145 < 2 ^ 32)
+    (hw2 : a 149 < 2 ^ 32) (hw3 : a 150 < 2 ^ 32)
+    (hcut : a 21 < 2 ^ 32) :
+    ∃ b, project mem (window groupedDraw.program 151 10) a =
+        some (b, some (51, if a 21 ≤ Triton.DrawPhilox.pick4 (a 144) (a 145) (a 149) (a 150) (a 50)
+          then 1 else 0)) ∧
+      b 157 = Triton.DrawPhilox.pick4 (a 144) (a 145) (a 149) (a 150) (a 50) ∧
+      b 50 = (a 50 + 1) % 2 ^ 64 ∧
+      b 21 = a 21 ∧ b 19 = a 19 ∧ b 11 = a 11 := by
+  rw [groupedLatch_pinned]
+  have hm4 : a 50 % 4 < 4 := Nat.mod_lt _ (by decide)
+  have hsel :
+      AluOp.apply .selp [a 144,
+        AluOp.apply .selp [a 145,
+          AluOp.apply .selp [a 149, a 150, if a 50 % 4 = 2 then 1 else 0],
+          if a 50 % 4 = 1 then 1 else 0],
+        if a 50 % 4 = 0 then 1 else 0] =
+      Triton.DrawPhilox.pick4 (a 144) (a 145) (a 149) (a 150) (a 50) := by
+    unfold Triton.DrawPhilox.pick4
+    rcases (show a 50 % 4 = 0 ∨ a 50 % 4 = 1 ∨ a 50 % 4 = 2 ∨ a 50 % 4 = 3 by omega) with
+      h | h | h | h <;> simp [h, AluOp.apply]
+  have hdraw_lt : Triton.DrawPhilox.pick4 (a 144) (a 145) (a 149) (a 150) (a 50) < 2 ^ 32 := by
+    unfold Triton.DrawPhilox.pick4
+    rcases (show a 50 % 4 = 0 ∨ a 50 % 4 = 1 ∨ a 50 % 4 = 2 ∨ a 50 % 4 = 3 by omega) with
+      h | h | h | h <;> simp only [h] <;> omega
+  have hge := setp_ge32 hdraw_lt hcut
+  dsimp only [alu] at hge
+  unfold groupedLatchCode
+  rw [project_alu (xs := [a 50, 3]) (by simp [readArg]) rfl rfl, Triton.DrawPhilox.and3_eq_mod4]
+  rw [project_alu (xs := [a 50 % 4, 0]) (by simp [readArg, put]) rfl rfl,
+    Triton.DrawPhilox.eq64_small hm4 (by decide)]
+  rw [project_alu (xs := [a 50 % 4, 1]) (by simp [readArg, put]) rfl rfl,
+    Triton.DrawPhilox.eq64_small hm4 (by decide)]
+  rw [project_alu (xs := [a 50 % 4, 2]) (by simp [readArg, put]) rfl rfl,
+    Triton.DrawPhilox.eq64_small hm4 (by decide)]
+  rw [project_alu (xs := [a 149, a 150, if a 50 % 4 = 2 then 1 else 0]) (by simp [readArg, put]) rfl rfl]
+  rw [project_alu (xs := [a 145, AluOp.apply .selp [a 149, a 150, if a 50 % 4 = 2 then 1 else 0],
+    if a 50 % 4 = 1 then 1 else 0]) (by simp [readArg, put]) rfl rfl]
+  rw [project_alu (xs := [a 144, AluOp.apply .selp [a 145,
+    AluOp.apply .selp [a 149, a 150, if a 50 % 4 = 2 then 1 else 0],
+    if a 50 % 4 = 1 then 1 else 0], if a 50 % 4 = 0 then 1 else 0]) (by simp [readArg, put]) rfl rfl, hsel]
+  rw [project_alu (xs := [a 50, 1]) (by simp [readArg, put]) rfl rfl]
+  rw [project_alu (xs := [Triton.DrawPhilox.pick4 (a 144) (a 145) (a 149) (a 150) (a 50), a 21])
+    (by simp [readArg, put]) rfl rfl, hge]
+  rw [project_bra, put_self]
+  exact ⟨_, rfl, by simp [put], by simp [put, AluOp.apply],
+    by simp [put], by simp [put], by simp [put]⟩
+
+/-- The post-loop reduction of `grouped_draw_kernel` (`PC 161..165`): `rem.u32` of the accepted
+word by `max(m, 1)`, then `_unsigned_i64`. -/
+def groupedRemCode : List Op :=
+  (none, .alu (.rem 32 false) 159 [.reg 157, .reg 19]) :: unsignedI64Code 159 160 161 162 163
+
+theorem groupedRem_pinned : window groupedDraw.program 161 5 = groupedRemCode := by
+  rw [window_of_body groupedDraw.line groupedDraw.body _ _ (by decide)]; rfl
+
+/-- With the accepted word `draw` in `r157` and the mass `m > 0` in `r19`, the draw the group
+search consumes is `draw % m` in `r163`. -/
+theorem groupedRem_eval (mem : Memory) (a : Bank) {draw m : Nat}
+    (hdraw : draw < 2 ^ 32) (hpos : 0 < m) (hm : m < 2 ^ 32)
+    (hd : a 157 = draw) (hmr : a 19 = m) :
+    ∃ b, project mem (window groupedDraw.program 161 5) a = some (b, none) ∧
+      b 163 = draw % m := by
+  rw [groupedRem_pinned]
+  unfold groupedRemCode
+  have hne : m % 2 ^ 32 ≠ 0 := by rw [Nat.mod_eq_of_lt hm]; omega
+  have hrem : AluOp.apply (.rem 32 false) [draw, m] = draw % m := rem32 hdraw hm
+  rw [project_alu (xs := [draw, m]) (by simp [readArg, hd, hmr]) rfl (rem_unspec_none hne), hrem]
+  exact unsignedI64_eval mem _ (by decide) (by decide) (by decide) (by decide)
+    (lt_trans (Nat.mod_lt _ hpos) hm) (put_self _ _ _)
+
 def groupedMid3Code : List Op := [
   (none, .alu (.and 32) 372 [.reg 371, .reg 369]),
   (none, .alu (.xor 32) 373 [.reg 371, .reg 369]),
@@ -1298,6 +1433,10 @@ theorem nonvacuity_witness :
 #print axioms groupMass_census
 #print axioms groupedDraw_census
 #print axioms groupedDraw_floatSites
+#print axioms groupedCutoff_eval
+#print axioms grouped_cutoff_uniform
+#print axioms groupedLatch_eval
+#print axioms groupedRem_eval
 #print axioms f32Units_binary32Unit
 #print axioms fixedPTX_eq_units
 #print axioms fixedPTX_pos_iff

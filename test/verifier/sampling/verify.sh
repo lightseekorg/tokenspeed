@@ -35,6 +35,7 @@ if [ "${1:-}" = "--theory" ]; then
         Sampling.Marginal \
         Sampling.IntegerBounds \
         Sampling.VerifyLayout \
+        Sampling.SplitV \
         Sampling; do
         lake "${args[@]}" env leanchecker -v "$module"
     done

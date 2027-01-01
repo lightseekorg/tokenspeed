@@ -55,7 +55,7 @@ The sample budgets are diagnostic settings. Production thresholds require separa
 
 ## Replay recorded draws
 
-From the repository root, expand a small solver example into three layouts, measure them on the CPU, then audit the recorded output. The example needs Python 3.11+, PyTorch, Lean and Lake. It uses an archived solution and does not need Z3.
+From `test/verifier/sampling/`, expand a small solver example into three layouts, measure them on the CPU, then audit the recorded output. The example needs Python 3.11+, PyTorch, Lean and Lake. It uses an archived solution and does not need Z3.
 
 ```sh
 mkdir -p out

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import pathlib
@@ -93,13 +94,32 @@ def opcode_audit(ptx: str) -> dict[str, int]:
     }
 
 
+def single_ptx(directory: pathlib.Path) -> pathlib.Path:
+    found = sorted(directory.glob("*.ptx"))
+    if len(found) != 1:
+        raise SystemExit(f"{directory}: expected exactly one .ptx export, found {len(found)}")
+    return found[0]
+
+
 def main() -> None:
-    src_base = pathlib.Path.home() / "deepinfer-splitv-ptx"
-    out_dir = pathlib.Path.home() / "deepinfer-splitv-lean" / "ptx"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "src_base",
+        type=pathlib.Path,
+        help="directory holding the sample/ and verify/ CuTe DSL PTX exports",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent,
+        help="where to write the slices and manifests (default: this directory)",
+    )
+    args = parser.parse_args()
+    out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    sample_src = next((src_base / "sample").glob("*.ptx"))
-    verify_src = next((src_base / "verify").glob("*.ptx"))
+    sample_src = single_ptx(args.src_base / "sample")
+    verify_src = single_ptx(args.src_base / "verify")
     sample_raw = sample_src.read_text()
     verify_raw = verify_src.read_text()
 

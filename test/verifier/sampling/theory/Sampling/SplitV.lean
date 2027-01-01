@@ -30,8 +30,7 @@ GPU/NPU sampling and speculative verification:
 6. **Chunked Tie-Break Exclusive Prefix Equivalence** (`unique_partial_tie_chunk`,
    `chunk_tie_break_keep_iff`, `retained_mass_clamped_eq`): proves bit-exact equivalence
    to sequential global tie-breaking and exact `kept_eq = min(take, total_eq)` mass formula.
-7. **Batch-Invariance (`rl-bitwise`) Determinism** (`splitV_row_batch_invariant`).
-8. **Concrete Non-Vacuity Witness** (`splitV_nonvacuous`).
+7. **Concrete Non-Vacuity Witness** (`splitV_nonvacuous`).
 -/
 
 namespace Sampling.SplitV
@@ -531,24 +530,7 @@ theorem retained_mass_clamped_eq (x p : Nat → ℝ) (V take : Nat) (thr p_thr :
     exact hgen V
   rw [← Finset.sum_filter, Finset.sum_const, nsmul_eq_mul, hcard]
 
-/-! ## 7. Batch-Invariance (`rl-bitwise`) Determinism -/
-
-/-- **Row-Level `rl-bitwise` Batch-Invariance Theorem**:
-When split count `S = splitCount V C` depends ONLY on static `(V, C)` (never on batch
-size `B`), any multi-CTA Split-V pipeline where Stage-1 depends only on `(rowData r, s)`
-and Stage-2 merges `s = 0..S-1` deterministically produces bit-identical results for
-matching rows `r₁ < B₁` and `r₂ < B₂`, completely independent of `B₁` and `B₂`. -/
-theorem splitV_row_batch_invariant {RowData ChunkOut RowOut : Type*}
-    (V C : Nat)
-    (stage1 : RowData → Nat → ChunkOut)
-    (stage2 : (Nat → ChunkOut) → Nat → RowOut)
-    {B₁ B₂ : Nat} (batch₁ : Fin B₁ → RowData) (batch₂ : Fin B₂ → RowData)
-    (r₁ : Fin B₁) (r₂ : Fin B₂) (hrow : batch₁ r₁ = batch₂ r₂) :
-    stage2 (fun s => stage1 (batch₁ r₁) s) (splitCount V C) =
-      stage2 (fun s => stage1 (batch₂ r₂) s) (splitCount V C) := by
-  rw [hrow]
-
-/-! ## 8. Concrete Machine-Checked Non-Vacuity Witness -/
+/-! ## 7. Concrete Machine-Checked Non-Vacuity Witness -/
 
 /-- Concrete witness instantiating `V = 163840`, `G = 2048` for BOTH `CHUNK_V = 16384 (S = 10)`
 and `CHUNK_V = 8192 (S = 20)`, the `-22.0` exp-skip bound, and a 2-chunk tie-break example. -/
@@ -595,7 +577,6 @@ theorem splitV_nonvacuous :
 #print axioms unique_partial_tie_chunk
 #print axioms chunk_tie_break_keep_iff
 #print axioms retained_mass_clamped_eq
-#print axioms splitV_row_batch_invariant
 #print axioms splitV_nonvacuous
 
 end Sampling.SplitV

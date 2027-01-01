@@ -56,15 +56,16 @@ DeepInfer verification stack (`V = 163840`, `CHUNK_V = 16384`, `S = 10` splits,
    10-split `part_p` quantization (`SplitVRetained`), and `draw_sample` 10-split group sum,
    narrow Philox `seq = 3 * pos` rejection-modulo cutoff, and 2-level strict-`>` bisection
    (`SplitVDrawVerify`) into `Sampling.EndToEnd.end_to_end_two_level` TV-error bounds over
-   `[0, cutoff (2^32 - 1) Z)`, positive-weight / `< 163840` support, and `rl-bitwise`
-   batch-size and row-tiling invariance.
+   `[0, cutoff (2^32 - 1) Z)`, positive-weight / `< 163840` support with the stored token
+   join, and batch-size and row-tiling invariance of the split geometry and row addressing.
 3. **Speculative Verification End-to-End Stages 1–10 → Exact `target_marginal` & Support**
    (`splitV_stages1_to_10_verify_end_to_end`):
    Chains `write_totals_chunk` verify (`part_q` post-dominance & 10-split `part_p`/`part_q`
    totals) and `draw_verify` (10-split `part_p`/`part_q` sum, `qx == 0` guard, wide Philox
    `seq = 3 * pos + 2`, overflow-free signed 64-bit heights in `[-9e18, 9e18]`, and all 3
    signed `_bisect` PTX loops) into exact `Sampling.Marginal.target_marginal` preservation,
-   both-branch positive target support, and `rl-bitwise` invariance.
+   both-branch positive target support, and the same split geometry and row addressing
+   invariance.
 4. **Philox Stream Disjointness & Concrete Machine-Checked Non-Vacuity Witness**
    (`splitV_philox_stream_disjoint_end_to_end`, `splitV_end_to_end_nonvacuous`).
 -/
@@ -168,28 +169,64 @@ theorem splitV_all20_hygiene_admission_and_isolation
   · have hb := row_tile_bijection totalRows g hg
     exact ⟨hb.1, hb.2.1, hb.2.2.1⟩
 
-/-! ## 2. Ordinary Sampling End-to-End (Stages 1–10 → TV Error, Support, `rl-bitwise`) -/
+/-! ## 2. Ordinary Sampling End-to-End (Stages 1–10 → TV Error, Support, Row Addressing) -/
+
+/-- The group masses of `place 2048 128 w` are the single-CTA `fullGroupTotal`s of the
+zero extension `raw w`: slots `80..127` lie past `163840` and carry no weight. -/
+theorem place_group_sum_eq_fullGroupTotal {n : Nat} (hn : n ≤ vocabSize) (w : Fin n → Nat)
+    {g : Nat} (hg : g < numGroups) :
+    ((place numGroups numSlots w).getD g []).sum =
+      Sampling.SplitV.fullGroupTotal (raw w) vocabSize numGroups 80 g := by
+  have hget : (place numGroups numSlots w).getD g [] =
+      List.ofFn (fun j : Fin numSlots => raw w (g + numGroups * j.val)) := by
+    simp [place, List.getD_eq_getElem?_getD, hg]
+  rw [hget, List.sum_ofFn, Fin.sum_univ_eq_sum_range (fun j => raw w (g + numGroups * j)),
+    ← Finset.sum_range_add_sum_Ico _ (show 80 ≤ numSlots by unfold numSlots; decide)]
+  have hpad : ∑ j ∈ Ico 80 numSlots, raw w (g + numGroups * j) = 0 :=
+    Finset.sum_eq_zero fun j hj => by
+      have hj80 := (Finset.mem_Ico.mp hj).1
+      have hge : ¬ g + numGroups * j < n := by unfold vocabSize at hn; unfold numGroups; omega
+      simp only [raw, hge, ↓reduceDIte]
+  rw [hpad, add_zero]
+  unfold Sampling.SplitV.fullGroupTotal
+  refine Finset.sum_congr rfl fun j hj => ?_
+  have hj80 := Finset.mem_range.mp hj
+  rw [ite_eq_left (by unfold vocabSize numGroups at *; omega), Nat.mul_comm j numGroups]
+
+/-- The zero extension `raw w` carries exactly the row mass: `∑ j < 163840, raw w j = ∑ i, w i`. -/
+theorem sum_raw_eq_total {n : Nat} (hn : n ≤ vocabSize) (w : Fin n → Nat) :
+    ∑ j ∈ range vocabSize, raw w j = ∑ i, w i := by
+  rw [← Finset.sum_range_add_sum_Ico _ hn]
+  have htail : ∑ j ∈ Ico n vocabSize, raw w j = 0 :=
+    Finset.sum_eq_zero fun j hj => by
+      have hnj := (Finset.mem_Ico.mp hj).1
+      simp only [raw, show ¬ j < n by omega, ↓reduceDIte]
+  rw [htail, add_zero, Finset.sum_range]
+  exact Finset.sum_congr rfl fun i _ => by simp [raw, i.isLt]
 
 /-- **Full Ordinary Split-V Sampling End-to-End Theorem (`sample` Stages 1–10)**:
 Composes Stages 0–9 of the 10-stage Split-V CuTe DSL `sample` pipeline with Layer-2
-`Sampling.SplitV` and `Sampling.EndToEnd.end_to_end_two_level`:
+`Sampling.SplitV` and `Sampling.EndToEnd.end_to_end_two_level`. The quantized row `w` feeds
+every stage through its zero extension `raw w` over `[0, 163840)`:
 1. **Stage 0 (`norm_chunk`)**: exact 10-split chunked softmax identity over `V = 163840`,
    `CHUNK_V = 16384`, `S = 10`.
 2. **Stages 1–6 (3-pass `10+11+11` radix filter)**: unconditional `-22.0f` count-only skip
-   across all 3 histogram kernels, exact `2`-way smem privatization merge, descending FP32
-   sortable key order bijection, and exact 10-split histogram sum.
-3. **Stages 7–8 (`retained_chunk` & `write_totals_chunk`)**: exact 10-split quantized group
-   totals (`∑ s < 10, chunkGroupTotal w 163840 2048 8 s g = fullGroupTotal w 163840 2048 80 g`).
+   across all 3 histogram kernels, and the 10 chunk sums of `raw w` add up to the draw
+   modulus `Z`.
+3. **Stages 7–9 (`retained_chunk`, `write_totals_chunk`, `draw_sample` totals)**: the 10-split
+   quantized group totals of `raw w` equal the single-CTA `fullGroupTotal`, which is the group
+   mass of the layout `gs = place 2048 128 w` that the selector bisects.
 4. **Stage 9 (`draw_sample`) → Layer-2 End-to-End TV-Error Bound over Philox Rejection-Modulo
    Domain `[0, cutoff (2^32 - 1) Z)`**:
-   For ANY `n ≤ 163840` and FP32 atom error budget with quantized table `gs = place 2048 128 w`
+   For ANY `n ≤ 163840` and FP32 atom error budget with quantized table `gs`
    satisfying `LayoutOK a gs`, `0 < Z < 2^32` and for EVERY token event `s : Finset (Fin n)`:
    `|chance (fun x => sel (x % Z)) (cutoff (2^32 - 1) Z) s - idealProb(s)| ≤ totalBudget / idealZ`,
    where `sel r = token 2048 (execute cuda cuda gs r)` refines exact `FixedSelection.draw`.
-5. **Zero-Weight & Padding-Slot Exclusion**: every draw `r < Z` returns an in-vocabulary token
-   `id : Fin n` (`id.val < 163840`) with strictly positive quantized weight `0 < w id`.
-6. **`rl-bitwise` Batch-Size & Row-Tile Invariance**: any two matching rows across arbitrary
-   batch sizes / row tiles produce bit-identical split outputs. -/
+5. **Zero-Weight & Padding-Slot Exclusion and Token Join**: every draw `r < Z` selects a cell
+   `(i, j)` whose token `i + 2048 * j` is in vocabulary with strictly positive weight, and the
+   `drawSample` join at `PC 512..513` writes exactly that token into the stored register `r9`.
+6. **Batch-Size & Row-Tiling Invariance of the Split Geometry and Row Addressing**: the split
+   count is static and every global row `g < 2^31` is addressed at `g * 655360` bytes. -/
 theorem splitV_stages1_to_10_ordinary_end_to_end
     {n : Nat} (hn : n ≤ vocabSize)
     (a : Fin n → Sampling.ErrorBudget.Atom) (m β c B eb : ℝ)
@@ -201,13 +238,7 @@ theorem splitV_stages1_to_10_ordinary_end_to_end
       ∑ i, Sampling.ErrorBudget.budget m β c B eb (a i) < 2)
     (w : Fin n → Nat)
     (hlayout : Sampling.EndToEnd.LayoutOK a (place numGroups numSlots w))
-    (xLogits mChunk : Nat → ℝ) (M invT : ℝ)
-    (wNat : Nat → Nat)
-    {RowData ChunkOut RowOut : Type*}
-    (stage1 : RowData → Nat → ChunkOut)
-    (stage2 : (Nat → ChunkOut) → Nat → RowOut)
-    {B₁ B₂ : Nat} (batch₁ : Fin B₁ → RowData) (batch₂ : Fin B₂ → RowData)
-    (r₁ : Fin B₁) (r₂ : Fin B₂) (hrow : batch₁ r₁ = batch₂ r₂) :
+    (xLogits mChunk : Nat → ℝ) (M invT : ℝ) :
     let gs := place numGroups numSlots w
     let Z := Sampling.Layout.total gs
     let sel := fun r => Sampling.TwoLevel.token numGroups
@@ -217,15 +248,16 @@ theorem splitV_stages1_to_10_ordinary_end_to_end
       Real.exp ((mChunk s - M) * invT) *
         Sampling.SplitV.chunkExpSum xLogits mChunk invT 163840 16384 s =
       ∑ i ∈ range 163840, Real.exp ((xLogits i - M) * invT)) ∧
-    -- (2) Stages 1–6 radix `-22.0f` skip + 10-split histogram sum + sortable key bijection
+    -- (2) Stages 1–6 radix `-22.0f` skip + 10-split chunk sums of the row equal `Z`
     (SplitV.Radix.neg22SkipsOnlyMasses radixHistD0.program.body = true ∧
       SplitV.Radix.neg22SkipsOnlyMasses radixHistD1.program.body = true ∧
       SplitV.Radix.neg22SkipsOnlyMasses radixHistD2.program.body = true ∧
-      ∑ s ∈ range 10, Sampling.SplitV.chunkSum wNat 163840 16384 s =
-        ∑ j ∈ range 163840, wNat j) ∧
-    -- (3) Stages 8–9 exact 10-split group total sum matching `drawSample` PTX
-    (∀ g, ∑ s ∈ range 10, Sampling.SplitV.chunkGroupTotal wNat 163840 2048 8 s g =
-      Sampling.SplitV.fullGroupTotal wNat 163840 2048 80 g) ∧
+      ∑ s ∈ range 10, Sampling.SplitV.chunkSum (raw w) 163840 16384 s = Z) ∧
+    -- (3) Stages 7–9 10-split group totals equal the layout's group masses
+    (∀ g < numGroups,
+      ∑ s ∈ range 10, Sampling.SplitV.chunkGroupTotal (raw w) 163840 2048 8 s g =
+        Sampling.SplitV.fullGroupTotal (raw w) 163840 2048 80 g ∧
+      Sampling.SplitV.fullGroupTotal (raw w) 163840 2048 80 g = (gs.getD g []).sum) ∧
     -- (4) End-to-end TV error bound over Philox rejection-modulo domain `[0, cutoff (2^32 - 1) Z)`
     (0 < Z ∧ Z < 2 ^ 32 ∧
       ∀ s : Finset (Fin n),
@@ -235,14 +267,21 @@ theorem splitV_stages1_to_10_ordinary_end_to_end
             (∑ i, Sampling.ErrorBudget.idealMass m β c (a i))| ≤
           (∑ i, Sampling.ErrorBudget.budget m β c B eb (a i)) /
             (∑ i, Sampling.ErrorBudget.idealMass m β c (a i))) ∧
-    -- (5) Zero-weight & padding-slot exclusion
-    (∀ r < Z, ∃ id : Fin n, sel r = some id.val ∧ id.val < vocabSize ∧ 0 < w id) ∧
-    -- (6) `rl-bitwise` batch-size & row-tile invariance
-    (stage2 (fun s => stage1 (batch₁ r₁) s) (Sampling.SplitV.splitCount vocabSize chunkWidth) =
-      stage2 (fun s => stage1 (batch₂ r₂) s) (Sampling.SplitV.splitCount vocabSize chunkWidth)) := by
+    -- (5) Zero-weight & padding-slot exclusion, with the PTX token join at `PC 512..513`
+    (∀ r < Z, ∃ (i j : Nat) (id : Fin n),
+      Sampling.TwoLevel.execute Sampling.TwoLevel.cuda Sampling.TwoLevel.cuda gs r = some (i, j) ∧
+      i < numGroups ∧ j < numSlots ∧ id.val = i + numGroups * j ∧
+      sel r = some id.val ∧ id.val < vocabSize ∧ 0 < w id ∧
+      ∀ (memG memP memS4 memS8 : Memory) (ra : Bank), ra 450 = i → ra 550 = j →
+        ∃ rb, SplitV.DrawVerify.evalWin memG memP memS4 memS8
+            (window drawSample.program 512 2) ra [] = some (rb, [], none) ∧
+          rb 9 = id.val) ∧
+    -- (6) Split geometry and row addressing independent of batch size and tiling
+    (∀ totalRows g, g < totalRows → g < 2 ^ 31 →
+      Sampling.SplitV.splitCount vocabSize chunkWidth = 10 ∧
+      alu (.mulLo 64) [g, rowBytes] = g * rowBytes) := by
   intro gs Z sel
   have hnorm := SplitV.Norm.splitV_norm_chunk_refinement xLogits mChunk M invT
-    stage1 stage2 batch₁ batch₂ r₁ r₂ hrow
   have hneg := SplitV.Radix.radixHist_all3_neg22_counts_unconditional
   have hdepth : ∀ g ∈ gs, g.length ≤ 2 ^ 7 :=
     enough_rounds numGroups numSlots 7 w (by decide)
@@ -251,14 +290,21 @@ theorem splitV_stages1_to_10_ordinary_end_to_end
   have hZpos : 0 < Z := he2e.1
   have hZlt : Z < 2 ^ 32 := he2e.2.1
   have hord := SplitV.DrawVerify.splitV_ordinary_selection_and_support hn w hZpos hZlt
+  have hjoin := SplitV.DrawVerify.splitV_ordinary_token_join hn w
   have hlen : gs.length = numGroups := place_length numGroups numSlots w
-  refine ⟨hnorm.2.2.2.1,
-    ⟨hneg.1, hneg.2.1, hneg.2.2.1,
-      Sampling.SplitV.sum_chunkSum_eq_total wNat (by decide) (by decide)⟩,
-    fun g => Sampling.SplitV.sum_chunkGroupTotal_eq_fullGroupTotal wNat 163840 2048 8 10 g (by decide),
+  have hZ : Z = ∑ i, w i :=
+    conservation w (by unfold numGroups; decide) (by unfold vocabSize at hn; unfold numSlots numGroups; omega)
+  refine ⟨hnorm.2.2.2,
+    ⟨hneg.1, hneg.2.1, hneg.2.2.1, ?_⟩,
+    fun g hg => ⟨Sampling.SplitV.sum_chunkGroupTotal_eq_fullGroupTotal (raw w) 163840 2048 8 10 g
+      (by decide), (place_group_sum_eq_fullGroupTotal hn w hg).symm⟩,
     ⟨hZpos, hZlt, fun s => ?_⟩,
-    hord.2.1,
-    (splitV_batch_and_tile_invariant stage1 stage2 batch₁ batch₂ r₁ r₂ hrow).2⟩
+    hjoin,
+    fun totalRows g hg hg31 =>
+      let h := splitV_batch_and_tile_invariant totalRows g hg hg31
+      ⟨h.1, h.2.2.2.1⟩⟩
+  · rw [Sampling.SplitV.sum_chunkSum_eq_total (raw w) (by decide) (by decide), hZ]
+    exact sum_raw_eq_total hn w
   rw [hord.2.2 s]
   have htv := (he2e.2.2 s).2
   rw [hlen] at htv
@@ -283,18 +329,14 @@ Composes Stages 0–9 of the 10-stage Split-V CuTe DSL `verify` pipeline with La
    height-paired rejection mass equals exact target mass `charge A (Zq * pW) tree`.
 4. **Both-Branch Positive Target Support**: neither the accept branch (`s < Zq * pW x`) nor
    the paired rejection branch (`Zp * qW t < Zq * pW t`) can ever emit a zero-weight target
-   token or a padding slot (`80..127`).
-5. **`rl-bitwise` Batch-Size & Row-Tile Invariance**. -/
+   token or a padding slot (`80..127`), and the PTX joins form exactly the emitted token
+   `group + 2048 * slot` in the stored register `r14`.
+5. **Batch-Size & Row-Tiling Invariance of the Split Geometry and Row Addressing**. -/
 theorem splitV_stages1_to_10_verify_end_to_end
     (pW qW : Nat → Nat)
     (hp_zero : ∀ i ≥ vocabSize, pW i = 0) (hq_zero : ∀ i ≥ vocabSize, qW i = 0)
     (hZp_le : ∑ i ∈ Finset.range vocabSize, pW i ≤ 3000000000)
-    (hZq_le : ∑ i ∈ Finset.range vocabSize, qW i ≤ 3000000000)
-    {RowData ChunkOut RowOut : Type*}
-    (stage1 : RowData → Nat → ChunkOut)
-    (stage2 : (Nat → ChunkOut) → Nat → RowOut)
-    {B₁ B₂ : Nat} (batch₁ : Fin B₁ → RowData) (batch₂ : Fin B₂ → RowData)
-    (r₁ : Fin B₁) (r₂ : Fin B₂) (hrow : batch₁ r₁ = batch₂ r₂) :
+    (hZq_le : ∑ i ∈ Finset.range vocabSize, qW i ≤ 3000000000) :
     let Zp := ∑ i ∈ Finset.range vocabSize, pW i
     let Zq := ∑ i ∈ Finset.range vocabSize, qW i
     let P := fun x => Zq * pW x
@@ -329,10 +371,21 @@ theorem splitV_stages1_to_10_verify_end_to_end
     ((∀ x s, x < vocabSize → s < P x → x < vocabSize ∧ 0 < pW x) ∧
      (∀ g slot, g < numGroups → slot < numSlots →
         Q (g + numGroups * slot) < P (g + numGroups * slot) →
-        g + numGroups * slot < vocabSize ∧ 0 < pW (g + numGroups * slot))) ∧
-    -- (5) `rl-bitwise` batch-size & row-tile invariance
-    (stage2 (fun s => stage1 (batch₁ r₁) s) (Sampling.SplitV.splitCount vocabSize chunkWidth) =
-      stage2 (fun s => stage1 (batch₂ r₂) s) (Sampling.SplitV.splitCount vocabSize chunkWidth)) := by
+        g + numGroups * slot < vocabSize ∧ 0 < pW (g + numGroups * slot)) ∧
+     -- the PTX joins at `PC 534..535` (ordinary) and `PC 1373..1374` (paired) form those tokens
+     (∀ (memG memP memS4 memS8 : Memory) (a : Bank) g slot, g < numGroups → slot < numSlots →
+        (a 463 = g → a 572 = slot →
+          ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
+              (window drawVerify.program 534 2) a [] = some (b, [], none) ∧
+            b 14 = g + numGroups * slot) ∧
+        (a 1042 = g → a 1213 = slot →
+          ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
+              (window drawVerify.program 1373 2) a [] = some (b, [], none) ∧
+            b 14 = g + numGroups * slot))) ∧
+    -- (5) Split geometry and row addressing independent of batch size and tiling
+    (∀ totalRows g, g < totalRows → g < 2 ^ 31 →
+      Sampling.SplitV.splitCount vocabSize chunkWidth = 10 ∧
+      alu (.mulLo 64) [g, rowBytes] = g * rowBytes) := by
   intro Zp Zq P Q tree
   have hmarg := SplitV.DrawVerify.splitV_verify_marginal_and_support pW qW hp_zero hq_zero hZp_le hZq_le
   exact ⟨⟨SplitV.Retained.writeTotalsVerify_part_q_always_active.1,
@@ -340,8 +393,11 @@ theorem splitV_stages1_to_10_verify_end_to_end
       fun g => Sampling.SplitV.sum_chunkGroupTotal_eq_fullGroupTotal qW 163840 2048 8 10 g (by decide)⟩,
     ⟨SplitV.DrawVerify.drawVerify_sumPQ_window_eq, SplitV.DrawVerify.signedBisect_windows_eq⟩,
     ⟨hmarg.1, hmarg.2.1⟩,
-    ⟨hmarg.2.2.1, hmarg.2.2.2⟩,
-    (splitV_batch_and_tile_invariant stage1 stage2 batch₁ batch₂ r₁ r₂ hrow).2⟩
+    ⟨hmarg.2.2.1, hmarg.2.2.2, fun memG memP memS4 memS8 a g slot hg hslot =>
+      SplitV.DrawVerify.drawVerify_token_joins_ptx memG memP memS4 memS8 a g slot hg hslot⟩,
+    fun totalRows g hg hg31 =>
+      let h := splitV_batch_and_tile_invariant totalRows g hg hg31
+      ⟨h.1, h.2.2.2.1⟩⟩
 
 /-! ## 4. Philox Stream Disjointness & Concrete Machine-Checked Non-Vacuity Witness -/
 

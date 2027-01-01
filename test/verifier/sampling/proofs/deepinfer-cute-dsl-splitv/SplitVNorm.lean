@@ -10,8 +10,8 @@ White-box Lachesis 4.37 verification of `kernel_cutlass_norm_chunk` (`1,354` ins
 `sm_103a`, `.reqntid 256, 1, 1`, `V = 163840`, `CHUNK_V = 16384`, `S = 10`):
 
 1. **Hardware Batch-Invariance (`sregs`)**: `normChunk.program.sregs` is exactly
-   `[.ctaid .x, .ctaid .y, .tid .x]` — it NEVER reads `nctaid.x` (`gridDim.x = chunk_rows`),
-   making batch-size dependence physically impossible at the PTX ISA level.
+   `[.ctaid .x, .ctaid .y, .tid .x]` — it never reads `nctaid.x` (`gridDim.x = chunk_rows`),
+   so the grid size cannot reach its arithmetic.
 2. **Exact 64-Bit Global Row & Logit Addressing (`PC 0..18`)**:
    - `global_row = Int64(row_offset) + Int64(local_row)` computed in 64-bit (`cvt.s64.s32`,
      `cvt.u64.u32`, `add.u64`), completely free of 32-bit overflow even when
@@ -27,7 +27,7 @@ White-box Lachesis 4.37 verification of `kernel_cutlass_norm_chunk` (`1,354` ins
      across all `(local_row, split)` with `split < 10`.
 5. **Layer-2 Refinement (`Sampling.SplitV` + `Sampling.ErrorBudget`)**:
    - Bridges directly to `Sampling.SplitV.{splitCount, le_splitCount_mul,
-     chunk_online_softmax_exact, splitV_row_batch_invariant}` (`V = 163840, C = 16384, S = 10`)
+     chunk_online_softmax_exact}` (`V = 163840, C = 16384, S = 10`)
      and `Sampling.ErrorBudget.row_bound`, plus a concrete non-vacuity witness.
 -/
 
@@ -393,25 +393,16 @@ connects the verified `normChunk` PTX (`S = 10, C = 16384, V = 163840`, zero `nc
 exact 64-bit addressing, exact `div.rn`) to:
 1. Exact partition coverage `splitCount 163840 16384 = 10` (`10 * 16384 = 163840`);
 2. Exact real chunked online-softmax identity (`Sampling.SplitV.chunk_online_softmax_exact`);
-3. Batch-size-independent row determinism (`Sampling.SplitV.splitV_row_batch_invariant`);
-4. Downstream finite-precision TV error bound (`Sampling.ErrorBudget.row_bound`). -/
+3. Downstream finite-precision TV error bound (`Sampling.ErrorBudget.row_bound`). -/
 theorem splitV_norm_chunk_refinement
-    (x m : Nat → ℝ) (M inv : ℝ)
-    {RowData ChunkOut RowOut : Type*}
-    (stage1 : RowData → Nat → ChunkOut)
-    (stage2 : (Nat → ChunkOut) → Nat → RowOut)
-    {B₁ B₂ : Nat} (batch₁ : Fin B₁ → RowData) (batch₂ : Fin B₂ → RowData)
-    (r₁ : Fin B₁) (r₂ : Fin B₂) (hrow : batch₁ r₁ = batch₂ r₂) :
+    (x m : Nat → ℝ) (M inv : ℝ) :
     normChunk.program.sregs = [.ctaid .x, .ctaid .y, .tid .x] ∧
     Sampling.SplitV.splitCount 163840 16384 = 10 ∧
     163840 ≤ Sampling.SplitV.splitCount 163840 16384 * 16384 ∧
     (∑ s ∈ range 10,
       Real.exp ((m s - M) * inv) * Sampling.SplitV.chunkExpSum x m inv 163840 16384 s =
-      ∑ i ∈ range 163840, Real.exp ((x i - M) * inv)) ∧
-    (stage2 (fun s => stage1 (batch₁ r₁) s) (Sampling.SplitV.splitCount 163840 16384) =
-      stage2 (fun s => stage1 (batch₂ r₂) s) (Sampling.SplitV.splitCount 163840 16384)) := by
-  refine ⟨rfl, by decide, Sampling.SplitV.le_splitCount_mul (by decide), ?_,
-    Sampling.SplitV.splitV_row_batch_invariant 163840 16384 stage1 stage2 batch₁ batch₂ r₁ r₂ hrow⟩
+      ∑ i ∈ range 163840, Real.exp ((x i - M) * inv)) := by
+  refine ⟨rfl, by decide, Sampling.SplitV.le_splitCount_mul (by decide), ?_⟩
   exact Sampling.SplitV.chunk_online_softmax_exact x m M inv (by decide) (by decide)
 
 /-- Re-exported finite-precision row TV error bound from `Sampling.ErrorBudget.row_bound`

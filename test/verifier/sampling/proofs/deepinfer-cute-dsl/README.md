@@ -17,11 +17,10 @@ Requires Lean 4.37.0 (pinned by [lean-toolchain](lean-toolchain)).
 ```sh
 cd proofs/deepinfer-cute-dsl
 lake exe cache get
-lake --wfail build
 ./check.sh
 ```
 
-Or run the standalone kernel replay directly after `lake --wfail build`:
+Or run the standalone kernel replay directly after `lake build`:
 
 ```sh
 ALL_MODS=$(find proof -name "*.lean" ! -name "Inspect.lean" ! -name "ScanInspect.lean" \

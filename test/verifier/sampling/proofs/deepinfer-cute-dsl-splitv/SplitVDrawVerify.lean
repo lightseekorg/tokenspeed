@@ -2485,6 +2485,117 @@ theorem drawSample_tail_store_ptx (memG memP memS4 memS8 : Memory) (a : Bank)
     simp only [put_self, hd0, List.nil_append]
     exact ⟨_, rfl⟩
 
+/-- A `shl.b32 rt, rs, 11` + `add.s32 rd, rt, rg` pair forms `token = group + 2048 * slot` in `rd`
+from a group `< 2048` in `rg` and a slot `< 128` in `rs`, changing only `rt` and `rd`. -/
+theorem tokenJoin_eval (memG memP memS4 memS8 : Memory) (a : Bank) {rs rg rt rd : Reg}
+    {g slot : Nat} (hg : g < numGroups) (hslot : slot < numSlots)
+    (hs : a rs = slot) (hgr : a rg = g) (hrt : rg ≠ rt) :
+    ∃ b, evalWin memG memP memS4 memS8
+        [ (none, .alu (.shl 32) rt [.reg rs, .imm 11]),
+          (none, .alu (.add 32) rd [.reg rt, .reg rg]) ] a [] = some (b, [], none) ∧
+      b rd = g + numGroups * slot ∧ ∀ r, r ≠ rt → r ≠ rd → b r = a r := by
+  have hshl : alu (.shl 32) [slot, 11] = slot * 2 ^ 11 :=
+    shl32_exact (by decide) (by unfold numSlots at hslot; omega)
+  have hadd : alu (.add 32) [slot * 2 ^ 11, g] = g + numGroups * slot := by
+    rw [add_lt (by unfold numSlots at hslot; unfold numGroups at hg; omega)]
+    unfold numGroups; omega
+  rw [evalWin_alu (xs := [slot, 11]) (by simp [readArg, hs]) rfl rfl]
+  rw [show (AluOp.shl 32).apply [slot, 11] = slot * 2 ^ 11 from hshl]
+  rw [evalWin_alu (xs := [slot * 2 ^ 11, g]) (by simp [readArg, put, hgr, hrt]) rfl rfl]
+  rw [show (AluOp.add 32).apply [slot * 2 ^ 11, g] = g + numGroups * slot from hadd]
+  exact ⟨_, rfl, by simp [put], fun r h1 h2 => by simp [put, h1, h2]⟩
+
+/-- **`drawSample` Token Join (`PC 512..513`)**: after both ordinary bisections, with the
+selected group in `r450` and slot in `r550`, the kernel forms `token = group + 2048 * slot` in
+`r9`, the register the tail store writes; no other register except the shift temporary changes. -/
+theorem drawSample_token_join_ptx (memG memP memS4 memS8 : Memory) (a : Bank)
+    (g slot : Nat) (hg : g < numGroups) (hslot : slot < numSlots)
+    (ha450 : a 450 = g) (ha550 : a 550 = slot) :
+    ∃ b, evalWin memG memP memS4 memS8 (window drawSample.program 512 2) a [] =
+        some (b, [], none) ∧
+      b 9 = g + numGroups * slot ∧ ∀ r, r ≠ 567 → r ≠ 9 → b r = a r := by
+  have hw : window drawSample.program 512 2 =
+      [ (none, .alu (.shl 32) 567 [.reg 550, .imm 11]),
+        (none, .alu (.add 32) 9 [.reg 567, .reg 450]) ] := by
+    rw [window_of_body drawSample.line drawSample.body 512 2 (by decide)]; rfl
+  rw [hw]
+  exact tokenJoin_eval (rt := 567) (rd := 9) memG memP memS4 memS8 a hg hslot ha550 ha450 (by decide)
+
+/-- **`drawVerify` Token Joins (`PC 534..535`, `PC 1373..1374`)**: an ordinary row forms
+`token = group + 2048 * slot` in `r14` from the ordinary bisections (group `r463`, slot `r572`),
+and the paired rejection branch forms it from the signed bisections (group `r1042`, slot
+`r1213`); `r14` is the register the tail store writes. -/
+theorem drawVerify_token_joins_ptx (memG memP memS4 memS8 : Memory) (a : Bank)
+    (g slot : Nat) (hg : g < numGroups) (hslot : slot < numSlots) :
+    (a 463 = g → a 572 = slot →
+      ∃ b, evalWin memG memP memS4 memS8 (window drawVerify.program 534 2) a [] =
+          some (b, [], none) ∧ b 14 = g + numGroups * slot) ∧
+    (a 1042 = g → a 1213 = slot →
+      ∃ b, evalWin memG memP memS4 memS8 (window drawVerify.program 1373 2) a [] =
+          some (b, [], none) ∧ b 14 = g + numGroups * slot) := by
+  have hw1 : window drawVerify.program 534 2 =
+      [ (none, .alu (.shl 32) 589 [.reg 572, .imm 11]),
+        (none, .alu (.add 32) 14 [.reg 589, .reg 463]) ] := by
+    rw [window_of_body drawVerify.line drawVerify.body 534 2 (by decide)]; rfl
+  have hw2 : window drawVerify.program 1373 2 =
+      [ (none, .alu (.shl 32) 1449 [.reg 1213, .imm 11]),
+        (none, .alu (.add 32) 14 [.reg 1449, .reg 1042]) ] := by
+    rw [window_of_body drawVerify.line drawVerify.body 1373 2 (by decide)]; rfl
+  refine ⟨fun h463 h572 => ?_, fun h1042 h1213 => ?_⟩
+  · rw [hw1]
+    obtain ⟨b, hb, h14, _⟩ :=
+      tokenJoin_eval (rt := 589) (rd := 14) memG memP memS4 memS8 a hg hslot h572 h463 (by decide)
+    exact ⟨b, hb, h14⟩
+  · rw [hw2]
+    obtain ⟨b, hb, h14, _⟩ :=
+      tokenJoin_eval (rt := 1449) (rd := 14) memG memP memS4 memS8 a hg hslot h1213 h1042 (by decide)
+    exact ⟨b, hb, h14⟩
+
+/-- **Ordinary Selected-Cell Token Join**: every draw `r < Z` selects a cell `(i, j)` of
+`place 2048 128 w` whose token `i + 2048 * j` is the in-vocabulary, positive-weight token of
+`sel r`, and the `drawSample` join at `PC 512..513` writes exactly that token into `r9`. -/
+theorem splitV_ordinary_token_join {n : Nat} (hn : n ≤ vocabSize) (w : Fin n → Nat) :
+    let gs := place numGroups numSlots w
+    let Z := Sampling.Layout.total gs
+    let sel := fun r => Sampling.TwoLevel.token numGroups (execute cuda cuda gs r)
+    ∀ r < Z, ∃ (i j : Nat) (id : Fin n),
+      execute cuda cuda gs r = some (i, j) ∧
+      i < numGroups ∧ j < numSlots ∧ id.val = i + numGroups * j ∧
+      sel r = some id.val ∧ id.val < vocabSize ∧ 0 < w id ∧
+      ∀ (memG memP memS4 memS8 : Memory) (ra : Bank), ra 450 = i → ra 550 = j →
+        ∃ rb, evalWin memG memP memS4 memS8 (window drawSample.program 512 2) ra [] =
+            some (rb, [], none) ∧
+          rb 9 = id.val := by
+  intro gs Z sel r hr
+  have hr' : r < (gs.map List.sum).sum := hr
+  have hboth := (both_refine gs r 7 hr' (enough_rounds numGroups numSlots 7 w (by decide))).1
+  obtain ⟨i, j, g, wCell, hdraw, hg, hwCell, hwPos⟩ := Sampling.FixedSelection.supported hr'
+  have hi : i < numGroups := by
+    have := (List.getElem?_eq_some_iff.mp hg).1
+    have hlen : gs.length = numGroups := place_length numGroups numSlots w
+    omega
+  have hj : j < numSlots := by
+    have := (List.getElem?_eq_some_iff.mp hwCell).1
+    have hgl : g.length = numSlots := place_slot_length numGroups numSlots w g
+      (List.mem_of_getElem? hg)
+    omega
+  have hw_eq : wCell = raw w (i + numGroups * j) := by
+    simp only [gs, place, List.getElem?_ofFn, hi, ↓reduceDIte, Option.some.injEq] at hg
+    subst hg
+    simp only [List.getElem?_ofFn, hj, ↓reduceDIte, Option.some.injEq] at hwCell
+    exact hwCell.symm
+  have hid_lt : i + numGroups * j < n := by
+    by_contra hge
+    have hzero : raw w (i + numGroups * j) = 0 := by simp [raw, hge]
+    omega
+  have hraw_eq : raw w (i + numGroups * j) = w ⟨i + numGroups * j, hid_lt⟩ := by
+    simp [raw, hid_lt]
+  refine ⟨i, j, ⟨i + numGroups * j, hid_lt⟩, by rw [hboth, hdraw], hi, hj, rfl,
+    by dsimp [sel]; rw [hboth, hdraw]; rfl, by dsimp only; omega, by omega,
+    fun memG memP memS4 memS8 ra h450 h550 => ?_⟩
+  obtain ⟨rb, hrb, h9, _⟩ := drawSample_token_join_ptx memG memP memS4 memS8 ra i j hi hj h450 h550
+  exact ⟨rb, hrb, h9⟩
+
 /-- **`drawVerify` Tail Store (`PC 1376..1389`)**:
 - For `tid ≠ 0`: branches to `PC 1390` (`exit`) with ZERO global writes.
 - For `tid = 0`: reloads `row_offset` from param `3145728`, computes exact 64-bit
@@ -2636,6 +2747,10 @@ theorem splitV_draw_verify_nonvacuous :
 #print axioms signedBisectCode_step
 #print axioms splitV_verify_marginal_and_support
 #print axioms drawSample_tail_store_ptx
+#print axioms tokenJoin_eval
+#print axioms drawSample_token_join_ptx
+#print axioms drawVerify_token_joins_ptx
+#print axioms splitV_ordinary_token_join
 #print axioms drawVerify_tail_store_ptx
 #print axioms splitV_draw_verify_nonvacuous
 

@@ -6,7 +6,7 @@ Use `solve` when the sampler computes the residual inside a winning tile by subt
 
 ## Run a bounded search
 
-From the repository root, install Lean and Lake and make `z3` available on `PATH`. Give each search a new output directory.
+From `test/verifier/sampling/`, install Lean and Lake and make `z3` available on `PATH`. Give each search a new output directory.
 
 ```sh
 lake build
