@@ -583,12 +583,18 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
     weights = torch.zeros(2, capacity, 2, dtype=torch.bfloat16)
     # Subnormal, smallest-normal and one-ulp weights reach the experts bit for bit.
     stored = torch.tensor([9.2e-41, 1.1755e-38, 0.50390625, 0.99609375]).bfloat16()
+    # FP32 weights between BF16 neighbours, two of them ties, round once after the exchange.
+    precise = torch.tensor(
+        [0.50390625 + 2**-10, 0.75 + 2**-9, 0.75390625 + 2**-9, 0.99609375 - 2**-11]
+    )
+    sent = torch.zeros(2, capacity, 2)
     for owner, count in enumerate(counts):
         latent[owner, :count] = owner + 1
         data[owner, :count] = owner + 3
         scales[owner, :count] = owner + 7
         ids[owner, :count] = torch.tensor([1, 0], dtype=torch.int32)
         weights[owner, :count] = stored[2 * owner : 2 * owner + 2]
+        sent[owner, :count] = precise[2 * owner : 2 * owner + 2]
     hidden = torch.cat((latent[rank, :rows], latent[rank, :rows]), dim=-1)
     prefix = hidden + 10
     received_pair = (data.reshape(-1, width), scales.reshape(-1, 1))
@@ -603,11 +609,12 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         assert max_tokens == capacity
         torch.testing.assert_close(local_hidden[0], data[rank, :rows])
         torch.testing.assert_close(local_hidden[1], scales[rank, :rows])
-        assert local_weights.dtype == torch.float32
         # The top-k's FP32 storage reaches the transport without a cast.
+        assert local_weights.dtype == torch.float32
+        assert torch.equal(local_weights, sent[rank, :rows])
         if rows:
             assert local_weights is stored_weights
-        return received_pair, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
+        return received_pair, ids.reshape(-1, 2), sent.reshape(-1, 2)
 
     gathers = iter([latent, ids, weights])
 
@@ -624,9 +631,10 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         else:
             torch.testing.assert_close(routed, latent.reshape(-1, width))
         assert routing.topk_weights.dtype == torch.bfloat16
+        arrived = sent.reshape(-1, 2).bfloat16() if use_alltoall else weights
         assert torch.equal(
             routing.topk_weights.view(torch.int16),
-            weights.reshape(-1, 2).view(torch.int16),
+            arrived.reshape(-1, 2).view(torch.int16),
         )
         return latent.reshape(-1, width)
 
@@ -650,7 +658,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         if out is None:
             return StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
         assert out[0].dtype == torch.float32 and out[0].shape == (rows, 2)
-        out[0].copy_(weights[rank, :rows])
+        out[0].copy_(sent[rank, :rows])
         out[1].copy_(ids[rank, :rows])
         stored_weights = out[0]
         return StandardTopKOutput(out[0], out[1], None)

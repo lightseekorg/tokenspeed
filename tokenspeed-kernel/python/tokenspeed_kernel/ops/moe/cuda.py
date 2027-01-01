@@ -167,7 +167,8 @@ def cuda_kimi3_sigmoid_bias_topk(
         topk != 16
         or routed_scaling_factor != 1.0
         or not normalize_topk_weights
-        or (out[0].dtype if out is not None else weights_dtype) != torch.float32
+        or weights_dtype != torch.float32
+        or (out is not None and out[0].dtype != torch.float32)
         or (out is not None and out[1].dtype != torch.int32)
     ):
         raise ValueError(

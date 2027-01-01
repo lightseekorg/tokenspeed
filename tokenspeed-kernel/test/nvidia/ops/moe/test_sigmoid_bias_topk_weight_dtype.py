@@ -29,25 +29,44 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.ops import moe
 from tokenspeed_kernel.ops.moe import moe_topk
+from tokenspeed_kernel.platform import current_platform
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+pytestmark = pytest.mark.skipif(
+    not current_platform().is_nvidia, reason="the NVIDIA top-k kernels take buffers"
+)
 
 EXPERTS, TOP_K = 896, 16
 
 
 # Rows on both sides of the packed kernel's row cap and of the FP32 prefill kernel's minimum.
-@pytest.mark.parametrize("num_tokens", [1, 64, 256, 257, 1024, 2560, 4096])
+@pytest.mark.parametrize("num_tokens", [1, 64, 256, 257, 1024, 2559, 2560, 4096])
 @pytest.mark.parametrize("renormalize", [False, True])
 @pytest.mark.parametrize("scale", [1.0, 2.827])
+@pytest.mark.parametrize("mapped", [False, True])
 def test_fp32_storage_of_a_bf16_request_rounds_to_its_bf16_store(
-    num_tokens, renormalize, scale
+    monkeypatch, num_tokens, renormalize, scale, mapped
 ):
     torch.manual_seed(num_tokens)
     logits = torch.randn(num_tokens, EXPERTS, device="cuda") * 0.2
     bias = torch.randn(EXPERTS, device="cuda") * 0.01
+    # A static expert placement, as attention DP's dispatch uses.
+    placement = (
+        torch.randperm(EXPERTS, device="cuda").to(torch.int32) if mapped else None
+    )
+    selected = []
+    select_kernel = moe.select_kernel
+
+    def recording(*args, **kwargs):
+        kernel = select_kernel(*args, **kwargs)
+        selected[-1].append(kernel.name)
+        return kernel
+
+    monkeypatch.setattr(moe, "select_kernel", recording)
 
     def route(out):
+        selected.append([])
         return moe_topk(
             logits,
             TOP_K,
@@ -56,6 +75,7 @@ def test_fp32_storage_of_a_bf16_request_rounds_to_its_bf16_store(
             renormalize=renormalize,
             routed_scaling_factor=scale,
             correction_bias=bias,
+            logical_to_physical_map=placement,
             topk_weights_dtype=torch.bfloat16,
             bias_space="score",
             out=out,
@@ -68,6 +88,7 @@ def test_fp32_storage_of_a_bf16_request_rounds_to_its_bf16_store(
     assert weights_bf16.dtype == torch.bfloat16
     assert weights_fp32.dtype == torch.float32
     # Same kernel: the same routes in the same slots, and weights that round to the BF16 store.
+    assert selected[0] and selected[0] == selected[1]
     assert torch.equal(ids_fp32, ids_bf16)
     assert torch.equal(
         weights_fp32.to(torch.bfloat16).view(torch.int16),

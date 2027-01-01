@@ -4165,9 +4165,9 @@ class KimiLinearMoE(nn.Module):
             if self.execution_plan.owns_ep_communication:
                 pass
             elif self.moe_alltoall is not None:
-                # FP32 weights take the sentinel protocol; BF16 round-trips exactly.
+                # The top-k's FP32 weights take the sentinel protocol; the experts get them rounded once after it.
                 routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
-                    routed_input, topk_ids, topk_weights.float(), max_tokens
+                    routed_input, topk_ids, topk_weights, max_tokens
                 )
                 topk_weights = received_weights.to(
                     self.topk.topk_config.topk_weights_dtype

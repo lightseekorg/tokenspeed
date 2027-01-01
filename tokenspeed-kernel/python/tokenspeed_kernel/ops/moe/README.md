@@ -1040,7 +1040,11 @@ byte on random rows, tie, edge, and NaN corpora and in CUDA-graph replay.
 `moe_plan` records the selected expert kernel's `topk_weights_dtype`. DeepSeek V4
 and Kimi K3 routing store their weights in that dtype after FP32 scoring,
 normalization, and scaling. Kimi K3 uses BF16 for TRT-LLM SiTU and FP32 for
-MegaMoE and Gluon Petit.
+MegaMoE and Gluon Petit. The requested dtype also selects the sigmoid-bias
+top-k kernel; caller-supplied FP32 buffers keep the FP32 values of a BF16
+request. Under attention DP, Kimi K3's expert-parallel all-to-all carries FP32
+weights, so its top-k stores its BF16 request in FP32 buffers and the weights
+are rounded to BF16 once after the exchange.
 
 On NVIDIA, the DeepSeek V4 MoE defers finalization for BF16 activations
 whenever the selected kernel supports it (TRT-LLM MXFP4 SwiGLU, Triton MXFP4,
@@ -1068,9 +1072,11 @@ that launch (see `ops/residual/README.md`).
 
 ## Kimi-K3 router
 
-On NVIDIA SM90 and newer, batches from 2,560 tokens use a vendored CUDA top-16 router
-over 896 experts. It consumes contiguous FP32 logits and bias and writes
-normalized FP32 weights (scale 1) and INT32 IDs into caller-owned buffers.
+On NVIDIA SM90 and newer, FP32 requests from 2,560 tokens use a vendored CUDA
+top-16 router over 896 experts. It consumes contiguous FP32 logits and bias and
+writes normalized FP32 weights (scale 1) and INT32 IDs into caller-owned buffers.
+A BF16 request keeps the Triton routers, whose routes are in another slot order,
+even with FP32 buffers.
 The routing-only kernel has no expert-plan workspace or 8,192-token limit.
 Other contracts retain their routers.
 

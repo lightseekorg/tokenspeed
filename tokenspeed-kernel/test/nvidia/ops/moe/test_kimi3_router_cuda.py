@@ -24,6 +24,7 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.moe import _moe_sigmoid_bias_topk
 from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.selection import NoKernelFoundError
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -75,11 +76,22 @@ def test_router_output_buffers_and_graph(rows, pattern):
             bias,
             16,
             bias_space="score",
-            weights_dtype=torch.bfloat16,
+            weights_dtype=torch.float32,
             solution="cuda",
             out=out,
         )
 
+    # The request selects the kernel: FP32 storage of a BF16 request never takes the FP32-only router.
+    with pytest.raises(NoKernelFoundError):
+        _moe_sigmoid_bias_topk(
+            logits,
+            bias,
+            16,
+            bias_space="score",
+            weights_dtype=torch.bfloat16,
+            solution="cuda",
+            out=out,
+        )
     actual = run()
     assert actual[0] is out[0] and actual[1] is out[1]
     check_routes(

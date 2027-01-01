@@ -1258,8 +1258,8 @@ def _moe_sigmoid_bias_topk(
         logical_to_physical_map: Optional ``[experts]`` integer map applying
             static expert-location dispatch to the selected ids (fused into
             the specialized decode kernel; a gather elsewhere).
-        weights_dtype: Dtype for allocated route weights (selection always
-            runs in FP32), and the precision that selects the kernel.
+        weights_dtype: Dtype for allocated route weights (expert selection
+            always runs in FP32), and the precision that selects the kernel.
             Supplied output buffers select their own storage precision.
         override: Optional exact registered kernel name.
         solution: Optional implementation solution.
@@ -1637,9 +1637,10 @@ def moe_topk(
         input_ids: Token ids used with hash_indices_table.
         logical_to_physical_map: Optional expert-id map for sigmoid routing.
         topk_indices_dtype: Integer dtype for returned expert ids.
-        topk_weights_dtype: Floating-point dtype for returned routing weights.
-            Sqrt-softplus scoring, normalization and scaling use FP32; CUDA
-            and Triton can write BF16 directly after scaling.
+        topk_weights_dtype: Floating-point precision of the routing weights,
+            which selects the sigmoid-bias kernel; supplied buffers may store
+            it in FP32. Sqrt-softplus scoring, normalization and scaling use
+            FP32; CUDA and Triton can write BF16 directly after scaling.
         override: Optional exact registered kernel name.
         solution: Optional registered solution name.
         hidden_states: Optional activations shaped [tokens, hidden].
@@ -1647,8 +1648,9 @@ def moe_topk(
         out: Optional (weights, ids) output buffers for biased sigmoid
             routing over logits or fused sqrt-softplus routing. IDs must use
             topk_indices_dtype. Weights use the supplied buffer's precision;
-            FP32 storage is also accepted for BF16 sigmoid requests. Omission
-            allocates the outputs in the selected kernel.
+            FP32 storage of a BF16 sigmoid request keeps the BF16 request's
+            kernel and its FP32 values. Omission allocates the outputs in the
+            selected kernel.
         random_routing: Optional (valid rows, EP rank) for fused random routing.
             Active rows receive distinct random expert IDs and raw random weights.
             Other rows receive no experts. The rank selects the random stream.
