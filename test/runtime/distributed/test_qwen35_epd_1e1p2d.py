@@ -33,11 +33,10 @@ silently corrupt the image.
 The smoke requests disable thinking explicitly so their 32-token budget tests
 the vision result instead of reasoning length; the OCRBench eval remains native-think.
 
-The encode worker serves with a small VRAM (L1) embedding cache and a host-DRAM
-(L2) tier, so a second pass over more images than L1 holds must be answered from
-L2: ``test_l2_embedding_reuse`` checks the encoder's cache counters and that the
-reloaded embeddings still give the same answers. The OCRBench eval keeps the
-default cache settings.
+The TP1 encoder uses small device and Host caches and a process-local memory
+store. Replay after L1 eviction exercises L2. Replay after both local tiers
+evict an image exercises L3. Each test checks the encoder's counters and the
+greedy answers. The separate OCRBench eval keeps its default cache settings.
 
 Usage:
     pytest test/runtime/distributed/test_qwen35_epd_1e1p2d.py -v -s
@@ -50,6 +49,7 @@ import subprocess
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 import pytest
 import requests
@@ -72,10 +72,9 @@ ENCODE_METRICS_PORT = int(os.environ.get("ENCODE_METRICS_PORT", "29081"))
 # One 512x256 test image is 128 vision tokens of 3072 bf16 values, 0.75 MiB
 # (2 MiB once the cache rounds entries to whole pages). A 4 MiB L1 holds at most
 # five of them, fewer than L2_IMAGE_COUNT, so replaying the images in the same
-# order misses L1 every time (LRU) and each hit must come from L2. 64 MiB of L2
-# holds them all.
+# order misses L1 every time (LRU). L2 holds all eight even with write-through.
 L1_CACHE_MB = 4
-L2_CACHE_MB = 64
+L2_CACHE_MB = 24
 L2_NUMBERS = ["17", "23", "38", "46", "59", "61", "74", "85"]
 L2_IMAGE_COUNT = len(L2_NUMBERS)
 
@@ -193,40 +192,56 @@ def _chat(port: int, image: str, prompt: str, max_tokens=32, temperature=0):
     return resp.json()
 
 
-def _encoder_cache_counters(port: int) -> tuple[float, float]:
-    """``(lookups, hits)`` summed over label sets from the encode worker's
-    Prometheus endpoint."""
+class CacheCounters(NamedTuple):
+    lookups: float
+    hits: float
+    l3_hits: float
+
+
+def _encoder_cache_counters(port: int) -> CacheCounters:
+    """Sum over label sets on the encoder, including lazily created counters."""
     resp = requests.get(f"http://127.0.0.1:{port}/metrics", timeout=10)
     resp.raise_for_status()
-    totals = {"lookups": 0.0, "hits": 0.0}
+    totals = {
+        "tokenspeed:encoder_cache_lookups": 0.0,
+        "tokenspeed:encoder_cache_hits": 0.0,
+        "tokenspeed:encoder_l3_hits": 0.0,
+    }
     for line in resp.text.splitlines():
-        if line.startswith("#"):
-            continue
-        for kind in totals:
-            name = f"tokenspeed:encoder_cache_{kind}"
-            metric = line.split("{", 1)[0].split(" ", 1)[0]
-            if metric in (name, f"{name}_total"):
-                totals[kind] += float(line.rsplit(" ", 1)[1])
-    return totals["lookups"], totals["hits"]
+        name = line.split("{", 1)[0].split(" ", 1)[0].removesuffix("_total")
+        if name in totals:
+            totals[name] += float(line.rsplit(" ", 1)[1])
+    return CacheCounters(*totals.values())
 
 
-def _wait_for_lookups(port: int, lookups: float, timeout: float = 30):
-    """Counters reach the endpoint through an asynchronous relay; wait until
-    ``lookups`` lookups are visible, then return ``(lookups, hits)``."""
-    deadline = time.time() + timeout
+def _check_cache_delta(
+    before: CacheCounters, expected: CacheCounters, timeout: float = 30
+) -> CacheCounters:
+    """Wait for all three counters, which can reach the scrape independently."""
+    deadline = time.monotonic() + timeout
+    previous = None
     while True:
-        counters = _encoder_cache_counters(port)
-        if counters[0] >= lookups or time.time() > deadline:
-            return counters
+        after = _encoder_cache_counters(ENCODE_METRICS_PORT)
+        delta = CacheCounters(*(a - b for a, b in zip(after, before)))
+        # A scrape can land between the writer's updates to hits and L3
+        # hits. Confirm a local hit across two separate scrapes.
+        local = expected.hits > 0 and expected.l3_hits == 0
+        if delta == expected and (not local or after == previous):
+            return after
+        previous = after
+        if any(a > e for a, e in zip(delta, expected)) or time.monotonic() >= deadline:
+            pytest.fail(
+                f"expected cache delta {expected}, got {delta} (baseline {before})"
+            )
         time.sleep(0.5)
 
 
 def _settled_counters(port: int, quiet_s: float = 3, timeout: float = 30):
     """Counters once they stop changing, so lookups from earlier tests still in
     the relay do not land inside this test's deltas."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     counters = _encoder_cache_counters(port)
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         time.sleep(quiet_s)
         latest = _encoder_cache_counters(port)
         if latest == counters:
@@ -254,8 +269,10 @@ def epd_server():
     env = os.environ.copy()
     env.setdefault("LB_PORT", str(LB_PORT))
     env.setdefault("ENCODE_METRICS_PORT", str(ENCODE_METRICS_PORT))
-    env.setdefault("TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB", str(L1_CACHE_MB))
-    env.setdefault("TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB", str(L2_CACHE_MB))
+    # The eviction checks depend on these budgets, including in manual runs.
+    env["TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB"] = str(L1_CACHE_MB)
+    env["TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB"] = str(L2_CACHE_MB)
+    env["EPD_TEST_MEMORY_L3"] = "1"
     proc = subprocess.Popen(
         ["bash", os.path.abspath(SERVE_SCRIPT)],
         env=env,
@@ -301,35 +318,51 @@ def test_quality(epd_server):
     assert not failures, "Quality check failures:\n" + "\n".join(failures)
 
 
-def test_l2_embedding_reuse(epd_server):
-    """A second pass over images L1 cannot hold is served from L2, correctly."""
-    assert epd_server.poll() is None, "EPD server exited unexpectedly"
-    images = [_image_data_uri(n, bg="white", fg="black") for n in L2_NUMBERS]
+def _read_number(number: str) -> str:
     prompt = "What number is written in this image? Reply with digits only."
-    lookups, hits = _settled_counters(ENCODE_METRICS_PORT)
+    data = _chat(LB_PORT, _image_data_uri(number, bg="white"), prompt)
+    return data["choices"][0]["message"]["content"].strip()
 
-    answers = {}
-    for round_index in range(2):
-        for number, image in zip(L2_NUMBERS, images):
-            data = _chat(LB_PORT, image, prompt)
-            content = data["choices"][0]["message"]["content"]
-            print(f"[L2 round {round_index}] {number} -> {content!r}")
-            answers.setdefault(number, []).append(content)
-        lookups_after, hits_after = _wait_for_lookups(
-            ENCODE_METRICS_PORT, lookups + L2_IMAGE_COUNT
+
+def test_l2_embedding_reuse(epd_server):
+    """Check both write-through mirrors and subsequent L1 evictions."""
+    assert epd_server.poll() is None, "EPD server exited unexpectedly"
+    counters = _settled_counters(ENCODE_METRICS_PORT)
+    cold = [_read_number(n) for n in L2_NUMBERS]
+    # Distinct greedy answers make swapped embeddings visible.
+    assert all(cold) and len(set(cold)) == L2_IMAGE_COUNT, cold
+    counters = _check_cache_delta(counters, CacheCounters(L2_IMAGE_COUNT, 0, 0))
+
+    # The first replay consumes the Host mirrors. The second needs copies
+    # demoted back to L2. An L3 restore must not hide a missing demotion.
+    for _ in range(2):
+        replay = [_read_number(n) for n in L2_NUMBERS]
+        counters = _check_cache_delta(
+            counters, CacheCounters(L2_IMAGE_COUNT, L2_IMAGE_COUNT, 0)
         )
-        new_lookups, new_hits = lookups_after - lookups, hits_after - hits
-        print(f"[L2 round {round_index}] lookups={new_lookups} hits={new_hits}")
-        assert new_lookups == L2_IMAGE_COUNT
-        # Round 0 sees new images; in round 1, L1 alone would hit none of them.
-        assert new_hits == (0 if round_index == 0 else L2_IMAGE_COUNT)
-        lookups, hits = lookups_after, hits_after
+        assert replay == cold
 
-    # Reading the digits exactly is test_quality's job (the model can misread
-    # one, e.g. 38 as 39). Here the claim is that L2 hands back each image's own
-    # embedding: under greedy decoding the reloaded one repeats the first
-    # answer, and distinct first answers make a swapped embedding visible.
-    first_answers = [first for first, _ in answers.values()]
-    assert len(set(first_answers)) == L2_IMAGE_COUNT, first_answers
-    for number, (first, second) in answers.items():
-        assert first == second, f"{number}: {first!r} then {second!r} after L2 reuse"
+
+def test_l3_embedding_reuse(epd_server):
+    """Cold encode, eviction from both local tiers, L3 restore, then local replay."""
+    assert epd_server.poll() is None, "EPD server exited unexpectedly"
+    counters = _settled_counters(ENCODE_METRICS_PORT)
+    numbers = ("26", "93")
+    cold = [_read_number(n) for n in numbers]
+    assert all(cold) and len(set(cold)) == len(numbers), cold
+
+    # L1 holds at most five of these images and L2 has twelve pages. More
+    # distinct cold fills than both capacities combined evict both targets
+    # and let their asynchronous PUTs complete before the first replay.
+    fills = L1_CACHE_MB * 4 // 3 + L2_CACHE_MB // 2 + 1
+    for i in range(fills):
+        _read_number(str(100 + i))
+    counters = _check_cache_delta(counters, CacheCounters(len(numbers) + fills, 0, 0))
+
+    restored = [_read_number(n) for n in numbers]
+    counters = _check_cache_delta(
+        counters, CacheCounters(len(numbers), len(numbers), len(numbers))
+    )
+    assert restored == cold
+    assert _read_number(numbers[-1]) == cold[-1]
+    _check_cache_delta(counters, CacheCounters(1, 1, 0))
