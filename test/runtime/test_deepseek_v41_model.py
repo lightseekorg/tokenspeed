@@ -5838,22 +5838,19 @@ def test_snapshot_full_text_manifest_and_wo_a_dtype(monkeypatch):
         pytest.skip("set DEEPSEEK_V41_REFERENCE_DIR for full snapshot coverage")
     path = Path(root)
     raw_config = json.loads((path / "config.json").read_text())
-    config = SimpleNamespace(
-        **raw_config["text_config"],
-        num_hash_layers=0,
-        n_group=1,
-        topk_group=1,
-        expert_dtype="fp4",
-    )
+    config = v41.DeepseekV41Config(**raw_config).text_config
     index = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
+    platform = v41.current_platform()
+    routed_width = 2304 if platform.is_blackwell or platform.is_ascend_950 else 2560
     union = set()
     for rank in range(4):
         model = _loader_model(monkeypatch, config, rank, "meta")
         union.update(model._checkpoint_targets())
         assert all(
-            layer.ffn.experts.intermediate_size == 2560 for layer in model.model.layers
+            layer.ffn.experts.intermediate_size == routed_width
+            for layer in model.model.layers
         )
         assert all(
             layer.ffn.shared_experts.down_proj.input_size == 2304
