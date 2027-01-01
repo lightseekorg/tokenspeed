@@ -46,6 +46,10 @@ its mapped workspace and planar page addressing.
 The length-bounded Ascend candidate block reduction adapts the task scheduler
 and SIMD reduction in deepinfer/model_executor/layers/tilelang_ops/asc/candidate_blocks.py
 from the same revision.
+The DeepInfer CuTe DSL and portable Triton samplers adapt filtering, Philox,
+fixed-point draws and interval pairing from fused_sample.py and random_sampling.py
+at revision cdd32f0ce5827ccdb817745d961d27c5353ec61e. Their notice and complete
+license are in tokenspeed_kernel/thirdparty/deepinfer/{NOTICE,LICENSE}.
 The full Apache License, Version 2.0 is included below.
 
 Notice for deepseek-ai/DeepEP

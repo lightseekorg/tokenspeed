@@ -83,7 +83,11 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
         markov_embedding=embedding,
         markov_head=DSparkVanillaMarkov(embedding, projection),
         forward_backbone=lambda *args, **kwargs: base,
-        local_base_logits=lambda hidden, weight: hidden,
+        # The backbone supplies the precomputed local head scores. The
+        # Markov projection still multiplies the actual predecessor embedding.
+        local_base_logits=lambda hidden, weight: (
+            hidden if hidden.ndim == 3 else hidden.float() @ weight.float().T
+        ),
     )
     draft = SimpleNamespace(
         model=model,
@@ -98,7 +102,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
     )
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=rows,
@@ -127,6 +131,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
 
 
 def _prepare_requests(drafter, verifier, order, *, filtered: bool):
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     buffers = drafter.input_buffers
@@ -136,10 +141,13 @@ def _prepare_requests(drafter, verifier, order, *, filtered: bool):
     drafter.runtime_states.reset_draft_probs(slots)
     # Both filters keep just the highest score. Sonic replays its other graph
     # when the batch contains unfiltered requests.
+    # The DeepInfer and Sonic streams use different random keys. Seeds 3
+    # and 4 make the first DeepInfer TP2 draw cross the argmax on each rank.
+    offset = 2 if isinstance(verifier, DeepInferSamplingBackend) else 0
     params = (
         [SamplingParams(temperature=0), SamplingParams(top_p=0.1, seed=order[1])]
         if filtered
-        else [SamplingParams(seed=i) for i in order]
+        else [SamplingParams(seed=i + offset) for i in order]
     )
     verifier.prepare_step(order, order, params, drafter.spec_num_tokens)
     head = drafter.lm_head
@@ -150,7 +158,7 @@ def _prepare_requests(drafter, verifier, order, *, filtered: bool):
 
 @torch.no_grad()
 def _check_tp_drafts(rank, world_size, device, group):
-    for backend in ("flashinfer", "sonic"):
+    for backend in ("flashinfer", "deepinfer", "sonic"):
         drafter, verifier, ctx = _build_drafter(
             rank, world_size, device, group, backend, memory_saver=False
         )
@@ -256,7 +264,7 @@ def _check_verifier(drafter, verifier, ctx):
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_distributed_markov_proposals_and_verification(world_size):
     if torch.version.cuda is None:
-        pytest.skip("FlashInfer and Sonic verification require NVIDIA GPUs")
+        pytest.skip("This suite exercises Sonic and DeepInfer on NVIDIA GPUs")
     _run(world_size, _check_tp_drafts)
 
 
@@ -272,7 +280,7 @@ def _check_drafting_after_resume(rank, world_size, device, group):
 
     # NCCL barriers retain a device scalar in the ordinary allocator.
     barrier = process_group_manager.get_process_group("gloo", group)
-    for backend in ("greedy", "sonic"):
+    for backend in ("greedy", "sonic", "deepinfer"):
         drafter, verifier, ctx = _build_drafter(
             rank, world_size, device, group, backend, memory_saver=True
         )
@@ -320,9 +328,13 @@ def _check_release_cycles(drafter, ctx, barrier):
         # Both vocabulary shards contribute to every conditional distribution.
         assert (expected_probs[:, :, ::columns] > 0).all()
         assert drafter.candidates is None and drafter.partials is None
-        retained.extend(
-            (states.draft_probs, drafter._sampled_workspace.kernel_ws.probs)
+        from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+            DsparkSampledWorkspace,
         )
+
+        retained.extend((states.draft_probs, states.draft_sample_ids))
+        if isinstance(drafter._sampled_workspace, DsparkSampledWorkspace):
+            retained.append(drafter._sampled_workspace.kernel_ws.probs)
     saved = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for cycle in range(3):
         torch.cuda.synchronize()

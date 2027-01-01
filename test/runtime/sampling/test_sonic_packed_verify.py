@@ -111,7 +111,7 @@ def _make_backend(
     """Construct a CUDA SonicSamplingBackend for packed verification tests."""
     config = SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_acceptance_length,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_output_logprobs=enable_output_logprobs,
         enable_packed_verify=enable_packed_verify,
@@ -400,7 +400,7 @@ def test_sonic_packed_verify_rejects_unsupported_modes():
     vocab = 1024
     tree_cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         draft_tree=True,
         enable_packed_verify=True,

@@ -25,18 +25,11 @@ non-speculative serving as the one-column candidate window: no candidate to
 accept, one target token sampled, ``accept_length == 1``. These tests pin
 the equivalence that licenses routing non-spec decode through verify():
 
-* triton: verify's target draw is the SAME gumbel pool kernel with the same
-  seed/offset pools sample() uses — bitwise identical tokens, greedy and
-  stochastic alike;
-* flashinfer's legacy batch stream: greedy is identical; stochastic verify
-  uses the per-slot coin stream and is checked for validity, not equality.
-  The per-request stream's stochastic phase equality is covered with real
-  kernels in test_flashinfer_position_invariance.py.
+DeepInfer and Triton both key their single draw by seed and position.
+The one-column verify window must consume the same draw as sample().
 """
 
 from __future__ import annotations
-
-from dataclasses import replace
 
 import pytest
 import torch
@@ -57,7 +50,7 @@ MAX_BS = 4
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=1,
@@ -83,11 +76,11 @@ def _prepare(backend, bs: int, greedy: bool):
     rids = [f"n1_{i}" for i in range(bs)]
     backend.prepare_step(
         admission_ids=list(range(1, len(rids) + 1)),
-        request_pool_indices=list(range(bs)),
+        request_pool_indices=list(range(1, bs + 1)),
         sampling_params_list=[_sp(r, greedy) for r in rids],
         num_tokens_per_req=1,
     )
-    return torch.tensor(list(range(bs)), dtype=torch.int64, device="cuda")
+    return torch.tensor(list(range(1, bs + 1)), dtype=torch.int64, device="cuda")
 
 
 def _info(req_pool_indices, offsets) -> SamplingBatchInfo:
@@ -106,21 +99,17 @@ def _logits_output(logits):
 
 
 def _backend(name: str):
-    if name == "triton":
-        from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
+    from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 
-        return TritonSamplingBackend(_make_config())
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
-
-    return FlashInferSamplingBackend(_make_config())
+    return resolve_sampling_backend_class(name)(_make_config())
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton", "flashinfer"])
+@pytest.mark.parametrize("backend_name", ["triton", "deepinfer", "flashinfer"])
 @pytest.mark.parametrize("greedy", [True, False], ids=["greedy", "stochastic"])
 def test_verify_n1_matches_sample(backend_name, greedy):
+    if backend_name == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires NVIDIA CUDA")
     if backend_name == "flashinfer" and not greedy:
         pytest.skip("flashinfer stochastic verify draws a different (valid) stream")
     torch.manual_seed(31)
@@ -157,6 +146,8 @@ def test_verify_n1_matches_sample(backend_name, greedy):
 
 @requires_cuda
 def test_verify_n1_flashinfer_stochastic_is_valid():
+    if torch.version.hip is not None:
+        pytest.skip("FlashInfer requires NVIDIA CUDA")
     torch.manual_seed(37)
     bs = MAX_BS
     backend = _backend("flashinfer")
@@ -181,8 +172,10 @@ def test_verify_n1_flashinfer_stochastic_is_valid():
 
 
 @requires_cuda
-@pytest.mark.parametrize("backend_name", ["triton", "flashinfer"])
+@pytest.mark.parametrize("backend_name", ["triton", "deepinfer", "flashinfer"])
 def test_verify_n1_ignores_candidate_content(backend_name):
+    if backend_name == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires NVIDIA CUDA")
     """The one-column window has no acceptable candidate: its content must
     not influence the output token."""
     torch.manual_seed(41)
@@ -201,81 +194,3 @@ def test_verify_n1_ignores_candidate_content(backend_name):
         torch.testing.assert_close(accept.cpu(), torch.ones(bs, dtype=torch.int32))
         outs.append(predict.view(bs).clone())
     torch.testing.assert_close(outs[0].cpu(), outs[1].cpu())
-
-
-@pytest.mark.parametrize(
-    "backend_name", ["triton_full", "flashinfer_full", "ascend_full"]
-)
-def test_chain_penalties_match_sequential_decode(backend_name, monkeypatch):
-    from tokenspeed.runtime.utils.env import global_server_args_dict
-
-    device = "npu" if backend_name == "ascend_full" else "cuda"
-    if device == "npu":
-        pytest.importorskip("torch_npu")
-        if not torch.npu.is_available():
-            pytest.skip("requires Ascend NPU")
-        from tokenspeed.runtime.sampling.backends.ascend_full import (
-            AscendFullSamplingBackend as Backend,
-        )
-    elif not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    elif backend_name == "flashinfer_full":
-        if torch.version.hip is not None:
-            pytest.skip("requires NVIDIA")
-        from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-            FlashInferFullSamplingBackend as Backend,
-        )
-    else:
-        from tokenspeed.runtime.sampling.backends.triton_full import (
-            TritonFullSamplingBackend as Backend,
-        )
-
-    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
-    width = 8
-    config = replace(_make_config(), enable_output_logprobs=True, device=device)
-    sequential = Backend(config)
-    chain = Backend(replace(config, max_draft_tokens_per_req=width))
-    slots = [3, 1, 4]
-    params = [
-        SamplingParams(temperature=0, seed=0, frequency_penalty=1),
-        SamplingParams(temperature=0, seed=0, presence_penalty=1),
-        SamplingParams(temperature=0, seed=0, repetition_penalty=2),
-    ]
-    info = SamplingBatchInfo(
-        req_pool_indices=torch.tensor(slots, device=device),
-        valid_cache_lengths=torch.zeros(POOL + 1, device=device, dtype=torch.int32),
-    )
-    logits = torch.full((len(slots), VOCAB), -16.0, device=device)
-    logits[:, 1:3] = torch.tensor([2.0, 1.5], device=device)
-    logits[2, 1:3] = torch.tensor([-1.0, -1.5], device=device)
-    sequential.prepare_step(slots, slots, params)
-    chain.prepare_step(slots, slots, params, num_tokens_per_req=width)
-
-    # Reject a tail, then accept a full window using the same request slots.
-    for emitted in (3, width):
-        tokens, scores = [], []
-        for _ in range(emitted):
-            output = _logits_output(logits.clone())
-            token, _ = sequential.sample(output, info)
-            tokens.append(token.clone())
-            scores.append(output.next_token_logprobs.clone())
-        expected = torch.stack(tokens, dim=1)
-        candidates = torch.zeros((len(slots), width), device=device, dtype=torch.int32)
-        candidates[:, 0] = 1  # Anchor, already accounted for in committed history.
-        candidates[:, 1:emitted] = expected[:, :-1]
-        output = _logits_output(logits.repeat_interleave(width, dim=0))
-        q = torch.zeros(POOL + 1, width, VOCAB, device=device)
-        q[info.req_pool_indices, :-1] = torch.nn.functional.one_hot(
-            candidates[:, 1:].long(), VOCAB
-        ).float()
-        actual, lengths = chain.verify(
-            output, replace(info, draft_probs=q), candidates, tree=None
-        )
-        assert lengths.tolist() == [emitted] * len(slots)
-        torch.testing.assert_close(actual.view(-1, width)[:, :emitted], expected)
-        torch.testing.assert_close(
-            output.next_token_logprobs.view(-1, width)[:, :emitted],
-            torch.stack(scores, dim=1),
-            atol=0,
-            rtol=0,
-        )

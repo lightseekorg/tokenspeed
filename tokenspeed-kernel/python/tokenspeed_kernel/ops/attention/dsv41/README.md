@@ -250,6 +250,13 @@ each token's heads are contiguous.
 
 ## Device verification budget selection
 
+`dsv41.verify_layout` assigns a selected budget to request prefixes on GPU and
+Ascend. It ranks sequential FP32 products of conditional confidence probabilities,
+breaking ties in request and token order. The outputs are counts, packed source
+rows, CSR boundaries and a validity flag. Padding keeps its anchor and receives
+no additional positions. The Ascend implementation uses device tensors and
+linear scratch under ACL graph capture.
+
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a
 decode batch (`request_slots`, `seq_lens`, `latest_scores`) against the bucket's
 installed `VerifyCalibration` regions (`profile_ranges`, `profile_native_ms`,

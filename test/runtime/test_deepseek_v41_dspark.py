@@ -291,13 +291,9 @@ def _draft_checkpoint(model):
 @pytest.fixture
 def dspark_backend_aliases():
     from tokenspeed.runtime.plugins.registry import recording, register_sampling_backend
-    from tokenspeed.runtime.sampling.backends.ascend_full import (
-        AscendFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
     with recording() as registrations:
-        register_sampling_backend("ascend_alias", AscendFullSamplingBackend)
         register_sampling_backend("sonic_alias", SonicSamplingBackend)
     try:
         yield
@@ -311,16 +307,23 @@ def dspark_backend_aliases():
     "backend,role,attn_tp,replicated",
     [
         ("greedy", "null", 4, False),
-        ("ascend_alias", "null", 4, False),
         ("flashinfer", "prefill", 4, True),
         ("flashinfer", "decode", 4, True),
-        ("flashinfer_full", "null", 4, True),
+        ("sonic", "prefill", 4, True),
+        ("sonic", "decode", 4, True),
+        ("sonic", "null", 4, True),
+        ("deepinfer", "prefill", 4, True),
+        ("deepinfer", "decode", 4, True),
+        ("deepinfer", "null", 4, True),
         ("sonic_alias", "decode", 4, True),
         ("greedy", "decode", 1, True),
         ("flashinfer", "decode", 1, True),
+        ("sonic", "decode", 1, True),
     ],
 )
 def test_tp_markov_projection_loading(monkeypatch, backend, role, attn_tp, replicated):
+    if backend in ("sonic", "flashinfer") and not current_platform().is_nvidia:
+        pytest.skip(f"{backend} requires NVIDIA CUDA")
     from test.runtime.test_deepseek_v41_model import _mock_loader_hardware
 
     from tokenspeed.runtime.configs.deepseek_v41_config import DeepseekV41Config
@@ -739,6 +742,8 @@ def test_draft_forward_graph_and_context_seeding(
     if hidden_size == 5120:
         _require_packed_mhc()
         monkeypatch.setitem(global_server_args_dict, "layer_boundary_norm", "unfused")
+    if sampled:
+        monkeypatch.setitem(global_server_args_dict, "sampling_backend", "deepinfer")
     config = _draft_config()
     config.hidden_size = hidden_size
     config.moe_intermediate_size = 256
@@ -891,7 +896,7 @@ def _make_forward_sampler(
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=synthetic_acceptance_length,
-        sampling_stream="per-request" if backend == "flashinfer" else "batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=global_server_args_dict["enable_dsv41_adaptive_dspark"],
         max_bs=3,
@@ -941,7 +946,7 @@ def _assert_drafts_follow_their_rows(adapter, windows, pool, *, sampled):
     the first another row's anchor -- a single-request batch never sees that.
     """
     drafter, _ = _make_forward_drafter(
-        adapter, "flashinfer" if sampled else "greedy", synthetic_acceptance_length=None
+        adapter, "deepinfer" if sampled else "greedy", synthetic_acceptance_length=None
     )
     ib = drafter.input_buffers
     width, block, n = drafter.spec_num_tokens, drafter.block_size, ib.max_bs
@@ -1580,6 +1585,7 @@ class TestDSparkBaseLogits:
     ):
         """Verify CUDA base logits dtype and in-place head visibility."""
         monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+        monkeypatch.setitem(global_server_args_dict, "sampling_backend", "greedy")
         model = object.__new__(DeepseekV41DSparkModel)
         hidden = torch.tensor([[1.0, -2.0]], dtype=torch.bfloat16, device="cuda")
         head = torch.tensor(
@@ -1621,6 +1627,7 @@ class TestDSparkBaseLogits:
         """Verify BF16 auto and FP32 bitwise accuracy on TP4 vocab shards."""
         # V4.1 Flash: 5120 hidden, a 129280 / 4 vocabulary shard, block 5.
         monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
+        monkeypatch.setitem(global_server_args_dict, "sampling_backend", "greedy")
         model = object.__new__(DeepseekV41DSparkModel)
         generator = torch.Generator(device="cuda").manual_seed(batch)
         expected_dtype = (
@@ -2039,7 +2046,7 @@ def test_packed_grammar_mask_gather_uses_published_verify_rows():
     [
         (None, None),
         ("speculative_algorithm", "EAGLE3"),
-        ("sampling_backend", "flashinfer"),
+        ("sampling_backend", "triton"),
         ("disable_prefill_graph", False),
         ("kv_parallel_size", 2),
         ("decode_context_parallel_size", 2),
@@ -2102,7 +2109,7 @@ def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
         "xgrammar",
         "--enable-output-logprobs",
     ]
-    if sampling_backend == "flashinfer":
+    if sampling_backend in ("sonic", "deepinfer"):
         argv += [
             "--sampling-stream",
             "per-request",
@@ -2112,7 +2119,7 @@ def _adaptive_dp_local_cli(sampling_backend: str) -> list[str]:
     return argv
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "flashinfer"])
+@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "deepinfer"])
 def test_adaptive_dp_local_accepts_xgrammar_and_output_logprobs(sampling_backend):
     args = prepare_server_args(
         _adaptive_dp_local_cli(sampling_backend)
@@ -2124,7 +2131,7 @@ def test_adaptive_dp_local_accepts_xgrammar_and_output_logprobs(sampling_backend
     assert args.enable_output_logprobs
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "flashinfer"])
+@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "deepinfer"])
 def test_adaptive_dp_local_still_rejects_cumulative_probs(sampling_backend):
     with pytest.raises(ValueError, match="adaptive verification does not support"):
         prepare_server_args(
@@ -2133,7 +2140,7 @@ def test_adaptive_dp_local_still_rejects_cumulative_probs(sampling_backend):
         )
 
 
-@pytest.mark.parametrize("sampling_backend", ["greedy", "flashinfer"])
+@pytest.mark.parametrize("sampling_backend", ["greedy", "sonic", "deepinfer"])
 @pytest.mark.parametrize("adaptive", [False, True])
 @pytest.mark.parametrize("full_vocab_top_k", [0, 128])
 def test_full_vocab_output_rejects_only_adaptive_dspark(
@@ -2288,12 +2295,22 @@ def test_budget_switch_validation_is_repeatable():
     assert args.dsv41_dspark_min_batch_size == 32
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or current_platform().is_npu),
+    reason="requires device graphs",
+)
 @torch.inference_mode()
-def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend", ["sonic", "deepinfer"])
+def test_budget_allocation_graphs_are_prepared_and_reused(
+    tmp_path, monkeypatch, backend
+):
     """Verify budget graphs are prepared, reused, cached, and invalidated."""
     from tokenspeed_kernel.ops.attention.dsv41 import verify_layout
 
+    device = "npu" if current_platform().is_npu else "cuda"
+    if backend == "sonic" and not current_platform().is_nvidia:
+        pytest.skip("Sonic requires NVIDIA CUDA")
+    module = torch.get_device_module(device)
     drafter = object.__new__(DeepseekV41DSpark)
     drafter.dp_local_graph = False
     drafter.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -2302,7 +2319,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
 
     tp = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    module.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     mapping = _mapping(rank, tp, tp)
     if tp > 1:
         from tokenspeed.runtime.distributed.process_group_manager import (
@@ -2323,25 +2340,28 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None
     drafter._cached_verify_profiles = ()
-    drafter.device = "cuda"
+    drafter.device = device
     drafter.spec_num_tokens = 6
     drafter.block_size = 5
     drafter.adaptive_min_batch_size = 4
     drafter.adaptive_verify = drafter._new_adaptive_verify(
         VerifyBudgetPolicy(True, 4, 6, 0.02, reserve_padding_anchors=True)
     )
-    drafter.confidence_scores = torch.empty(1, device="cuda")
+    monkeypatch.setitem(global_server_args_dict, "sampling_backend", backend)
+    drafter.confidence_scores = torch.full((4, 5), torch.inf, device=device)
+    drafter.input_buffers = InputBuffers(4, 24, 0, device=device)
+    drafter.input_buffers.req_pool_indices_buf[:4].copy_(torch.arange(4, device=device))
     drafter.verify_graph_token_step = 4
-    drafter._verify_rows = torch.empty(24, dtype=torch.int64, device="cuda")
-    drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device="cuda")
-    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device="cuda")
+    drafter._verify_rows = torch.empty(24, dtype=torch.int64, device=device)
+    drafter._verify_indptr = torch.empty(5, dtype=torch.int64, device=device)
+    drafter._verify_live_rows = torch.empty(24, dtype=torch.bool, device=device)
     drafter._verify_layout_counts = None
     drafter._verify_budget_graphs = {}
     drafter._verify_budget_buffers = {}
     drafter._verify_budget_counts = {}
     drafter._verify_budget_context_bounds = None
-    stream = torch.cuda.Stream()
-    pool = torch.cuda.graph_pool_handle()
+    stream = module.Stream()
+    pool = module.graph_pool_handle()
     drafter.capture_round_graphs(2, stream=stream, pool=pool)
     assert not drafter._verify_budget_graphs
     drafter.capture_round_graphs(4, stream=stream, pool=pool)
@@ -2355,16 +2375,16 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
         oversized_bs * drafter.spec_num_tokens,
     )
     assert drafter._verify_budget_graphs == graphs
-    scores = torch.randn(4, 5, device="cuda")
+    scores = torch.randn(4, 5, device=device)
     for capacity in (20, 4, 12, 8, 16, 12):
         scores.neg_()
         drafter.prepare_verify_budget_layout(
             scores, batch_size=4, query_capacity=capacity
         )
-        rows = torch.empty(capacity, dtype=torch.int64, device="cuda")
-        indptr = torch.empty(5, dtype=torch.int64, device="cuda")
-        counts = torch.empty(4, dtype=torch.int64, device="cuda")
-        valid = torch.empty((), dtype=torch.bool, device="cuda")
+        rows = torch.empty(capacity, dtype=torch.int64, device=device)
+        indptr = torch.empty(5, dtype=torch.int64, device=device)
+        counts = torch.empty(4, dtype=torch.int64, device=device)
+        valid = torch.empty((), dtype=torch.bool, device=device)
         verify_layout(
             scores,
             query_capacity=capacity,
@@ -2384,7 +2404,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.prepare_verify_budget_layout(
         scores, batch_size=4, query_capacity=12, actual_bs=2
     )
-    expected_live = torch.arange(12, device="cuda") < drafter._verify_indptr[2]
+    expected_live = torch.arange(12, device=device) < drafter._verify_indptr[2]
     assert torch.equal(drafter._verify_live_rows[:12], expected_live)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 24
     profile = VerifyCalibration(4, 100, 200, 6, 10.0, ((12, 1.0),), 3)
@@ -2401,15 +2421,30 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
         drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 12
     assert drafter._verify_indptr.tolist() == [0, 3, 6, 9, 12]
+    if backend == "deepinfer":
+        # Same delayed budget, new proposals. Rank the cumulative probabilities
+        # of the current slot owners, breaking equal scores in request order.
+        drafter.confidence_scores.zero_()
+        drafter.confidence_scores[2].fill_(30)
+        for order, expected in [
+            ([0, 1, 2, 3], [0, 2, 4, 10, 12]),
+            ([2, 1, 0, 3], [0, 6, 8, 10, 12]),
+        ]:
+            drafter.input_buffers.req_pool_indices_buf[:4].copy_(
+                torch.tensor(order, device=device)
+            )
+            assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 12
+            assert drafter._verify_indptr.tolist() == expected
+        drafter.confidence_scores.fill_(torch.inf)
     assert drafter._verify_budget_buffers[4].valid.item()
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=8) == 48
     profile = VerifyCalibration(4, 100, 125, 6, 10.0, ((12, 1.0),), 3)
     drafter.install_verify_calibration((profile,), policy_ms=0.0)
     assert drafter._prepare_calibrated_budget(actual_bs=4, padded_bs=4) == 24
-    drafter.input_buffers = InputBuffers(4, 24, 0, device="cuda")
-    drafter.input_buffers.req_pool_indices_buf[:4].copy_(torch.arange(4, device="cuda"))
+    drafter.input_buffers = InputBuffers(4, 24, 0, device=device)
+    drafter.input_buffers.req_pool_indices_buf[:4].copy_(torch.arange(4, device=device))
     drafter.input_buffers.seq_lens_buf[:4].fill_(120)
-    drafter.confidence_scores = torch.zeros((4, 5), device="cuda")
+    drafter.confidence_scores = torch.zeros((4, 5), device=device)
     ctx = ForwardContext(
         attn_backend=None,
         token_to_kv_pool=None,
@@ -2424,7 +2459,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     )
     drafter.confidence_scores.add_(1)
     drafter.finish_round(ctx, graph_bs=4)
-    torch.cuda.synchronize()
+    module.synchronize()
     drafter._poll_verify_feedback()
     for _ in range(2):
         drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
@@ -2454,7 +2489,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     drafter.finish_round(ctx, graph_bs=4)
     old_snapshot = drafter.adaptive_verify.feedback.snapshot()
     drafter.release_round_graphs()
-    torch.cuda.synchronize()
+    module.synchronize()
     drafter._poll_verify_feedback()
     assert drafter.adaptive_verify.feedback.snapshot() == ()
     drafter.adaptive_verify.feedback.prepare(ids, slots, num_extends=0)
@@ -2473,6 +2508,10 @@ def test_budget_allocation_graphs_are_prepared_and_reused(tmp_path, monkeypatch)
     # Re-capture restores completed regions without recalibration.
     drafter.capture_round_graphs(4, stream=stream, pool=pool)
     assert drafter.adaptive_verify.costs.profiles("default") == (automatic,)
+
+    if device == "npu":
+        # ACL graphs recapture verified in-memory costs without a CUDA cache.
+        return
 
     from transformers import PretrainedConfig
 
@@ -2549,19 +2588,23 @@ def test_sonic_dspark_server_args_allow_fixed_width_sampled_verification():
     [
         (1, "flashinfer", [], None),
         (2, "flashinfer", [], (120, 100)),
-        (4, "flashinfer", [], (120, 100)),
-        (8, "flashinfer", [], (120, 100)),
-        (16, "flashinfer", [], (120, 100)),
+        (1, "sonic", [], None),
+        (2, "sonic", [], (120, 100)),
+        (4, "sonic", [], (120, 100)),
+        (8, "sonic", [], (120, 100)),
+        (16, "sonic", [], (120, 100)),
         (4, "greedy", [], (0, 100)),
         (4, "greedy", ["--enable-output-logprobs"], (120, 100)),
         (4, "greedy", ["--grammar-backend", "xgrammar"], (120, 100)),
-        (4, "flashinfer", ["--enforce-eager"], None),
-        (4, "flashinfer", ["--disaggregation-mode", "prefill"], None),
+        (4, "sonic", ["--enforce-eager"], None),
+        (4, "sonic", ["--disaggregation-mode", "prefill"], None),
     ],
 )
 def test_only_native_v41_prepares_coordinated_sharded_projections(
     head_tp, backend, extra, expected
 ):
+    if backend in ("sonic", "flashinfer") and not current_platform().is_nvidia:
+        pytest.skip(f"{backend} requires NVIDIA CUDA")
     from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkModel
 
     args = prepare_server_args(
@@ -2631,70 +2674,8 @@ def _dp_local_sampled_dspark_cli(*extra: str) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "extra",
-    [
-        ["--speculative-rejection-sample-method", "block"],
-        [
-            "--speculative-rejection-sample-method",
-            "block",
-            "--sampling-stream",
-            "per-request",
-        ],
-    ],
-)
-def test_dp_local_graphs_accept_flashinfer_block_verification(extra):
-    """DP-local graphs admit block verification on the flashinfer sampler."""
-    args = prepare_server_args(
-        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
-    )
-    assert args.enable_dp_local_cuda_graph
-    assert args.sampling_backend == "flashinfer"
-    assert args.speculative_rejection_sample_method == "block"
-    assert args.mapping.attn.dp_size == 16
-    assert args.mapping.attn.tp_size == 1
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        ["--synthetic-acceptance-length", "3.51"],
-        [
-            "--speculative-rejection-sample-method",
-            "synthetic",
-            "--synthetic-acceptance-length",
-            "3.51",
-        ],
-        [
-            "--speculative-rejection-sample-method",
-            "synthetic",
-            "--synthetic-acceptance-length",
-            "3.51",
-            "--sampling-stream",
-            "per-request",
-        ],
-    ],
-)
-def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
-    """DP-local graphs admit synthetic verification on flashinfer."""
-    args = prepare_server_args(
-        _dp_local_sampled_dspark_cli("--sampling-backend", "flashinfer", *extra)
-    )
-    assert args.enable_dp_local_cuda_graph
-    assert args.sampling_backend == "flashinfer"
-    assert args.speculative_rejection_sample_method == "synthetic"
-    assert args.synthetic_acceptance_length == 3.51
-    assert args.mapping.attn.dp_size == 16
-    assert args.mapping.attn.tp_size == 1
-
-
-@pytest.mark.parametrize(
     "extra,error",
     [
-        # Fixed-width FlashInfer DP-local graphs require block or synthetic.
-        (
-            ["--sampling-backend", "flashinfer"],
-            "flashinfer with block or synthetic verification",
-        ),
         # The native V4.1 drafter records no proposals for triton.
         (
             [
@@ -2703,13 +2684,13 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "--speculative-rejection-sample-method",
                 "block",
             ],
-            "flashinfer with block or synthetic verification",
+            "DP-local CUDA graphs require deepinfer, greedy or sonic",
         ),
         # The packed adaptive verifier has the token-wise rule only.
         (
             [
                 "--sampling-backend",
-                "flashinfer",
+                "sonic",
                 "--speculative-rejection-sample-method",
                 "block",
                 "--enable-dsv41-adaptive-dspark",
@@ -2717,13 +2698,13 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
                 "per-request",
                 "--disable-prefill-graph",
             ],
-            "standard rejection sampling",
+            "with sampled drafts requires.*flashinfer sampling backend",
         ),
         # Adaptive verification requires real acceptance, not synthetic.
         (
             [
                 "--sampling-backend",
-                "flashinfer",
+                "sonic",
                 "--synthetic-acceptance-length",
                 "3.51",
                 "--enable-dsv41-adaptive-dspark",
@@ -2735,10 +2716,28 @@ def test_dp_local_graphs_accept_flashinfer_synthetic_verification(extra):
         ),
     ],
 )
-def test_dp_local_graphs_refuse_other_flashinfer_and_triton_verifiers(extra, error):
+def test_dp_local_graphs_refuse_unsupported_v41_backends(extra, error):
     """DP-local graphs refuse sampled verifiers with no V4.1 DSpark path."""
     with pytest.raises(ValueError, match=error):
         prepare_server_args(_dp_local_sampled_dspark_cli(*extra))
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_dp_local_graphs_accept_deepinfer_dspark(adaptive):
+    extra = [
+        "--sampling-backend",
+        "deepinfer",
+        "--sampling-stream",
+        "per-request",
+        "--speculative-rejection-sample-method",
+        "standard",
+    ]
+    if adaptive:
+        extra += ["--enable-dsv41-adaptive-dspark", "--disable-prefill-graph"]
+    args = prepare_server_args(_dp_local_sampled_dspark_cli(*extra))
+    assert args.sampling_backend == "deepinfer"
+    assert args.enable_dp_local_cuda_graph
+    assert args.enable_dsv41_adaptive_dspark is adaptive
 
 
 def test_bind_sampling_backend_contracts_for_sonic():
@@ -2790,7 +2789,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
 
     sonic_cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=4,
@@ -2816,7 +2815,7 @@ def test_bind_sampling_backend_contracts_for_sonic():
         return_value=SimpleNamespace(multi_processor_count=4),
     ):
         triton_backend = TritonSamplingBackend(sonic_cfg)
-    with pytest.raises(ValueError, match="flashinfer, flashinfer_full or sonic"):
+    with pytest.raises(ValueError, match="flashinfer, sonic or deepinfer"):
         _drafter(adaptive=False).bind_sampling_backend(triton_backend)
 
     unallocated_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
@@ -3018,6 +3017,7 @@ def _sampled_draft_round(
     *,
     adaptive: bool,
 ) -> tuple[_DraftRound, SamplingBackend]:
+    monkeypatch.setitem(global_server_args_dict, "sampling_backend", sampling_backend)
     config, adapter = _sampled_v41_draft_model(
         monkeypatch, rejection_method, adaptive=adaptive
     )
@@ -3048,8 +3048,9 @@ def _sampled_draft_round(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
     reason="sampled V4.1 DSpark verifiers require NVIDIA CUDA",
 )
+@pytest.mark.parametrize("sampling_backend", ["sonic", "deepinfer"])
 @torch.inference_mode()
-def test_prefill_first_block_survives_pd(monkeypatch):
+def test_prefill_first_block_survives_pd(monkeypatch, sampling_backend):
     from test.runtime.test_deepseek_v41_cache import _extend, _tables, _verify_backend
     from test.runtime.test_deepseek_v41_inputs import _op, _state
 
@@ -3062,14 +3063,14 @@ def test_prefill_first_block_survives_pd(monkeypatch):
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
 
     draft, verifier = _sampled_draft_round(
-        monkeypatch, "flashinfer", "block", None, adaptive=False
+        monkeypatch, sampling_backend, "standard", None, adaptive=False
     )
     drafter, buffers = draft.drafter, draft.drafter.input_buffers
     source = drafter.runtime_states
     vocab, width = source.vocab_size, drafter.spec_num_tokens
     device = draft.tokens.device
     prefill_sampler = _make_forward_sampler(
-        "flashinfer",
+        sampling_backend,
         width=1,
         vocab=vocab,
         synthetic_acceptance_length=None,
@@ -3136,6 +3137,22 @@ def test_prefill_first_block_survives_pd(monkeypatch):
     assert torch.equal(candidates, tokens[:1])
     _check_markov_verification(verifier, dest, slots[:1], candidates, adaptive=False)
 
+    if sampling_backend == "deepinfer":
+        assert source.validate_local_drafts
+        # An ordinary local round has no explicit handoff ID. Its independent
+        # draw record and selected probability must still be checked.
+        for corrupt in ("id", "mass"):
+            source.record_draft_samples(slots[:1], tokens[:1, 1:], step=0)
+            source.publish_draft_window(slots[:1], tokens[:1], proposed=True)
+            if corrupt == "id":
+                source.draft_sample_ids[1, 0] = -1
+            else:
+                source.draft_probs[1, 0].zero_()
+            invalid = buffers.load_round_inputs(
+                op, source, width, None, ngram_inputs=None
+            )
+            assert invalid.tolist() == [True]
+
 
 @pytest.mark.skipif(
     not (torch.cuda.is_available() and current_platform().is_nvidia),
@@ -3146,9 +3163,9 @@ def test_prefill_first_block_survives_pd(monkeypatch):
     [
         ("sonic", "standard", None, False),
         ("sonic", "standard", None, True),
-        ("flashinfer", "standard", None, False),
-        ("flashinfer", "block", None, False),
-        ("flashinfer", "synthetic", 3.51, False),
+        ("sonic", "synthetic", 3.51, False),
+        ("deepinfer", "standard", None, False),
+        ("deepinfer", "standard", None, True),
     ],
 )
 @torch.inference_mode()
