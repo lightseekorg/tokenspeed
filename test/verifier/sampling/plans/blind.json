@@ -1,0 +1,6 @@
+{
+  "algorithm": {"name":"cdf"},
+  "domain": {"sizes":[32768,65536,129280,151936,163840],"bits":25,"input":"fp32"},
+  "budget": {"grid":1},
+  "kernel": {"adapter":"tools.targets:tokenspeed","device":"cuda:0"}
+}

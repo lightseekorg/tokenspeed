@@ -1,0 +1,50 @@
+[
+  {
+    "algorithm": {"name":"cdf","schedule":{"size":5,"tile":5,"cast":"fp32","reduce":"fp32","scan":"fp32","reduction":"tree","prefix":"linear","target":"unit","fallback":"row_end"}},
+    "domain": {"sizes":[5,32,4096],"bits":25,"input":"fp32"},
+    "budget": {"grid":1},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"topk","k":2},
+    "domain": {"sizes":[4,33],"bits":24,"input":"fp32"},
+    "budget": {"grid":0,"tv_ppm":1},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"topp","ties":"prefix"},
+    "domain": {"sizes":[4,33],"bits":25,"input":"fp32"},
+    "budget": {"grid":2,"tv_ppm":1000},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"minp","multiply":"fp32","m":12582912},
+    "domain": {"sizes":[3,33],"bits":24,"input":"fp32"},
+    "budget": {"grid":1,"tv_ppm":1000},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"gumbel","floor_den":10000000},
+    "domain": {"sizes":[2,33],"weights":[2,1]},
+    "budget": {"grid":0},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"reject","depth":2},
+    "domain": {"sizes":[2,17],"bits":24,"input":"fp32"},
+    "budget": {"grid":0},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"counts","samples":65536},
+    "domain": {"sizes":[32],"weights":[1,2,5]},
+    "budget": {"tv_ppm":50000,"alpha_ppm":10000},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  },
+  {
+    "algorithm": {"name":"target","depth":3},
+    "domain": {"sizes":[4,32],"bits":25,"input":"fp32"},
+    "budget": {"grid":1},
+    "kernel": {"device":"cpu","adapter":"torch"}
+  }
+]

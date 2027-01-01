@@ -1,0 +1,38 @@
+name = "deepinferTriton"
+version = "0.1.0"
+defaultTargets = ["DeepInferTriton"]
+
+[[require]]
+name = "sampling"
+path = "../../theory"
+
+[[require]]
+name = "lachesis"
+git = "https://github.com/builtin-pb/Lachesis.git"
+rev = "b8e726c91b202bf1ec0018fac19bfa127c65c0a2"
+subDir = "Lachesis"
+
+[[input_dir]]
+name = "ptx"
+path = "ptx_nofuse"
+filter = { extension = ["ptx"] }
+text = true
+
+[[lean_lib]]
+name = "DeepInferTriton"
+srcDir = "lean"
+allowNonModules = true
+# Warnings in this bundle fail the build; those of its dependencies (Lachesis linters under Lean 4.37) do not.
+moreLeanArgs = ["-s", "131072", "-DwarningAsError=true"]
+needs = ["ptx"]
+globs = [
+  "TritonCommon",
+  "TritonDrawPhilox",
+  "TritonDrawGrouped",
+  "TritonDrawPairing",
+  "TritonMath",
+  "TritonTransformLSE",
+  "TritonTransformQuantile",
+  "TritonTransformCutoff",
+  "TritonEndToEnd",
+]

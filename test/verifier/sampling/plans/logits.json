@@ -1,0 +1,49 @@
+[
+  {
+    "algorithm": {
+      "name": "topk",
+      "k": 2
+    },
+    "domain": {
+      "sizes": [
+        4,
+        33,
+        163840
+      ],
+      "bits": 24,
+      "input": "fp32",
+      "representation": "logits"
+    },
+    "budget": {
+      "grid": 0,
+      "tv_ppm": 1
+    },
+    "kernel": {
+      "device": "cpu",
+      "adapter": "torch"
+    }
+  },
+  {
+    "algorithm": {
+      "name": "topp", "ties": "prefix"
+    },
+    "domain": {
+      "sizes": [
+        4,
+        33,
+        163840
+      ],
+      "bits": 25,
+      "input": "fp32",
+      "representation": "logits"
+    },
+    "budget": {
+      "grid": 2,
+      "tv_ppm": 1000
+    },
+    "kernel": {
+      "device": "cpu",
+      "adapter": "torch"
+    }
+  }
+]

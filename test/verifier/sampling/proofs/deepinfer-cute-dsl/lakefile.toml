@@ -1,0 +1,79 @@
+name = "deepinferCuTeDSL"
+version = "0.1.0"
+defaultTargets = ["DeepInferCuTeDSL"]
+
+[[require]]
+name = "lachesis"
+git = "https://github.com/builtin-pb/Lachesis.git"
+rev = "b8e726c91b202bf1ec0018fac19bfa127c65c0a2"
+subDir = "Lachesis"
+
+[[input_dir]]
+name = "ptx"
+path = "ptx"
+filter = { extension = ["ptx"] }
+text = true
+
+[[lean_lib]]
+name = "DeepInferCuTeDSL"
+srcDir = "proof"
+allowNonModules = true
+# Warnings in this bundle fail the build; those of its dependencies (Lachesis linters under Lean 4.37) do not.
+moreLeanArgs = ["-s", "131072", "-DwarningAsError=true"]
+needs = ["ptx"]
+globs = [
+  "BadScanText",
+  "Binding",
+  "Certificate",
+  "DSparkVerifyLayout",
+  "Effects",
+  "EndToEndGPU",
+  "FilterMinP",
+  "FilterNorm",
+  "FilterPTX",
+  "FilterQuant",
+  "FilterRadix",
+  "FilterRetained",
+  "FixedSelection",
+  "LaunchContract",
+  "Loop",
+  "MutantText",
+  "Negative",
+  "PhiloxBounds",
+  "Project",
+  "RawText",
+  "Refinement437.+",
+  "RoundedText",
+  "Rounding",
+  "ScanCTA",
+  "ScanCertificate",
+  "ScanCompose",
+  "ScanCounterexample",
+  "ScanExec",
+  "ScanFlow",
+  "ScanMath",
+  "ScanObserve",
+  "ScanPTX",
+  "ScanPublish",
+  "ScanRoute",
+  "ScanShuffle",
+  "ScanStores",
+  "ScanTables",
+  "ScanTrace",
+  "ScanVector",
+  "ScanVisibility",
+  "ScanWindows",
+  "Selection",
+  "Steps",
+  "Store",
+  "TailSafe",
+  "TwoLevel",
+  "VerifyHeights",
+  "VerifyPTX",
+  "VerifyPaired",
+  "VerifyRoundedText",
+  "VerifyScan",
+  "VerifyText",
+  "Windows",
+  "Words",
+]
