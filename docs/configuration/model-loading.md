@@ -17,7 +17,7 @@ The following table lists the parameters for selecting model and tokenizer sourc
 | `--model` | Equivalent to positional `model`. |
 | `--tokenizer` | Tokenizer path when it differs from the model path. |
 | `--tokenizer-mode` | Accepted for compatibility and ignored: the engine always reads the gateway's tokenizer. |
-| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `futuretensor`, `mooncake`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `futuretensor` and `mooncake` require CUDA (or ROCm/HIP) or Ascend NPU (`torch_npu`); multi-rank collective loading requires NCCL/RCCL 2.29 or newer on GPUs and CANN SHMEM (`cann-shmem`) on Ascend NPUs. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
+| `--load-format` | Weight loading format: `auto`, `pt`, `safetensors`, `futuretensor`, `mooncake`, `runai_streamer`, `npcache`, `dummy`, or `extensible`. `futuretensor` and `mooncake` require CUDA (or ROCm/HIP) and NCCL/RCCL 2.29 or newer for multi-rank collective loading. `runai_streamer` requires `runai-model-streamer>=0.16.1` and streams safetensors from local paths or object-store URIs (`gs://`, `s3://`). |
 | `--model-loader-extra-config` | Optional JSON object of loader-specific options. For `runai_streamer` options, see [Run:ai model streamer options](#run-ai-model-streamer-options) on this page. |
 | `--trust-remote-code` | Allow custom model code from the model repository. `ts serve` forwards this flag to SMG when enabled, allowing its Python chat renderer fallback. Disabled by default on the CLI. |
 | `--revision` | Model branch, tag, or commit. |
@@ -34,9 +34,8 @@ checkpoint and `--dtype bfloat16` without selecting draft quantization.
 
 ### FutureTensor
 
-Both `futuretensor` and `mooncake` require CUDA (or ROCm/HIP) or Ascend NPU
-(`torch_npu`, Ascend 910B/A2) and load safetensors directly to device memory.
-The model can be a local directory or a
+Both `futuretensor` and `mooncake` require CUDA (or ROCm/HIP) and load
+safetensors directly to device memory. The model can be a local directory or a
 Hugging Face repo ID. Models with host-resident parameters (such as offloaded
 PLE n-gram tables) must use a CPU-staged format such as `safetensors`.
 
@@ -67,15 +66,9 @@ ts serve ./model --load-format mooncake
 ```
 
 For both formats, ranks loading the same full primary checkpoint at startup
-share one read plan (requires identical checkpoint files on every rank): each
-rank reads its assigned ranges into host staging and forwards weights to the
-other ranks. On GPUs the transfers use NCCL or RCCL 2.29 or newer. On Ascend
-NPUs they use the host RMA of the CANN SHMEM library (ACLSHMEM) rather than
-HCCL symmetric windows: install the `cann-shmem` package from the Huawei CANN
-PyPI index into the same Python environment as `torch_npu`. The transfer buffer
-comes from the ACLSHMEM heap; see the
-[FutureTensor README](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-futuretensor/README.md#ascend-npu)
-for its sizing and `FUTURETENSOR_SHMEM_HEAP_BYTES`. Filtered, stage-specific, and secondary sources, as well as in-place disk
+share one read plan over NCCL or RCCL (requires NCCL/RCCL 2.29 or newer and
+identical checkpoint files on every rank): each rank reads its assigned ranges
+into host staging and forwards weights over the communicator. Filtered, stage-specific, and secondary sources, as well as in-place disk
 reloads (`update_weights_from_disk`), load independently per rank. Plain
 `futuretensor` loading does not require Mooncake and lets FutureTensor select
 `URING` (direct I/O) or `MMAP` (for files in memory, mostly in the OS page

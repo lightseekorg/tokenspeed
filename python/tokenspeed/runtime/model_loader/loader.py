@@ -27,7 +27,6 @@
 import collections
 import dataclasses
 import glob
-import importlib.util
 import json
 import os
 import struct
@@ -353,7 +352,6 @@ class _PreparedWeights:
 
 
 _FUTURETENSOR_FORMATS = (LoadFormat.FUTURETENSOR, LoadFormat.MOONCAKE)
-_FUTURETENSOR_DEVICE_TYPES = ("cuda", "npu")
 _MIN_FUTURETENSOR_NCCL_VERSION = (2, 29, 0)
 _FUTURETENSOR_MAX_HOST_STAGING_BYTES = 40 << 30
 _MAX_SAFETENSORS_HEADER_BYTES = 128 * 1024 * 1024
@@ -365,15 +363,11 @@ def validate_futuretensor_environment(
     device: torch.device | None,
     collective: bool,
 ) -> None:
-    """Fail fast on unsupported device, missing FutureTensor, or old NCCL/RCCL.
-
-    Multi-rank loading on an Ascend NPU shares reads through ACLSHMEM instead
-    of NCCL/RCCL host RMA, so it requires the cann-shmem package.
-    """
-    if device is not None and device.type not in _FUTURETENSOR_DEVICE_TYPES:
+    """Fail fast on unsupported device, missing FutureTensor, or old NCCL/RCCL."""
+    if device is not None and device.type != "cuda":
         raise ValueError(
-            f"--load-format {load_format.value} requires CUDA (or ROCm/HIP) or an "
-            f"Ascend NPU, got device {str(device)!r}"
+            f"--load-format {load_format.value} requires CUDA (or ROCm/HIP), "
+            f"got device {str(device)!r}"
         )
     try:
         import futuretensor  # noqa: F401
@@ -385,14 +379,7 @@ def validate_futuretensor_environment(
             f"--load-format {load_format.value} requires the futuretensor>=1.0.1 "
             "package (install with `pip install 'futuretensor>=1.0.1'`)."
         ) from exc
-    if collective and device is not None and device.type == "npu":
-        if importlib.util.find_spec("shmem") is None:
-            raise ImportError(
-                f"--load-format {load_format.value} multi-rank loading on an Ascend "
-                "NPU requires the cann-shmem package (install with "
-                "`pip install cann-shmem`)."
-            )
-    elif (
+    if (
         collective
         and torch.cuda.is_available()
         and torch.distributed.is_nccl_available()
@@ -404,18 +391,6 @@ def validate_futuretensor_environment(
                 f"--load-format {load_format.value} multi-rank loading requires "
                 f"NCCL or RCCL 2.29 or newer (host RMA API), found {found}"
             )
-
-
-def _futuretensor_device_type() -> str:
-    """Return the type of the accelerator FutureTensor loads onto.
-
-    torch_npu pairs a PyTorch built without CUDA or ROCm with ``torch.npu``.
-    Platform detection is not used here: it needs a visible device, and this
-    also runs where the load itself is replaced, as in unit tests.
-    """
-    if hasattr(torch, "npu") and not (torch.version.cuda or torch.version.hip):
-        return "npu"
-    return "cuda"
 
 
 def _cgroup_v2_available_memory() -> int | None:
@@ -573,12 +548,9 @@ def futuretensor_weights_iterator(
             on_shapes({})
         return
 
-    device_type = _futuretensor_device_type()
-    # torch.npu mirrors the torch.cuda calls made below.
-    accelerator = torch.npu if device_type == "npu" else torch.cuda
     validate_futuretensor_environment(
         load_format,
-        device=torch.device(device_type),
+        device=None,
         collective=process_group is not None,
     )
     from futuretensor import safe_open
@@ -638,7 +610,7 @@ def futuretensor_weights_iterator(
             try:
                 stream = safe_open(
                     files,
-                    device=torch.device(device_type, accelerator.current_device()),
+                    device=torch.cuda.current_device(),
                     process_group=process_group,
                     backend=selected_backend if reader is None else reader,
                     tensor_filter=tensor_filter,
@@ -690,8 +662,8 @@ def futuretensor_weights_iterator(
                     yield name, shard.parameter
     finally:
         part = None
-        if accelerator.is_available():
-            accelerator.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -1084,7 +1056,7 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             raise ValueError(
                 f"--load-format {self.load_config.load_format.value} loads weights "
-                "through device memory and is not supported for models with "
+                "through CUDA device memory and is not supported for models with "
                 "host-resident parameters; use --load-format safetensors instead"
             )
         # Draft (NextN/MTP) models embedded in the target checkpoint expose
