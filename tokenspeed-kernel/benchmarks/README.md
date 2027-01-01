@@ -237,3 +237,35 @@ because no compatible baseline exists.
 For more information about GitHub Actions triggers, artifacts, pull request
 comments, and runner setup, see the
 [CI documentation](../../test/ci/README.md#registration-level-kernel-benchmarks).
+
+## NVIDIA SM100 suite
+
+`nvidia/sm100.json` targets B200 and GB200 (`vendor` `nvidia`, `arch` `10.0`).
+Its case IDs start with `nvidia.sm100.`, followed by the model, family, and
+mode. The cases keep the model shapes of the gfx950 suite without its Gluon
+registrations, IDs, and policies. A case belongs in this suite only when SM100
+resolves it to an NVIDIA-capable kernel; a case that would time a PyTorch
+reference stays out.
+
+The `NVIDIA Kernel Benchmark` workflow and `K8s Dispatch` run this suite
+manually. The base/candidate comparison prepares CUDA or ROCm environments
+according to the selected suite's vendor. For a local run on a B200 or GB200
+node, use an environment built for the checked-out revision:
+
+```bash
+python3 -m tokenspeed_kernel.benchmark.ci \
+  --suite tokenspeed-kernel/benchmarks/nvidia/sm100.json \
+  --revision "$(git rev-parse HEAD)" \
+  --case-filter '^nvidia\.sm100\.dsv41_flash\.' \
+  --output /tmp/tokenspeed-kernel-sm100-result.json
+```
+
+Omit `--case-filter` to run every group. For each case, check that `status` is
+`success`, that `registration_name` is the intended NVIDIA kernel, and that
+`correctness` passed where the case validates. On other hardware every case
+reports `environment_invalid` without timing.
+
+The regression limits in this suite are placeholders, not measurements. Before
+a pull request gate uses them, run the suite in several separate processes of
+one revision on the gating hardware, and set each case's limits and the suite's
+`min_regression_absolute_us` from the process-to-process spread of the medians.

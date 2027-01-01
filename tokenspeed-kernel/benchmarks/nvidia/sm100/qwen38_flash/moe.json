@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "qwen38_flash_tp2",
+    "num_experts": 512,
+    "topk": 10,
+    "router_logits_dtype": "bfloat16",
+    "normalize_topk_weights": true
+  },
+  "cases": [
+    {
+      "id": "nvidia.sm100.qwen38_flash.moe.softmax_topk/decode-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "moe",
+        "mode": "softmax_topk",
+        "parameters": {
+          "tokens": [1, 4, 16, 64]
+        },
+        "cold_cache": true,
+        "seed": 5138
+      },
+      "policy": {
+        "max_regression_relative": 0.08,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.qwen38_flash.moe.softmax_topk/prefill-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "moe",
+        "mode": "softmax_topk",
+        "parameters": {
+          "tokens": 4096
+        },
+        "cold_cache": true,
+        "seed": 5139
+      },
+      "policy": {
+        "max_regression_relative": 0.08,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.qwen38_flash.moe.apply/mtp-ep2-draft-unquant",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "moe",
+        "mode": "apply",
+        "parameters": {
+          "tokens": [1, 4, 16],
+          "hidden_size": 2560,
+          "intermediate_size": 640,
+          "num_local_experts": 256,
+          "tp_size": 1,
+          "ep_size": 2,
+          "ep_rank": 1,
+          "input_dtype": "bfloat16",
+          "weight_dtype": "unquant",
+          "activation": "silu",
+          "routing_mode": "precomputed_topk",
+          "route_scope": "global",
+          "route_distribution": "router",
+          "routed_scaling_factor": 1.0,
+          "internal_activation_dtype": "input",
+          "token_count_scope": "global"
+        },
+        "cold_cache": true,
+        "seed": 5142
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 3.0
+      }
+    }
+  ]
+}

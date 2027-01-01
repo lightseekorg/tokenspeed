@@ -27,6 +27,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import ci_path_filter
 import plan
 import pytest
 import yaml
@@ -523,7 +524,13 @@ def eligible_slurm_config_paths() -> set[str]:
             label.startswith("b300-") for label in labels
         ):
             paths.add(path.relative_to(REPO_ROOT).as_posix())
-    return paths
+    # A kernel benchmark needs the two comparison revisions, which only the
+    # ARC task action passes.
+    return {
+        path
+        for path in paths
+        if load_yaml(REPO_ROOT / path).get("workflow_stage") != "kernel-benchmark"
+    }
 
 
 def configured_yaml_choices(workflow_name: str) -> set[str]:
@@ -736,6 +743,7 @@ TEST_WORKFLOWS = [
     "nvidia-b200-tests.yml",
     "nvidia-gb200-tests.yml",
     "nvidia-gb300-tests.yml",
+    "nvidia-kernel-benchmark.yml",
     "ascend-npu-tests.yml",
 ]
 
@@ -879,6 +887,173 @@ def test_kernel_benchmark_task_uses_shared_ci_contract():
     assert ".ci-artifacts/published" in task["perf"]["command"]
     for variable in ("BASE_REF", "CANDIDATE_REF", "PR_NUMBER", "MERGE_SHA"):
         assert variable in task["perf"]["command"]
+
+
+NVIDIA_KERNEL_BENCHMARK = "test/ci/perf/kernel-benchmark-nvidia-sm100.yaml"
+NVIDIA_KERNEL_SUITE = "tokenspeed-kernel/benchmarks/nvidia/sm100.json"
+
+
+def test_nvidia_kernel_benchmark_command_drives_the_coordinator(tmp_path):
+    task = load_yaml(REPO_ROOT / NVIDIA_KERNEL_BENCHMARK)
+    coordinator = REPO_ROOT / "test/ci_system/kernel_benchmark_ci.py"
+    # Stand in for the coordinator: record its arguments, publish a summary
+    # and fail the way a regression does.
+    stub = tmp_path / coordinator.relative_to(REPO_ROOT)
+    stub.parent.mkdir(parents=True)
+    stub.write_text(
+        "import json, pathlib, sys\n"
+        "output = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])\n"
+        "(output / 'arguments.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "(output / 'summary.md').write_text('report\\n')\n"
+        "raise SystemExit(1)\n"
+    )
+    summary = tmp_path / "step-summary"
+    env = {
+        **os.environ,
+        "BASE_REF": "1" * 40,
+        "CANDIDATE_REF": "2" * 40,
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_REPOSITORY": "lightseekorg/tokenspeed",
+        "GITHUB_RUN_ID": "7",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+
+    result = shell_run(
+        task["perf"]["command"], env=env, cwd=tmp_path, dry_run=False, check=False
+    )
+
+    # run-arc uploads this directory with the task result.
+    published = tmp_path / ".ci-artifacts/published"
+    arguments = json.loads((published / "arguments.json").read_text())
+    options = dict(zip(arguments[::2], arguments[1::2]))
+    assert result["returncode"] == 1
+    assert summary.read_text() == "report\n"
+    assert options["--suite"] == NVIDIA_KERNEL_SUITE
+    assert options["--base-ref"] == "1" * 40
+    assert options["--candidate-ref"] == "2" * 40
+    assert Path(options["--output-dir"]).resolve() == published.resolve()
+    # The coordinator itself accepts these arguments: it fails on the missing
+    # revisions, not on its command line, and reports the run it was given.
+    subprocess.run([sys.executable, str(coordinator), *arguments], cwd=tmp_path)
+    report = json.loads((published / "comparison.json").read_text())
+    assert report["repository"] == "lightseekorg/tokenspeed"
+    assert (report["github_run_id"], report["github_run_attempt"]) == (7, 2)
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "push"])
+@pytest.mark.parametrize("group", ci_path_filter.RUNNER_GROUPS)
+def test_nvidia_kernel_benchmark_changes_start_no_automatic_task(
+    monkeypatch, group, event_name
+):
+    # The sm100 limits are uncalibrated, so neither the NVIDIA task nor, for an
+    # NVIDIA-only change, the AMD benchmark may gate a pull request or a push.
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "")
+
+    values = plan.plan(
+        group,
+        ["kernel-benchmark"],
+        event_name,
+        {"pull_request": {"number": 1, "draft": False}},
+        [NVIDIA_KERNEL_SUITE, NVIDIA_KERNEL_BENCHMARK],
+        False,
+        REPO_ROOT,
+        None,
+        None,
+        "exclude",
+    )
+
+    assert values["kernel_benchmark_has_tasks"] == "false"
+
+
+def test_nvidia_kernel_benchmark_workflow_is_manual_and_runs_on_b200(monkeypatch):
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/nvidia-kernel-benchmark.yml")
+    triggers = workflow.get("on") or workflow.get(True)
+    assert list(triggers) == ["workflow_dispatch"]
+    arguments = plan_arguments("nvidia-kernel-benchmark.yml")
+    assert arguments == {
+        "runner_group": "nvidia-x86",
+        "stages": ["kernel-benchmark"],
+        "selector": "path-filter",
+        "model_multi_node": "exclude",
+    }
+    monkeypatch.setenv("TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS", "h100,b300")
+    monkeypatch.setenv("TOKENSPEED_B200_RUNNER_LABEL", "b200v2")
+
+    values = plan.plan(
+        arguments["runner_group"],
+        arguments["stages"],
+        "workflow_dispatch",
+        {},
+        [],
+        False,
+        REPO_ROOT,
+        None,
+        None,
+        arguments["model_multi_node"],
+    )
+
+    assert [
+        (entry["config"], entry["runner"])
+        for entry in json.loads(values["kernel_benchmark_matrix"])["include"]
+    ] == [(NVIDIA_KERNEL_BENCHMARK, "b200v2-1gpu")]
+    # A manual run measures the dispatched commit on both sides.
+    run = workflow["jobs"]["kernel-benchmark"]["steps"][-1]["with"]
+    assert run["comparison-base-ref"] == run["comparison-candidate-ref"]
+    assert run["comparison-candidate-ref"] == "${{ github.sha }}"
+
+
+@pytest.mark.parametrize(
+    ("runner_pool", "runners"),
+    [
+        ("b200v2", ["b200v2-1gpu"]),
+        ("gb200", ["gb200-1gpu"]),
+        ("all", ["b200v2-1gpu", "gb200-1gpu"]),
+        ("amd", []),
+    ],
+)
+def test_k8s_dispatch_routes_the_nvidia_kernel_benchmark(
+    tmp_path, runner_pool, runners
+):
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/k8s-dispatch.yml")
+    step = next(
+        step
+        for step in workflow["jobs"]["scan"]["steps"]
+        if step.get("name") == "Build task matrix"
+    )
+    # Every other input keeps the default of the dispatch form.
+    inputs = {
+        name: "true" if value["default"] is True else str(value["default"]).lower()
+        for name, value in workflow_dispatch_inputs("k8s-dispatch.yml").items()
+    }
+    inputs.update(yaml=NVIDIA_KERNEL_BENCHMARK, runner_pool=runner_pool)
+    script, env = action_step_script(
+        step, {f"inputs.{name}": value for name, value in inputs.items()}
+    )
+    env.update({key: value for key, value in step["env"].items() if "${{" not in value})
+    output = tmp_path / "output"
+
+    subprocess.run(
+        ["bash", "-c", script],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            **env,
+            "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        check=False,
+    )
+
+    matrix = next(
+        json.loads(line.removeprefix("matrix="))
+        for line in output.read_text().splitlines()
+        if line.startswith("matrix=")
+    )
+    assert [
+        (entry["runner"], entry["workflow_stage"]) for entry in matrix["include"]
+    ] == [(runner, "kernel-benchmark") for runner in runners]
 
 
 def test_k8s_dispatch_accepts_full_commit_sha(tmp_path):

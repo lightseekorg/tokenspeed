@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -377,7 +379,7 @@ def test_compare_requires_candidate_success(base_status, classification):
         assert comparison["delta_percent"] is None
         assert f"baseline benchmark returned {base_status}" in comparison["detail"]
         assert "candidate succeeded" in comparison["detail"]
-        assert "**Inconclusive:**" in render_summary(report)
+        assert "**Inconclusive:**" in render_summary(report, vendor="amd")
 
     failed = _run(
         CANDIDATE_SHA,
@@ -504,6 +506,7 @@ def test_render_summary_prioritizes_regressions_and_bounds_rows():
         _compare(_run(BASE_SHA, base_cases), _run(CANDIDATE_SHA, candidate_cases))
     )
 
+    assert summary.startswith("# AMD kernel benchmark comparison\n")
     assert summary.index("case-59") < summary.index("case-00")
     assert summary.count("| `case-") == 50
     assert "10 additional results" in summary
@@ -662,7 +665,7 @@ def test_revision_environment_inherits_and_pins_prepared_rocm(monkeypatch, tmp_p
     )
 
     python = _prepare_python_environment(
-        checkout, environment_dir, tmp_path / "setup.log"
+        checkout, environment_dir, tmp_path / "setup.log", "amd"
     )
 
     assert python == environment_dir / "bin/python"
@@ -675,6 +678,178 @@ def test_revision_environment_inherits_and_pins_prepared_rocm(monkeypatch, tmp_p
     pip_call = next(command for command in calls if "pip" in command)
     assert pip_call[pip_call.index("--constraint") + 1] == str(constraint)
     assert sum("torch.cuda.is_available" in " ".join(command) for command in calls) == 2
+
+
+# vendor: (suite, arch, kernel requirements, torch runtime version, runtime name)
+_VENDOR_SUITES = {
+    "amd": (
+        "tokenspeed-kernel/benchmarks/amd/gfx950.json",
+        "9.5",
+        "rocm.txt",
+        "torch.version.hip",
+        "ROCm",
+    ),
+    "nvidia": (
+        "tokenspeed-kernel/benchmarks/nvidia/sm100.json",
+        "10.0",
+        "cuda.txt",
+        "torch.version.cuda",
+        "CUDA",
+    ),
+}
+_REQUIREMENTS_DIR = "tokenspeed-kernel/python/requirements"
+
+
+def _suite_repository(
+    repo: Path, suite: str, environment: dict, *, with_requirements: bool
+) -> Path:
+    """Commit a suite twice so that HEAD~1 and HEAD are base and candidate."""
+    files = {suite: json.dumps({"environment": environment})}
+    if with_requirements:
+        # Both vendors' files exist, so the suite alone decides which is used.
+        files[f"{_REQUIREMENTS_DIR}/rocm.txt"] = "torch\n"
+        files[f"{_REQUIREMENTS_DIR}/cuda.txt"] = "torch\n"
+    for name, content in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(content, encoding="utf-8")
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    identity += ["-c", "commit.gpgsign=false"]
+    for arguments in (
+        ["init", "--quiet"],
+        ["add", "--all"],
+        [*identity, "commit", "--quiet", "--message", "base"],
+        [*identity, "commit", "--quiet", "--allow-empty", "--message", "candidate"],
+    ):
+        subprocess.run(["git", *arguments], cwd=repo, check=True)
+    return repo
+
+
+def _main(monkeypatch, tmp_path, repo: Path, suite: str, environment: dict):
+    """Run the coordinator on real worktrees, faking only the child processes."""
+    calls: list[tuple[list[str], Path, dict | None]] = []
+
+    def run_logged(command, *, cwd, log_path, env=None, attempts=1):
+        del log_path, attempts
+        command = list(command)
+        calls.append((command, cwd, env))
+        if command[1:3] == ["-m", "venv"]:
+            (Path(command[-1]) / "lib/python3/site-packages").mkdir(parents=True)
+        elif "--output" in command:
+            run = _run(command[command.index("--revision") + 1], [_case(10.0)])
+            run["environment"].update(environment)
+            output_path = Path(command[command.index("--output") + 1])
+            output_path.write_text(json.dumps(run), encoding="utf-8")
+
+    monkeypatch.setattr(benchmark_ci, "_run_logged", run_logged)
+    monkeypatch.setattr(
+        benchmark_ci.importlib.metadata, "version", lambda package: "2.14.0"
+    )
+    output_dir = tmp_path / "output"
+    arguments = ["--repo", str(repo), "--base-ref", "HEAD~1", "--candidate-ref", "HEAD"]
+    arguments += ["--suite", suite, "--output-dir", str(output_dir)]
+    arguments += ["--measurement-rounds", "1", "--work-dir", str(tmp_path / "work")]
+    status = benchmark_ci.main(arguments)
+    summary = (output_dir / "summary.md").read_text(encoding="utf-8")
+    report = json.loads((output_dir / "comparison.json").read_text(encoding="utf-8"))
+    return status, summary, report, calls
+
+
+@pytest.mark.parametrize("vendor", ["amd", "nvidia"])
+def test_main_sets_up_both_revisions_for_the_suite_vendor(
+    monkeypatch, tmp_path, vendor
+):
+    suite, arch, requirements_name, runtime_version, _ = _VENDOR_SUITES[vendor]
+    environment = {"vendor": vendor, "arch": arch}
+    repo = _suite_repository(
+        tmp_path / "repo", suite, environment, with_requirements=True
+    )
+
+    status, summary, report, calls = _main(
+        monkeypatch, tmp_path, repo, suite, environment
+    )
+
+    assert status == 0
+    assert report["comparisons"][0]["classification"] == "within_budget"
+    assert summary.startswith(f"# {vendor.upper()} kernel benchmark comparison\n")
+    installs = [(command, cwd) for command, cwd, _ in calls if "pip" in command]
+    assert [cwd.name for _, cwd in installs] == ["candidate", "base"]
+    for command, cwd in installs:
+        assert command[command.index("-r") + 1] == str(
+            cwd / _REQUIREMENTS_DIR / requirements_name
+        )
+    probes = [command[2] for command, _, _ in calls if command[1] == "-c"]
+    assert len(probes) == 4  # before and after each revision's install
+    for probe in probes:
+        assert "assert torch.cuda.is_available(); " in probe
+        assert f"assert {runtime_version}; " in probe
+        assert probe.count("torch.version.") == 2
+    base_env, candidate_env = (
+        env for command, _, env in calls if "--output" in command
+    )
+    for name in ("TRITON_CACHE_DIR", "CUTE_DSL_CACHE_DIR"):
+        assert base_env[name] != candidate_env[name]
+
+
+@pytest.mark.parametrize("vendor", ["amd", "nvidia"])
+def test_main_names_the_vendor_when_revision_setup_fails(monkeypatch, tmp_path, vendor):
+    suite, arch, requirements_name, _, runtime = _VENDOR_SUITES[vendor]
+    environment = {"vendor": vendor, "arch": arch}
+    repo = _suite_repository(
+        tmp_path / "repo", suite, environment, with_requirements=False
+    )
+
+    status, summary, report, _ = _main(monkeypatch, tmp_path, repo, suite, environment)
+
+    assert status == 2
+    assert summary.startswith(f"# {vendor.upper()} kernel benchmark comparison\n")
+    detail = report["comparisons"][0]["detail"]
+    assert f"{runtime} requirements are missing" in detail
+    assert requirements_name in detail
+
+
+@pytest.mark.parametrize(
+    ("suite", "environment", "error"),
+    [
+        ("missing.json", None, "candidate revision must contain the benchmark suite"),
+        ("suite.json", {"vendor": "ascend", "arch": "9.1"}, "unsupported vendor"),
+        ("suite.json", {"arch": "10.0"}, "Invalid benchmark suite suite.json"),
+    ],
+)
+def test_main_rejects_a_suite_without_a_supported_vendor(
+    monkeypatch, tmp_path, suite, environment, error
+):
+    repo = _suite_repository(
+        tmp_path / "repo", "suite.json", environment or {}, with_requirements=True
+    )
+
+    status, summary, report, calls = _main(monkeypatch, tmp_path, repo, suite, {})
+
+    assert status == 2
+    assert summary.startswith("# Kernel benchmark comparison\n")
+    assert error in report["comparisons"][0]["detail"]
+    assert calls == []
+
+
+def test_worker_environment_isolates_jit_caches_per_revision(monkeypatch, tmp_path):
+    for name in ("TRITON_CACHE_DIR", "CUTE_DSL_CACHE_DIR"):
+        monkeypatch.setenv(name, str(tmp_path / "inherited"))
+
+    environments = {
+        side: benchmark_ci._worker_environment(
+            tmp_path / side, tmp_path / f"{side}-cache"
+        )
+        for side in ("base", "candidate")
+    }
+
+    directories = {
+        (side, name): Path(environment[name])
+        for side, environment in environments.items()
+        for name in ("TRITON_CACHE_DIR", "CUTE_DSL_CACHE_DIR")
+    }
+    assert len(set(directories.values())) == 4
+    for (side, _), directory in directories.items():
+        assert directory.parent == tmp_path / f"{side}-cache"
+        assert directory.is_dir()
 
 
 def test_shared_task_runner_preserves_paired_benchmark_outputs():
