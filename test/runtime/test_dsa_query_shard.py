@@ -861,6 +861,27 @@ def test_the_row_sharded_arm_takes_every_extend_whose_gathers_fit_the_workspace(
         backend._history_fits_workspace(_owners([1]))
 
 
+def test_index_k_gathers_fill_the_whole_workspace_the_latent_rows_share():
+    """Where latent rows are the wider, an index-K gather lands in the whole
+    buffer the two share, so the row-sharded arm takes a history past the
+    workspace's latent rows (their gather runs in segments of its pages):
+    the fit counts index-K rows of the buffer's bytes."""
+    from tokenspeed.runtime.layers.attention.configs.dsa import index_k_row_bytes
+
+    backend = _history_backend(0)
+    backend._history_rows_sharded = True
+    backend.kv_row_elements = 256
+    backend.preallocate_history_gather_workspace(64)
+    workspace = backend.history_gather_workspace()
+    assert workspace.kv.data_ptr() == workspace.index_k.data_ptr()
+    row_bytes = index_k_row_bytes(INDEX_HEAD_DIM, "fp8_scaled")
+    capacity = workspace.kv.nbytes // (PAGE * row_bytes)
+    assert capacity > workspace.rows // PAGE
+    assert backend._history_fits_workspace(_owners([capacity]))
+    assert not backend._history_fits_workspace(_owners([capacity + 1]))
+    assert backend._history_kv_segment_pages() == workspace.rows // PAGE
+
+
 def test_a_short_extend_on_a_long_prefix_keeps_the_sharded_arm():
     """The row-sharded arm takes an extend while its rows pay for gathering
     the history: at most ``_ROW_SHARD_HISTORY_TOKENS_PER_ROW`` history tokens

@@ -433,6 +433,61 @@ def _prefix_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     _assert_close_to_reference(resumed, expected.float(), fraction)
 
 
+def _segmented_prefix_case(rank: int, kv_cache_dtype, fraction: float):
+    """A history past the row-sharded arm's workspace (512 rows, four pages a
+    rank): the extend gathers and attends its latent pages in segments and
+    merges their states, as one gather of the whole history does."""
+    from test.runtime.test_kimi_k31 import (
+        _assert_close_to_reference,
+        _extend_over_a_cached_prefix,
+    )
+
+    from tokenspeed.runtime.layers.attention.backends.paged.dsa import DSABackend
+
+    stacks = [
+        _sharded_layer(
+            rank,
+            kv_cache_dtype=kv_cache_dtype,
+            spec_width=1,
+            index_topk=512,
+            dsa_kernel_solution=None,
+        )
+        for _ in range(3)
+    ]
+    stacks[0][2].preallocate_history_gather_workspace(512)
+    hidden = torch.randn(
+        1200,
+        256,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device="cuda").manual_seed(7),
+    )
+    blocks = [9, 2, 7, 4, 11, 6, 1, 8, 3, 10]
+    segments = []
+    attend = DSABackend._attend_history_segments
+
+    def record(self, layer, query, pool, group, *args):
+        segments.append(-(-group.send_pages // self._history_kv_segment_pages()))
+        return attend(self, layer, query, pool, group, *args)
+
+    with patch.object(DSABackend, "_attend_history_segments", record):
+        segmented, expected = _extend_over_a_cached_prefix(
+            stacks[0], stacks[1], hidden, prefix=640, blocks=blocks
+        )
+    single, _ = _extend_over_a_cached_prefix(
+        stacks[2], stacks[1], hidden, prefix=640, blocks=blocks
+    )
+    # The prefill's 640-token history gathers in two segments, the extend's 1200 in three.
+    assert segments == [2, 3]
+    _assert_close_to_reference(segmented, expected.float(), fraction)
+    errors = [
+        ((got.float() - expected.float()).norm() / expected.float().norm()).item()
+        for got in (segmented, single)
+    ]
+    print(f"segmented vs single-gather relative error: {errors}")
+    assert errors[0] <= errors[1] * 1.25 + 1e-3
+
+
 def _setup(rank: int, world_size: int, rendezvous: str) -> None:
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
@@ -591,3 +646,17 @@ def test_kvp2_extend_over_a_cached_prefix_matches_one_prefill(
     ranks, kv_cache_dtype, fraction
 ):
     ranks.run(2, _prefix_case, kv_cache_dtype, 1, fraction)
+
+
+@pytest.mark.parametrize(
+    "kv_cache_dtype, fraction",
+    [(torch.bfloat16, 1e-2), (torch.float8_e4m3fn, 3e-2)],
+)
+def test_kvp2_extend_past_the_row_workspace_attends_in_segments(
+    ranks, kv_cache_dtype, fraction
+):
+    from tokenspeed_kernel.platform import current_platform
+
+    if torch.cuda.is_available() and not current_platform().is_blackwell:
+        pytest.skip("the row-sharded arm serves the trtllm-gen core")
+    ranks.run(2, _segmented_prefix_case, kv_cache_dtype, fraction)

@@ -45,6 +45,7 @@ from tokenspeed_kernel.ops.attention.mla._triton.dcp import (
 from tokenspeed_kernel.ops.kvcache import triton_cache_placement
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     compact_owned_slots,
+    compact_segment_slots,
     virtual_slots_to_local,
 )
 from utils import assert_no_triton_compile
@@ -402,6 +403,144 @@ def test_compact_owned_slots_rejects_invalid_inputs():
         )
     local, counts = compact_owned_slots(
         slots[:0], torch.ones(0, dtype=torch.int32), degree=1, rank=0, **geometry
+    )
+    assert local.shape == (0, 4) and counts.shape == (0,)
+
+
+def _segment_reference(slots, lengths, *, page_size, send_pages, first_page, segment_pages):
+    expected = torch.full(slots.shape, -1, dtype=torch.int32)
+    counts = torch.zeros(slots.shape[0], dtype=torch.int32)
+    for row in range(slots.shape[0]):
+        kept = []
+        for slot in slots[row, : max(0, min(int(lengths[row]), slots.shape[1]))]:
+            slot = int(slot)
+            run, offset = divmod(slot // page_size, send_pages)
+            if slot >= 0 and first_page <= offset < first_page + segment_pages:
+                page = run * segment_pages + offset - first_page
+                kept.append(page * page_size + slot % page_size)
+        expected[row, : len(kept)] = torch.tensor(kept, dtype=torch.int32)
+        counts[row] = len(kept)
+    return expected, counts
+
+
+def _gathered_selection(rows, width, *, page_size, send_pages, degree, seed):
+    # Distinct gathered slots, as top-k selects them, with -1 holes.
+    generator = torch.Generator().manual_seed(seed)
+    capacity = degree * send_pages * page_size
+    slots = torch.stack(
+        [
+            torch.randperm(capacity, generator=generator)[:width]
+            for _ in range(rows)
+        ]
+    )
+    holes = torch.rand((rows, width), generator=generator) < 0.1
+    return slots.masked_fill(holes, -1).to(torch.int32)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("degree", [1, 2, 8])
+@pytest.mark.parametrize("segment_pages", [1, 3, 16])
+@pytest.mark.parametrize("width", [1, 600, 2048])
+def test_compact_segment_slots_partitions_selection(
+    device, degree, segment_pages, width
+):
+    """Every segment keeps its slots of each row in selection order,
+    translated to its own gather; over the segments each live slot lands
+    once, and translates back to itself."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    rows, page_size, send_pages = 7, 64, 20
+    slots = _gathered_selection(
+        rows,
+        width,
+        page_size=page_size,
+        send_pages=send_pages,
+        degree=degree,
+        seed=degree * 131 + width + segment_pages,
+    )
+    # Clamped below zero and past the width.
+    lengths = torch.tensor(
+        [0, 1, width // 2, width - 1, width, width + 9, -3], dtype=torch.int32
+    )
+    total = torch.zeros(rows, dtype=torch.int32)
+    restored = [[] for _ in range(rows)]
+    for first in range(0, send_pages, segment_pages):
+        geometry = dict(
+            page_size=page_size,
+            send_pages=send_pages,
+            first_page=first,
+            segment_pages=min(segment_pages, send_pages - first),
+        )
+        local, counts = compact_segment_slots(
+            slots.to(device), lengths.to(device), **geometry
+        )
+        assert local.dtype == torch.int32 and counts.dtype == torch.int32
+        expected, expected_counts = _segment_reference(slots, lengths, **geometry)
+        assert torch.equal(local.cpu(), expected)
+        assert torch.equal(counts.cpu(), expected_counts)
+        total += expected_counts
+        pages = geometry["segment_pages"]
+        for row in range(rows):
+            mine = expected[row, : int(expected_counts[row])].long()
+            run, offset = mine // page_size // pages, mine // page_size % pages
+            page = run * send_pages + first + offset
+            restored[row].append(page * page_size + mine % page_size)
+    for row in range(rows):
+        live = slots[row, : max(0, min(int(lengths[row]), width))].long()
+        live = live[live >= 0]
+        assert int(total[row]) == live.numel()
+        assert torch.equal(torch.cat(restored[row]).sort().values, live.sort().values)
+    # A column-strided view and int64 lengths compact alike.
+    view = torch.cat((slots, slots), dim=1).to(device)[:, ::2]
+    geometry = dict(page_size=page_size, send_pages=send_pages, first_page=0, segment_pages=segment_pages)
+    local, counts = compact_segment_slots(view, lengths.to(device).long(), **geometry)
+    expected, expected_counts = _segment_reference(view.cpu(), lengths, **geometry)
+    assert torch.equal(local.cpu(), expected)
+    assert torch.equal(counts.cpu(), expected_counts)
+
+
+@requires_cuda
+def test_compact_segment_slots_keeps_one_binary():
+    # Rows, widths, strides and the history's page counts are runtime.
+    def run(rows, width, send_pages, first, pages):
+        slots = _gathered_selection(
+            rows, width, page_size=64, send_pages=send_pages, degree=8, seed=rows
+        )
+        lengths = torch.full((rows,), width // 2, dtype=torch.int32)
+        geometry = dict(
+            page_size=64, send_pages=send_pages, first_page=first, segment_pages=pages
+        )
+        local, counts = compact_segment_slots(slots.cuda(), lengths.cuda(), **geometry)
+        expected, expected_counts = _segment_reference(slots, lengths, **geometry)
+        assert torch.equal(local.cpu(), expected)
+        assert torch.equal(counts.cpu(), expected_counts)
+
+    run(4, 512, 12, 0, 4)
+    with assert_no_triton_compile(triton_cache_placement._compact_segment_slots):
+        for rows, width, send_pages, first, pages in (
+            (1, 2048, 96, 0, 64),
+            (3, 2051, 96, 64, 32),
+            (33, 2048, 1000, 512, 488),
+        ):
+            run(rows, width, send_pages, first, pages)
+
+
+def test_compact_segment_slots_rejects_invalid_inputs():
+    slots = torch.arange(8, dtype=torch.int32).view(2, 4)
+    lengths = torch.full((2,), 4, dtype=torch.int32)
+    geometry = dict(page_size=1, send_pages=4)
+    with pytest.raises(ValueError, match="within"):
+        compact_segment_slots(slots, lengths, first_page=2, segment_pages=3, **geometry)
+    with pytest.raises(ValueError, match="positive"):
+        compact_segment_slots(slots, lengths, first_page=0, segment_pages=0, **geometry)
+    with pytest.raises(TypeError):
+        compact_segment_slots(slots.long(), lengths, first_page=0, segment_pages=1, **geometry)
+    with pytest.raises(ValueError, match="lengths"):
+        compact_segment_slots(
+            slots, lengths[:1], first_page=0, segment_pages=1, **geometry
+        )
+    local, counts = compact_segment_slots(
+        slots[:0], lengths[:0], first_page=0, segment_pages=1, **geometry
     )
     assert local.shape == (0, 4) and counts.shape == (0,)
 
