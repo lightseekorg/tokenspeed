@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import os
+
 import tokenspeed_kernel.ops.layernorm._triton.weightless  # noqa: F401
 import tokenspeed_kernel.ops.layernorm.gluon  # noqa: F401
 
@@ -54,7 +56,7 @@ from tokenspeed_kernel.ops.layernorm.triton import (
     nvfp4_copy_supported,
     reference_rmsnorm,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import ArchVersion, current_platform
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -72,6 +74,110 @@ else:
     )
     from tokenspeed_kernel.ops.layernorm.flashinfer import rmsnorm as _rmsnorm
     from tokenspeed_kernel.ops.layernorm.triton import qk_rmsnorm as _qk_rmsnorm
+
+
+def _cute_dsl_rmsnorm_routes(existing_rmsnorm, existing_fused_add_rmsnorm):
+    """Build the opt-in NVIDIA ``(rmsnorm, fused_add_rmsnorm)`` backends.
+
+    A call inside the support of the CuTe DSL kernels (README.md, "RMSNorm
+    backend opt-in") launches them and propagates their errors; every other
+    call goes to the existing backend unchanged.
+
+    Args:
+        existing_rmsnorm: The backend ``rmsnorm(x, weight, eps, out=...)``.
+        existing_fused_add_rmsnorm: The backend
+            ``fused_add_rmsnorm(x, residual, weight, eps)``.
+
+    Returns:
+        The routed pair, called the same way as the two arguments.
+    """
+    # Imported here so that only the opt-in loads the CuTe DSL module.
+    from tokenspeed_kernel.ops.layernorm.cute_dsl import (
+        fused_add_rmsnorm as cute_dsl_fused_add_rmsnorm,
+    )
+    from tokenspeed_kernel.ops.layernorm.cute_dsl import rmsnorm as cute_dsl_rmsnorm
+
+    def admits_rows(rows: torch.Tensor) -> bool:
+        return (
+            rows.ndim == 2
+            and rows.dtype == torch.bfloat16
+            and rows.is_cuda
+            and rows.is_contiguous()
+            and 128 <= rows.shape[1] <= 8192
+            and rows.shape[1] % 128 == 0
+            and rows.data_ptr() % 16 == 0
+        )
+
+    def admits(x: torch.Tensor, weight: torch.Tensor, eps: float) -> bool:
+        return (
+            admits_rows(x)
+            and weight.ndim == 1
+            and weight.shape[0] == x.shape[1]
+            and weight.dtype == torch.bfloat16
+            and weight.device == x.device
+            and weight.is_contiguous()
+            and weight.data_ptr() % 16 == 0
+            and isinstance(eps, float)
+            and eps > 0.0
+        )
+
+    def admits_peer(peer: torch.Tensor, x: torch.Tensor, may_be_x: bool) -> bool:
+        """Whether an output or residual has x's layout and, unless it is
+        exactly x's memory where that is allowed, shares no byte with x."""
+        if not (
+            peer.shape == x.shape and peer.device == x.device and admits_rows(peer)
+        ):
+            return False
+        byte_distance = abs(peer.data_ptr() - x.data_ptr())
+        if may_be_x and byte_distance == 0:
+            return True
+        return byte_distance >= x.numel() * x.element_size()
+
+    def rmsnorm(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if admits(x, weight, eps) and (
+            out is None or out is x or admits_peer(out, x, may_be_x=True)
+        ):
+            return cute_dsl_rmsnorm(x, weight, eps, out=out)
+        return existing_rmsnorm(x, weight, eps, out=out)
+
+    def fused_add_rmsnorm(
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> None:
+        if admits(x, weight, eps) and admits_peer(residual, x, may_be_x=False):
+            cute_dsl_fused_add_rmsnorm(x, residual, weight, eps)
+        else:
+            existing_fused_add_rmsnorm(x, residual, weight, eps)
+
+    return rmsnorm, fused_add_rmsnorm
+
+
+if _platform.is_nvidia:
+    # Startup opt-in, read once here: rebinding the two backends leaves the
+    # default ``rmsnorm`` path below without an added check or import.
+    _rmsnorm_backend = os.environ.get("TOKENSPEED_KERNEL_RMSNORM_BACKEND")
+    if _rmsnorm_backend == "cute_dsl":
+        if _platform.arch_version not in (ArchVersion(10, 0), ArchVersion(10, 3)):
+            raise RuntimeError(
+                "TOKENSPEED_KERNEL_RMSNORM_BACKEND=cute_dsl needs NVIDIA SM100 or "
+                f"SM103, got arch version {_platform.arch_version}"
+            )
+        _rmsnorm, _fused_add_rmsnorm = _cute_dsl_rmsnorm_routes(
+            _rmsnorm, _fused_add_rmsnorm
+        )
+    elif _rmsnorm_backend:
+        raise ValueError(
+            "TOKENSPEED_KERNEL_RMSNORM_BACKEND must be unset or 'cute_dsl', got "
+            f"{_rmsnorm_backend!r}"
+        )
 
 
 def rmsnorm(

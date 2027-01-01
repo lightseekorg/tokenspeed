@@ -23,6 +23,7 @@ from functools import cache
 from inspect import signature
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -34,6 +35,9 @@ from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import format_signatures
 
 platform = current_platform()
+# FlashInfer is optional. Probe for the package instead of catching
+# ImportError, so an installed FlashInfer that fails to import still raises.
+_has_flashinfer = platform.is_nvidia and has_optional_package("flashinfer")
 
 fp4_quantize = error_fn
 flashinfer_quantize_mxfp8 = error_fn
@@ -43,7 +47,7 @@ nvfp4_block_scale_interleave = error_fn
 fp8_blockscale_quantize_runner_sm90 = error_fn
 
 
-if platform.is_nvidia:
+if _has_flashinfer:
     from flashinfer import mxfp8_quantize as _mxfp8_quantize
 
     mxfp8_quantize = with_pdl_default(_mxfp8_quantize)
@@ -76,7 +80,7 @@ if platform.is_nvidia:
         return mxfp8_quantize(x, False, enable_pdl=resolve_enable_pdl(enable_pdl))
 
 
-if platform.is_nvidia and platform.is_blackwell:
+if _has_flashinfer and platform.is_blackwell:
     from flashinfer import fp4_quantize as _fp4_quantize
     from flashinfer import (
         nvfp4_block_scale_interleave,

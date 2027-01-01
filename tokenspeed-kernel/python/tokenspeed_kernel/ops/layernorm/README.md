@@ -84,6 +84,49 @@ results. This is a Torch equation; on GPUs,
 `attention.rmha.rel_mha_head_norms` clips the attention heads in its fused
 kernel.
 
+## RMSNorm backend opt-in (NVIDIA)
+
+`rmsnorm(x, weight, eps, residual=None, out=None)` keeps one contract on every
+platform: the normalized tensor (`out` itself when given), or with `residual`
+the in-place fused add returning `(x, residual)`; `residual` and `out` together
+raise. Its NVIDIA backend is FlashInfer by default, and that default is
+unchanged. Starting the process with
+`TOKENSPEED_KERNEL_RMSNORM_BACKEND=cute_dsl` is an experimental opt-in that
+selects the CuTe DSL kernels of `cute_dsl.py` instead. The variable is read
+once, when this package is imported on NVIDIA, and rebinds the facade's two
+backends, so the default path gains no check or import; AMD and Ascend do not
+read it. Any other non-empty value, or `cute_dsl` on an architecture other than
+SM100 and SM103, raises at import.
+Only calls through this facade are routed: `gemma_rmsnorm` and call sites that
+import a solution module keep their kernels.
+
+With the opt-in, a call launches `cute_dsl.rmsnorm(x, weight, eps, out=out)` or
+`cute_dsl.fused_add_rmsnorm(x, residual, weight, eps)` when all of these hold,
+and the existing FlashInfer backend otherwise:
+
+- `x` is a contiguous rank-2 BF16 CUDA tensor `[rows, hidden]`, `hidden` a
+  multiple of 128 in `[128, 8192]`, its data 16-byte aligned; `rows` may be 0;
+- `weight` is a contiguous BF16 `[hidden]` tensor on `x`'s device, 16-byte
+  aligned;
+- `eps` is a positive Python float;
+- `out`, when given, is `x` or has `x`'s shape, device and layout, its memory
+  either exactly `x`'s or disjoint from it;
+- `residual`, when given, has `x`'s shape, device and layout and shares no
+  byte with `x`.
+
+An admitted call never falls back: an error of the CuTe DSL kernels propagates.
+They follow `pdl_enabled()`; capture a CUDA graph only after a warmup call has
+launched them. The conditions restate the contract of `cute_dsl.py`; change the
+two together.
+
+One requirement of that contract is not a routing condition: `weight` must
+share no byte with a tensor the call writes. That is `out`, which is `x` itself
+for the in-place call, or both `x` and `residual` with the fused add. Rows are
+normalized concurrently, so a weight such as `x[0]` or `residual[0]` would be
+overwritten by its own row while other rows still read it. The kernels raise
+`ValueError` for such a call, and because it is admitted, the facade raises it
+too instead of running the call on FlashInfer.
+
 ## Gemma RMSNorm operator
 
 `gemma_rmsnorm(x, weight, eps, residual=None)` is `GemmaRMSNorm.forward`: the
