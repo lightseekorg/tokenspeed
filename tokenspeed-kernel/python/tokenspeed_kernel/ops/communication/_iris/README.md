@@ -132,6 +132,21 @@ faster. The gathered MoE tail's finishers likewise mix the next layer's
 attention input over its snapshots and store the residual into the snapshot a
 block-write layer owes, so that layer skips its own mix.
 
+For the TP8 K3 decode two-shot, a wave sums the expert slots for
+four routed shards together. Sixteen lanes per shard read eight BF16
+elements each. After summing slots in order and rounding once, the
+wave redistributes the results into the usual 32-bit mailbox words.
+Peer polling, rank order and shared-expert reduce-scatter stay the same.
+
+The K3 decode MoE gather projects a rank's output columns in 16-row
+tiles. A group of senders reuses one set of projection weights across
+up to three tiles. The gather distributes whole tiles evenly and puts
+shorter runs first. With 150 rows the runs have 2, 2, 3 and 3 tiles.
+The first two groups can publish their rows and free compute units for
+the attention mix while the last two groups finish projecting. After
+the RMS sum of squares, a sender prefetches the next tile's latent
+while it scales and projects the current one.
+
 A row-sharded Kimi K3 prefill MoE tail that projects its gathered AttnRes mix
 by the next layer's column-sharded weight (the KDA input projection) gathers
 the mix on a side stream by pulling (`iris_k3_pull_gather_rows`): the mix lands
