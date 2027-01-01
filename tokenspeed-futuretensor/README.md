@@ -72,6 +72,11 @@ Pass an initialized HCCL process group on every rank. HCCL exchanges
 metadata using all-reduce. When each tensor has at most one target rank,
 each rank reads its own data into a local buffer and skips ACLSHMEM.
 
+For multi-rank NPU loads from disk with `MMAP`, the default allows two
+reader threads per CPU left after reserving four for polling, with at
+least one and at most 32 readers per rank. This overlaps page faults
+while reading from storage. An explicit `io_depth` overrides the default.
+
 For shared reads, install `cann-shmem` (tested with 1.9.1) alongside
 `torch_npu`. The first shared load initializes ACLSHMEM on each rank's
 selected device. The ranks allocate signal words and one symmetric transfer

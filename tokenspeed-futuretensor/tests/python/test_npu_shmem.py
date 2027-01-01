@@ -13,6 +13,8 @@ from unittest import mock
 import pytest
 import torch
 
+from futuretensor import Backend
+from futuretensor import safe_open
 from futuretensor._runtime import control_link
 from futuretensor._runtime import devices
 from futuretensor._runtime import loading as loader_module
@@ -296,6 +298,18 @@ def test_shared_npu_load_reuses_symmetric_buffer_without_recharging_free_memory(
     monkeypatch.setattr(loader_module, "collect_records", disjoint_collect)
     with pytest.raises(ValueError, match="exceeds resource budget"):
         loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False, device_buffer_size=4 * gib)
+
+
+def test_npu_mmap_overlaps_disk_reads_only(machine, weights, npu):
+    machine.budget = replace(machine.budget, allow_cpus=24, local_ranks=8)
+
+    def prepare(**options):
+        return safe_open(weights, npu, backend=Backend.MMAP, load_now=False, **options)
+
+    assert prepare().io_depth == 32
+    assert prepare(io_depth=8).io_depth == 8
+    machine.in_memory = True
+    assert prepare().io_depth == 16
 
 
 def test_npu_devices_are_driven_by_torch_npu(monkeypatch, npu):

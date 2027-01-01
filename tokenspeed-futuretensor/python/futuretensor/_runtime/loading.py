@@ -446,9 +446,14 @@ class safe_open:  # pylint: disable=invalid-name
         if chunk_size is None:
             chunk_size = 2 * MIB if uses_mmap else 8 * MIB
         if io_depth is None and uses_mmap:
-            # Leave four CPUs for busy polling when possible. In-memory readers can use up to two thirds of the CPUs.
-            reader_cpus = budget.allow_cpus * 2 // 3 if in_memory else budget.allow_cpus
-            io_depth = max(min(32, budget.allow_cpus - 4, reader_cpus), 1)
+            # Reserve four CPUs for polling. Disk-backed MMAP readers block on page faults, so on
+            # multi-rank Ascend loads a second reader per remaining CPU keeps more reads in flight.
+            readers = budget.allow_cpus - 4
+            if in_memory:
+                readers = min(readers, budget.allow_cpus * 2 // 3)
+            elif self._device.type == "npu" and budget.local_ranks > 1:
+                readers *= 2
+            io_depth = max(min(32, readers), 1)
         elif io_depth is None:
             io_depth = max(512 // budget.local_ranks, 3)
         self.chunk_size = chunk_size
