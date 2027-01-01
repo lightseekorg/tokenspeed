@@ -95,13 +95,14 @@ def test_freeze_takes_startup_objects_out_and_raises_only_gen2() -> None:
         gc.collect()
 
 
-def _collection_rounds(rounds: list[tuple[bool, bool]]) -> list[int]:
+def _collection_rounds(rounds: list[tuple[bool, bool]], *, prefills: bool) -> list[int]:
     """The rounds, counted from 1, in which hooks with an interval of 3 collect.
 
     Args:
         rounds: Whether each round forwarded, and whether it had a prefill.
+        prefills: Whether the engine runs prefills at all.
     """
-    hooks = GcHooks(full_collection_interval=3)
+    hooks = GcHooks(full_collection_interval=3, prefills=prefills)
     full_collections: list[int] = []
     round_index = 0
 
@@ -121,7 +122,10 @@ def _collection_rounds(rounds: list[tuple[bool, bool]]) -> list[int]:
 def test_hooks_collect_every_interval_of_forwarded_rounds(serving_collector) -> None:
     forwarded_by_round = [True, False, True, True, False, True, True, True]
     # The 3rd and 6th forwarded rounds; rounds without a forward do not count.
-    assert _collection_rounds([(f, f) for f in forwarded_by_round]) == [4, 8]
+    assert _collection_rounds([(f, f) for f in forwarded_by_round], prefills=True) == [
+        4,
+        8,
+    ]
 
 
 def test_a_due_collection_waits_for_a_prefill(serving_collector) -> None:
@@ -129,18 +133,22 @@ def test_a_due_collection_waits_for_a_prefill(serving_collector) -> None:
     # Due in round 3 but held back until round 6; the next interval starts
     # there, so the prefills of rounds 7 and 8 are too early.
     rounds = [prefill, *[decode] * 4, *[prefill] * 4]
-    assert _collection_rounds(rounds) == [6, 9]
+    assert _collection_rounds(rounds, prefills=True) == [6, 9]
 
 
-def test_without_a_prefill_a_collection_runs_after_eight_intervals(
-    serving_collector,
+@pytest.mark.parametrize(
+    "prefills, collected", [(True, [24, 48]), (False, list(range(3, 51, 3)))]
+)
+def test_without_a_prefill_only_an_engine_that_prefills_holds_back(
+    serving_collector, prefills, collected
 ) -> None:
-    assert _collection_rounds([(True, False)] * 50) == [24, 48]
+    decodes = [(True, False)] * 50
+    assert _collection_rounds(decodes, prefills=prefills) == collected
 
 
 def test_cycles_dropped_in_gen2_are_freed_by_the_hooks(serving_collector) -> None:
     interval = 4
-    hooks = GcHooks(full_collection_interval=interval)
+    hooks = GcHooks(full_collection_interval=interval, prefills=True)
     live: weakref.WeakSet = weakref.WeakSet()
     for round_index in range(1, 3 * interval + 1):
         request = _Cycle()

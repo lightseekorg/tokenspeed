@@ -346,7 +346,9 @@ class EncodeDataPlane:
         # thread.
         self._copies: list[tuple[Any | None, list[tuple]]] = []
         self._lock = threading.Lock()
-        self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._gc_hooks = GcHooks(
+            full_collection_interval=FULL_COLLECTION_INTERVAL, prefills=True
+        )
 
     def _observe(self, phase: str, items: list) -> None:
         active = []

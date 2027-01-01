@@ -27,6 +27,7 @@ and scheduler, with a CPU stand-in for the model executor.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import os
 import signal
@@ -1463,9 +1464,14 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+    handle: DeviceHandle,
+    *,
+    defer_recurrent_state=False,
+    epd_publisher=None,
+    prefills=True,
 ) -> HostDataPlane:
-    """A text-only, aggregated rank's data plane over ``handle``."""
+    """A text-only rank's data plane over ``handle``, of an aggregated engine
+    unless ``prefills`` is off."""
     server_args = ServerArgs(model="x")
     server_args.mapping.rank = 0
     return HostDataPlane(
@@ -1486,6 +1492,7 @@ def _data_plane(
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
+        prefills=prefills,
     )
 
 
@@ -1731,6 +1738,25 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.all_decode_or_idle
 
 
+@contextlib.contextmanager
+def _full_collections():
+    """The generations collected in the block, by the hooks only: the automatic
+    collector is off."""
+    collections: list[int] = []
+
+    def record(phase: str, info: dict) -> None:
+        if phase == "stop":
+            collections.append(info["generation"])
+
+    gc.disable()
+    gc.callbacks.append(record)
+    try:
+        yield collections
+    finally:
+        gc.callbacks.remove(record)
+        gc.enable()
+
+
 @pytest.mark.parametrize(
     "dp, collects",
     [
@@ -1748,21 +1774,53 @@ def test_every_rank_collects_in_the_round_where_any_rank_prefills(
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
     plan = _plan_with_one_request("r1")
-    collections: list[int] = []
-
-    def record(phase: str, info: dict) -> None:
-        if phase == "stop":
-            collections.append(info["generation"])
-
-    # Only the hooks' own collections run while the collector is off.
-    gc.disable()
-    gc.callbacks.append(record)
-    try:
+    with _full_collections() as collections:
         plane.execute(plan, dp, None, None, (None, 0), None)
-    finally:
-        gc.callbacks.remove(record)
-        gc.enable()
+    assert collections == ([2] if collects else [])
 
+
+@pytest.mark.parametrize("prefills", [True, False])
+def test_a_decode_round_collects_only_on_an_engine_without_prefills(
+    executor, monkeypatch, prefills
+):
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 2)
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        prefills=prefills,
+    )
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    scheduler = _scheduler(max_batch_size=4)
+    spec = RequestSpec()
+    spec.request_id = "r1"
+    spec.tokens = [1, 2, 3]
+    spec.max_new_tokens = 8
+    scheduler.submit_requests([spec])
+    with _full_collections() as collections:
+        # The prefill comes before a collection is due; the decode is due.
+        plane.execute(
+            scheduler.next_execution_plan(), None, None, None, (None, 0), None
+        )
+        result = ForwardEvent.ExtendResult()
+        result.request_id = "r1"
+        result.tokens = [100]
+        events = ExecutionEvent()
+        events.add_event(result)
+        scheduler.advance(events)
+        plan = scheduler.next_execution_plan()
+        assert plan.forward[0].num_extends() == 0
+        assert list(plan.forward[0].request_ids) == ["r1"]
+        plane.execute(plan, None, None, None, (None, 0), None)
+    assert collections == ([] if prefills else [2])
+
+
+@pytest.mark.parametrize("peer_prefills, collects", [(1, True), (0, False)])
+def test_a_paused_rank_collects_with_its_peers(
+    executor, monkeypatch, peer_prefills, collects
+):
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 1)
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    with _full_collections() as collections:
+        plane.idle_forward(([0, 6], [0, 2], [0, peer_prefills], []))
     assert collections == ([2] if collects else [])
 
 

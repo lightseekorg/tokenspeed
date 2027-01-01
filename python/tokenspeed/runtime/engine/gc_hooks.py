@@ -36,10 +36,11 @@ walks, and raises the generation-2 threshold far enough that CPython does not
 start full collections by itself while the data plane runs its own.
 ``GcHooks`` makes one due every ``FULL_COLLECTION_INTERVAL`` forwarded rounds
 and runs it on the forward thread in the next round with a prefill, so that it
-does not interrupt a running decode. Both the count and the prefill are the
-same on every rank, so all ranks collect in the same round, and each collection
-walks only the objects serving keeps alive. The young generations keep their
-automatic collections.
+does not interrupt a running decode. An engine that never prefills, the decode
+role of a disaggregated deployment, runs it as soon as it is due. Both the count
+and the prefill are the same on every rank, so all ranks collect in the same
+round, and each collection walks only the objects serving keeps alive. The young
+generations keep their automatic collections.
 """
 
 from __future__ import annotations
@@ -67,8 +68,9 @@ logger = logging.getLogger(__name__)
 # plane, so the walk does not grow with the requests' lengths.
 FULL_COLLECTION_INTERVAL = 1024
 
-# Intervals after which a collection runs even without a prefill. What it frees
-# comes mostly from admitted requests, so little piles up while none arrives.
+# Intervals after which an engine that prefills collects even without a prefill.
+# What a collection frees comes mostly from admitted requests, and each of them
+# brings a prefill, so little piles up while none arrives.
 _MAX_INTERVALS_WITHOUT_PREFILL = 8
 
 # The generation-2 threshold while serving: how many generation-1 collections
@@ -132,7 +134,7 @@ def freeze_gc(enable_cudagraph_gc: bool):
 class GcHooks:
     """Runs a full garbage collection about every N forwarded rounds.
 
-    Self-contained: it depends only on its interval. The data plane calls
+    Self-contained: it depends only on its arguments. The data plane calls
     ``note_round`` on the forward thread with flags that are the same on
     every rank, so every rank collects in the same round: a language-model
     rank after it launches each round's forward (a real or a DP-idle one, as
@@ -140,14 +142,23 @@ class GcHooks:
     batch, which every rank of its group forms alike.
     """
 
-    def __init__(self, *, full_collection_interval: int) -> None:
+    def __init__(self, *, full_collection_interval: int, prefills: bool) -> None:
+        """
+        Args:
+            full_collection_interval: Forwarded rounds until a collection is due.
+            prefills: Whether this engine ever runs a prefill that a due
+                collection can wait for. Without one, requests still arrive
+                (by remote admission), so the collection must not wait.
+        """
         if full_collection_interval < 1:
             raise ValueError(
                 f"full_collection_interval must be positive, got "
                 f"{full_collection_interval:d}"
             )
         self._full_collection_interval = full_collection_interval
-        self._max_rounds = full_collection_interval * _MAX_INTERVALS_WITHOUT_PREFILL
+        self._max_rounds = full_collection_interval * (
+            _MAX_INTERVALS_WITHOUT_PREFILL if prefills else 1
+        )
         self._rounds_since_collection = 0
 
     def note_round(self, *, forwarded: bool, prefilled: bool) -> None:

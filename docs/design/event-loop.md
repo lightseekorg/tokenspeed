@@ -898,7 +898,9 @@ CPython does not start full collections by itself. The data plane's
 `GcHooks` makes one due every `FULL_COLLECTION_INTERVAL` forwarded rounds and
 runs it on the forward thread in the next round in which any rank prefills, or
 after eight intervals without one. It then overlaps a prefill instead of
-interrupting a decode. The count and the prefill are the same on every rank, so
+interrupting a decode. The decode role of a disaggregated deployment never
+prefills but keeps admitting requests, so it collects as soon as one is due. The
+idle forward of a paused rank counts like its peers' forwards. The count and the prefill are the same on every rank, so
 the ranks collect in the same round and each collection walks only what serving
 keeps alive. An EPD encode rank does the same and counts its vision-tower
 batches, which every rank of its attention-TP group forms alike. The young
