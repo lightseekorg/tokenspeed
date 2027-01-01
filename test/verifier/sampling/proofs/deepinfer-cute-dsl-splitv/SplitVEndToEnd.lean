@@ -329,8 +329,10 @@ Composes Stages 0–9 of the 10-stage Split-V CuTe DSL `verify` pipeline with La
    height-paired rejection mass equals exact target mass `charge A (Zq * pW) tree`.
 4. **Both-Branch Positive Target Support**: neither the accept branch (`s < Zq * pW x`) nor
    the paired rejection branch (`Zp * qW t < Zq * pW t`) can ever emit a zero-weight target
-   token or a padding slot (`80..127`), and the PTX joins form exactly the emitted token
-   `group + 2048 * slot` in the stored register `r14`.
+   token or a padding slot (`80..127`). The stored register `r14` holds exactly the emitted
+   token on each path: the accept branch copies the candidate at `PC 912..914`, the paired
+   rejection branch forms `group + 2048 * slot` at `PC 1373..1374`, and rows that do not verify
+   form their ordinary token at `PC 534..535`.
 5. **Batch-Size & Row-Tiling Invariance of the Split Geometry and Row Addressing**. -/
 theorem splitV_stages1_to_10_verify_end_to_end
     (pW qW : Nat → Nat)
@@ -367,21 +369,30 @@ theorem splitV_stages1_to_10_verify_end_to_end
           (∑ h ∈ Finset.Ico (-SplitV.DrawVerify.heightCap) (SplitV.DrawVerify.heightCap + 1),
             Sampling.Pairing.paid A (tree.atHeight h) (decide (0 > h)) (decide (0 > h))) =
           Sampling.Marginal.charge A P tree) ∧
-    -- (4) Both-branch positive target support (accept & reject/paired)
+    -- (4) Both-branch positive target support (accept & reject/paired) and the stored token
     ((∀ x s, x < vocabSize → s < P x → x < vocabSize ∧ 0 < pW x) ∧
      (∀ g slot, g < numGroups → slot < numSlots →
         Q (g + numGroups * slot) < P (g + numGroups * slot) →
         g + numGroups * slot < vocabSize ∧ 0 < pW (g + numGroups * slot)) ∧
-     -- the PTX joins at `PC 534..535` (ordinary) and `PC 1373..1374` (paired) form those tokens
+     -- accept: `PC 912..914` copies the candidate into `r14` and branches to the tail store
+     (∀ (memG memP memS4 memS8 : Memory) (a : Bank) x s, x < vocabSize → s < P x →
+        a 872 = s → a 1015 = P x → a 792 = x →
+        0 < pW x ∧
+        ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
+            (window drawVerify.program 912 3) a [] = some (b, [], some (1375, 1)) ∧
+          b 14 = x) ∧
+     -- paired rejection: the join at `PC 1373..1374` forms `g + 2048 * slot` in `r14`
      (∀ (memG memP memS4 memS8 : Memory) (a : Bank) g slot, g < numGroups → slot < numSlots →
-        (a 463 = g → a 572 = slot →
-          ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
-              (window drawVerify.program 534 2) a [] = some (b, [], none) ∧
-            b 14 = g + numGroups * slot) ∧
-        (a 1042 = g → a 1213 = slot →
-          ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
-              (window drawVerify.program 1373 2) a [] = some (b, [], none) ∧
-            b 14 = g + numGroups * slot))) ∧
+        a 1042 = g → a 1213 = slot →
+        ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
+            (window drawVerify.program 1373 2) a [] = some (b, [], none) ∧
+          b 14 = g + numGroups * slot) ∧
+     -- rows that do not verify: the ordinary join at `PC 534..535` forms their token in `r14`
+     (∀ (memG memP memS4 memS8 : Memory) (a : Bank) g slot, g < numGroups → slot < numSlots →
+        a 463 = g → a 572 = slot →
+        ∃ b, SplitV.DrawVerify.evalWin memG memP memS4 memS8
+            (window drawVerify.program 534 2) a [] = some (b, [], none) ∧
+          b 14 = g + numGroups * slot)) ∧
     -- (5) Split geometry and row addressing independent of batch size and tiling
     (∀ totalRows g, g < totalRows → g < 2 ^ 31 →
       Sampling.SplitV.splitCount vocabSize chunkWidth = 10 ∧
@@ -393,8 +404,25 @@ theorem splitV_stages1_to_10_verify_end_to_end
       fun g => Sampling.SplitV.sum_chunkGroupTotal_eq_fullGroupTotal qW 163840 2048 8 10 g (by decide)⟩,
     ⟨SplitV.DrawVerify.drawVerify_sumPQ_window_eq, SplitV.DrawVerify.signedBisect_windows_eq⟩,
     ⟨hmarg.1, hmarg.2.1⟩,
-    ⟨hmarg.2.2.1, hmarg.2.2.2, fun memG memP memS4 memS8 a g slot hg hslot =>
-      SplitV.DrawVerify.drawVerify_token_joins_ptx memG memP memS4 memS8 a g slot hg hslot⟩,
+    ⟨hmarg.2.2.1, hmarg.2.2.2,
+      fun memG memP memS4 memS8 a x s hx hs h872 h1015 h792 =>
+        ⟨(hmarg.2.2.1 x s hx hs).2, by
+          have hPx : P x < 2 ^ 64 := by
+            have hpx : pW x ≤ Zp := Finset.single_le_sum (fun i _ => Nat.zero_le (pW i))
+              (Finset.mem_range.mpr hx)
+            have hmul : Zq * pW x ≤ 3000000000 * 3000000000 :=
+              Nat.mul_le_mul hZq_le (le_trans hpx hZp_le)
+            dsimp only [P]; omega
+          obtain ⟨b, hb, h14⟩ := SplitV.DrawVerify.drawVerify_accept_copy_ptx memG memP memS4 memS8
+            a s (P x) x (by omega) hPx h872 h1015 h792
+          rw [ite_eq_left hs] at hb
+          exact ⟨b, hb, h14⟩⟩,
+      fun memG memP memS4 memS8 a g slot hg hslot h1042 h1213 =>
+        (SplitV.DrawVerify.drawVerify_token_joins_ptx memG memP memS4 memS8 a g slot hg hslot).2
+          h1042 h1213,
+      fun memG memP memS4 memS8 a g slot hg hslot h463 h572 =>
+        (SplitV.DrawVerify.drawVerify_token_joins_ptx memG memP memS4 memS8 a g slot hg hslot).1
+          h463 h572⟩,
     fun totalRows g hg hg31 =>
       let h := splitV_batch_and_tile_invariant totalRows g hg hg31
       ⟨h.1, h.2.2.2.1⟩⟩

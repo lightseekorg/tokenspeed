@@ -115,16 +115,14 @@ def main() -> None:
         help="where to write the slices and manifests (default: this directory)",
     )
     args = parser.parse_args()
-    out_dir = args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     sample_src = single_ptx(args.src_base / "sample")
     verify_src = single_ptx(args.src_base / "verify")
     sample_raw = sample_src.read_text()
     verify_raw = verify_src.read_text()
 
-    (out_dir / "sample_all.ptx").write_text(sample_raw)
-    (out_dir / "verify_all.ptx").write_text(verify_raw)
+    # Nothing is written until both exports and every slice pass their checks.
+    outputs = {"sample_all.ptx": sample_raw, "verify_all.ptx": verify_raw}
 
     _, s_entries = split_entries(sample_raw)
     _, v_entries = split_entries(verify_raw)
@@ -166,10 +164,8 @@ def main() -> None:
 
     for stem, symbol, raw_txt in plan:
         rn_txt, n_unpred, n_pred = add_explicit_rn(raw_txt)
-        raw_path = out_dir / f"{stem}.ptx"
-        rn_path = out_dir / f"{stem}.rn.ptx"
-        raw_path.write_text(raw_txt)
-        rn_path.write_text(rn_txt)
+        outputs[f"{stem}.ptx"] = raw_txt
+        outputs[f"{stem}.rn.ptx"] = rn_txt
 
         raw_audit = opcode_audit(raw_txt)
         rn_audit = opcode_audit(rn_txt)
@@ -180,8 +176,8 @@ def main() -> None:
 
         raw_sha = sha256_bytes(raw_txt.encode())
         rn_sha = sha256_bytes(rn_txt.encode())
-        sha_lines.append(f"{raw_sha}  {raw_path.name}")
-        sha_lines.append(f"{rn_sha}  {rn_path.name}")
+        sha_lines.append(f"{raw_sha}  {stem}.ptx")
+        sha_lines.append(f"{rn_sha}  {stem}.rn.ptx")
 
         manifest["kernels"][stem] = {
             "symbol": symbol,
@@ -201,8 +197,11 @@ def main() -> None:
             f"raw={raw_sha[:12]} rn={rn_sha[:12]}"
         )
 
-    (out_dir / "MANIFEST.sha256").write_text("\n".join(sha_lines) + "\n")
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    outputs["MANIFEST.sha256"] = "\n".join(sha_lines) + "\n"
+    outputs["manifest.json"] = json.dumps(manifest, indent=2) + "\n"
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    for name, text in outputs.items():
+        (args.out_dir / name).write_text(text)
     print("ALL_12_EXTRACTED_AND_AUDITED_OK")
 
 

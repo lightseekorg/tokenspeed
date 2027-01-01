@@ -2551,6 +2551,30 @@ theorem drawVerify_token_joins_ptx (memG memP memS4 memS8 : Memory) (a : Bank)
       tokenJoin_eval (rt := 1449) (rd := 14) memG memP memS4 memS8 a hg hslot h1213 h1042 (by decide)
     exact ⟨b, hb, h14⟩
 
+/-- **`drawVerify` Accepted-Candidate Store (`PC 912..914`)**: with the draw `s` in `r872`, the
+scaled target mass `px` in `r1015` and the draft candidate in `r792`, the accept branch copies the
+candidate into `r14`, the register the tail store writes, and branches to the tail at `PC 1375`
+exactly when `s < px`. -/
+theorem drawVerify_accept_copy_ptx (memG memP memS4 memS8 : Memory) (a : Bank)
+    (s px x : Nat) (hs : s < 2 ^ 64) (hpx : px < 2 ^ 64)
+    (ha872 : a 872 = s) (ha1015 : a 1015 = px) (ha792 : a 792 = x) :
+    ∃ b, evalWin memG memP memS4 memS8 (window drawVerify.program 912 3) a [] =
+        some (b, [], some (1375, if s < px then 1 else 0)) ∧
+      b 14 = x := by
+  have hw : window drawVerify.program 912 3 =
+      [ (none, .alu (.setp .lt 64 false) 1017 [.reg 872, .reg 1015]),
+        (none, .alu .mov 14 [.reg 792]),
+        (some (1017, true), .bra 1375) ] := by
+    rw [window_of_body drawVerify.line drawVerify.body 912 3 (by decide)]; rfl
+  have hlt : alu (.setp .lt 64 false) [s, px] = if s < px then 1 else 0 :=
+    cmp_lt64_unsigned hs hpx
+  rw [hw]
+  rw [evalWin_alu (xs := [s, px]) (by simp [readArg, ha872, ha1015]) rfl rfl]
+  rw [show (AluOp.setp .lt 64 false).apply [s, px] = (if s < px then 1 else 0) from hlt]
+  rw [evalWin_alu (xs := [x]) (by simp [readArg, put, ha792]) rfl rfl]
+  rw [evalWin_condBra_some (by simp [put]; rfl)]
+  exact ⟨_, rfl, by simp [put]⟩
+
 /-- **Ordinary Selected-Cell Token Join**: every draw `r < Z` selects a cell `(i, j)` of
 `place 2048 128 w` whose token `i + 2048 * j` is the in-vocabulary, positive-weight token of
 `sel r`, and the `drawSample` join at `PC 512..513` writes exactly that token into `r9`. -/
@@ -2750,6 +2774,7 @@ theorem splitV_draw_verify_nonvacuous :
 #print axioms tokenJoin_eval
 #print axioms drawSample_token_join_ptx
 #print axioms drawVerify_token_joins_ptx
+#print axioms drawVerify_accept_copy_ptx
 #print axioms splitV_ordinary_token_join
 #print axioms drawVerify_tail_store_ptx
 #print axioms splitV_draw_verify_nonvacuous
