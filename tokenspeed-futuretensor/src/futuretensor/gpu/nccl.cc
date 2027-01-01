@@ -3,6 +3,7 @@
 
 #include "futuretensor/gpu/nccl.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -78,8 +79,8 @@ struct HostRma {
 };
 
 // Set after a failed or aborted load: remote signal words and in-flight puts remain owned by peers, so a later
-// open must not reuse the counters or words.
-bool host_rma_poisoned = false;
+// open must not reuse the counters or words. Atomic because concurrent loaders of the process read and set it.
+std::atomic<bool> host_rma_poisoned{false};
 
 HostRma& GetHostRma() {
   static HostRma state = [] {
@@ -104,14 +105,14 @@ HostRma& GetHostRma() {
 }
 
 Error HostRmaStateError() {
-  if (host_rma_poisoned) {
+  if (host_rma_poisoned.load(std::memory_order_acquire)) {
     return kPoisoned;
   }
   const Error error = GetHostRma().init_error;
   return error != kSuccess ? error : kSuccess;
 }
 
-void HostRmaPoison() { host_rma_poisoned = true; }
+void HostRmaPoison() { host_rma_poisoned.store(true, std::memory_order_release); }
 
 Error RaiseSignal(HostRma& state, int peer, cuda::StreamHandle stream) {
   std::int32_t& sent = state.sent[static_cast<std::size_t>(peer)];
@@ -151,7 +152,7 @@ Error HostRmaMemAlloc(void** pointer, std::size_t size) {
 }
 
 Error HostRmaMemFree(void* pointer) {
-  if (host_rma_poisoned) {
+  if (host_rma_poisoned.load(std::memory_order_acquire)) {
     return kPoisoned;
   }
   shmem.free(pointer);

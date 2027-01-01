@@ -25,18 +25,14 @@ Result<> Loader::InitDeviceBuffer() {
     device_buffer_from_nccl_ = true;
     co_return OkStatus();
   }
-  // A window can only be registered over memory the collective backend allocated. ACLSHMEM allocates its
-  // symmetric heap collectively as well, so every rank of a multi-rank NPU open allocates the buffer through
-  // it even when only the peers that need transfers register a window.
-  const bool collective_device_buffer = needs_transfers_ || (config_.world_size > 1 && cuda::IsNpu());
-  if (collective_device_buffer) {
+  // A window can only be registered over memory the collective backend allocated. All ranks compute
+  // needs_transfers_ from the same target lists, so they make this symmetric allocation together or not at all.
+  if (needs_transfers_) {
     device_buffer_from_nccl_ = true;
     co_await nccl::Check(nccl::GetApi().mem_alloc(&device_buffer_, config_.device_buffer_size), "ncclMemAlloc");
-    if (needs_transfers_) {
-      // Allocate before rank agreement so setup failures cannot strand peers in registration.
-      window_setup_stream_ = co_await cuda::Stream::Create();
-      window_setup_done_ = co_await cuda::Event::Create();
-    }
+    // Allocate before rank agreement so setup failures cannot strand peers in registration.
+    window_setup_stream_ = co_await cuda::Stream::Create();
+    window_setup_done_ = co_await cuda::Event::Create();
   } else {
     co_await cuda::Check(cuda::GetApi().mem_alloc(&device_buffer_, config_.device_buffer_size), "cudaMalloc");
   }
@@ -74,9 +70,11 @@ Result<> Loader::DestroyDeviceBuffer() {
   if (device_buffer_ == nullptr) {
     co_return OkStatus();
   }
-  if (outcome_.PipelineFailed() && config_.world_size > 1 && !nccl::GetApi().abort_revokes_inflight_puts) {
-    // ACLSHMEM has no abort that revokes in-flight remote puts; another rank may still write into the window.
-    // Keep the allocation alive for the process lifetime rather than freeing memory a peer can still touch.
+  if (device_buffer_from_nccl_ && outcome_.PipelineFailed() && config_.world_size > 1 &&
+      !nccl::GetApi().abort_revokes_inflight_puts) {
+    // ACLSHMEM has no abort that revokes in-flight remote puts; another rank may still write into a symmetric
+    // buffer. Keep it alive for the process lifetime rather than freeing memory a peer can still touch. A local
+    // device allocation is never a transfer target, so it is freed below.
     co_return OkStatus();
   }
   if (transfer_window_ != nullptr) {

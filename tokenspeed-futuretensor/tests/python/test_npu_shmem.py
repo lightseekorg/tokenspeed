@@ -223,9 +223,11 @@ def test_control_channel_borrows_an_hccl_group(monkeypatch, npu):
         assert channel.communicator == control_link.communicator_address(group, npu)
         channel.abort()
         assert len(group.backend.abort_reasons) == 1
-        # The native loader frees the device buffers of a communicator whose abort did not raise.
+        # A backend without an abort warns as well as raises: the native loader keeps only the first failure of a
+        # load. It retains the ACLSHMEM device buffers after any failed multi-rank load, whatever the abort did.
         channel.nccl_backend = object()
-        with pytest.raises(RuntimeError, match="object has neither abort_hccl_comm nor abort"):
+        with (pytest.warns(RuntimeWarning, match="object has neither abort_hccl_comm nor abort"),
+              pytest.raises(RuntimeError, match="object has neither abort_hccl_comm nor abort")):
             channel.abort()
     finally:
         channel.close()
