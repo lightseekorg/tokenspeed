@@ -273,7 +273,7 @@ the real wire, control and client classes, without a GPU or model weights.
 
 ## Releasing Python wheels
 
-Engine wheels are released in three ways:
+Engine wheels are released in two ways:
 
 * With a TokenSpeed nightly. **Publish nightly**
   ([nightly wheels](../docs/guides/getting-started.md#nightly-wheels)) runs
@@ -285,13 +285,6 @@ Engine wheels are released in three ways:
   `lightseekorg/whl` only. A version already published from another commit
   fails the run unless `replace_nightly` replaces its wheels and refreshes
   their index hashes.
-* With a stable release. The **Biweekly release**
-  ([biweekly releases](../docs/operations/weekly-release.md)) bumps the engine's
-  base version through a version PR and publishes the engine wheels from
-  `release/engine-<version>` to `lightseekorg/whl` and PyPI. TokenSpeed then
-  pins `tokenspeed-engine==<version>`. A stable TokenSpeed release builds no
-  engine: it requires that pin and a `tokenspeed-engine/` tree unchanged
-  since the commit that engine was published from.
 * With a manual run of **Release TokenSpeed Engine**, described below.
 
 Use **Release TokenSpeed Engine** in GitHub Actions. Select `dry-run` to
@@ -321,7 +314,9 @@ Leave `version_date` empty for a stable `release`. The workflow resolves the
 version once and changes the Python package version only in the build checkout.
 The committed base version and Rust crate versions remain unchanged. A manual
 stable release publishes the committed base version, so merge its version bump
-first.
+first. Before publishing stable TokenSpeed, pin `tokenspeed-engine==<version>`
+to that release and keep `tokenspeed-engine/` unchanged from the published
+source commit.
 
 Wheels are attached to
 [`lightseekorg/whl` releases](https://github.com/lightseekorg/whl/releases)
