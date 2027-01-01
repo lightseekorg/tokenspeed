@@ -142,6 +142,7 @@ void RegisterIndexedLoadPlan(nb::module_& module) {
   nb::class_<IndexedLoadPlan>(module, "LoadPlan")
       .def(nb::new_(&MakeIndexedLoadPlan), nb::keep_alive<0, 1>(), nb::arg("index"), nb::arg("selections"),
            nb::arg("world_size"))
+      .def_prop_ro("needs_transfers", [](const IndexedLoadPlan& plan) { return NeedsTransfers(plan.plan.entries); })
       .def("coalesce_entries",
            [](IndexedLoadPlan& plan, std::size_t max_entry_size) {
              if (plan.plan.entries.size() != plan.index->parts.size()) {
