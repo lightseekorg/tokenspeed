@@ -38,6 +38,10 @@ tensors.
 A model's boundary layers may keep the regular code in every forward, when
 their hand-over to the embedding or the LM head differs from the other
 layers'. The model's kernel README names them and why.
+Such a layer may still launch the part before its experts when the regular
+expert code takes that launch's complete output. Muse Spark does this in both
+boundary layers, in steps of one request: both front launches run or neither,
+so the launches' mailbox copies keep alternating from step to step.
 Every other layer follows the same all-or-none rule. The first launch after a
 boundary layer takes that layer's complete output, and the last launch before
 one returns the regular layer's boundary, so no pending state crosses
