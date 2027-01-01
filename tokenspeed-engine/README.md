@@ -196,12 +196,41 @@ provides the same Python API as `tokenspeed_scheduler`. TokenSpeed imports this
 module, so no separate `tokenspeed-scheduler` installation is needed. A rank's
 plans and Python types come from the same build.
 
+A Python launcher that gives up before registration can call
+`PendingFrontend.cancel()` even if another thread is inside `wait()`.
+Join that thread to let the handshake release its sockets. Cancellation leaves
+an already connected frontend intact. `WireDriver` releases its listener if
+the launcher cannot start and cleans up registration before stopping a failed
+launcher, even when the caller keeps the startup exception.
+
 `TS_HOST_LOG` sets the Rust log
 filter (`info` by default; `ts_control=debug` logs admissions and cache-op
 acknowledgments). `TS_HOST_LOG_USE_LOCAL_TZ` switches the Rust log
 timestamps from the default UTC (`...Z`) to the machine's local time with
 an explicit UTC offset (`...+08:00`); truthy values are `1`, `true`, `on`
 and `yes`, case-insensitive, matching dynamo's `DYN_LOG_USE_LOCAL_TZ`.
+
+### Scheduler link report
+
+The Rust test workflow compares scheduler core and generated CXX definitions
+with the final release host. Its job summary lists newly absent symbols and
+hints about Rust wrappers and test calls. An archive member can be omitted
+entirely or discarded by linker garbage collection. Check other consumers,
+including the standalone Python module, before removing an API.
+
+Only main publishes a reference snapshot. Pull requests compare against the
+same reporter, build environment, and base engine and scheduler trees. On a
+cache miss, the report only flags names absent from the base sources, so it
+can miss a removed last caller or a new overload. The report is advisory.
+
+New candidates trigger a single PR comment with a link to the full summary.
+Later reports update that comment and mark it cleared when the candidates
+are gone. An empty first report stays silent. Failed scans leave the comment
+alone. On a cache miss, previously reported definitions still absent from
+the host remain listed. A separate workflow publishes from the default
+branch after the engine job succeeds. It tests the trusted publisher before
+writing and reads only a JSON report from the PR build. Publishing failures
+are visible in that workflow without blocking the PR.
 
 ## Migrating the legacy peer holder
 
@@ -244,7 +273,7 @@ the real wire, control and client classes, without a GPU or model weights.
 
 ## Releasing Python wheels
 
-Engine wheels are released in three ways:
+Engine wheels are released in two ways:
 
 * With a TokenSpeed nightly. **Publish nightly**
   ([nightly wheels](../docs/guides/getting-started.md#nightly-wheels)) runs
@@ -256,13 +285,6 @@ Engine wheels are released in three ways:
   `lightseekorg/whl` only. A version already published from another commit
   fails the run unless `replace_nightly` replaces its wheels and refreshes
   their index hashes.
-* With a stable release. The **Biweekly release**
-  ([biweekly releases](../docs/operations/weekly-release.md)) bumps the engine's
-  base version through a version PR and publishes the engine wheels from
-  `release/engine-<version>` to `lightseekorg/whl` and PyPI. TokenSpeed then
-  pins `tokenspeed-engine==<version>`. A stable TokenSpeed release builds no
-  engine: it requires that pin and a `tokenspeed-engine/` tree unchanged
-  since the commit that engine was published from.
 * With a manual run of **Release TokenSpeed Engine**, described below.
 
 Use **Release TokenSpeed Engine** in GitHub Actions. Select `dry-run` to
@@ -292,7 +314,9 @@ Leave `version_date` empty for a stable `release`. The workflow resolves the
 version once and changes the Python package version only in the build checkout.
 The committed base version and Rust crate versions remain unchanged. A manual
 stable release publishes the committed base version, so merge its version bump
-first.
+first. Before publishing stable TokenSpeed, pin `tokenspeed-engine==<version>`
+to that release and keep `tokenspeed-engine/` unchanged from the published
+source commit.
 
 Wheels are attached to
 [`lightseekorg/whl` releases](https://github.com/lightseekorg/whl/releases)

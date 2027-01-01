@@ -213,7 +213,7 @@ class HFRunner:
                         f"HFRunner subprocess died with exit code "
                         f"{self.model_proc.exitcode} (likely OOM). "
                         f"Check GPU memory availability."
-                    )
+                    ) from None
 
     def terminate(self):
         self.model_proc.terminate()

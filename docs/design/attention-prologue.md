@@ -61,6 +61,10 @@ Typed holders carry each optional step: `HeadNorm` or `RelativeHeadNorm`
 
 In the runtime, a layer states its steps once: `PagedAttention(...,
 rotary_emb=..., qk_norm=...)`, with `None` for a step the layer skips.
+When looking up the RoPE rows takes launches of its own and every layer rotates
+by the same ones, the model gathers them once a forward and hands them down as
+the layers' `positions`, so `as_rotary` launches nothing. GLM-5.4 does this for
+its T/H/W positions (`GlmLoopRopeRows`).
 `PagedAttention.forward` runs a GQA layer's prologue before core attention.
 After core attention, `PagedAttention.attend(..., rmsnorm_output_gate=
 RMSNormOutputGate(gate, eps))` returns `weightless_rmsnorm_gated_sigmoid` of the
@@ -433,10 +437,16 @@ packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
 same byte contract and padding rules.
 
 The QSA indexer keeps raw keys in BF16. Compressed keys default to BF16
-independently of the KV format. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1`,
-target and draft each store a single E4M3 index after normalization and RoPE.
-This experimental FlatKV option can change block selection and excludes
-bitwise numerics and monokernel decode.
+independently of the KV format. Two mutually exclusive experimental FlatKV options
+store a single E4M3 index after normalization and RoPE.
+
+* `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1` applies to both target and draft.
+* `TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX=1` applies only to the target.
+  The draft index stays in BF16.
+  Without a draft, both options give the same layout.
+
+Both options can change block selection. They require BF16 projections on
+NVIDIA SM90+ and are incompatible with bitwise numerics and monokernel decode.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 
@@ -475,6 +485,18 @@ The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
 CUDA GQA solution remains. Without a norm the two solutions agree byte for byte
 on a native cache, since both round once.
+
+A packed FP8 decode projection may fold the GQA prologue into its own
+launches, through its own operator:
+`("attention", "fp8_projection_prologue")` takes the FP8 rows and the packed
+`Q | K | V | gate` weight, and its prologue launch sums the GEMM's split-K
+parts itself, so the projection's own sum costs no launch. It returns the query
+and the gate and writes K/V with the bits of the FP8 projection followed by
+`gqa_prologue`. A model takes it where `fp8_projection_prologue_folds` finds a
+kernel, with the head steps, cache target and query dtype its attention layer
+states (`PagedAttention.prologue_request`), and otherwise runs the two
+operators. An override of `gqa_prologue` also selects the two operators, since
+the folded launch would bypass the kernel it names.
 
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a

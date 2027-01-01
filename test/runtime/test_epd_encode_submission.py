@@ -21,6 +21,7 @@
 """Exercise the native input window against a local encoder wire peer."""
 
 import asyncio
+import os
 import sys
 import threading
 import time
@@ -44,10 +45,25 @@ from tokenspeed_engine import (
 )
 
 from tokenspeed.runtime.cache.embedding_cache import EmbeddingStorage
+from tokenspeed.runtime.engine.io_struct import MsgpackDecoder
+from tokenspeed.runtime.epd import encode_worker
 from tokenspeed.runtime.epd.encode_host import EncodeDataPlane, SendRing
-from tokenspeed.runtime.epd.encode_worker import EncodeRequest, submit_encode_inputs
+from tokenspeed.runtime.epd.encode_worker import (
+    EncodeRequest,
+    submit_encode_inputs,
+    submit_shm_encode_inputs,
+)
 from tokenspeed.runtime.multimodal.embedder import EncoderSpec
 from tokenspeed.runtime.multimodal.inputs import Modality, MultimodalDataItem
+
+LINUX_SHM = pytest.mark.skipif(
+    sys.platform != "linux" or not Path("/dev/shm").is_dir(),
+    reason="requires Linux /dev/shm",
+)
+SUBMISSIONS = [
+    submit_encode_inputs,
+    pytest.param(submit_shm_encode_inputs, marks=LINUX_SHM),
+]
 
 
 def _request(size, room=41):
@@ -113,13 +129,19 @@ def _wait_for_pending(frontend, count):
     assert frontend.pending_inputs()[0] == count
 
 
-def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
+@pytest.mark.parametrize("submit", SUBMISSIONS)
+def test_prompt_charges_pixels_and_releases_items_independently(encoder, submit):
+    shared = submit is submit_shm_encode_inputs
+    if shared and not torch.cuda.is_available():
+        pytest.skip("SHM misses need pinned memory")
     frontend, incoming, outgoing = encoder
     requests = [_request(128, 40), _request(256, 41)]
+    # A strided view must arrive in logical row order.
+    requests[0].items[0].feature = torch.arange(256.0)[::2, None]
     requests[0].items[0].model_specific_data = {"grid": torch.tensor([1, 4, 4])}
 
     async def send():
-        submission = await submit_encode_inputs(frontend, requests)
+        submission = await submit(frontend, requests)
 
         async def send_inputs():
             await submission.wait_sent()
@@ -131,6 +153,21 @@ def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
     submission = asyncio.run(send())
     messages = [incoming.recv_multipart() for _ in requests]
     sizes = [sum(map(len, msg[2:])) for msg in messages]
+    paths = []
+    if shared:
+        decoder = MsgpackDecoder(EncodeRequest)
+        for i, msg in enumerate(messages):
+            original = requests[i].items[0]
+            assert original.feature_shm is None
+            received = decoder.decode(msg[2:]).items[0]
+            assert received.feature is None
+            paths.append(Path("/dev/shm", received.feature_shm.shm_name))
+            info = paths[-1].stat()
+            assert info.st_mode & 0o777 == 0o600
+            assert info.st_size == original.feature.nbytes
+            sizes[i] += original.feature.nbytes
+            for key, tensor in original.model_specific_data.items():
+                assert torch.equal(received.model_specific_data[key], tensor)
     assert frontend.pending_inputs() == (2, sum(sizes))
 
     class Tower:
@@ -154,6 +191,7 @@ def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
         tp_cpu_group=None,
     )
     plane.admit([(i, msg[2:]) for i, msg in enumerate(messages)])
+    assert all(not path.exists() for path in paths)
     plane.encode([(0, 0), (1, 1)])
     assert [(row[1], row[2]) for row in plane.encoded()] == [(None, 128), (None, 256)]
     for slot, request in enumerate(requests):
@@ -182,17 +220,18 @@ def test_prompt_charges_wire_bytes_and_releases_items_independently(encoder):
     assert frontend.pending_inputs() == (0, 0)
 
 
-def test_refusals_do_not_send_a_partial_prompt(encoder):
+@pytest.mark.parametrize("submit", SUBMISSIONS)
+def test_refusals_do_not_send_a_partial_prompt(encoder, submit):
     frontend, incoming, _ = encoder
     # Raw tensors fit. Headers and auxiliary frames take it over the limit.
     with pytest.raises(EncoderInputTooLarge):
-        asyncio.run(submit_encode_inputs(frontend, [_request(256), _request(256, 42)]))
+        asyncio.run(submit(frontend, [_request(256), _request(256, 42)]))
     with pytest.raises(EncoderInputTooLarge):
-        asyncio.run(submit_encode_inputs(frontend, [_request(513)]))
+        asyncio.run(submit(frontend, [_request(513)]))
     with pytest.raises(EncoderInputTooLarge):
-        asyncio.run(submit_encode_inputs(frontend, [_request(1, i) for i in range(3)]))
+        asyncio.run(submit(frontend, [_request(1, i) for i in range(3)]))
     with pytest.raises(EngineError, match="distinct rooms"):
-        asyncio.run(submit_encode_inputs(frontend, [_request(1), _request(1)]))
+        asyncio.run(submit(frontend, [_request(1), _request(1)]))
     assert frontend.pending_inputs() == (0, 0)
     with pytest.raises(EngineError, match="empty encoder request"):
         frontend.try_reserve_inputs([1]).submit([[]])
@@ -200,7 +239,71 @@ def test_refusals_do_not_send_a_partial_prompt(encoder):
     assert not incoming.poll(50)
 
 
-def test_cancel_before_publication(encoder):
+@LINUX_SHM
+@pytest.mark.parametrize(
+    "blocks,free_blocks,inodes,free_inodes,error",
+    [
+        (1, 1, 100, 99, EncoderInputTooLarge),
+        (2, 1, 100, 99, EncoderOverloaded),
+        (2, 2, 2, 1, EncoderInputTooLarge),
+        (2, 2, 3, 1, EncoderOverloaded),
+    ],
+)
+def test_shm_capacity(
+    encoder, monkeypatch, blocks, free_blocks, inodes, free_inodes, error
+):
+    frontend, incoming, _ = encoder
+    # Model a small mount without changing the mount used by other tests.
+    mount = os.statvfs_result(
+        (
+            4096,
+            4096,
+            blocks,
+            free_blocks,
+            free_blocks,
+            inodes,
+            free_inodes,
+            free_inodes,
+            0,
+            255,
+        )
+    )
+    monkeypatch.setattr(os, "statvfs", lambda _: mount)
+    with pytest.raises(error, match="/dev/shm"):
+        asyncio.run(
+            submit_shm_encode_inputs(frontend, [_request(128), _request(128, 42)])
+        )
+    assert frontend.pending_inputs() == (0, 0)
+    assert not incoming.poll(50)
+
+
+@LINUX_SHM
+def test_full_shm_rolls_back_the_whole_prompt(encoder, monkeypatch):
+    frontend, incoming, _ = encoder
+    paths = []
+
+    def full_on_second_write(fd, mode, *, closefd):
+        paths.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        if len(paths) == 2:
+            # Exercise ENOSPC on write without filling the CI worker's mount.
+            with open("/dev/full", "wb") as full:
+                os.dup2(full.fileno(), fd)
+        return os.fdopen(fd, mode, closefd=closefd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(encode_worker, "fdopen", full_on_second_write)
+        with pytest.raises(EncoderOverloaded, match="/dev/shm"):
+            asyncio.run(
+                submit_shm_encode_inputs(frontend, [_request(128), _request(128, 42)])
+            )
+    assert len(paths) == 2
+    assert all(not path.exists() for path in paths)
+    assert frontend.pending_inputs() == (0, 0)
+    assert not incoming.poll(50)
+
+
+@pytest.mark.parametrize("submit", SUBMISSIONS)
+def test_cancel_before_publication(encoder, submit):
     frontend, incoming, _ = encoder
     started, resume = threading.Event(), threading.Event()
 
@@ -213,7 +316,7 @@ def test_cancel_before_publication(encoder):
     async def cancel():
         request = _request(10)
         request.items[0].feature = request.items[0].feature.as_subclass(PausedTensor)
-        task = asyncio.create_task(submit_encode_inputs(frontend, [request]))
+        task = asyncio.create_task(submit(frontend, [request]))
         try:
             assert await asyncio.to_thread(started.wait, 5)
             task.cancel()

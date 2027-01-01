@@ -2,7 +2,8 @@
 
 Each wave polls its expert counts, prefix-sums the required token blocks, then
 maps a logical ticket to an expert, token block, and projection tile. Stage one
-produces quantized intermediates; stage two consumes the same block ordering.
+produces quantized intermediates. Stage two interleaves row blocks across
+column tiles within each expert.
 The M64 helpers pair adjacent blocks without crossing an expert boundary.
 """
 
@@ -158,6 +159,13 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
                 tokens = first(group_gather(lane_tokens, expert, 64))
                 block_base = first(group_gather(lane_base, expert, 64))
                 block_in_expert = target_block - block_base
+                tile = phase_id - target_block * tiles_per_block
+                # Interleave return writes across source ranks. XOR pairs blocks
+                # within the expert and leaves unmatched tail blocks in place.
+                partner = block_in_expert ^ tile
+                swap = (phase == 1) & (partner * self.kSortedTokenBlock < tokens)
+                block_in_expert = l.where(swap, partner, block_in_expert)
+                target_block = block_base + block_in_expert
                 work = Work(
                     phase,
                     i * 64 + expert,
@@ -167,7 +175,7 @@ class MegaMoETwoStageScheduler(DeviceTemplate):
                         self.kSortedTokenBlock,
                         tokens - block_in_expert * self.kSortedTokenBlock,
                     ),
-                    phase_id - target_block * tiles_per_block,
+                    tile,
                 )
                 return True, work
         return False, self.EmptyWork()

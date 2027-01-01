@@ -261,6 +261,36 @@ class CachePoolBinding:
                 stopped, frontier, allow_defer=allow_defer
             )
 
+    def set_verify_query_width(self, rows_per_request: int | None) -> None:
+        """The rows per request this round's verify graph forwards (``None``:
+        the full window), set after the decode metadata refresh; state
+        backends whose commit reads per-row verify outputs keep it."""
+        for backend in self.child_backends():
+            backend.set_verify_query_width(rows_per_request)
+
+    def root_verify_decode_supported(self) -> bool:
+        """Whether a one-row tree verify (each request verifies its root
+        alone: an EAGLE-Harness W=0 round) is exact on every node: a paged
+        leaf must decode the root over the committed prefix alone, not the
+        window keys past it (``PagedAttentionBackend._tree_root_seq_lens``).
+        A leaf supports it only where it says so."""
+        children = self.child_backends()
+        return bool(children) and all(
+            backend.root_verify_decode_supported() for backend in children
+        )
+
+    def packed_tree_verify_supported(self) -> bool:
+        """Whether a tree verify of several requests may forward each
+        request's leading ``R`` window rows, request-major (as EAGLE-Harness's
+        narrow verify gathers them), on every node: a leaf must read no
+        per-token decode input but the ids, positions (M-RoPE too), n-gram
+        inputs and the tree's mask words and parents, which the drafter
+        gathers. A leaf supports it only where it says so."""
+        children = self.child_backends()
+        return bool(children) and all(
+            backend.packed_tree_verify_supported() for backend in children
+        )
+
     def materialize_recurrent_state(self, slots: torch.Tensor | None) -> None:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():
@@ -296,6 +326,10 @@ class CachePoolBinding:
     def cache_placement(self, layer: PagedAttention) -> CachePlacement | None:
         """Return logical-slot ownership, or None for local/replicated storage."""
         return None
+
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        """Whether to prepare a query-only cached extend, including its warmup."""
+        return False
 
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
@@ -451,6 +485,22 @@ class CachePoolBinding:
         Default: none.
         """
         return frozenset()
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, object]:
+        """Upload per-slot page-table deltas for eligible pure-decode groups.
+
+        Args:
+            forward_op: Active scheduler forward operation.
+            admission_ids: Admission ID per request row in ``forward_op``.
+
+        Returns:
+            Mapping from cache group ID to its ``SlotBlockTable`` view; empty
+            when the backend uses dense or compact-window uploads only.
+        """
+        del forward_op, admission_ids
+        return {}
 
     def adjust_profile_context(self, context: int, *, verify_width: int) -> int:
         """Choose a representative context compatible with every cache owner."""
@@ -897,6 +947,16 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement refresh_decode_metadata"
         )
 
+    def arm_async_decode_prep(self) -> None:
+        """Allow the next ``refresh_decode_metadata`` to overlap async prep work.
+
+        The caller must join the work with ``wait_pending_decode_prep`` before
+        launching the decode forward or starting a CUDA graph capture.
+        """
+
+    def wait_pending_decode_prep(self) -> None:
+        """Join any asynchronous decode metadata/state preparation onto the current stream."""
+
     def init_forward_metadata_capture_cuda_graph(
         self,
         bs: int,
@@ -1282,3 +1342,19 @@ def reject_bounded_replay(extend_replay_lens_cpu: torch.Tensor, node: str) -> No
             f"{node} cannot mask bounded-replay rows; its cache groups must not "
             "be replayable"
         )
+
+
+def tree_verify_query_width(bs: int, rows_per_request: int, window: int) -> int | None:
+    """The width a draft-tree verify of ``bs`` requests (a graph's padded
+    count), ``rows_per_request`` rows each, declares
+    (``CachePoolBinding.set_verify_query_width``).
+
+    ``None`` where its rows sit where the ``window``-node verify's do: the
+    window itself, or one request's narrower rows, which lead its window.
+    Else ``rows_per_request``: a batch's narrower rows, request-major, or
+    each request's root alone. The forward step declares it before a verify
+    replay; a state backend checks an eager verify's rows against it.
+    """
+    if rows_per_request == window or (bs == 1 and rows_per_request > 1):
+        return None
+    return rows_per_request

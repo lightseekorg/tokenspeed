@@ -103,6 +103,7 @@ def test_oversized_adaptive_buckets_keep_native_capture(width):
     drafter.verify_graph_token_step = 16
     drafter._verify_rows = None
     drafter._verify_indptr = None
+    drafter._verify_live_rows = None
     largest_supported = VERIFY_LAYOUT_MAX_TOKENS // width
 
     supported = drafter.decode_graph_query_capacities(largest_supported)
@@ -203,7 +204,7 @@ class _NarrowingDrafter(BaseDrafter):
 def test_every_capture_forward_starts_at_the_native_query_extent():
     """The grammar fill slices verify candidates by ``ctx.input_num_tokens``.
 
-    The warmups and the capture share one context, and a packed forward
+    The warmup and the capture share one context, and a packed forward
     leaves it narrowed, so each capture forward has to restore the extent a
     round starts from; otherwise the captured copy reads an empty slice and
     replays fill masks from stale draft tokens.
@@ -231,7 +232,7 @@ def test_every_capture_forward_starts_at_the_native_query_extent():
         output_layout=ForwardOutputLayout(0, 0, bs, width),
     )
 
-    # The sequence a capture performs: four warmups, then the captured forward.
+    # Every reuse of the context must undo the previous forward's narrowing.
     for _ in range(5):
         runner._capture_forward(bs, ctx, sampling_info=None)
 

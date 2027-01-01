@@ -18,7 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "death_test.h"
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -119,16 +120,16 @@ std::vector<CacheBlockLocation> LocationsOf(const std::vector<CacheBlockRef>& bl
     return locations;
 }
 
-TEST(BlockPoolTest, ConstructsExactlyRequestedLcmBlocks) {
+TEST_CASE("BlockPoolTest.ConstructsExactlyRequestedLcmBlocks") {
     BlockPool pool(8, {4});
-    EXPECT_EQ(pool.NumLcmBlocks(), 8);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 8);
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/0), 0);
+    CHECK(pool.NumLcmBlocks() == 8);
+    CHECK(pool.NumEmptyLcmBlocks() == 8);
+    CHECK(pool.NumFreeSlots(/*group_id=*/0) == 0);
 }
 
-TEST(BlockPoolTest, GroupWithoutPlacementReportsFatalInvariant) {
-    EXPECT_DEATH(
-        {
+TEST_CASE("BlockPoolTest.GroupWithoutPlacementReportsFatalInvariant") {
+    scheduler_test::CheckDeath(
+        [&] {
             spdlog::set_default_logger(spdlog::stderr_color_mt("fatal-check-test"));
             BlockPool pool(1, {1});
             (void)pool.AcquireBlock(/*group_id=*/1);
@@ -136,31 +137,31 @@ TEST(BlockPoolTest, GroupWithoutPlacementReportsFatalInvariant) {
         "group id has no placement in this pool");
 }
 
-TEST(BlockPoolTest, MaintainsFreeSlotsAcrossOccupancyTransitions) {
+TEST_CASE("BlockPoolTest.MaintainsFreeSlotsAcrossOccupancyTransitions") {
     BlockPool pool(2, {3});
 
     CacheBlockRef first = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(first);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/0), 2);
+    REQUIRE(first);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(pool.NumFreeSlots(/*group_id=*/0) == 2);
 
     CacheBlockRef second = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(second);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/0), 1);
+    REQUIRE(second);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(pool.NumFreeSlots(/*group_id=*/0) == 1);
 
     first.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/0), 2);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(pool.NumFreeSlots(/*group_id=*/0) == 2);
 
     second.reset();
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 2);
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/0), 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 2);
+    CHECK(pool.NumFreeSlots(/*group_id=*/0) == 0);
 }
 
-TEST(BlockPoolTest, DestroyWithLiveReferenceReportsFatalInvariant) {
-    EXPECT_DEATH(
-        {
+TEST_CASE("BlockPoolTest.DestroyWithLiveReferenceReportsFatalInvariant") {
+    scheduler_test::CheckDeath(
+        [&] {
             spdlog::set_default_logger(spdlog::stderr_color_mt("fatal-check-test"));
             auto pool = std::make_unique<BlockPool>(1, std::vector<std::int32_t>{1});
             CacheBlockRef ref = pool->AcquireBlock(/*group_id=*/0);
@@ -169,99 +170,99 @@ TEST(BlockPoolTest, DestroyWithLiveReferenceReportsFatalInvariant) {
         "BlockPool destroyed with live block references");
 }
 
-TEST(BlockPoolTest, ReleaseCountsFollowLastOwnersAndParentRebinding) {
+TEST_CASE("BlockPoolTest.ReleaseCountsFollowLastOwnersAndParentRebinding") {
     BlockPool pool(1, {2, 1});
     auto first = pool.AcquireBlock(0);
     auto second = pool.AcquireBlock(0);
     auto pinned = first;
     first.reset();
-    EXPECT_EQ(pool.Released(0).child_slots, 0u);
+    CHECK(pool.Released(0).child_slots == 0u);
     second.reset();
-    EXPECT_EQ(pool.Released(0).child_slots, 1u);
-    EXPECT_EQ(pool.Released(0).parents, 0u);
+    CHECK(pool.Released(0).child_slots == 1u);
+    CHECK(pool.Released(0).parents == 0u);
     pinned.reset();
-    EXPECT_EQ(pool.Released(0).child_slots, 2u);
-    EXPECT_EQ(pool.Released(0).parents, 1u);
+    CHECK(pool.Released(0).child_slots == 2u);
+    CHECK(pool.Released(0).parents == 1u);
     auto rebound = pool.AcquireBlock(1);
-    ASSERT_TRUE(rebound);
-    EXPECT_EQ(pool.Released(1).child_slots, 0u);
+    REQUIRE(rebound);
+    CHECK(pool.Released(1).child_slots == 0u);
     rebound.reset();
-    EXPECT_EQ(pool.Released(1).child_slots, 1u);
-    EXPECT_EQ(pool.Released(1).parents, 1u);
-    EXPECT_EQ(pool.Released(0).parents, 1u);
+    CHECK(pool.Released(1).child_slots == 1u);
+    CHECK(pool.Released(1).parents == 1u);
+    CHECK(pool.Released(0).parents == 1u);
 }
 
-TEST(BlockPoolTest, KOneBatchAcquireIsAllOrNothing) {
+TEST_CASE("BlockPoolTest.KOneBatchAcquireIsAllOrNothing") {
     BlockPool pool(3, {1});
     auto blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/4);
-    EXPECT_TRUE(blocks.empty());
-    EXPECT_EQ(pool.NumOccupiedSlots(), 0);
+    CHECK(blocks.empty());
+    CHECK(pool.NumOccupiedSlots() == 0);
 
     blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/3);
-    EXPECT_EQ(blocks.size(), 3u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    CHECK(blocks.size() == 3u);
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
 }
 
-TEST(BlockPoolLcmPlacementTest, EmptyParentBindsToGroupOnFirstChild) {
+TEST_CASE("BlockPoolLcmPlacementTest.EmptyParentBindsToGroupOnFirstChild") {
     BlockPool pool(3, {2});
     CacheBlockRef first = pool.AcquireBlock(/*group_id=*/0);
 
-    ASSERT_TRUE(first);
-    EXPECT_EQ(first->Location(), (CacheBlockLocation{.lcm_block_id = 1, .slot_index = 0}));
-    EXPECT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{0});
-    EXPECT_EQ(pool.OccupiedCount(1), 1);
+    REQUIRE(first);
+    CHECK(first->Location() == (CacheBlockLocation{.lcm_block_id = 1, .slot_index = 0}));
+    CHECK(pool.BoundGroup(1) == std::optional<std::uint32_t>{0});
+    CHECK(pool.OccupiedCount(1) == 1);
 }
 
-TEST(BlockPoolLcmPlacementTest, RejectsInvalidPackingAtConstruction) {
-    EXPECT_THROW((void)BlockPool(1, {0}), std::runtime_error);
-    EXPECT_THROW((void)BlockPool(2, {std::numeric_limits<std::int32_t>::max()}), std::runtime_error);
+TEST_CASE("BlockPoolLcmPlacementTest.RejectsInvalidPackingAtConstruction") {
+    CHECK_THROWS_AS((void)BlockPool(1, {0}), std::runtime_error);
+    CHECK_THROWS_AS((void)BlockPool(2, {std::numeric_limits<std::int32_t>::max()}), std::runtime_error);
 }
 
-TEST(BlockPoolLcmPlacementTest, NormalCapacityShortfallDoesNotMutatePartialParent) {
+TEST_CASE("BlockPoolLcmPlacementTest.NormalCapacityShortfallDoesNotMutatePartialParent") {
     BlockPool pool(1, {2});
     CacheBlockRef existing = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(existing);
+    REQUIRE(existing);
     const CacheBlockLocation location = existing->Location();
 
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/2);
 
-    EXPECT_TRUE(blocks.empty());
-    EXPECT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{0});
-    EXPECT_EQ(pool.OccupiedCount(1), 1);
-    EXPECT_TRUE(pool.IsOccupied(location));
+    CHECK(blocks.empty());
+    CHECK(pool.BoundGroup(1) == std::optional<std::uint32_t>{0});
+    CHECK(pool.OccupiedCount(1) == 1);
+    CHECK(pool.IsOccupied(location));
 }
 
-TEST(BlockPoolLcmPlacementTest, ParentRebindsOnlyAfterLastChildReleases) {
+TEST_CASE("BlockPoolLcmPlacementTest.ParentRebindsOnlyAfterLastChildReleases") {
     BlockPool pool(1, {2, 8});
     CacheBlockRef child = pool.AcquireBlock(/*group_id=*/0);
 
-    EXPECT_FALSE(pool.AcquireBlock(/*group_id=*/1));
+    CHECK_FALSE(pool.AcquireBlock(/*group_id=*/1));
     child.reset();
-    EXPECT_EQ(pool.BoundGroup(1), std::nullopt);
+    CHECK(pool.BoundGroup(1) == std::nullopt);
 
     CacheBlockRef rebound = pool.AcquireBlock(/*group_id=*/1);
-    ASSERT_TRUE(rebound);
-    EXPECT_EQ(rebound->Location().slot_index, 0);
-    EXPECT_EQ(pool.BoundGroup(1), std::optional<std::uint32_t>{1});
+    REQUIRE(rebound);
+    CHECK(rebound->Location().slot_index == 0);
+    CHECK(pool.BoundGroup(1) == std::optional<std::uint32_t>{1});
 }
 
-TEST(BlockPoolLcmPlacementTest, ReleasedParentsRestoreBatchCapacity) {
+TEST_CASE("BlockPoolLcmPlacementTest.ReleasedParentsRestoreBatchCapacity") {
     BlockPool pool(2, {1, 1});
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/2);
-    ASSERT_EQ(blocks.size(), 2u);
+    REQUIRE(blocks.size() == 2u);
     blocks[0].reset();
     blocks[1].reset();
 
     std::vector<CacheBlockRef> reused = pool.AcquireBlocks(/*group_id=*/1, /*num=*/2);
 
-    EXPECT_EQ(reused.size(), 2u);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    CHECK(reused.size() == 2u);
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
 }
 
-TEST(BlockPoolLcmPlacementTest, ReleasedParentsAreReusedInReleaseOrder) {
+TEST_CASE("BlockPoolLcmPlacementTest.ReleasedParentsAreReusedInReleaseOrder") {
     BlockPool pool(4, {1, 1});
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/4);
-    ASSERT_EQ(blocks.size(), 4u);
+    REQUIRE(blocks.size() == 4u);
     const CacheBlockLocation first_released = blocks[0]->Location();
     const CacheBlockLocation second_released = blocks[2]->Location();
     blocks[0].reset();
@@ -270,26 +271,26 @@ TEST(BlockPoolLcmPlacementTest, ReleasedParentsAreReusedInReleaseOrder) {
     CacheBlockRef first_reused = pool.AcquireBlock(/*group_id=*/1);
     CacheBlockRef second_reused = pool.AcquireBlock(/*group_id=*/1);
 
-    ASSERT_TRUE(first_reused);
-    ASSERT_TRUE(second_reused);
-    EXPECT_EQ(first_reused->Location(), first_released);
-    EXPECT_EQ(second_reused->Location(), second_released);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(first_reused);
+    REQUIRE(second_reused);
+    CHECK(first_reused->Location() == first_released);
+    CHECK(second_reused->Location() == second_released);
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
 }
 
-TEST(BlockPoolLcmPlacementTest, IndependentChildrenShareOneParent) {
+TEST_CASE("BlockPoolLcmPlacementTest.IndependentChildrenShareOneParent") {
     BlockPool pool(1, {2});
     CacheBlockRef first = pool.AcquireBlock(/*group_id=*/0);
     CacheBlockRef second = pool.AcquireBlock(/*group_id=*/0);
 
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(second);
-    EXPECT_EQ(first->Location().lcm_block_id, second->Location().lcm_block_id);
-    EXPECT_NE(first->Location().slot_index, second->Location().slot_index);
-    EXPECT_EQ(pool.OccupiedCount(1), 2);
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(first->Location().lcm_block_id == second->Location().lcm_block_id);
+    CHECK(first->Location().slot_index != second->Location().slot_index);
+    CHECK(pool.OccupiedCount(1) == 2);
 }
 
-TEST(BlockPoolLcmPlacementTest, ReleasingOneChildKeepsSiblingAndReusesOnlyItsSlot) {
+TEST_CASE("BlockPoolLcmPlacementTest.ReleasingOneChildKeepsSiblingAndReusesOnlyItsSlot") {
     BlockPool pool(1, {2});
     CacheBlockRef first = pool.AcquireBlock(/*group_id=*/0);
     CacheBlockRef sibling = pool.AcquireBlock(/*group_id=*/0);
@@ -297,55 +298,55 @@ TEST(BlockPoolLcmPlacementTest, ReleasingOneChildKeepsSiblingAndReusesOnlyItsSlo
     const CacheBlockLocation retained = sibling->Location();
 
     first.reset();
-    EXPECT_FALSE(pool.IsOccupied(released));
-    EXPECT_TRUE(pool.IsOccupied(retained));
+    CHECK_FALSE(pool.IsOccupied(released));
+    CHECK(pool.IsOccupied(retained));
 
     CacheBlockRef replacement = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(replacement);
-    EXPECT_EQ(replacement->Location(), released);
-    EXPECT_TRUE(pool.IsOccupied(retained));
+    REQUIRE(replacement);
+    CHECK(replacement->Location() == released);
+    CHECK(pool.IsOccupied(retained));
 }
 
-TEST(BlockPoolLcmPlacementTest, FillsMostOccupiedPartialParentBeforeFreeParent) {
+TEST_CASE("BlockPoolLcmPlacementTest.FillsMostOccupiedPartialParentBeforeFreeParent") {
     BlockPool pool(3, {3});
     auto first_parent = pool.AcquireBlocks(/*group_id=*/0, /*num=*/3);
-    ASSERT_EQ(first_parent.size(), 3u);
+    REQUIRE(first_parent.size() == 3u);
     CacheBlockRef second_parent = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(second_parent);
+    REQUIRE(second_parent);
     first_parent.back().reset();
 
     CacheBlockRef fills_more_occupied_parent = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(fills_more_occupied_parent);
-    EXPECT_EQ(fills_more_occupied_parent->Location().lcm_block_id, first_parent.front()->Location().lcm_block_id);
+    REQUIRE(fills_more_occupied_parent);
+    CHECK(fills_more_occupied_parent->Location().lcm_block_id == first_parent.front()->Location().lcm_block_id);
 
     CacheBlockRef fills_second_parent = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(fills_second_parent);
+    REQUIRE(fills_second_parent);
     CacheBlockRef fills_second_parent_again = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(fills_second_parent_again);
+    REQUIRE(fills_second_parent_again);
     CacheBlockRef uses_free_parent = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(uses_free_parent);
-    EXPECT_EQ(uses_free_parent->Location().lcm_block_id, 3);
+    REQUIRE(uses_free_parent);
+    CHECK(uses_free_parent->Location().lcm_block_id == 3);
 }
 
-TEST(BlockPoolLcmPlacementTest, LastReleaseImmediatelyClearsParentBinding) {
+TEST_CASE("BlockPoolLcmPlacementTest.LastReleaseImmediatelyClearsParentBinding") {
     BlockPool pool(1, {8});
     CacheBlockRef child = pool.AcquireBlock(/*group_id=*/0);
     child.reset();
 
-    EXPECT_EQ(pool.BoundGroup(1), std::nullopt);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    CHECK(pool.BoundGroup(1) == std::nullopt);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
 }
 
-TEST(BlockPoolLcmPlacementTest, WideParentTracksSlotsAcrossWordBoundaries) {
+TEST_CASE("BlockPoolLcmPlacementTest.WideParentTracksSlotsAcrossWordBoundaries") {
     constexpr std::int32_t kPacking = 130;
     BlockPool pool(2, {kPacking});
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/kPacking);
-    ASSERT_EQ(blocks.size(), static_cast<std::size_t>(kPacking));
+    REQUIRE(blocks.size() == static_cast<std::size_t>(kPacking));
     for (std::int32_t slot = 0; slot < kPacking; ++slot) {
-        ASSERT_EQ(blocks[static_cast<std::size_t>(slot)]->Location(),
-                  (CacheBlockLocation{.lcm_block_id = 1, .slot_index = slot}));
+        REQUIRE(blocks[static_cast<std::size_t>(slot)]->Location() ==
+                (CacheBlockLocation{.lcm_block_id = 1, .slot_index = slot}));
     }
-    EXPECT_FALSE(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = kPacking}));
+    CHECK_FALSE(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = kPacking}));
 
     const std::vector<std::int32_t> released{129, 64, 0, 127, 63, 128};
     for (const std::int32_t slot : released) {
@@ -354,25 +355,28 @@ TEST(BlockPoolLcmPlacementTest, WideParentTracksSlotsAcrossWordBoundaries) {
     std::vector<CacheBlockLocation> expected;
     for (std::int32_t slot = 0; slot < kPacking; ++slot) {
         const bool occupied = std::ranges::find(released, slot) == released.end();
-        EXPECT_EQ(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = slot}), occupied) << slot;
+        {
+            INFO(slot);
+            CHECK(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = slot}) == occupied);
+        }
         if (occupied) {
             expected.push_back(CacheBlockLocation{.lcm_block_id = 1, .slot_index = slot});
         }
     }
-    EXPECT_EQ(pool.OccupiedLocations(1), expected);
-    EXPECT_EQ(pool.OccupiedCount(1), kPacking - 6);
+    CHECK(pool.OccupiedLocations(1) == expected);
+    CHECK(pool.OccupiedCount(1) == kPacking - 6);
 
     // The lowest free slot first, found across word boundaries.
     std::vector<CacheBlockRef> refilled = pool.AcquireBlocks(/*group_id=*/0, /*num=*/4);
-    EXPECT_EQ(LocationsOf(refilled), (std::vector<CacheBlockLocation>{{1, 0}, {1, 63}, {1, 64}, {1, 127}}));
+    CHECK(LocationsOf(refilled) == (std::vector<CacheBlockLocation>{{1, 0}, {1, 63}, {1, 64}, {1, 127}}));
     CacheBlockRef placed =
         pool.AcquireBlockAt(/*group_id=*/0, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 129});
-    EXPECT_TRUE(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = 129}));
-    EXPECT_FALSE(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = 128}));
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/0), 1);
+    CHECK(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = 129}));
+    CHECK_FALSE(pool.IsOccupied(CacheBlockLocation{.lcm_block_id = 1, .slot_index = 128}));
+    CHECK(pool.NumFreeSlots(/*group_id=*/0) == 1);
 }
 
-TEST(BlockPoolLcmPlacementTest, ParentRebindsBetweenInlineAndWideOccupancy) {
+TEST_CASE("BlockPoolLcmPlacementTest.ParentRebindsBetweenInlineAndWideOccupancy") {
     // Group 0 fits its occupancy inline, group 1 exactly fills the inline
     // word, group 2 needs wide words.
     BlockPool pool(1, {3, 64, 100});
@@ -387,59 +391,59 @@ TEST(BlockPoolLcmPlacementTest, ParentRebindsBetweenInlineAndWideOccupancy) {
     };
 
     std::vector<CacheBlockRef> wide = pool.AcquireBlocks(/*group_id=*/2, /*num=*/100);
-    ASSERT_EQ(wide.size(), 100u);
+    REQUIRE(wide.size() == 100u);
     wide.clear();
-    EXPECT_EQ(pool.BoundGroup(1), std::nullopt);
+    CHECK(pool.BoundGroup(1) == std::nullopt);
 
     // No slot of the wide binding survives into the next one.
     std::vector<CacheBlockRef> narrow = pool.AcquireBlocks(/*group_id=*/0, /*num=*/2);
-    EXPECT_EQ(occupied_slots(3), (std::vector<std::int32_t>{0, 1}));
+    CHECK(occupied_slots(3) == (std::vector<std::int32_t>{0, 1}));
     narrow.clear();
 
     std::vector<CacheBlockRef> full_word = pool.AcquireBlocks(/*group_id=*/1, /*num=*/64);
-    ASSERT_EQ(full_word.size(), 64u);
-    EXPECT_EQ(pool.OccupiedLocations(1).size(), 64u);
-    EXPECT_FALSE(pool.AcquireBlock(/*group_id=*/1));
+    REQUIRE(full_word.size() == 64u);
+    CHECK(pool.OccupiedLocations(1).size() == 64u);
+    CHECK_FALSE(pool.AcquireBlock(/*group_id=*/1));
     full_word.clear();
 
     // The wide words were cleared slot by slot; rebinding sees none occupied.
     CacheBlockRef rebound = pool.AcquireBlock(/*group_id=*/2);
-    ASSERT_TRUE(rebound);
+    REQUIRE(rebound);
     CacheBlockRef far = pool.AcquireBlockAt(/*group_id=*/2, CacheBlockLocation{.lcm_block_id = 1, .slot_index = 99});
-    EXPECT_EQ(occupied_slots(100), (std::vector<std::int32_t>{0, 99}));
-    EXPECT_EQ(pool.NumFreeSlots(/*group_id=*/2), 98);
+    CHECK(occupied_slots(100) == (std::vector<std::int32_t>{0, 99}));
+    CHECK(pool.NumFreeSlots(/*group_id=*/2) == 98);
 }
 
-TEST(BlockPoolTest, AcquireUpToBlocksReturnsAvailableCompatiblePlacements) {
+TEST_CASE("BlockPoolTest.AcquireUpToBlocksReturnsAvailableCompatiblePlacements") {
     BlockPool pool(2, {2});
     std::vector<CacheBlockRef> first = pool.AcquireBlocks(/*group_id=*/0, /*num=*/3);
-    ASSERT_EQ(first.size(), 3u);
+    REQUIRE(first.size() == 3u);
 
     std::vector<CacheBlockRef> partial = pool.AcquireUpToBlocks(/*group_id=*/0, /*max_num=*/3);
 
-    ASSERT_EQ(partial.size(), 1u);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 4);
+    REQUIRE(partial.size() == 1u);
+    CHECK(pool.NumOccupiedSlots() == 4);
 }
 
-TEST(BlockPoolTest, AcquireUpToBlocksWithPackingOneReturnsPartialCapacity) {
+TEST_CASE("BlockPoolTest.AcquireUpToBlocksWithPackingOneReturnsPartialCapacity") {
     BlockPool pool(2, {1, 1});
     CacheBlockRef occupied = pool.AcquireBlock(/*group_id=*/0);
-    ASSERT_TRUE(occupied);
+    REQUIRE(occupied);
 
     std::vector<CacheBlockRef> partial = pool.AcquireUpToBlocks(/*group_id=*/1, /*max_num=*/2);
 
-    ASSERT_EQ(partial.size(), 1u);
-    EXPECT_EQ(pool.BoundGroup(partial.front()->Location().lcm_block_id), 1u);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 2);
+    REQUIRE(partial.size() == 1u);
+    CHECK(pool.BoundGroup(partial.front()->Location().lcm_block_id) == 1u);
+    CHECK(pool.NumOccupiedSlots() == 2);
 }
 
-TEST(BlockPoolTest, ExactAcquireBlocksRemainsAllOrNothing) {
+TEST_CASE("BlockPoolTest.ExactAcquireBlocksRemainsAllOrNothing") {
     BlockPool pool(2, {2});
     std::vector<CacheBlockRef> first = pool.AcquireBlocks(/*group_id=*/0, /*num=*/3);
-    ASSERT_EQ(first.size(), 3u);
+    REQUIRE(first.size() == 3u);
 
-    EXPECT_TRUE(pool.AcquireBlocks(/*group_id=*/0, /*num=*/2).empty());
-    EXPECT_EQ(pool.NumOccupiedSlots(), 3);
+    CHECK(pool.AcquireBlocks(/*group_id=*/0, /*num=*/2).empty());
+    CHECK(pool.NumOccupiedSlots() == 3);
 }
 
 // A deliberately exhaustive oracle: rank every compatible free slot from
@@ -526,15 +530,15 @@ public:
     }
 
     void Check(const BlockPool& pool) const {
-        EXPECT_EQ(pool.NumEmptyLcmBlocks(), static_cast<std::int32_t>(empty_.size()));
+        CHECK(pool.NumEmptyLcmBlocks() == static_cast<std::int32_t>(empty_.size()));
         for (std::size_t p = 0; p < parents_.size(); ++p) {
             const Parent& parent = parents_[p];
             const auto id = static_cast<std::int32_t>(p + 1);
-            EXPECT_EQ(pool.BoundGroup(id), parent.group);
-            EXPECT_EQ(pool.OccupiedCount(id), std::ranges::count_if(parent.refs, [](int refs) { return refs > 0; }));
+            CHECK(pool.BoundGroup(id) == parent.group);
+            CHECK(pool.OccupiedCount(id) == (std::ranges::count_if(parent.refs, [](int refs) { return refs > 0; })));
             for (std::size_t slot = 0; slot < parent.refs.size(); ++slot) {
-                EXPECT_EQ(pool.IsOccupied(CacheBlockLocation{id, static_cast<std::int32_t>(slot)}),
-                          parent.refs[slot] > 0);
+                CHECK(pool.IsOccupied(CacheBlockLocation{id, static_cast<std::int32_t>(slot)}) ==
+                      (parent.refs[slot] > 0));
             }
         }
     }
@@ -565,7 +569,7 @@ int ExpectPlacementMatchesOracle(std::uint32_t seed, std::int32_t parents, const
     std::vector<std::optional<std::uint32_t>> bound(static_cast<std::size_t>(parents));
     int wide_rebinds = 0;
     for (int step = 0; step < steps; ++step) {
-        SCOPED_TRACE(step);
+        INFO(step);
         const auto operation = random() % 10;
         if (operation < 5 || held.empty()) {
             const auto group = random() % packing.size();
@@ -581,13 +585,13 @@ int ExpectPlacementMatchesOracle(std::uint32_t seed, std::int32_t parents, const
             const auto saved_loads = loads;
             const auto expected = oracle.Acquire(group, packing[group], count, loads, partial);
             auto actual = partial ? pool.AcquireUpToBlocks(group, count) : pool.AcquireBlocks(group, count, loads);
-            EXPECT_EQ(actual.size(), expected.size());
+            CHECK(actual.size() == expected.size());
             if (actual.size() != expected.size()) {
                 return wide_rebinds;
             }
-            EXPECT_EQ(loads, saved_loads);
+            CHECK(loads == saved_loads);
             for (std::size_t i = 0; i < actual.size(); ++i) {
-                EXPECT_EQ(actual[i]->Location(), expected[i]);
+                CHECK(actual[i]->Location() == expected[i]);
                 held.push_back(std::move(actual[i]));
             }
         } else if (operation == 9) {
@@ -625,13 +629,13 @@ int ExpectPlacementMatchesOracle(std::uint32_t seed, std::int32_t parents, const
         held.pop_back();
     }
     oracle.Check(pool);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), pool.NumLcmBlocks());
+    CHECK(pool.NumEmptyLcmBlocks() == pool.NumLcmBlocks());
     return wide_rebinds;
 }
 
-TEST(BlockPoolBucketTest, InterleavedLifetimesMatchExhaustivePlacementOracle) {
+TEST_CASE("BlockPoolBucketTest.InterleavedLifetimesMatchExhaustivePlacementOracle") {
     for (std::uint32_t seed : {0u, 17u, 2026u}) {
-        SCOPED_TRACE(seed);
+        INFO(seed);
         (void)ExpectPlacementMatchesOracle(seed, /*parents=*/24, /*packing=*/{8, 16, 1}, /*shards=*/{2, 8, 1},
                                            /*max_count=*/20, /*clear_every=*/0, /*steps=*/1200);
     }
@@ -639,21 +643,24 @@ TEST(BlockPoolBucketTest, InterleavedLifetimesMatchExhaustivePlacementOracle) {
 
 // Parents up to 64 slots keep their occupancy inline, wider ones in words of
 // their own; parents move between both kinds as groups rebind them.
-TEST(BlockPoolBucketTest, WideAndInlineOccupancyMatchExhaustivePlacementOracle) {
+TEST_CASE("BlockPoolBucketTest.WideAndInlineOccupancyMatchExhaustivePlacementOracle") {
     for (std::uint32_t seed : {0u, 17u, 2026u}) {
-        SCOPED_TRACE(seed);
+        INFO(seed);
         const int wide_rebinds =
             ExpectPlacementMatchesOracle(seed, /*parents=*/6, /*packing=*/{130, 64, 65, 1}, /*shards=*/{2, 4, 5, 1},
                                          /*max_count=*/90, /*clear_every=*/40, /*steps=*/1500);
-        EXPECT_GT(wide_rebinds, 0) << "the workload must rebind wide parents to other groups";
+        {
+            INFO("the workload must rebind wide parents to other groups");
+            CHECK(wide_rebinds > 0);
+        }
     }
 }
 
-TEST(BlockPoolOccupancyIndexTest, PlacementFillsTheDensestParentThenTheLowestId) {
+TEST_CASE("BlockPoolOccupancyIndexTest.PlacementFillsTheDensestParentThenTheLowestId") {
     constexpr std::int32_t kPacking = 4;
     BlockPool pool(3, {kPacking});
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/3 * kPacking);
-    ASSERT_EQ(blocks.size(), 12u);
+    REQUIRE(blocks.size() == 12u);
 
     // Parent 1 keeps one hole, parent 3 keeps two, parent 2 stays full.
     blocks[3].reset();
@@ -661,13 +668,13 @@ TEST(BlockPoolOccupancyIndexTest, PlacementFillsTheDensestParentThenTheLowestId)
     blocks[11].reset();
 
     std::vector<CacheBlockRef> refilled = pool.AcquireBlocks(/*group_id=*/0, /*num=*/3);
-    ASSERT_EQ(refilled.size(), 3u);
-    EXPECT_EQ(LocationsOf(refilled), (std::vector<CacheBlockLocation>{{.lcm_block_id = 1, .slot_index = 3},
-                                                                      {.lcm_block_id = 3, .slot_index = 2},
-                                                                      {.lcm_block_id = 3, .slot_index = 3}}));
+    REQUIRE(refilled.size() == 3u);
+    CHECK(LocationsOf(refilled) == (std::vector<CacheBlockLocation>{{.lcm_block_id = 1, .slot_index = 3},
+                                                                    {.lcm_block_id = 3, .slot_index = 2},
+                                                                    {.lcm_block_id = 3, .slot_index = 3}}));
 }
 
-TEST(BlockPoolOccupancyIndexTest, AgreesWithAFullScanUnderRandomChurn) {
+TEST_CASE("BlockPoolOccupancyIndexTest.AgreesWithAFullScanUnderRandomChurn") {
     constexpr std::int32_t kPoolSize = 40;
     constexpr std::array<std::int32_t, 3> kPackings{1, 3, 4};
     BlockPool pool(kPoolSize, {1, 3, 4});
@@ -690,7 +697,10 @@ TEST(BlockPoolOccupancyIndexTest, AgreesWithAFullScanUnderRandomChurn) {
             std::vector<CacheBlockRef> acquired = pool.AcquireUpToBlocks(group_id, demand);
             std::vector<CacheBlockLocation> actual = LocationsOf(acquired);
             actual.resize(std::min(actual.size(), in_bound_parents));
-            EXPECT_EQ(actual, expected) << "step " << step;
+            {
+                INFO("step " << step);
+                CHECK(actual == expected);
+            }
             for (CacheBlockRef& block : acquired) {
                 held.push_back(std::move(block));
             }
@@ -700,52 +710,59 @@ TEST(BlockPoolOccupancyIndexTest, AgreesWithAFullScanUnderRandomChurn) {
             held.pop_back();
         }
 
-        ASSERT_EQ(pool.NumOccupiedSlots(), OccupiedSlotsByScan(pool)) << "step " << step;
+        {
+            INFO("step " << step);
+            REQUIRE(pool.NumOccupiedSlots() == OccupiedSlotsByScan(pool));
+        }
         for (std::uint32_t id = 0; id < kPackings.size(); ++id) {
-            ASSERT_EQ(pool.NumFreeSlots(id), FreeSlotsInGroupByScan(pool, id, kPackings[id]))
-                << "step " << step << " group " << id;
-            ASSERT_EQ(pool.MinimumParentOccupancy(id), MinimumParentOccupancyByScan(pool, id, kPackings[id]))
-                << "step " << step << " group " << id;
+            {
+                INFO("step " << step << " group " << id);
+                REQUIRE(pool.NumFreeSlots(id) == FreeSlotsInGroupByScan(pool, id, kPackings[id]));
+            }
+            {
+                INFO("step " << step << " group " << id);
+                REQUIRE(pool.MinimumParentOccupancy(id) == MinimumParentOccupancyByScan(pool, id, kPackings[id]));
+            }
         }
     }
     held.clear();
-    EXPECT_EQ(pool.NumOccupiedSlots(), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), kPoolSize);
+    CHECK(pool.NumOccupiedSlots() == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == kPoolSize);
     for (std::uint32_t id = 0; id < kPackings.size(); ++id) {
-        EXPECT_EQ(pool.NumFreeSlots(id), 0);
-        EXPECT_EQ(pool.MinimumParentOccupancy(id), kPackings[id]);
+        CHECK(pool.NumFreeSlots(id) == 0);
+        CHECK(pool.MinimumParentOccupancy(id) == kPackings[id]);
     }
 }
 
-TEST(BlockPoolOccupancyIndexTest, MinimumOccupancyIncludesParentsWithHolesInOnlyOneBucket) {
+TEST_CASE("BlockPoolOccupancyIndexTest.MinimumOccupancyIncludesParentsWithHolesInOnlyOneBucket") {
     BlockPool pool(3, {4});
     pool.RegisterGroup(0, 4, 2);
     auto blocks = pool.AcquireBlocksInBuckets(0, std::array<std::int32_t, 6>{0, 0, 1, 1, 0, 0});
-    ASSERT_EQ(blocks.size(), 6u);
-    EXPECT_EQ(pool.MinimumParentOccupancy(0), 2);
+    REQUIRE(blocks.size() == 6u);
+    CHECK(pool.MinimumParentOccupancy(0) == 2);
     blocks[0].reset();
-    EXPECT_EQ(pool.MinimumParentOccupancy(0), 2);
+    CHECK(pool.MinimumParentOccupancy(0) == 2);
     blocks[4].reset();
-    EXPECT_EQ(pool.MinimumParentOccupancy(0), 1);
+    CHECK(pool.MinimumParentOccupancy(0) == 1);
     blocks[5].reset();
-    EXPECT_EQ(pool.MinimumParentOccupancy(0), 3);
+    CHECK(pool.MinimumParentOccupancy(0) == 3);
     blocks.clear();
-    EXPECT_EQ(pool.MinimumParentOccupancy(0), 4);
+    CHECK(pool.MinimumParentOccupancy(0) == 4);
 }
 
-TEST(BlockPoolOccupancyIndexTest, FreeSlotsAreScopedToTheOwningGroup) {
+TEST_CASE("BlockPoolOccupancyIndexTest.FreeSlotsAreScopedToTheOwningGroup") {
     BlockPool pool(4, {1, 4, 2});
     std::vector<CacheBlockRef> first = pool.AcquireBlocks(/*group_id=*/1, /*num=*/5);
-    ASSERT_EQ(first.size(), 5u);
+    REQUIRE(first.size() == 5u);
     CacheBlockRef second = pool.AcquireBlock(/*group_id=*/2);
-    ASSERT_TRUE(second);
+    REQUIRE(second);
 
     // Group 1 owns two parents holding five of eight slots; group 2 owns one
     // parent holding one of two. The remaining empty parent belongs to neither.
-    EXPECT_EQ(pool.NumFreeSlots(1), 3);
-    EXPECT_EQ(pool.NumFreeSlots(2), 1);
-    EXPECT_EQ(pool.NumFreeSlots(0), 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    CHECK(pool.NumFreeSlots(1) == 3);
+    CHECK(pool.NumFreeSlots(2) == 1);
+    CHECK(pool.NumFreeSlots(0) == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
 
     first.clear();
     second.reset();
@@ -756,90 +773,93 @@ TEST(BlockPoolOccupancyIndexTest, FreeSlotsAreScopedToTheOwningGroup) {
 // every block in the bucket (slot % shard_count) of the block it images.
 // ---------------------------------------------------------------------------
 
-TEST(BlockPlacementDemandTest, TotalBlocksIncludesBothBlocksOfEachPair) {
+TEST_CASE("BlockPlacementDemandTest.TotalBlocksIncludesBothBlocksOfEachPair") {
     BlockPlacementDemand block_demand{.blocks_by_bucket = {2, 3}, .any_bucket_blocks = 4, .same_bucket_pairs = 2};
-    EXPECT_EQ(block_demand.TotalBlocks(), 13);
+    CHECK(block_demand.TotalBlocks() == 13);
 
     block_demand.same_bucket_pairs = std::numeric_limits<std::int32_t>::max();
-    EXPECT_EQ(block_demand.TotalBlocks(), 9 + 2 * std::int64_t{std::numeric_limits<std::int32_t>::max()});
+    CHECK(block_demand.TotalBlocks() == 9 + 2 * std::int64_t{std::numeric_limits<std::int32_t>::max()});
 }
 
-TEST(BlockPoolBucketAcquireTest, ParentsNeededSharesOpenedParentsAcrossBuckets) {
+TEST_CASE("BlockPoolBucketAcquireTest.ParentsNeededSharesOpenedParentsAcrossBuckets") {
     // packing 4, two buckets: an opened parent gives each bucket two slots.
     const std::array<std::int64_t, 2> no_holes{0, 0};
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{3, 3}, no_holes, /*any_bucket_blocks=*/0,
-                                      /*packing=*/4),
-              2)
-        << "both buckets are served by the same two parents";
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{5, 0}, no_holes, 0, 4), 3)
-        << "one bucket alone forces ceil(5 / 2) parents";
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, std::array<std::int64_t, 2>{0, 1}, 0, 4), 1)
-        << "a hole in one bucket does not serve the other";
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, std::array<std::int64_t, 2>{1, 1}, 0, 4), 0);
+    {
+        INFO("both buckets are served by the same two parents");
+        CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{3, 3}, no_holes, /*any_bucket_blocks=*/0,
+                                      /*packing=*/4) == 2);
+    }
+    {
+        INFO("one bucket alone forces ceil(5 / 2) parents");
+        CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{5, 0}, no_holes, 0, 4) == 3);
+    }
+    {
+        INFO("a hole in one bucket does not serve the other");
+        CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, std::array<std::int64_t, 2>{0, 1}, 0, 4) == 1);
+    }
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, std::array<std::int64_t, 2>{1, 1}, 0, 4) == 0);
     // Dense blocks take the holes the bucket demands leave: four slots per
     // parent minus the two bucket blocks leaves two, so three dense blocks
     // need a second parent.
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, no_holes, /*any_bucket_blocks=*/2, 4), 1);
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, no_holes, /*any_bucket_blocks=*/3, 4), 2);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, no_holes, /*any_bucket_blocks=*/2, 4) == 1);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, no_holes, /*any_bucket_blocks=*/3, 4) == 2);
     // One bucket is ordinary placement: holes plus parents times packing.
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 1>{0}, std::array<std::int64_t, 1>{1}, 5, 2), 2);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 1>{0}, std::array<std::int64_t, 1>{1}, 5, 2) == 2);
     // One slot per parent: every block the holes miss opens a parent.
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 1>{5}, std::array<std::int64_t, 1>{2}, 0, 1), 3);
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 1>{5}, std::array<std::int64_t, 1>{2}, 4, 1), 7);
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 1>{1}, std::array<std::int64_t, 1>{3}, 2, 1), 0);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 1>{5}, std::array<std::int64_t, 1>{2}, 0, 1) == 3);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 1>{5}, std::array<std::int64_t, 1>{2}, 4, 1) == 7);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 1>{1}, std::array<std::int64_t, 1>{3}, 2, 1) == 0);
     // One slot per bucket (packing 2, two buckets): the shortest bucket opens
     // a parent per block, while the total still counts two slots a parent.
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{3, 1}, std::array<std::int64_t, 2>{0, 1}, 0, 2), 3);
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, std::array<std::int64_t, 2>{0, 1}, 5, 2), 3);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{3, 1}, std::array<std::int64_t, 2>{0, 1}, 0, 2) == 3);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{1, 1}, std::array<std::int64_t, 2>{0, 1}, 5, 2) == 3);
 }
 
 // A pair of blocks that must share a bucket, either bucket: each pair takes
 // the bucket with the most holes its demand leaves, and that choice needs no
 // more parents than any other.
-TEST(BlockPoolBucketAcquireTest, APairTakesTheBucketWithTheMostHolesLeft) {
+TEST_CASE("BlockPoolBucketAcquireTest.APairTakesTheBucketWithTheMostHolesLeft") {
     using Buckets = std::vector<std::int32_t>;
-    EXPECT_EQ(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {2, 0}, .same_bucket_pairs = 1},
-                                std::array<std::int64_t, 2>{3, 2}),
-              Buckets{1})
-        << "bucket 0 has more holes but fewer left after its demand";
-    EXPECT_EQ(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .same_bucket_pairs = 2},
-                                std::array<std::int64_t, 2>{2, 2}),
-              (Buckets{0, 1}))
-        << "the lower bucket on a tie, then the one the first pair left emptier";
-    EXPECT_EQ(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .same_bucket_pairs = 2},
-                                std::array<std::int64_t, 2>{5, 0}),
-              (Buckets{0, 0}));
-    EXPECT_EQ(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {3}, .same_bucket_pairs = 2},
-                                std::array<std::int64_t, 1>{0}),
-              (Buckets{0, 0}))
-        << "one bucket takes every pair";
+    {
+        INFO("bucket 0 has more holes but fewer left after its demand");
+        CHECK(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {2, 0}, .same_bucket_pairs = 1},
+                                std::array<std::int64_t, 2>{3, 2}) == Buckets{1});
+    }
+    {
+        INFO("the lower bucket on a tie, then the one the first pair left emptier");
+        CHECK(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .same_bucket_pairs = 2},
+                                std::array<std::int64_t, 2>{2, 2}) == (Buckets{0, 1}));
+    }
+    CHECK(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .same_bucket_pairs = 2},
+                            std::array<std::int64_t, 2>{5, 0}) == (Buckets{0, 0}));
+    {
+        INFO("one bucket takes every pair");
+        CHECK(AssignPairBuckets(BlockPlacementDemand{.blocks_by_bucket = {3}, .same_bucket_pairs = 2},
+                                std::array<std::int64_t, 1>{0}) == (Buckets{0, 0}));
+    }
 
     // packing 4, two buckets. The pair fits bucket 1's two holes; bucket 0
     // would open a parent for it.
     std::array<std::int64_t, 2> scratch{};
-    EXPECT_EQ(ParentsNeededForBucketsAndPairs(
-                  BlockPlacementDemand{.blocks_by_bucket = {2, 0}, .any_bucket_blocks = 0, .same_bucket_pairs = 1},
-                  std::array<std::int64_t, 2>{3, 2}, /*packing=*/4, scratch),
-              0);
-    EXPECT_EQ(ParentsNeededForBuckets(std::array<std::int64_t, 2>{4, 0}, std::array<std::int64_t, 2>{3, 2}, 0, 4), 1);
+    CHECK(ParentsNeededForBucketsAndPairs(
+              BlockPlacementDemand{.blocks_by_bucket = {2, 0}, .any_bucket_blocks = 0, .same_bucket_pairs = 1},
+              std::array<std::int64_t, 2>{3, 2}, /*packing=*/4, scratch) == 0);
+    CHECK(ParentsNeededForBuckets(std::array<std::int64_t, 2>{4, 0}, std::array<std::int64_t, 2>{3, 2}, 0, 4) == 1);
     // A pair needs two slots of one bucket: with one slot per bucket in a
     // parent (packing 2), two parents.
-    EXPECT_EQ(ParentsNeededForBucketsAndPairs(
-                  BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .any_bucket_blocks = 0, .same_bucket_pairs = 1},
-                  std::array<std::int64_t, 2>{0, 0}, /*packing=*/2, scratch),
-              2);
+    CHECK(ParentsNeededForBucketsAndPairs(
+              BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .any_bucket_blocks = 0, .same_bucket_pairs = 1},
+              std::array<std::int64_t, 2>{0, 0}, /*packing=*/2, scratch) == 2);
     // Dense blocks take the holes the pairs leave.
-    EXPECT_EQ(ParentsNeededForBucketsAndPairs(
-                  BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .any_bucket_blocks = 2, .same_bucket_pairs = 1},
-                  std::array<std::int64_t, 2>{0, 0}, /*packing=*/4, scratch),
-              1);
-    EXPECT_EQ(ParentsNeededForBucketsAndPairs(
-                  BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .any_bucket_blocks = 3, .same_bucket_pairs = 1},
-                  std::array<std::int64_t, 2>{0, 0}, /*packing=*/4, scratch),
-              2);
+    CHECK(ParentsNeededForBucketsAndPairs(
+              BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .any_bucket_blocks = 2, .same_bucket_pairs = 1},
+              std::array<std::int64_t, 2>{0, 0}, /*packing=*/4, scratch) == 1);
+    CHECK(ParentsNeededForBucketsAndPairs(
+              BlockPlacementDemand{.blocks_by_bucket = {0, 0}, .any_bucket_blocks = 3, .same_bucket_pairs = 1},
+              std::array<std::int64_t, 2>{0, 0}, /*packing=*/4, scratch) == 2);
 }
 
-TEST(BlockPoolBucketAcquireTest, PlacementIsDeterministicAndOpensOneParentForBothBuckets) {
+TEST_CASE("BlockPoolBucketAcquireTest.PlacementIsDeterministicAndOpensOneParentForBothBuckets") {
     BlockPool pool(2, {4});
     pool.RegisterGroup(/*group_id=*/0, /*packing=*/4, /*shard_count=*/2);
 
@@ -847,75 +867,83 @@ TEST(BlockPoolBucketAcquireTest, PlacementIsDeterministicAndOpensOneParentForBot
     // 3 serves the second bucket-1 block and slot 0 the bucket-0 block.
     const std::array<std::int32_t, 3> buckets{1, 1, 0};
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocksInBuckets(0, buckets);
-    ASSERT_EQ(blocks.size(), 3u);
-    EXPECT_EQ(LocationsOf(blocks), (std::vector<CacheBlockLocation>{{1, 1}, {1, 3}, {1, 0}}));
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[0], 1) << "slot 2 is the one hole left, in bucket 0";
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[1], 0);
+    REQUIRE(blocks.size() == 3u);
+    CHECK(LocationsOf(blocks) == (std::vector<CacheBlockLocation>{{1, 1}, {1, 3}, {1, 0}}));
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    {
+        INFO("slot 2 is the one hole left, in bucket 0");
+        CHECK(pool.FreeSlotsByBucket(0)[0] == 1);
+    }
+    CHECK(pool.FreeSlotsByBucket(0)[1] == 0);
 
     // The hole is used before a second parent opens; bucket 1 then opens the
     // next FIFO parent at its own slot.
     const std::array<std::int32_t, 2> more{0, 1};
     std::vector<CacheBlockRef> second = pool.AcquireBlocksInBuckets(0, more);
-    ASSERT_EQ(second.size(), 2u);
-    EXPECT_EQ(LocationsOf(second), (std::vector<CacheBlockLocation>{{1, 2}, {2, 1}}));
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 0);
+    REQUIRE(second.size() == 2u);
+    CHECK(LocationsOf(second) == (std::vector<CacheBlockLocation>{{1, 2}, {2, 1}}));
+    CHECK(pool.NumEmptyLcmBlocks() == 0);
 }
 
-TEST(BlockPoolBucketAcquireTest, FailedAcquisitionLeavesIndicesUntouched) {
+TEST_CASE("BlockPoolBucketAcquireTest.FailedAcquisitionLeavesIndicesUntouched") {
     BlockPool pool(2, {4});
     pool.RegisterGroup(/*group_id=*/0, /*packing=*/4, /*shard_count=*/2);
     CacheBlockRef seed = pool.AcquireBlock(0);  // opens parent 1 at slot 0
-    ASSERT_TRUE(seed);
-    ASSERT_EQ(pool.FreeSlotsByBucket(0)[0], 1);
-    ASSERT_EQ(pool.FreeSlotsByBucket(0)[1], 2);
+    REQUIRE(seed);
+    REQUIRE(pool.FreeSlotsByBucket(0)[0] == 1);
+    REQUIRE(pool.FreeSlotsByBucket(0)[1] == 2);
 
     // Bucket 0 needs four with one hole and two slots per opened parent:
     // two parents, but only one is empty.
     const std::array<std::int32_t, 4> too_many{0, 0, 0, 0};
-    EXPECT_TRUE(pool.AcquireBlocksInBuckets(0, too_many).empty());
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
-    EXPECT_EQ(pool.NumOccupiedSlots(), 1);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[0], 1);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[1], 2);
+    CHECK(pool.AcquireBlocksInBuckets(0, too_many).empty());
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
+    CHECK(pool.NumOccupiedSlots() == 1);
+    CHECK(pool.FreeSlotsByBucket(0)[0] == 1);
+    CHECK(pool.FreeSlotsByBucket(0)[1] == 2);
 
     // The same pool still serves a demand that fits, in the untouched order:
     // bucket 1's two holes in parent 1 first, then parent 2 at slot 1.
     const std::array<std::int32_t, 3> fits{1, 1, 1};
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocksInBuckets(0, fits);
-    ASSERT_EQ(blocks.size(), 3u);
-    EXPECT_EQ(LocationsOf(blocks), (std::vector<CacheBlockLocation>{{1, 1}, {1, 3}, {2, 1}}));
+    REQUIRE(blocks.size() == 3u);
+    CHECK(LocationsOf(blocks) == (std::vector<CacheBlockLocation>{{1, 1}, {1, 3}, {2, 1}}));
 }
 
-TEST(BlockPoolBucketAcquireTest, ReleaseRestoresPerBucketHolesAndUnbindsWholeParents) {
+TEST_CASE("BlockPoolBucketAcquireTest.ReleaseRestoresPerBucketHolesAndUnbindsWholeParents") {
     BlockPool pool(1, {4});
     pool.RegisterGroup(/*group_id=*/0, /*packing=*/4, /*shard_count=*/2);
     const std::array<std::int32_t, 4> all{0, 1, 0, 1};
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocksInBuckets(0, all);
-    ASSERT_EQ(blocks.size(), 4u);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[0], 0);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[1], 0);
+    REQUIRE(blocks.size() == 4u);
+    CHECK(pool.FreeSlotsByBucket(0)[0] == 0);
+    CHECK(pool.FreeSlotsByBucket(0)[1] == 0);
 
     blocks[1].reset();  // slot 1, bucket 1
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[0], 0);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[1], 1);
-    EXPECT_EQ(pool.NumFreeSlots(0), 1) << "the group total is the sum over buckets";
+    CHECK(pool.FreeSlotsByBucket(0)[0] == 0);
+    CHECK(pool.FreeSlotsByBucket(0)[1] == 1);
+    {
+        INFO("the group total is the sum over buckets");
+        CHECK(pool.NumFreeSlots(0) == 1);
+    }
 
     blocks.clear();  // the parent unbinds: its slots belong to the FIFO, not the group
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[0], 0);
-    EXPECT_EQ(pool.FreeSlotsByBucket(0)[1], 0);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), 1);
+    CHECK(pool.FreeSlotsByBucket(0)[0] == 0);
+    CHECK(pool.FreeSlotsByBucket(0)[1] == 0);
+    CHECK(pool.NumEmptyLcmBlocks() == 1);
 }
 
-TEST(BlockPoolBucketAcquireTest, OneBucketIsOrdinaryPlacement) {
+TEST_CASE("BlockPoolBucketAcquireTest.OneBucketIsOrdinaryPlacement") {
     BlockPool pool(2, {2});
     CacheBlockRef seed = pool.AcquireBlock(0);  // parent 1, slot 0; slot 1 is a hole
-    ASSERT_TRUE(seed);
+    REQUIRE(seed);
     const std::array<std::int32_t, 2> zeros{0, 0};
     std::vector<CacheBlockRef> blocks = pool.AcquireBlocksInBuckets(0, zeros);
-    ASSERT_EQ(blocks.size(), 2u);
-    EXPECT_EQ(LocationsOf(blocks), (std::vector<CacheBlockLocation>{{1, 1}, {2, 0}}))
-        << "the hole in the bound parent first, then the next FIFO parent";
+    REQUIRE(blocks.size() == 2u);
+    {
+        INFO("the hole in the bound parent first, then the next FIFO parent");
+        CHECK(LocationsOf(blocks) == (std::vector<CacheBlockLocation>{{1, 1}, {2, 0}}));
+    }
 }
 
 }  // namespace

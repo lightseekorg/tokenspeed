@@ -417,7 +417,11 @@ order on every rank, so overlapping groups retain symmetric heap offsets.
 With `--allreduce-quantization`, the quantized fused all-reduce of the
 attention TP group reserves its Iris heap bytes at the start of this phase,
 before any preparation creates the heap, and allocates its mailboxes after
-the ordinary reductions, sized by the largest forward.
+the ordinary reductions, sized by the largest forward. The groups a model
+declares for the Lamport two-shot all-reduce (`lamport_two_shot_capacities`,
+sized by the largest decode forward) follow the same pattern: their heap is
+reserved at the start of the phase and the two-shot is prepared right after
+the ordinary reductions, before graph capture.
 Pipeline, weight-sharing and named groups keep their separate communication
 lifecycles.
 
@@ -738,19 +742,27 @@ send-slot lifetime.
 
 The encoder advertises the minimum input limits across TP ranks at
 registration. A frontend using [input reservations](../serving/disaggregation.md#reserve-encoder-inputs-at-the-frontend)
-attaches a ticket to each item. Once the forward thread releases its
-input lease, the next TP exchange carries the ticket. The intake rank
-acknowledges the item when every rank has released it. A withdrawal
+attaches a ticket to each item. For shared inputs the reservation owns
+each segment until its descriptor is dispatched. Cancellation removes
+unsent segments locally. The encoder unlinks dispatched segments on
+refusal or after all TP ranks map them. At shutdown the intake rank also
+discards unadmitted segments from the final round and its socket queue.
+It preserves pixels that a forward thread still needs to open.
+
+Mappings outlive the name. The input stays charged until the forward
+thread releases its lease. The next TP exchange carries the ticket.
+The intake rank acknowledges the item when every rank has released it. A withdrawal
 can remove a queued item. Work already dispatched retires normally.
 Ordinary encode requests carry no ticket and produce no receipt.
 
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
 items with registered destinations. A hit may reside on different tiers
-on different ranks. One local miss makes every rank charge the item
-against the tower budget. Only items with leased send slots acquire
-cached tensors. Queued items keep their pixels and are checked again
-because residency can change between batches. The forward thread
+on different ranks. If local reuse fails, all ranks try shared storage
+when configured, then charge unresolved items against the tower budget.
+Only items with leased send slots acquire cached tensors. Queued items
+keep their pixels and are checked again because residency can change
+between batches. The forward thread
 copies hits into their send slots before pinning pixels for misses.
 For batches with shared-memory misses, TP ranks check over the CPU group
 that every rank pinned its inputs before entering the tower collectives.
@@ -764,11 +776,37 @@ send-slot event, the forward thread copies cached slices that would otherwise
 keep a larger tower batch alive. Each entry retains only its own bytes.
 A cache plan loads Host hits, retains the requested tensors, then demotes
 device victims.
-All Host reads and writes run in plan order on one copy stream, so a page
+With local caching, all Host accesses run on one copy stream, so a page
 can be reassigned after its last read is queued. The forward stream waits
 on the copy stream before consuming a restored tensor. The send-slot event
 fences a tower output before Rust schedules its first store. No cache copy
 requires a host wait.
+
+For shared embeddings, TP0 queries each distinct object once per round
+of ready misses. Requests for the same object share the result and can
+cancel independently. Every rank reads complete objects into its own L2 pages.
+Concurrent requests for the same key can share an in-flight read. After
+a successful vote every rank uses the shared result, replacing any older
+local copy. The readiness exchange includes the leader clock and each rank's
+result. Storage completions cannot wake the frontend channel. After
+submitting a query or read, TP0 polls immediately. It skips frontend
+waits during the final millisecond of the earliest pending lookup,
+including while another rank finishes a read.
+A failed page or deadline sends all ranks to the tower. If the
+executor rejects a submitted operation, the loop reports the protocol
+error and stops. Reads reserve pages after batch selection to preserve
+the voted local hits.
+Only TP0 mirrors a tower fill to L2 and submits a PUT after its copy event.
+Both directions use the byte count derived from the rows, output widths
+and dtype. The last Host page stays fully reserved, but only its valid
+prefix goes to storage. Unused bytes need no clearing. A GET must return
+the exact expected size of every page.
+Each GET counts once against the L3 page budget until the last reader
+and Host-to-device copy release its pages. Cancelled reads keep their
+pages until I/O retires. Unretired I/O quarantines the affected pages
+and retains the registered arena until process exit. The affected rank
+votes against new shared lookups before TP0 queries the store. Local hits
+still take precedence.
 
 The symmetric rule holds on the data plane: **the forward thread never
 synchronizes with the device on the per-round path.** Every host
@@ -876,6 +914,10 @@ those collections, and any automatic one during a decode capture, walk only
 what the captures created; an enforce-eager boot runs none of this.
 `--enable-cudagraph-gc` keeps the heap unfrozen.
 
+Forward reload unfreezes the heap before releasing old graphs. The final
+capture can keep the heap frozen through the transition back to serving.
+A veto on any rank unfreezes it before rollback releases the failed capture.
+
 ### Issuing-thread profiling
 
 Profiling must include the forward thread that issues device work. Batch and
@@ -981,11 +1023,14 @@ Consequences:
 
 ## Principle 3: scheduler feedback is explicit and centralized
 
-The scheduler advances at four explicit points in `EventLoop` — never hidden
+The scheduler advances at explicit points in `EventLoop` — never hidden
 inside a subsystem. Helpers RETURN their events, or push them into the round's
 `events` list. Reading `EventLoop` must reveal every point where the
 scheduler's state advances, and why:
 
+* **Peer feedback** — the foreground applies agreed peer events at the head
+  of a round and publishes deferred reader feedback after a matching wait
+  window, including at the attention-DP gate before the next plan.
 * **Head of the round** — completed Host cache ops (`CacheOps::acknowledged`:
   `WriteBackDone`, `LoadBackDone`, `SnapshotDone`, `RestoreDone`, each
   replica-intersected), together with the L3 agreement's storage facts
@@ -1436,6 +1481,12 @@ replays without zeroing. The executor registers the region before warmup and
 capture; it keeps both their addresses and their zeros across a release.
 Kernel packages' own per-stream caches (the AMD split-K partials and gfx950
 DSA top-k workspaces) join it through `add_state_region_setter`.
+
+The executor allocates persistent M-RoPE decode deltas in `executor_inputs`.
+The registered workspace region owns cached attention buffers, KV counters,
+GDN decode indices and cuBLASLt FP4 buffers, including those created after
+warmup. Both regions preserve addresses and contents across weights release
+and resume.
 
 The default generator's graph seed and offset join the CPU-backed region when
 registered, before CUDA capture begins. They keep their addresses and values
@@ -2251,7 +2302,8 @@ For orientation, one `EventLoop::round`:
    `dispatch_prefetch` (advancing L3/Disk/Peer Host-tier prefetching through
    the same single policy without planning a forward or device cache ops) and
    poll transfers, yielding briefly in `wait_for_head_forward` (opening a peer
-   progress window) when the round produced no other
+   progress window while per-page `state_commit_fence` withholds uncopied pages)
+   when the round produced no other
    work. Otherwise plan
    (`next_execution_plan`), count its cache ops, finish the
    requests the plan aborted (`plan.aborts`: a capacity retraction whose
@@ -2651,6 +2703,26 @@ the preceding round's releases, even when its inputs arrived earlier.
 Device pins, cache clear and drain wait until every member has completed
 the latest issued fence.
 
+### Peer progress during attention-DP control agreement
+
+A versioned peer can borrow the scheduler during the round-head control
+all-reduce at a distinct wait site. This lets a rank waiting on slower DP
+workers answer peer requests. The extra window is closed during pending
+page copies, cache clear, locally requested weight operations and memory
+transitions. The foreground reacquires the scheduler and closes the window
+before interpreting the collective result. Device fences and lease checks
+remain in force.
+
+An independent asynchronous Host reader can apply a batch of confirmed,
+successful landings after control agreement and before planning. It stamps
+the ready holds with a non-expiring clock update at publication, at least as
+recent as the worker results. Only the ordinary peer round runs lease and
+wait expiration. A timing notification for a sibling Host reservation can
+accompany successful completions. The gate reports it after publication.
+A batch with other decisions or failures stays intact ahead of newer feedback
+for that round. Multi-member readers still deliver feedback together there.
+Earlier visibility leaves the existing prefill admission policy unchanged.
+
 ### Sharded peer lookups during a forward
 
 A registered TP8/KVP8 replica has a private CPU mesh for peer progress. While the
@@ -2665,11 +2737,21 @@ forwards request attribution even when it has no scheduler events or landings.
 Device submission still requires the local plan fence.
 The reader publishes a landing only after member retirement and holder closure.
 
+Device copies that are still awaiting confirmation remain withheld by the
+per-page `state_commit_fence`. The members can keep the ordinary full progress
+window open while the control thread waits. The fence keeps uncopied pages out
+of PIN and export until each copy is acknowledged, so normal lookup, pin, vote
+and retirement work can continue in the same full protocol window.
+
 Rank zero timestamps lookup dispatch and receipt on its monotonic clock. The
 receipt must precede the deadline, even if admission happens several rounds
 later. The protocol delivers an explicit miss for unanswered and suppressed
 lookups. This keeps the scheduler from expiring a request while a timely reply
 awaits replica agreement.
+
+After forwarding any scheduler feedback, a leader with a local vote wakes
+itself for the next progress pass. This skips one polling delay. Members
+still need to agree on a window before the vote can be processed.
 
 For a timely offer that extends the local prefix, the reader reports the lease,
 token boundary and encoded offer to the scheduler. The offer records each

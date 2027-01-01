@@ -122,6 +122,7 @@ from tokenspeed.runtime.engine.rank_setup import (
     request_length_limits,
     resolve_chunked_prefill_size,
     scheduler_config_from_args,
+    uses_draft_position_hash,
 )
 from tokenspeed.runtime.engine.result_buffers import (
     completed_result,
@@ -167,6 +168,7 @@ from tokenspeed.runtime.grammar.reasoning_structural_tag import (
     ReasoningGrammar,
     reasoning_grammar,
 )
+from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
 from tokenspeed.runtime.metrics.config import metrics_enabled, raw_metrics_enabled
 from tokenspeed.runtime.metrics.events import MetricEvent, MetricEventSink
 from tokenspeed.runtime.metrics.multiprocess import mark_process_dead
@@ -199,6 +201,7 @@ from tokenspeed.runtime.utils import (
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import (
     get_tokenizer_dir,
+    resolve_architecture,
 )
 from tokenspeed.runtime.utils.host_sync import allow_host_sync
 from tokenspeed.runtime.utils.jit_compile_check import (
@@ -1081,7 +1084,13 @@ class HostDataPlane:
         dp: tuple[list[int], list[int], list[int], list[int], bool] | None,
         ngram: tuple[list[list[int]], list[int]] | None,
         grammar_advance: list[bool] | None,
-        logprobs: tuple[tuple[list[int], list[int], list[int], int] | None, int] | None,
+        logprobs: (
+            tuple[
+                tuple[list[int], list[int], list[int], int, list[int], bytes] | None,
+                int,
+            ]
+            | None
+        ),
         history: tuple[list[int], list[int], list[list[int]]] | None,
         retirement_id: int | None = None,
     ) -> _Dispatched | None:
@@ -1098,7 +1107,8 @@ class HostDataPlane:
                 row's sampled token advances its matcher; None without one.
             logprobs: With a batch, the logprobs it computes beyond the
                 sampled tokens': the prompt rows (``InputLogprobPlan``'s
-                row starts, counts, positions and top-k), None when no row
+                row starts, counts, positions, top-k, per-row token id counts
+                and the token ids as int32 bytes), None when no row
                 needs one, and the prefill rows' sampled-token top-k.
             history: For a model that reads request token history, the
                 committed prefixes the batch seeds (``RequestHistorySeeds``'
@@ -1171,6 +1181,8 @@ class HostDataPlane:
                         counts=tuple(input_rows[1]),
                         position_starts=tuple(input_rows[2]),
                         top_k=input_rows[3],
+                        token_id_counts=tuple(input_rows[4]),
+                        token_ids=input_rows[5],
                     )
                     if input_rows is not None
                     else None
@@ -1679,6 +1691,7 @@ def _peer_sharing_settings(
         incarnation=incarnation[0],
         deployment_id=deployment_id,
         weight_version=str(server_args.weight_version),
+        preconnect=server_args.peer_prefix_preconnect,
         answer_timeout_s=server_args.peer_prefix_answer_timeout_ms / 1000,
         quarantine_s=QUARANTINE_S,
         push_timeout_s=PUSH_TIMEOUT_S,
@@ -2003,6 +2016,17 @@ class HostBootstrap:
                 context_len=model_config.context_len,
                 max_single_request_tokens=self._max_single_request_tokens,
                 decode_input_tokens=decode_input_tokens,
+                use_draft_position_hash=uses_draft_position_hash(
+                    speculative_algorithm=spec_algorithm,
+                    sampling_backend=server_args.sampling_backend,
+                    enable_adaptive_verify=server_args.enable_adaptive_verify,
+                    enable_dsv41_adaptive_dspark=server_args.enable_dsv41_adaptive_dspark,
+                    draft_architecture=(
+                        resolve_architecture(draft_model_config.hf_config)
+                        if draft_model_config is not None
+                        else None
+                    ),
+                ),
                 max_kv_page_num=scheduler_config.max_kv_page_num,
                 prefix_granularity=geometry.prefix_granularity,
             )
@@ -2369,6 +2393,19 @@ class HostBootstrap:
         mark_jit_compile_serving()
         freeze_startup_heap()
         self._start_memory_metrics()
+        # One representative per attention DP rank, after all startup requests.
+        if (
+            self.config.engine_metrics
+            and self.config.metrics_prometheus_dir is not None
+            and self._server_args.mapping.pp_rank == 0
+        ):
+            self._device.attach_decode_graph_metrics(
+                DecodeGraphMetrics(
+                    model_name=self.config.metrics_model_name,
+                    app_key=self.config.metrics_app_key,
+                    dp_rank=self.config.dp_rank,
+                )
+            )
 
     def close(self) -> None:
         """Release the device side's caches, once the forward thread and the

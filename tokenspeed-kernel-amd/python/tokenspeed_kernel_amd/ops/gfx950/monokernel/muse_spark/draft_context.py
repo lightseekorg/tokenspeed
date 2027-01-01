@@ -68,6 +68,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     DRAFT_BLOCK,
     DRAFT_HEAD_DIM,
+    GRID,
     HIDDEN,
     OWNED,
     WORLD,
@@ -111,7 +112,6 @@ def regions() -> tuple[tuple[str, int], ...]:
     )
 
 
-GRID = 256
 # kv's tasks end on the last CTA.
 BASES = {"fc": 0, "fsum": 0, "kv": GRID - int(KV_TASKS), "kvout": 0}
 

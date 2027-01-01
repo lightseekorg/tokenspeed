@@ -152,11 +152,19 @@ class SharedBufferSampler:
 def test_sampling_preserves_request_parameters_and_shared_outputs(
     p, e, d, width, with_mask
 ):
+    from tokenspeed.runtime.layers.logits_processor_output import DeferredLogitsOutput
+
     sample = load_symbol(
         RUNTIME + "execution/model_executor.py",
         "_sample_and_verify",
         owner="ModelExecutor",
         LogitsProcessorOutput=Output,
+        _materialize_deferred_logits=load_symbol(
+            RUNTIME + "execution/model_executor.py",
+            "_materialize_deferred_logits",
+            DeferredLogitsOutput=DeferredLogitsOutput,
+            NanGuard=NanGuard,
+        ),
         _sampling_info_for_requests=load_symbol(
             RUNTIME + "execution/model_executor.py",
             "_sampling_info_for_requests",
@@ -364,6 +372,7 @@ def test_selected_logits_do_not_gather_original_input_indices():
         _resolve_logits_layout_plan=lambda *args: None,
         _get_logits=lambda h, *args, **kwargs: h,
         do_argmax=False,
+        decode_argmax=None,
     )
     output = LogitsProcessor.forward(
         processor, torch.arange(257), hidden, None, metadata
@@ -924,9 +933,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         ),
         runtime_states=None,
         attn_backend=SimpleNamespace(
+            arm_async_decode_prep=lambda: None,
+            wait_pending_decode_prep=lambda: None,
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
-            )
+            ),
         ),
         max_tokens_per_req=width,
         drafter=None,

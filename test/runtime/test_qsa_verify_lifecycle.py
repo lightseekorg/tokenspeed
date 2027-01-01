@@ -117,19 +117,31 @@ def _runner(
         attention_backend=(
             HybridLinearAttnBackend(
                 full_backend,
-                SimpleNamespace(commit_state_after_acceptance=commit_recurrent),
+                SimpleNamespace(
+                    commit_state_after_acceptance=commit_recurrent,
+                    arm_async_decode_prep=lambda: None,
+                    wait_pending_decode_prep=lambda: None,
+                ),
                 [1, 3],
             )
             if "recurrent" in consumers
             else full_backend
         ),
         ple_backend=(
-            SimpleNamespace(commit_verified_state=commit_ple)
+            SimpleNamespace(
+                commit_verified_state=commit_ple,
+                arm_async_decode_prep=lambda: None,
+                wait_pending_decode_prep=lambda: None,
+            )
             if "ple" in consumers
             else None
         ),
         indexer_backend=(
-            SimpleNamespace(commit_after_mtp_verify=commit_qsa)
+            SimpleNamespace(
+                commit_after_mtp_verify=commit_qsa,
+                arm_async_decode_prep=lambda: None,
+                wait_pending_decode_prep=lambda: None,
+            )
             if "qsa" in consumers
             else None
         ),
@@ -430,6 +442,56 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
 
 
 @pytest.mark.parametrize(
+    "tree,use_graph,bs,padded_bs,rows,declared",
+    [
+        (True, True, 2, 4, 16, [None]),
+        (True, True, 2, 4, 8, [2]),
+        (True, True, 2, 4, 4, [1]),
+        (True, True, 1, 1, 2, [None]),
+        (True, True, 1, 1, 1, [1]),
+        (False, True, 2, 4, 8, []),
+        (True, False, 2, 4, 8, []),
+    ],
+)
+def test_a_tree_verify_replay_declares_its_rows_per_request(
+    tree, use_graph, bs, padded_bs, rows, declared
+):
+    """A replay runs none of the attention backend's Python, so the runner
+    declares a tree verify graph's rows per request
+    (``tree_verify_query_width`` of the padded batch; ``None``: the window,
+    where one request's narrower rows sit). A chain or an eager forward
+    (which the backend checks itself) declares none.
+    test_gdn_narrow_verify replays such graphs and commits their state."""
+    runner, _, _ = _runner(
+        use_graph=use_graph, has_drafter=True, consumers=(), fail_forward=False
+    )
+    widths = []
+
+    class Backend:
+        def set_verify_query_width(self, width):
+            widths.append(width)
+
+        def wait_pending_decode_prep(self):
+            pass
+
+        def commit_state_after_acceptance(
+            self, accepted, *, num_extends, accepted_path
+        ):
+            pass
+
+    runner.attn_backend = Backend()
+    runner.config.spec_draft_tree = tree
+    runner.sampling_backend = SimpleNamespace(accepted_path=lambda bs, n: None)
+    runner._padded_bs = lambda bs, ctx: padded_bs
+    runner.drafter.prepare_decode_graph_token_layout = lambda ctx, **kw: rows
+    runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, padded_bs)] = runner.graphs[
+        (CUDA_GRAPH_VARIANT_DEFAULT, 4)
+    ]
+    _run(runner, ForwardMode.DECODE, bs=bs)
+    assert widths == declared
+
+
+@pytest.mark.parametrize(
     "attn_tp_size,moe_ep_size,whole_batches",
     [
         # DeepSeek V4.1 admits MegaMoE with attention TP == MoE TP x EP (the
@@ -601,7 +663,7 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
             return binding
 
     def forward(*, bs, ctx, sampling_info):
-        # The warmups and capture reuse the same context. Snapshot each value.
+        # The warmup and capture reuse the same context. Snapshot each value.
         forwards.append((forward_step.get_is_capture_mode(), ctx.graph_state_commit))
         return ()
 
@@ -639,8 +701,8 @@ def test_only_the_recorded_independent_chain_owns_the_state_commit(monkeypatch, 
     recorded = runner._capture_one(plan, observer=nullcontext())
 
     expected = binding if mode == "chain" else None
-    assert prepared == ([(plan.bs, 4)] if mode == "chain" else [])
-    assert forwards == [(False, None)] * 4 + [(True, expected)]
+    assert prepared == ([(plan.bs, 1)] if mode == "chain" else [])
+    assert forwards == [(False, None), (True, expected)]
     assert recorded.state_commit is expected
 
 
@@ -682,6 +744,76 @@ def _runner_with_graph_commit():
     return runner, recorded, writes
 
 
+def test_profile_and_metrics_follow_the_replayed_decode_graph():
+    from prometheus_client import CollectorRegistry
+
+    from tokenspeed.runtime.execution.device import DeviceHandle
+    from tokenspeed.runtime.execution.types import PlannedForward
+    from tokenspeed.runtime.metrics.collector import DecodeGraphMetrics
+
+    runner, recorded, _ = _runner_with_graph_commit()
+    capacities = iter((16, 16, 6, 16))
+    runner.drafter.prepare_decode_graph_token_layout = lambda *a, **kw: next(capacities)
+
+    class CPUExecutor:
+        device = "cpu"
+        forward_step = runner
+
+        def execute_forward_op(self, op, *args, **kwargs):
+            if not sum(op.input_lengths):  # Fully cached prefill skips the step.
+                return
+            return _run(self.forward_step, ForwardMode.DECODE)
+
+    executor = CPUExecutor()
+    handle = DeviceHandle(executor, fence_l2_transfers_before_forward=False)
+    batch = SimpleNamespace(
+        num_extends=lambda: 0,
+        request_ids=["a", "b"],
+        input_lengths=[1, 1],
+        prefill_lengths=[],
+        extend_prefix_lens=[],
+    )
+    plan = PlannedForward(batch, (1, 2), [], None, None, None, None, None, None, 0, ())
+    handle._launch_forward(plan)  # startup
+    registry = CollectorRegistry()
+    handle.attach_decode_graph_metrics(
+        DecodeGraphMetrics(model_name="test", app_key="", dp_rank=1, registry=registry)
+    )
+    labels = dict(model_name="test", app_key="", dp_rank="1", padded_bs="4")
+
+    def replays(variant):
+        return registry.get_sample_value(
+            "tokenspeed:decode_graph_replays_total", dict(labels, variant=variant)
+        )
+
+    assert replays("default") == replays("default:query6") == 0
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        handle._launch_forward(plan)
+        handle._launch_forward(plan)
+        recorded.graph.fail_after_write = True
+        with pytest.raises(RuntimeError, match="failed after publication"):
+            handle._launch_forward(plan)
+        runner._can_use_graph = lambda bs, ctx: False
+        handle._launch_forward(plan)  # eager after a replay must not reuse its key
+    executor.forward_step, _, _ = _runner_with_graph_commit()
+    handle._launch_forward(plan)  # same bucket after recapture, profiler off
+    cached = SimpleNamespace(num_extends=lambda: 2, input_lengths=[0, 0])
+    handle._launch_forward(replace(plan, forward_op=cached))
+
+    markers = [
+        e for e in profile.events() if e.name.startswith("tokenspeed.decode_graph.v1:")
+    ]
+    assert [e.name for e in markers] == [
+        "tokenspeed.decode_graph.v1:padded_bs=4,variant=default",
+        "tokenspeed.decode_graph.v1:padded_bs=4,variant=default:query6",
+    ]
+    assert all(e.cpu_parent.name.startswith("tokenspeed.forward.v1:") for e in markers)
+    assert replays("default") == 2
+    assert replays("default:query6") == 1
+
+
 def test_startup_profile_cannot_bypass_state_commit_preparation():
     runner, _, writes = _runner_with_graph_commit()
 
@@ -708,6 +840,12 @@ def test_state_commit_belongs_to_the_selected_graph():
         def __init__(self):
             self.pending = None
             self.published = []
+
+        def arm_async_decode_prep(self):
+            pass
+
+        def wait_pending_decode_prep(self):
+            pass
 
         def prepare_recurrent_state_acceptance(self, stopped, frontier, *, allow_defer):
             assert self.pending is None

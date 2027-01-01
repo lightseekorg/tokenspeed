@@ -16,7 +16,7 @@ request ID; `generate_request` creates a fresh ID for each request.
 
 The native Engine's common `sample_with_diagnostics` boundary computes the
 cumulative diagnostic for every sampling backend that supports it, including
-the FlashInfer and Triton families. After the common NaN audit and grammar-bitmask wait, it copies
+FlashInfer, DeepInfer, and Triton. After the common NaN audit and grammar-bitmask wait, it copies
 target score logits and applies the grammar mask in packed output order.
 It then calls the backend's existing sampling path and scores its final,
 TP-agreed tokens, after a drafter's rewrite of its verify outputs. Backends
@@ -143,8 +143,7 @@ outputs; replace `/path/to/model` with your model path:
 ```json
 [
   "--model", "/path/to/model",
-  "--sampling-backend", "flashinfer",
-  "--sampling-stream", "batch",
+  "--sampling-backend", "deepinfer",
   "--enable-output-logprobs",
   "--enable-output-cumulative-probs"
 ]
@@ -309,8 +308,9 @@ probabilities and does not by itself locate a faulty kernel.
 
 ### Prefill backend behavior
 
-During prefill, Sonic and the Ascend, FlashInfer, and Triton full samplers count
-a sampled token only when its chunk completes the prompt. FlashInfer and Ascend
-preview per-request generator draws for intermediate chunks. A cached prefix
-follows the same rule. Completed rows and the decode suffix of a mixed batch
-continue to advance independently.
+DeepInfer and Sonic count an output token only when its chunk completes the
+prompt. DeepInfer keys the draw by the logical token position; intermediate
+chunks do not advance a mutable random stream. FlashInfer previews its per-slot
+CPU coin generator for intermediate chunks. Cached prefixes follow the same
+rules. Completed rows and the decode suffix of a mixed batch continue
+independently.

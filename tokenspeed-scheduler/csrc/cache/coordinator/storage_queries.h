@@ -29,12 +29,14 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/admission_types.h"
 #include "cache/coordinator/cache_store.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/prefix_prober.h"
+#include "cache/coordinator/warm_host_block.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 
@@ -49,6 +51,8 @@ struct StorageReservation {
     std::vector<std::int32_t> logical_blocks;
     std::vector<CacheBlockRef> blocks;
     std::vector<CacheBlockRef> sources;
+    // Host entries omitted from this peer READ. They are not DMA targets.
+    std::vector<WarmHostBlock> warm_host;
     ContentHash tail_prior;
     std::optional<TailPublication> tail;
 };
@@ -60,17 +64,18 @@ struct StorageQuery {
     std::int32_t max_tokens{0};
 };
 
-// The same reservation must fit on every reader rank. Warm pins last through
-// destination allocation, while only the newly allocated bytes follow the lease.
+// The same reservation must fit on every reader rank. The lease covers both the
+// destinations and the unchanged Host entries that complete the boundary.
 struct HostLandingBudget {
     std::int64_t limit;
     std::span<const std::int64_t> block_bytes;
     std::vector<std::int64_t> held;
     std::vector<std::int64_t> requested;
-    std::vector<std::int64_t> destinations;
     bool retry{false};
+    // Held only for this reservation attempt. Live leases keep block identities stable.
+    std::unordered_set<const CacheBlock*> pinned{};
 
-    bool Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, bool destination);
+    bool Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, const CacheBlock* warm);
 };
 
 class StorageQueries {

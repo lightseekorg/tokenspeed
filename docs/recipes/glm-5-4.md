@@ -63,7 +63,7 @@ answer when it is sent again.
 The sharded option runs at most 32 of the clients' requests at the same time
 (`--max-num-seqs 32`). The other requests wait in the queue. The two
 `--prefill-decode` flags keep decode steps between the prefill chunks, so that
-a long prompt does not stop the running answers. While answers run, at most 24
+a long prompt does not stop the running answers. While answers run, at most 12
 decode rounds pass before the next chunk. For faster single answers, decrease
 `--max-num-seqs`; new requests then wait longer when the server is full. For
 more requests at the same time, increase it and add the new batch sizes to

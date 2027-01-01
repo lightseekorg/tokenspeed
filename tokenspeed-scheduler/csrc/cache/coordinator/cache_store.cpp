@@ -28,7 +28,6 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/gds_capacity_units.h"
 #include "cache/prefix/prefix_matcher.h"
 #include "utils.h"
 
@@ -37,7 +36,8 @@ namespace tokenspeed {
 namespace {
 
 BoundaryTree::Config boundaryTreeConfig(const std::vector<CacheGroup>& groups, std::int32_t prefix_granularity,
-                                        bool write_back_evictions, bool has_host_tier, bool has_disk_tier) {
+                                        bool write_back_evictions, bool has_host_tier, bool has_disk_tier,
+                                        bool checkpoint_retention_enabled) {
     BoundaryTree::Config config{
         .prefix_granularity = prefix_granularity,
         .closed_blocks_per_page = 0,
@@ -46,6 +46,7 @@ BoundaryTree::Config boundaryTreeConfig(const std::vector<CacheGroup>& groups, s
         .has_host_tier = has_host_tier,
         .has_disk_tier = has_disk_tier,
         .queue_dead_candidates = write_back_evictions,
+        .checkpoint_retention_enabled = checkpoint_retention_enabled,
     };
     for (const CacheGroup& group : groups) {
         config.num_state_groups += group.Spec().attn_kind == AttnKind::kState ? 1 : 0;
@@ -106,7 +107,8 @@ CacheStore::GroupMetadata CacheStore::buildGroupMetadata(std::span<const CacheGr
 
 CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granularity, BlockPool& pool,
                        BlockPool* host_pool, BlockPool* disk_pool, BlockPool* snapshot_pool, bool write_back_evictions,
-                       std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
+                       bool checkpoint_retention_enabled, std::int32_t checkpoint_retention_leaf_distance,
+                       bool use_pinned_entry_bound)
     : write_back_evictions_{write_back_evictions},
       use_pinned_entry_bound_{use_pinned_entry_bound},
       pool_{pool},
@@ -116,7 +118,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
       prefix_granularity_{prefix_granularity},
       checkpoints_{prefix_granularity, checkpoint_retention_leaf_distance},
       boundary_tree_{boundaryTreeConfig(groups, prefix_granularity, write_back_evictions, host_pool != nullptr,
-                                        disk_pool != nullptr),
+                                        disk_pool != nullptr, checkpoint_retention_enabled),
                      &checkpoints_},
       groups_{std::move(groups)},
       metadata_{buildGroupMetadata(groups_, prefix_granularity)},
@@ -519,69 +521,6 @@ std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> 
         keys.insert(keys.end(), std::make_move_iterator(group_keys.begin()), std::make_move_iterator(group_keys.end()));
     }
     return keys;
-}
-
-void CacheStore::initGdsRanker() {
-    checkpoints_.SetPrefixMutationSink(nullptr);
-    if (gds_ranker_) {
-        gds_ranker_->Shutdown();
-        gds_ranker_.reset();
-    }
-    if (!UsesGds()) return;
-
-    GdsRankConfig cfg;
-    cfg.prefix_granularity = prefix_granularity_;
-    cfg.num_groups = groups_.size();
-    cfg.num_state_groups = metadata_.num_state_groups;
-    cfg.has_host_tier = host_pool_ != nullptr;
-    cfg.has_disk_tier = disk_pool_ != nullptr;
-    cfg.write_back_evictions = write_back_evictions_;
-    cfg.prefill_cost = *eviction_config_.prefill_cost;
-    cfg.host_cost_divisor = eviction_config_.host_cost_divisor;
-    cfg.disk_cost_divisor = eviction_config_.disk_cost_divisor;
-    cfg.disk_block_costs = eviction_config_.disk_block_costs;
-
-    const GdsCapacityUnits dev_units{pool_, groups_.size()};
-    cfg.device_scale = dev_units.Scale();
-    std::optional<GdsCapacityUnits> host_units;
-    if (host_pool_ != nullptr) {
-        host_units.emplace(*host_pool_, groups_.size());
-        cfg.host_scale = host_units->Scale();
-    }
-
-    cfg.group_is_state.reserve(groups_.size());
-    cfg.group_is_prefix_closed.reserve(groups_.size());
-    cfg.group_is_sliding.reserve(groups_.size());
-    cfg.group_is_replayable.reserve(groups_.size());
-    cfg.group_sliding_window.reserve(groups_.size());
-    cfg.group_sink_blocks.reserve(groups_.size());
-    cfg.group_blocks_per_boundary.reserve(groups_.size());
-    cfg.group_block_granularity.reserve(groups_.size());
-    cfg.device_group_weights.reserve(groups_.size());
-    cfg.host_group_weights.reserve(groups_.size());
-    cfg.host_group_packing.reserve(groups_.size());
-
-    for (std::size_t g = 0; g < groups_.size(); ++g) {
-        const auto& spec = groups_[g].Spec();
-        cfg.group_is_state.push_back(spec.attn_kind == AttnKind::kState);
-        cfg.group_is_prefix_closed.push_back(groups_[g].Matcher().IsPrefixClosed());
-        cfg.group_is_sliding.push_back(spec.attn_kind == AttnKind::kSlidingWindow);
-        cfg.group_is_replayable.push_back(spec.replayable);
-        cfg.group_sliding_window.push_back(spec.attn_kind == AttnKind::kSlidingWindow ? spec.sliding_window : 0);
-        cfg.group_sink_blocks.push_back(
-            spec.attn_kind == AttnKind::kSlidingWindow ? groups_[g].Allocator().KeptHeadBlocks() : 0);
-        cfg.group_blocks_per_boundary.push_back(BlocksPerBoundary(static_cast<std::int32_t>(g)));
-        cfg.group_block_granularity.push_back(
-            spec.attn_kind == AttnKind::kState ? 0 : metadata_.geometry[g].BlockGranularity());
-        cfg.device_group_weights.push_back(dev_units.Weight(static_cast<std::uint32_t>(g)));
-        if (host_pool_ != nullptr) {
-            cfg.host_group_weights.push_back(host_units->Weight(static_cast<std::uint32_t>(g)));
-            cfg.host_group_packing.push_back(host_pool_->Packing(static_cast<std::uint32_t>(g)));
-        }
-    }
-
-    gds_ranker_ = std::make_unique<GdsRankWorker>(std::move(cfg));
-    checkpoints_.SetPrefixMutationSink(gds_ranker_.get());
 }
 
 void CacheStore::SetMutationSink(CacheMutationSink sink) {

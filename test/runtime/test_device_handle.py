@@ -144,8 +144,9 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
 
     class Executor:
         attn_backend = draft_attn_backend = None
-        # Read by Kimi-K3.1's aggregated plan agreement, faked out below.
-        prefill_graph = None
+        # Read by the reserve rebuild, and by Kimi-K3.1's aggregated plan
+        # agreement, faked out below.
+        prefill_graph = SimpleNamespace(disable=True)
 
         def __init__(self, token_to_kv_pool):
             self.config = SimpleNamespace(prefill_only=prefill_only)
@@ -192,6 +193,7 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
         drafter_impl=None,
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda count: None,
+        lamport_two_shot_capacities=lambda max_decode_tokens: {},
     )
     pools = []
     group = CacheGroupSpec(
@@ -348,7 +350,7 @@ def _peer():
     return _Peer()
 
 
-def _handle(trace, *, fence_l2_transfers_before_forward: bool, **kwargs):
+def _handle(trace, *, fence_l2_transfers_before_forward, **kwargs):
     return DeviceHandle(
         SimpleNamespace(
             device="cpu",
@@ -714,8 +716,8 @@ def test_one_plan_orders_write_backs_zeroing_then_load_backs(wire_ops):
         ),
         fence_l2_transfers_before_forward=False,
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
-        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
+        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()}, stream)
     )
 
     _execute(handle, plan, None)
@@ -723,7 +725,7 @@ def test_one_plan_orders_write_backs_zeroing_then_load_backs(wire_ops):
     default = handle._executor.default_stream
     assert trace == [
         ("write_backs", (store, load), "execution-stream", default),
-        ("zero", {"kv": (3, 4)}),
+        ("zero", {"kv": (3, 4)}, default),
         ("default waits", "execution-stream"),
         ("load_backs", (store, load), default),
     ]
@@ -759,7 +761,7 @@ def test_page_copies_follow_the_stores_and_precede_the_zeroing(wire_ops):
     handle._executor.copy_cache_pages = lambda pairs: trace.append(
         ("copy", {gid: arr.tolist() for gid, arr in pairs.items()})
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
     )
 
@@ -798,7 +800,7 @@ def _peer_handle(trace, host_cache_executor=None):
     )
     executor = handle._executor
     executor.copy_cache_pages = lambda pairs: trace.append("copy")
-    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
 
     class _Event:
         def record(self, stream) -> None:
@@ -864,7 +866,7 @@ def test_a_failed_page_copy_fails_the_plan(wire_ops):
         raise IndexError("local block ID 99 outside [0, 8)")
 
     handle._executor.copy_cache_pages = failing_copy
-    handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
     with pytest.raises(IndexError, match="99"):
         _execute(
             handle,
@@ -908,7 +910,7 @@ def test_snapshot_stores_fence_before_zeroing_and_restores_follow_it(wire_ops):
         ),
         fence_l2_transfers_before_forward=False,
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
         ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
     )
 
@@ -1038,15 +1040,15 @@ def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_
     handle._executor.copy_cache_pages = lambda copies: trace.append(
         ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
-        ("zero", dict(pages))
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
+        ("zero", dict(pages), stream)
     )
 
     assert _execute(handle, plan, None) is None
     assert trace == [
         ("copy", {"kv": [[44, 13]]}),
         ("commit recorded", "execution-stream"),
-        ("zero", {"kv": [7]}),
+        ("zero", {"kv": [7]}, handle._executor.default_stream),
     ]
     assert handle.poll_cache_results() == []
     committed = True
@@ -1074,15 +1076,15 @@ def test_state_commit_fence_orders_behind_copy_cache_pages_without_forward(wire_
     lane_handle._executor.copy_cache_pages = lambda copies: lane_trace.append(
         ("copy", {g: pairs.tolist() for g, pairs in copies.items()})
     )
-    lane_handle._executor.zero_cache_pages = lambda pages: lane_trace.append(
-        ("zero", dict(pages))
+    lane_handle._executor.zero_cache_pages = lambda pages, *, stream: lane_trace.append(
+        ("zero", dict(pages), stream)
     )
 
     assert _execute(lane_handle, plan, None) is None
     assert lane_trace == [
         ("copy", {"kv": [[44, 13]]}),
         ("emit", 2, "StateCommitDoneEvent", [19], "execution-stream"),
-        ("zero", {"kv": [7]}),
+        ("zero", {"kv": [7]}, lane_handle._executor.default_stream),
     ]
     assert lane_handle.poll_cache_results() == []
 
@@ -1113,7 +1115,7 @@ def test_a_victims_slot_regranted_in_the_same_plan_is_read_behind_the_fence(
         ),
         fence_l2_transfers_before_forward=False,
     )
-    handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
     handle._executor.execute_forward_op = lambda op, *a, **k: trace.append(
         ("forward", list(op.request_pool_indices))
     )
@@ -1159,15 +1161,17 @@ def test_a_refused_images_folds_run_with_no_cache_op():
 
 
 def test_page_zeroing_without_l2_runs_only_zeroing():
+    """Nothing of the plan is on the default stream, so the zeroing joins the
+    forward's stream."""
     trace: list = []
     handle = _handle(trace, fence_l2_transfers_before_forward=False)
-    handle._executor.zero_cache_pages = lambda pages: trace.append(
-        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()})
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append(
+        ("zero", {group_id: tuple(ids) for group_id, ids in pages.items()}, stream)
     )
 
     _execute(handle, _plan(pages_to_zero=[3, 4]), None)
 
-    assert trace == [("zero", {"kv": (3, 4)})]
+    assert trace == [("zero", {"kv": (3, 4)}, "execution-stream")]
 
 
 def test_a_plan_with_no_device_work_only_points_the_load_waits_at_no_load():
@@ -1307,7 +1311,7 @@ def _receiving_handle(
         lambda slots, *, remote_prefill: trace.append(("prepare", slots))
     )
     executor.reset_remote_prefill_cache_lengths = lambda op: trace.append("reset")
-    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
 
     class _Event:
         def record(self, stream) -> None:
@@ -1901,6 +1905,24 @@ def test_first_expert_load_window_excludes_startup_routes(windowed):
         load = LayerExpertLoad(bank.physical_load[0], bank.load_rows)
         load.record(torch.tensor([[0]]))
         assert bank.physical_load[0, 0].item() == 1
+    # A static draft placement without load counters beside a recording target
+    # must leave the draft untouched while still resetting the target counters.
+    static_draft = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+        torch.tensor([[1, 0, 1, 0]]), 2, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+    )
+    placement.physical_load.fill_(9)
+    static_executor = SimpleNamespace(
+        device_module=_DeviceModule(),
+        execution_stream="execution-stream",
+        draft_model_runner=SimpleNamespace(expert_placement=static_draft),
+    )
+    expert_location.set_global_expert_location_metadata(placement)
+    try:
+        start_expert_load_window(static_executor)
+    finally:
+        expert_location.set_global_expert_location_metadata(None)
+    assert not placement.physical_load.any()
+    assert static_draft.physical_load is None
     # Without load recording there is nothing to reset and nothing is touched.
     start_expert_load_window(SimpleNamespace())
 
@@ -2062,7 +2084,7 @@ def test_every_task_but_a_forward_runs_behind_a_pending_draft_round():
     trace: list = []
     handle = _handle(trace, fence_l2_transfers_before_forward=False)
     handle._executor.complete_pending_drafting = lambda: trace.append("settle")
-    handle._executor.zero_cache_pages = lambda pages: trace.append("zero")
+    handle._executor.zero_cache_pages = lambda pages, *, stream: trace.append("zero")
     handle._executor.execute_idle_forward = lambda dp: trace.append("idle")
     handle._executor.device_module = SimpleNamespace(
         synchronize=lambda: trace.append("synchronize")
@@ -2481,8 +2503,9 @@ def test_ascend_weights_only_sleep_keeps_cache_pages_usable():
     executor.model_runner = SimpleNamespace(memory_saver_adapter=saver)
     executor.device = "npu"
     executor.device_module = torch.npu
+    executor.default_stream = torch.npu.default_stream()
     executor.copy_cache_pages = arena.copy_blocks
-    executor.zero_cache_pages = lambda pages: arena.zero_blocks(
+    executor.zero_cache_pages = lambda pages, *, stream: arena.zero_blocks(
         {group: np.asarray(ids, np.int32) for group, ids in pages.items()}
     )
     handle = AscendMemorySaverDeviceHandle(
@@ -2655,8 +2678,9 @@ def test_nccl_suspend_and_resume_reach_the_communicators(
     assert trace == [*expected, "resume"]
 
 
-def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
-    """MegaMoE rounds fence L2 streams onto default_stream before forward."""
+@pytest.mark.parametrize("fence", [True, "decode"])
+def test_cooperative_forward_fences_l2_transfers(wire_ops, fence):
+    """Cooperative rounds fence pending transfers before active and idle launches."""
     trace: list = []
     store, load = _WriteBackOp("store"), _LoadBackOp("load")
     l2 = SimpleNamespace(
@@ -2681,7 +2705,7 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
     isolated = _handle(
         trace,
         host_cache_executor=l2,
-        fence_l2_transfers_before_forward=True,
+        fence_l2_transfers_before_forward=fence,
     )
     default = isolated._executor.default_stream
 
@@ -2701,6 +2725,15 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
     ]
 
     # Even with empty cache_ops, residual transfers from prior rounds fence.
+    trace.clear()
+    _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
+    assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
+
+    # A round with prompt rows leaves its load pending under "decode"; the next
+    # decode round, which has no transfer of its own, waits for it.
+    trace.clear()
+    _execute(isolated, _plan(cache=[load]), _planned(num_extends=1))
+    assert (("fence_l2", default) in trace) is (fence is True)
     trace.clear()
     _execute(isolated, _plan(cache=[]), _planned(num_extends=0))
     assert trace == [("load_backs", ()), ("fence_l2", default), "forward"]
@@ -2727,14 +2760,52 @@ def test_cooperative_mega_moe_fences_l2_transfers_before_forward(wire_ops):
         ("flashinfer_trtllm", "auto", False),
     ],
 )
-def test_uses_cooperative_mega_moe_detects_target_and_draft_backends(
+def test_l2_transfer_fence_detects_target_and_draft_backends(
     moe_backend: str, draft_moe_backend: str | None, expected: bool
 ) -> None:
     """Cooperative MegaMoE detection covers target and draft backends."""
-    from tokenspeed.runtime.execution.device import _uses_cooperative_mega_moe
+    assert _fence_for(moe_backend, draft_moe_backend) is expected
 
-    args = SimpleNamespace(moe_backend=moe_backend, draft_moe_backend=draft_moe_backend)
-    assert _uses_cooperative_mega_moe(args) is expected
+
+def _fence_for(moe_backend, draft_moe_backend=None, *, target=None, draft=None):
+    """The fence of a server; ``target`` and ``draft`` name the architectures
+    under ``--decode-monokernel``."""
+    from tokenspeed.runtime.execution.device import _l2_transfer_fence
+    from tokenspeed.runtime.utils.server_args import draft_takes_decode_monokernel
+
+    args = SimpleNamespace(
+        moe_backend=moe_backend,
+        draft_moe_backend=draft_moe_backend,
+        decode_monokernel=target is not None,
+    )
+    draft_config = draft and SimpleNamespace(
+        hf_text_config=SimpleNamespace(
+            decode_monokernel=draft_takes_decode_monokernel(True, [target], [draft])
+        )
+    )
+    return _l2_transfer_fence(args, draft_config)
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "target", "draft", "expected"),
+    [
+        (
+            "auto",
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopForConditionalGenerationNextN",
+            True,
+        ),
+        ("auto", "GlmLoopForConditionalGeneration", None, "decode"),
+        # DFlash2 takes monokernels with a Muse Spark target only.
+        ("auto", "MuseSparkForConditionalGeneration", "DFlash2DraftModel", True),
+        ("auto", "Qwen4ExpForCausalLM", "DFlash2DraftModel", "decode"),
+        ("gluon_petit", "GlmLoopForConditionalGeneration", None, True),
+    ],
+)
+def test_l2_transfer_fence_covers_prefill_with_a_monokernel_draft(
+    moe_backend, target, draft, expected
+):
+    assert _fence_for(moe_backend, target=target, draft=draft) == expected
 
 
 @pytest.fixture

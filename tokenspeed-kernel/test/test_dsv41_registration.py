@@ -87,7 +87,8 @@ operations = (
     "rope_inplace", "rope_pad_query", "rope_pad_query_swa_scatter",
     "rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
-    "dspark_rows", "dspark_anchors", "dspark_block",
+    "dspark_rows", "dspark_rows_multi", "dspark_anchors", "dspark_block",
+    "dspark_workspace", "dspark_workspace_history", "dspark_workspace_current",
 )
 registrations = [
     ("triton_dsv41_" + op, "dsv41_" + op, "triton", "triton")

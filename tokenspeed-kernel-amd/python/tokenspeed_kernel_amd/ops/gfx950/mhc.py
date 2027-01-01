@@ -803,12 +803,28 @@ def gluon_mhc_apply_pre_gfx950(
     hidden = gl.arange(0, BLOCK_H, layout=layout)
     mask = hidden < HIDDEN_SIZE
     base = token * (4 * HIDDEN_SIZE) + hidden
-    acc = gl.zeros([BLOCK_H], gl.float32, layout=layout)
-    for stream in gl.static_range(4):
-        coefficient = gl.load(pre_mix + token * 4 + stream)
-        acc += coefficient * cdna4.buffer_load(
-            residual, base + stream * HIDDEN_SIZE, mask=mask
+    if NORM:
+        # Match the portable normalized kernel's FMA order explicitly;
+        # implicit contraction is defeated by vectorizing the four products.
+        acc = gl.load(pre_mix + token * 4) * cdna4.buffer_load(
+            residual, base, mask=mask
         ).to(gl.float32)
+        for stream in gl.static_range(1, 4):
+            coefficient = gl.load(pre_mix + token * 4 + stream)
+            acc = gl.fma(
+                coefficient,
+                cdna4.buffer_load(residual, base + stream * HIDDEN_SIZE, mask=mask).to(
+                    gl.float32
+                ),
+                acc,
+            )
+    else:
+        acc = gl.zeros([BLOCK_H], gl.float32, layout=layout)
+        for stream in gl.static_range(4):
+            coefficient = gl.load(pre_mix + token * 4 + stream)
+            acc += coefficient * cdna4.buffer_load(
+                residual, base + stream * HIDDEN_SIZE, mask=mask
+            ).to(gl.float32)
     # The weighted stream sum is rounded to BF16 before RMSNorm reads it,
     # as in the unfused path.
     values = acc.to(gl.bfloat16)
@@ -907,9 +923,9 @@ def launch_gluon_mhc_apply_pre_gfx950(
             QUANT=quantize,
             NUM_WARPS=4,
             num_warps=4,
-            # Match the portable kernels' rounding: the plain collapse rounds
-            # each product (no FMA), the normalized one contracts to FMA.
-            enable_fp_fusion=norm,
+            # The plain collapse rounds each product; the normalized one uses
+            # explicit gl.fma above to match the portable kernel's FMA order.
+            enable_fp_fusion=False,
         )
     return (out, codes, scales) if quantize else out
 

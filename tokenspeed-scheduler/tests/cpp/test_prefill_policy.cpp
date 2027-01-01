@@ -18,6 +18,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "parameterized_test.h"
+#include <random>
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -48,7 +52,7 @@ std::ostream& operator<<(std::ostream& out, const PrefillSlice& row) {
     return out << row.id << "[" << row.start << ", " << row.end << ")";
 }
 
-class PrefillPolicyTest : public SchedulerTestSuite, public ::testing::WithParamInterface<std::tuple<Role, bool>> {
+class PrefillPolicyTest : public SchedulerTestSuite, public scheduler_test::Parameter<std::tuple<Role, bool>> {
 protected:
     SchedulerConfig MakeConfig() override {
         SchedulerConfig cfg{};
@@ -84,13 +88,13 @@ protected:
         Prompt("A", 16384, 10000);
         Prompt("B", 8192, 100000);
         if (short_first) {
-            EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"B", 0, 8192}}));
-            EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 8192}}));
-            EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
+            CHECK(Round() == (std::vector<PrefillSlice>{{"B", 0, 8192}}));
+            CHECK(Round() == (std::vector<PrefillSlice>{{"A", 0, 8192}}));
+            CHECK(Round() == (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
         } else {
-            EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 8192}}));
-            EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
-            EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"B", 0, 8192}}));
+            CHECK(Round() == (std::vector<PrefillSlice>{{"A", 0, 8192}}));
+            CHECK(Round() == (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
+            CHECK(Round() == (std::vector<PrefillSlice>{{"B", 0, 8192}}));
         }
     }
 
@@ -119,16 +123,70 @@ protected:
     }
 };
 
-TEST_P(PrefillPolicyTest, ChoosesPromptOrderWhenSchedulerIsConstructed) {
+const auto kPrefillPolicyTestCases = scheduler_test::NumberedCases<PrefillPolicyTest::ParamType>(
+    std::array{std::tuple{Role::kP, false}, std::tuple{Role::kP, true}, std::tuple{Role::kFused, false},
+               std::tuple{Role::kFused, true}});
+
+PARAMETERIZED_TEST_CASE(PrefillPolicyTest, ChoosesPromptOrderWhenSchedulerIsConstructed, "LocalRoles") {
     ExpectPromptOrder(config_.enable_short_prefill_first);
 }
 
-TEST_P(PrefillPolicyTest, IncompletePrefillKeepsItsPlaceWhenAShortPromptArrives) {
+PARAMETERIZED_TEST_CASE(PrefillPolicyTest, IncompletePrefillKeepsItsPlaceWhenAShortPromptArrives, "LocalRoles") {
     Prompt("A", 16384, 10000);
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 8192}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 0, 8192}}));
     Prompt("B", 1024, 100000);
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"B", 0, 1024}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 8192, 16384}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"B", 0, 1024}}));
+}
+
+// Model a cold queue in submission order. Only the head can accumulate
+// bypasses. A partially admitted row owns the start of the next round.
+// Keep lengths page-aligned so there is no replay or rounding in the oracle.
+PARAMETERIZED_TEST_CASE(PrefillPolicyTest, AdmissionTraceMatchesModel, "LocalRoles") {
+    struct PromptState {
+        std::string id;
+        int length;
+        int done = 0;
+    };
+    constexpr unsigned seed = 0x51ec7;
+    std::mt19937 rng(seed);
+    std::vector<PromptState> queue;
+    int bypasses = 0;
+    int submitted = 0;
+    for (int round = 0; round < 40; ++round) {
+        CAPTURE(seed, round, bypasses);
+        // A long head and short arrivals exercise promotion within a batch.
+        const int arrivals = round == 0 ? 6 : (round < 9 ? 3 : 0);
+        for (int i = 0; i < arrivals; ++i) {
+            const int length = submitted == 0 ? 12288 : 1024 * (1 + static_cast<int>(rng() % 6));
+            auto& item = queue.emplace_back("q" + std::to_string(submitted), length);
+            Prompt(item.id, length, 1 + 16384 * submitted);
+            ++submitted;
+        }
+
+        std::vector<PrefillSlice> expected;
+        int remaining = config_.max_scheduled_tokens;
+        while (!queue.empty() && remaining > 0 && std::ssize(expected) < config_.max_batch_size) {
+            auto next = queue.begin();
+            if (config_.enable_short_prefill_first && next->done == 0 && bypasses < 8) {
+                next = std::ranges::min_element(queue, {}, &PromptState::length);
+            }
+            if (next->done == 0) bypasses = next == queue.begin() ? 0 : bypasses + 1;
+            const int take = std::min(remaining, next->length - next->done);
+            expected.push_back({next->id, next->done, next->done + take});
+            remaining -= take;
+            next->done += take;
+            if (next->done == next->length) {
+                queue.erase(next);
+            } else {
+                std::rotate(queue.begin(), next, next + 1);
+            }
+        }
+        const auto actual = Round();
+        REQUIRE(actual == expected);
+        if (round >= 9 && expected.empty()) return;
+    }
+    FAIL("the cold queue did not drain");
 }
 
 class ExplicitPrefillPolicyTest : public PrefillPolicyTest {
@@ -142,26 +200,30 @@ protected:
     }
 };
 
-TEST_P(ExplicitPrefillPolicyTest, ChoosesPromptOrderWithTheExplicitSelector) {
+const auto kExplicitPrefillPolicyTestCases = scheduler_test::NumberedCases<ExplicitPrefillPolicyTest::ParamType>(
+    std::array{std::tuple{Role::kP, false}, std::tuple{Role::kP, true}, std::tuple{Role::kFused, false},
+               std::tuple{Role::kFused, true}});
+
+PARAMETERIZED_TEST_CASE(ExplicitPrefillPolicyTest, ChoosesPromptOrderWithTheExplicitSelector, "LocalRoles") {
     ExpectPromptOrder(config_.prefill_scheduling_policy == PrefillSchedulingPolicyKind::kShortPrefillFirst);
 }
 
-TEST_P(ExplicitPrefillPolicyTest, RejectsTheLegacySelectorAlongsideAnExplicitPolicy) {
+PARAMETERIZED_TEST_CASE(ExplicitPrefillPolicyTest, RejectsTheLegacySelectorAlongsideAnExplicitPolicy, "LocalRoles") {
     auto cfg = config_;
-    ASSERT_NO_THROW(cfg.Validate());
+    REQUIRE_NOTHROW(cfg.Validate());
     cfg.enable_short_prefill_first = true;
-    EXPECT_THROW(Scheduler{cfg}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{cfg}, std::invalid_argument);
 }
 
-TEST_P(ExplicitPrefillPolicyTest, RejectsAnUnknownExplicitPolicy) {
+PARAMETERIZED_TEST_CASE(ExplicitPrefillPolicyTest, RejectsAnUnknownExplicitPolicy, "LocalRoles") {
     auto cfg = config_;
-    ASSERT_NO_THROW(cfg.Validate());
+    REQUIRE_NOTHROW(cfg.Validate());
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
     cfg.prefill_scheduling_policy = static_cast<PrefillSchedulingPolicyKind>(99);
-    EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(cfg.Validate(), std::invalid_argument);
 }
 
-TEST_P(ExplicitPrefillPolicyTest, CapacityValidationKeepsPriorityOverAnInvalidPolicy) {
+PARAMETERIZED_TEST_CASE(ExplicitPrefillPolicyTest, CapacityValidationKeepsPriorityOverAnInvalidPolicy, "LocalRoles") {
     auto cfg = config_;
     cfg.max_scheduled_tokens = 0;
     // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
@@ -169,15 +231,15 @@ TEST_P(ExplicitPrefillPolicyTest, CapacityValidationKeepsPriorityOverAnInvalidPo
     std::string validation_error;
     try {
         cfg.Validate();
-        FAIL() << "expected the invalid capacity to be rejected";
+        FAIL("expected the invalid capacity to be rejected");
     } catch (const std::invalid_argument& error) {
         validation_error = error.what();
     }
     try {
         Scheduler scheduler{cfg};
-        FAIL() << "expected the invalid scheduler configuration to be rejected";
+        FAIL("expected the invalid scheduler configuration to be rejected");
     } catch (const std::invalid_argument& error) {
-        EXPECT_EQ(error.what(), validation_error);
+        CHECK(error.what() == validation_error);
     }
 }
 
@@ -249,21 +311,26 @@ private:
 };
 
 void ExpectSameBudget(const PrefillBudget& actual, const PrefillBudget& expected) {
-    EXPECT_EQ(actual.tokens, expected.tokens);
-    EXPECT_EQ(actual.kv_pages, expected.kv_pages);
-    EXPECT_EQ(actual.request_slots, expected.request_slots);
-    EXPECT_EQ(actual.batch_slots, expected.batch_slots);
-    EXPECT_EQ(actual.stopped, expected.stopped);
+    CHECK(actual.tokens == expected.tokens);
+    CHECK(actual.kv_pages == expected.kv_pages);
+    CHECK(actual.request_slots == expected.request_slots);
+    CHECK(actual.batch_slots == expected.batch_slots);
+    CHECK(actual.stopped == expected.stopped);
 }
 
 class PrefillCandidateMembershipTest : public PrefillPolicyTest {};
 
-TEST_P(PrefillCandidateMembershipTest, RejectsInvalidCandidatesWithoutSpendingAdmissionBudget) {
+const auto kPrefillCandidateMembershipTestCases =
+    scheduler_test::NumberedCases<PrefillCandidateMembershipTest::ParamType>(
+        std::array{std::tuple{Role::kP, false}, std::tuple{Role::kFused, false}});
+
+PARAMETERIZED_TEST_CASE(PrefillCandidateMembershipTest, RejectsInvalidCandidatesWithoutSpendingAdmissionBudget,
+                        "LocalRoles") {
     Request outside{RequestSpec{.request_id = "outside", .tokens = MakeTokens(128, 500000)}, 128, false};
     scheduler_ = std::make_unique<Scheduler>(
         config_, std::make_unique<CheckingPrefillPolicy>([&](PrefillSchedulingContext& context) {
             const auto candidates = context.Candidates();
-            ASSERT_EQ(candidates.size(), 2u);
+            REQUIRE(candidates.size() == 2u);
             const PrefillBudget before = context.Budget();
             const std::vector<PrefillCandidate> invalid{
                 {0, nullptr},
@@ -274,13 +341,12 @@ TEST_P(PrefillCandidateMembershipTest, RejectsInvalidCandidatesWithoutSpendingAd
                 {0, candidates.back()},
             };
             for (const PrefillCandidate candidate : invalid) {
-                SCOPED_TRACE(::testing::Message()
-                             << "candidate index " << candidate.index << ", request " << candidate.request);
-                EXPECT_THROW(context.Admit(PrefillAllocation{.candidate = candidate,
-                                                             .max_tokens = 128,
-                                                             .yield_tokens = 0,
-                                                             .completion = PrefillCompletion::kAllowPartial}),
-                             std::invalid_argument);
+                INFO("candidate index " << candidate.index << ", request " << candidate.request);
+                CHECK_THROWS_AS(context.Admit(PrefillAllocation{.candidate = candidate,
+                                                                .max_tokens = 128,
+                                                                .yield_tokens = 0,
+                                                                .completion = PrefillCompletion::kAllowPartial}),
+                                std::invalid_argument);
                 ExpectSameBudget(context.Budget(), before);
             }
             for (std::size_t index = 0; index < candidates.size(); ++index) {
@@ -289,35 +355,40 @@ TEST_P(PrefillCandidateMembershipTest, RejectsInvalidCandidatesWithoutSpendingAd
                                                                       .max_tokens = 128,
                                                                       .yield_tokens = 0,
                                                                       .completion = PrefillCompletion::kAllowPartial});
-                EXPECT_EQ(admitted.status, PrefillAdmissionStatus::kScheduled);
+                CHECK(admitted.status == PrefillAdmissionStatus::kScheduled);
             }
         }));
     Prompt("A", 128, 10000);
     Prompt("B", 128, 100000);
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"A", "B"}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{128, 128}));
+    REQUIRE(batch != nullptr);
+    CHECK(batch->request_ids == (std::vector<std::string>{"A", "B"}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{128, 128}));
 }
 
 class PrefillPreviousRoundCandidateTest : public PrefillPolicyTest {};
 
-TEST_P(PrefillPreviousRoundCandidateTest, RejectsALiveRequestMissingFromTheCurrentRound) {
+const auto kPrefillPreviousRoundCandidateTestCases =
+    scheduler_test::NumberedCases<PrefillPreviousRoundCandidateTest::ParamType>(
+        std::array{std::tuple{Role::kP, false}});
+
+PARAMETERIZED_TEST_CASE(PrefillPreviousRoundCandidateTest, RejectsALiveRequestMissingFromTheCurrentRound,
+                        "PrefillWorker") {
     PrefillCandidate previous{0, nullptr};
     scheduler_ = std::make_unique<Scheduler>(
         config_, std::make_unique<CheckingPrefillPolicy>([&](PrefillSchedulingContext& context) {
             const auto candidates = context.Candidates();
-            ASSERT_EQ(candidates.size(), 1u);
+            REQUIRE(candidates.size() == 1u);
             const PrefillCandidate candidate{0, candidates.front()};
             if (previous.request != nullptr) {
-                ASSERT_TRUE(previous.request->Is<fsm::PrefillAwaitingResult>());
+                REQUIRE(previous.request->Is<fsm::PrefillAwaitingResult>());
                 const PrefillBudget before = context.Budget();
-                EXPECT_THROW(context.Admit(PrefillAllocation{.candidate = previous,
-                                                             .max_tokens = 128,
-                                                             .yield_tokens = 0,
-                                                             .completion = PrefillCompletion::kAllowPartial}),
-                             std::invalid_argument);
+                CHECK_THROWS_AS(context.Admit(PrefillAllocation{.candidate = previous,
+                                                                .max_tokens = 128,
+                                                                .yield_tokens = 0,
+                                                                .completion = PrefillCompletion::kAllowPartial}),
+                                std::invalid_argument);
                 ExpectSameBudget(context.Budget(), before);
             } else {
                 previous = candidate;
@@ -326,28 +397,28 @@ TEST_P(PrefillPreviousRoundCandidateTest, RejectsALiveRequestMissingFromTheCurre
                                                                   .max_tokens = 128,
                                                                   .yield_tokens = 0,
                                                                   .completion = PrefillCompletion::kAllowPartial});
-            EXPECT_EQ(admitted.status, PrefillAdmissionStatus::kScheduled);
+            CHECK(admitted.status == PrefillAdmissionStatus::kScheduled);
         }));
     Prompt("A", 128, 10000);
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* first_batch = FindForwardBatch(first);
-    ASSERT_NE(first_batch, nullptr);
-    EXPECT_EQ(first_batch->request_ids, (std::vector<std::string>{"A"}));
+    REQUIRE(first_batch != nullptr);
+    CHECK(first_batch->request_ids == (std::vector<std::string>{"A"}));
     // Keep A alive with its result in flight while B becomes the next candidate.
     Prompt("B", 128, 100000);
     const ExecutionPlan second = PlanOnce();
     const ForwardBatch* second_batch = FindForwardBatch(second);
-    ASSERT_NE(second_batch, nullptr);
-    EXPECT_EQ(second_batch->request_ids, (std::vector<std::string>{"B"}));
-    EXPECT_EQ(second_batch->input_lengths, (std::vector<std::int32_t>{128}));
+    REQUIRE(second_batch != nullptr);
+    CHECK(second_batch->request_ids == (std::vector<std::string>{"B"}));
+    CHECK(second_batch->input_lengths == (std::vector<std::int32_t>{128}));
 }
 
 class PrefillDeepQueueCapacityTest : public SchedulerTestSuite,
-                                     public ::testing::WithParamInterface<PrefillSchedulingPolicyKind> {
+                                     public scheduler_test::Parameter<PrefillSchedulingPolicyKind> {
 protected:
     static void ExpectNoPrefill(const ExecutionPlan& plan) {
         const ForwardBatch* batch = FindForwardBatch(plan);
-        EXPECT_TRUE(batch == nullptr || batch->NumExtends() == 0);
+        CHECK((batch == nullptr || batch->NumExtends() == 0));
     }
 
     SchedulerConfig MakeConfig() override {
@@ -385,18 +456,22 @@ protected:
     }
 };
 
-TEST_P(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInStableOrder) {
+const auto kPrefillDeepQueueCapacityTestCases = scheduler_test::NumberedCases<PrefillDeepQueueCapacityTest::ParamType>(
+    std::array{PrefillSchedulingPolicyKind::kFifo, PrefillSchedulingPolicyKind::kShortPrefillFirst});
+
+PARAMETERIZED_TEST_CASE(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInStableOrder,
+                        "SerialPolicies") {
     Prompt("holder-A", 10000, 128);
     Prompt("holder-B", 20000, 128);
     const ExecutionPlan holders = PlanOnce();
     const ForwardBatch* holders_batch = FindForwardBatch(holders);
-    ASSERT_NE(holders_batch, nullptr);
-    ASSERT_EQ(holders_batch->request_ids, (std::vector<std::string>{"holder-A", "holder-B"}));
+    REQUIRE(holders_batch != nullptr);
+    REQUIRE(holders_batch->request_ids == (std::vector<std::string>{"holder-A", "holder-B"}));
     SendForwardDone("holder-A", {900});
     SendForwardDone("holder-B", {900});
     const ExecutionPlan transfers = PlanOnce();
-    ASSERT_TRUE(transfers.remote_decode);
-    EXPECT_EQ(transfers.remote_decode->request_ids, (std::vector<std::string>{"holder-A", "holder-B"}));
+    REQUIRE(transfers.remote_decode);
+    CHECK(transfers.remote_decode->request_ids == (std::vector<std::string>{"holder-A", "holder-B"}));
 
     constexpr std::int32_t kQueueSize = 257;
     for (std::int32_t i = 0; i < kQueueSize; ++i) {
@@ -418,13 +493,13 @@ TEST_P(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInS
     AckTransfer("holder-A");
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* first_batch = FindForwardBatch(first);
-    ASSERT_NE(first_batch, nullptr);
-    ASSERT_EQ(first_batch->request_ids, (std::vector<std::string>{queued_id(expected.front())}));
-    EXPECT_EQ(first_batch->input_lengths, (std::vector<std::int32_t>{queued_tokens(expected.front())}));
+    REQUIRE(first_batch != nullptr);
+    REQUIRE(first_batch->request_ids == (std::vector<std::string>{queued_id(expected.front())}));
+    CHECK(first_batch->input_lengths == (std::vector<std::int32_t>{queued_tokens(expected.front())}));
     SendForwardDone(queued_id(expected.front()), {900});
     const ExecutionPlan first_transfer = PlanOnce();
-    ASSERT_TRUE(first_transfer.remote_decode);
-    EXPECT_EQ(first_transfer.remote_decode->request_ids, (std::vector<std::string>{queued_id(expected.front())}));
+    REQUIRE(first_transfer.remote_decode);
+    CHECK(first_transfer.remote_decode->request_ids == (std::vector<std::string>{queued_id(expected.front())}));
     ExpectNoPrefill(first_transfer);
     AckTransfer("holder-B");
     AckTransfer(queued_id(expected.front()));
@@ -432,19 +507,22 @@ TEST_P(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInS
     for (std::int32_t next = 1; next < kQueueSize;) {
         const ExecutionPlan plan = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr) << "next queued request " << next;
-        ASSERT_EQ(batch->NumExtends(), 2u);
-        EXPECT_EQ(batch->request_ids,
-                  (std::vector<std::string>{queued_id(expected[next]), queued_id(expected[next + 1])}));
-        EXPECT_EQ(batch->input_lengths,
-                  (std::vector<std::int32_t>{queued_tokens(expected[next]), queued_tokens(expected[next + 1])}));
+        {
+            INFO("next queued request " << next);
+            REQUIRE(batch != nullptr);
+        }
+        REQUIRE(batch->NumExtends() == 2u);
+        CHECK(batch->request_ids ==
+              (std::vector<std::string>{queued_id(expected[next]), queued_id(expected[next + 1])}));
+        CHECK(batch->input_lengths ==
+              (std::vector<std::int32_t>{queued_tokens(expected[next]), queued_tokens(expected[next + 1])}));
         for (const std::string& id : batch->request_ids) SendForwardDone(id, {900});
         const ExecutionPlan transfer = PlanOnce();
-        ASSERT_TRUE(transfer.remote_decode);
+        REQUIRE(transfer.remote_decode);
         // Transfers keep submission order independently of local prefill rank.
         const auto older = std::min(expected[next], expected[next + 1]);
         const auto newer = std::max(expected[next], expected[next + 1]);
-        EXPECT_EQ(transfer.remote_decode->request_ids, (std::vector<std::string>{queued_id(older), queued_id(newer)}));
+        CHECK(transfer.remote_decode->request_ids == (std::vector<std::string>{queued_id(older), queued_id(newer)}));
         ExpectNoPrefill(transfer);
         for (const std::string& id : transfer.remote_decode->request_ids) AckTransfer(id);
         next += 2;
@@ -452,37 +530,26 @@ TEST_P(PrefillDeepQueueCapacityTest, TransferAcknowledgementsResumeADeepQueueInS
     ExpectNoPrefill(PlanOnce());
 }
 
-TEST_P(InjectedPrefillPolicyTest, AStatefulPolicyKeepsItsQuotaAcrossSerialRounds) {
+const auto kInjectedPrefillPolicyTestCases = scheduler_test::NumberedCases<InjectedPrefillPolicyTest::ParamType>(
+    std::array{std::tuple{Role::kP, false}, std::tuple{Role::kFused, false}});
+
+PARAMETERIZED_TEST_CASE(InjectedPrefillPolicyTest, AStatefulPolicyKeepsItsQuotaAcrossSerialRounds, "LocalRoles") {
     Prompt("A", 16384, 10000);
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 4096}}));
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 4096, 6144}}));
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 6144, 10240}}));
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 10240, 12288}}));
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 12288, 16384}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 0, 4096}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 4096, 6144}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 6144, 10240}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 10240, 12288}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 12288, 16384}}));
 }
 
-TEST_P(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreventsASecondPartialAdmission) {
+PARAMETERIZED_TEST_CASE(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreventsASecondPartialAdmission,
+                        "LocalRoles") {
     scheduler_ = std::make_unique<Scheduler>(config_, std::make_unique<EagerQuotaPrefillPolicy>());
     Prompt("A", 16384, 10000);
     Prompt("B", 8192, 100000);
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 0, 4096}}));
-    EXPECT_EQ(Round(), (std::vector<PrefillSlice>{{"A", 4096, 8192}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 0, 4096}}));
+    CHECK(Round() == (std::vector<PrefillSlice>{{"A", 4096, 8192}}));
 }
-
-INSTANTIATE_TEST_SUITE_P(SerialPolicies, PrefillDeepQueueCapacityTest,
-                         ::testing::Values(PrefillSchedulingPolicyKind::kFifo,
-                                           PrefillSchedulingPolicyKind::kShortPrefillFirst));
-
-INSTANTIATE_TEST_SUITE_P(LocalRoles, PrefillPolicyTest,
-                         ::testing::Combine(::testing::Values(Role::kP, Role::kFused), ::testing::Bool()));
-INSTANTIATE_TEST_SUITE_P(LocalRoles, ExplicitPrefillPolicyTest,
-                         ::testing::Combine(::testing::Values(Role::kP, Role::kFused), ::testing::Bool()));
-INSTANTIATE_TEST_SUITE_P(LocalRoles, InjectedPrefillPolicyTest,
-                         ::testing::Combine(::testing::Values(Role::kP, Role::kFused), ::testing::Values(false)));
-INSTANTIATE_TEST_SUITE_P(LocalRoles, PrefillCandidateMembershipTest,
-                         ::testing::Combine(::testing::Values(Role::kP, Role::kFused), ::testing::Values(false)));
-INSTANTIATE_TEST_SUITE_P(PrefillWorker, PrefillPreviousRoundCandidateTest,
-                         ::testing::Combine(::testing::Values(Role::kP), ::testing::Values(false)));
 
 }  // namespace
 }  // namespace tokenspeed::test

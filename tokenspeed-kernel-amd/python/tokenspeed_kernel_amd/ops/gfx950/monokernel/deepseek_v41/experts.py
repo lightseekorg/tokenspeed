@@ -556,6 +556,8 @@ def _up_stage_slots(
                     KP,
                     KS,
                     True,
+                    PAIR_SCALES=False,
+                    PAIR_N=False,
                 ),
             )
         lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -598,6 +600,8 @@ def _up_stage_slots(
                         KP,
                         KS,
                         True,
+                        PAIR_SCALES=False,
+                        PAIR_N=False,
                     ),
                 )
             a = a_smem.slice(kt * M, M, 0).load(dot_a)
@@ -696,6 +700,8 @@ def _up_stage_route(
                 KP,
                 KS,
                 False,
+                PAIR_SCALES=False,
+                PAIR_N=False,
             ),
         )
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
@@ -738,6 +744,8 @@ def _up_stage_route(
                     KP,
                     KS,
                     False,
+                    PAIR_SCALES=False,
+                    PAIR_N=False,
                 ),
             )
         a = a_smem.slice(kt * M_DUP, M_DUP, 0).load(dot_a)
@@ -834,6 +842,8 @@ def down_stage(
                 KP,
                 KS,
                 False,
+                PAIR_SCALES=False,
+                PAIR_N=False,
             ),
         )
     NF: gl.constexpr = TOP_K * (2 * INTER // up_n(schedule.rows(mb.plan)))
@@ -880,6 +890,8 @@ def down_stage(
                         KP,
                         KS,
                         False,
+                        PAIR_SCALES=False,
+                        PAIR_N=False,
                     ),
                 )
             t = tiles[k * NKT + kt]
@@ -939,6 +951,8 @@ def _w2_block(ops, w_off, s_off, cb, H: gl.constexpr, INTER: gl.constexpr, layou
                 KP,
                 KS,
                 True,
+                PAIR_SCALES=False,
+                PAIR_N=False,
             ),
         )
     return tiles

@@ -114,8 +114,8 @@ def _kv_producer_options(
         "dense_tp_size": mapping.dense.tp_size,
         "moe_tp_size": mapping.moe.tp_size,
         "moe_ep_size": mapping.moe.ep_size,
-        # Large prefill calls attend through another kernel; listed only when
-        # on, so deployments without it keep their identity.
+        # Follow the resolved QSA prefill policy, including automatic direct
+        # reads. Ordinary prefill keeps its original cache identity.
         **(
             {"enable_qsa_prefill_bf16_scratch": True}
             if args.enable_qsa_prefill_bf16_scratch
@@ -124,7 +124,7 @@ def _kv_producer_options(
     }
 
 
-def mooncake_store_library() -> str:
+def mooncake_store_library(*, option: str = "--kvstore-storage-backend") -> str:
     """The Mooncake store library the engine host loads:
     ``TOKENSPEED_MOONCAKE_STORE_LIBRARY``, else the store's C ABI the
     installed Mooncake wheel ships."""
@@ -135,9 +135,7 @@ def mooncake_store_library() -> str:
         return override
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
-        raise ImportError(
-            "Please install Mooncake to use --kvstore-storage-backend mooncake."
-        )
+        raise ImportError(f"Please install Mooncake to use {option} mooncake.")
     path = os.path.join(spec.submodule_search_locations[0], "libmooncake_store.so")
     if not os.path.exists(path):
         raise RuntimeError(
@@ -279,6 +277,7 @@ def cache_layout_deployment_id(
     Returns:
         The id; the weight version is not part of it.
     """
+    from tokenspeed.runtime.configs.model_config import model_kv_producer_options
     from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS
 
     eagle3_layers_to_capture: tuple[int, ...] = ()
@@ -330,6 +329,23 @@ def cache_layout_deployment_id(
     layout_only = (
         for_peer and server_args.enable_memory_saver and draft_model_config is None
     )
+    kv_producer = _kv_producer_options(
+        server_args,
+        plugin_runtime_config=(
+            model_config.runtime_config is not None
+            or draft_model_config is not None
+            and draft_model_config.runtime_config is not None
+        ),
+        draft_dtype=(
+            str(draft_model_config.dtype) if draft_model_config is not None else ""
+        ),
+    )
+    model_options = model_kv_producer_options(model_config, server_args)
+    if overlap := kv_producer.keys() & model_options.keys():
+        raise ValueError(
+            f"Model overrides shared KV producer options: {sorted(overlap)}"
+        )
+    kv_producer.update(model_options)
     return storage_deployment_id(
         "" if layout_only else str(server_args.model),
         revision="" if layout_only else checkpoint_id,
@@ -347,17 +363,7 @@ def cache_layout_deployment_id(
         skip_softmax_threshold=float(server_args.skip_softmax_threshold),
         eagle3_layers_to_capture=eagle3_layers_to_capture,
         for_peer=for_peer,
-        kv_producer=_kv_producer_options(
-            server_args,
-            plugin_runtime_config=(
-                model_config.runtime_config is not None
-                or draft_model_config is not None
-                and draft_model_config.runtime_config is not None
-            ),
-            draft_dtype=(
-                str(draft_model_config.dtype) if draft_model_config is not None else ""
-            ),
-        ),
+        kv_producer=kv_producer,
     )
 
 

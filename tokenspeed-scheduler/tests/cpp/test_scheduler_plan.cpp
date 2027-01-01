@@ -50,36 +50,37 @@ protected:
     }
 };
 
-TEST_F(AdmissionPromptHashSuite, AQueuedAdmissionSeesCachePublishedSinceItsPreviousPlan) {
+TEST_CASE_METHOD(scheduler_test::Prepared<AdmissionPromptHashSuite>,
+                 "AdmissionPromptHashSuite.AQueuedAdmissionSeesCachePublishedSinceItsPreviousPlan") {
     Submit({MakeRequestSpec("owner", 3), MakeRequestSpec("queued", 5)});
     const auto first = PlanOnce();
-    ASSERT_EQ(scheduler_->WaitingSize(), 1u);
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    REQUIRE(scheduler_->WaitingSize() == 1u);
+    CHECK(scheduler_->DrainKvEvents().empty());
     for (const auto& operation : first.Operations()) {
         if (const auto* batch = std::get_if<ForwardBatch>(&operation)) {
-            EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"owner"}));
+            CHECK(batch->request_ids == (std::vector<std::string>{"owner"}));
         }
     }
 
     SendForwardDone("owner", {42});
     SendFinish("owner");
     const auto stored = scheduler_->DrainKvEvents();
-    ASSERT_EQ(stored.size(), 3u);
+    REQUIRE(stored.size() == 3u);
     for (const auto& event : stored) {
-        EXPECT_TRUE(std::holds_alternative<KvBlockStoredEvent>(event));
+        CHECK(std::holds_alternative<KvBlockStoredEvent>(event));
     }
     const auto retry = PlanOnce();
     bool admitted = false;
     for (const auto& operation : retry.Operations()) {
         if (const auto* batch = std::get_if<ForwardBatch>(&operation)) {
-            ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"queued"}));
-            EXPECT_EQ(batch->extend_prefix_lens, (std::vector<std::int32_t>{6}));
+            REQUIRE(batch->request_ids == (std::vector<std::string>{"queued"}));
+            CHECK(batch->extend_prefix_lens == (std::vector<std::int32_t>{6}));
             admitted = true;
         }
     }
-    EXPECT_TRUE(admitted);
-    EXPECT_EQ(scheduler_->WaitingSize(), 0u);
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    CHECK(admitted);
+    CHECK(scheduler_->WaitingSize() == 0u);
+    CHECK(scheduler_->DrainKvEvents().empty());
 }
 
 class LoadBackViaCacheTestSuite : public SchedulerTestSuite {
@@ -105,7 +106,7 @@ protected:
         SendForwardDone("r_seed", {42});
         SendFinish("r_seed");
         const ExecutionPlan seed_stream = PlanOnce();
-        ASSERT_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(seed_stream).empty());
+        REQUIRE_FALSE(ExtractCacheOpsOfKind<WriteBackBatch>(seed_stream).empty());
         AckWriteBacks(seed_stream);
         PlanOnce();
 
@@ -118,7 +119,8 @@ protected:
     }
 };
 
-TEST_F(LoadBackViaCacheTestSuite, LoadBackTriggeredAfterPrefetchPopulatesHostCache) {
+TEST_CASE_METHOD(scheduler_test::Prepared<LoadBackViaCacheTestSuite>,
+                 "LoadBackViaCacheTestSuite.LoadBackTriggeredAfterPrefetchPopulatesHostCache") {
     SetupHostCache();
 
     Submit(MakeRequestSpec("r1", /*num_pages=*/2, /*start=*/1));
@@ -133,28 +135,31 @@ TEST_F(LoadBackViaCacheTestSuite, LoadBackTriggeredAfterPrefetchPopulatesHostCac
             }
         }
     }
-    EXPECT_TRUE(r1_in_forward || !lb.empty())
-        << "host cache hit should trigger LoadBack inline or r1 should be in forward";
+    {
+        INFO("host cache hit should trigger LoadBack inline or r1 should be in forward");
+        CHECK((r1_in_forward || !lb.empty()));
+    }
 }
 
-TEST_F(SchedulerTestSuite, LoadBackNotTriggeredWithoutHostCacheHit) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>,
+                 "SchedulerTestSuite.LoadBackNotTriggeredWithoutHostCacheHit") {
     Submit(MakeRequestSpec("r1", 4));
     auto plan = PlanOnce();
     auto lb = ExtractCacheOpsOfKind<LoadBackBatch>(plan);
-    EXPECT_TRUE(lb.empty());
+    CHECK(lb.empty());
 }
 
-TEST_F(SchedulerTestSuite, NoCacheOpsWhenNoRequests) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>, "SchedulerTestSuite.NoCacheOpsWhenNoRequests") {
     auto plan = PlanOnce();
     auto cache_ops = ExtractCacheOps(plan);
-    EXPECT_TRUE(cache_ops.empty());
+    CHECK(cache_ops.empty());
 }
 
-TEST_F(SchedulerTestSuite, NoCacheOpsPlainRequestNoCacheHit) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>, "SchedulerTestSuite.NoCacheOpsPlainRequestNoCacheHit") {
     Submit(MakeRequestSpec("r1", 2));
     auto plan = PlanOnce();
     auto cache_ops = ExtractCacheOps(plan);
-    EXPECT_TRUE(cache_ops.empty());
+    CHECK(cache_ops.empty());
 }
 
 // A tail hit's copy source may be evicted by a later admission of the same
@@ -177,7 +182,8 @@ protected:
     }
 };
 
-TEST_F(CopySourceRegrantSuite, ACopySourceEvictedInTheSameRoundIsBothCopiedAndZeroed) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CopySourceRegrantSuite>,
+                 "CopySourceRegrantSuite.ACopySourceEvictedInTheSameRoundIsBothCopiedAndZeroed") {
     Submit(RequestSpec{.request_id = "r1", .tokens = {1, 2, 3}});
     PlanOnce();
     SendForwardDone("r1", {42});
@@ -185,24 +191,36 @@ TEST_F(CopySourceRegrantSuite, ACopySourceEvictedInTheSameRoundIsBothCopiedAndZe
     SendForwardDone("r1", {43});
     SendFinish("r1");  // frontier 4: page [3 42] published, nothing new is a tail
     PlanOnce();
-    ASSERT_EQ(scheduler_->TailEntries(), 1u);
+    REQUIRE(scheduler_->TailEntries() == 1u);
 
     Submit(RequestSpec{.request_id = "r2", .tokens = {1, 2, 3, 7}});
     Submit(RequestSpec{.request_id = "r3", .tokens = {101, 102, 103, 104, 105, 106}});
     const ExecutionPlan plan = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, (std::vector<std::string>{"r2", "r3"}));
-    EXPECT_EQ(batch->extend_prefix_lens.at(0), 3) << "r2 resumes at the tail";
-    EXPECT_EQ(batch->extend_prefix_lens.at(1), 0);
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == (std::vector<std::string>{"r2", "r3"}));
+    {
+        INFO("r2 resumes at the tail");
+        CHECK(batch->extend_prefix_lens.at(0) == 3);
+    }
+    CHECK(batch->extend_prefix_lens.at(1) == 0);
     const auto& copies = plan.pages_to_copy.at("full_attention");
-    ASSERT_EQ(copies.size(), 1u);
+    REQUIRE(copies.size() == 1u);
     const auto [source, destination] = copies.front();
-    EXPECT_EQ(batch->BlockTables().at("full_attention").at(0).at(1), destination);
+    CHECK(batch->BlockTables().at("full_attention").at(0).at(1) == destination);
     const auto& zeroed = plan.pages_to_zero.at("full_attention");
-    EXPECT_NE(std::ranges::find(zeroed, source), zeroed.end()) << "r3 took the source once the copy left it cache-only";
-    EXPECT_EQ(std::ranges::find(zeroed, destination), zeroed.end()) << "the copy fills the destination whole";
-    EXPECT_EQ(scheduler_->TailEntries(), 0u) << "the tail left the index with its block";
+    {
+        INFO("r3 took the source once the copy left it cache-only");
+        CHECK(std::ranges::find(zeroed, source) != zeroed.end());
+    }
+    {
+        INFO("the copy fills the destination whole");
+        CHECK(std::ranges::find(zeroed, destination) == zeroed.end());
+    }
+    {
+        INFO("the tail left the index with its block");
+        CHECK(scheduler_->TailEntries() == 0u);
+    }
 }
 
 class DisablePrefixCacheTestSuite : public SchedulerTestSuite {
@@ -214,7 +232,8 @@ protected:
     }
 };
 
-TEST_F(DisablePrefixCacheTestSuite, SamePromptDoesNotReuseDevicePrefix) {
+TEST_CASE_METHOD(scheduler_test::Prepared<DisablePrefixCacheTestSuite>,
+                 "DisablePrefixCacheTestSuite.SamePromptDoesNotReuseDevicePrefix") {
     Submit(MakeRequestSpec("r_seed", 2));
     PlanOnce();
     SendForwardDone("r_seed", {100});
@@ -226,12 +245,12 @@ TEST_F(DisablePrefixCacheTestSuite, SamePromptDoesNotReuseDevicePrefix) {
     auto plan = PlanOnce();
     const auto& op = plan.Operations()[0];
     auto* fwd = std::get_if<ForwardBatch>(&op);
-    ASSERT_NE(fwd, nullptr);
-    ASSERT_EQ(fwd->request_ids.size(), 1u);
-    EXPECT_EQ(fwd->request_ids[0], "r1");
-    EXPECT_EQ(fwd->extend_prefix_lens[0], 0);
-    EXPECT_EQ(fwd->input_lengths[0], 4);
-    EXPECT_TRUE(ExtractCacheOpsOfKind<LoadBackBatch>(plan).empty());
+    REQUIRE(fwd != nullptr);
+    REQUIRE(fwd->request_ids.size() == 1u);
+    CHECK(fwd->request_ids[0] == "r1");
+    CHECK(fwd->extend_prefix_lens[0] == 0);
+    CHECK(fwd->input_lengths[0] == 4);
+    CHECK(ExtractCacheOpsOfKind<LoadBackBatch>(plan).empty());
 }
 
 class StableCandidateOrderingSuite : public SchedulerTestSuite {
@@ -246,7 +265,8 @@ protected:
     }
 };
 
-TEST_F(StableCandidateOrderingSuite, ForwardOperationsFollowSubmissionOrder) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StableCandidateOrderingSuite>,
+                 "StableCandidateOrderingSuite.ForwardOperationsFollowSubmissionOrder") {
     // TP-determinism + FIFO: requests_ is a vector in submission order, and
     // the mirrored schedulers receive identical submission sequences -- so
     // when the loop budget admits only a subset, every rank picks the same
@@ -261,11 +281,15 @@ TEST_F(StableCandidateOrderingSuite, ForwardOperationsFollowSubmissionOrder) {
             ids = fwd->request_ids;
         }
     }
-    ASSERT_EQ(ids.size(), 1u);
-    EXPECT_EQ(ids[0], "r_ccc") << "first submitted, first scheduled";
+    REQUIRE(ids.size() == 1u);
+    {
+        INFO("first submitted, first scheduled");
+        CHECK(ids[0] == "r_ccc");
+    }
 }
 
-TEST_F(StableCandidateOrderingSuite, ForwardBatchIsReproducibleAcrossMirroredSchedulers) {
+TEST_CASE_METHOD(scheduler_test::Prepared<StableCandidateOrderingSuite>,
+                 "StableCandidateOrderingSuite.ForwardBatchIsReproducibleAcrossMirroredSchedulers") {
     // Two scheduler instances fed the SAME submission sequence must build
     // the same batch -- the mirrored-ranks invariant. (Different submission
     // orders legitimately differ: FIFO means arrival order is meaningful.)
@@ -292,14 +316,14 @@ TEST_F(StableCandidateOrderingSuite, ForwardBatchIsReproducibleAcrossMirroredSch
         }
     }
 
-    ASSERT_FALSE(ids_a.empty());
-    EXPECT_EQ(ids_a, ids_b);
+    REQUIRE_FALSE(ids_a.empty());
+    CHECK(ids_a == ids_b);
 }
 
 // A request hashes its full pages for KV events once each, every page chained
 // on the one before: asking for more pages extends the chain, asking for
 // fewer reads a prefix of it.
-TEST(RequestKvEventBlockHashes, ChainEachFullPageOnTheOneBefore) {
+TEST_CASE("RequestKvEventBlockHashes.ChainEachFullPageOnTheOneBefore") {
     Request request(RequestSpec{.request_id = "r", .tokens = {1, 2, 3, 4, 5, 6, 7}}, /*prefix_granularity=*/2,
                     /*awaits_bootstrap=*/false);
     const std::uint64_t first = HashKvBlock(std::vector<std::int32_t>{1, 2}, std::nullopt);
@@ -309,10 +333,13 @@ TEST(RequestKvEventBlockHashes, ChainEachFullPageOnTheOneBefore) {
         const std::span<const std::uint64_t> span = request.KvEventBlockHashes(num_pages);
         return std::vector<std::uint64_t>(span.begin(), span.end());
     };
-    EXPECT_EQ(hashes(2), (std::vector<std::uint64_t>{first, second}));
-    EXPECT_EQ(hashes(3), (std::vector<std::uint64_t>{first, second, third}));
-    EXPECT_EQ(hashes(1), std::vector<std::uint64_t>{first});
-    EXPECT_THROW(request.KvEventBlockHashes(4), std::runtime_error) << "token 7 fills no fourth page";
+    CHECK(hashes(2) == (std::vector<std::uint64_t>{first, second}));
+    CHECK(hashes(3) == (std::vector<std::uint64_t>{first, second, third}));
+    CHECK(hashes(1) == std::vector<std::uint64_t>{first});
+    {
+        INFO("token 7 fills no fourth page");
+        CHECK_THROWS_AS(request.KvEventBlockHashes(4), std::runtime_error);
+    }
 }
 
 class SchedulerKvCacheEventTestSuite : public SchedulerTestSuite {
@@ -327,7 +354,8 @@ protected:
     }
 };
 
-TEST_F(SchedulerKvCacheEventTestSuite, PublishesStoredBlockAndDrainsItOnce) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerKvCacheEventTestSuite>,
+                 "SchedulerKvCacheEventTestSuite.PublishesStoredBlockAndDrainsItOnce") {
     const RequestSpec spec = MakeRequestSpec("r1", 1);
     Submit(spec);
     PlanOnce();
@@ -336,13 +364,14 @@ TEST_F(SchedulerKvCacheEventTestSuite, PublishesStoredBlockAndDrainsItOnce) {
     SendFinish("r1");
 
     std::vector<KvCacheEvent> events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(events[0]).token_ids, spec.tokens);
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    REQUIRE(events.size() == 1u);
+    REQUIRE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
+    CHECK(std::get<KvBlockStoredEvent>(events[0]).token_ids == spec.tokens);
+    CHECK(scheduler_->DrainKvEvents().empty());
 }
 
-TEST_F(SchedulerKvCacheEventTestSuite, PartialPrefillRetractionUsesItsActualTailParent) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerKvCacheEventTestSuite>,
+                 "SchedulerKvCacheEventTestSuite.PartialPrefillRetractionUsesItsActualTailParent") {
     config_.device_allocator.total_pages = 16;
     config_.cache_groups.front().total_pages = 16;
     config_.max_scheduled_tokens = 3;
@@ -351,50 +380,52 @@ TEST_F(SchedulerKvCacheEventTestSuite, PartialPrefillRetractionUsesItsActualTail
     scheduler_ = std::make_unique<Scheduler>(config_);
     Submit(RequestSpec{.request_id = "partial", .tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9}});
     const ExecutionPlan first = PlanOnce();
-    ASSERT_NE(FindForwardBatch(first), nullptr);
-    EXPECT_EQ(FindForwardBatch(first)->input_lengths, std::vector<std::int32_t>{3});
+    REQUIRE(FindForwardBatch(first) != nullptr);
+    CHECK(FindForwardBatch(first)->input_lengths == std::vector<std::int32_t>{3});
     SendForwardDone("partial");
     const ExecutionPlan retraction = PlanOnce();
-    ASSERT_NE(FindSnapshotStore(retraction), nullptr);
+    REQUIRE(FindSnapshotStore(retraction) != nullptr);
     const std::vector<KvCacheEvent> events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 2u);
-    ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
-    ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[1]));
+    REQUIRE(events.size() == 2u);
+    REQUIRE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
+    REQUIRE(std::holds_alternative<KvBlockStoredEvent>(events[1]));
     const auto& page = std::get<KvBlockStoredEvent>(events[0]);
     const auto& tail = std::get<KvBlockStoredEvent>(events[1]);
-    EXPECT_EQ(page.token_ids, (std::vector<std::int32_t>{1, 2}));
-    EXPECT_EQ(tail.token_ids, std::vector<std::int32_t>{3});
-    EXPECT_EQ(tail.parent_block_hash, page.block_hashes.front());
+    CHECK(page.token_ids == (std::vector<std::int32_t>{1, 2}));
+    CHECK(tail.token_ids == std::vector<std::int32_t>{3});
+    CHECK(tail.parent_block_hash == page.block_hashes.front());
 }
 
-TEST_F(SchedulerKvCacheEventTestSuite, PublishesRemovalWhenAdmissionEvictsBlock) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerKvCacheEventTestSuite>,
+                 "SchedulerKvCacheEventTestSuite.PublishesRemovalWhenAdmissionEvictsBlock") {
     Submit(MakeRequestSpec("seed", 1));
     PlanOnce();
     SendForwardDone("seed", {42});
     SendFinish("seed");  // quiescent: publishes its page and releases its blocks at once
 
     std::vector<KvCacheEvent> stored = scheduler_->DrainKvEvents();
-    ASSERT_EQ(stored.size(), 1u);
+    REQUIRE(stored.size() == 1u);
     const std::uint64_t stored_hash = std::get<KvBlockStoredEvent>(stored[0]).block_hashes.front();
 
     // The filler takes two of the three free blocks; the replacement's
     // admission then evicts the seed's page for its second.
     Submit(MakeRequestSpec("filler", 1, 100));
     PlanOnce();
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    CHECK(scheduler_->DrainKvEvents().empty());
     Submit(MakeRequestSpec("replacement", 1, 200));
     PlanOnce();
 
     std::vector<KvCacheEvent> removed = scheduler_->DrainKvEvents();
-    ASSERT_EQ(removed.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<KvBlockRemovedEvent>(removed[0]));
-    EXPECT_EQ(std::get<KvBlockRemovedEvent>(removed[0]).block_hashes, std::vector<std::uint64_t>{stored_hash});
+    REQUIRE(removed.size() == 1u);
+    REQUIRE(std::holds_alternative<KvBlockRemovedEvent>(removed[0]));
+    CHECK(std::get<KvBlockRemovedEvent>(removed[0]).block_hashes == std::vector<std::uint64_t>{stored_hash});
 }
 
 // A finish whose frontier is not page-aligned publishes the partial page as a
 // tail: one more BlockStored whose token_ids are the rows below T (shorter
 // than block_size), chained to the last full page, and removed with it.
-TEST_F(SchedulerKvCacheEventTestSuite, PublishesATailDescriptorAtAnUnalignedFinish) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerKvCacheEventTestSuite>,
+                 "SchedulerKvCacheEventTestSuite.PublishesATailDescriptorAtAnUnalignedFinish") {
     config_.device_allocator.total_pages = 5;
     config_.cache_groups.front().total_pages = config_.device_allocator.total_pages;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
@@ -405,33 +436,36 @@ TEST_F(SchedulerKvCacheEventTestSuite, PublishesATailDescriptorAtAnUnalignedFini
     SendFinish("r1");  // computed tokens [1 2 3]: page [1 2] and the tail [3]
 
     std::vector<KvCacheEvent> events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 2u);
-    ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
-    ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[1]));
+    REQUIRE(events.size() == 2u);
+    REQUIRE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
+    REQUIRE(std::holds_alternative<KvBlockStoredEvent>(events[1]));
     const auto& page = std::get<KvBlockStoredEvent>(events[0]);
     const auto& tail = std::get<KvBlockStoredEvent>(events[1]);
-    EXPECT_EQ(page.token_ids, (std::vector<std::int32_t>{1, 2}));
-    EXPECT_FALSE(page.parent_block_hash.has_value());
-    EXPECT_EQ(tail.token_ids, (std::vector<std::int32_t>{3}));
-    EXPECT_EQ(tail.parent_block_hash, page.block_hashes.front()) << "the tail chains to the last full page";
-    EXPECT_EQ(tail.block_size, PrefixGranularity());
-    EXPECT_NE(tail.block_hashes.front(), page.block_hashes.front());
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    CHECK(page.token_ids == (std::vector<std::int32_t>{1, 2}));
+    CHECK_FALSE(page.parent_block_hash.has_value());
+    CHECK(tail.token_ids == (std::vector<std::int32_t>{3}));
+    {
+        INFO("the tail chains to the last full page");
+        CHECK(tail.parent_block_hash == page.block_hashes.front());
+    }
+    CHECK(tail.block_size == PrefixGranularity());
+    CHECK(tail.block_hashes.front() != page.block_hashes.front());
+    CHECK(scheduler_->DrainKvEvents().empty());
 
     // Two prompts sharing nothing fill the pool: the first takes the two
     // free blocks, the second's admission evicts both boundaries, the tail
     // (deeper) first.
     Submit(MakeRequestSpec("filler", 1, 100));
     PlanOnce();
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    CHECK(scheduler_->DrainKvEvents().empty());
     Submit(MakeRequestSpec("replacement", 1, 200));
     PlanOnce();
     std::vector<KvCacheEvent> removed = scheduler_->DrainKvEvents();
-    ASSERT_EQ(removed.size(), 2u);
-    ASSERT_TRUE(std::holds_alternative<KvBlockRemovedEvent>(removed[0]));
-    ASSERT_TRUE(std::holds_alternative<KvBlockRemovedEvent>(removed[1]));
-    EXPECT_EQ(std::get<KvBlockRemovedEvent>(removed[0]).block_hashes, tail.block_hashes);
-    EXPECT_EQ(std::get<KvBlockRemovedEvent>(removed[1]).block_hashes, page.block_hashes);
+    REQUIRE(removed.size() == 2u);
+    REQUIRE(std::holds_alternative<KvBlockRemovedEvent>(removed[0]));
+    REQUIRE(std::holds_alternative<KvBlockRemovedEvent>(removed[1]));
+    CHECK(std::get<KvBlockRemovedEvent>(removed[0]).block_hashes == tail.block_hashes);
+    CHECK(std::get<KvBlockRemovedEvent>(removed[1]).block_hashes == page.block_hashes);
 }
 
 class HybridKvCacheEventTestSuite : public SchedulerKvCacheEventTestSuite {
@@ -450,7 +484,8 @@ protected:
 };
 
 // A State group has no token span, so a tail boundary's residency must not ask it for a block granularity.
-TEST_F(HybridKvCacheEventTestSuite, DrainsATailBoundaryAlongsideAStateGroup) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HybridKvCacheEventTestSuite>,
+                 "HybridKvCacheEventTestSuite.DrainsATailBoundaryAlongsideAStateGroup") {
     Submit(RequestSpec{.request_id = "r1", .tokens = {1, 2, 3}});
     PlanOnce();
     SendForwardDone("r1", {42});
@@ -459,20 +494,20 @@ TEST_F(HybridKvCacheEventTestSuite, DrainsATailBoundaryAlongsideAStateGroup) {
     // Only the prompt end has state, but the router needs the history parent
     // before the tail can refer to it. This does not grant a state-cache hit.
     std::vector<KvCacheEvent> events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 2u);
+    REQUIRE(events.size() == 2u);
     const auto& page = std::get<KvBlockStoredEvent>(events[0]);
     const auto& tail = std::get<KvBlockStoredEvent>(events[1]);
-    EXPECT_EQ(page.token_ids, (std::vector<std::int32_t>{1, 2}));
-    EXPECT_FALSE(page.parent_block_hash);
-    EXPECT_EQ(tail.token_ids, (std::vector<std::int32_t>{3}));
-    EXPECT_EQ(tail.parent_block_hash, page.block_hashes.front());
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    CHECK(page.token_ids == (std::vector<std::int32_t>{1, 2}));
+    CHECK_FALSE(page.parent_block_hash);
+    CHECK(tail.token_ids == (std::vector<std::int32_t>{3}));
+    CHECK(tail.parent_block_hash == page.block_hashes.front());
+    CHECK(scheduler_->DrainKvEvents().empty());
 
     Submit(RequestSpec{.request_id = "repeat", .tokens = {1, 2, 3}});
     const ExecutionPlan first = PlanOnce();
     const ForwardBatch* batch = FindForwardBatch(first);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens.at(0), 0);
+    REQUIRE(batch != nullptr);
+    CHECK(batch->extend_prefix_lens.at(0) == 0);
     // The first repeat creates a checkpoint at the history junction. A later
     // repeat may reuse it, whereas the complete prompt-end state cannot supply
     // the logits for the prompt's last token.
@@ -484,8 +519,8 @@ TEST_F(HybridKvCacheEventTestSuite, DrainsATailBoundaryAlongsideAStateGroup) {
     Submit(RequestSpec{.request_id = "hit", .tokens = {1, 2, 3}});
     const ExecutionPlan repeated = PlanOnce();
     batch = FindForwardBatch(repeated);
-    ASSERT_NE(batch, nullptr);
-    EXPECT_EQ(batch->extend_prefix_lens.at(0), 2);
+    REQUIRE(batch != nullptr);
+    CHECK(batch->extend_prefix_lens.at(0) == 2);
 }
 
 class UnsupportedKvCacheEventLayoutSuite : public HybridKvCacheEventTestSuite {
@@ -497,7 +532,8 @@ protected:
     }
 };
 
-TEST_F(UnsupportedKvCacheEventLayoutSuite, RejectsEventsWithoutHistoryButKeepsServingLayouts) {
+TEST_CASE_METHOD(scheduler_test::Prepared<UnsupportedKvCacheEventLayoutSuite>,
+                 "UnsupportedKvCacheEventLayoutSuite.RejectsEventsWithoutHistoryButKeepsServingLayouts") {
     for (const bool state : {false, true}) {
         for (const bool window : {false, true}) {
             if (!state && !window) continue;
@@ -514,15 +550,14 @@ TEST_F(UnsupportedKvCacheEventLayoutSuite, RejectsEventsWithoutHistoryButKeepsSe
                     swa.replayable = replayable;
                     cfg.cache_groups.push_back(swa);
                 }
-                SCOPED_TRACE(::testing::Message()
-                             << "state=" << state << " window=" << window << " replayable=" << replayable);
+                INFO("state=" << state << " window=" << window << " replayable=" << replayable);
                 SetTestSnapshotPool(cfg);
                 cfg.enable_kv_cache_events = true;
                 try {
                     Scheduler rejected(WithHostPackingFromDevice(cfg));
-                    FAIL() << "unsupported event layout was accepted";
+                    FAIL("unsupported event layout was accepted");
                 } catch (const std::invalid_argument& error) {
-                    EXPECT_NE(std::string(error.what()).find("KV cache events require"), std::string::npos);
+                    CHECK(std::string(error.what()).find("KV cache events require") != std::string::npos);
                 }
                 cfg.enable_kv_cache_events = false;
                 scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
@@ -530,16 +565,16 @@ TEST_F(UnsupportedKvCacheEventLayoutSuite, RejectsEventsWithoutHistoryButKeepsSe
                 PlanOnce();
                 SendForwardDone("seed", {42});
                 SendFinish("seed");
-                EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
-                EXPECT_TRUE(scheduler_->ClearCache());
+                CHECK(scheduler_->DrainKvEvents().empty());
+                CHECK(scheduler_->ClearCache());
             }
         }
     }
 }
 
-TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShards) {
+TEST_CASE("KvCacheEventStatusTest.HistoryCountsMatchPerKeyResidencyAcrossTiersAndShards") {
     for (const std::int32_t tail_tokens : {0, 1, 2, 3, 4, 5, 6, 7}) {
-        SCOPED_TRACE(tail_tokens);
+        INFO(tail_tokens);
         BlockPool device(12, {4, 2, 1, 1});
         BlockPool host(12, {4, 2, 1, 1});
         const std::array specs{
@@ -573,9 +608,8 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
             for (const auto& key : history) {
                 complete &= coordinator.GroupPrefixIndex(key.group_id).Contains(device, key);
             }
-            EXPECT_EQ(
-                coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable,
-                complete);
+            CHECK(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable ==
+                  complete);
         };
         const auto store = [&](BlockPool& pool, const CacheKey& key) {
             auto block = pool.AcquireBlock(key.group_id);
@@ -585,17 +619,23 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
         const auto remove_from = [&](BlockPool& pool, const CacheKey& key) {
             auto& index = coordinator.GroupPrefixIndex(key.group_id);
             const auto entry = index.Inspect(pool, key);
-            ASSERT_TRUE(entry.has_value());
-            EXPECT_TRUE(index.Evict(pool, entry->location).has_value());
+            REQUIRE(entry.has_value());
+            CHECK(index.Evict(pool, entry->location).has_value());
         };
         const auto remove = [&](const CacheKey& key) { remove_from(device, key); };
         check();
-        EXPECT_FALSE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).host_publishable);
+        CHECK_FALSE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).host_publishable);
         for (const auto& key : history) store(host, key);
         check();  // Host history must not satisfy Device publication.
         const auto on_host = coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true);
-        EXPECT_TRUE(on_host.host_publishable) << "complete Host history publishes on the Host medium";
-        EXPECT_TRUE(on_host.retains_descriptor) << "a Host entry keeps the descriptor";
+        {
+            INFO("complete Host history publishes on the Host medium");
+            CHECK(on_host.host_publishable);
+        }
+        {
+            INFO("a Host entry keeps the descriptor");
+            CHECK(on_host.retains_descriptor);
+        }
         const CacheKey state{.group_id = 2, .content_hash = boundary.content_hash};
         const CacheKey swa{.group_id = 3, .content_hash = boundary.content_hash};
         store(device, state);
@@ -605,13 +645,12 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
             store(device, key);
             check();
         }
-        EXPECT_TRUE(
-            coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable);
+        CHECK(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable);
         remove(state);
         remove(swa);
         check();  // Complete history remains publishable without auxiliary state.
-        EXPECT_EQ(coordinator.Store().DeviceBoundaryResidency(boundary, tail_tokens),
-                  CacheStore::BoundaryResidency::kPartial);
+        CHECK(coordinator.Store().DeviceBoundaryResidency(boundary, tail_tokens) ==
+              CacheStore::BoundaryResidency::kPartial);
         store(device, state);
         store(device, swa);
         // Removing any sub-block of either sharded Full group withdraws the
@@ -619,7 +658,7 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
         for (const auto& key : history) {
             remove(key);
             check();
-            EXPECT_FALSE(
+            CHECK_FALSE(
                 coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).device_publishable);
             store(device, key);
             check();
@@ -628,17 +667,18 @@ TEST(KvCacheEventStatusTest, HistoryCountsMatchPerKeyResidencyAcrossTiersAndShar
             remove(key);
             check();
         }
-        EXPECT_TRUE(
-            coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).retains_descriptor);
+        CHECK(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).retains_descriptor);
         remove(state);
         remove(swa);
         check();
-        EXPECT_TRUE(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).retains_descriptor)
-            << "the Host history still holds the boundary";
+        {
+            INFO("the Host history still holds the boundary");
+            CHECK(coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true).retains_descriptor);
+        }
         for (const auto& key : history) remove_from(host, key);
         const auto gone = coordinator.GetBoundaryEventStatus(boundary, tail_tokens, /*disk_enabled=*/true);
-        EXPECT_FALSE(gone.host_publishable);
-        EXPECT_FALSE(gone.retains_descriptor);
+        CHECK_FALSE(gone.host_publishable);
+        CHECK_FALSE(gone.retains_descriptor);
     }
 }
 
@@ -656,21 +696,22 @@ protected:
     }
 };
 
-TEST_F(FullSwaStateKvCacheEventTestSuite, WindowDoesNotLeaveHolesInHistoryEvents) {
+TEST_CASE_METHOD(scheduler_test::Prepared<FullSwaStateKvCacheEventTestSuite>,
+                 "FullSwaStateKvCacheEventTestSuite.WindowDoesNotLeaveHolesInHistoryEvents") {
     Submit(RequestSpec{.request_id = "seed", .tokens = {1, 2, 3, 4, 5, 6}});
     PlanOnce();
     SendForwardDone("seed", {42});
     SendFinish("seed");
     const auto events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 3u);
+    REQUIRE(events.size() == 3u);
     std::optional<std::uint64_t> parent;
     for (const auto& event : events) {
         const auto& block = std::get<KvBlockStoredEvent>(event);
-        EXPECT_EQ(block.parent_block_hash, parent);
+        CHECK(block.parent_block_hash == parent);
         parent = block.block_hashes.front();
     }
-    ASSERT_TRUE(scheduler_->ClearCache());
-    EXPECT_EQ(scheduler_->DrainKvEvents().size(), 3u);
+    REQUIRE(scheduler_->ClearCache());
+    CHECK(scheduler_->DrainKvEvents().size() == 3u);
 }
 
 class MultiGroupKvCacheEventTestSuite : public SchedulerTestSuite {
@@ -688,7 +729,8 @@ protected:
     }
 };
 
-TEST_F(MultiGroupKvCacheEventTestSuite, PublishesOneEventAfterAllGroupsCacheBoundary) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MultiGroupKvCacheEventTestSuite>,
+                 "MultiGroupKvCacheEventTestSuite.PublishesOneEventAfterAllGroupsCacheBoundary") {
     Submit(MakeRequestSpec("r1", 1));
     PlanOnce();
     SendForwardDone("r1", {42});
@@ -696,8 +738,8 @@ TEST_F(MultiGroupKvCacheEventTestSuite, PublishesOneEventAfterAllGroupsCacheBoun
     SendFinish("r1");
 
     std::vector<KvCacheEvent> events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 1u);
-    EXPECT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
+    REQUIRE(events.size() == 1u);
+    CHECK(std::holds_alternative<KvBlockStoredEvent>(events[0]));
 }
 
 class SubpageKvCacheEventTestSuite : public SchedulerKvCacheEventTestSuite {
@@ -714,7 +756,8 @@ protected:
     }
 };
 
-TEST_F(SubpageKvCacheEventTestSuite, PublishesOneEventAfterAllChildBlocksCacheBoundary) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SubpageKvCacheEventTestSuite>,
+                 "SubpageKvCacheEventTestSuite.PublishesOneEventAfterAllChildBlocksCacheBoundary") {
     const RequestSpec spec = MakeRequestSpec("r1", 1);
     Submit(spec);
     PlanOnce();
@@ -723,19 +766,20 @@ TEST_F(SubpageKvCacheEventTestSuite, PublishesOneEventAfterAllChildBlocksCacheBo
     SendFinish("r1");
 
     std::vector<KvCacheEvent> events = scheduler_->DrainKvEvents();
-    ASSERT_EQ(events.size(), 1u);
-    ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
-    EXPECT_EQ(std::get<KvBlockStoredEvent>(events[0]).token_ids, spec.tokens);
+    REQUIRE(events.size() == 1u);
+    REQUIRE(std::holds_alternative<KvBlockStoredEvent>(events[0]));
+    CHECK(std::get<KvBlockStoredEvent>(events[0]).token_ids == spec.tokens);
 }
 
-TEST_F(SubpageKvCacheEventTestSuite, PublishesRemovalWhenAnyChildBlockIsEvicted) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SubpageKvCacheEventTestSuite>,
+                 "SubpageKvCacheEventTestSuite.PublishesRemovalWhenAnyChildBlockIsEvicted") {
     Submit(MakeRequestSpec("seed", 2));
     PlanOnce();
     SendForwardDone("seed", {42});
     SendFinish("seed");  // quiescent: publishes its pages and releases its blocks at once
 
     std::vector<KvCacheEvent> stored = scheduler_->DrainKvEvents();
-    ASSERT_EQ(stored.size(), 2u);
+    REQUIRE(stored.size() == 2u);
     const std::uint64_t first_stored_hash = std::get<KvBlockStoredEvent>(stored[0]).block_hashes.front();
     const std::uint64_t second_stored_hash = std::get<KvBlockStoredEvent>(stored[1]).block_hashes.front();
 
@@ -745,15 +789,15 @@ TEST_F(SubpageKvCacheEventTestSuite, PublishesRemovalWhenAnyChildBlockIsEvicted)
     PlanOnce();
 
     std::vector<KvCacheEvent> removed = scheduler_->DrainKvEvents();
-    ASSERT_EQ(removed.size(), 2u);
+    REQUIRE(removed.size() == 2u);
     std::unordered_set<std::uint64_t> remaining_hashes{first_stored_hash, second_stored_hash};
     for (const KvCacheEvent& event : removed) {
-        ASSERT_TRUE(std::holds_alternative<KvBlockRemovedEvent>(event));
+        REQUIRE(std::holds_alternative<KvBlockRemovedEvent>(event));
         const auto& removed_hashes = std::get<KvBlockRemovedEvent>(event).block_hashes;
-        ASSERT_EQ(removed_hashes.size(), 1u);
-        EXPECT_EQ(remaining_hashes.erase(removed_hashes[0]), 1u);
+        REQUIRE(removed_hashes.size() == 1u);
+        CHECK(remaining_hashes.erase(removed_hashes[0]) == 1u);
     }
-    EXPECT_TRUE(remaining_hashes.empty());
+    CHECK(remaining_hashes.empty());
 }
 
 class PrefillRoleKvCacheEventTestSuite : public SchedulerKvCacheEventTestSuite {
@@ -787,7 +831,8 @@ protected:
 // request's cached copy of a page this request recomputed, the boundary is
 // removed and stored again within one Admit: the net state is unchanged, and
 // the boundary's descriptor must survive for its later removal.
-TEST_F(PrefillRoleKvCacheEventTestSuite, AdmissionThatEvictsAndRepublishesABoundaryKeepsItPublished) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillRoleKvCacheEventTestSuite>,
+                 "PrefillRoleKvCacheEventTestSuite.AdmissionThatEvictsAndRepublishesABoundaryKeepsItPublished") {
     RequestSpec seed = MakeRequestSpec("seed", 3);
     seed.tokens.resize(5);
     // dup shares seed's first two pages, then diverges.
@@ -803,25 +848,25 @@ TEST_F(PrefillRoleKvCacheEventTestSuite, AdmissionThatEvictsAndRepublishesABound
     // Neither prompt is cached yet: both compute the shared pages.
     const ExecutionPlan first_round = PlanOnce();
     const ForwardBatch* first = FindForwardBatch(first_round);
-    ASSERT_NE(first, nullptr);
-    EXPECT_EQ(first->request_ids, (std::vector<std::string>{"seed", "dup"}));
-    EXPECT_EQ(first->input_lengths, (std::vector<std::int32_t>{5, 4}));
+    REQUIRE(first != nullptr);
+    CHECK(first->request_ids == (std::vector<std::string>{"seed", "dup"}));
+    CHECK(first->input_lengths == (std::vector<std::int32_t>{5, 4}));
 
     // seed's remote decode publishes the shared pages; dup's next chunk does
     // not fit while seed still holds its pages for the PD transfer.
     SendForwardDone("seed", {42});
     SendForwardDone("dup");  // its first chunk landed: KV only
     const ExecutionPlan second_round = PlanOnce();
-    ASSERT_TRUE(second_round.remote_decode.has_value());
+    REQUIRE(second_round.remote_decode.has_value());
     const ForwardBatch* second = FindForwardBatch(second_round);
-    ASSERT_NE(second, nullptr);
-    EXPECT_TRUE(second->request_ids.empty());
+    REQUIRE(second != nullptr);
+    CHECK(second->request_ids.empty());
     std::vector<std::uint64_t> shared_hashes;
     for (const KvCacheEvent& event : scheduler_->DrainKvEvents()) {
-        ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(event));
+        REQUIRE(std::holds_alternative<KvBlockStoredEvent>(event));
         shared_hashes.push_back(std::get<KvBlockStoredEvent>(event).block_hashes.front());
     }
-    ASSERT_EQ(shared_hashes.size(), 2u);
+    REQUIRE(shared_hashes.size() == 2u);
 
     // The PD ACK leaves seed's copies cached and evictable. dup's last chunk
     // (positions 4..9) plus its one-token decode reserve spans pages 2..5,
@@ -829,28 +874,28 @@ TEST_F(PrefillRoleKvCacheEventTestSuite, AdmissionThatEvictsAndRepublishesABound
     // page, then publishes its own.
     SendPdSucceeded("seed");
     const std::int32_t pages_needed = 4;
-    ASSERT_LT(scheduler_->CacheGroupAvailablePages("full_attention"), pages_needed);
+    REQUIRE(scheduler_->CacheGroupAvailablePages("full_attention") < pages_needed);
     const ExecutionPlan third_round = PlanOnce();
     const ForwardBatch* third = FindForwardBatch(third_round);
-    ASSERT_NE(third, nullptr);
-    EXPECT_EQ(third->request_ids, std::vector<std::string>{"dup"});
-    EXPECT_EQ(third->extend_prefix_lens, std::vector<std::int32_t>{4});
-    EXPECT_EQ(third->input_lengths, std::vector<std::int32_t>{6});
-    EXPECT_TRUE(scheduler_->DrainKvEvents().empty());
+    REQUIRE(third != nullptr);
+    CHECK(third->request_ids == std::vector<std::string>{"dup"});
+    CHECK(third->extend_prefix_lens == std::vector<std::int32_t>{4});
+    CHECK(third->input_lengths == std::vector<std::int32_t>{6});
+    CHECK(scheduler_->DrainKvEvents().empty());
 
     // Both shared pages are still published: flushing the cache removes them.
     SendForwardDone("dup", {42});
-    ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+    REQUIRE(PlanOnce().remote_decode.has_value());
     SendPdSucceeded("dup");
     scheduler_->DrainKvEvents();  // dup's own later pages
-    ASSERT_TRUE(scheduler_->ClearL1Cache());
+    REQUIRE(scheduler_->ClearL1Cache());
     std::unordered_set<std::uint64_t> removed;
     for (const KvCacheEvent& event : scheduler_->DrainKvEvents()) {
-        ASSERT_TRUE(std::holds_alternative<KvBlockRemovedEvent>(event));
+        REQUIRE(std::holds_alternative<KvBlockRemovedEvent>(event));
         removed.insert(std::get<KvBlockRemovedEvent>(event).block_hashes.front());
     }
     for (const std::uint64_t hash : shared_hashes) {
-        EXPECT_TRUE(removed.contains(hash));
+        CHECK(removed.contains(hash));
     }
 }
 
@@ -888,10 +933,10 @@ protected:
         SendBootstrapped(spec.request_id);
         const ExecutionPlan compute_round = PlanOnce();
         const ForwardBatch* batch = FindForwardBatch(compute_round);
-        ASSERT_NE(batch, nullptr);
-        ASSERT_EQ(batch->request_ids, std::vector<std::string>{spec.request_id});
+        REQUIRE(batch != nullptr);
+        REQUIRE(batch->request_ids == std::vector<std::string>{spec.request_id});
         SendForwardDone(spec.request_id, {42});
-        ASSERT_TRUE(PlanOnce().remote_decode.has_value());
+        REQUIRE(PlanOnce().remote_decode.has_value());
         if (ack) {
             SendPdSucceeded(spec.request_id);
         }
@@ -904,17 +949,18 @@ protected:
 // events parent-first: consumers resolve each event's parent_block_hash
 // against what they have already received, so a child arriving ahead of its
 // parent is dropped.
-TEST_F(SkewedGroupPrefillKvCacheEventTestSuite, RepublishedRunEmitsStoredParentFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SkewedGroupPrefillKvCacheEventTestSuite>,
+                 "SkewedGroupPrefillKvCacheEventTestSuite.RepublishedRunEmitsStoredParentFirst") {
     // seed publishes a three-boundary chain; the evictions below strip it
     // from its suffix.
     RequestSpec seed = MakeRequestSpec("seed", 3);
     RunPrefill(seed, /*ack=*/true);
     std::vector<std::uint64_t> chain_hashes;
     for (const KvCacheEvent& event : scheduler_->DrainKvEvents()) {
-        ASSERT_TRUE(std::holds_alternative<KvBlockStoredEvent>(event));
+        REQUIRE(std::holds_alternative<KvBlockStoredEvent>(event));
         chain_hashes.push_back(std::get<KvBlockStoredEvent>(event).block_hashes.front());
     }
-    ASSERT_EQ(chain_hashes.size(), 3u);
+    REQUIRE(chain_hashes.size() == 3u);
 
     // filler1's admission evicts across the groups' skewed ranks, taking the
     // chain's fine-group pages and some coarse residues from the back. The
@@ -927,8 +973,8 @@ TEST_F(SkewedGroupPrefillKvCacheEventTestSuite, RepublishedRunEmitsStoredParentF
             removed.insert(std::get<KvBlockRemovedEvent>(event).block_hashes.front());
         }
     }
-    EXPECT_TRUE(removed.contains(chain_hashes[0]));
-    EXPECT_TRUE(removed.contains(chain_hashes[1]));
+    CHECK(removed.contains(chain_hashes[0]));
+    CHECK(removed.contains(chain_hashes[1]));
 
     // No drain from here on: the window covers everything below, as one
     // production round covers one admission that evicts and one that
@@ -953,7 +999,7 @@ TEST_F(SkewedGroupPrefillKvCacheEventTestSuite, RepublishedRunEmitsStoredParentF
             stored_order.push_back(hash);
         }
     }
-    EXPECT_EQ(stored_order, chain_hashes);
+    CHECK(stored_order == chain_hashes);
 }
 
 // A full and a sliding group whose window (six tokens over four-token pages)
@@ -989,13 +1035,18 @@ protected:
         for (const KvCacheEvent& event : scheduler_->DrainKvEvents()) {
             if (const auto* removed = std::get_if<KvBlockRemovedEvent>(&event)) {
                 for (const std::uint64_t hash : removed->block_hashes) {
-                    EXPECT_EQ(stored_.erase(hash), 1u) << "a removal names a boundary never stored";
+                    {
+                        INFO("a removal names a boundary never stored");
+                        CHECK(stored_.erase(hash) == 1u);
+                    }
                 }
                 continue;
             }
             const auto& stored = std::get<KvBlockStoredEvent>(event);
-            EXPECT_TRUE(stored_.emplace(stored.block_hashes.front(), stored.token_ids).second)
-                << "a boundary is stored twice";
+            {
+                INFO("a boundary is stored twice");
+                CHECK(stored_.emplace(stored.block_hashes.front(), stored.token_ids).second);
+            }
         }
     }
     ExecutionPlan PlanAndDrain() {
@@ -1018,55 +1069,65 @@ protected:
 // r's page completion at 12 (plan 9) publishes the window behind it, rows 7 to
 // 11: its private copy of page 1 goes into the index under page 1's hash,
 // whose descriptor that publication registers again.
-TEST_F(SlidingWindowRestoreKvCacheEventTestSuite,
-       APageCompletionAfterAPoolRestoreRegistersThePageItsWindowReachesBackInto) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SlidingWindowRestoreKvCacheEventTestSuite>,
+                 "SlidingWindowRestoreKvCacheEventTestSuite."
+                 "APageCompletionAfterAPoolRestoreRegistersThePageItsWindowReachesBackInto") {
     Submit(RequestSpec{.request_id = "r", .tokens = MakeTokens(8), .max_new_tokens = 6});
     PlanAndDrain();  // plan 1: r's prefill
     SendForwardDone("r", {101});
     PlanAndDrain();  // plan 2: the first decode publishes both prompt pages
-    EXPECT_TRUE(Stored({1, 2, 3, 4}));
-    EXPECT_TRUE(Stored({5, 6, 7, 8}));
+    CHECK(Stored({1, 2, 3, 4}));
+    CHECK(Stored({5, 6, 7, 8}));
     SendForwardDone("r", {102});
     PlanAndDrain();
     SendForwardDone("r", {103});
     PlanAndDrain();
     SendForwardDone("r", {104});
     const ExecutionPlan retraction = PlanAndDrain();  // plan 5
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    EXPECT_TRUE(Stored({101, 102, 103}));
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    CHECK(Stored({101, 102, 103}));
 
     Submit(RequestSpec{.request_id = "o", .tokens = MakeTokens(8, 200), .max_new_tokens = 2});
-    ASSERT_EQ(FindForwardBatch(PlanAndDrain())->request_ids, std::vector<std::string>{"o"});  // plan 6
-    ASSERT_EQ(scheduler_->EmptyLcmBlocks(), 0);
-    ASSERT_TRUE(Stored({5, 6, 7, 8})) << "o's admission evicted nothing";
+    REQUIRE(FindForwardBatch(PlanAndDrain())->request_ids == std::vector<std::string>{"o"});  // plan 6
+    REQUIRE(scheduler_->EmptyLcmBlocks() == 0);
+    {
+        INFO("o's admission evicted nothing");
+        REQUIRE(Stored({5, 6, 7, 8}));
+    }
     AckImageStores(retraction);
     SendForwardDone("o", {300});
     const ExecutionPlan readmit = PlanAndDrain();  // plan 7: the restore, beside o's first decode
     const SnapshotRestoreBatch* restore = FindRestore(readmit);
-    ASSERT_NE(restore, nullptr);
-    ASSERT_EQ(restore->request_ids, std::vector<std::string>{"r"});
+    REQUIRE(restore != nullptr);
+    REQUIRE(restore->request_ids == std::vector<std::string>{"r"});
     for (const std::string& hash : restore->content_hashes.at(0)) {
-        EXPECT_TRUE(hash.empty()) << "every row is a private copy";
+        {
+            INFO("every row is a private copy");
+            CHECK(hash.empty());
+        }
     }
-    ASSERT_EQ(scheduler_->AvailableLcmBlocks(), 0) << "no cache-only entry of r's is left";
-    EXPECT_FALSE(Stored({1, 2, 3, 4}));
-    EXPECT_FALSE(Stored({5, 6, 7, 8}));
-    EXPECT_FALSE(Stored({101, 102, 103}));
+    {
+        INFO("no cache-only entry of r's is left");
+        REQUIRE(scheduler_->AvailableLcmBlocks() == 0);
+    }
+    CHECK_FALSE(Stored({1, 2, 3, 4}));
+    CHECK_FALSE(Stored({5, 6, 7, 8}));
+    CHECK_FALSE(Stored({101, 102, 103}));
     AckRestores(readmit);
     Drain();
     SendForwardDone("o", {301});
     SendFinish("o");
 
-    ASSERT_EQ(FindForwardBatch(PlanAndDrain())->request_ids, std::vector<std::string>{"r"});  // plan 8
+    REQUIRE(FindForwardBatch(PlanAndDrain())->request_ids == std::vector<std::string>{"r"});  // plan 8
     SendForwardDone("r", {105});
     PlanAndDrain();  // plan 9
     // Registration still succeeds after the private pool restore, but the
     // earlier history pages are not published. An orphan cannot be routed.
-    EXPECT_FALSE(Stored({101, 102, 103, 104}));
+    CHECK_FALSE(Stored({101, 102, 103, 104}));
     SendForwardDone("r", {106});
     SendFinish("r");
     PlanAndDrain();
-    EXPECT_EQ(scheduler_->RequestTokenSize("r"), -1);
+    CHECK(scheduler_->RequestTokenSize("r") == -1);
 }
 
 // One prefill row of a plan: the request, the prompt positions it computes
@@ -1172,7 +1233,10 @@ protected:
                     .prompt = batch->prefill_lengths[i],
                 });
             }
-            EXPECT_TRUE(CompletingPrefillsFormAPrefix(*batch)) << ::testing::PrintToString(rows);
+            {
+                INFO(Catch::Detail::stringify(rows));
+                CHECK(CompletingPrefillsFormAPrefix(*batch));
+            }
             // Each row's block table is its own request's -- the row of the
             // chunk that gave way too, moved behind the prompts it carries: a
             // page for every position up to the chunk's end and, when the
@@ -1182,9 +1246,11 @@ protected:
                 const std::vector<std::int32_t>& pages = tables.at("full_attention")[i];
                 const std::int32_t extent =
                     rows[i].end + (rows[i].end == rows[i].prompt ? config_.decode_input_tokens : 0);
-                EXPECT_EQ(std::ranges::count_if(pages, [](std::int32_t page) { return page > 0; }),
-                          (extent + kPage - 1) / kPage)
-                    << rows[i];
+                {
+                    INFO(rows[i]);
+                    CHECK((std::ranges::count_if(pages, [](std::int32_t page) { return page > 0; })) ==
+                          (extent + kPage - 1) / kPage);
+                }
             }
         }
         handed_off_ = plan.remote_decode ? plan.remote_decode->request_ids : std::vector<std::string>{};
@@ -1212,7 +1278,7 @@ protected:
                 return;
             }
         }
-        ADD_FAILURE() << id << " was not handed off";
+        FAIL_CHECK(id << " was not handed off");
     }
 
     // A prompt sharing `shared`'s tokens, then `tail` of its own.
@@ -1233,68 +1299,72 @@ protected:
 
 // Off, a long prompt's chunk takes the whole budget and holds the head of
 // line: the short prompts behind it wait.
-TEST_F(PrefillChunkYieldSuite, OffTheLongChunkRunsAlone) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>, "PrefillChunkYieldSuite.OffTheLongChunkRunsAlone") {
     Restart(0);
     SubmitPrompt("long", MakeTokens(100, 1000));
     SubmitPrompt("s1", MakeTokens(6, 2000));
     SubmitPrompt("s2", MakeTokens(6, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 32, 64, 100}}));
 }
 
 // A resident chunk that cannot finish ends on the page at 52 (32 + 32 - 11
 // rounded down), leaving 12 tokens, enough for both waiting prompts' 11: they
 // complete in its forward, ahead of it, wait for their results and leave on
 // the next plan's remote decode, while the long prompt keeps the head of line.
-TEST_F(PrefillChunkYieldSuite, AResidentChunkGivesWayToWholePromptsBehindIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AResidentChunkGivesWayToWholePromptsBehindIt") {
     SubmitPrompt("long", MakeTokens(100, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
     SubmitPrompt("s1", MakeTokens(5, 2000));
     SubmitPrompt("s2", MakeTokens(6, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 5, 5}, {"s2", 0, 6, 6}, {"long", 32, 52, 100}}));
-    EXPECT_TRUE(handed_off_.empty());
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 52, 84, 100}}));
-    EXPECT_EQ(handed_off_, (std::vector<std::string>{"s1", "s2"}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 84, 100, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 5, 5}, {"s2", 0, 6, 6}, {"long", 32, 52, 100}}));
+    CHECK(handed_off_.empty());
+    CHECK(Round() == (PrefillRows{{"long", 52, 84, 100}}));
+    CHECK(handed_off_ == (std::vector<std::string>{"s1", "s2"}));
+    CHECK(Round() == (PrefillRows{{"long", 84, 100, 100}}));
 }
 
 // A new prompt's first chunk gives way to the prompts behind it the same way:
 // 32 - 12 = 20, a page boundary.
-TEST_F(PrefillChunkYieldSuite, ANewPromptsFirstChunkGivesWayToWholePromptsBehindIt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ANewPromptsFirstChunkGivesWayToWholePromptsBehindIt") {
     SubmitPrompt("long", MakeTokens(100, 1000));
     SubmitPrompt("s1", MakeTokens(6, 2000));
     SubmitPrompt("s2", MakeTokens(6, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"long", 0, 20, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 20, 52, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"long", 0, 20, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 20, 52, 100}}));
 }
 
 // The chunk that gives way is admitted before the prompts it carries but runs
 // after them: a prompt admitted ahead of a new prompt's first chunk keeps its
 // row, the prompt carried behind that chunk takes the next one, and the chunk
 // -- 28 - 4 = 24 tokens, a page boundary -- runs last.
-TEST_F(PrefillChunkYieldSuite, TheChunkThatGaveWayRunsAfterThePromptsItCarries) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheChunkThatGaveWayRunsAfterThePromptsItCarries") {
     SubmitPrompt("p0", MakeTokens(4, 500));
     SubmitPrompt("long", MakeTokens(100, 1000));
     SubmitPrompt("s0", MakeTokens(4, 2000));
-    EXPECT_EQ(Round(), (PrefillRows{{"p0", 0, 4, 4}, {"s0", 0, 4, 4}, {"long", 0, 24, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 24, 56, 100}}));
+    CHECK(Round() == (PrefillRows{{"p0", 0, 4, 4}, {"s0", 0, 4, 4}, {"long", 0, 24, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 24, 56, 100}}));
 }
 
 // What a prompt takes is counted past its hit: 46 tokens, 40 of them cached
 // by an earlier prompt, take 6 (32 + 32 - 6 = 58, down to 56). With State
 // groups the hit resumes at the State checkpoint the earlier prompt's finish
 // published at its end.
-TEST_F(PrefillChunkYieldSuite, APromptWhoseUncachedRestFitsIsCarried) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptWhoseUncachedRestFitsIsCarried") {
     for (const bool hybrid : {false, true}) {
-        SCOPED_TRACE(hybrid ? "State groups" : "full attention");
+        INFO((hybrid ? "State groups" : "full attention"));
         hybrid_ = hybrid;
         Restart(16);
         const std::vector<std::int32_t> earlier = MakeTokens(40, 5000);
         Publish("earlier", earlier);
         SubmitPrompt("long", MakeTokens(100, 1000));
-        EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+        CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
         SubmitPrompt("follow_up", Extending(earlier, MakeTokens(6, 7000)));
-        EXPECT_EQ(Round(), (PrefillRows{{"follow_up", 40, 46, 46}, {"long", 32, 56, 100}}));
+        CHECK(Round() == (PrefillRows{{"follow_up", 40, 46, 46}, {"long", 32, 56, 100}}));
     }
 }
 
@@ -1302,13 +1372,14 @@ TEST_F(PrefillChunkYieldSuite, APromptWhoseUncachedRestFitsIsCarried) {
 // prompt shares only lengthens its hit: probed at 32 cached tokens, the
 // prompt takes 10 and the chunk gives up as much (64 + 32 - 10 = 86, down to
 // 84), but it resumes at 40, all its pages but its last.
-TEST_F(PrefillChunkYieldSuite, APromptSharingTheChunksUnpublishedPagesResumesFurther) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptSharingTheChunksUnpublishedPagesResumesFurther") {
     const std::vector<std::int32_t> long_tokens = MakeTokens(100, 1000);
     SubmitPrompt("long", long_tokens);
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 32, 64, 100}}));
     SubmitPrompt("sharing", Extending({long_tokens.begin(), long_tokens.begin() + 40}, {7001, 7002}));
-    EXPECT_EQ(Round(), (PrefillRows{{"sharing", 40, 42, 42}, {"long", 64, 84, 100}}));
+    CHECK(Round() == (PrefillRows{{"sharing", 40, 42, 42}, {"long", 64, 84, 100}}));
 }
 
 // With State groups, the same pages would be cached past any State
@@ -1316,36 +1387,44 @@ TEST_F(PrefillChunkYieldSuite, APromptSharingTheChunksUnpublishedPagesResumesFur
 // ends at -- so a prompt sharing them is not carried on its stale probe: the
 // long chunk keeps the whole budget. Once they are published, the junction
 // keeps it out until the long prompt's final chunk.
-TEST_F(PrefillChunkYieldSuite, APromptSharingTheChunksUnpublishedPagesIsNotCarriedBesideStateGroups) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptSharingTheChunksUnpublishedPagesIsNotCarriedBesideStateGroups") {
     hybrid_ = true;
     Restart(16);
     const std::vector<std::int32_t> long_tokens = MakeTokens(100, 1000);
     SubmitPrompt("long", long_tokens);
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
     SubmitPrompt("sharing", Extending({long_tokens.begin(), long_tokens.begin() + 8}, {7001, 7002}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}})) << "nothing of the long prompt was published yet";
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 64, 96, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 96, 100, 100}, {"sharing", 0, 8, 10}}))
-        << "its first chunk ends at the junction";
+    {
+        INFO("nothing of the long prompt was published yet");
+        CHECK(Round() == (PrefillRows{{"long", 32, 64, 100}}));
+    }
+    CHECK(Round() == (PrefillRows{{"long", 64, 96, 100}}));
+    {
+        INFO("its first chunk ends at the junction");
+        CHECK(Round() == (PrefillRows{{"long", 96, 100, 100}, {"sharing", 0, 8, 10}}));
+    }
 }
 
 // Without prefix caching no probe can hit what the long chunk's admission
 // publishes, so the same prompt is carried at once, its whole prompt computed.
-TEST_F(PrefillChunkYieldSuite, APromptSharingTheChunksPagesIsCarriedBesideStateGroupsWithoutPrefixCaching) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptSharingTheChunksPagesIsCarriedBesideStateGroupsWithoutPrefixCaching") {
     hybrid_ = true;
     Restart(16);
     config_.disable_prefix_cache = true;
     scheduler_ = std::make_unique<Scheduler>(config_);
     const std::vector<std::int32_t> long_tokens = MakeTokens(100, 1000);
     SubmitPrompt("long", long_tokens);
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
     SubmitPrompt("sharing", Extending({long_tokens.begin(), long_tokens.begin() + 8}, {7001, 7002}));
-    EXPECT_EQ(Round(), (PrefillRows{{"sharing", 0, 10, 10}, {"long", 32, 52, 100}}));
+    CHECK(Round() == (PrefillRows{{"sharing", 0, 10, 10}, {"long", 32, 52, 100}}));
 }
 
 // With only prompts longer than the budget waiting, the plans are those
 // without the knob.
-TEST_F(PrefillChunkYieldSuite, WithOnlyLongPromptsWaitingThePlansAreThoseWithoutTheKnob) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.WithOnlyLongPromptsWaitingThePlansAreThoseWithoutTheKnob") {
     const auto run = [this](std::int32_t yield, std::vector<PrefillRows>& rows) {
         Restart(yield);
         SubmitPrompt("long", MakeTokens(100, 1000));
@@ -1362,15 +1441,15 @@ TEST_F(PrefillChunkYieldSuite, WithOnlyLongPromptsWaitingThePlansAreThoseWithout
     std::vector<PrefillRows> off;
     const std::vector<ExecutionPlan> plans_on = run(16, on);
     const std::vector<ExecutionPlan> plans_off = run(0, off);
-    EXPECT_EQ(on, off);
-    EXPECT_TRUE(plans_on == plans_off);
-    EXPECT_EQ(on[0], (PrefillRows{{"long", 0, 32, 100}}));
-    EXPECT_EQ(on[3], (PrefillRows{{"long", 96, 100, 100}, {"other", 0, 28, 60}}));
+    CHECK(on == off);
+    CHECK(plans_on == plans_off);
+    CHECK(on[0] == (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(on[3] == (PrefillRows{{"long", 96, 100, 100}, {"other", 0, 28, 60}}));
 }
 
 // A final chunk never gives way: it completes, and the prompts behind it are
 // admitted as without the knob, a long one's first chunk taking what is left.
-TEST_F(PrefillChunkYieldSuite, AFinalChunkDoesNotGiveWay) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>, "PrefillChunkYieldSuite.AFinalChunkDoesNotGiveWay") {
     const auto run = [this](std::int32_t yield) {
         Restart(yield);
         SubmitPrompt("long", MakeTokens(40, 1000));
@@ -1384,35 +1463,40 @@ TEST_F(PrefillChunkYieldSuite, AFinalChunkDoesNotGiveWay) {
         return rows;
     };
     const std::vector<PrefillRows> on = run(16);
-    EXPECT_EQ(on[1], (PrefillRows{{"long", 32, 40, 40}, {"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"other", 0, 12, 60}}));
-    EXPECT_EQ(on, run(0));
+    CHECK(on[1] == (PrefillRows{{"long", 32, 40, 40}, {"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"other", 0, 12, 60}}));
+    CHECK(on == run(0));
 }
 
 // A prompt still waiting for its bootstrap is not carried; once bootstrapped
 // it is (64 + 32 - 6 = 90, down to 88).
-TEST_F(PrefillChunkYieldSuite, APromptWaitingForItsBootstrapIsNotCarried) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptWaitingForItsBootstrapIsNotCarried") {
     SubmitPrompt("long", MakeTokens(100, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
     SubmitPrompt("s1", MakeTokens(6, 2000), /*bootstrap=*/false);
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 32, 64, 100}}));
     SendBootstrapped("s1");
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 6, 6}, {"long", 64, 88, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 6, 6}, {"long", 64, 88, 100}}));
 }
 
 // The carried prompts take at most the knob's 16 tokens, in FIFO order: a
 // third 6-token prompt waits for the next round. The long prompt keeps at
 // least 32 - 16 - (4 - 1) = 13 tokens of every round: 20, 20 and 16 here.
-TEST_F(PrefillChunkYieldSuite, TheCarriedPromptsTakeAtMostTheKnob) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheCarriedPromptsTakeAtMostTheKnob") {
     SubmitPrompt("long", MakeTokens(120, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 120}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 120}}));
     for (int i = 0; i < 4; ++i) {
         SubmitPrompt("s" + std::to_string(i), MakeTokens(6, 2000 + 100 * i));
     }
-    EXPECT_EQ(Round(), (PrefillRows{{"s0", 0, 6, 6}, {"s1", 0, 6, 6}, {"long", 32, 52, 120}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"s2", 0, 6, 6}, {"s3", 0, 6, 6}, {"long", 52, 72, 120}}));
+    CHECK(Round() == (PrefillRows{{"s0", 0, 6, 6}, {"s1", 0, 6, 6}, {"long", 32, 52, 120}}));
+    CHECK(Round() == (PrefillRows{{"s2", 0, 6, 6}, {"s3", 0, 6, 6}, {"long", 52, 72, 120}}));
     SubmitPrompt("s4", MakeTokens(15, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s4", 0, 15, 15}, {"long", 72, 88, 120}})) << "72 + 32 - 15 = 89, down to 88";
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 88, 120, 120}}));
+    {
+        INFO("72 + 32 - 15 = 89, down to 88");
+        CHECK(Round() == (PrefillRows{{"s4", 0, 15, 15}, {"long", 72, 88, 120}}));
+    }
+    CHECK(Round() == (PrefillRows{{"long", 88, 120, 120}}));
 }
 
 // A prompt larger than the knob never changes what a chunk gives way to: a
@@ -1421,56 +1505,62 @@ TEST_F(PrefillChunkYieldSuite, TheCarriedPromptsTakeAtMostTheKnob) {
 // 100-token prompt's first chunk still gives way to the 16-token prompt, not
 // to the 4-token one behind it: giving up 16 would leave the chunk less than
 // a page, so it takes all 12 and neither prompt runs.
-TEST_F(PrefillChunkYieldSuite, APromptLargerThanTheKnobLeavesWhatAChunkGivesWayTo) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptLargerThanTheKnobLeavesWhatAChunkGivesWayTo") {
     SubmitPrompt("long", MakeTokens(120, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 120}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 120}}));
     SubmitPrompt("s17", MakeTokens(17, 2000));
     SubmitPrompt("s8a", MakeTokens(8, 3000));
     SubmitPrompt("s8b", MakeTokens(8, 4000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s8a", 0, 8, 8}, {"s8b", 0, 8, 8}, {"long", 32, 48, 120}}));
+    CHECK(Round() == (PrefillRows{{"s8a", 0, 8, 8}, {"s8b", 0, 8, 8}, {"long", 32, 48, 120}}));
 
     Restart(16);
     SubmitPrompt("p0", MakeTokens(20, 500));
     SubmitPrompt("long", MakeTokens(100, 1000));
     SubmitPrompt("s16", MakeTokens(16, 2000));
     SubmitPrompt("s4", MakeTokens(4, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"p0", 0, 20, 20}, {"long", 0, 12, 100}}));
+    CHECK(Round() == (PrefillRows{{"p0", 0, 20, 20}, {"long", 0, 12, 100}}));
 }
 
 // The chunk that gave way ends on a page, which may leave a few tokens past
 // what it gave way for: after p0's 5, the 100-token prompt gives way to s1
 // and s2's 16 tokens and ends at 8 (27 - 16 = 11, down to 8), and s3, which
 // would have passed the knob, fills the 3 tokens left.
-TEST_F(PrefillChunkYieldSuite, AChunkThatGaveWayFillsWhatItsPageEndLeaves) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AChunkThatGaveWayFillsWhatItsPageEndLeaves") {
     SubmitPrompt("p0", MakeTokens(5, 500));
     SubmitPrompt("long", MakeTokens(100, 1000));
     SubmitPrompt("s1", MakeTokens(8, 2000));
     SubmitPrompt("s2", MakeTokens(8, 3000));
     SubmitPrompt("s3", MakeTokens(3, 4000));
-    EXPECT_EQ(Round(),
-              (PrefillRows{{"p0", 0, 5, 5}, {"s1", 0, 8, 8}, {"s2", 0, 8, 8}, {"s3", 0, 3, 3}, {"long", 0, 8, 100}}));
+    CHECK(Round() ==
+          (PrefillRows{{"p0", 0, 5, 5}, {"s1", 0, 8, 8}, {"s2", 0, 8, 8}, {"s3", 0, 3, 3}, {"long", 0, 8, 100}}));
 }
 
 // A prompt whose first chunk would end at a junction -- its KV is cached
 // past the last State checkpoint it can resume at -- cannot run whole, so it
 // is not carried, and alone it makes nothing give way.
-TEST_F(PrefillChunkYieldSuite, APromptCutAtAJunctionIsNotCarried) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptCutAtAJunctionIsNotCarried") {
     hybrid_ = true;
     Restart(16);
     const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
     SubmitPrompt("long", MakeTokens(100, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
     SubmitPrompt("junction", Extending(shared, {6100, 6101}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 64, 96, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 96, 100, 100}, {"junction", 0, 8, 10}}))
-        << "its first chunk ends at the junction";
+    CHECK(Round() == (PrefillRows{{"long", 32, 64, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 64, 96, 100}}));
+    {
+        INFO("its first chunk ends at the junction");
+        CHECK(Round() == (PrefillRows{{"long", 96, 100, 100}, {"junction", 0, 8, 10}}));
+    }
 }
 
 // A new prompt's first chunk cut at its junction leaves even more of the
 // round to the prompts it carries.
-TEST_F(PrefillChunkYieldSuite, AFirstChunkCutAtItsJunctionStillCarriesWholePrompts) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AFirstChunkCutAtItsJunctionStillCarriesWholePrompts") {
     hybrid_ = true;
     Restart(16);
     const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
@@ -1478,8 +1568,8 @@ TEST_F(PrefillChunkYieldSuite, AFirstChunkCutAtItsJunctionStillCarriesWholePromp
     SubmitPrompt("holder", Extending(shared, MakeTokens(92, 8000)));
     SubmitPrompt("s1", MakeTokens(6, 2000));
     SubmitPrompt("s2", MakeTokens(6, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"holder", 0, 8, 100}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 8, 40, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"holder", 0, 8, 100}}));
+    CHECK(Round() == (PrefillRows{{"holder", 8, 40, 100}}));
 }
 
 // A new prompt that fits the budget whole gives way to nothing, but cut at
@@ -1487,7 +1577,8 @@ TEST_F(PrefillChunkYieldSuite, AFirstChunkCutAtItsJunctionStillCarriesWholePromp
 // prompts behind it fill them, their rows ahead of its own, and it finishes
 // next round. The fill does not depend on the knob: at 0 the plans are the
 // same.
-TEST_F(PrefillChunkYieldSuite, AFirstChunkCutAtItsJunctionFillsTheBudgetItLeaves) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AFirstChunkCutAtItsJunctionFillsTheBudgetItLeaves") {
     const auto run = [this](std::int32_t yield) {
         hybrid_ = true;
         Restart(yield);
@@ -1500,14 +1591,15 @@ TEST_F(PrefillChunkYieldSuite, AFirstChunkCutAtItsJunctionFillsTheBudgetItLeaves
     };
     const std::vector<PrefillRows> filled{{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"holder", 0, 8, 20}},
                                           {{"holder", 8, 20, 20}}};
-    EXPECT_EQ(run(16), filled);
-    EXPECT_EQ(run(0), filled);
+    CHECK(run(16) == filled);
+    CHECK(run(0) == filled);
 }
 
 // The knob bounds what a chunk gives way to, not what fills the budget it
 // leaves: the 100-token prompt gives way to s1's 6 tokens, passing over s2's
 // 18, ends at its junction at 8, and s2 then fills the 18 tokens left.
-TEST_F(PrefillChunkYieldSuite, TheFillTakesMoreThanTheKnob) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheFillTakesMoreThanTheKnob") {
     hybrid_ = true;
     Restart(16);
     const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
@@ -1515,7 +1607,7 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesMoreThanTheKnob) {
     SubmitPrompt("holder", Extending(shared, MakeTokens(92, 8000)));
     SubmitPrompt("s1", MakeTokens(6, 2000));
     SubmitPrompt("s2", MakeTokens(18, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 18, 18}, {"holder", 0, 8, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 18, 18}, {"holder", 0, 8, 100}}));
 }
 
 // With enable_short_prefill_first the new prompts are ranked by the work left
@@ -1530,10 +1622,11 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesMoreThanTheKnob) {
 // resuming at 24 with 12 tokens left, the 36-token holder gives way to g1's
 // 13 behind it and is cut at its junction at 28, and the 15 tokens left go to
 // ahead's 14, not to g2's 15 behind it.
-TEST_F(PrefillChunkYieldSuite, TheFillTakesTheLeastWorkFirstWhenShortPrefillsGoFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheFillTakesTheLeastWorkFirstWhenShortPrefillsGoFirst") {
     hybrid_ = true;
     for (const std::int32_t yield : {16, 0}) {
-        SCOPED_TRACE(::testing::Message() << "knob " << yield);
+        INFO("knob " << yield);
         Restart(yield);
         config_.enable_short_prefill_first = true;
         scheduler_ = std::make_unique<Scheduler>(config_);
@@ -1544,9 +1637,9 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesTheLeastWorkFirstWhenShortPrefillsGoF
         SubmitPrompt("holder", Extending(shared, MakeTokens(4, 8000)));
         SubmitPrompt("f1", MakeTokens(12, 2000));
         SubmitPrompt("f2", MakeTokens(9, 3000));
-        EXPECT_EQ(Round(), (PrefillRows{{"f2", 0, 9, 9}, {"ahead", 0, 10, 10}, {"holder", 8, 12, 16}}));
-        EXPECT_EQ(Round(), (PrefillRows{{"holder", 12, 16, 16}, {"f1", 0, 12, 12}}));
-        EXPECT_EQ(handed_off_, (std::vector<std::string>{"ahead", "f2"}));
+        CHECK(Round() == (PrefillRows{{"f2", 0, 9, 9}, {"ahead", 0, 10, 10}, {"holder", 8, 12, 16}}));
+        CHECK(Round() == (PrefillRows{{"holder", 12, 16, 16}, {"f1", 0, 12, 12}}));
+        CHECK(handed_off_ == (std::vector<std::string>{"ahead", "f2"}));
     }
 
     Restart(16);
@@ -1559,7 +1652,7 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesTheLeastWorkFirstWhenShortPrefillsGoF
     SubmitPrompt("holder", Extending(longer, MakeTokens(8, 8000)));
     SubmitPrompt("g1", MakeTokens(13, 2000));
     SubmitPrompt("g2", MakeTokens(15, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"g1", 0, 13, 13}, {"ahead", 0, 14, 14}, {"holder", 24, 28, 36}}));
+    CHECK(Round() == (PrefillRows{{"g1", 0, 13, 13}, {"ahead", 0, 14, 14}, {"holder", 24, 28, 36}}));
 }
 
 // The fill takes a protected prompt first, protection reevaluated after each
@@ -1572,7 +1665,8 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesTheLeastWorkFirstWhenShortPrefillsGoF
 // follows it, then f2. A protected prompt the budget left cannot take is
 // passed over, not a stop: at 30 tokens, ahead leaves the 28 to the three
 // 9-token prompts and starts next round.
-TEST_F(PrefillChunkYieldSuite, TheFillTakesAProtectedPromptFirst) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheFillTakesAProtectedPromptFirst") {
     const auto run = [this](int passes, std::int32_t ahead_tokens) {
         hybrid_ = true;
         batch_ = passes;
@@ -1586,23 +1680,23 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesAProtectedPromptFirst) {
         for (int i = 0; i < passes; ++i) {
             SubmitPrompt("b" + std::to_string(i), MakeTokens(4, 6000 + 100 * i));
         }
-        EXPECT_EQ(Round().size(), static_cast<std::size_t>(passes));
-        EXPECT_EQ(Round(), PrefillRows{});
+        CHECK(Round().size() == static_cast<std::size_t>(passes));
+        CHECK(Round().empty());
         SubmitPrompt("holder", Extending(shared, MakeTokens(4, 8000)));
         for (int i = 1; i <= 3; ++i) {
             SubmitPrompt("f" + std::to_string(i), MakeTokens(9, 2000 + 100 * i));
         }
         return std::vector<PrefillRows>{Round(), Round()};
     };
-    EXPECT_EQ(run(7, 10),
-              (std::vector<PrefillRows>{{{"ahead", 0, 10, 10}, {"f1", 0, 9, 9}, {"f2", 0, 9, 9}, {"holder", 8, 12, 16}},
-                                        {{"holder", 12, 16, 16}, {"f3", 0, 9, 9}}}));
-    EXPECT_EQ(run(6, 10),
-              (std::vector<PrefillRows>{{{"f1", 0, 9, 9}, {"ahead", 0, 10, 10}, {"f2", 0, 9, 9}, {"holder", 8, 12, 16}},
-                                        {{"holder", 12, 16, 16}, {"f3", 0, 9, 9}}}));
-    EXPECT_EQ(run(7, 30),
-              (std::vector<PrefillRows>{{{"f1", 0, 9, 9}, {"f2", 0, 9, 9}, {"f3", 0, 9, 9}, {"holder", 8, 12, 16}},
-                                        {{"holder", 12, 16, 16}, {"ahead", 0, 28, 30}}}));
+    CHECK(run(7, 10) ==
+          (std::vector<PrefillRows>{{{"ahead", 0, 10, 10}, {"f1", 0, 9, 9}, {"f2", 0, 9, 9}, {"holder", 8, 12, 16}},
+                                    {{"holder", 12, 16, 16}, {"f3", 0, 9, 9}}}));
+    CHECK(run(6, 10) ==
+          (std::vector<PrefillRows>{{{"f1", 0, 9, 9}, {"ahead", 0, 10, 10}, {"f2", 0, 9, 9}, {"holder", 8, 12, 16}},
+                                    {{"holder", 12, 16, 16}, {"f3", 0, 9, 9}}}));
+    CHECK(run(7, 30) ==
+          (std::vector<PrefillRows>{{{"f1", 0, 9, 9}, {"f2", 0, 9, 9}, {"f3", 0, 9, 9}, {"holder", 8, 12, 16}},
+                                    {{"holder", 12, 16, 16}, {"ahead", 0, 28, 30}}}));
 }
 
 // A resident chunk's fill follows the ranking too, ranked after the chunk's
@@ -1612,22 +1706,23 @@ TEST_F(PrefillChunkYieldSuite, TheFillTakesAProtectedPromptFirst) {
 // wait. And a chunk's admission publishes the State its last chunk left at
 // its junction: ranked after it, a sibling sharing that State takes 2 tokens,
 // which fill the 2 a chunk at 8 leaves after giving way to f's 14.
-TEST_F(PrefillChunkYieldSuite, AResidentChunkFillsInRankOrderAfterItsAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AResidentChunkFillsInRankOrderAfterItsAdmission") {
     hybrid_ = true;
     for (const std::int32_t yield : {4, 0}) {
-        SCOPED_TRACE(::testing::Message() << "knob " << yield);
+        INFO("knob " << yield);
         Restart(yield);
         config_.enable_short_prefill_first = true;
         scheduler_ = std::make_unique<Scheduler>(config_);
         const std::vector<std::int32_t> shared = MakeTokens(40, 5000);
         Publish("earlier", Extending(shared, {5100, 5101, 5102}));
         SubmitPrompt("holder", Extending(shared, MakeTokens(60, 8000)));
-        EXPECT_EQ(Round(), (PrefillRows{{"holder", 0, 32, 100}}));
+        CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
         SubmitPrompt("a", MakeTokens(12, 2000));
         SubmitPrompt("b", MakeTokens(8, 3000));
         SubmitPrompt("c", MakeTokens(6, 4000));
         SubmitPrompt("d", MakeTokens(5, 6000));
-        EXPECT_EQ(Round(), (PrefillRows{{"d", 0, 5, 5}, {"c", 0, 6, 6}, {"b", 0, 8, 8}, {"holder", 32, 40, 100}}));
+        CHECK(Round() == (PrefillRows{{"d", 0, 5, 5}, {"c", 0, 6, 6}, {"b", 0, 8, 8}, {"holder", 32, 40, 100}}));
     }
 
     Restart(16);
@@ -1636,13 +1731,14 @@ TEST_F(PrefillChunkYieldSuite, AResidentChunkFillsInRankOrderAfterItsAdmission) 
     const std::vector<std::int32_t> junction = MakeTokens(8, 5000);
     Publish("earlier", Extending(junction, {5100, 5101, 5102}));
     SubmitPrompt("holder", Extending(junction, MakeTokens(92, 8000)));
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 0, 8, 100}}));
+    CHECK(Round() == (PrefillRows{{"holder", 0, 8, 100}}));
     SubmitPrompt("sibling", Extending(junction, {6100, 6101}));
     SubmitPrompt("f", MakeTokens(14, 2000));
-    EXPECT_EQ(Round(), (PrefillRows{{"f", 0, 14, 14}, {"sibling", 8, 10, 10}, {"holder", 8, 24, 100}}));
+    CHECK(Round() == (PrefillRows{{"f", 0, 14, 14}, {"sibling", 8, 10, 10}, {"holder", 8, 24, 100}}));
 }
 
-TEST_F(PrefillChunkYieldSuite, WaitRoundRankedFillBreaksEqualWorkByEligibleRounds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.WaitRoundRankedFillBreaksEqualWorkByEligibleRounds") {
     hybrid_ = true;
     Restart(0);
     config_.enable_short_prefill_first = true;
@@ -1651,18 +1747,18 @@ TEST_F(PrefillChunkYieldSuite, WaitRoundRankedFillBreaksEqualWorkByEligibleRound
     const auto shared = MakeTokens(168, 5000);
     Publish("seed", Extending(shared, {6000, 6001, 6002}));
     SubmitPrompt("holder", Extending(shared, MakeTokens(32, 8000)));
-    ASSERT_EQ(Round(), (PrefillRows{{"holder", 0, 32, 200}}));
+    REQUIRE(Round() == (PrefillRows{{"holder", 0, 32, 200}}));
 
     SubmitPrompt("early", MakeTokens(16, 2000), /*bootstrap=*/false);
     SubmitPrompt("late", MakeTokens(16, 3000));
-    ASSERT_EQ(Round(), (PrefillRows{{"holder", 32, 64, 200}}));
+    REQUIRE(Round() == (PrefillRows{{"holder", 32, 64, 200}}));
     SendBootstrapped("early");
     for (int start = 64; start < 160; start += kBudget) {
-        ASSERT_EQ(Round(), (PrefillRows{{"holder", start, start + kBudget, 200}}));
+        REQUIRE(Round() == (PrefillRows{{"holder", start, start + kBudget, 200}}));
     }
     // The junction leaves room for one whole prompt. "late" was ready for
     // five prefill rounds and "early" for four, despite their submission order.
-    EXPECT_EQ(Round(), (PrefillRows{{"late", 0, 16, 16}, {"holder", 160, 168, 200}}));
+    CHECK(Round() == (PrefillRows{{"late", 0, 16, 16}, {"holder", 160, 168, 200}}));
 }
 
 // In rank order too, the fill ends at its first capacity failure. In a
@@ -1672,7 +1768,8 @@ TEST_F(PrefillChunkYieldSuite, WaitRoundRankedFillBreaksEqualWorkByEligibleRound
 // being evicted for the page it needs, so the fill ends there: "b", which
 // could evict one, waits, though it fits the 2 tokens left and was submitted
 // before a. "x" fits neither the knob beside s1 and s2 nor what is left.
-TEST_F(PrefillChunkYieldSuite, TheRankedFillEndsAtItsFirstCapacityFailure) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheRankedFillEndsAtItsFirstCapacityFailure") {
     pages_ = 28;
     Restart(16);
     config_.enable_short_prefill_first = true;
@@ -1680,13 +1777,13 @@ TEST_F(PrefillChunkYieldSuite, TheRankedFillEndsAtItsFirstCapacityFailure) {
     const std::vector<std::int32_t> earlier = MakeTokens(40, 5000);
     Publish("earlier", earlier);
     SubmitPrompt("holder", MakeTokens(100, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
     SubmitPrompt("s1", MakeTokens(8, 2000));
     SubmitPrompt("s2", MakeTokens(6, 3000));
     SubmitPrompt("x", MakeTokens(3, 4000));
     SubmitPrompt("b", MakeTokens(2, 6000));
     SubmitPrompt("a", Extending(earlier, {7001}));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 8, 8}, {"s2", 0, 6, 6}, {"holder", 32, 48, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 8, 8}, {"s2", 0, 6, 6}, {"holder", 32, 48, 100}}));
 }
 
 // In submission order and with the knob at 0 too, the fill ends at its first
@@ -1694,7 +1791,8 @@ TEST_F(PrefillChunkYieldSuite, TheRankedFillEndsAtItsFirstCapacityFailure) {
 // tokens and b0 fills 4 of them; "a" fits the 20 left, but a 28-page pool has
 // no room for it, so the fill ends there and b waits, though without a it
 // fills 4 more.
-TEST_F(PrefillChunkYieldSuite, TheFillEndsAtItsFirstCapacityFailure) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheFillEndsAtItsFirstCapacityFailure") {
     const auto run = [this](bool with_a) {
         hybrid_ = true;
         pages_ = 19;
@@ -1709,8 +1807,8 @@ TEST_F(PrefillChunkYieldSuite, TheFillEndsAtItsFirstCapacityFailure) {
         SubmitPrompt("b", MakeTokens(4, 4000));
         return Round();
     };
-    EXPECT_EQ(run(true), (PrefillRows{{"b0", 0, 4, 4}, {"holder", 0, 8, 20}}));
-    EXPECT_EQ(run(false), (PrefillRows{{"b0", 0, 4, 4}, {"b", 0, 4, 4}, {"holder", 0, 8, 20}}));
+    CHECK(run(true) == (PrefillRows{{"b0", 0, 4, 4}, {"holder", 0, 8, 20}}));
+    CHECK(run(false) == (PrefillRows{{"b0", 0, 4, 4}, {"b", 0, 4, 4}, {"holder", 0, 8, 20}}));
 }
 
 // A resident chunk cut at its junction fills the budget it leaves too: the
@@ -1718,30 +1816,32 @@ TEST_F(PrefillChunkYieldSuite, TheFillEndsAtItsFirstCapacityFailure) {
 // so its second chunk gives way to s1 and s2 (s3 would pass the knob), still
 // ends at 40, and s3 fills 10 of the 12 tokens left. With nothing to give way
 // to, the same chunk leaves 24 tokens to a prompt larger than the knob.
-TEST_F(PrefillChunkYieldSuite, AResidentChunkCutAtItsJunctionFillsTheBudgetItLeaves) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AResidentChunkCutAtItsJunctionFillsTheBudgetItLeaves") {
     hybrid_ = true;
     const std::vector<std::int32_t> shared = MakeTokens(40, 5000);
     const auto start = [&] {
         Restart(16);
         Publish("earlier", Extending(shared, {5100, 5101, 5102}));
         SubmitPrompt("holder", Extending(shared, MakeTokens(60, 8000)));
-        EXPECT_EQ(Round(), (PrefillRows{{"holder", 0, 32, 100}}));
+        CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
     };
     start();
     SubmitPrompt("s1", MakeTokens(6, 2000));
     SubmitPrompt("s2", MakeTokens(6, 3000));
     SubmitPrompt("s3", MakeTokens(10, 4000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"s3", 0, 10, 10}, {"holder", 32, 40, 100}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 6, 6}, {"s2", 0, 6, 6}, {"s3", 0, 10, 10}, {"holder", 32, 40, 100}}));
     start();
     SubmitPrompt("s4", MakeTokens(20, 6000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s4", 0, 20, 20}, {"holder", 32, 40, 100}}));
+    CHECK(Round() == (PrefillRows{{"s4", 0, 20, 20}, {"holder", 32, 40, 100}}));
 }
 
 // A resident chunk whose rest fits the budget gives way to nothing, so the
 // round's list is probed only after its admission: cut at its junction at 40,
 // the chunk leaves 24 tokens, which a 20-token prompt fills, with the knob at
 // 0 too.
-TEST_F(PrefillChunkYieldSuite, AResidentChunkWhoseRestFitsTheBudgetFillsAfterItsAdmission) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AResidentChunkWhoseRestFitsTheBudgetFillsAfterItsAdmission") {
     const auto run = [this](std::int32_t yield) {
         hybrid_ = true;
         Restart(yield);
@@ -1756,8 +1856,8 @@ TEST_F(PrefillChunkYieldSuite, AResidentChunkWhoseRestFitsTheBudgetFillsAfterIts
     };
     const std::vector<PrefillRows> filled{
         {{"holder", 0, 32, 60}}, {{"s1", 0, 20, 20}, {"holder", 32, 40, 60}}, {{"holder", 40, 60, 60}}};
-    EXPECT_EQ(run(16), filled);
-    EXPECT_EQ(run(0), filled);
+    CHECK(run(16) == filled);
+    CHECK(run(0) == filled);
 }
 
 // What fills the budget holds its pages until its transfer is acknowledged,
@@ -1765,7 +1865,8 @@ TEST_F(PrefillChunkYieldSuite, AResidentChunkWhoseRestFitsTheBudgetFillsAfterIts
 // may wait for that: in a 34-page pool the 24-token prompt filling what the
 // junction leaves keeps the chunk's third chunk out until its transfer is
 // acknowledged.
-TEST_F(PrefillChunkYieldSuite, AChunkWaitsForTheTransferOfWhatFilledItsBudgetInATightPool) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.AChunkWaitsForTheTransferOfWhatFilledItsBudgetInATightPool") {
     hybrid_ = true;
     pages_ = 31;
     Restart(16);
@@ -1773,19 +1874,20 @@ TEST_F(PrefillChunkYieldSuite, AChunkWaitsForTheTransferOfWhatFilledItsBudgetInA
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
     SubmitPrompt("holder", Extending(shared, MakeTokens(92, 8000)));
     SubmitPrompt("big", MakeTokens(24, 2000));
-    EXPECT_EQ(Round(/*ack=*/false), (PrefillRows{{"big", 0, 24, 24}, {"holder", 0, 8, 100}}));
-    EXPECT_EQ(Round(/*ack=*/false), (PrefillRows{{"holder", 8, 40, 100}}));
-    EXPECT_EQ(handed_off_, std::vector<std::string>{"big"});
-    EXPECT_EQ(Round(/*ack=*/false), PrefillRows{});
+    CHECK(Round(/*ack=*/false) == (PrefillRows{{"big", 0, 24, 24}, {"holder", 0, 8, 100}}));
+    CHECK(Round(/*ack=*/false) == (PrefillRows{{"holder", 8, 40, 100}}));
+    CHECK(handed_off_ == std::vector<std::string>{"big"});
+    CHECK(Round(/*ack=*/false).empty());
     SendPdSucceeded("big");
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 40, 72, 100}}));
+    CHECK(Round() == (PrefillRows{{"holder", 40, 72, 100}}));
 }
 
 // A prompt sharing the chunk's junction is not carried: the junction's State
 // is published only when the next chunk is admitted, so until then the
 // prompt's own first chunk would end there. It resumes there next round,
 // once the chunk's admission has published it.
-TEST_F(PrefillChunkYieldSuite, APromptSharingTheChunksJunctionResumesThereNextRound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptSharingTheChunksJunctionResumesThereNextRound") {
     hybrid_ = true;
     Restart(16);
     const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
@@ -1793,38 +1895,40 @@ TEST_F(PrefillChunkYieldSuite, APromptSharingTheChunksJunctionResumesThereNextRo
     SubmitPrompt("holder", Extending(shared, MakeTokens(12, 8000)));
     SubmitPrompt("sibling", Extending(shared, {6100, 6101}));
     SubmitPrompt("s1", MakeTokens(6, 2000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 6, 6}, {"holder", 0, 8, 20}}));
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 8, 20, 20}, {"sibling", 8, 10, 10}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 6, 6}, {"holder", 0, 8, 20}}));
+    CHECK(Round() == (PrefillRows{{"holder", 8, 20, 20}, {"sibling", 8, 10, 10}}));
 }
 
 // Every carried prompt takes a batch row beside the long prompt's: with
 // three rows two are carried.
-TEST_F(PrefillChunkYieldSuite, TheBatchBoundsTheCarriedPrompts) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheBatchBoundsTheCarriedPrompts") {
     batch_ = 3;
     Restart(16);
     SubmitPrompt("long", MakeTokens(100, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 100}}));
     for (int i = 0; i < 3; ++i) {
         SubmitPrompt("s" + std::to_string(i), MakeTokens(4, 2000 + 100 * i));
     }
-    EXPECT_EQ(Round(), (PrefillRows{{"s0", 0, 4, 4}, {"s1", 0, 4, 4}, {"long", 32, 56, 100}}));
+    CHECK(Round() == (PrefillRows{{"s0", 0, 4, 4}, {"s1", 0, 4, 4}, {"long", 32, 56, 100}}));
 }
 
 // ... and a request slot: with two completed prompts holding theirs until
 // their transfers are acknowledged, two of the five slots are free beside
 // the long prompt's, though the batch has room for four.
-TEST_F(PrefillChunkYieldSuite, TheFreeRequestSlotsBoundTheCarriedPrompts) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheFreeRequestSlotsBoundTheCarriedPrompts") {
     batch_ = 5;
     Restart(16);
     SubmitPrompt("p0", MakeTokens(4, 500));
     SubmitPrompt("p1", MakeTokens(4, 600));
     SubmitPrompt("long", MakeTokens(100, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"p0", 0, 4, 4}, {"p1", 0, 4, 4}, {"long", 0, 24, 100}}));
+    CHECK(Round() == (PrefillRows{{"p0", 0, 4, 4}, {"p1", 0, 4, 4}, {"long", 0, 24, 100}}));
     for (int i = 0; i < 3; ++i) {
         SubmitPrompt("s" + std::to_string(i), MakeTokens(4, 2000 + 100 * i));
     }
-    EXPECT_EQ(Round(/*ack=*/false), (PrefillRows{{"s0", 0, 4, 4}, {"s1", 0, 4, 4}, {"long", 24, 48, 100}}));
-    EXPECT_EQ(handed_off_, (std::vector<std::string>{"p0", "p1"}));
+    CHECK(Round(/*ack=*/false) == (PrefillRows{{"s0", 0, 4, 4}, {"s1", 0, 4, 4}, {"long", 24, 48, 100}}));
+    CHECK(handed_off_ == (std::vector<std::string>{"p0", "p1"}));
 }
 
 // The fill behind a chunk cut at its junction is bounded the same way, the
@@ -1832,7 +1936,8 @@ TEST_F(PrefillChunkYieldSuite, TheFreeRequestSlotsBoundTheCarriedPrompts) {
 // with two of five request slots pinned by unacknowledged transfers, two
 // more beside its own; with a 6-page KV budget, two 2-page prompts beside
 // its 2 pages.
-TEST_F(PrefillChunkYieldSuite, TheBatchSlotsAndKvPagesBoundTheFill) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheBatchSlotsAndKvPagesBoundTheFill") {
     hybrid_ = true;
     const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
     const auto submit = [&] {
@@ -1846,34 +1951,44 @@ TEST_F(PrefillChunkYieldSuite, TheBatchSlotsAndKvPagesBoundTheFill) {
     Restart(16);
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
     submit();
-    EXPECT_EQ(Round(), filled) << "three batch rows";
+    {
+        INFO("three batch rows");
+        CHECK(Round() == filled);
+    }
 
     batch_ = 5;
     Restart(16);
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
     SubmitPrompt("p0", MakeTokens(4, 500));
     SubmitPrompt("p1", MakeTokens(4, 600));
-    EXPECT_EQ(Round(), (PrefillRows{{"p0", 0, 4, 4}, {"p1", 0, 4, 4}}));
+    CHECK(Round() == (PrefillRows{{"p0", 0, 4, 4}, {"p1", 0, 4, 4}}));
     submit();
-    EXPECT_EQ(Round(/*ack=*/false), filled) << "two free request slots";
-    EXPECT_EQ(handed_off_, (std::vector<std::string>{"p0", "p1"}));
+    {
+        INFO("two free request slots");
+        CHECK(Round(/*ack=*/false) == filled);
+    }
+    CHECK(handed_off_ == (std::vector<std::string>{"p0", "p1"}));
 
     batch_ = 8;
     kv_pages_ = 6;
     Restart(16);
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
     submit();
-    EXPECT_EQ(Round(), filled) << "a 6-page KV budget";
+    {
+        INFO("a 6-page KV budget");
+        CHECK(Round() == filled);
+    }
 }
 
 // The fill takes from the round's one list of whole prompts, so it probes at
 // most eight waiting prompts: behind seven too long to fill the 24 tokens the
 // junction leaves, the eighth fills 4 of them and the ninth, never probed,
 // waits, with the knob at 0 too.
-TEST_F(PrefillChunkYieldSuite, TheFillProbesAtMostEightPrompts) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.TheFillProbesAtMostEightPrompts") {
     hybrid_ = true;
     for (const std::int32_t yield : {16, 0}) {
-        SCOPED_TRACE(::testing::Message() << "knob " << yield);
+        INFO("knob " << yield);
         Restart(yield);
         const std::vector<std::int32_t> shared = MakeTokens(8, 5000);
         Publish("earlier", Extending(shared, {5100, 5101, 5102}));
@@ -1883,7 +1998,7 @@ TEST_F(PrefillChunkYieldSuite, TheFillProbesAtMostEightPrompts) {
         }
         SubmitPrompt("s8", MakeTokens(4, 2000));
         SubmitPrompt("s9", MakeTokens(4, 3000));
-        EXPECT_EQ(Round(), (PrefillRows{{"s8", 0, 4, 4}, {"holder", 0, 8, 20}}));
+        CHECK(Round() == (PrefillRows{{"s8", 0, 4, 4}, {"holder", 0, 8, 20}}));
     }
 }
 
@@ -1892,25 +2007,27 @@ TEST_F(PrefillChunkYieldSuite, TheFillProbesAtMostEightPrompts) {
 // 12 tokens follow_up resumes at: it is not carried after all, since its
 // whole prompt now takes 20 tokens, and s2, which the knob left out, takes
 // its place. Nothing fails.
-TEST_F(PrefillChunkYieldSuite, APromptWhosePrefixTheChunkEvictedIsNotCarried) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.APromptWhosePrefixTheChunkEvictedIsNotCarried") {
     pages_ = 19;
     Restart(16);
     const std::vector<std::int32_t> earlier = MakeTokens(12, 5000);
     Publish("earlier", earlier);
     Publish("padding", MakeTokens(24, 6000));
     SubmitPrompt("long", MakeTokens(68, 1000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 0, 32, 68}}));
+    CHECK(Round() == (PrefillRows{{"long", 0, 32, 68}}));
     SubmitPrompt("follow_up", Extending(earlier, MakeTokens(8, 7000)));
     SubmitPrompt("s1", MakeTokens(8, 2000));
     SubmitPrompt("s2", MakeTokens(8, 3000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s1", 0, 8, 8}, {"s2", 0, 8, 8}, {"long", 32, 48, 68}}));
+    CHECK(Round() == (PrefillRows{{"s1", 0, 8, 8}, {"s2", 0, 8, 8}, {"long", 32, 48, 68}}));
 }
 
 // Under a steady stream of short prompts the long prompt still advances by at
 // least 32 - 16 - 3 = 13 tokens a round (16 here), so its 200 tokens take 12
 // rounds -- within 1 + ceil((200 - 32) / 13) = 14, against 7 without the knob
 // -- and every prompt carried beside it completes in that round, ahead of it.
-TEST_F(PrefillChunkYieldSuite, ALongPromptStillFinishesUnderAStreamOfShortPrompts) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ALongPromptStillFinishesUnderAStreamOfShortPrompts") {
     SubmitPrompt("long", MakeTokens(200, 1000));
     int rounds = 0;
     for (int next = 0; rounds < 20;) {
@@ -1919,23 +2036,38 @@ TEST_F(PrefillChunkYieldSuite, ALongPromptStillFinishesUnderAStreamOfShortPrompt
         }
         const PrefillRows rows = Round();
         ++rounds;
-        ASSERT_FALSE(rows.empty());
+        REQUIRE_FALSE(rows.empty());
         // The final chunk completes and runs first; every earlier one gives
         // way and runs last.
         if (rows[0].id == "long" && rows[0].end == 200) {
             break;
         }
         const PrefillRow& chunk = rows.back();
-        ASSERT_EQ(chunk.id, "long") << "round " << rounds;
-        EXPECT_GE(chunk.end - chunk.start, 13) << "round " << rounds;
-        EXPECT_EQ(chunk.end % kPage, 0) << "round " << rounds;
-        ASSERT_EQ(rows.size(), 4u) << "round " << rounds;
+        {
+            INFO("round " << rounds);
+            REQUIRE(chunk.id == "long");
+        }
+        {
+            INFO("round " << rounds);
+            CHECK(chunk.end - chunk.start >= 13);
+        }
+        {
+            INFO("round " << rounds);
+            CHECK(chunk.end % kPage == 0);
+        }
+        {
+            INFO("round " << rounds);
+            REQUIRE(rows.size() == 4u);
+        }
         for (std::size_t i = 0; i + 1 < rows.size(); ++i) {
-            EXPECT_EQ(rows[i].start, 0);
-            EXPECT_EQ(rows[i].end, rows[i].prompt) << rows[i].id << " is carried whole";
+            CHECK(rows[i].start == 0);
+            {
+                INFO(rows[i].id << " is carried whole");
+                CHECK(rows[i].end == rows[i].prompt);
+            }
         }
     }
-    EXPECT_EQ(rounds, 12);
+    CHECK(rounds == 12);
 }
 
 // A round whose chunk ends where it would without the yield, and beside which
@@ -1944,7 +2076,8 @@ TEST_F(PrefillChunkYieldSuite, ALongPromptStillFinishesUnderAStreamOfShortPrompt
 // junction (40) however much budget it keeps, and follow_up, carried, is not
 // admitted beside it in this 35-page pool. With a bound of one the long prompt
 // therefore still gives way to s3 in the next round.
-TEST_F(PrefillChunkYieldSuite, ARoundThatGaveNothingDoesNotCountTowardTheBound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ARoundThatGaveNothingDoesNotCountTowardTheBound") {
     hybrid_ = true;
     pages_ = 32;
     max_rounds_ = 1;
@@ -1954,15 +2087,16 @@ TEST_F(PrefillChunkYieldSuite, ARoundThatGaveNothingDoesNotCountTowardTheBound) 
     Publish("other", other);
     Publish("earlier", Extending(shared, {5100, 5101, 5102}));
     SubmitPrompt("holder", Extending(shared, MakeTokens(60, 8000)));
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 0, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"holder", 0, 32, 100}}));
     SubmitPrompt("follow_up", Extending(other, MakeTokens(4, 7000)));
-    EXPECT_EQ(Round(), (PrefillRows{{"holder", 32, 40, 100}}));
+    CHECK(Round() == (PrefillRows{{"holder", 32, 40, 100}}));
     SubmitPrompt("s3", MakeTokens(6, 4000));
-    EXPECT_EQ(Round(), (PrefillRows{{"s3", 0, 6, 6}, {"holder", 40, 64, 100}}));
+    CHECK(Round() == (PrefillRows{{"s3", 0, 6, 6}, {"holder", 40, 64, 100}}));
 }
 
 // Two ranks' schedulers given the same events build the same plans.
-TEST_F(PrefillChunkYieldSuite, MirroredSchedulersPlanAlike) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.MirroredSchedulersPlanAlike") {
     std::vector<std::unique_ptr<Scheduler>> ranks;
     ranks.push_back(std::make_unique<Scheduler>(config_));
     // So the second rank's allocations are not the first's at a fixed offset.
@@ -1989,7 +2123,10 @@ TEST_F(PrefillChunkYieldSuite, MirroredSchedulersPlanAlike) {
         }
         const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
         const ExecutionPlan plan = ranks[0]->NextExecutionPlan(options);
-        ASSERT_TRUE(ranks[1]->NextExecutionPlan(options) == plan) << "round " << round;
+        {
+            INFO("round " << round);
+            REQUIRE(ranks[1]->NextExecutionPlan(options) == plan);
+        }
         if (plan.remote_decode) {
             ExecutionEvent acks;
             for (const std::string& id : plan.remote_decode->request_ids) {
@@ -2002,7 +2139,10 @@ TEST_F(PrefillChunkYieldSuite, MirroredSchedulersPlanAlike) {
             continue;
         }
         // The long prompt's chunk runs after the prompts it carries.
-        EXPECT_TRUE(CompletingPrefillsFormAPrefix(*batch)) << "round " << round;
+        {
+            INFO("round " << round);
+            CHECK(CompletingPrefillsFormAPrefix(*batch));
+        }
         const std::size_t last = batch->NumExtends() - 1;
         const bool last_incomplete =
             batch->extend_prefix_lens[last] + batch->input_lengths[last] < batch->prefill_lengths[last];
@@ -2017,20 +2157,21 @@ TEST_F(PrefillChunkYieldSuite, MirroredSchedulersPlanAlike) {
         }
         advance(results);
     }
-    EXPECT_GT(carrying_rounds, 0);
+    CHECK(carrying_rounds > 0);
 }
 
-TEST_F(SchedulerTestSuite, SubmitRequestsRejectsEmptyTokens) {
-    EXPECT_THROW(Submit(RequestSpec{.request_id = "empty"}), std::invalid_argument);
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>, "SchedulerTestSuite.SubmitRequestsRejectsEmptyTokens") {
+    CHECK_THROWS_AS(Submit(RequestSpec{.request_id = "empty"}), std::invalid_argument);
 }
 
-TEST_F(SchedulerTestSuite, SubmitRequestsValidatesWholeBatchBeforeInsertion) {
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>,
+                 "SchedulerTestSuite.SubmitRequestsValidatesWholeBatchBeforeInsertion") {
     const RequestSpec valid = MakeRequestSpec("valid", 1);
     RequestSpec invalid = MakeRequestSpec("invalid", 1);
     invalid.max_new_tokens = -1;
 
-    EXPECT_THROW(Submit(std::vector<RequestSpec>{valid, invalid}), std::invalid_argument);
-    EXPECT_NO_THROW(Submit(valid));
+    CHECK_THROWS_AS(Submit(std::vector<RequestSpec>{valid, invalid}), std::invalid_argument);
+    CHECK_NOTHROW(Submit(valid));
 }
 
 class HybridJunctionCutTestSuite : public SchedulerTestSuite {
@@ -2063,12 +2204,13 @@ protected:
 // request shares the first 8 tokens: KV reaches 8, no state does, so its first
 // chunk is cut at the junction and publishes a state checkpoint there. The
 // third request then resumes from 8 in both families.
-TEST_F(HybridJunctionCutTestSuite, ThirdRequestResumesFromTheJunctionCheckpoint) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HybridJunctionCutTestSuite>,
+                 "HybridJunctionCutTestSuite.ThirdRequestResumesFromTheJunctionCheckpoint") {
     Submit(MakeHybridRequest("seed", 100));
     const ExecutionPlan seed_plan = PlanOnce();
     const ForwardBatch* seed = FindForwardBatch(seed_plan);
-    ASSERT_NE(seed, nullptr);
-    EXPECT_EQ(seed->input_lengths, std::vector<std::int32_t>{11});
+    REQUIRE(seed != nullptr);
+    CHECK(seed->input_lengths == std::vector<std::int32_t>{11});
     SendForwardDone("seed", {900});
     PlanOnce();
     SendFinish("seed");
@@ -2077,13 +2219,13 @@ TEST_F(HybridJunctionCutTestSuite, ThirdRequestResumesFromTheJunctionCheckpoint)
     Submit(MakeHybridRequest("junction", 200));
     const ExecutionPlan junction_plan = PlanOnce();
     const ForwardBatch* junction = FindForwardBatch(junction_plan);
-    ASSERT_NE(junction, nullptr);
-    ASSERT_EQ(junction->request_ids, std::vector<std::string>{"junction"});
-    EXPECT_EQ(junction->input_lengths, std::vector<std::int32_t>{8});
+    REQUIRE(junction != nullptr);
+    REQUIRE(junction->request_ids == std::vector<std::string>{"junction"});
+    CHECK(junction->input_lengths == std::vector<std::int32_t>{8});
     const ExecutionPlan remainder_plan = PlanOnce();
     const ForwardBatch* remainder = FindForwardBatch(remainder_plan);
-    ASSERT_NE(remainder, nullptr);
-    EXPECT_EQ(remainder->input_lengths, std::vector<std::int32_t>{3});
+    REQUIRE(remainder != nullptr);
+    CHECK(remainder->input_lengths == std::vector<std::int32_t>{3});
     SendForwardDone("junction", {901});
     PlanOnce();
     SendFinish("junction");
@@ -2092,12 +2234,15 @@ TEST_F(HybridJunctionCutTestSuite, ThirdRequestResumesFromTheJunctionCheckpoint)
     Submit(MakeHybridRequest("reuse", 300));
     const ExecutionPlan reuse_plan = PlanOnce();
     const ForwardBatch* reuse = FindForwardBatch(reuse_plan);
-    ASSERT_NE(reuse, nullptr);
-    ASSERT_EQ(reuse->request_ids, std::vector<std::string>{"reuse"});
-    EXPECT_EQ(reuse->extend_prefix_lens, std::vector<std::int32_t>{8});
+    REQUIRE(reuse != nullptr);
+    REQUIRE(reuse->request_ids == std::vector<std::string>{"reuse"});
+    CHECK(reuse->extend_prefix_lens == std::vector<std::int32_t>{8});
     for (std::int32_t i = 0; i < 3; ++i) {
         const auto row = reuse->BlockTables().at("linear_attention_" + std::to_string(i)).at(0);
-        EXPECT_GT(row.at(0), 0) << "the junction checkpoint is the chunk's input";
+        {
+            INFO("the junction checkpoint is the chunk's input");
+            CHECK(row.at(0) > 0);
+        }
     }
 }
 
@@ -2105,7 +2250,8 @@ TEST_F(HybridJunctionCutTestSuite, ThirdRequestResumesFromTheJunctionCheckpoint)
 // junction waits for the round the chunk finishes in, though it fits the 56
 // tokens that chunk leaves (on the P role it runs beside it,
 // PrefillChunkYieldSuite).
-TEST_F(HybridJunctionCutTestSuite, TheFusedRoleLeavesTheBudgetBehindAJunctionCutIdle) {
+TEST_CASE_METHOD(scheduler_test::Prepared<HybridJunctionCutTestSuite>,
+                 "HybridJunctionCutTestSuite.TheFusedRoleLeavesTheBudgetBehindAJunctionCutIdle") {
     Submit(MakeHybridRequest("seed", 100));
     PlanOnce();
     SendForwardDone("seed", {900});
@@ -2117,14 +2263,14 @@ TEST_F(HybridJunctionCutTestSuite, TheFusedRoleLeavesTheBudgetBehindAJunctionCut
     Submit(MakeRequestSpec("short", /*num_pages=*/2, /*start=*/500));
     const ExecutionPlan junction_plan = PlanOnce();
     const ForwardBatch* junction = FindForwardBatch(junction_plan);
-    ASSERT_NE(junction, nullptr);
-    EXPECT_EQ(junction->request_ids, std::vector<std::string>{"junction"});
-    EXPECT_EQ(junction->input_lengths, std::vector<std::int32_t>{8});
+    REQUIRE(junction != nullptr);
+    CHECK(junction->request_ids == std::vector<std::string>{"junction"});
+    CHECK(junction->input_lengths == std::vector<std::int32_t>{8});
     const ExecutionPlan remainder_plan = PlanOnce();
     const ForwardBatch* remainder = FindForwardBatch(remainder_plan);
-    ASSERT_NE(remainder, nullptr);
-    EXPECT_EQ(remainder->request_ids, (std::vector<std::string>{"junction", "short"}));
-    EXPECT_EQ(remainder->input_lengths, (std::vector<std::int32_t>{3, 4}));
+    REQUIRE(remainder != nullptr);
+    CHECK(remainder->request_ids == (std::vector<std::string>{"junction", "short"}));
+    CHECK(remainder->input_lengths == (std::vector<std::int32_t>{3, 4}));
 }
 
 // prefill_decode_interval: after a round that schedules a prefill chunk, the
@@ -2162,35 +2308,38 @@ protected:
     }
 };
 
-TEST_F(PrefillDecodeIntervalSuite, ANewPromptWaitsForTheIntervalsDecodeRounds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalSuite>,
+                 "PrefillDecodeIntervalSuite.ANewPromptWaitsForTheIntervalsDecodeRounds") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
-    EXPECT_EQ(Round(), "D:a");
+    CHECK(Round() == "P:a");
+    CHECK(Round() == "D:a");
     Submit(MakeRequestSpec("b", 2, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");  // the second decode round owed since a's prefill
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "D:a");  // the second decode round owed since a's prefill
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
 }
 
-TEST_F(PrefillDecodeIntervalSuite, ShortPrefillOrderingResumesAfterTheDecodeInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalSuite>,
+                 "PrefillDecodeIntervalSuite.ShortPrefillOrderingResumesAfterTheDecodeInterval") {
     auto cfg = MakeConfig();
     cfg.enable_short_prefill_first = true;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("long", 6, /*start=*/100));
     Submit(MakeRequestSpec("short", 1, /*start=*/200));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"long"}), "P:shortlong");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"long"}) == "P:shortlong");
     // Both prompts used their interval allowance. The remaining long chunks
     // run without another decode delay, even after short's first admission.
-    EXPECT_EQ(Round({"long"}), "P:long");
-    EXPECT_EQ(Round({"long"}), "P:long");
-    EXPECT_EQ(Round(), "P:long");
+    CHECK(Round({"long"}) == "P:long");
+    CHECK(Round({"long"}) == "P:long");
+    CHECK(Round() == "P:long");
 }
 
-TEST_F(PrefillDecodeIntervalSuite, DecodeOnlyRoundsDoNotAgeWaitingPrefills) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalSuite>,
+                 "PrefillDecodeIntervalSuite.DecodeOnlyRoundsDoNotAgeWaitingPrefills") {
     auto cfg = MakeConfig();
     cfg.enable_short_prefill_first = true;
     cfg.short_prefill_aging = ShortPrefillAging::kWaitRounds;
@@ -2198,44 +2347,46 @@ TEST_F(PrefillDecodeIntervalSuite, DecodeOnlyRoundsDoNotAgeWaitingPrefills) {
     cfg.max_consecutive_prefill_rounds = 1;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
     Submit(MakeRequestSpec("decoding", 2));
-    ASSERT_EQ(Round(), "P:decoding");
+    REQUIRE(Round() == "P:decoding");
     Submit(MakeRequestSpec("older", 12, /*start=*/100));
     for (int i = 0; i < 4; ++i) {
-        ASSERT_EQ(Round(), "D:decoding");
+        REQUIRE(Round() == "D:decoding");
     }
     Submit(MakeRequestSpec("new", 7, /*start=*/200));
-    EXPECT_EQ(Round({"new"}), "P:new");
+    CHECK(Round({"new"}) == "P:new");
 }
 
-TEST_F(PrefillDecodeIntervalSuite, APromptIsHeldBackAtMostTheIntervalAcrossItsChunks) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalSuite>,
+                 "PrefillDecodeIntervalSuite.APromptIsHeldBackAtMostTheIntervalAcrossItsChunks") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
     // b's first chunk started a new interval, but b has already been held
     // back two rounds: the interval is suspended until b is done.
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
 }
 
-TEST_F(PrefillDecodeIntervalSuite, SuspendedRoundsDoNotCountForAWaitingPrompt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalSuite>,
+                 "PrefillDecodeIntervalSuite.SuspendedRoundsDoNotCountForAWaitingPrompt") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
     Submit(MakeRequestSpec("c", 1, /*start=*/200));
     // b's chunks fill each round's budget, so c waits behind them; the
     // interval is suspended, so these rounds do not count against c.
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "P:c");
 }
 
 // max_consecutive_prefill_rounds: an overdue prompt suspends the interval
@@ -2280,7 +2431,7 @@ protected:
         constexpr int kChunks = 3;
         const std::vector<std::string> prompts{"b", "c", "d"};
         Submit(MakeRequestSpec("a", 2));
-        EXPECT_EQ(Round(), "P:a");
+        CHECK(Round() == "P:a");
         Submit({MakeRequestSpec("b", 6, /*start=*/100), MakeRequestSpec("c", 6, /*start=*/200),
                 MakeRequestSpec("d", 6, /*start=*/300)});
         std::map<std::string, int> chunks_run;
@@ -2297,7 +2448,7 @@ protected:
             }
             const std::string ran = Round(chunking);
             trace_ += ran + " ";
-            EXPECT_NE(ran, "-");
+            CHECK(ran != "-");
             if (ran.starts_with("P:")) {
                 longest = std::max(longest, ++consecutive_prefill);
                 for (const std::string& id : prompts) {
@@ -2313,11 +2464,20 @@ protected:
                 break;
             }
         }
-        EXPECT_LT(round, kChunks * static_cast<int>(prompts.size()) * (1 + kInterval)) << trace_;
+        {
+            INFO(trace_);
+            CHECK(round < kChunks * static_cast<int>(prompts.size()) * (1 + kInterval));
+        }
         for (std::size_t i = 0; i < prompts.size(); ++i) {
             const std::string& id = prompts[i];
-            EXPECT_TRUE(first_round.contains(id)) << id << " was never admitted";
-            EXPECT_LE(first_round[id], static_cast<int>(i) * kChunks * (1 + kInterval) + kInterval) << id;
+            {
+                INFO(id << " was never admitted");
+                CHECK(first_round.contains(id));
+            }
+            {
+                INFO(id);
+                CHECK(first_round[id] <= static_cast<int>(i) * kChunks * (1 + kInterval) + kInterval);
+            }
         }
         return longest;
     }
@@ -2330,72 +2490,77 @@ protected:
 
 // The cap (2) is never reached here: what bounds b is that each chunk
 // restarts its held-back count.
-TEST_F(CappedPrefillDecodeIntervalSuite, EachChunkRestartsItsPromptsHeldBackCount) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CappedPrefillDecodeIntervalSuite>,
+                 "CappedPrefillDecodeIntervalSuite.EachChunkRestartsItsPromptsHeldBackCount") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
     // Without the cap, b (held back two rounds in total) would suspend the
     // interval until it is done. Here its first chunk restarted the count,
     // so its next chunk waits the interval like a new prompt.
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
 }
 
 // a decodes in every round, so every run of prefill rounds stalls it.
 // Uncapped, the prompts held back since the queue formed would run all nine
 // chunks back to back; capped, overdue prompts still suspend the interval up
 // to the cap.
-TEST_F(CappedPrefillDecodeIntervalSuite, AQueueOfLongPromptsRunsAtMostTheCapBackToBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CappedPrefillDecodeIntervalSuite>,
+                 "CappedPrefillDecodeIntervalSuite.AQueueOfLongPromptsRunsAtMostTheCapBackToBack") {
     for (const std::int32_t cap : {1, 2}) {
-        SCOPED_TRACE(cap);
+        INFO(cap);
         Restart(cap);
-        EXPECT_EQ(LongestPrefillRunOfAQueue(), cap);
+        CHECK(LongestPrefillRunOfAQueue() == cap);
     }
 }
 
 // With prefill_decode_min_interval every prefill round owes a decode round,
 // so no run reaches a cap of two.
-TEST_F(CappedPrefillDecodeIntervalSuite, TheMinimumIntervalStillOwesItsRoundsUnderTheCap) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CappedPrefillDecodeIntervalSuite>,
+                 "CappedPrefillDecodeIntervalSuite.TheMinimumIntervalStillOwesItsRoundsUnderTheCap") {
     Restart(/*cap=*/2, /*min_interval=*/1);
-    EXPECT_EQ(LongestPrefillRunOfAQueue(), 1);
+    CHECK(LongestPrefillRunOfAQueue() == 1);
 }
 
 // Nothing decodes, so a run of prefill stalls nothing: the cap does not
 // apply and the prompt's chunks run back to back.
-TEST_F(CappedPrefillDecodeIntervalSuite, APrefillRunWithNothingToDecodeIsNotLimited) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CappedPrefillDecodeIntervalSuite>,
+                 "CappedPrefillDecodeIntervalSuite.APrefillRunWithNothingToDecodeIsNotLimited") {
     Restart(/*cap=*/1);
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:b");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:b");
 }
 
 // In mixed mode a round that decodes beside its prefill ends the run, so the
 // cap is never reached; each chunk still restarts its prompt's held-back
 // count, so each waits the interval.
-TEST_F(CappedPrefillDecodeIntervalSuite, InMixedModeEachChunkWaitsTheInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<CappedPrefillDecodeIntervalSuite>,
+                 "CappedPrefillDecodeIntervalSuite.InMixedModeEachChunkWaitsTheInterval") {
     Restart(/*cap=*/1, /*min_interval=*/0, /*mixed=*/true);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:ba");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:ba");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:ba");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:ba");
 }
 
-TEST(SchedulerConstructionTest, RefusesAPrefillRoundCapWithoutAnInterval) {
+TEST_CASE("SchedulerConstructionTest.RefusesAPrefillRoundCapWithoutAnInterval") {
     const auto config = [](std::int32_t interval, std::int32_t cap) {
         SchedulerConfig cfg{};
         cfg.role = Role::kFused;
@@ -2415,16 +2580,17 @@ TEST(SchedulerConstructionTest, RefusesAPrefillRoundCapWithoutAnInterval) {
         cfg.max_consecutive_prefill_rounds = cap;
         return WithHostPackingFromDevice(cfg);
     };
-    EXPECT_NO_THROW(config(4, 2).Validate());
-    EXPECT_NO_THROW(config(0, 0).Validate());
+    CHECK_NOTHROW(config(4, 2).Validate());
+    CHECK_NOTHROW(config(0, 0).Validate());
     for (const auto& [interval, cap] : {std::pair{0, 2}, std::pair{4, -1}}) {
         try {
             config(interval, cap).Validate();
-            ADD_FAILURE() << "max_consecutive_prefill_rounds " << cap << " with interval " << interval
-                          << " was accepted";
+            FAIL_CHECK("max_consecutive_prefill_rounds " << cap << " with interval " << interval << " was accepted");
         } catch (const std::invalid_argument& error) {
-            EXPECT_NE(std::string{error.what()}.find("max_consecutive_prefill_rounds"), std::string::npos)
-                << error.what();
+            {
+                INFO(error.what());
+                CHECK(std::string{error.what()}.find("max_consecutive_prefill_rounds") != std::string::npos);
+            }
         }
     }
 }
@@ -2466,66 +2632,70 @@ protected:
 
 // T = 0 owes the interval as before; so does any T the decodes meet (here 1,
 // with a alone decoding).
-TEST_F(PrefillIntervalMinDecodingSuite, AMetThresholdOwesTheIntervalAsBefore) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.AMetThresholdOwesTheIntervalAsBefore") {
     for (const std::int32_t min_decoding : {0, 1}) {
-        SCOPED_TRACE(min_decoding);
+        INFO(min_decoding);
         Restart(min_decoding, /*cap=*/4, /*max_batch_size=*/8);
         Submit(MakeRequestSpec("a", 2));
-        EXPECT_EQ(Round(), "P:a");
-        EXPECT_EQ(Round(), "D:a");
+        CHECK(Round() == "P:a");
+        CHECK(Round() == "D:a");
         Submit(MakeRequestSpec("b", 2, /*start=*/100));
-        EXPECT_EQ(Round(), "D:a");
-        EXPECT_EQ(Round(), "P:b");
-        EXPECT_EQ(Round(), "D:ab");
+        CHECK(Round() == "D:a");
+        CHECK(Round() == "P:b");
+        CHECK(Round() == "D:ab");
     }
 }
 
 // One request decodes, fewer than T = 2: b is prefilled at once although a's
 // prefill owes two decode rounds (the cap, 4, is not reached). b's prefill
 // starts a new interval, and with a and b decoding c waits it out.
-TEST_F(PrefillIntervalMinDecodingSuite, TooFewDecodesOweNoInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.TooFewDecodesOweNoInterval") {
     Restart(/*min_decoding=*/2, /*cap=*/4, /*max_batch_size=*/8);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 2, /*start=*/100));
-    EXPECT_EQ(Round(), "P:b");
+    CHECK(Round() == "P:b");
     Submit(MakeRequestSpec("c", 2, /*start=*/200));
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "P:c");
-    EXPECT_EQ(Round(), "D:abc");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "P:c");
+    CHECK(Round() == "D:abc");
 }
 
 // Two requests decode, T = 2: the interval is owed as without the threshold.
-TEST_F(PrefillIntervalMinDecodingSuite, EnoughDecodesOweTheInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.EnoughDecodesOweTheInterval") {
     Restart(/*min_decoding=*/2, /*cap=*/4, /*max_batch_size=*/8);
     // One page each: both fit one round's budget.
     Submit({MakeRequestSpec("a", 1), MakeRequestSpec("b", 1, /*start=*/100)});
-    EXPECT_EQ(Round(), "P:ab");
+    CHECK(Round() == "P:ab");
     Submit(MakeRequestSpec("c", 2, /*start=*/200));
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "P:c");
 }
 
 // The threshold changes only whether the interval is owed, not the request
 // slots: a decoding and b mid-prefill fill both, so c waits for one even
 // though too few decode for the interval.
-TEST_F(PrefillIntervalMinDecodingSuite, AdmissionStillCountsPrefillingAndDecodingRequests) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.AdmissionStillCountsPrefillingAndDecodingRequests") {
     Restart(/*min_decoding=*/3, /*cap=*/4, /*max_batch_size=*/2);
     Submit(MakeRequestSpec("a", 1));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     // b's first chunk fills the budget; its 2-token remainder leaves room
     // for c's 2 tokens, but no slot.
     Submit({MakeRequestSpec("b", 3, /*start=*/100), MakeRequestSpec("c", 1, /*start=*/200)});
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
     SendFinish("a");
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round() == "P:c");
 }
 
-TEST(SchedulerConstructionTest, RefusesAPrefillIntervalMinDecodingItCannotApply) {
+TEST_CASE("SchedulerConstructionTest.RefusesAPrefillIntervalMinDecodingItCannotApply") {
     const auto config = [](Role role, std::int32_t interval, std::int32_t min_interval, std::int32_t cap,
                            std::int32_t min_decoding) {
         SchedulerConfig cfg{};
@@ -2551,10 +2721,10 @@ TEST(SchedulerConstructionTest, RefusesAPrefillIntervalMinDecodingItCannotApply)
         cfg.prefill_interval_min_decoding = min_decoding;
         return WithHostPackingFromDevice(cfg);
     };
-    EXPECT_NO_THROW(config(Role::kFused, 4, 0, 1, 8).Validate());
-    EXPECT_NO_THROW(config(Role::kFused, 4, 2, 1, 8).Validate());
-    EXPECT_NO_THROW(config(Role::kP, 0, 0, 0, 0).Validate());
-    EXPECT_NO_THROW(config(Role::kD, 0, 0, 0, 0).Validate());
+    CHECK_NOTHROW(config(Role::kFused, 4, 0, 1, 8).Validate());
+    CHECK_NOTHROW(config(Role::kFused, 4, 2, 1, 8).Validate());
+    CHECK_NOTHROW(config(Role::kP, 0, 0, 0, 0).Validate());
+    CHECK_NOTHROW(config(Role::kD, 0, 0, 0, 0).Validate());
     struct Refused {
         Role role;
         std::int32_t interval;
@@ -2569,23 +2739,26 @@ TEST(SchedulerConstructionTest, RefusesAPrefillIntervalMinDecodingItCannotApply)
           Refused{Role::kFused, 0, 2, 0, 8}, Refused{Role::kFused, 0, 0, 0, 8}, Refused{Role::kFused, 4, 0, 1, -1}}) {
         try {
             config(refused.role, refused.interval, refused.min_interval, refused.cap, refused.min_decoding).Validate();
-            ADD_FAILURE() << "prefill_interval_min_decoding " << refused.min_decoding << " was accepted";
+            FAIL_CHECK("prefill_interval_min_decoding " << refused.min_decoding << " was accepted");
         } catch (const std::invalid_argument& error) {
-            EXPECT_NE(std::string{error.what()}.find("prefill_interval_min_decoding"), std::string::npos)
-                << error.what();
+            {
+                INFO(error.what());
+                CHECK(std::string{error.what()}.find("prefill_interval_min_decoding") != std::string::npos);
+            }
         }
     }
 }
 
 // Below T the interval stays waived, but K back-to-back prefill rounds that
 // hold a decode back are followed by one decode round, which ends the run.
-TEST_F(PrefillIntervalMinDecodingSuite, BelowTheThresholdTheCapStillEndsTheRun) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.BelowTheThresholdTheCapStillEndsTheRun") {
     for (const std::int32_t cap : {1, 2, 4}) {
-        SCOPED_TRACE(::testing::Message() << "cap " << cap);
+        INFO("cap " << cap);
         // T 16 is never met: at most 2 * cap + 1 requests decode.
         Restart(/*min_decoding=*/16, cap, /*max_batch_size=*/16);
         Submit(MakeRequestSpec("a", 2));
-        EXPECT_EQ(Round(), "P:a");
+        CHECK(Round() == "P:a");
         const std::string prompts = std::string{"bcdefghi"}.substr(0, 2 * cap);
         std::vector<RequestSpec> specs;
         for (std::size_t i = 0; i < prompts.size(); ++i) {
@@ -2595,15 +2768,15 @@ TEST_F(PrefillIntervalMinDecodingSuite, BelowTheThresholdTheCapStillEndsTheRun) 
         std::string decoding = "a";
         for (std::size_t i = 0; i < prompts.size(); ++i) {
             const std::string id(1, prompts[i]);
-            EXPECT_EQ(Round(), "P:" + id);
+            CHECK(Round() == "P:" + id);
             decoding += id;
             // The run ends at the cap. The suite's 4-token budget decodes the
             // 4 oldest.
             if ((i + 1) % cap == 0) {
-                EXPECT_EQ(Round(), "D:" + decoding.substr(0, 4));
+                CHECK(Round() == "D:" + decoding.substr(0, 4));
             }
         }
-        EXPECT_EQ(Round(), "D:" + decoding.substr(0, 4));
+        CHECK(Round() == "D:" + decoding.substr(0, 4));
     }
 }
 
@@ -2611,47 +2784,50 @@ TEST_F(PrefillIntervalMinDecodingSuite, BelowTheThresholdTheCapStillEndsTheRun) 
 // round decodes once, and c's prefill
 // starts a new run. With a, b and c decoding T is met, and the interval c's
 // prefill holds is owed in full, as without the threshold.
-TEST_F(PrefillIntervalMinDecodingSuite, TheForcedDecodeEndsTheRunAndTheThresholdOwesTheHeldInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.TheForcedDecodeEndsTheRunAndTheThresholdOwesTheHeldInterval") {
     Restart(/*min_decoding=*/3, /*cap=*/1, /*max_batch_size=*/8);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit({MakeRequestSpec("b", 2, /*start=*/100), MakeRequestSpec("c", 2, /*start=*/200)});
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "P:c");
     Submit(MakeRequestSpec("d", 2, /*start=*/300));
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "P:d");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "P:d");
 }
 
 // The run reached the cap, but its decodes finished before the next round:
 // with nothing to decode the round runs prefill work, it does not idle.
-TEST_F(PrefillIntervalMinDecodingSuite, TheCapForcesNoRoundWithNothingToDecode) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.TheCapForcesNoRoundWithNothingToDecode") {
     Restart(/*min_decoding=*/8, /*cap=*/1, /*max_batch_size=*/8);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 2, /*start=*/100));
-    EXPECT_EQ(Round(), "P:b");
+    CHECK(Round() == "P:b");
     SendFinish("a");
     SendFinish("b");
     Submit(MakeRequestSpec("c", 2, /*start=*/200));
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round() == "P:c");
 }
 
 // At or above T the threshold changes nothing: two requests decode, T = 2,
 // K = 1, and the held interval is owed as without the threshold.
-TEST_F(PrefillIntervalMinDecodingSuite, AMetThresholdOwesTheHeldInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingSuite>,
+                 "PrefillIntervalMinDecodingSuite.AMetThresholdOwesTheHeldInterval") {
     Restart(/*min_decoding=*/2, /*cap=*/1, /*max_batch_size=*/8);
     Submit({MakeRequestSpec("a", 1), MakeRequestSpec("b", 1, /*start=*/100)});
-    EXPECT_EQ(Round(), "P:ab");
+    CHECK(Round() == "P:ab");
     Submit({MakeRequestSpec("c", 2, /*start=*/200), MakeRequestSpec("d", 2, /*start=*/300)});
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "P:c");
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "P:d");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "P:c");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "P:d");
 }
 
 // The invariants of docs/design/scheduler.md §3.3 that the threshold touches:
@@ -2695,22 +2871,23 @@ protected:
 // never allows while a decode can run. With a, b and c decoding T is met and
 // M is owed again: e waits M's three decode rounds, more than the interval's
 // two.
-TEST_F(PrefillIntervalMinDecodingInvariantSuite, BelowTheThresholdTheMinimumIntervalIsWaived) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingInvariantSuite>,
+                 "PrefillIntervalMinDecodingInvariantSuite.BelowTheThresholdTheMinimumIntervalIsWaived") {
     Restart(/*min_decoding=*/3, /*cap=*/8, /*min_interval=*/3, /*mixed=*/false, /*force_retraction=*/0);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
     Submit(MakeRequestSpec("c", 2, /*start=*/200));
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round() == "P:c");
     Submit(MakeRequestSpec("e", 2, /*start=*/300));
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(Round(), "P:e");
-    EXPECT_EQ(Round(), "D:abce");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "D:abc");
+    CHECK(Round() == "P:e");
+    CHECK(Round() == "D:abce");
 }
 
 // Below T the decode round K forces is not suspended by an overdue prompt:
@@ -2718,10 +2895,11 @@ TEST_F(PrefillIntervalMinDecodingInvariantSuite, BelowTheThresholdTheMinimumInte
 // held back, three in all, past the interval's N 2. It is still held only
 // one round per K prefill rounds, never two decode rounds in a row, so its
 // wait is bounded by the chunks ahead of it, about one round per chunk.
-TEST_F(PrefillIntervalMinDecodingInvariantSuite, BelowTheThresholdAWaitingPromptIsHeldOneRoundPerCap) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingInvariantSuite>,
+                 "PrefillIntervalMinDecodingInvariantSuite.BelowTheThresholdAWaitingPromptIsHeldOneRoundPerCap") {
     Restart(/*min_decoding=*/16, /*cap=*/1, /*min_interval=*/0, /*mixed=*/false, /*force_retraction=*/0);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit({MakeRequestSpec("b", 6, /*start=*/100), MakeRequestSpec("c", 2, /*start=*/200)});
     std::vector<std::string> ran;
     ran.push_back(Round({"b"}));
@@ -2732,12 +2910,18 @@ TEST_F(PrefillIntervalMinDecodingInvariantSuite, BelowTheThresholdAWaitingPrompt
     ran.push_back(Round());
     ran.push_back(Round());
     ran.push_back(Round());
-    EXPECT_EQ(ran, (std::vector<std::string>{"P:b", "D:a", "P:b", "D:a", "P:b", "D:ab", "P:c", "D:abc"}));
+    CHECK(ran == (std::vector<std::string>{"P:b", "D:a", "P:b", "D:a", "P:b", "D:ab", "P:c", "D:abc"}));
     const auto before_c = std::ranges::find(ran, "P:c");
     const auto held = std::count_if(ran.begin(), before_c, [](const std::string& round) { return round[0] == 'D'; });
-    EXPECT_GT(held, 2) << "c's held-back count stayed within N";
+    {
+        INFO("c's held-back count stayed within N");
+        CHECK(held > 2);
+    }
     for (auto round = ran.begin(); round + 1 < before_c; ++round) {
-        EXPECT_FALSE((*round)[0] == 'D' && (*(round + 1))[0] == 'D') << "c was held two rounds in a row";
+        {
+            INFO("c was held two rounds in a row");
+            CHECK_FALSE(((*round)[0] == 'D' && (*(round + 1))[0] == 'D'));
+        }
     }
 }
 
@@ -2747,33 +2931,36 @@ TEST_F(PrefillIntervalMinDecodingInvariantSuite, BelowTheThresholdAWaitingPrompt
 // count to 1, so that round waives the rest of the interval and runs c. a is
 // restored beside the next decode; with b and c decoding the count is met
 // again, and d waits the whole interval c's prefill started.
-TEST_F(PrefillIntervalMinDecodingInvariantSuite, ARetractedDecodeLeavesTheThresholdCount) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillIntervalMinDecodingInvariantSuite>,
+                 "PrefillIntervalMinDecodingInvariantSuite.ARetractedDecodeLeavesTheThresholdCount") {
     Restart(/*min_decoding=*/2, /*cap=*/4, /*min_interval=*/0, /*mixed=*/false, /*force_retraction=*/3);
     Submit({MakeRequestSpec("a", 1), MakeRequestSpec("b", 1, /*start=*/100)});
-    EXPECT_EQ(Round(), "P:ab");
+    CHECK(Round() == "P:ab");
     Submit(MakeRequestSpec("c", 2, /*start=*/200));
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "P:c");  // plan 3 retracts a, the oldest decode
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "P:c");  // plan 3 retracts a, the oldest decode
     Submit(MakeRequestSpec("d", 2, /*start=*/300));
-    EXPECT_EQ(Round(), "D:bc");  // a's restore rides beside the decode
-    EXPECT_EQ(Round(), "D:abc");
-    EXPECT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(Round(), "P:d");
+    CHECK(Round() == "D:bc");  // a's restore rides beside the decode
+    CHECK(Round() == "D:abc");
+    CHECK(scheduler_->RetractedSize() == 0u);
+    CHECK(Round() == "P:d");
 }
 
 // In mixed mode below T nothing is owed, so b's chunks ride beside a's decode
 // at once instead of waiting the interval (CappedPrefillDecodeIntervalSuite.
 // InMixedModeEachChunkWaitsTheInterval). Every such round decodes, which ends
 // the run, so K never forces a round: the threshold behaves as if K were off.
-TEST_F(PrefillIntervalMinDecodingInvariantSuite, InMixedModeTooFewDecodesOweNoIntervalAndTheCapIsNeverReached) {
+TEST_CASE_METHOD(
+    scheduler_test::Prepared<PrefillIntervalMinDecodingInvariantSuite>,
+    "PrefillIntervalMinDecodingInvariantSuite.InMixedModeTooFewDecodesOweNoIntervalAndTheCapIsNeverReached") {
     Restart(/*min_decoding=*/3, /*cap=*/1, /*min_interval=*/0, /*mixed=*/true, /*force_retraction=*/0);
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round({"b"}), "P:ba");
-    EXPECT_EQ(Round({"b"}), "P:ba");
-    EXPECT_EQ(Round(), "P:ba");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round({"b"}) == "P:ba");
+    CHECK(Round({"b"}) == "P:ba");
+    CHECK(Round() == "P:ba");
+    CHECK(Round() == "D:ab");
 }
 class PrefillDecodeIntervalTwoSlotsSuite : public PrefillDecodeIntervalSuite {
 protected:
@@ -2785,55 +2972,58 @@ protected:
     }
 };
 
-TEST_F(PrefillDecodeIntervalTwoSlotsSuite, APromptWaitingForASlotCountsTheRoundsItIsHeldBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalTwoSlotsSuite>,
+                 "PrefillDecodeIntervalTwoSlotsSuite.APromptWaitingForASlotCountsTheRoundsItIsHeldBack") {
     Submit(MakeRequestSpec("a", 1));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit({MakeRequestSpec("b", 6, /*start=*/100), MakeRequestSpec("c", 1, /*start=*/200)});
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
     // b takes the second slot; c, held back two rounds, waits for a slot and
     // suspends the interval meanwhile.
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
     SendFinish("a");
     // b's last chunk started an interval that still owes a round, but c is
     // overdue: it runs as soon as it has a slot.
-    EXPECT_EQ(Round(), "P:c");
+    CHECK(Round() == "P:c");
 }
 
-TEST_F(PrefillDecodeIntervalSuite, APromptRunsAtOnceWhenNoDecodeIsRunning) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalSuite>,
+                 "PrefillDecodeIntervalSuite.APromptRunsAtOnceWhenNoDecodeIsRunning") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     SendFinish("a");
     Submit(MakeRequestSpec("b", 2, /*start=*/100));
     // Two decode rounds are owed, but nothing can decode: the engine would
     // idle, so the prefill runs.
-    EXPECT_EQ(Round(), "P:b");
+    CHECK(Round() == "P:b");
 }
 
-TEST_F(PrefillDecodeIntervalTwoSlotsSuite, SuspendedDecodeRoundsDoNotCountForAWaitingPrompt) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalTwoSlotsSuite>,
+                 "PrefillDecodeIntervalTwoSlotsSuite.SuspendedDecodeRoundsDoNotCountForAWaitingPrompt") {
     Submit(MakeRequestSpec("a", 1));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit({MakeRequestSpec("b", 6, /*start=*/100), MakeRequestSpec("c", 1, /*start=*/200)});
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "P:b");
     Submit(MakeRequestSpec("d", 1, /*start=*/300));
     // c, overdue and without a slot, suspends the interval: these decode
     // rounds do not count against d.
-    EXPECT_EQ(Round(), "D:ab");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "D:ab");
+    CHECK(Round() == "D:ab");
     SendFinish("a");
-    EXPECT_EQ(Round(), "P:c");
-    EXPECT_EQ(Round(), "D:bc");
+    CHECK(Round() == "P:c");
+    CHECK(Round() == "D:bc");
     SendFinish("b");
     // d has been held back one round, so the interval still holds it.
-    EXPECT_EQ(Round(), "D:c");
-    EXPECT_EQ(Round(), "P:d");
+    CHECK(Round() == "D:c");
+    CHECK(Round() == "P:d");
 }
 
 class PrefillDecodeIntervalRetractionSuite : public PrefillDecodeIntervalSuite {
@@ -2845,22 +3035,23 @@ protected:
     }
 };
 
-TEST_F(PrefillDecodeIntervalRetractionSuite, ARestoredPromptKeepsTheRoundsItWasHeldBack) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalRetractionSuite>,
+                 "PrefillDecodeIntervalRetractionSuite.ARestoredPromptKeepsTheRoundsItWasHeldBack") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "D:a");  // plan 5 retracts b
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
-    EXPECT_EQ(Round(), "D:a");  // b's restore rides beside the decode
-    ASSERT_EQ(scheduler_->RetractedSize(), 0u);
-    EXPECT_EQ(Round({"b"}), "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "D:a");  // plan 5 retracts b
+    REQUIRE(scheduler_->RetractedSize() == 1u);
+    CHECK(Round() == "D:a");  // b's restore rides beside the decode
+    REQUIRE(scheduler_->RetractedSize() == 0u);
+    CHECK(Round({"b"}) == "P:b");
     // b's chunk started a new interval, but b keeps the two rounds it was
     // held back before its retraction.
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
 }
 
 class PrefillDecodeIntervalCapacitySuite : public PrefillDecodeIntervalSuite {
@@ -2876,21 +3067,22 @@ protected:
     }
 };
 
-TEST_F(PrefillDecodeIntervalCapacitySuite, APromptRetractedWhileHeldBackCountsThatRound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeIntervalCapacitySuite>,
+                 "PrefillDecodeIntervalCapacitySuite.APromptRetractedWhileHeldBackCountsThatRound") {
     Submit({MakeRequestSpec("a", 2), MakeRequestSpec("d", 1, /*start=*/300), MakeRequestSpec("b", 6, /*start=*/100)});
-    EXPECT_EQ(Round({"b"}), "P:adb");
+    CHECK(Round({"b"}) == "P:adb");
     for (int i = 0; i < 8; ++i) {
-        EXPECT_EQ(Round(), "D:ad");
+        CHECK(Round() == "D:ad");
     }
     // The ninth round b is held back, a's next page retracts it.
-    EXPECT_EQ(Round(), "D:ad");
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    CHECK(Round() == "D:ad");
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     SendFinish("a");
-    EXPECT_EQ(Round(), "D:d");  // b's restore rides beside the decode
-    EXPECT_EQ(Round({"b"}), "P:b");
+    CHECK(Round() == "D:d");  // b's restore rides beside the decode
+    CHECK(Round({"b"}) == "P:b");
     // b's chunk started a new interval, but the round b was retracted in
     // counts: b has been held back nine rounds and runs on.
-    EXPECT_EQ(Round(), "P:b");
+    CHECK(Round() == "P:b");
 }
 
 class MixedPrefillDecodeIntervalSuite : public PrefillDecodeIntervalSuite {
@@ -2903,13 +3095,14 @@ protected:
     }
 };
 
-TEST_F(MixedPrefillDecodeIntervalSuite, ADeferredPromptJoinsNoDecodeRound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MixedPrefillDecodeIntervalSuite>,
+                 "MixedPrefillDecodeIntervalSuite.ADeferredPromptJoinsNoDecodeRound") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 2, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "P:ba");  // the mixed round: prefill rows first
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "P:ba");  // the mixed round: prefill rows first
 }
 
 // Ten pages: few enough that a running decode runs out of pages while a
@@ -2928,9 +3121,10 @@ protected:
     }
 };
 
-TEST_F(MixedPrefillDecodeIntervalCapacitySuite, AGrantedFirstAdmissionCountsTowardOldestProtection) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MixedPrefillDecodeIntervalCapacitySuite>,
+                 "MixedPrefillDecodeIntervalCapacitySuite.AGrantedFirstAdmissionCountsTowardOldestProtection") {
     for (const bool abort_victim : {false, true}) {
-        SCOPED_TRACE(abort_victim ? "abort grant" : "retraction grant");
+        INFO((abort_victim ? "abort grant" : "retraction grant"));
         auto cfg = MakeConfig();
         cfg.prefill_decode_interval = 0;
         cfg.enable_short_prefill_first = true;
@@ -2941,9 +3135,9 @@ TEST_F(MixedPrefillDecodeIntervalCapacitySuite, AGrantedFirstAdmissionCountsTowa
         scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
         Submit(
             {MakeRequestSpec("c", 1, /*start=*/300), MakeRequestSpec("e", 1, /*start=*/500), MakeRequestSpec("a", 2)});
-        EXPECT_EQ(Round(), "P:cea");
-        EXPECT_EQ(Round(), "D:cea");
-        EXPECT_EQ(Round(), "D:cea");
+        CHECK(Round() == "P:cea");
+        CHECK(Round() == "D:cea");
+        CHECK(Round() == "D:cea");
 
         Submit(MakeRequestSpec("old", 6, /*start=*/100));
         Submit(MakeRequestSpec("short", 4, /*start=*/200));
@@ -2951,14 +3145,14 @@ TEST_F(MixedPrefillDecodeIntervalCapacitySuite, AGrantedFirstAdmissionCountsTowa
         // the freed capacity after its ordinary admission failed this round.
         const auto grant = PlanOnce();
         const auto* batch = FindForwardBatch(grant);
-        ASSERT_NE(batch, nullptr);
-        EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"short", "c", "e"}));
-        ASSERT_EQ(grant.aborts.size(), abort_victim ? 1u : 0u);
+        REQUIRE(batch != nullptr);
+        CHECK(batch->request_ids == (std::vector<std::string>{"short", "c", "e"}));
+        REQUIRE(grant.aborts.size() == (abort_victim ? 1u : 0u));
         if (abort_victim) {
-            EXPECT_EQ(grant.aborts.front().request_id, "a");
-            EXPECT_EQ(grant.aborts.front().reason, AbortReason::kImageDoesNotFit);
+            CHECK(grant.aborts.front().request_id == "a");
+            CHECK(grant.aborts.front().reason == AbortReason::kImageDoesNotFit);
         }
-        ASSERT_EQ(scheduler_->RetractedSize(), abort_victim ? 0u : 1u);
+        REQUIRE(scheduler_->RetractedSize() == (abort_victim ? 0u : 1u));
         AckImageStores(grant);
         SendForwardDone("short");
         SendForwardDone("c", {7});
@@ -2975,31 +3169,32 @@ TEST_F(MixedPrefillDecodeIntervalCapacitySuite, AGrantedFirstAdmissionCountsTowa
         for (int i = 0; i < 7; ++i) {
             const std::string id = "s" + std::to_string(i);
             Submit(MakeRequestSpec(id, 4, /*start=*/1000 + i * 100));
-            EXPECT_EQ(Round(), "P:" + id);
+            CHECK(Round() == "P:" + id);
             SendFinish(id);
         }
         Submit(MakeRequestSpec("later", 4, /*start=*/2000));
-        EXPECT_EQ(Round({"old"}), "P:old");
+        CHECK(Round({"old"}) == "P:old");
     }
 }
 
-TEST_F(MixedPrefillDecodeIntervalCapacitySuite, AGrantAdmittedPromptIsNotHeldBackThatRound) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MixedPrefillDecodeIntervalCapacitySuite>,
+                 "MixedPrefillDecodeIntervalCapacitySuite.AGrantAdmittedPromptIsNotHeldBackThatRound") {
     Submit({MakeRequestSpec("c", 1, /*start=*/300), MakeRequestSpec("e", 1, /*start=*/500), MakeRequestSpec("a", 2)});
-    EXPECT_EQ(Round(), "P:cea");
+    CHECK(Round() == "P:cea");
     Submit(MakeRequestSpec("b", 4, /*start=*/100));
-    EXPECT_EQ(Round(), "D:cea");
-    EXPECT_EQ(Round(), "D:cea");
+    CHECK(Round() == "D:cea");
+    CHECK(Round() == "D:cea");
     // The interval still owes this round, but a's next page does not fit:
     // the scheduler retracts a and grants its pages to b, whose first chunk
     // runs beside the decodes and starts a new interval.
-    EXPECT_EQ(Round({"b"}), "P:bce");
-    ASSERT_EQ(scheduler_->RetractedSize(), 1u);
+    CHECK(Round({"b"}) == "P:bce");
+    REQUIRE(scheduler_->RetractedSize() == 1u);
     SendFinish("e");  // frees the pages b's next chunk needs
     // b has been held back two rounds, not three: the new interval holds its
     // next chunk for two more.
-    EXPECT_EQ(Round(), "D:c");
-    EXPECT_EQ(Round(), "D:c");
-    EXPECT_EQ(Round(), "P:bc");
+    CHECK(Round() == "D:c");
+    CHECK(Round() == "D:c");
+    CHECK(Round() == "P:bc");
 }
 
 class PrefillDecodeMinIntervalSuite : public PrefillDecodeIntervalSuite {
@@ -3011,46 +3206,49 @@ protected:
     }
 };
 
-TEST_F(PrefillDecodeMinIntervalSuite, AnOverduePromptsChunksAlternateWithDecodeRounds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeMinIntervalSuite>,
+                 "PrefillDecodeMinIntervalSuite.AnOverduePromptsChunksAlternateWithDecodeRounds") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
     // b has been held back two rounds and suspends the interval, but every
     // chunk still owes the minimum's decode round.
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
 }
 
-TEST_F(PrefillDecodeMinIntervalSuite, TheMinimumAloneOwesItsRoundsAfterEveryChunk) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeMinIntervalSuite>,
+                 "PrefillDecodeMinIntervalSuite.TheMinimumAloneOwesItsRoundsAfterEveryChunk") {
     auto cfg = MakeConfig();
     cfg.prefill_decode_interval = 0;
     scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(cfg));
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:b");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "P:b");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:b");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "P:b");
+    CHECK(Round() == "D:ab");
 }
 
-TEST_F(PrefillDecodeMinIntervalSuite, APromptRunsAtOnceWhenNoDecodeIsRunning) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillDecodeMinIntervalSuite>,
+                 "PrefillDecodeMinIntervalSuite.APromptRunsAtOnceWhenNoDecodeIsRunning") {
     Submit(MakeRequestSpec("a", 6));
-    EXPECT_EQ(Round({"a"}), "P:a");
+    CHECK(Round({"a"}) == "P:a");
     // The minimum owes a decode round, but a is the only request and has
     // nothing to decode yet: its next chunk runs.
-    EXPECT_EQ(Round({"a"}), "P:a");
-    EXPECT_EQ(Round(), "P:a");
-    EXPECT_EQ(Round(), "D:a");
+    CHECK(Round({"a"}) == "P:a");
+    CHECK(Round() == "P:a");
+    CHECK(Round() == "D:a");
 }
 
 class MixedPrefillDecodeMinIntervalSuite : public PrefillDecodeMinIntervalSuite {
@@ -3064,21 +3262,22 @@ protected:
     }
 };
 
-TEST_F(MixedPrefillDecodeMinIntervalSuite, AnOverduePromptsMixedRoundsAlternateWithDecodeRounds) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MixedPrefillDecodeMinIntervalSuite>,
+                 "MixedPrefillDecodeMinIntervalSuite.AnOverduePromptsMixedRoundsAlternateWithDecodeRounds") {
     Submit(MakeRequestSpec("a", 2));
-    EXPECT_EQ(Round(), "P:a");
+    CHECK(Round() == "P:a");
     Submit(MakeRequestSpec("b", 6, /*start=*/100));
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:ba");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round({"b"}), "P:ba");
-    EXPECT_EQ(Round(), "D:a");
-    EXPECT_EQ(Round(), "P:ba");
-    EXPECT_EQ(Round(), "D:ab");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:ba");
+    CHECK(Round() == "D:a");
+    CHECK(Round({"b"}) == "P:ba");
+    CHECK(Round() == "D:a");
+    CHECK(Round() == "P:ba");
+    CHECK(Round() == "D:ab");
 }
 
-TEST(SchedulerConstructionTest, RefusesAPrefillDecodeMinIntervalOutsideTheFusedRole) {
+TEST_CASE("SchedulerConstructionTest.RefusesAPrefillDecodeMinIntervalOutsideTheFusedRole") {
     const auto config = [](Role role, std::int32_t interval) {
         SchedulerConfig cfg{};
         cfg.role = role;
@@ -3100,18 +3299,21 @@ TEST(SchedulerConstructionTest, RefusesAPrefillDecodeMinIntervalOutsideTheFusedR
         cfg.prefill_decode_min_interval = interval;
         return WithHostPackingFromDevice(cfg);
     };
-    EXPECT_NO_THROW(config(Role::kFused, 2).Validate());
+    CHECK_NOTHROW(config(Role::kFused, 2).Validate());
     for (const auto& [role, interval] : {std::pair{Role::kP, 2}, std::pair{Role::kD, 2}, std::pair{Role::kFused, -1}}) {
         try {
             config(role, interval).Validate();
-            ADD_FAILURE() << "prefill_decode_min_interval " << interval << " was accepted";
+            FAIL_CHECK("prefill_decode_min_interval " << interval << " was accepted");
         } catch (const std::invalid_argument& error) {
-            EXPECT_NE(std::string{error.what()}.find("prefill_decode_min_interval"), std::string::npos) << error.what();
+            {
+                INFO(error.what());
+                CHECK(std::string{error.what()}.find("prefill_decode_min_interval") != std::string::npos);
+            }
         }
     }
 }
 
-TEST(SchedulerConstructionTest, RefusesAPrefillDecodeIntervalOutsideTheFusedRole) {
+TEST_CASE("SchedulerConstructionTest.RefusesAPrefillDecodeIntervalOutsideTheFusedRole") {
     const auto config = [](Role role, std::int32_t interval) {
         SchedulerConfig cfg{};
         cfg.role = role;
@@ -3133,13 +3335,16 @@ TEST(SchedulerConstructionTest, RefusesAPrefillDecodeIntervalOutsideTheFusedRole
         cfg.prefill_decode_interval = interval;
         return WithHostPackingFromDevice(cfg);
     };
-    EXPECT_NO_THROW(config(Role::kFused, 4).Validate());
+    CHECK_NOTHROW(config(Role::kFused, 4).Validate());
     for (const auto& [role, interval] : {std::pair{Role::kP, 4}, std::pair{Role::kD, 4}, std::pair{Role::kFused, -1}}) {
         try {
             config(role, interval).Validate();
-            ADD_FAILURE() << "prefill_decode_interval " << interval << " was accepted";
+            FAIL_CHECK("prefill_decode_interval " << interval << " was accepted");
         } catch (const std::invalid_argument& error) {
-            EXPECT_NE(std::string{error.what()}.find("prefill_decode_interval"), std::string::npos) << error.what();
+            {
+                INFO(error.what());
+                CHECK(std::string{error.what()}.find("prefill_decode_interval") != std::string::npos);
+            }
         }
     }
 }
@@ -3167,29 +3372,42 @@ protected:
     }
 };
 
-TEST_F(MultiChunkCopyInSuite, TheFirstAdmissionReservesThePromptEndsCopyIn) {
+TEST_CASE_METHOD(scheduler_test::Prepared<MultiChunkCopyInSuite>,
+                 "MultiChunkCopyInSuite.TheFirstAdmissionReservesThePromptEndsCopyIn") {
     Submit(RequestSpec{.request_id = "r", .tokens = MakeTokens(10, 1), .max_new_tokens = 2});
     const ExecutionPlan first = PlanOnce();
-    ASSERT_EQ(FindForwardBatch(first)->input_lengths, std::vector<std::int32_t>{4});
-    EXPECT_EQ(first.pages_to_zero.at("full_attention").size(), 3u) << "the prompt and its generation, prepaid";
-    EXPECT_EQ(HeldOutsideTables(), 1) << "the copy-in block of the page [8, 12)";
+    REQUIRE(FindForwardBatch(first)->input_lengths == std::vector<std::int32_t>{4});
+    {
+        INFO("the prompt and its generation, prepaid");
+        CHECK(first.pages_to_zero.at("full_attention").size() == 3u);
+    }
+    {
+        INFO("the copy-in block of the page [8, 12)");
+        CHECK(HeldOutsideTables() == 1);
+    }
     SendForwardDone("r");
     for (const std::int32_t tokens : {4, 2}) {
         const ExecutionPlan chunk = PlanOnce();
-        ASSERT_EQ(FindForwardBatch(chunk)->input_lengths, std::vector<std::int32_t>{tokens});
-        EXPECT_TRUE(chunk.pages_to_zero.at("full_attention").empty()) << "a later chunk needs no block";
-        EXPECT_EQ(HeldOutsideTables(), 1);
+        REQUIRE(FindForwardBatch(chunk)->input_lengths == std::vector<std::int32_t>{tokens});
+        {
+            INFO("a later chunk needs no block");
+            CHECK(chunk.pages_to_zero.at("full_attention").empty());
+        }
+        CHECK(HeldOutsideTables() == 1);
         SendForwardDone("r", tokens == 2 ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{});
     }
     const ExecutionPlan decode = PlanOnce();
-    ASSERT_NE(FindForwardBatch(decode), nullptr);
-    EXPECT_EQ(decode.pages_to_copy.at("full_attention").size(), 1u) << "the prompt end's block moves to its copy";
-    EXPECT_TRUE(decode.pages_to_zero.at("full_attention").empty());
-    EXPECT_EQ(HeldOutsideTables(), 0);
-    EXPECT_EQ(scheduler_->TailEntries(), 1u);
+    REQUIRE(FindForwardBatch(decode) != nullptr);
+    {
+        INFO("the prompt end's block moves to its copy");
+        CHECK(decode.pages_to_copy.at("full_attention").size() == 1u);
+    }
+    CHECK(decode.pages_to_zero.at("full_attention").empty());
+    CHECK(HeldOutsideTables() == 0);
+    CHECK(scheduler_->TailEntries() == 1u);
 }
 
-TEST(SchedulerConstructionTest, ValidatesConfigBeforeBuildingPools) {
+TEST_CASE("SchedulerConstructionTest.ValidatesConfigBeforeBuildingPools") {
     SchedulerConfig cfg{};
     cfg.prefix_granularity = 2;
     cfg.max_scheduled_tokens = 64;
@@ -3205,15 +3423,18 @@ TEST(SchedulerConstructionTest, ValidatesConfigBeforeBuildingPools) {
     try {
         SetTestSnapshotPool(cfg);
         Scheduler scheduler{WithHostPackingFromDevice(cfg)};
-        FAIL() << "a device cache without usable capacity was accepted";
+        FAIL("a device cache without usable capacity was accepted");
     } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string{error.what()}.find("device cache"), std::string::npos) << error.what();
+        {
+            INFO(error.what());
+            CHECK(std::string{error.what()}.find("device cache") != std::string::npos);
+        }
     }
 }
 
 // prefill_chunk_yield_tokens is off by default on every role, and on is a P
 // role option of at most half the chunk budget.
-TEST(SchedulerConstructionTest, PrefillChunkYieldIsAPrefillRoleOptionOfAtMostHalfTheBudget) {
+TEST_CASE("SchedulerConstructionTest.PrefillChunkYieldIsAPrefillRoleOptionOfAtMostHalfTheBudget") {
     const auto config = [](Role role, std::int32_t budget, std::int32_t yield) {
         SchedulerConfig cfg{};
         cfg.role = role;
@@ -3244,24 +3465,30 @@ TEST(SchedulerConstructionTest, PrefillChunkYieldIsAPrefillRoleOptionOfAtMostHal
         return {};
     };
     for (const Role role : {Role::kP, Role::kD, Role::kFused}) {
-        EXPECT_EQ(SchedulerConfig{}.prefill_chunk_yield_tokens, 0);
-        EXPECT_EQ(refusal(role, 64, 0), "") << "off by default";
-        EXPECT_NE(refusal(role, 64, -1).find("must be >= 0"), std::string::npos);
+        CHECK(SchedulerConfig{}.prefill_chunk_yield_tokens == 0);
+        {
+            INFO("off by default");
+            CHECK(refusal(role, 64, 0).empty());
+        }
+        CHECK((refusal(role, 64, -1).find("must be >= 0")) != std::string::npos);
     }
-    EXPECT_NE(refusal(Role::kFused, 64, 8).find("P role only"), std::string::npos);
-    EXPECT_NE(refusal(Role::kD, 64, 8).find("P role only"), std::string::npos);
-    EXPECT_EQ(refusal(Role::kP, 64, 32), "") << "half the budget";
-    EXPECT_NE(refusal(Role::kP, 64, 33).find("at most half"), std::string::npos);
-    EXPECT_EQ(refusal(Role::kP, 65, 32), "");
-    EXPECT_NE(refusal(Role::kP, 65, 33).find("at most half"), std::string::npos);
+    CHECK(refusal(Role::kFused, 64, 8).find("P role only") != std::string::npos);
+    CHECK(refusal(Role::kD, 64, 8).find("P role only") != std::string::npos);
+    {
+        INFO("half the budget");
+        CHECK(refusal(Role::kP, 64, 32).empty());
+    }
+    CHECK(refusal(Role::kP, 64, 33).find("at most half") != std::string::npos);
+    CHECK(refusal(Role::kP, 65, 32).empty());
+    CHECK(refusal(Role::kP, 65, 33).find("at most half") != std::string::npos);
     // The Scheduler refuses it before building anything.
-    EXPECT_THROW(Scheduler{config(Role::kFused, 64, 8)}, std::invalid_argument);
-    EXPECT_NO_THROW(Scheduler{config(Role::kP, 64, 32)});
+    CHECK_THROWS_AS(Scheduler{config(Role::kFused, 64, 8)}, std::invalid_argument);
+    CHECK_NOTHROW(Scheduler{config(Role::kP, 64, 32)});
 }
 
 // prefill_chunk_yield_max_rounds is unbounded by default and must be positive
 // while the yield is on; without the yield it is inert.
-TEST(SchedulerConstructionTest, PrefillChunkYieldMaxRoundsIsPositiveWhileTheYieldIsOn) {
+TEST_CASE("SchedulerConstructionTest.PrefillChunkYieldMaxRoundsIsPositiveWhileTheYieldIsOn") {
     const auto refusal = [](std::int32_t yield, std::int32_t max_rounds) {
         SchedulerConfig cfg{};
         cfg.role = Role::kP;
@@ -3287,13 +3514,18 @@ TEST(SchedulerConstructionTest, PrefillChunkYieldMaxRoundsIsPositiveWhileTheYiel
         }
         return std::string{};
     };
-    EXPECT_EQ(SchedulerConfig{}.prefill_chunk_yield_max_rounds, std::numeric_limits<std::int32_t>::max());
-    EXPECT_EQ(refusal(8, std::numeric_limits<std::int32_t>::max()), "");
-    EXPECT_EQ(refusal(8, 1), "");
+    CHECK(SchedulerConfig{}.prefill_chunk_yield_max_rounds == std::numeric_limits<std::int32_t>::max());
+    CHECK(refusal(8, std::numeric_limits<std::int32_t>::max()).empty());
+    CHECK(refusal(8, 1).empty());
     for (const std::int32_t max_rounds : {0, -1}) {
-        EXPECT_NE(refusal(8, max_rounds).find("prefill_chunk_yield_max_rounds must be positive"), std::string::npos)
-            << max_rounds;
-        EXPECT_EQ(refusal(0, max_rounds), "") << "inert without the yield";
+        {
+            INFO(max_rounds);
+            CHECK(refusal(8, max_rounds).find("prefill_chunk_yield_max_rounds must be positive") != std::string::npos);
+        }
+        {
+            INFO("inert without the yield");
+            CHECK(refusal(0, max_rounds).empty());
+        }
     }
 }
 
@@ -3303,18 +3535,19 @@ TEST(SchedulerConstructionTest, PrefillChunkYieldMaxRoundsIsPositiveWhileTheYiel
 // the chunk takes all 18 and s, no longer fitting, waits. That round does not
 // count, so with a bound of one the long prompt still gives way to s in the
 // next round; afterwards it gives way to no one.
-TEST_F(PrefillChunkYieldSuite, ARoundCountsTowardTheBoundOnlyWhenTheChunkGivesWay) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ARoundCountsTowardTheBoundOnlyWhenTheChunkGivesWay") {
     max_rounds_ = 1;
     Restart(16);
     SubmitPrompt("x", MakeTokens(14, 3000));
     SubmitPrompt("long", MakeTokens(100, 1000));
     SubmitPrompt("s", MakeTokens(16, 2000));
-    EXPECT_EQ(Round(), (PrefillRows{{"x", 0, 14, 14}, {"long", 0, 18, 100}}));
+    CHECK(Round() == (PrefillRows{{"x", 0, 14, 14}, {"long", 0, 18, 100}}));
     // Given way: the chunk ends on the last page at least 16 tokens before
     // its budget's end (18 + 32 - 16 = 34, so 32).
-    EXPECT_EQ(Round(), (PrefillRows{{"s", 0, 16, 16}, {"long", 18, 32, 100}}));
+    CHECK(Round() == (PrefillRows{{"s", 0, 16, 16}, {"long", 18, 32, 100}}));
     SubmitPrompt("t", MakeTokens(8, 4000));
-    EXPECT_EQ(Round(), (PrefillRows{{"long", 32, 64, 100}}));
+    CHECK(Round() == (PrefillRows{{"long", 32, 64, 100}}));
 }
 
 // The per-holder bound: a long prompt gives way in at most
@@ -3322,7 +3555,8 @@ TEST_F(PrefillChunkYieldSuite, ARoundCountsTowardTheBoundOnlyWhenTheChunkGivesWa
 // although short prompts keep arriving. Every round here starts with the whole
 // budget (its chunk is admitted first), so it finishes its U tokens within the
 // bound plus ceil(U / budget) of its rounds.
-TEST_F(PrefillChunkYieldSuite, ALongPromptGivesWayInAtMostTheBoundsRoundsThenFinishes) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
+                 "PrefillChunkYieldSuite.ALongPromptGivesWayInAtMostTheBoundsRoundsThenFinishes") {
     max_rounds_ = 2;
     Restart(16);
     SubmitPrompt("long", MakeTokens(100, 1000));
@@ -3341,13 +3575,21 @@ TEST_F(PrefillChunkYieldSuite, ALongPromptGivesWayInAtMostTheBoundsRoundsThenFin
             break;
         }
     }
-    ASSERT_FALSE(long_rows.empty());
-    EXPECT_EQ(long_rows.back().end, 100) << "the long prompt finished";
+    REQUIRE_FALSE(long_rows.empty());
+    {
+        INFO("the long prompt finished");
+        CHECK(long_rows.back().end == 100);
+    }
     const auto shared = std::ranges::count_if(
         long_rows, [](const PrefillRow& row) { return row.end - row.start < kBudget && row.end < row.prompt; });
-    EXPECT_EQ(shared, 2) << ::testing::PrintToString(long_rows);
-    EXPECT_LE(static_cast<std::int64_t>(long_rows.size()), 2 + (100 + kBudget - 1) / kBudget)
-        << ::testing::PrintToString(long_rows);
+    {
+        INFO(Catch::Detail::stringify(long_rows));
+        CHECK(shared == 2);
+    }
+    {
+        INFO(Catch::Detail::stringify(long_rows));
+        CHECK(static_cast<std::int64_t>(long_rows.size()) <= 2 + (100 + kBudget - 1) / kBudget);
+    }
 }
 
 // Whole workloads planned round by round until every request is done, with
@@ -3484,7 +3726,10 @@ protected:
             }
             rounds.push_back(std::move(round));
         }
-        EXPECT_EQ(done, workload.prompts.size()) << "the workload did not finish: " << ::testing::PrintToString(rounds);
+        {
+            INFO("the workload did not finish: " << Catch::Detail::stringify(rounds));
+            CHECK(done == workload.prompts.size());
+        }
         return rounds;
     }
 
@@ -3694,47 +3939,57 @@ protected:
 // prefill_decode_interval and with one of 2. Under the interval a cap of 1 or
 // 2 plans it differently, so the recorded rounds do cover the suspension the
 // cap bounds.
-TEST_F(PlanSequenceSuite, ManyLongPromptsPlanAsRecordedUnderTheDecodeInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlanSequenceSuite>,
+                 "PlanSequenceSuite.ManyLongPromptsPlanAsRecordedUnderTheDecodeInterval") {
     const std::vector<std::string> recorded = ManyLongPromptsUnderTheInterval();
-    EXPECT_EQ(Run(ManyLongPrompts(), Fused(/*interval=*/2)), recorded);
-    EXPECT_EQ(Run(ManyLongPrompts(), Fused(/*interval=*/0)), ManyLongPromptsWithoutAnInterval());
+    CHECK(Run(ManyLongPrompts(), Fused(/*interval=*/2)) == recorded);
+    CHECK(Run(ManyLongPrompts(), Fused(/*interval=*/0)) == ManyLongPromptsWithoutAnInterval());
     for (const std::int32_t cap : {1, 2}) {
         Settings capped = Fused(/*interval=*/2);
         capped.cap = cap;
-        EXPECT_NE(Run(ManyLongPrompts(), capped), recorded) << "a cap of " << cap << " changed nothing";
+        {
+            INFO("a cap of " << cap << " changed nothing");
+            CHECK(Run(ManyLongPrompts(), capped) != recorded);
+        }
     }
 }
 
-TEST_F(PlanSequenceSuite, AMixedQueuePlansAsRecordedUnderTheDecodeInterval) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlanSequenceSuite>,
+                 "PlanSequenceSuite.AMixedQueuePlansAsRecordedUnderTheDecodeInterval") {
     const std::vector<std::string> recorded = MixedQueueUnderTheInterval();
-    EXPECT_EQ(Run(MixedQueue(), Fused(/*interval=*/2)), recorded);
+    CHECK(Run(MixedQueue(), Fused(/*interval=*/2)) == recorded);
     for (const std::int32_t cap : {1, 2}) {
         Settings capped = Fused(/*interval=*/2);
         capped.cap = cap;
-        EXPECT_NE(Run(MixedQueue(), capped), recorded) << "a cap of " << cap << " changed nothing";
+        {
+            INFO("a cap of " << cap << " changed nothing");
+            CHECK(Run(MixedQueue(), capped) != recorded);
+        }
     }
 }
 
 // P role, chunk yield on: the default plans the queue as recorded. A long
 // prompt gives way more than once in it, so a bound of one round plans it
 // differently.
-TEST_F(PlanSequenceSuite, AMixedQueuePlansAsRecordedWithTheChunkYield) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlanSequenceSuite>,
+                 "PlanSequenceSuite.AMixedQueuePlansAsRecordedWithTheChunkYield") {
     const std::vector<std::string> recorded = MixedQueueWithTheChunkYield();
-    EXPECT_EQ(Run(MixedQueue(), PrefillRoleWithYield()), recorded);
+    CHECK(Run(MixedQueue(), PrefillRoleWithYield()) == recorded);
     Settings one_round = PrefillRoleWithYield();
     one_round.yield_max_rounds = 1;
-    EXPECT_NE(Run(MixedQueue(), one_round), recorded);
+    CHECK(Run(MixedQueue(), one_round) != recorded);
 }
 
 // The defaults written out (no cap, an unbounded yield) are the fields left
 // out.
-TEST_F(PlanSequenceSuite, TheExplicitDefaultsPlanAsTheFieldsLeftOut) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlanSequenceSuite>,
+                 "PlanSequenceSuite.TheExplicitDefaultsPlanAsTheFieldsLeftOut") {
     Settings no_cap = Fused(/*interval=*/2);
     no_cap.cap = 0;
-    EXPECT_EQ(Run(MixedQueue(), no_cap), MixedQueueUnderTheInterval());
+    CHECK(Run(MixedQueue(), no_cap) == MixedQueueUnderTheInterval());
     Settings unbounded = PrefillRoleWithYield();
     unbounded.yield_max_rounds = std::numeric_limits<std::int32_t>::max();
-    EXPECT_EQ(Run(MixedQueue(), unbounded), MixedQueueWithTheChunkYield());
+    CHECK(Run(MixedQueue(), unbounded) == MixedQueueWithTheChunkYield());
 }
 
 // prefill_interval_min_decoding T 0 plans both workloads as recorded, with
@@ -3743,27 +3998,34 @@ TEST_F(PlanSequenceSuite, TheExplicitDefaultsPlanAsTheFieldsLeftOut) {
 // met whenever it matters. Under the cap of 1 the recorded rounds pass
 // through fewer ready decodes than the workload's concurrency, so a threshold
 // at the concurrency plans them differently.
-TEST_F(PlanSequenceSuite, TheThresholdUnsetOrAlwaysMetPlansAsRecorded) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PlanSequenceSuite>,
+                 "PlanSequenceSuite.TheThresholdUnsetOrAlwaysMetPlansAsRecorded") {
     Settings unset = Fused(/*interval=*/2);
     unset.min_decoding = 0;
-    EXPECT_EQ(Run(ManyLongPrompts(), unset), ManyLongPromptsUnderTheInterval());
-    EXPECT_EQ(Run(MixedQueue(), unset), MixedQueueUnderTheInterval());
+    CHECK(Run(ManyLongPrompts(), unset) == ManyLongPromptsUnderTheInterval());
+    CHECK(Run(MixedQueue(), unset) == MixedQueueUnderTheInterval());
     struct Recorded {
         Workload workload;
         std::vector<std::string> capped;
     };
     for (const Recorded& recorded : {Recorded{ManyLongPrompts(), ManyLongPromptsUnderTheIntervalCappedAtOne()},
                                      Recorded{MixedQueue(), MixedQueueUnderTheIntervalCappedAtOne()}}) {
-        SCOPED_TRACE(recorded.workload.prompts.size());
+        INFO(recorded.workload.prompts.size());
         Settings capped = Fused(/*interval=*/2);
         capped.cap = 1;
-        EXPECT_EQ(Run(recorded.workload, capped), recorded.capped);
+        CHECK(Run(recorded.workload, capped) == recorded.capped);
         for (const std::int32_t min_decoding : {0, 1}) {
             capped.min_decoding = min_decoding;
-            EXPECT_EQ(Run(recorded.workload, capped), recorded.capped) << "threshold " << min_decoding;
+            {
+                INFO("threshold " << min_decoding);
+                CHECK(Run(recorded.workload, capped) == recorded.capped);
+            }
         }
         capped.min_decoding = recorded.workload.concurrency;
-        EXPECT_NE(Run(recorded.workload, capped), recorded.capped) << "a threshold at the concurrency changed nothing";
+        {
+            INFO("a threshold at the concurrency changed nothing");
+            CHECK(Run(recorded.workload, capped) != recorded.capped);
+        }
     }
 }
 

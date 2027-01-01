@@ -50,15 +50,22 @@ def _draft_logits(
     col_stride,
     bias_row_stride,
     bias_col_stride,
+    ALIGNED_ROWS: tl.constexpr,
 ):
+    start = row * row_stride
+    if ALIGNED_ROWS:
+        start = tl.multiple_of(start, 8)
     values = tl.load(
-        logits + row * row_stride + columns.to(tl.int64) * col_stride,
+        logits + start + columns.to(tl.int64) * col_stride,
         mask,
         other=float("-inf"),
     )
     if bias is not None:
+        bias_start = row * bias_row_stride
+        if ALIGNED_ROWS:
+            bias_start = tl.multiple_of(bias_start, 8)
         correction = tl.load(
-            bias + row * bias_row_stride + columns.to(tl.int64) * bias_col_stride,
+            bias + bias_start + columns.to(tl.int64) * bias_col_stride,
             mask,
             other=0,
         ).to(values.dtype)
@@ -95,6 +102,7 @@ def _draft_sample_partials(
     step,
     offset_scale,
     bs,
+    PACKED_STEP: tl.constexpr,
     V: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -103,7 +111,8 @@ def _draft_sample_partials(
     tile = tl.program_id(1)
     columns = tile * BLOCK + tl.arange(0, BLOCK)
     mask = columns < V
-    slot = tl.load(slots + row % bs).to(tl.int64)
+    request = row if PACKED_STEP else row % bs
+    slot = tl.load(slots + request).to(tl.int64)
     temp = tl.maximum(tl.load(temperature + slot), 1.0e-20)
     greedy = tl.load(top_k + slot) == 1
     values = _draft_logits(
@@ -113,9 +122,10 @@ def _draft_sample_partials(
         columns,
         mask,
         row_stride,
-        col_stride,
+        1 if PACKED_STEP else col_stride,
         bias_row_stride,
-        bias_col_stride,
+        1 if PACKED_STEP else bias_col_stride,
+        ALIGNED_ROWS=False,
     )
     scaled = values / temp
     bad = (
@@ -129,12 +139,13 @@ def _draft_sample_partials(
         scores = tl.where(mask & (values == values), values, float("-inf"))
     else:
         seed = tl.load(seeds + slot).to(tl.int64)
+        block_step = tl.full((), 0, tl.int64) if PACKED_STEP else row // bs
         if round_offsets is None:
             position = tl.load(valid_lengths + slot).to(tl.int64)
-            offset = position * offset_scale + _DRAFT_SALT + step + row // bs
+            offset = position * offset_scale + _DRAFT_SALT + step + block_step
         else:
             offset = tl.where(
-                slot == 0, 0, tl.load(round_offsets + row % bs) + step + row // bs
+                slot == 0, 0, tl.load(round_offsets + request) + step + block_step
             )
         mixed_seed = tl.randint(seed, offset)
         uniform = tl.maximum(tl.rand(mixed_seed, columns), 1.0e-7)
@@ -235,8 +246,6 @@ def _draft_sample_reduce(
         "col_stride",
         "bias_row_stride",
         "bias_col_stride",
-        "q_pool_stride",
-        "q_step_stride",
         "out_stride",
         "out_step_stride",
         "bs",
@@ -265,6 +274,7 @@ def _draft_sample_record(
     bs,
     step,
     sentinel,
+    PACKED_STEP: tl.constexpr,
     V_RECORD: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -283,6 +293,8 @@ def _draft_sample_record(
     greedy = tl.load(top_k + slot) == 1
     maximum = tl.load(normalizers + row * 2)
     inverse_sum = tl.load(normalizers + row * 2 + 1)
+    # Expose row alignment only here. Vectorizing the partials load
+    # would change which lanes add which probabilities.
     values = _draft_logits(
         logits,
         bias,
@@ -290,9 +302,10 @@ def _draft_sample_record(
         draft_columns,
         mapped,
         row_stride,
-        col_stride,
+        1 if PACKED_STEP else col_stride,
         bias_row_stride,
-        bias_col_stride,
+        1 if PACKED_STEP else bias_col_stride,
+        ALIGNED_ROWS=PACKED_STEP,
     )
     probabilities = tl.exp(values / temp - maximum) * inverse_sum
     if greedy:
@@ -343,6 +356,13 @@ def triton_draft_sample_and_record(
     next_embedding,
 ):
     bs = logits.shape[-2]
+    # DSpark slices [batch, steps, vocab] one step at a time. Columns are
+    # contiguous, but logits and bias need not have the same row stride.
+    packed_step = logits.ndim == 2 and all(
+        x.stride(1) == 1 and x.stride(0) % 8 == 0
+        for x in (logits, bias)
+        if x is not None
+    )
     if logits.ndim == 3:
         logits = logits.reshape(-1, logits.shape[-1])
         if bias is not None:
@@ -370,6 +390,7 @@ def triton_draft_sample_and_record(
         step,
         offset_scale,
         bs,
+        PACKED_STEP=packed_step,
         V=vocab,
         TILES=tiles,
         BLOCK=DRAFT_SAMPLE_BLOCK,
@@ -409,8 +430,10 @@ def triton_draft_sample_and_record(
         bs,
         step,
         sentinel,
+        PACKED_STEP=packed_step,
         V_RECORD=q.shape[2],
         BLOCK=DRAFT_SAMPLE_BLOCK,
+        num_warps=2,
     )
     return out
 
@@ -443,6 +466,7 @@ def _draft_greedy_step(
     V: tl.constexpr,
     TILES: tl.constexpr,
     BLOCK: tl.constexpr,
+    SIGNED_KEYS: tl.constexpr,
 ):
     """The greedy draw of ``_draft_sample_partials`` and ``_draft_sample_reduce`` in one launch.
 
@@ -450,7 +474,8 @@ def _draft_greedy_step(
     the column) into one key and raises the row's key; the row's last tile to
     arrive reads it and re-arms the row for the next step. It then writes the
     token and the next Markov embedding, or with ``key_out`` the key itself,
-    for the pick over every vocabulary shard.
+    for the pick over every vocabulary shard: with ``SIGNED_KEYS`` its top bit
+    flipped, so that int64 MAX orders the keys as uint64 MAX does.
     """
     row = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
@@ -466,6 +491,7 @@ def _draft_greedy_step(
         col_stride,
         bias_row_stride,
         bias_col_stride,
+        ALIGNED_ROWS=False,
     )
     eligible = mask & (values == values)
     scores = tl.where(eligible, values, float("-inf"))
@@ -484,6 +510,8 @@ def _draft_greedy_step(
         best = tl.atomic_xchg(keys + row, 0, sem="relaxed", scope="gpu")
         tl.atomic_xchg(arrivals + row, 0, sem="relaxed", scope="gpu")
         if key_out is not None:
+            if SIGNED_KEYS:
+                best = best ^ 0x8000000000000000
             tl.store(key_out + row, best.to(tl.int64, bitcast=True))
         else:
             token = 2147483647 - (best & 0xFFFFFFFF).to(tl.int32)
@@ -493,7 +521,9 @@ def _draft_greedy_step(
                 _gather_embedding(token, row, embedding, RANK)
 
 
-def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embedding):
+def _launch_greedy_step(
+    logits, workspace, bias, out, key_out, vocab_start, embedding, signed_keys
+):
     rows, vocab = logits.shape
     _draft_greedy_step[(rows, triton.cdiv(vocab, DRAFT_SAMPLE_BLOCK))](
         logits,
@@ -513,6 +543,7 @@ def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embe
         V=vocab,
         TILES=triton.cdiv(vocab, DRAFT_SAMPLE_BLOCK),
         BLOCK=DRAFT_SAMPLE_BLOCK,
+        SIGNED_KEYS=signed_keys,
     )
 
 
@@ -530,7 +561,7 @@ def _launch_greedy_step(logits, workspace, bias, out, key_out, vocab_start, embe
 def triton_draft_greedy_step(
     logits, workspace: DraftGreedyWorkspace, *, bias, out, next_embedding
 ):
-    _launch_greedy_step(logits, workspace, bias, out, None, 0, next_embedding)
+    _launch_greedy_step(logits, workspace, bias, out, None, 0, next_embedding, False)
     return out
 
 
@@ -548,7 +579,7 @@ def triton_draft_greedy_step(
 def triton_draft_greedy_shard_keys(
     logits, workspace: DraftGreedyWorkspace, *, bias, vocab_start, out
 ):
-    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None)
+    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None, False)
     return out
 
 
@@ -561,12 +592,22 @@ def _draft_greedy_pick(
     embedding,
     RANK: tl.constexpr,
     SHARDS: tl.constexpr,
+    SIGNED_KEYS: tl.constexpr,
 ):
-    """A row's largest key over every shard, decoded to its token (0 for none)."""
+    """A row's largest key over every shard, decoded to its token (0 for none).
+
+    ``SIGNED_KEYS``: the keys carry a flipped top bit and order as int64.
+    """
     row = tl.program_id(0).to(tl.int64)
     shards = tl.arange(0, triton.next_power_of_2(SHARDS)).to(tl.int64)
-    shard_keys = tl.load(keys + shards * shard_stride + row, shards < SHARDS, 0)
-    best = tl.max(shard_keys.to(tl.uint64, bitcast=True), 0)
+    if SIGNED_KEYS:
+        shard_keys = tl.load(
+            keys + shards * shard_stride + row, shards < SHARDS, -(2**63)
+        )
+        best = tl.max(shard_keys, 0)
+    else:
+        shard_keys = tl.load(keys + shards * shard_stride + row, shards < SHARDS, 0)
+        best = tl.max(shard_keys.to(tl.uint64, bitcast=True), 0)
     token = 2147483647 - (best & 0xFFFFFFFF).to(tl.int32)
     token = tl.where(token == 2147483647, 0, token)
     tl.store(out + row * out_stride, token)
@@ -583,6 +624,11 @@ def _draft_greedy_pick(
     signatures=frozenset({format_signature(keys=dense_tensor_format(torch.int64))}),
 )
 def triton_draft_greedy_pick(keys, *, out, next_embedding):
+    _launch_greedy_pick(keys, out, next_embedding, False)
+    return out
+
+
+def _launch_greedy_pick(keys, out, next_embedding, signed_keys):
     shards, rows = keys.shape
     _draft_greedy_pick[(rows,)](
         keys,
@@ -592,5 +638,58 @@ def triton_draft_greedy_pick(keys, *, out, next_embedding):
         _embedding_args(*next_embedding) if next_embedding is not None else None,
         RANK=next_embedding[0].shape[1] if next_embedding is not None else 0,
         SHARDS=shards,
+        SIGNED_KEYS=signed_keys,
     )
+
+
+@register_kernel(
+    "sampling",
+    "draft_markov_pick",
+    name="triton_draft_markov_pick",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset({format_signature(keys=dense_tensor_format(torch.int64))}),
+)
+def triton_draft_markov_pick(keys, *, out):
+    _launch_greedy_pick(keys, out, None, True)
+    return out
+
+
+@register_kernel(
+    "sampling",
+    "draft_markov_shard_keys",
+    name="triton_draft_markov_shard_keys",
+    solution="triton",
+    priority=Priority.PORTABLE,
+    signatures=frozenset(
+        format_signature(logits=dense_tensor_format(dtype))
+        for dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ),
+)
+def triton_draft_markov_shard_keys(
+    logits,
+    previous,
+    embedding,
+    projection,
+    workspace: DraftGreedyWorkspace,
+    *,
+    vocab_start,
+    tokens_out,
+    out,
+):
+    """The unfused step: the previous tokens and their Markov rows (the anchor
+    gather or the pick), the bias GEMM, then the shard keys."""
+    rows, columns = logits.shape
+    latent = embedding.new_empty((rows, embedding.shape[1]))
+    if previous.ndim == 1:
+        gather_draft_embedding(embedding, previous, latent, anchor_out=tokens_out)
+    else:
+        _launch_greedy_pick(previous, tokens_out, (embedding, latent), True)
+    bias = torch.matmul(latent, projection.T)
+    if projection.shape[0] < columns:
+        # Columns past the projection have no Markov correction.
+        padded = bias.new_zeros((rows, columns))
+        padded[:, : projection.shape[0]] = bias
+        bias = padded
+    _launch_greedy_step(logits, workspace, bias, None, out, vocab_start, None, True)
     return out

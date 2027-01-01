@@ -141,9 +141,12 @@ _LOGGED_SPARSE_LEAVES: set[tuple] = set()
 _OWNED_INDEX_COLUMN_ALIGN = 16
 
 # Sparse prefills of at least this many rows attend every head on a row shard;
-# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300
-# and above ~3.3k rows of a fresh prompt on gfx950.
+# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300.
 _ROW_SHARD_MIN_ROWS = 4096
+# The gfx950 minimum where a split at least halves the count of 16-head tiles.
+# Served GLM-5.4 (64 heads, TP8, MI350X): a fresh prompt loses at 2816 rows and
+# gains at 3072; with 32k cached tokens it gains from 2560, the lowest measured.
+_GFX950_ROW_SHARD_MIN_ROWS = 3072
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
 _ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
 
@@ -403,6 +406,7 @@ class DSABackend(PagedAttentionBackend):
     # pure extend.
     _history_prefill: bool = False
     _history_rows_sharded: bool = False
+    _row_shard_prefill: bool = False
     history_prefill: HistoryPrefillPlan | None = None
 
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
@@ -478,29 +482,40 @@ class DSABackend(PagedAttentionBackend):
             self.batch_invariant
             and os.environ.get("TS_DSA_ALLOW_NON_BITWISE_DECODE") == "1"
         )
-        # With replicated KV a long sparse prefill can split rows across
-        # attention TP when each rank reads fewer copies of the selected KV.
+        # With the whole history on every rank, replicated or gathered from the
+        # KVP owners, a long sparse prefill can split rows across attention TP
+        # when each rank reads fewer copies of the selected KV.
         row_shard = (
             not self.batch_invariant
             and spec.attn_tp_size > 1
             and len(self.attn_tp_group) == spec.attn_tp_size
-            and len(self.kvp_group) == 1
             and len(self.qcp_group) == 1
             and self.num_attention_heads <= 128
         )
-        self._row_shard_prefill = row_shard and platform.is_nvidia
-        # The gfx950 core reads the selection once per tile of 16 heads. This
-        # checks its geometry; configure_runtime asks the registry for the core.
+        self._row_shard_prefill = (
+            row_shard and len(self.kvp_group) == 1 and platform.is_nvidia
+        )
+        # On gfx950 the split pays from 3072 rows when it at least halves the
+        # 16-head tiles. Measured at TP8: 64 heads (8 tiles to 4) gain there, 96
+        # heads (8 to 6) lose on a fresh prompt. This checks the core's geometry;
+        # configure_runtime asks the registry for the core.
+        split_tiles = math.ceil(self.num_attention_heads / 16)
+        local_tiles = spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
         self._gfx950_row_shard = (
             row_shard
+            and (len(self.kvp_group) == 1 or dsa_kvp_history_prefill(config))
             and not self._row_shard_prefill
             and not config.kv_cache_mxfp8
             and self.q_data_type == self.data_type == torch.bfloat16
             and config.kv_cache_quant_method != "per_token_head"
             and (self.kv_lora_rank, self.qk_rope_head_dim) == (512, 64)
             and self.num_local_heads * spec.attn_tp_size == self.num_attention_heads
-            and math.ceil(self.num_attention_heads / 16)
-            < spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
+            and split_tiles < local_tiles
+        )
+        self._gfx950_row_shard_min_rows = (
+            _GFX950_ROW_SHARD_MIN_ROWS
+            if 2 * split_tiles <= local_tiles
+            else _ROW_SHARD_MIN_ROWS
         )
         if self._row_shard_prefill:
             # NCCL connects the exchange's peers on its first all-to-all.
@@ -2507,34 +2522,36 @@ class DSABackend(PagedAttentionBackend):
         if (
             local_partial is None
             and self._row_shard_prefill
+            and len(self.kvp_group) == 1
             and heads == self.num_local_heads
-            and self._can_shard_prefill(q, layer, topk_slots, token_to_kv_pool)
         ):
-            if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
-                raise RuntimeError(
-                    "DSA sparse prefill top-k shape mismatch: "
-                    f"indices={tuple(topk_slots.shape)}"
+            kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
+            if self._can_shard_prefill(q, layer, topk_slots, kv_cache):
+                if topk_slots.dim() != 2 or topk_slots.shape[1] <= 0:
+                    raise RuntimeError(
+                        "DSA sparse prefill top-k shape mismatch: "
+                        f"indices={tuple(topk_slots.shape)}"
+                    )
+                if self._gfx950_row_shard and (
+                    topk_slots.dtype != torch.int32 or topk_lens.ndim != 1
+                ):
+                    raise RuntimeError(
+                        "gfx950 sparse prefill requires int32 slots and one length per row"
+                    )
+                out = self._forward_row_shard_sparse_prefill(
+                    q_view=q.view(q.shape[0], heads, layer.head_dim),
+                    layer=layer,
+                    kv_cache=kv_cache,
+                    kv_seq_lens=kv_seq_lens,
+                    topk_slots=topk_slots,
+                    topk_lens=topk_lens,
+                    max_seq_len=max_seq_len,
                 )
-            if self._gfx950_row_shard and (
-                topk_slots.dtype != torch.int32 or topk_lens.ndim != 1
-            ):
-                raise RuntimeError(
-                    "gfx950 sparse prefill requires int32 slots and one length per row"
+                if self.step_counter is not None:
+                    self.step_counter.record_cache()
+                return _projected(
+                    out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
                 )
-            out = self._forward_row_shard_sparse_prefill(
-                q_view=q.view(q.shape[0], heads, layer.head_dim),
-                layer=layer,
-                token_to_kv_pool=token_to_kv_pool,
-                kv_seq_lens=kv_seq_lens,
-                topk_slots=topk_slots,
-                topk_lens=topk_lens,
-                max_seq_len=max_seq_len,
-            )
-            if self.step_counter is not None:
-                self.step_counter.record_cache()
-            return _projected(
-                out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
-            )
         if self.query_shard_metadata is not None:
             # A rank without rows still joins every group's gather, so the
             # sharded arm runs before the empty-query return.
@@ -2861,7 +2878,23 @@ class DSABackend(PagedAttentionBackend):
         local_partial: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """``dsa_prefill`` of rows against a gathered buffer ``kv``, merged with
-        ``local_partial`` when given."""
+        ``local_partial`` when given. A long prefill of this rank's heads runs
+        on a row shard where the core gains from it."""
+        if (
+            local_partial is None
+            and self._row_shard_prefill
+            and q.shape[1] == self.num_local_heads
+            and self._can_shard_prefill(q, layer, topk_slots, kv)
+        ):
+            return self._forward_row_shard_sparse_prefill(
+                q_view=q,
+                layer=layer,
+                kv_cache=kv,
+                kv_seq_lens=kv_seq_lens,
+                topk_slots=topk_slots,
+                topk_lens=topk_lens,
+                max_seq_len=max_seq_len,
+            )
         # This call mirrors the unsharded arm's: every kernel facade option
         # the unsharded call passes (the slot-order selection included) must
         # be passed here too.
@@ -2891,12 +2924,12 @@ class DSABackend(PagedAttentionBackend):
         return (
             self._gfx950_row_shard
             and self._row_shard_prefill
-            and q.shape[0] >= _ROW_SHARD_MIN_ROWS
+            and q.shape[0] >= self._gfx950_row_shard_min_rows
             and q.dtype == torch.bfloat16
         )
 
     def _can_shard_prefill(
-        self, q: torch.Tensor, layer, topk_slots: torch.Tensor, token_to_kv_pool
+        self, q: torch.Tensor, layer, topk_slots: torch.Tensor, kv_cache: torch.Tensor
     ) -> bool:
         if not self._gfx950_row_shard:
             return q.shape[0] >= _ROW_SHARD_MIN_ROWS
@@ -2906,7 +2939,7 @@ class DSABackend(PagedAttentionBackend):
             and layer.head_dim == self.kv_lora_rank + self.qk_rope_head_dim
             and layer.logit_cap == 0
             and topk_slots.shape[-1] == self._sparse_topk()
-            and token_to_kv_pool.get_key_buffer(layer.layer_id).dtype == torch.bfloat16
+            and kv_cache.dtype == torch.bfloat16
         )
 
     def _exchange_prefill_rows(
@@ -2936,11 +2969,16 @@ class DSABackend(PagedAttentionBackend):
         softmax_scale: float,
         slot_order: str,
     ) -> torch.Tensor | None:
-        """Merge two replicated sources on the row owner, or return None before exchange.
+        """Merge two sources on the row owner, or return None before exchange.
 
-        Each source supplies its layer ID, global slots, lengths and page size.
-        Only the prefill rows of Q and the merged latent cross ranks.
+        Each source supplies its layer ID, slots, lengths and page size. The
+        window is replicated. Under KVP the history's slots are gathered slots
+        and its pages come from their owners, in one group. Only the prefill
+        rows of Q and the merged latent cross ranks.
         """
+        plan = self.history_prefill
+        if len(self.kvp_group) > 1 and (plan is None or len(plan.groups) != 1):
+            return None
         if not self._can_shard_gfx950_query(q) or q.shape[1:] != (
             self.num_local_heads,
             self.kv_lora_rank + self.qk_rope_head_dim,
@@ -2976,6 +3014,15 @@ class DSABackend(PagedAttentionBackend):
                 return None
             sources.append((kv, slots, lens, page_size))
 
+        if plan is not None:
+            kv, *selection = sources[0]
+            gathered = self._gather_history_pages(
+                kv,
+                kv[0].numel() * kv.element_size(),
+                plan.groups[0],
+                self._history_workspace.kv,
+            )
+            sources[0] = (gathered, *selection)
         shard, rows, counts = self._exchange_prefill_rows(q)
         states = [
             dsa_prefill(
@@ -3007,7 +3054,7 @@ class DSABackend(PagedAttentionBackend):
         *,
         q_view: torch.Tensor,
         layer,
-        token_to_kv_pool,
+        kv_cache: torch.Tensor,
         kv_seq_lens: torch.Tensor | None,
         topk_slots: torch.Tensor,
         topk_lens: torch.Tensor,
@@ -3023,9 +3070,9 @@ class DSABackend(PagedAttentionBackend):
         Args:
             q_view: ``[rows, local heads, head_dim]`` query of every row.
             layer: The attention layer.
-            token_to_kv_pool: The KV pool holding the latent rows.
+            kv_cache: The latent rows of the whole history, the pool's or gathered.
             kv_seq_lens: Optional per-row physical KV lengths.
-            topk_slots: ``[rows, topk]`` selected global slots of every row.
+            topk_slots: ``[rows, topk]`` selected slots of ``kv_cache`` of every row.
             topk_lens: ``[rows]`` valid selected slots per row.
             max_seq_len: Longest visible context of the batch.
 
@@ -3037,7 +3084,7 @@ class DSABackend(PagedAttentionBackend):
         shard, rows, counts = self._exchange_prefill_rows(q_view)
         out = dsa_prefill(
             q=shard,
-            kv_cache=token_to_kv_pool.get_key_buffer(layer.layer_id),
+            kv_cache=kv_cache,
             sparse_kv_cache=None,
             topk_slots=topk_slots[rows],
             topk_lens=topk_lens[rows]

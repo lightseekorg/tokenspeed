@@ -416,6 +416,7 @@ fn step(
     let token = 1000 * i32::from(index) + k as i32;
     EngineOutput::Batch(Box::new(BatchTokenIDOutSlim {
         output_full_vocab_topk: Vec::new(),
+        input_token_ids_logprobs_val: Vec::new(),
         rids: Some(vec![rid.to_owned()]),
         output_ids: vec![if finish == Some("abort") {
             vec![]
@@ -497,6 +498,7 @@ pub fn load_batch(index: u16, running: &HashSet<String>) -> Vec<Bytes> {
         reasoning_tokens: Vec::new(),
         request_timing: Vec::new(),
         output_full_vocab_topk: Vec::new(),
+        input_token_ids_logprobs_val: Vec::new(),
     }))
     .to_frames()
 }

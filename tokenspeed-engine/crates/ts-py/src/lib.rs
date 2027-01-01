@@ -211,18 +211,16 @@ impl FrontendListener {
     /// a launcher can start the engines and watch them meanwhile.
     fn accept(&self) -> PyResult<PendingFrontend> {
         let listener = self.take()?;
-        Ok(PendingFrontend {
-            accept: Mutex::new(Some(runtime().spawn(listener.accept()))),
-        })
+        Ok(PendingFrontend::new(runtime().spawn(listener.accept())))
     }
 
     /// Require one encoder with input admission and release receipts.
     fn accept_encoder(&self, release_timeout_s: f64) -> PyResult<PendingFrontend> {
         let timeout = Duration::try_from_secs_f64(release_timeout_s).map_err(engine_error)?;
         let listener = self.take()?;
-        Ok(PendingFrontend {
-            accept: Mutex::new(Some(runtime().spawn(listener.accept_encoder(timeout)))),
-        })
+        Ok(PendingFrontend::new(
+            runtime().spawn(listener.accept_encoder(timeout)),
+        ))
     }
 }
 
@@ -232,10 +230,33 @@ type Accept = tokio::task::JoinHandle<ts_client::Result<EngineClient>>;
 #[pyclass(frozen, module = "tokenspeed_engine._native")]
 struct PendingFrontend {
     accept: Mutex<Option<Accept>>,
+    abort: tokio::task::AbortHandle,
+}
+
+impl PendingFrontend {
+    fn new(accept: Accept) -> Self {
+        Self {
+            abort: accept.abort_handle(),
+            accept: Mutex::new(Some(accept)),
+        }
+    }
+}
+
+impl Drop for PendingFrontend {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle alone detaches the task and its bound sockets.
+        self.abort.abort();
+    }
 }
 
 #[pymethods]
 impl PendingFrontend {
+    /// Stop a pending handshake, even while another thread is in wait().
+    /// A connection already established is unaffected.
+    fn cancel(&self) {
+        self.abort.abort();
+    }
+
     /// Block until every engine registered, without holding the GIL; raise
     /// `EngineError` if the handshake failed or timed out.
     fn wait(&self, py: Python<'_>) -> PyResult<Frontend> {
@@ -579,6 +600,7 @@ fn chunk_dict<'py>(py: Python<'py>, chunk: OutputChunk) -> PyResult<Bound<'py, P
     dict.set_item("accept_draft_tokens", chunk.accept_draft_tokens)?;
     dict.set_item("input_token_logprobs", chunk.input_token_logprobs)?;
     dict.set_item("input_top_logprobs", chunk.input_top_logprobs)?;
+    dict.set_item("input_token_ids_logprobs", chunk.input_token_ids_logprobs)?;
     dict.set_item("output_top_logprobs", chunk.output_top_logprobs)?;
     Ok(dict)
 }
@@ -664,6 +686,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<FrontendListener>()?;
     module.add_class::<PendingFrontend>()?;
     module.add_class::<encode::InputReservation>()?;
+    module.add_class::<encode::PreparedInputs>()?;
     module.add_class::<encode::EncodeSubmission>()?;
     module.add(
         "EncoderOverloaded",

@@ -20,12 +20,12 @@
 
 """CTA-parallel draws and p/q verification over CSR target rows."""
 
-import math
-
 import cuda.bindings.driver as cuda
 import cutlass
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, cute, utils
+from tokenspeed_kernel._cute_trace_cache import TraceCompiler
+from tokenspeed_kernel.ops.sampling import packed_verify
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_ACCEPT,
@@ -39,7 +39,6 @@ from tokenspeed_kernel.signature import format_signatures
 _THREADS = 256
 _ITEMS = 4
 _TILE = _THREADS * _ITEMS
-_RESIDUAL_SCALE = math.exp(-5e-5)
 
 
 @cute.jit
@@ -166,7 +165,7 @@ def row_argmax(
 def probability(p: cute.Tensor, q: cute.Tensor, token: Int32, residual: Boolean):
     value = Float32(p[token])
     if residual:
-        value = max(value - Float32(_RESIDUAL_SCALE) * Float32(q[token]), Float32(0))
+        value = max(value - Float32(q[token]), Float32(0))
     return value
 
 
@@ -428,6 +427,7 @@ class PackedVerify:
                 accept_index[b, col] = Int32(output_base + col)
 
 
+_compile_kernel = TraceCompiler(__name__, packed_verify.__name__)
 _COMPILED = {}
 
 
@@ -463,7 +463,7 @@ def _launch(mode, vocab, width, tensors, device, scalar):
             factory = (
                 SampleProbs(vocab) if mode == "sample" else PackedVerify(vocab, width)
             )
-            compiled = cute.compile(factory, *args, stream)
+            compiled = _compile_kernel(factory, *args, stream, options="")
             _COMPILED[key] = compiled
         compiled(*args, stream)
 

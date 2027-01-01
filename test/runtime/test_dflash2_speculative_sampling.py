@@ -25,6 +25,7 @@ drafter, keeps the step drafters' dense q and shared sampler."""
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from tokenspeed_kernel.ops.sampling.triton.common import (  # noqa: E402
     TOP_K_DISABLED,
 )
 from tokenspeed_kernel.platform import current_platform  # noqa: E402
+from transformers import PretrainedConfig  # noqa: E402
 
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter  # noqa: E402
 from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (  # noqa: E402
@@ -65,12 +67,13 @@ from tokenspeed.runtime.execution.model_executor import (  # noqa: E402
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessor  # noqa: E402
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+from tokenspeed.runtime.models import muse_spark_dflash2_monokernel  # noqa: E402
+from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import (  # noqa: E402
+    DFlash2MonokernelState,
+)
 from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     SamplingBackendConfig,
     SpeculativeSamplingPools,
-)
-from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
-    FlashInferSamplingBackend,
 )
 from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
     GreedySamplingBackend,
@@ -106,7 +109,7 @@ def _states() -> RuntimeStates:
 def _sampling_config(device: str) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=N,
@@ -149,7 +152,8 @@ def _publish(states: RuntimeStates, slots: list[int], has_proposal: list[int]):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
+@pytest.mark.parametrize("draft_seed", [123, 127])
+def test_the_sampled_walk_records_each_chain_at_its_state_write_slot(draft_seed):
     """With the flag on, the walk reads each request's sampling parameters and
     cache length at its pool slot and records its chain at its state-write
     slot (the reserved slot for a graph padding row); no other slot changes."""
@@ -177,7 +181,7 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
     pools = drafter._walk_pools
     pools.temperature[2], pools.top_k[2] = 0.7, TOP_K_DISABLED
     pools.temperature[5], pools.top_k[5] = 1.0, 1
-    pools.seed[2], pools.seed[5] = 123, 456
+    pools.seed[2], pools.seed[5] = draft_seed, 456
     states.valid_cache_lengths[2], states.valid_cache_lengths[5] = 40, 90
     bs = len(pool_slots)
     drafter.input_buffers.req_pool_indices_buf[:bs] = torch.tensor(pool_slots)
@@ -196,6 +200,11 @@ def test_the_sampled_walk_records_each_chain_at_its_state_write_slot():
     )
 
     out = torch.empty(bs, N, dtype=torch.int32, device=device)
+    # The reference below starts at the stored cache lengths. Stage those
+    # positions just as a decode round would, without advancing the frontier.
+    drafter._prepare_proposal_sampling(
+        torch.zeros(bs, dtype=torch.int32, device=device), num_extends=0
+    )
     drafter._walk(candidate_ids, scores, anchors, out, step=None)
 
     # The same walk on explicit arguments, into tables of its own.
@@ -412,69 +421,6 @@ def test_triton_reads_the_sparse_q_except_under_block_verification(
     )
     backend = _triton_backend()
     assert backend.reads_sparse_draft_q() is reads_sparse
-
-
-@pytest.mark.skipif(
-    not (torch.cuda.is_available() and current_platform().is_nvidia),
-    reason="FlashInfer verification requires an NVIDIA GPU",
-)
-def test_dflash2_standard_flashinfer_uses_dense_conditional_proposals(monkeypatch):
-    monkeypatch.setitem(
-        global_server_args_dict, "speculative_rejection_sample_method", "standard"
-    )
-    executor = ModelExecutor.__new__(ModelExecutor)
-    states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cuda")
-    executor.runtime_states = states
-    executor._samples_from_vocab_shard = False
-    drafter = executor.drafter = _dflash2(states)
-    drafter.device, drafter.draft_vocab_size = "cuda", VOCAB
-    drafter.input_buffers = InputBuffers(MAX_BS, MAX_BS * N, POOL, "cuda")
-    drafter._shares_dp_head = False
-    drafter.logits_processor = LogitsProcessor(
-        SimpleNamespace(vocab_size=VOCAB),
-        do_argmax=True,
-        dp_lm_head_tp=False,
-        attn_tp_size=1,
-    )
-    backend = executor.sampling_backend = FlashInferSamplingBackend(
-        _triton_backend(device="cuda").config
-    )
-    executor._init_draft_probs(_executor_config("DFLASH"), N)
-    drafter.bind_sampling_backend(backend)
-    assert states.future_draft_q is None
-    slots = torch.tensor([2, 1], device="cuda")
-    drafter.input_buffers.req_pool_indices_buf[:2] = slots
-    drafter.input_buffers.state_write_req_pool_indices_buf[:2] = slots
-    params = [
-        SamplingParams(temperature=0.7, top_p=0.9, seed=7),
-        SamplingParams(temperature=0),
-    ]
-    for sp in params:
-        sp.normalize(None)
-    backend.prepare_step([2, 1], [2, 1], params, N)
-    ids, scores, anchors = _lattice()
-    out = torch.empty((2, N), dtype=torch.int32, device="cuda")
-    drafter._sample_dense(ids, scores, anchors, out)
-    assert not states.invalid_draft_rows(slots, out[:, 1:]).any()
-    assert (states.draft_probs[2, :-1].count_nonzero(dim=-1) == K).all()
-    assert (states.draft_probs[1, :-1].count_nonzero(dim=-1) == 1).all()
-    info = SamplingBatchInfo(
-        req_pool_indices=slots,
-        valid_cache_lengths=states.valid_cache_lengths,
-        draft_probs=states.draft_probs,
-        vocab_size=VOCAB,
-    )
-    logits = torch.full((2, N, VOCAB), -100.0, device="cuda")
-    logits[:, :-1].scatter_(2, out[:, 1:, None].long(), 100.0)
-    logits[:, -1, 0] = 100.0
-    tokens, lengths = backend.verify(
-        LogitsProcessorOutput(next_token_logits=logits.flatten(0, 1)),
-        info,
-        out,
-        tree=None,
-    )
-    assert lengths.tolist() == [N, N]
-    assert torch.equal(tokens.view(2, N)[:, :-1], out[:, 1:])
 
 
 def _dense_dflash2(monkeypatch, device: str) -> tuple[DFlash2, RuntimeStates]:
@@ -711,6 +657,13 @@ def _dflash2(states: RuntimeStates) -> DFlash2:
     """A DFlash2 with the fields bind_sampling_backend reads, as its
     constructor leaves them (no draft model here)."""
     drafter = DFlash2.__new__(DFlash2)
+    drafter.model = _HeadlessDraftModel()
+    drafter.logits_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=VOCAB),
+        do_argmax=True,
+        dp_lm_head_tp=False,
+        attn_tp_size=1,
+    )
     drafter._adaptive_enabled = False
     drafter.runtime_states = states
     drafter.draft_sampler = None
@@ -737,7 +690,6 @@ def _greedy_dflash2(
     drafter.device, drafter.draft_vocab_size = device, VOCAB
     drafter.draft_sampler, drafter._pick_logits = None, None
     drafter._shares_dp_head = False
-    drafter.logits_processor = SimpleNamespace(require_full_vocab_logits=lambda: None)
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.drafter, executor.runtime_states = drafter, states
     executor._samples_from_vocab_shard = False
@@ -763,6 +715,54 @@ def test_greedy_dflash2_keeps_dense_rows_for_adaptive_verify():
     assert not states.point_proposals
     assert states.draft_probs.shape == (POOL + 1, N, VOCAB)
     assert drafter.draft_sampler is not None
+
+
+@pytest.mark.parametrize(
+    "config, adaptive, served",
+    [
+        ({}, False, True),
+        ({"enable_nan_detection": True}, False, False),
+        ({"enable_output_cumulative_probs": True}, False, False),
+        ({"enable_output_logprobs": True}, False, False),
+        ({}, True, False),
+    ],
+    ids=["greedy", "nan-detection", "cumulative-probs", "logprobs", "adaptive"],
+)
+def test_the_target_head_monokernel_binds_only_where_the_ids_suffice(
+    monkeypatch, config, adaptive, served
+):
+    """The head returns ids, not logits: the target's processor gets it only
+    when the verifier and the drafter read nothing else, and a binding that
+    reads more takes an earlier head away."""
+    drafter, _ = _greedy_dflash2("cpu", adaptive=adaptive)
+    state = DFlash2MonokernelState.__new__(DFlash2MonokernelState)
+    state.packed_head, state.bases, state.cpu_group = object(), None, None
+    state.target_scratch, state.target_pairs = torch.zeros(4), 4
+    monkeypatch.setattr(
+        muse_spark_dflash2_monokernel,
+        "prepare_muse_spark_target_head",
+        lambda **_: SimpleNamespace(scratch_pairs=4),
+    )
+    drafter.model.monokernel_state = state
+    processor = drafter.logits_processor = LogitsProcessor(
+        PretrainedConfig(vocab_size=VOCAB),
+        do_argmax=True,
+        dp_lm_head_tp=False,
+        tp_rank=0,
+        tp_size=8,
+        tp_group=tuple(range(8)),
+        attn_tp_size=8,
+    )
+    processor.final_logit_softcapping = 30.0
+    processor.decode_argmax = "the head of an earlier binding"
+    backend = GreedySamplingBackend(
+        dataclasses.replace(_sampling_config("cpu"), **config)
+    )
+    drafter.bind_sampling_backend(backend)
+    if served:
+        assert sorted(processor.decode_argmax.heads) == [8, 16]
+    else:
+        assert processor.decode_argmax is None
 
 
 def _tied_lattice() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1084,6 +1084,7 @@ class _HeadlessDraftModel(torch.nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.monokernel_state = None
         self.logits_processor = SimpleNamespace()
 
 
@@ -1133,6 +1134,8 @@ def test_proposal_width_under_a_sharded_target(algorithm, prefill, columns):
     executor.drafter = drafter
     executor._samples_from_vocab_shard = True
     executor.sampling_backend = SimpleNamespace(
+        validate_remote_draft=None,
+        validates_local_drafts=False,
         verifies_vocab_shard_draft_probs=lambda: True,
         supports_vocab_shard=lambda *args: True,
     )
@@ -1170,3 +1173,47 @@ def test_sparse_pd_export_rejects_invalid_unselected_id(bad_id):
     rows = states.bootstrap_draft_probs(slots)
     assert rows[0, 0, 2] == 0
     assert torch.equal(rows[1], table.dense_chain(slots[1:], VOCAB)[0])
+
+
+@pytest.mark.parametrize(
+    ("rejection_method", "width", "adaptive", "expected_fi"),
+    [
+        ("standard", 8, False, True),
+        ("block", 8, False, True),
+        ("block", 32, False, True),
+        ("block", 33, False, False),
+        ("standard", 8, True, False),
+    ],
+)
+def test_flashinfer_reads_sparse_q_capability(
+    monkeypatch,
+    rejection_method: str,
+    width: int,
+    adaptive: bool,
+    expected_fi: bool,
+):
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        sparse_speculative_sampling_available,
+    )
+
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+
+    monkeypatch.setitem(
+        global_server_args_dict, "speculative_rejection_sample_method", rejection_method
+    )
+    monkeypatch.setitem(global_server_args_dict, "enable_adaptive_verify", adaptive)
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        max_bs=MAX_BS,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=POOL,
+        vocab_size=VOCAB,
+        device="cpu",
+        enable_packed_verify=False,
+    )
+    expected = expected_fi and sparse_speculative_sampling_available
+    assert FlashInferSamplingBackend(cfg).reads_sparse_draft_q() is expected

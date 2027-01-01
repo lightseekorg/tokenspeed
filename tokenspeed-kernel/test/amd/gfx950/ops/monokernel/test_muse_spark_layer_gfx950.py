@@ -139,10 +139,23 @@ class _Shards:
 FULL_MODEL = _Shards(tuple(range(WORLD)))
 
 
-def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards, cache_end):
+def _reference(
+    sh,
+    length,
+    full,
+    kernel_pooled,
+    kernel_hp,
+    dev,
+    shards,
+    cache_end,
+    *,
+    kv_dtype,
+    long_splits,
+):
     """Each row's pooled row, FP32 residual ``h''`` and next BF16 attention
     input (``[rows, ...]``) of one request. ``cache_end``: the length the
-    KV cache was made for (:func:`inputs.layer_rank_weights`).
+    KV cache was made for (:func:`inputs.layer_rank_weights`). ``kv_dtype``:
+    the cache's dtype. ``long_splits``: as :func:`ref.attention_z` takes it.
 
     MXFP4 quantization is discontinuous: a pooled value one BF16 step from
     the reference's can quantize one E2M1 step away and move every expert
@@ -161,12 +174,13 @@ def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards, cache_en
         qkvg = (sh["a_in"].float() @ w["w_qkvg"].float().T).to(torch.bfloat16)
         z, _, _, _, _, _ = ref.attention_z(
             qkvg,
-            w["k_cache"],
-            w["v_cache"],
+            w["k_cache"].to(kv_dtype),
+            w["v_cache"].to(kv_dtype),
             sh["table"],
             length,
             window,
             cs[length - 1 : end],
+            long_splits=long_splits,
         )
         b = b + (z.float() @ w["w_o"].float().T).to(torch.bfloat16).float()
     # The attention boundary: h' = alpha1 h + beta1 norm(b), then the
@@ -298,11 +312,17 @@ def _layer_tensors(
 
 
 def _worker(
-    rank: int, init_method: str, length: int, full: bool, rows: int, requests: int
+    rank: int,
+    init_method: str,
+    length: int,
+    full: bool,
+    rows: int,
+    requests: int,
+    kv_dtype: torch.dtype,
 ) -> None:
-    """``requests`` requests (1 or 2) of ``rows`` rows each in one launch.
-    Request ``b`` is at length ``length + 100 b``: request 0 is
-    layer_shared's, request 1 has inputs and pages of its own (as in
+    """``requests`` requests (1 or 2) of ``rows`` rows each in one launch on a
+    ``kv_dtype`` cache. Request ``b`` is at length ``length + 100 b``: request
+    0 is layer_shared's, request 1 has inputs and pages of its own (as in
     _two_requests_worker)."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -353,7 +373,7 @@ def _worker(
         w = inputs.layer_rank_weights(rank, cache_end)
         weights = _pack(rank, dev, sh, ends[0], full, FULL_MODEL)
         own = slice(rank * OWNED, (rank + 1) * OWNED)
-        k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
+        k_cache, v_cache = (w[k].to(kv_dtype).to(dev) for k in ("k_cache", "v_cache"))
         h_in = torch.cat([s["h"][:, own] for s in shs]).contiguous().to(dev)
         a_in = torch.cat([s["a_in"] for s in shs]).to(dev)
         width = max(len(s["table"]) for s in shs)
@@ -457,6 +477,8 @@ def _worker(
                 dev,
                 FULL_MODEL,
                 cache_end,
+                kv_dtype=kv_dtype,
+                long_splits=full and rows == 8 and requests == 1,
             )
             for b, (s, m) in enumerate(zip(shs, lengths))
         ]
@@ -663,7 +685,10 @@ def test_layer_matches_the_regular_path_math(full, rows):
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _worker, args=(init_method, 3000, full, rows, 1), nprocs=WORLD, join=True
+            _worker,
+            args=(init_method, 3000, full, rows, 1, torch.bfloat16),
+            nprocs=WORLD,
+            join=True,
         )
 
 
@@ -680,27 +705,46 @@ def test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_path_math(
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _worker, args=(init_method, length, True, 8, 2), nprocs=WORLD, join=True
+            _worker,
+            args=(init_method, length, True, 8, 2, torch.bfloat16),
+            nprocs=WORLD,
+            join=True,
         )
 
 
 # 8191 keys give an attn task of a full launch of one request of 8 rows one
 # chunk of keys (64 a key group), 9000 two. At 3000
 # (test_layer_matches_the_regular_path_math) a task's keys fit in key group
-# 0, and group 1 holds only the last task's launch tokens.
-@pytest.mark.parametrize("length", [8191, 9000])
+# 0, and group 1 holds only the last task's launch tokens. Past LONG_KEYS an
+# FP8 cache's keys take FP8 products. Past WIDE_KEYS, and with an FP8 cache past
+# LONG_SPLIT_KEYS, the attn_wide tasks run too, on the CTAs of the launch's qkvg
+# and gate tasks.
+@pytest.mark.parametrize(
+    "length, kv_dtype",
+    [
+        (8191, torch.bfloat16),
+        (9000, torch.bfloat16),
+        (int(attention.WIDE_KEYS) + 1, torch.bfloat16),
+        (int(attention.LONG_KEYS) + 1, torch.float8_e4m3fn),
+        (int(attention.LONG_SPLIT_KEYS) + 1, torch.float8_e4m3fn),
+    ],
+)
 def test_a_request_of_8_rows_in_a_full_launch_matches_the_regular_path_math(
-    length,
+    length, kv_dtype
 ):
     """Such a launch keeps FULL_SPLITS splits, two an attn task (one a key
-    group, each over its half of every chunk), so its sums run in another
-    order than those of a launch of fewer rows. Its rows are checked against
-    the regular path's math, as those of every other launch are."""
+    group, each over its half of every chunk) or one a CTA, so its sums run
+    in another order than those of a launch of fewer rows. Its rows are
+    checked against the regular path's math, as those of every other launch
+    are."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _worker, args=(init_method, length, True, 8, 1), nprocs=WORLD, join=True
+            _worker,
+            args=(init_method, length, True, 8, 1, kv_dtype),
+            nprocs=WORLD,
+            join=True,
         )
 
 
@@ -970,7 +1014,16 @@ def _zero_shard_worker(
         for r, part in zip(present, slices):
             kernel_hp[:, r * OWNED : (r + 1) * OWNED] = part
         pooled, hp, gated1, h2, a, gated = _reference(
-            sh, length, full, kernel_pooled, kernel_hp, dev, shards, end
+            sh,
+            length,
+            full,
+            kernel_pooled,
+            kernel_hp,
+            dev,
+            shards,
+            end,
+            kv_dtype=torch.bfloat16,
+            long_splits=full and rows == 8,
         )
         # The model is what the stand-ins claim: the absent ranks' columns of
         # the reference's results are zero, and so are the kernel's.
@@ -1707,11 +1760,10 @@ def test_graph_replays_match_eager_launches():
 # (rows, chain) of the launches of _widths_worker, back to back on one
 # scratch, the kinds of layer alternating: two requests' 16 rows, one's 8, one
 # decode row. The fixed regions (layer.FIXED) do not move with the rows, so
-# each launch finds ffz, ffzs and rz as the one before left them: every ffz
-# and rz word zero (each out or comb task zeroes the words it read), and the
-# sums of the last launch's rows still set in ffzs, until this launch's
-# comb1 zeroes them.
-_WIDTHS = ((16, 8), (8, 8), (16, 8), (1, 1), (16, 8))
+# each launch finds ffz, rz and cmbz zeroed by its predecessor. Consecutive
+# 16-row launches reuse both halves of cmbz before and after a width change.
+# The sums stay in ffzs until this launch's comb1 zeroes them.
+_WIDTHS = ((16, 8), (16, 8), (8, 8), (16, 8), (1, 1), (16, 8), (16, 8))
 # Launches of 2 to 8 rows (rz partials) that ex2 pads to a power of two, each
 # padding row then a row of a later launch of up to 8 rows; then 16 rows.
 _PAD_WIDTHS = ((3, 3), (6, 3), (5, 5), (8, 8), (6, 6), (8, 8), (7, 7), (8, 8), (16, 8))
@@ -1874,8 +1926,8 @@ def _widths_worker(
             assert torch.equal(got[i][1], want[i][1]), f"{name}: next input"
             for c in range(2):
                 assert torch.equal(chained_caches[i][c], alone_caches[i][c]), name
-        # The out tasks zeroed every ffz word they read (and, at 8 rows, every
-        # cmbz word), and the comb tasks of the launches of 2 to 8 rows every
+        # Out zeroed every ffz word it read and, at 8 and 16 rows, every
+        # cmbz word. The comb tasks of the launches of 2 to 8 rows zeroed every
         # rz word (no launch leaves a word of these sets, not even for the MFMA
         # rows that pad its rows to a power of two); the last launch's 16 rows
         # of ffzs hold the sums.
@@ -2188,7 +2240,7 @@ def test_every_layer_plan_places_the_fixed_regions_past_every_plans_rows(
     # Of rz: every source rank's BF16 pairs of the rank's 512 pooled columns
     # for each of the 8 routes; past ffzs, so no other fixed region moves.
     assert 2 * dict(layer.FIXED)["rz"] == layer.MAX_ROWS * WORLD * 8 * 512 // 2
-    # cmbz (8 rows' zero-sentinel cmb) comes past rz.
+    # cmbz (zero-sentinel cmb at 8 and 16 rows) comes past rz.
     assert [name for name, _ in layer.FIXED][-4:] == ["ffz", "ffzs", "rz", "cmbz"]
 
 
@@ -2387,7 +2439,11 @@ def test_two_splits_an_attn_task_halve_the_attn_tasks(rows: int):
     two = attention.stages(*args, zs=False, paired=True)
     assert 2 * two[1].tasks == one[1].tasks == rows // 8 * 2 * 64
     assert two[1].writes == one[1].writes == ("part", "lse", "pflag")
-    assert (two[0], two[2]) == (one[0], one[2])
+    assert (two[0], two[-1]) == (one[0], one[-1])
+    # One request's attn_wide tasks: as many, past the attn stage's CTAs.
+    wide = [(s.tasks, s.base) for s in two[2:-1]]
+    attn = two[1]
+    assert wide == ([(attn.tasks, attn.base + attn.tasks)] if rows == 8 else [])
 
 
 @pytest.mark.parametrize("splits,zs", [(63, False), (64, True)])
@@ -2438,7 +2494,7 @@ def test_peer_regions_split_into_rank_ordered_blocks_without_gaps(
 def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool):
     """An out task reads its row's sums in ffzs after one spin on its ffz
     words, and only a p word there shows that the sums are this launch's:
-    an unpool task puts p after its poll of cmb (cmbz at 8 rows), which
+    an unpool task puts p after its poll of cmb (cmbz at 8 or 16 rows), which
     comes after the row's comb1 tasks zeroed the sums (moe_tail). tail2 puts
     alpha h' before comb1, so alpha h' proves nothing. So every lane of every
     out task's spin must hold a p word of the row whose sums it reads, in
@@ -2473,11 +2529,12 @@ def test_out_tasks_read_the_sums_after_p_words_of_fixed_peer_regions(full: bool)
             clears = {x: plan.stage(x).clears for x in names if plan.stage(x).clears}
             assert clears.pop("merge", ("part_zs",)) == ("part_zs",)
             comb2 = {"comb2": ("rz",)} if moe_experts.zs_partials(rows) else {}
-            cleared = ("ffz", "cmbz") if rows == 8 else ("ffz",)
+            # Out clears comb2's words after unpool has published all of the
+            # row's sums.
+            use_cmbz = rows in (8, 16)
+            cleared = ("ffz", "cmbz") if use_cmbz else ("ffz",)
             assert clears == comb2 | {"out": cleared}
-            # At 8 rows comb2 hands the sums to unpool in zero-sentinel words
-            # of the fixed peer region cmbz (moe_tail.zs_cmb).
-            cmb = "cmbz" if rows == 8 else "cmb"
+            cmb = "cmbz" if use_cmbz else "cmb"
             assert plan.stage("comb2").writes == (cmb,)
             assert cmb in plan.stage("unpool").reads
             writers = {
@@ -2772,8 +2829,12 @@ def test_a_full_launch_of_requests_of_8_rows_runs_its_attn_in_one_round(
     assert attn.tasks == requests * int(attention.KV_HEADS) * splits // 2
     assert attn.writes == ("part", "lse", "pflag")
     assert _ctas(plan, attn) == set(range(256 - 128 * requests, 256))
+    # One request's attn_wide tasks take the CTAs without an attn task.
+    assert plan.has_stage("attn_wide") == (requests == 1)
     if requests == 1:
         assert not _ctas(plan, attn) & _ctas(plan, plan.stage("gate"))
+        wide = _ctas(plan, plan.stage("attn_wide"))
+        assert wide == set(range(256)) - _ctas(plan, attn)
     assert layer._gate_halves(True, rows, 8) == 1
     assert _ctas(plan, plan.stage("code")) == set(range(64))
     assert _ctas(plan, plan.stage("head")) == set(range(64, 64 + 16 * requests))
@@ -2870,9 +2931,9 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
     exactly ``(tag << 32) | 1``, as ``raise_flag_peers`` writes it, from
     the first launch on: ``Mailbox.poll_flags`` waits for that value, so a
     ghost flag of payload 0 stops the launch. A word of a fixed peer region
-    that the launch reads (ffz, ffzs, rz from 2 to 8 rows and cmbz at 8 rows:
-    zero-sentinel words, one copy) must read all ones, a word of value 0, whatever the
-    payloads and the tag: a zero word there would read as not yet written,
+    that the launch reads (ffz, ffzs, rz from 2 to 8 rows and cmbz at 8 or 16
+    rows: zero-sentinel words, one copy) must read all ones, a word of value 0,
+    whatever the payloads and the tag: a zero word there would read as not yet written,
     and its readers would wait for it."""
     plan = layer.layer_plan(
         full=full,
@@ -2915,7 +2976,8 @@ def test_the_bench_stands_in_for_the_absent_ranks_flags_as_raised(
             fixed = moe_tail.FIXED_PEERS + moe_tail.RZ_PEERS + moe_tail.CMBZ_PEERS
             for name in fixed:
                 if name not in read:
-                    continue  # rz at one row and past 8 rows, cmbz except at 8
+                    # rz at one row and past 8 rows, cmbz except at 8 and 16
+                    continue
                 n = moe_tail.fixed_row_words(name)
                 for row in range(rows):
                     base = 2 * plan.offset(name) + row * n
@@ -3136,14 +3198,24 @@ def test_launches_with_absent_ranks_reach_every_peer_segment(
                 )
 
 
-def test_the_packer_names_every_tensor_of_another_layout():
+@pytest.mark.parametrize("scales", ["past_a_word", "two_dims", "wider_elements"])
+def test_the_packer_names_every_tensor_of_another_layout(scales: str):
     """The regular path may hold the fused projection of every rank (rank
     major) and stores the router transposed; the packer reports each such
-    tensor instead of tiling the wrong rows."""
+    tensor instead of tiling the wrong rows. It also reports w2 scales that
+    ex2's word loads cannot read: a byte past a word, or not three
+    dimensions of bytes."""
     f32, bf16 = torch.float32, torch.bfloat16
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
-    experts = (torch.empty(256, 1),) * 4
+    small = torch.empty(256, 1)
+    s2 = {
+        "past_a_word": torch.empty(256 * 128 * 512 + 1, dtype=torch.uint8)[1:]
+        .view(256, 128, 512)
+        .mT,
+        "two_dims": torch.empty(256, 512, dtype=torch.uint8),
+        "wider_elements": torch.empty(256, 128, 512, dtype=torch.int32).mT,
+    }[scales]
     with pytest.raises(ValueError) as error:
         pack_layer(
             rank=0,
@@ -3156,7 +3228,7 @@ def test_the_packer_names_every_tensor_of_another_layout():
             router=torch.empty(256, HIDDEN, dtype=f32),
             router_bias=torch.empty(256, dtype=f32),
             pool=torch.empty(POOLED, HIDDEN, dtype=bf16),
-            experts=experts,
+            experts=(small, small, small, s2),
             pre_exp_gain=pooled,
             pen_gain=pooled,
             post=torch.empty(HIDDEN, POOLED, dtype=bf16),
@@ -3168,7 +3240,8 @@ def test_the_packer_names_every_tensor_of_another_layout():
     assert str(error.value) == (
         f"qkvg: expected torch.bfloat16 ({QKVG}, {HIDDEN}), got torch.bfloat16 "
         f"({WORLD * QKVG}, {HIDDEN}); router: expected torch.float32 ({HIDDEN}, "
-        f"256), got torch.float32 (256, {HIDDEN})"
+        f"256), got torch.float32 (256, {HIDDEN}); experts: w2 scales are not "
+        "word-aligned swizzled scales"
     )
 
 
@@ -3180,6 +3253,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
     row = torch.empty(HIDDEN, dtype=f32)
     pooled = torch.empty(POOLED, dtype=f32)
     small = torch.empty(256, 1, dtype=u8, device="meta")
+    s2 = torch.empty(256, 128, 512, dtype=u8, device="meta").mT
     # 256 experts of 2^23 bytes end exactly at 2^31; one more byte is past it.
     at_bound = torch.empty(256, 1 << 23, dtype=u8, device="meta")
     past = torch.empty(256, (1 << 23) + 1, dtype=u8, device="meta")
@@ -3199,7 +3273,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
                 router=torch.empty(256, HIDDEN, dtype=f32),
                 router_bias=torch.empty(256, dtype=f32),
                 pool=torch.empty(POOLED, HIDDEN, dtype=bf16, device="meta"),
-                experts=(w13, small, small, small),
+                experts=(w13, small, small, s2),
                 pre_exp_gain=pooled,
                 pen_gain=pooled,
                 post=torch.empty(HIDDEN, POOLED, dtype=bf16, device="meta"),
@@ -3213,7 +3287,7 @@ def test_the_packer_refuses_experts_past_a_buffer_loads_offset():
         return ""
 
     assert "w13 spans past 2^31 bytes" in refusal(past)
-    assert "w13" not in refusal(at_bound)
+    assert "experts" not in refusal(at_bound)
 
 
 def test_the_launcher_refuses_a_stuck_buffer_without_a_record_per_wave():

@@ -276,6 +276,13 @@ and CUDA Graph replay.
 
 ## DCP local candidate selection
 
+`trtllm_cutedsl_dsa_decode_index_candidates_fp8` scores BF16 queries, E4M3
+ones with per-head scales (it folds them and the softmax scale into the
+weights), or the fused decode front's E4M3 ones, whose scales are already
+folded (no `q_scales`, softmax scale 1); it declares `folded_query_weights`.
+`dsa_decode_index_candidates_take_folded_fp8` tells a KVP decode whether the
+selected candidates take that written query, so it skips quantizing again.
+
 `deep_gemm_dsa_index_candidates` scores compact owned Index-K pages. It reads
 index queries with any row stride (a projection's column view) and declares
 `INDEX_CANDIDATE_SCORES_OUT_FEATURE`: its gather writes the scores straight
@@ -320,6 +327,25 @@ the last query's compact page list so DeepGEMM can reuse key tiles. Each query
 retains its own visible length, including when the group crosses a page boundary.
 Decode layers share one DeepGEMM schedule per tile, including the final
 partial tile. Prefill builds its schedule when scoring each tile.
+
+For DCP decode, all ranks must support LLExchange multicast, PDL, TRT-LLM
+CuTe DSL and the same GVR output layout. LLExchange currently admits groups
+of 2, 4 or 8 ranks. The fused path uses single-tile MXFP4 scoring with BF16
+scores, 64-token pages, top-k 2048 and complete query groups supported by
+the scorer. Its GVR plan uses one 1024-thread CTA per row in the 32768-key
+bucket. The group allocates the score mailbox only if every rank has an
+eligible target or draft layer. Ordinary float exchange stays independent.
+The mailbox fits the smallest GVR wave among ranks and keeps a fixed stride
+across graph replays.
+
+The query gather takes 16-byte-aligned row widths within the exchange's
+capacity and uses up to 64 CTAs. When it can overlap scoring, the tile caches
+a separate `sm_count - 2` CTA schedule for MQA. Without overlap, scoring
+reuses the full schedule. Decode warmup compiles both MQA grids, the Triton
+candidate gather with global lengths and the ordinary owned selector, even
+when the warmup batch only takes one path.
+Unsupported shapes, DeepGEMM, split tiles and explicit overrides of either
+the candidate scorer or the owned selector use the ordinary exchange.
 
 A prefill runs eagerly, so it can plan narrower pages instead:
 `plan_dsa_index_candidates(columns=)` compacts each row into its first
@@ -696,8 +722,9 @@ mapping them to KV slots.
 
 The gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
 `gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
-and order a row's selection by position in one extra launch. For more
-information, see the
+and order a row's selection by position in one extra launch. Which of the keys
+tied at the cutoff the decode leaf keeps with `selection` depends on the
+batch's shape. For more information, see the
 [AMD operations documentation](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
 A model whose reference breaks ties as FlashInfer's deterministic top-k does
@@ -837,7 +864,8 @@ that plan. All tiles share the original page storage. Forced windows reuse
 the tile's pages with the general scorer.
 
 Changing the decode budget requires rebuilding the metadata. The owned
-merge requires one tile. The full merge can exchange several complete tiles
+merge scores every prepared decode tile into one score buffer, then runs one
+gather and one selection. The full merge can exchange several complete tiles
 together.
 
 The kernel mode distinguishes a KVP candidate plan from a replicated
@@ -1039,8 +1067,10 @@ also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`
 and normalize empty rows to zero output / negative-infinite LSE for the shared
 DCP reduction. `topk_lens` masks excluded columns before dispatch, and supplied
 output buffers retain their identity. Decode transposes the vendor's
-`[batch, heads, query]` LSE to token-major order. This does not reinterpret
-regular BF16 KV as packed FP8 or change its Triton decode selection.
+`[batch, heads, query]` LSE to token-major order. With `return_lse=False`, both
+paths still zero empty output rows but skip LSE layout conversion and masking.
+This does not reinterpret regular BF16 KV as packed FP8 or change its Triton
+decode selection.
 
 ## Runtime backend selection
 
@@ -1069,14 +1099,18 @@ offsets, masking padding and handling partial tails and empty shards. Query
 quantization and head padding match the unsharded path; portable Triton provides
 the same interface. On gfx950, BF16 queries with 32 or 64 heads of width 128 and
 an `fp8_scaled` index take `gluon_dsa_index_candidates_bf16_gfx950`, for every
-model. It scores the compact owned pages with the portable scorer's arithmetic,
-so each score has the same bits. Among keys that tie at the cutoff, it can keep
-other keys than the portable leaf. The order of a row's keys and the choice
-among tied keys are fixed: keys ascend by position. So a sum over them does not
-depend on the order in which they arrive. It still depends on which ranks hold
-the pages. The leaf selects with the row-bounded gfx950 top-k and one launch
-that orders the rows, so its cost follows the owned keys of a row and not the
-width of the page table.
+model. It scores the compact owned pages with the arithmetic of the unsharded
+`gluon_dsa_decode_topk_standard_gfx950`, so each decode score has the same bits
+as without KV parallelism. Prefill rows apply the softmax scale before the key
+scale, and the unsharded prefill scorer applies it after. Their last bits can
+differ unless the softmax scale is a power of two, as in GLM-5.4. On AMD these
+are the draft layer's rows by default, because the target's prefill scores
+gathered histories. The portable leaf rounds differently. The order of a row's
+keys and the choice among tied keys are fixed: keys ascend by position. So a sum
+over them does not depend on the order in which they arrive. It still depends on
+which ranks hold the pages. The leaf selects with the row-bounded gfx950 top-k
+and one launch that orders the rows, so its cost follows the owned keys of a row
+and not the width of the page table.
 
 Query tiling bounds scratch memory, and fixed-shape GPU
 metadata supports CUDA graph replay without host reads. The runtime bounds

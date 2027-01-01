@@ -1,0 +1,44 @@
+name: FutureTensor release pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional stable FutureTensor version; otherwise increment the patch.'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: component-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Bump FutureTensor version
+    uses: ./.github/workflows/component-release-stage.yml
+    with:
+      stage: futuretensor-version
+      previous: ''
+      version: ${{ inputs.version || '' }}
+    secrets: inherit
+
+  publish:
+    name: Publish FutureTensor
+    needs: version
+    uses: ./.github/workflows/component-release-stage.yml
+    with:
+      stage: futuretensor-publish
+      previous: futuretensor-version
+    secrets: inherit
+
+  dependency:
+    name: Update TokenSpeed dependency
+    needs: publish
+    uses: ./.github/workflows/component-release-stage.yml
+    with:
+      stage: futuretensor-dependency
+      previous: futuretensor-publish
+    secrets: inherit

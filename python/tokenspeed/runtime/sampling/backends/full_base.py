@@ -36,7 +36,10 @@ if TYPE_CHECKING:
 
 
 def counts_for_sampling_rows(
-    committed: torch.Tensor, pool_indices: torch.Tensor, candidates: torch.Tensor | None
+    committed: torch.Tensor,
+    pool_indices: torch.Tensor,
+    candidates: torch.Tensor | None,
+    source_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gather counts per logits row and add the draft prefix preceding that row."""
     counts = committed.index_select(0, pool_indices)
@@ -48,9 +51,12 @@ def counts_for_sampling_rows(
     valid = (drafts >= 0) & (drafts < counts.shape[1])
     weights = (positions[:, None] >= positions[None, 1:]) & valid[:, None, :]
     indices = drafts.clamp(0, counts.shape[1] - 1)[:, None, :].expand_as(weights)
-    counts.view(bs, width, counts.shape[1]).scatter_add_(
-        2, indices, weights.to(counts.dtype)
-    )
+    indices = indices.reshape(bs * width, width - 1)
+    weights = weights.reshape(bs * width, width - 1)
+    if source_rows is not None:
+        indices = indices.index_select(0, source_rows)
+        weights = weights.index_select(0, source_rows)
+    counts.scatter_add_(1, indices, weights.to(counts.dtype))
     return counts
 
 
@@ -79,11 +85,6 @@ class FullSamplingBackendBase(PooledSamplingBackend):
             dtype=torch.bfloat16,
             device=config.device,
         )
-        self._has_logit_bias = torch.zeros(
-            (pool_rows,),
-            dtype=torch.uint8,
-            device=config.device,
-        )
         self._min_p_pool = torch.zeros(
             (pool_rows,), dtype=torch.float32, device=config.device
         )
@@ -96,6 +97,9 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         self._rep_pen_pool = torch.ones(
             (pool_rows,), dtype=torch.bfloat16, device=config.device
         )
+        self._has_logit_bias_pool = torch.zeros(
+            (pool_rows,), dtype=torch.int32, device=config.device
+        )
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         super()._reset_slot(pool_idx, sp)
@@ -106,11 +110,11 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         self._counts[pool_idx].fill_(0)
         self._logit_bias[pool_idx].fill_(0.0)
 
-        bias_map = getattr(sp, "logit_bias", None)
+        bias_map = sp.logit_bias
         if not bias_map:
-            self._has_logit_bias[pool_idx].fill_(0)
+            self._has_logit_bias_pool[pool_idx].fill_(0)
             return
-        self._has_logit_bias[pool_idx].fill_(1)
+        self._has_logit_bias_pool[pool_idx].fill_(1)
         vocab = self._logit_bias.shape[1]
         raw_ids = [int(token_id) for token_id in bias_map]
         assert all(0 <= token_id < vocab for token_id in raw_ids), (
@@ -118,14 +122,18 @@ class FullSamplingBackendBase(PooledSamplingBackend):
             f"vocab_size={vocab}, "
             f"offending={[token_id for token_id in raw_ids if not 0 <= token_id < vocab]}"
         )
+        # A direct tensor(list, device=...) copy synchronizes the live stream.
+        device = self._logit_bias.device
+        pin = device.type != "cpu"
         token_ids = torch.tensor(
-            raw_ids, device=self._logit_bias.device, dtype=torch.long
-        )
+            raw_ids, device="cpu", dtype=torch.long, pin_memory=pin
+        ).to(device, non_blocking=True)
         bias_values = torch.tensor(
             list(bias_map.values()),
-            device=self._logit_bias.device,
+            device="cpu",
             dtype=self._logit_bias.dtype,
-        )
+            pin_memory=pin,
+        ).to(device, non_blocking=True)
         self._logit_bias[pool_idx, token_ids] = bias_values
 
     def reset_capture_state(self) -> None:
@@ -138,35 +146,39 @@ class FullSamplingBackendBase(PooledSamplingBackend):
         pool_indices: torch.Tensor,
         *,
         candidates: torch.Tensor | None = None,
+        source_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if candidates is not None and candidates.shape[1] > 1:
-            pool_indices = torch.repeat_interleave(
-                pool_indices, candidates.shape[1], dim=0
-            )
+        from tokenspeed_kernel.ops.sampling.deepinfer import (
+            deepinfer_prepare_target_scores,
+        )
 
-        counts = counts_for_sampling_rows(self._counts, pool_indices, candidates)
-        active = counts > 0
-        counts_f = counts.to(logits.dtype)
-        active_f = active.to(logits.dtype)
-        rep = (
-            self._rep_pen_pool.index_select(0, pool_indices)
-            .to(logits.dtype)
-            .unsqueeze(-1)
+        width = 1 if candidates is None else candidates.shape[1]
+        owners = local_cols = None
+        if source_rows is not None:
+            owners = source_rows // width
+            local_cols = source_rows % width
+            row_slots = pool_indices.index_select(0, owners)
+        elif width > 1:
+            row_slots = torch.repeat_interleave(pool_indices, width, dim=0)
+        else:
+            row_slots = pool_indices
+
+        scores = deepinfer_prepare_target_scores(
+            logits,
+            row_slots,
+            self._counts,
+            self._logit_bias,
+            self._rep_pen_pool,
+            self._freq_pen_pool,
+            self._pres_pen_pool,
+            self._has_logit_bias_pool,
+            candidates=candidates,
+            owners=owners,
+            local_cols=local_cols,
+            width=width,
+            sanitize=False,
         )
-        freq = (
-            self._freq_pen_pool.index_select(0, pool_indices)
-            .to(logits.dtype)
-            .unsqueeze(-1)
-        )
-        presence = (
-            self._pres_pen_pool.index_select(0, pool_indices)
-            .to(logits.dtype)
-            .unsqueeze(-1)
-        )
-        scales = torch.where(active, rep.expand_as(logits), torch.ones_like(logits))
-        logits = torch.where(logits > 0, logits / scales, logits * scales)
-        logits = logits - freq * counts_f - presence * active_f
-        return logits + self._logit_bias.index_select(0, pool_indices)
+        return scores if logits.dtype == torch.float32 else scores.to(logits.dtype)
 
     def _apply_penalties_and_bias(
         self,

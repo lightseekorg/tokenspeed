@@ -25,6 +25,27 @@ Draft storage retains native width. The executor configuration explicitly carrie
 `enable_adaptive_verify` from the server arguments to graph owners, including
 ordinary non-speculative startup where it is false.
 
+## DeepSeek V4.1 DSpark
+
+Adaptive V4.1 DSpark accepts the `deepinfer`, `greedy` and `sonic` sampling
+backends. With DeepInfer it selects a graph capacity from completed N−2
+feedback and measured step costs with no additional gain threshold. It uses
+the latest N−1 confidence scores in request slots to divide that budget.
+At the default confidence temperature of one, each additional position
+receives the FP32 product of the conditional sigmoid probabilities through
+that position. Equal scores favor lower request indices, then earlier
+positions. TS reserves one anchor per graph row and excludes padding from
+the extra positions. The graph ladder, startup calibration and DP agreement
+belong to the engine, so equal inputs to the allocator need the same total
+budget for a direct comparison.
+
+The Markov drafter always publishes full-width dense proposals. Verification
+reads only the packed target rows. Each row uses its original request, prefix
+and position. The last row of each live interval draws a bonus from the target
+and ignores the next proposal. An empty interval contributes no token, count
+or pending anchor. Replaying a different CSR layout changes neither the
+fixed output stride nor the slot that owns the proposal.
+
 ## Causal allocation and online calibration
 
 For each sampled proposal position, read its peak probability, sampled-token
@@ -69,18 +90,13 @@ the CPU-backed runtime_states memory-saver region.
 
 Asynchronous N-2 feedback copies the GPU model's pre-update calibrated logits
 for rows with a request-wide valid proposal law (`has_q == True`, i.e.,
-`~greedy & valid.all(1)`) and writes `NaN` for rows without one (such as greedy
-rows or unavailable proposal rows). Host feedback
-publication skips non-finite rows, so any batch containing an active row whose
-completed N-2 round lacked a valid proposal law (including persistent greedy
-rows and steady mixed
-batches) retains native full-width verification rather than shrinking on an
-uncalibrated fixed prior. If a later conditional proposal loses validity on the
-current round while a packed graph replays, earlier valid positions keep their
-exact causal features and calibrated survival probabilities (only positions at
-or after the invalid step use the `1.0` fallback priority), while the row's
-`NaN` feedback excludes it from calibration and triggers native fallback once
-that round reaches the N-2 host window. Startup seeds legal nondegenerate
+`~greedy & valid.all(1)`) and writes `NaN` for rows without one. When a later
+conditional proposal loses validity, `observe_step()` still uses
+`position_has_q` so earlier valid positions update online calibration. The row's
+`NaN` `feedback_logits()` excludes it from N-2 host feedback and triggers native
+fallback.
+
+Startup seeds legal nondegenerate
 synthetic laws before every replay and times allocation, CSR publication, verify
 and sampling together; it never calls the observation hook and therefore leaves
 regression weights unchanged.
@@ -125,9 +141,8 @@ FlashInfer sampler kernel handles both greedy and stochastic parameters, while
 DFlash's adaptive controller retains native full-width verification whenever an
 active row has no completed N-2 feedback from a valid proposal law (including
 greedy requests and steady mixed
-batches). Startup profiles the representative nucleus path; the fast FlashInfer
-backend does not support min-p, and the penalty-bearing full backend has no
-packed path. The Triton
+batches). Startup profiles the representative nucleus path; the FlashInfer
+backend does not support min-p. The Triton
 packed chain consumes the DFlash2 sparse selector records. Sparse rejection
 sampling uses the native finite-top-k or no-filter per-row kernels with CSR
 coordinates. The boundary row is a bonus draw; it never tests the unverified
@@ -142,11 +157,11 @@ the captured graph. Sparse packed and native rows share position-keyed random
 streams. Dense block and packed chain trajectories may differ, so compare
 their distributions.
 
-Adaptive DFlash rejects FlashInfer under bitwise numerics envelopes. A peer
-can force the batch onto native verification, which draws acceptance coins
-from a different random stream than packed verification. The same request
-seed can then produce different tokens across batches. Disable adaptive
-verification to keep FlashInfer with `--numerics rl-bitwise`.
+Adaptive DFlash requires `flashinfer`, `triton`, or `deepinfer` (dense
+proposals). Adaptive DFlash is unavailable under `--numerics rl-bitwise`.
+Batch composition and measured costs can move the bonus draw to a position
+where a wider round would test a draft proposal. Even with position-keyed
+randomness, the same seed can then produce different tokens.
 
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so
@@ -168,12 +183,10 @@ controller retains no device allocation callbacks. Device state receives the
 controller and profiling inputs only for the duration of a call. Pending copies
 retain copy storage but have no references back to the drafter.
 
-Dense residual sampling uses `max(p - exp(-5e-5) * q, 0)`, retaining the existing
-packed/DSpark dense verifier convention. FlashInfer native verification uses
-the exact `max(p-q, 0)` residual instead. The extra residual mass before
-normalization is bounded by `1 - exp(-5e-5)` (less than `5e-5`). Normalization
-can amplify that difference when the residual mass is small, so this is not
-an exact `max(p-q, 0)` law.
+The NVIDIA CuTe packed verifier uses the exact `max(p - q, 0)` residual and
+falls back to the target row's lowest-index argmax when its residual mass is
+zero. Native FlashInfer keeps its existing `d - 1` zero-residual boundary
+handling.
 
 Initial DFlash packed MHA admission is restricted to SM90 (Hopper) GPUs
 (`current_platform().is_hopper`); SM100 (Blackwell) and other GPU architectures

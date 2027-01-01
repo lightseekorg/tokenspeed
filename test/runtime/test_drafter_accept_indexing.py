@@ -805,13 +805,7 @@ RESERVED_SLOT = POOL  # state_write_padding_pool_index; row POOL of the pool+1 r
 
 
 def _draft_buffers():
-    return SimpleNamespace(
-        max_bs=MAX_BS,
-        req_pool_indices_buf=torch.zeros(MAX_BS, dtype=torch.int64),
-        state_write_req_pool_indices_buf=torch.full(
-            (MAX_BS,), RESERVED_SLOT, dtype=torch.int64
-        ),
-    )
+    return InputBuffers(MAX_BS, MAX_BS * N, RESERVED_SLOT, "cpu")
 
 
 def _proposal_sampler(device, *, mapped=False):
@@ -846,9 +840,12 @@ def _proposal_sampler(device, *, mapped=False):
         runtime_states=states,
         input_buffers=buffers,
         spec_num_tokens=N,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         vocab_map=mapping,
         device=device,
+    )
+    sampler.prepare_round(
+        torch.ones(MAX_BS, device=device, dtype=torch.int32), num_extends=0
     )
     return sampler, states, buffers.state_write_req_pool_indices_buf, mapping
 
@@ -938,7 +935,7 @@ def test_bind_refuses_greedy_drafters_and_arms_chain_drafters(monkeypatch):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
             max_bs=MAX_BS,

@@ -12,13 +12,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: weekly-release
+  group: component-release
   cancel-in-progress: false
 
 jobs:
   version:
     name: Bump scheduler version
-    uses: ./.github/workflows/weekly-release-stage.yml
+    uses: ./.github/workflows/component-release-stage.yml
     with:
       stage: scheduler-version
       previous: ''
@@ -28,7 +28,7 @@ jobs:
   publish:
     name: Publish scheduler
     needs: version
-    uses: ./.github/workflows/weekly-release-stage.yml
+    uses: ./.github/workflows/component-release-stage.yml
     with:
       stage: scheduler-publish
       previous: scheduler-version

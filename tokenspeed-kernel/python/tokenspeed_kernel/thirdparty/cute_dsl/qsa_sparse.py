@@ -56,6 +56,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.common import (
 from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.kernel import (
     ByteUnionPrefill,
     MixedInputFusedMultiHeadAttentionDecode,
+    Nvfp4ByteUnionPrefill,
 )
 from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.prefix import (
     _prepare_query_groups,
@@ -63,6 +64,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl._qsa_sparse.prefix import (
 
 _COMPILED_KERNELS = {}
 _BYTE_UNION_FP8_KERNELS = {}
+_BYTE_UNION_NVFP4_KERNELS = {}
 _WARMED = set()
 
 
@@ -383,8 +385,12 @@ def _compile_qsa(
         fmha,
         _dynamic_rows(query),
         source_meta,
-        _to_tvm_meta(key_cache, 16),
-        _to_tvm_meta(value_cache, 16),
+        _dynamic_rows(key_cache) if fmha.inline_nvfp4 else _to_tvm_meta(key_cache, 16),
+        (
+            _dynamic_rows(value_cache)
+            if fmha.inline_nvfp4
+            else _to_tvm_meta(value_cache, 16)
+        ),
         make_fake_tensor(
             cutlass.Int32,
             (cute.sym_int64(divisibility=query_group), slot_width),
@@ -586,6 +592,37 @@ def byte_union_fp8_direct_output_kernel(
     matching byte-union producer. A readable padding row is required in KV.
     Returns BF16 out [rows,Hq,256] for 16 or 24 query heads.
     """
+    return _byte_union_direct_output_kernel(
+        packed_q,
+        k,
+        v,
+        slots,
+        byte_words,
+        meta,
+        scale,
+        out,
+        enable_pdl=enable_pdl,
+        inline_nvfp4=False,
+    )
+
+
+def _byte_union_direct_output_kernel(
+    packed_q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    slots: torch.Tensor,
+    byte_words: torch.Tensor,
+    meta: torch.Tensor,
+    scale: float,
+    out: torch.Tensor,
+    *,
+    enable_pdl: bool,
+    inline_nvfp4: bool,
+) -> torch.Tensor:
+    if inline_nvfp4 and out.shape[1:] != (16, _HEAD_DIM):
+        raise ValueError(
+            "Inline NVFP4 needs a 48-column head tile to fit shared memory"
+        )
     if out.shape[1:] not in ((16, _HEAD_DIM), (24, _HEAD_DIM)):
         raise ValueError("out must have 16 or 24 query heads of dimension 256")
     query_heads = out.shape[1]
@@ -604,16 +641,18 @@ def byte_union_fp8_direct_output_kernel(
         raise ValueError(
             "Q and output must be BF16 and the union groups must cover the output rows"
         )
+    cache_dtype = torch.uint8 if inline_nvfp4 else torch.float8_e4m3fn
+    head_width = _HEAD_DIM // 2 + _HEAD_DIM // 16 if inline_nvfp4 else _HEAD_DIM
     if (
         k.ndim != 3
-        or k.shape[1:] != (2, _HEAD_DIM)
+        or k.shape[1:] != (2, head_width)
         or k.shape[0] < 2
         or v.shape != k.shape
-        or k.dtype != torch.float8_e4m3fn
+        or k.dtype != cache_dtype
         or v.dtype != k.dtype
     ):
         raise ValueError(
-            "K/V must be E4M3FN [physical_slots,2,256] with a readable padding slot"
+            f"K/V must be {cache_dtype} [physical_slots,2,{head_width}] with a readable padding slot"
         )
     if slots.ndim != 2 or slots.shape[0] != groups:
         raise ValueError("slots must have shape [groups,capacity]")
@@ -660,29 +699,41 @@ def byte_union_fp8_direct_output_kernel(
     if not groups:
         return out
     mask_words = byte_words.view(-1)
-    key = (out.device.index, query_heads, k.shape[0], capacity, enable_pdl)
-    compiled = _BYTE_UNION_FP8_KERNELS.get(key)
+    # The inline reader addresses rows directly with a fixed byte stride.
+    cache_slots = None if inline_nvfp4 else k.shape[0]
+    kernels = _BYTE_UNION_NVFP4_KERNELS if inline_nvfp4 else _BYTE_UNION_FP8_KERNELS
+    key = (out.device.index, query_heads, cache_slots, capacity, enable_pdl)
+    compiled = kernels.get(key)
     if compiled is None:
         # A packed input row holds six original queries. MMA covers all their
         # heads for one KV head, while the output stays in original query order.
         kv_heads = k.shape[1]
         logical_heads_per_kv = query_heads // kv_heads
         packed_heads_per_kv = packed_q.shape[1] // kv_heads
-        fmha = ByteUnionPrefill(
+        # The fourth SMEM slot permits three gathers in flight. Shift 16
+        # registers per thread from the three softmax groups to the two
+        # converters and the MMA group, keeping the CTA budget unchanged.
+        separate_kv = not inline_nvfp4 and ByteUnionPrefill.separate_kv_producers(
+            packed_heads_per_kv
+        )
+        kernel_type = Nvfp4ByteUnionPrefill if inline_nvfp4 else ByteUnionPrefill
+        fmha = kernel_type(
             kv_splits=1,
             enable_pdl=enable_pdl,
             query_rows_per_cta=1,
             bf16_smem_slots=1,
             bf16_async_ready=False,
             head_tile=packed_heads_per_kv,
-            problem_shape=(None, packed_q.shape[1], kv_heads, k.shape[0], _HEAD_DIM),
+            problem_shape=(None, packed_q.shape[1], kv_heads, cache_slots, _HEAD_DIM),
             query_group=1,
             original_heads_per_kv=logical_heads_per_kv,
             caller_allocates_scratch=False,
             reuse_work=False,
             softmax_warpgroups=3,
             device_sm_count=_sm_count(out.device.index),
-            register_budget=(112, 48, 80),
+            register_budget=(
+                (96, 64, 80) if inline_nvfp4 or separate_kv else (112, 48, 80)
+            ),
             distinct_bf16_smem_slots=1,
             launch_threads_per_cta=None,
             scalar_softmax_stats=True,
@@ -695,7 +746,7 @@ def byte_union_fp8_direct_output_kernel(
             work_sync_threads=0,
             prefix_in_cta=False,
             large_query_grid=False,
-            fp8_gather_depth=2,
+            fp8_gather_depth=3 if separate_kv else 2,
             prefetch_fp8_tail=False,
             fp8_tail_worker=False,
         )
@@ -704,7 +755,7 @@ def byte_union_fp8_direct_output_kernel(
         )
         with torch.cuda.device(out.device):
             compiled = _compile_qsa(fmha, packed_q, group_meta, k, v, out, 1, capacity)
-        _BYTE_UNION_FP8_KERNELS[key] = compiled
+        kernels[key] = compiled
     with torch.cuda.device(out.device):
         compiled(
             packed_q,

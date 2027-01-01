@@ -31,6 +31,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable
+from collections.abc import Mapping as EnvironmentMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -446,7 +447,7 @@ def _interface_ipv4(iface: str) -> str | None:
     return None
 
 
-def _local_routable_ipv4(env: dict[str, str]) -> str | None:
+def _local_routable_ipv4(env: EnvironmentMapping[str, str]) -> str | None:
     """Return this node's own routable IPv4 address, or ``None``."""
     iface = env.get("NCCL_SOCKET_IFNAME")
     if iface:
@@ -495,7 +496,9 @@ def interface_for_host(host: str) -> str | None:
     return None
 
 
-def _resolve_head_ipv4(host: str, node_rank: int, env: dict[str, str]) -> str:
+def _resolve_head_ipv4(
+    host: str, node_rank: int, env: EnvironmentMapping[str, str]
+) -> str:
     try:
         address = socket.gethostbyname(host)
     except OSError as exc:
@@ -511,13 +514,14 @@ def _resolve_head_ipv4(host: str, node_rank: int, env: dict[str, str]) -> str:
                 "node, so it cannot be reached; pass --dist-init-addr "
                 "<host>:<port> explicitly"
             )
-        address = _local_routable_ipv4(env)
-        if address is None:
+        routable = _local_routable_ipv4(env)
+        if routable is None:
             raise ValueError(
                 f"the head node {host!r} resolves to loopback and no routable "
                 "local address was found; set NCCL_SOCKET_IFNAME or pass "
                 "--dist-init-addr <host>:<port> explicitly"
             )
+        address = routable
 
     if node_rank == 0 and address not in local_ipv4_addresses():
         raise ValueError(
@@ -573,7 +577,7 @@ class LauncherTopology:
         return f"{self.head_host}:{self.dist_init_port}"
 
 
-def _require_int(env: dict[str, str], name: str) -> int:
+def _require_int(env: EnvironmentMapping[str, str], name: str) -> int:
     raw = env.get(name)
     if raw is None:
         raise ValueError(
@@ -586,7 +590,9 @@ def _require_int(env: dict[str, str], name: str) -> int:
         raise ValueError(f"{name}={raw!r} is not an integer") from exc
 
 
-def detect_topology(env: dict[str, str] | None = None) -> LauncherTopology | None:
+def detect_topology(
+    env: EnvironmentMapping[str, str] | None = None,
+) -> LauncherTopology | None:
     """Derive the multi-node topology from the launcher environment.
 
     Args:
@@ -653,15 +659,29 @@ def prepare_worker_start_context(
     if bind_cpu is None:
         return lambda _: configure_subprocess()
 
+    import torch
+
+    dedicated_cpu_slice = device == "cuda" and bool(torch.version.hip)
+
     @contextlib.contextmanager
     def start_context(rank_mapping: Mapping):
         # The native host and its new threads inherit the spawning thread's mask
         # and memory policy.
-        with (
-            bind_cpu(rank_mapping.gpu_id) as numa_node,
-            numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
-            configure_subprocess(),
-        ):
-            yield
+        prev_dedicated = os.environ.get("TOKENSPEED_WORKER_DEDICATED_CPUS")
+        if dedicated_cpu_slice:
+            os.environ["TOKENSPEED_WORKER_DEDICATED_CPUS"] = "1"
+        try:
+            with (
+                bind_cpu(rank_mapping.gpu_id) as numa_node,
+                numa_bound_worker_start(rank_mapping.gpu_id, numa_node),
+                configure_subprocess(),
+            ):
+                yield
+        finally:
+            if dedicated_cpu_slice:
+                if prev_dedicated is None:
+                    os.environ.pop("TOKENSPEED_WORKER_DEDICATED_CPUS", None)
+                else:
+                    os.environ["TOKENSPEED_WORKER_DEDICATED_CPUS"] = prev_dedicated
 
     return start_context

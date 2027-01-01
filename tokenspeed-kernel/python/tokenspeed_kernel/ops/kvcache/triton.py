@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
@@ -1393,6 +1393,7 @@ def copy_state_rows_compact(
 # The slab block count changes with the pool size and the destination vector is
 # often an offset slice of a larger buffer, so neither may key a new
 # specialization.
+@cached_launch
 @triton.jit(
     do_not_specialize=["num_blocks"],
     do_not_specialize_on_alignment=["blocks"],
@@ -4748,6 +4749,7 @@ def _index_k_layernorm_fp8_scatter_row(
         )
 
 
+@cached_launch
 @triton.jit
 def _index_k_layernorm_fp8_scatter_kernel(
     fp8_buf_ptr,
@@ -5520,12 +5522,13 @@ def _launch_index_k_layernorm_rope_fp8_scatter(
 # -----------------------------------------------------------------------------
 
 
-@triton.jit
+# The window width N stays a runtime value: a narrower verify varies it per round.
+@triton.jit(do_not_specialize=["N"])
 def _compact_window_rows_kernel(
     addresses_ptr,  # [num_buffers] int64 base address of each token-row buffer
     locations_ptr,  # [bs * N] int64 token slot of each window row
     path_ptr,  # [bs, N] int32 accepted window row per depth, -1 past the path
-    N: tl.constexpr,
+    N,
     ROW_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
 ):
