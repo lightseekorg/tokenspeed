@@ -146,8 +146,9 @@ Under deferred candidate extraction, `index_topk` finishes row picks and
 physical slots immediately and queues candidate block reduction
 (`block_max_from_logits` or `prepare_native_block_scores`), block Top-K, and
 `finish_write_candidates` onto `collector` so the model can join row picks for
-core attention and run candidate extraction asynchronously on `aux_stream`
-before Reindex geometry preparation reads the published blocks. That overlaps
+core attention and, once core attention finishes, run candidate extraction
+asynchronously on `aux_stream` overlapping the output projection and MoE before
+Reindex geometry preparation reads the published blocks. That overlaps
 the layer's FFN, whose expert kernel waits for the reduction's last program, so
 `prepare_native_block_scores` splits each row over enough programs to fill the
 GPU instead of leaving the longest context to a few. Native sparse

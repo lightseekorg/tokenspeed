@@ -160,8 +160,9 @@ class DeferredCandidateExtraction:
     A candidate-source decode layer needs only its own row selections before
     core attention runs; candidate blocks are consumed by later Reindex layers.
     Collecting candidate extraction tasks here lets the caller release the main
-    stream once row picks and slots are ready and run block extraction on the
-    auxiliary stream immediately afterward.
+    stream once row picks and slots are ready and decide when to run block
+    extraction; the V4.1 candidate-source layer runs the queued tasks on the
+    auxiliary stream after core attention completes.
     """
 
     def __init__(self) -> None:
