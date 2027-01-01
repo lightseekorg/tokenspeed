@@ -32,6 +32,12 @@ from tokenspeed.runtime.distributed.comm_ops import (
 from tokenspeed.runtime.execution.query_shard import scatter_count
 
 
+def exchanges_prefill_heads(local_heads: int, group_size: int) -> bool:
+    """Whether a query group's head layout is one the head exchange serves:
+    the group's local heads add up to the 64 heads one rank attends over."""
+    return group_size > 1 and local_heads * group_size == 64
+
+
 def should_exchange_prefill_heads(
     *,
     num_queries: int,
@@ -47,10 +53,8 @@ def should_exchange_prefill_heads(
     Require one real query per participating rank before exchanging heads.
     """
     threshold = min_queries if has_global else max(min_queries, swa_min_queries)
-    return (
-        group_size > 1
-        and num_queries >= max(threshold, group_size)
-        and local_heads * group_size == 64
+    return exchanges_prefill_heads(local_heads, group_size) and num_queries >= max(
+        threshold, group_size
     )
 
 

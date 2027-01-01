@@ -1411,11 +1411,17 @@ def launch_gluon_dsv41_selected_attention_gfx950(
             device=q.device,
         )
         width = prefill_indices.shape[-1]
-        if q.shape[1] in (64, 128) and width > 128 and width % 32 != 0:
+        if (
+            prefill_kv.dtype == torch.bfloat16
+            and q.shape[1] in (64, 128)
+            and width > 128
+            and width % 32 != 0
+        ):
             # The dense-workspace kernel needs whole 32-row tiles, so this width
             # (the DSpark window plus its block, 133) would take the portable
             # Triton kernel, one program per head. Pad to whole 64-row tiles
-            # past the lengths and mask the selection's -1 rows instead.
+            # past the lengths and mask the selection's -1 rows instead. An
+            # E4M3 workspace takes its FP8 kernel at any width.
             padded = triton.cdiv(width, 64) * 64
             return dense_prefill_sparse.gluon_dsv41_dense_prefill_sparse_gfx950(
                 q=q.contiguous(),

@@ -354,11 +354,12 @@ class DeepseekV41Recipe(CacheRecipe):
             query_tile = min(local_queries, V41_PREFILL_QUERY_TILE)
             native_attention = 2 * query_tile * padded_heads * V41_HEAD_DIM * 2
         # Persistent BF16 workspace of batched prefill attention: each batch's
-        # owner histories and SWA keys, sized for a few worst-case requests.
+        # owner histories and SWA keys, sized for a few worst-case requests,
+        # and its one-byte E4M3 twin (spec.prefill_kv_fp8).
         compact_kv = (
             spec.prefill_kv_workspace_rows(self.attn_config.context_len)
             * V41_HEAD_DIM
-            * 2
+            * (3 if spec.prefill_kv_fp8() else 2)
         )
         # Gathered BF16 current SWA covers all step rows; compact [T,128+512]
         # indices cover only local query rows.

@@ -71,7 +71,11 @@ from tokenspeed_kernel.ops.attention.mla._triton.page_table import bounded_group
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    select_kernel,
+    spec_matches_traits,
+)
 from tokenspeed_kernel.signature import dense_format_signature
 
 VERIFY_LAYOUT_MAX_TOKENS = 4096
@@ -109,6 +113,7 @@ __all__ = [
     "index_query_rope_quant",
     "dense_prefill",
     "selected_attention",
+    "supports_e4m3_prefill_workspace",
     "selected_attention_fp8",
     "h16_decode",
     "can_use_h16_decode",
@@ -315,7 +320,10 @@ def cache_gather(
     ``slots`` is an arbitrary-shaped int32/int64 tensor of physical row slots;
     invalid slots return zero without reading cache. ``cache_format`` selects
     the module layout. ``out`` is contiguous BF16/FP32 [*slots.shape, D], or
-    None to allocate BF16. Returns that destination, never the full history.
+    None to allocate BF16. An E4M3 (``torch.float8_e4m3fn``) ``out`` receives
+    the values rounded to nearest even and saturated at +-448 (unit scale),
+    the FP8 prefill workspace's rows. Returns that destination, never the
+    full history.
     """
     return _kernel("cache_gather", cache)(cache, slots, cache_format, out)
 
@@ -650,7 +658,8 @@ def dense_prefill(
 
     Args:
         q: BF16 queries shaped ``[tokens, heads, 512]``.
-        kv: BF16 selected K/V workspace with rows of width 512.
+        kv: BF16 selected K/V workspace with rows of width 512, or E4M3 at
+            unit scale where a kernel takes it (``supports_e4m3_prefill_workspace``).
         indices: Selected workspace row indices shaped ``[tokens, width]``.
             Negative entries are ignored. Nonnegative entries in each active
             prefix must be smaller than the number of rows in ``kv``.
@@ -753,6 +762,62 @@ def dense_prefill(
             out=out,
             **({"lse": lse} if lse is not None else {}),
         )
+
+
+def supports_e4m3_prefill_workspace(num_q_heads: int) -> bool:
+    """Whether this platform runs prefill attention over an E4M3 workspace.
+
+    Args:
+        num_q_heads: Query heads of one prefill call, after any padding.
+
+    Returns:
+        True when plain prefill, under any kernel overrides in force, takes BF16
+        q with ``num_q_heads`` heads over an E4M3 workspace at unit scale. The
+        ``dsv41_selected_attention`` kernel the facade selects declares the
+        solution its prefill passes to ``dsv41_dense_prefill``
+        (``dense_prefill_solution``), and the dense prefill kernel selected
+        within it must take that signature and head count. A kernel without
+        the declaration keeps the BF16 workspace.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41.flash_mla import (
+        is_flash_mla_v41_available,
+    )
+
+    registry = KernelRegistry.get()
+    signature = dense_format_signature(
+        ("q", "kv"), (torch.bfloat16, torch.float8_e4m3fn)
+    )
+    traits = {"head_dim": 512, "num_q_heads": num_q_heads}
+    try:
+        # The workspace reaches selected_attention as prefill_kv, directly or
+        # through the RoPE facade, whose gfx950 kernel declines E4M3 rows.
+        attention = _select_selected_attention(
+            torch.bfloat16, is_flash_mla_v41_available()
+        )
+        attention_spec = registry.get_by_name(attention.name)
+        if attention_spec is None:
+            return False
+        solutions = attention_spec.traits.get("dense_prefill_solution")
+        if not solutions:
+            return False
+        (solution,) = solutions
+        # The selection that kernel's prefill makes; an override still wins.
+        selected = select_kernel(
+            "attention",
+            "dsv41_dense_prefill",
+            signature,
+            traits=traits,
+            solution=solution,
+        )
+    except NoKernelFoundError:
+        return False
+    # An override returns its kernel without matching the signature or traits.
+    spec = registry.get_by_name(selected.name)
+    return (
+        spec is not None
+        and spec.supports_format_signature(signature)
+        and spec_matches_traits(spec, traits)
+    )
 
 
 def can_use_h16_decode(q: torch.Tensor, groups: int, selection_width: int) -> bool:
@@ -864,6 +929,21 @@ def h16_decode(
     )
 
 
+def _select_selected_attention(q_dtype: torch.dtype, native: bool):
+    """The selected-attention kernel the facade runs, which the workspace probe
+    also asks for."""
+    return select_kernel(
+        "attention",
+        "dsv41_selected_attention",
+        dense_format_signature(("x",), (q_dtype,)),
+        features=None,
+        platform=None,
+        traits={"flashmla_eligible": native},
+        solution=None,
+        override=None,
+    )
+
+
 def selected_attention(
     q: torch.Tensor,
     swa_cache: torch.Tensor,
@@ -902,7 +982,8 @@ def selected_attention(
         schedule: Fresh caller-owned native decode schedule, or None for prefill.
             Eager refresh replaces it; graph capture records its initialization
             and replay rebuilds metadata from the live lengths.
-        prefill_kv: Optional BF16 [rows,1,512] forward-owned compact workspace.
+        prefill_kv: Optional BF16 [rows,1,512] forward-owned compact workspace,
+            or E4M3 at unit scale (``supports_e4m3_prefill_workspace``).
         prefill_indices: Optional int32 [T,width] indices into prefill_kv.
             With a workspace, paged slots/lengths are None. The backend gathers
             all required old prefix rows before publishing this layer's writes.
@@ -938,16 +1019,7 @@ def selected_attention(
     native = (
         schedule is not None or prefill_kv is not None
     ) and is_flash_mla_v41_available()
-    kernel = select_kernel(
-        "attention",
-        "dsv41_selected_attention",
-        dense_format_signature(("x",), (q.dtype,)),
-        features=None,
-        platform=None,
-        traits={"flashmla_eligible": native},
-        solution=None,
-        override=None,
-    )
+    kernel = _select_selected_attention(q.dtype, native)
     return kernel(
         q,
         swa_cache,
@@ -1130,7 +1202,8 @@ def selected_prefill_attention_rope(
         softmax_scale: Attention softmax scale factor.
         out: Optional BF16 [T, H, 512] output buffer to fill, or None.
         query_chunk_size: Query rows per attention chunk.
-        prefill_kv: BF16 [rows, 1, 512] workspace of the selected rows.
+        prefill_kv: BF16 [rows, 1, 512] workspace of the selected rows, or
+            E4M3 at unit scale (``supports_e4m3_prefill_workspace``).
         prefill_indices: Int32 [T, selected_width] rows into prefill_kv.
         positions: Integer [T] token positions into the tables; -1 pads.
         query_cos_sin: Optional FP32 [positions, 64] table that rotates q's

@@ -296,6 +296,7 @@ def _gather_kernel(
     SCALE_BYTES: tl.constexpr,
     FORMAT: tl.constexpr,
     GATHER: tl.constexpr,
+    FP8_OUT: tl.constexpr,
 ):
     # A batch's gathered history can pass 2**31 / D output rows (the prefill
     # workspace near a 1M-token context), so the row offset is 64-bit.
@@ -389,7 +390,26 @@ def _gather_kernel(
                 value,
                 word.to(tl.bfloat16, bitcast=True).to(tl.float32),
             )
-    tl.store(O + row * OS0 + d * OS1, tl.where(valid, value, 0.0))
+    value = tl.where(valid, value, 0.0)
+    if FP8_OUT:
+        # E4M3 workspace rows (unit scale): round to nearest even, saturating
+        # at +-448 as E4M3FN has no infinity.
+        value = tl.clamp(value, -448.0, 448.0).to(tl.float8e4nv)
+    tl.store(O + row * OS0 + d * OS1, value)
+
+
+@triton.jit
+def _e4m3_codes(word, scale, valid, shift: tl.constexpr):
+    # The four E2M1 values from bit `shift` of each word, times their scale, as
+    # E4M3 bytes in one word: rounded to nearest even, saturating at +-448 as
+    # E4M3FN has no infinity.
+    codes = tl.zeros_like(word)
+    for i in tl.static_range(4):
+        value = _e2m1_decode((word >> (shift + 4 * i)) & 15) * scale
+        value = tl.where(valid[:, None], value, 0.0)
+        byte = tl.clamp(value, -448.0, 448.0).to(tl.float8e4nv)
+        codes |= byte.to(tl.uint8, bitcast=True).to(tl.uint32) << (8 * i)
+    return codes
 
 
 @triton.jit(
@@ -408,15 +428,17 @@ def _gather_fp4_u32_kernel(
     words_per_group: tl.constexpr,
     is_global: tl.constexpr,
     native_global: tl.constexpr,
+    fp8_out: tl.constexpr,
     row_tile: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
     # Vectorized 2D gather for 16-byte-aligned page-planar FP4 caches
-    # ("global" and "index") into contiguous BF16 outputs. Passing cp_vec in
-    # 16-byte (4x uint32) units keeps 64-row strided LCM pages on the fast
-    # path while preserving 128-bit coalesced loads and stores.
+    # ("global" and "index") into contiguous BF16 outputs, or E4M3 ones
+    # (fp8_out). Passing cp_vec in 16-byte (4x uint32) units keeps 64-row
+    # strided LCM pages on the fast path while preserving 128-bit coalesced
+    # loads and stores.
     c_u32 = c_ptr.to(tl.pointer_type(tl.uint32))
     o_u32 = o_ptr.to(tl.pointer_type(tl.uint32))
     zero64 = tl.zeros((), dtype=tl.int64)
@@ -472,52 +494,60 @@ def _gather_fp4_u32_kernel(
                 2.0**-127,
                 (s_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True),
             )
-        v0 = tl.where(valid[:, None], _e2m1_decode(word & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        v1 = tl.where(valid[:, None], _e2m1_decode((word >> 4) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
-            tl.uint16, bitcast=True
-        ).to(tl.uint32)
-        v2 = tl.where(valid[:, None], _e2m1_decode((word >> 8) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        v3 = tl.where(valid[:, None], _e2m1_decode((word >> 12) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
-            tl.uint16, bitcast=True
-        ).to(tl.uint32)
-        v4 = tl.where(valid[:, None], _e2m1_decode((word >> 16) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        v5 = tl.where(valid[:, None], _e2m1_decode((word >> 20) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        p2 = (v5.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v4.to(
-            tl.uint16, bitcast=True
-        ).to(tl.uint32)
-        v6 = tl.where(valid[:, None], _e2m1_decode((word >> 24) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        v7 = tl.where(valid[:, None], _e2m1_decode((word >> 28) & 15) * scale, 0.0).to(
-            tl.bfloat16
-        )
-        p3 = (v7.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v6.to(
-            tl.uint16, bitcast=True
-        ).to(tl.uint32)
-        p0123 = tl.reshape(
-            tl.join(tl.join(p0, p2), tl.join(p1, p3)), (row_tile, words * 4)
-        )
-        b = tl.arange(0, words * 4)[None, :]
-        tl.store(
-            o_u32 + rows[:, None] * (words * 4) + b,
-            p0123,
-            mask=rmask[:, None],
-            eviction_policy="evict_first",
-        )
+        if fp8_out:
+            # A word's eight values fill two output words.
+            lo = _e4m3_codes(word, scale, valid, 0)
+            hi = _e4m3_codes(word, scale, valid, 16)
+            q = tl.reshape(tl.join(lo, hi), (row_tile, words * 2))
+            b = tl.arange(0, words * 2)[None, :]
+            tl.store(o_u32 + rows[:, None] * (words * 2) + b, q, mask=rmask[:, None])
+        else:
+            v0 = tl.where(valid[:, None], _e2m1_decode(word & 15) * scale, 0.0).to(
+                tl.bfloat16
+            )
+            v1 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 4) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
+                tl.uint16, bitcast=True
+            ).to(tl.uint32)
+            v2 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 8) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            v3 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 12) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
+                tl.uint16, bitcast=True
+            ).to(tl.uint32)
+            v4 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 16) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            v5 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 20) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            p2 = (v5.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v4.to(
+                tl.uint16, bitcast=True
+            ).to(tl.uint32)
+            v6 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 24) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            v7 = tl.where(
+                valid[:, None], _e2m1_decode((word >> 28) & 15) * scale, 0.0
+            ).to(tl.bfloat16)
+            p3 = (v7.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v6.to(
+                tl.uint16, bitcast=True
+            ).to(tl.uint32)
+            p0123 = tl.reshape(
+                tl.join(tl.join(p0, p2), tl.join(p1, p3)), (row_tile, words * 4)
+            )
+            b = tl.arange(0, words * 4)[None, :]
+            tl.store(
+                o_u32 + rows[:, None] * (words * 4) + b,
+                p0123,
+                mask=rmask[:, None],
+                eviction_policy="evict_first",
+            )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -693,10 +723,15 @@ def _pack(rows, cache, slots, cache_format):
 
 
 def _can_use_vectorized_gather(cache, slots, cache_format, out):
+    # E4M3 rows (the FP8 prefill workspace's histories) come from the global
+    # cache only.
+    dtypes = (torch.bfloat16,)
+    if cache_format == "global":
+        dtypes += (torch.float8_e4m3fn,)
     if (
         cache.device.type != "cuda"
         or slots is None
-        or out.dtype != torch.bfloat16
+        or out.dtype not in dtypes
         or cache.shape[1] != 64
         or cache_format not in ("global", "index", "swa")
     ):
@@ -717,8 +752,8 @@ def _gather(cache, slots, cache_format, out):
     _same_device(cache, (slots, out))
     shape = (*slots.shape, dim) if slots is not None else (cache.shape[0], dim)
     dtype = torch.bfloat16 if out is None else out.dtype
-    if dtype not in (torch.bfloat16, torch.float32):
-        raise ValueError("dequantized output must be BF16 or FP32")
+    if dtype not in (torch.bfloat16, torch.float32, torch.float8_e4m3fn):
+        raise ValueError("dequantized output must be BF16, FP32 or E4M3")
     out = _output(out, shape, dtype, cache.device)
     if slots is not None:
         _integers(slots, slots.shape, "slots")
@@ -727,7 +762,11 @@ def _gather(cache, slots, cache_format, out):
     if rows:
         capacity = cache.shape[0] * cache.shape[1]
         if _can_use_vectorized_gather(cache, slots, cache_format, out):
-            native_global = cache_format == "global" and current_platform().is_blackwell
+            native_global = (
+                cache_format == "global"
+                and dtype == torch.bfloat16
+                and current_platform().is_blackwell
+            )
             row_tile = 8
             grid = (triton.cdiv(rows, row_tile),)
             cp_vec = cache.stride(0) // 16
@@ -762,6 +801,7 @@ def _gather(cache, slots, cache_format, out):
                     words_per_group=words_per_group,
                     is_global=is_global,
                     native_global=native_global,
+                    fp8_out=dtype == torch.float8_e4m3fn,
                     row_tile=row_tile,
                     enable_pdl=enable_pdl,
                     num_warps=4,
@@ -784,6 +824,7 @@ def _gather(cache, slots, cache_format, out):
                 SCALE_BYTES=_scale_bytes(cache_format),
                 FORMAT=cache_format,
                 GATHER=slots is not None,
+                FP8_OUT=dtype == torch.float8_e4m3fn,
                 num_warps=4,
             )
     return out
@@ -1009,6 +1050,11 @@ def index_q_quantize(q, cache_format, out):
     return out
 
 
+# The solution _triton_compact_attention selects dsv41_dense_prefill from,
+# declared for supports_e4m3_prefill_workspace.
+_DENSE_PREFILL_SOLUTION = "triton"
+
+
 @register_kernel(
     "attention",
     "dsv41_selected_attention",
@@ -1016,6 +1062,7 @@ def index_q_quantize(q, cache_format, out):
     solution="triton",
     capability=_CAPABILITY,
     signatures=_QUERY_SIGNATURES,
+    traits={"dense_prefill_solution": frozenset({_DENSE_PREFILL_SOLUTION})},
     priority=Priority.PORTABLE,
 )
 def selected_attention(
@@ -1082,7 +1129,7 @@ def _triton_compact_attention(q, kv, indices, attn_sink, softmax_scale, out, lse
         out=out,
         lse=lse,
         override=None,
-        solution="triton",
+        solution=_DENSE_PREFILL_SOLUTION,
     )
 
 
@@ -9725,6 +9772,7 @@ def _snapshot_swa_prefix(
             SCALE_BYTES,
             FORMAT,
             True,
+            False,
         )
         row += tl.num_programs(0)
 

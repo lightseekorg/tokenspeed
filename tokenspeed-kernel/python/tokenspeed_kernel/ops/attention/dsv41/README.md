@@ -365,11 +365,14 @@ For 16-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
 (`_gather_fp4_u32_kernel` and `_gather_swa_u32_kernel`) into 16-byte-aligned
 contiguous BF16 outputs with exact bitwise E2M1 decoding, falling back to the
 general byte-strided `_gather_kernel` for FP32, V4, unpack (`slots=None`), or
-unaligned views. Both vectorized kernels specialize cache and output pointer
-alignment, pass the page stride in 16-byte units, tile eight rows per four-warp
-CTA, mark large output stores `evict_first`, and support programmatic
-dependent launch. On Blackwell, the global KV path converts E2M1 pairs to FP16
-in hardware before scaling and packing the BF16 output.
+unaligned views. The `global` path also writes E4M3 rows at unit scale (the
+FP8 prefill workspace's histories), four codes a 32-bit word, rounded to
+nearest even and saturated at +-448; the fallback writes them too. Both
+vectorized kernels specialize cache and output pointer alignment, pass the page
+stride in 16-byte units, tile eight rows per four-warp CTA, mark large BF16
+output stores `evict_first`, and support programmatic dependent launch. On
+Blackwell, the global KV path converts E2M1 pairs to FP16 in hardware before
+scaling and packing the BF16 output.
 
 `dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
 current-block normalization, RoPE, and SWA encoding
