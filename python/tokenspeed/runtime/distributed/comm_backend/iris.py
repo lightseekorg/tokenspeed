@@ -315,6 +315,15 @@ class IrisBackend(CommBackend):
             self.install_word_max(group, state)
         return state.max_rows >= max_rows
 
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        state = self._word_maxes.get(group)
+        if state is None or not state.can_argmax(logits):
+            return None
+        out = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
+        return state.argmax(logits, vocab_offset, out)
+
     def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
         """Prepare ``group``'s rank-zero broadcast of int32 words, unless one is
         installed already; its mailboxes come from the group's shared heap.

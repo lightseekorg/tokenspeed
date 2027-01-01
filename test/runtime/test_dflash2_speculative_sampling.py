@@ -952,8 +952,8 @@ def test_only_a_prefill_worker_warms_the_draft_publish(
     seen = []
     publish = model_executor.publish_point_window
 
-    def record_publish(slots, window, future, samples, ready):
-        publish(slots, window, future, samples, ready)
+    def record_publish(slots, window, future, samples, ready, vocab_size):
+        publish(slots, window, future, samples, ready, vocab_size)
         seen.append((window.dtype, tuple(window.shape)))
 
     monkeypatch.setattr(model_executor, "publish_point_window", record_publish)
@@ -1040,8 +1040,9 @@ def test_v41_greedy_keeps_raw_proposals_without_dense_q():
     assert drafter._sampled_workspace is None
 
     window = torch.tensor([[VOCAB, 4, -1, VOCAB]], dtype=torch.int32)
-    drafter._clamp_output_ids(window)
-    assert window.tolist() == [[VOCAB - 1, 4, -1, VOCAB]]
+    states.publish_draft_window(torch.tensor([1]), window, proposed=True)
+    assert states.future_input_map[1].tolist() == [VOCAB - 1, 4, -1, VOCAB]
+    assert states.draft_sample_ids[1].tolist() == [4, -1, VOCAB]
 
 
 def test_dspark_keeps_the_dense_q_and_the_shared_sampler():

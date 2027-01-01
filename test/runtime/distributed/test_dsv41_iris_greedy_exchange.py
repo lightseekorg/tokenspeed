@@ -308,7 +308,8 @@ def _worker(rank, degree, rendezvous):
             assert torch.equal(tokens, argmax_ref[rows]), f"argmax rows={rows}"
             kernels = _kernel_names(lambda: argmax(local_logits))
             assert not any(map(_is_collective_library, kernels)), sorted(kernels)
-            assert any("iris_lamport_word_max" in name for name in kernels), kernels
+            # The group's one-launch vocabulary argmax (on the word MAX's state).
+            assert any("iris_lamport_vocab_argmax" in name for name in kernels), kernels
             iris_us, graph, tokens = _time_us(
                 lambda: argmax(local_logits), coordination, graphs
             )
