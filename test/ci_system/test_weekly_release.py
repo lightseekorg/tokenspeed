@@ -340,25 +340,7 @@ def test_stable_index_preserves_history_and_rejects_replaced_wheels(
         release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
 
 
-def test_weekly_schedule_and_failure_resume_contract():
-    workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/weekly-release.yml").read_text()
-    )
-    events = workflow.get("on", workflow.get(True))
-    assert events["schedule"] == [
-        {"cron": "0 20 * * 0", "timezone": "America/Los_Angeles"}
-    ]
-    assert workflow["concurrency"]["cancel-in-progress"] is False
-    assert workflow["jobs"]["plan"]["if"] == "needs.prepare.outputs.mode == 'normal'"
-    assert (
-        workflow["jobs"]["resume"]["if"] == "needs.prepare.outputs.mode == 'recovery'"
-    )
-    assert workflow["jobs"]["resume"]["with"]["stage"] == "release"
-    for previous, stage in zip(
-        ("plan", "amd", "kernel", "engine", "tokenspeed", "index", "docker"),
-        ("amd", "kernel", "engine", "tokenspeed", "index", "docker", "release"),
-    ):
-        assert workflow["jobs"][stage]["needs"] == previous
+def test_component_release_workflows_share_lock_and_resume_state():
     reusable = yaml.safe_load(
         (ROOT / ".github/workflows/weekly-release-stage.yml").read_text()
     )
@@ -370,7 +352,10 @@ def test_weekly_schedule_and_failure_resume_contract():
             (ROOT / f".github/workflows/release-{component}.yml").read_text()
         )
         assert set(pipeline.get("on") or pipeline.get(True)) == {"workflow_dispatch"}
-        assert pipeline["concurrency"] == workflow["concurrency"]
+        assert pipeline["concurrency"] == {
+            "group": "weekly-release",
+            "cancel-in-progress": False,
+        }
         jobs = {"version": "", "publish": f"{component}-version"}
         if component in ("mla", "futuretensor"):
             jobs["dependency"] = f"{component}-publish"
@@ -601,69 +586,6 @@ def test_cleanup_deletes_only_expected_refs_and_refuses_moved_branches(
     release.cleanup()
     release.cleanup()
     assert len(deleted) == 4 and not refs and release.phase["branches_cleaned"]
-
-
-def workflow_python(job):
-    workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/weekly-release.yml").read_text()
-    )
-    script = workflow["jobs"][job]["steps"][0]["run"]
-    return script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-
-
-def test_biweekly_calendar_and_off_week_result(tmp_path, monkeypatch):
-    import datetime as dt
-
-    class Clock(dt.datetime):
-        current = dt.datetime(2026, 10, 18, 20)
-
-        @classmethod
-        def now(cls, tz):
-            return cls.current.replace(tzinfo=tz)
-
-    monkeypatch.setattr(dt, "datetime", Clock)
-    monkeypatch.setenv("GITHUB_REPOSITORY", "lightseekorg/tokenspeed")
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("RESUME_RUN_ID", "")
-    monkeypatch.setenv("VERSION", "")
-    monkeypatch.setenv("EVENT", "schedule")
-    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
-    script = workflow_python("prepare")
-    exec(compile(script, "release-mode", "exec"), {})
-    assert (tmp_path / "output").read_text().endswith("mode=normal\n")
-    Clock.current = dt.datetime(2026, 10, 25, 20)
-    exec(compile(script, "release-mode", "exec"), {})
-    assert (tmp_path / "output").read_text().endswith("mode=skip\n")
-    # The next release falls after the fall-back transition, still at local 20:00.
-    Clock.current = dt.datetime(2026, 11, 1, 20)
-    exec(compile(script, "release-mode", "exec"), {})
-    assert (tmp_path / "output").read_text().endswith("mode=normal\n")
-    monkeypatch.setenv("EVENT", "workflow_dispatch")
-    monkeypatch.setenv("RESUME_RUN_ID", "123")
-    exec(compile(script, "release-mode", "exec"), {})
-    assert (tmp_path / "output").read_text().endswith("mode=recovery\n")
-    results = {
-        stage: {"result": "skipped"}
-        for stage in (
-            "plan",
-            "amd",
-            "kernel",
-            "tokenspeed",
-            "index",
-            "docker",
-            "release",
-            "resume",
-        )
-    }
-    results["prepare"] = {"result": "success"}
-    monkeypatch.setenv("MODE", "skip")
-    monkeypatch.setenv("RESULTS", json.dumps(results))
-    exec(compile(workflow_python("result"), "release-result", "exec"), {})
-    monkeypatch.setenv("MODE", "recovery")
-    results["resume"]["result"] = "success"
-    monkeypatch.setenv("RESULTS", json.dumps(results))
-    exec(compile(workflow_python("result"), "release-result", "exec"), {})
 
 
 def test_source_tree_check_catches_unreleased_changes(
