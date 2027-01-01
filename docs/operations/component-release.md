@@ -176,9 +176,10 @@ The workflow completes these stages in order:
 1. Bump `tokenspeed-futuretensor/pyproject.toml` through a signed metadata PR.
 2. Run the existing FutureTensor publisher at that exact merged commit on a
    pinned branch. It builds the `futuretensor` distribution and its
-   `tokenspeed-futuretensor` compatibility distribution, publishes both to PyPI
-   and the `futuretensor-v<version>` wheelhouse release, and waits for the
-   source provenance, artifact hashes, and both pip indexes to match.
+   `tokenspeed-futuretensor` compatibility distribution. After validation it
+   publishes both to PyPI only. The pipeline verifies source provenance,
+   compares the PyPI hashes with the build artifacts, and waits for both
+   pip indexes to match.
 3. Raise only the `futuretensor>=<version>` minimum in `python/pyproject.toml`
    through a second signed metadata PR. The TokenSpeed version stays unchanged.
 

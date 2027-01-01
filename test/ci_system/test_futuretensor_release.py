@@ -25,7 +25,6 @@ import io
 import json
 import runpy
 import tarfile
-import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -194,6 +193,8 @@ def test_futuretensor_release_workflows_expose_expected_stages():
     publisher = yaml.safe_load(
         (ROOT / ".github/workflows/release-tokenspeed-futuretensor.yml").read_text()
     )
+    assert publisher["jobs"]["publish-pypi"]["needs"] == "validate"
+    assert "lightseekorg/whl" not in str(publisher)
     publish_steps = publisher["jobs"]["publish-pypi"]["steps"]
     packages_dirs = {
         step["with"]["packages-dir"]
@@ -297,12 +298,6 @@ def test_futuretensor_release_available_checks_both_names(
     controller = release_module.FutureTensorRelease(
         tmp_path / "state.json", "futuretensor-version"
     )
-    monkeypatch.setattr(controller, "release_exists", lambda *args: False)
-
-    def missing(*args, **kwargs):
-        raise urllib.error.HTTPError("url", 404, "not found", {}, None)
-
-    monkeypatch.setattr(release_module, "request", missing)
     monkeypatch.setattr(release_module, "pypi", lambda *args: None)
     controller.available("1.2.4")
     monkeypatch.setattr(
@@ -311,10 +306,6 @@ def test_futuretensor_release_available_checks_both_names(
         lambda package, version: object() if package == "futuretensor" else None,
     )
     with pytest.raises(RuntimeError, match="already published"):
-        controller.available("1.2.4")
-    monkeypatch.setattr(release_module, "pypi", lambda *args: None)
-    monkeypatch.setattr(controller, "release_exists", lambda *args: True)
-    with pytest.raises(RuntimeError, match="wheelhouse release already exists"):
         controller.available("1.2.4")
 
 
@@ -334,6 +325,7 @@ def test_futuretensor_release_publish_verifies_both_names(
     files = distribution_files("tokenspeed-futuretensor", "1.2.4", "a") | (
         distribution_files("futuretensor", "1.2.4", "b")
     )
+    files = {name: hashlib.sha256(name.encode()).hexdigest() for name in files}
     dispatched = []
     published = []
     monkeypatch.setattr(controller, "available", lambda version: None)
@@ -368,24 +360,23 @@ def test_futuretensor_release_publish_verifies_both_names(
     monkeypatch.setattr(controller, "files", lambda: files)
     indexed = []
     monkeypatch.setattr(controller, "wait_index", lambda value: indexed.append(value))
-    release_response = {
-        "draft": False,
-        "prerelease": False,
-        "assets": [
-            {"name": name, "digest": f"sha256:{digest}"}
-            for name, digest in files.items()
-        ],
-    }
-    monkeypatch.setattr(
-        release_module, "request", lambda *args, **kwargs: release_response
-    )
+
+    def download(*args):
+        assert args[:4] == ("gh", "run", "download", "456")
+        dist = Path(args[args.index("--dir") + 1])
+        for filename in files:
+            folder = dist / filename.split("-")[0]
+            folder.mkdir(exist_ok=True)
+            (folder / filename).write_text(filename)
+
+    monkeypatch.setattr(release_module, "command", download)
     controller.publish()
     assert dispatched == [
         (
             "actions/workflows/release-tokenspeed-futuretensor.yml/dispatches",
             {
                 "ref": "bot/futuretensor-release-1.2.4",
-                "inputs": {"tag_name": "futuretensor-v1.2.4", "prerelease": False},
+                "inputs": {},
             },
         )
     ]
@@ -395,6 +386,11 @@ def test_futuretensor_release_publish_verifies_both_names(
     ]
     assert indexed == [files]
     assert controller.state["publication_files"] == files
+    changed = {**files, next(iter(files)): "0" * 64}
+    monkeypatch.setattr(controller, "files", lambda: changed)
+    with pytest.raises(RuntimeError, match="publication changed"):
+        controller.publish()
+    assert len(dispatched) == 1
 
 
 def test_futuretensor_release_wait_index_checks_both_projects(

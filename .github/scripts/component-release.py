@@ -27,6 +27,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -292,6 +293,7 @@ class ComponentRelease:
     stages: tuple[str, ...]
     pr_files: dict[str, list[str]]
     pr_body: str
+    repositories: tuple[str, ...] = (REPO,)
 
     def __init__(self, state_path, stage):
         self.path = state_path
@@ -337,7 +339,7 @@ class ComponentRelease:
         command("gh", "auth", "status")
         if command("gh", "api", "user", "--jq", ".login") != "lightseek-bot":
             raise RuntimeError("LIGHTSEEK_BOT_TOKEN must authenticate lightseek-bot")
-        for repo in (REPO, WHL):
+        for repo in self.repositories:
             if (
                 command(
                     "gh",
@@ -886,6 +888,7 @@ class ComponentRelease:
 
 class SchedulerRelease(ComponentRelease):
     package = "tokenspeed-scheduler"
+    repositories = (REPO, WHL)
     stages = SCHEDULER_STAGES
     pr_files = {"scheduler-version": [PROJECTS["tokenspeed-scheduler"]]}
     # TokenSpeed uses the scheduler tokenspeed-engine builds in, so the
@@ -1039,27 +1042,11 @@ class FutureTensorRelease(ComponentRelease):
         return str(max(Version(latest_version(name)) for name in self.distributions))
 
     def available(self, version):
-        tag = f"futuretensor-v{version}"
         for name in self.distributions:
             if pypi(name, version) is not None:
                 raise RuntimeError(
                     f"Reserved FutureTensor version already published for {name}; inspect manually"
                 )
-        if self.release_exists(WHL, tag):
-            raise RuntimeError(
-                "Reserved FutureTensor wheelhouse release already exists; inspect manually"
-            )
-        try:
-            request(
-                f"https://api.github.com/repos/{WHL}/git/ref/tags/{tag}", github=True
-            )
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
-        else:
-            raise RuntimeError(
-                "Reserved FutureTensor tag already exists; inspect manually"
-            )
 
     def _distribution_files(self, name, version):
         release = pypi(name, version)
@@ -1130,31 +1117,40 @@ class FutureTensorRelease(ComponentRelease):
         ref = self.immutable_ref("futuretensor-version", sha)
         if not self.state["runs"].get(workflow, {}).get("dispatch_started"):
             self.available(version)
-        self.child(
-            workflow,
-            sha,
-            ref,
-            {"tag_name": f"futuretensor-v{version}", "prerelease": False},
-        )
+        run_id = self.child(workflow, sha, ref, {})
         for name in self.distributions:
             self.published(name, workflow, sha)
         files = self.files()
-        release = request(
-            f"https://api.github.com/repos/{WHL}/releases/tags/futuretensor-v{version}",
-            github=True,
-        )
-        if (
-            release["draft"]
-            or release["prerelease"]
-            or {a["name"]: a["digest"] for a in release["assets"]}
-            != {name: f"sha256:{digest}" for name, digest in files.items()}
-        ):
+        if "publication_files" not in self.state:
+            with tempfile.TemporaryDirectory() as dist:
+                command(
+                    "gh",
+                    "run",
+                    "download",
+                    str(run_id),
+                    "--repo",
+                    REPO,
+                    "--pattern",
+                    "*futuretensor-*",
+                    "--dir",
+                    dist,
+                )
+                artifacts = {
+                    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in Path(dist).glob("*/*")
+                    if path.is_file()
+                }
+            if artifacts != files:
+                raise RuntimeError(
+                    "FutureTensor build artifacts differ from PyPI files"
+                )
+            self.state["publication_files"] = files
+            self.save()
+        elif files != self.state["publication_files"]:
             raise RuntimeError(
-                "FutureTensor wheelhouse files differ from the verified PyPI publication"
+                "FutureTensor publication changed after artifact verification"
             )
         self.wait_index(files)
-        self.state["publication_files"] = files
-        self.save()
 
 
 class MLARelease(ComponentRelease):
