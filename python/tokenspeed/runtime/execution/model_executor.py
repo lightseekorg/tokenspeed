@@ -1194,6 +1194,7 @@ class ModelExecutor:
             self.execution_stream
         )
         self.input_buffers.reset_row_slots()
+        self.input_buffers.mark_tails_dirty()
 
     def release_graphs(self) -> None:
         """Drop the captured graphs and unfreeze the workspace they pinned.
@@ -1830,7 +1831,10 @@ class ModelExecutor:
         ):
             # Before warmup_kernels, whose padding scrub clears the staged row.
             ib.warmup_packed_prefill(self.runtime_states)
-        ib.warmup_kernels(self.runtime_states.valid_cache_lengths)
+        ib.warmup_kernels(
+            self.runtime_states.valid_cache_lengths,
+            future_input_map=self.runtime_states.future_input_map,
+        )
         expand_block_table_rows(
             torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
             torch.zeros((1,), dtype=torch.int32, device=device),
@@ -3653,6 +3657,7 @@ class ModelExecutor:
                     forward_op,
                     self.runtime_states,
                     total_tokens,
+                    ngram_inputs=ngram_inputs,
                 )
             fresh_execution_slots = self.input_buffers.fresh_execution_slots()
             if fresh_execution_slots.numel():
