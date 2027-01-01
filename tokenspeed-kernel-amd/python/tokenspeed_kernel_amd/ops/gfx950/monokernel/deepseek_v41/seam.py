@@ -71,7 +71,6 @@ attention starts from its input:
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._extern import arithmetic_fence
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
@@ -491,11 +490,10 @@ def publish(
     wl: gl.constexpr = _words_layout(gl.num_warps())
     wr = gl.arange(0, RP, gl.SliceLayout(1, wl))
     wc = gl.arange(0, 16, gl.SliceLayout(0, wl))
-    # y = bf16(sum_s pre[s] res'[s]) (mhc_apply_pre's accumulation).
-    acc = gl.zeros([RP, COLUMNS], gl.float32, cl)
-    for s in gl.static_range(HC):
-        # mhc_apply_pre rounds each product before it adds it.
-        acc += arithmetic_fence(pre[s] * outs[s])
+    # y = bf16(sum_s pre[s] res'[s]) (normalized mhc_apply_pre's FMA order).
+    acc = pre[0] * outs[0]
+    for s in gl.static_range(1, HC):
+        acc = gl.fma(pre[s], outs[s], acc)
     y = acc.to(gl.bfloat16).to(gl.float32)
     # Partial sums: y^2, the 24 mixes and res'^2, one [RP, 32] tile
     # (partial k of row r), put at once.
