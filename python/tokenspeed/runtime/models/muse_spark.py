@@ -88,6 +88,7 @@ from tokenspeed_kernel.ops.tuning import is_warming_up, kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.muse_spark_config import (
     MUSE_OWNED_ROWS_MAX_TOKENS,
@@ -4951,27 +4952,46 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 1,
             )
 
-    def begin_weight_update(self) -> None:
+    @override
+    def weight_update_rejection(self, *, distributed: bool) -> str | None:
+        """Refuse an update that some copy of the weights could not follow.
+
+        Admission asks before it flushes a cache or starts the update.
+        """
+        del distributed
+        name = f"{type(self).__name__}: live weight updates are not supported"
         # The column-split down copy is laid out for its kernel once and keeps
-        # no checkpoint layout, so it cannot take new weights. Refuse before the
-        # first tensor is written instead of failing partway through the update.
+        # no checkpoint layout, so it cannot take new weights.
         if any(layer.mlp.down_columns is not None for layer in self.model.layers):
-            raise RuntimeError(
-                f"{type(self).__name__}: live weight updates are not supported "
-                "while the expert down projections keep a column-split copy "
-                "(MXFP4 experts at MoE TP8, EP1 on gfx950)"
+            return (
+                f"{name} while the expert down projections keep a column-split "
+                "copy (MXFP4 experts at MoE TP8, EP1 on gfx950)"
             )
         if any(
             layer.self_attn.owned_output_proj is not None for layer in self.model.layers
         ):
-            raise RuntimeError(
-                f"{type(self).__name__}: live weight updates are not supported "
-                "with --owned-attention-output all-to-all's gathered output "
-                "projections"
+            return (
+                f"{name} with --owned-attention-output all-to-all's gathered "
+                "output projections"
+            )
+        if self.model.config.decode_monokernel:
+            # Captured graphs hold the addresses of the launches' packed
+            # copies, the draft's tiled LM head among them.
+            return (
+                f"{name} with --decode-monokernel, whose launches read weights "
+                "packed once after loading"
             )
         if global_server_args_dict["dense_fp8_small_m"] != "none":
             # Its FP8 weight copies are made once, after loading.
-            raise RuntimeError("live weight updates do not support --dense-fp8-small-m")
+            return f"{name} with --dense-fp8-small-m"
+        return None
+
+    def begin_weight_update(self) -> None:
+        # Direct callers skip admission: refuse before the first tensor is
+        # written instead of failing partway through the update.
+        reason = self.weight_update_rejection(distributed=False)
+        if reason is not None:
+            raise RuntimeError(reason)
         super().begin_weight_update()
         # The ranks agreed on the old weight aliases. Return to one pull
         # until communication preparation checks the replacement banks.

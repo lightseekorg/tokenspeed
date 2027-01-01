@@ -62,6 +62,13 @@ except ImportError:
     _muse_spark_draft_head = None
     _muse_spark_draft_layer = None
 
+try:
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import (
+        target_head as _muse_spark_target_head,
+    )
+except ImportError:
+    _muse_spark_target_head = None
+
 
 if _muse_spark_layer is not None:
     _MUSE_GFX950 = CapabilityRequirement(
@@ -417,6 +424,79 @@ if _muse_spark_draft_layer is not None:
         **operands: Any,
     ) -> None:
         _muse_spark_draft_context.launch_gluon_muse_spark_draft_context_gfx950(
+            weights,
+            scratch=scratch,
+            step=step,
+            peer_bases=peer_bases,
+            trace_buf=None,
+            compile_only=compile_only,
+            **operands,
+        )
+
+
+if _muse_spark_target_head is not None:
+    _TARGET_HEAD_GFX950 = CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 5),
+        max_arch_version=ArchVersion(9, 5),
+        vendors=frozenset({"amd"}),
+    )
+    _TARGET_HEAD_TRAITS = {"rows": frozenset(_muse_spark_target_head.SUPPORTED_ROWS)}
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_target_head_prepare",
+        name="gluon_muse_spark_target_head_prepare_gfx950",
+        solution="gluon",
+        capability=_TARGET_HEAD_GFX950,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_TARGET_HEAD_TRAITS,
+    )
+    def gluon_muse_spark_target_head_prepare_gfx950(
+        *, draft_weights: Any, max_rows: int, scale: float, softcap: float
+    ) -> tuple[Any, int, None]:
+        weights = _muse_spark_target_head.share_draft_head(
+            draft_weights, scale=scale, softcap=softcap
+        )
+        return (
+            weights,
+            _muse_spark_target_head.target_head_plan(max_rows).scratch_pairs,
+            None,
+        )
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_target_head_scratch",
+        name="gluon_muse_spark_target_head_scratch_gfx950",
+        solution="gluon",
+        capability=_TARGET_HEAD_GFX950,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_TARGET_HEAD_TRAITS,
+    )
+    def gluon_muse_spark_target_head_scratch_gfx950(*, max_rows: int) -> int:
+        return _muse_spark_target_head.target_head_plan(max_rows).scratch_pairs
+
+    @register_kernel(
+        "monokernel",
+        "muse_spark_target_head_decode",
+        name="gluon_muse_spark_target_head_gfx950",
+        solution="gluon",
+        capability=_TARGET_HEAD_GFX950,
+        signatures=format_signatures("h", "dense", {torch.bfloat16}),
+        priority=Priority.SPECIALIZED,
+        traits=_TARGET_HEAD_TRAITS,
+    )
+    def gluon_muse_spark_target_head_gfx950(
+        *,
+        weights: Any,
+        scratch: torch.Tensor,
+        step: torch.Tensor,
+        peer_bases: torch.Tensor,
+        compile_only: bool,
+        **operands: torch.Tensor,
+    ) -> None:
+        _muse_spark_target_head.launch_gluon_muse_spark_target_head_gfx950(
             weights,
             scratch=scratch,
             step=step,

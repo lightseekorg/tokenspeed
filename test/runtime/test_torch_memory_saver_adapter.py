@@ -3416,6 +3416,8 @@ def _check_sampled_drafting_on_cuda(layout: str):
     if sparse or point:
         drafter.selector_top_k = top_k
         drafter.device, drafter.draft_vocab_size = torch.device("cuda"), vocab
+        # No decode monokernels: the bind keeps the regular target projection.
+        drafter.model = SimpleNamespace(monokernel_state=None)
     executor.drafter = drafter
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
