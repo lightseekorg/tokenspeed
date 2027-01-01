@@ -103,17 +103,30 @@ def _recorded(monkeypatch):
 # Past or at the threshold, full or holed pages, rows ending mid block, causal or shuffled, 32 or 64 heads.
 @pytest.mark.parametrize(
     "extra, table_row, heads, shuffled",
-    [(153, 1, 32, False), (752, 0, 32, False), (0, 0, 32, False), (153, 0, 32, True), (77, 1, 64, False)],
+    [
+        (153, 1, 32, False),
+        (752, 0, 32, False),
+        (0, 0, 32, False),
+        (153, 0, 32, True),
+        (77, 1, 64, False),
+    ],
 )
 @pytest.mark.parametrize("windows", [(0, 0), (4, 8)])
 def test_ragged_rows_select_the_paged_leaf_candidates_bit_for_bit(
     monkeypatch, extra, table_row, heads, shuffled, windows
 ):
     rows = deep_gemm._ragged_rows(heads) + extra
-    q, weights, cache, table, requests, causal = _inputs((rows,), seed=rows, heads=heads)
+    q, weights, cache, table, requests, causal = _inputs(
+        (rows,), seed=rows, heads=heads
+    )
     if shuffled:
         order = torch.randperm(rows, device="cuda")
-        q, weights, requests, causal = q[order], weights[order], requests[order], causal[order]
+        q, weights, requests, causal = (
+            q[order],
+            weights[order],
+            requests[order],
+            causal[order],
+        )
     # The leaf's one request: row 0 or row 1 of the two-request table.
     inputs = (q, weights, cache, table[table_row : table_row + 1], requests, causal)
     windows = dict(initial_tokens=windows[0], local_tokens=windows[1])
@@ -151,7 +164,9 @@ def test_short_or_several_requests_keep_the_paged_leaf(monkeypatch):
     windows = dict(initial_tokens=0, local_tokens=0)
     threshold = deep_gemm._ragged_rows(32)
     q, weights, cache, table, requests, causal = _inputs((threshold - 1,), seed=3)
-    logical, _ = _candidates((q, weights, cache, table[:1], requests, causal), **windows)
+    logical, _ = _candidates(
+        (q, weights, cache, table[:1], requests, causal), **windows
+    )
     assert (logical >= 0).any()
     # A 4-row query block spans keys from its rows' smallest start, so calls of two requests stay paged.
     for rows_per_request in ((1100, 1000), (1101, 999), (1500, 1)):

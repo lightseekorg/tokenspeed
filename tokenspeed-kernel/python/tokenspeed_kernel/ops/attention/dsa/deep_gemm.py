@@ -67,6 +67,7 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import _mxfp4_cache_view
 from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -74,7 +75,6 @@ from tokenspeed_kernel.platform import (
     pdl_enabled,
     prepare_cuda_toolkit_env,
 )
-from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -1188,7 +1188,11 @@ if _HAS_DEEP_GEMM:
         """
         if pages is None:
             page_table, positions, lengths = index_candidates.compact_index_pages(
-                local_page_table, query_requests, causal_lens, page_size, query_group_size=1
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size,
+                query_group_size=1,
             )
         else:
             page_table, positions, lengths = pages.pages, pages.positions, pages.lengths
