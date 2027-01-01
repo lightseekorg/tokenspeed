@@ -86,6 +86,12 @@ def _candidates(inputs, *, logits_dtype=torch.float32, **kwargs):
     return logical.gather(1, order), values.gather(1, order)
 
 
+def _paged(inputs):
+    """The same call with an unused second table row: compaction is identical, and two rows keep it paged."""
+    q, weights, cache, table, requests, causal = inputs
+    return (q, weights, cache, torch.cat([table, torch.full_like(table, -1)]), requests, causal)
+
+
 def _recorded(monkeypatch):
     taken = []
     ragged = deep_gemm._deep_gemm_dsa_index_candidates_ragged
@@ -120,7 +126,8 @@ def test_ragged_rows_select_the_paged_leaf_candidates_bit_for_bit(
         (rows,), seed=rows, heads=heads
     )
     if shuffled:
-        order = torch.randperm(rows, device="cuda")
+        generator = torch.Generator(device="cuda").manual_seed(rows)
+        order = torch.randperm(rows, device="cuda", generator=generator)
         q, weights, requests, causal = (
             q[order],
             weights[order],
@@ -134,9 +141,7 @@ def test_ragged_rows_select_the_paged_leaf_candidates_bit_for_bit(
     logical, values = _candidates(inputs, **windows)
     assert taken == [rows]
     assert (logical >= 0).all(dim=1).any()
-    # The same call with the threshold out of reach takes the paged leaf.
-    monkeypatch.setattr(deep_gemm, "_ragged_rows", lambda heads: 1 << 30)
-    paged_logical, paged_values = _candidates(inputs, **windows)
+    paged_logical, paged_values = _candidates(_paged(inputs), **windows)
     assert taken == [rows]
     assert torch.equal(logical, paged_logical)
     assert torch.equal(values.view(torch.int32), paged_values.view(torch.int32))
@@ -151,8 +156,7 @@ def test_bf16_ragged_logits_select_the_paged_leaf_scores(monkeypatch):
     taken = _recorded(monkeypatch)
     _, values = _candidates(inputs, logits_dtype=torch.bfloat16, **windows)
     assert taken == [rows]
-    monkeypatch.setattr(deep_gemm, "_ragged_rows", lambda heads: 1 << 30)
-    _, paged_values = _candidates(inputs, logits_dtype=torch.bfloat16, **windows)
+    _, paged_values = _candidates(_paged(inputs), logits_dtype=torch.bfloat16, **windows)
     assert torch.equal(
         values.float().sort(dim=1).values.view(torch.int32),
         paged_values.float().sort(dim=1).values.view(torch.int32),
@@ -173,3 +177,67 @@ def test_short_or_several_requests_keep_the_paged_leaf(monkeypatch):
         logical, _ = _candidates(_inputs(rows_per_request, seed=4), **windows)
         assert (logical >= 0).any()
     assert not taken
+
+
+def test_planned_pages_tiles_and_short_rows_select_the_paged_leaf_candidates(monkeypatch):
+    # Pages planned once at a narrower width than the table, scored in two tiles; rows from empty to long.
+    from tokenspeed_kernel.ops.attention.dsa import plan_dsa_index_candidates
+
+    threshold = deep_gemm._ragged_rows(32)
+    rows = 2 * threshold + 60
+    q, weights, cache, table, requests, _ = _inputs((rows,), seed=17)
+    table = table[:1].clone()
+    # The first pages are absent, so the first rows see no keys, then fewer than topk.
+    table[0, :3] = -1
+    causal = torch.arange(rows, dtype=torch.int32, device="cuda") + 100
+    # 24 columns hold 1536 tokens: the longest rows overflow them.
+    pages = plan_dsa_index_candidates(
+        q, weights, cache, table, requests, causal, query_group_size=None,
+        logits_dtype=torch.float32, page_size=PAGE_SIZE, solution="deep_gemm", columns=24,
+    )  # fmt: skip
+    assert pages is not None
+    taken = _recorded(monkeypatch)
+    half = rows // 2
+    windows = dict(initial_tokens=4, local_tokens=8)
+    empty = []
+    for start, end in ((0, half), (half, rows)):
+        inputs = (q[start:end], weights[start:end], cache, table, requests[start:end], causal[start:end])
+        tile = pages.rows(start, end)
+        scores = torch.empty((end - start, 512), device="cuda")
+        logical, values = _candidates(inputs, pages=tile, scores_out=scores, logits_dtype=torch.bfloat16, **windows)
+        paged_logical, paged_values = _candidates(_paged(inputs), pages=tile, logits_dtype=torch.bfloat16, **windows)
+        empty.append(bool((logical < 0).all(dim=1).any()))
+        # BF16 scores: the same values, tied positions free.
+        assert torch.equal(
+            values.sort(dim=1).values.view(torch.int32),
+            paged_values.float().sort(dim=1).values.view(torch.int32),
+        )
+    assert taken == [half, rows - half] and empty == [True, False]
+
+
+def test_verify_groups_keep_the_paged_leaf(monkeypatch):
+    taken = _recorded(monkeypatch)
+    rows = deep_gemm._ragged_rows(32) + 2
+    q, weights, cache, table, requests, causal = _inputs((rows,), seed=19)
+    inputs = (q, weights, cache, table[:1], requests, causal)
+    logical, _ = _candidates(inputs, query_group_size=2, initial_tokens=0, local_tokens=0)
+    assert not taken and (logical >= 0).any()
+
+
+def test_warm_up_compiles_the_ragged_leaf_serving_takes(monkeypatch):
+    from tokenspeed_kernel.ops.attention.dsa._triton import topk as dsa_topk
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from utils import assert_no_triton_compile
+
+    taken = _recorded(monkeypatch)
+    windows = dict(initial_tokens=0, local_tokens=0)
+    q, weights, cache, table, requests, causal = _inputs((1,), seed=23)
+    with kernel_warmup(enabled=True):
+        _candidates((q, weights, cache, table[:1], requests, causal), **windows)
+    # The short warm-up call scored the ragged leaf too, then answered paged.
+    assert taken == [1]
+    rows = deep_gemm._ragged_rows(32) + 40
+    q, weights, cache, table, requests, causal = _inputs((rows,), seed=29)
+    with assert_no_triton_compile(dsa_topk._gather_index_k_workspace_kernel):
+        _candidates((q, weights, cache, table[1:], requests, causal), **windows)
+    assert taken == [1, rows]

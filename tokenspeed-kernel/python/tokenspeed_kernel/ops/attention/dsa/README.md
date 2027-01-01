@@ -289,18 +289,8 @@ index queries with any row stride (a projection's column view) and declares
 into a caller's `scores_out` rows, -inf for invalid candidates, and the
 positions into their own contiguous matrix. Its local top-k uses a
 length-aware selector with the original compact lengths, so selection
-excludes the unused logits tail. DeepGEMM's paged kernel uses a minimum
-scoring length of one on both Hopper and Blackwell to handle empty shards on
-Hopper. On sm100, a call of one request with at least one query block per
-CTA (`128 / heads` rows times `get_num_sms()`, 848 rows at 32 heads on 212
-SMs) gathers that request's owned Index-K rows once, in its compact pages'
-column order, into a transient workspace and scores every row over it with
-the ragged `fp8_fp4_mqa_logits`, whose logits equal the paged kernel's bit for
-bit; fewer rows would leave SMs idle in the ragged kernel. Calls of several
-requests stay paged: the ragged kernel spans each query block's keys from its
-rows' smallest start, so rows of two requests in one block would score over
-the wrong keys. Warm-up runs the ragged leaf once so serving compiles nothing.
-Layers
+excludes the unused logits tail. DeepGEMM uses a minimum scoring length of
+one on both Hopper and Blackwell to handle empty shards on Hopper. Layers
 sharing the same compact pages reuse these lengths after the first access.
 Top-k selection still sees the original zero lengths. Selectors are tried
 in this order:
@@ -325,6 +315,23 @@ in this order:
 - Unsupported layouts or top-k sizes, tables narrower than `topk`, and
   installations without these selectors retain the `torch.topk`
   selection.
+
+On sm100, a call of one request with at least one query block per CTA
+(`128 / heads` rows times `get_num_sms()`, 848 rows at 32 heads on 212 SMs)
+gathers that request's owned Index-K rows once, in its compact pages' column
+order, into a transient workspace and scores every row over it with the
+ragged `fp8_fp4_mqa_logits`. Its logits equal the paged kernel's bit for bit,
+so the candidates match too, except which positions are picked among scores
+tied at the k-th place, which GVR (run non-deterministically) already picks
+freely; FP32 logits rarely tie. With fewer rows the unscheduled ragged kernel
+leaves SMs idle. Measured on 212 SMs (one request, scoring plus selection,
+ragged against paged): 1.04x at 848 rows, 1.11x at 2000, 1.37x at 6000 and
+1.50x at 8000 over 23.3k keys at 32 heads. Calls of several requests stay
+paged: the ragged kernel spans each query block's keys from its rows'
+smallest start, so rows of two requests in one block would score over the
+wrong keys. sm90's ragged and paged kernels are separate implementations
+whose logits are not known to be equal, so sm90 stays paged. Warm-up runs the
+ragged leaf once, so serving compiles nothing.
 
 Scoring and logits capacity follow the compact page table's width. Decode
 keeps the global column count on purpose: page ownership is balanced on a

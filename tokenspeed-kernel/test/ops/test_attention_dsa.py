@@ -1189,22 +1189,17 @@ def test_deep_gemm_index_candidates_graph_and_empty_rows(device, heads):
 
 @pytest.mark.parametrize("tokens", [256, 8192])
 @pytest.mark.parametrize("paged", [False, True])
-def test_deep_gemm_index_candidates_empty_shard_large_batch(
-    device, tokens, paged, monkeypatch
-):
-    from tokenspeed_kernel.ops.attention.dsa import deep_gemm, dsa_index_candidates
+def test_deep_gemm_index_candidates_empty_shard_large_batch(device, tokens, paged):
+    from tokenspeed_kernel.ops.attention.dsa import dsa_index_candidates
     from tokenspeed_kernel.platform import current_platform
-
-    # Many rows of one request take the ragged leaf on sm100; pin the paged one too.
-    if paged and deep_gemm._HAS_DEEP_GEMM:
-        monkeypatch.setattr(deep_gemm, "_ragged_rows", lambda heads: 1 << 30)
 
     if not current_platform().is_hopper_plus:
         pytest.skip("DeepGEMM requires Hopper or newer")
     q = torch.zeros(tokens, 16, 128, device=device, dtype=torch.bfloat16)
     weights = torch.ones(tokens, 16, device=device)
     cache = torch.zeros(64, 132, device=device, dtype=torch.uint8)
-    table = torch.full((1, 1), -1, device=device, dtype=torch.int32)
+    # Many rows of one request take sm100's ragged leaf; an unused second table row keeps the paged one.
+    table = torch.full((2 if paged else 1, 1), -1, device=device, dtype=torch.int32)
     requests = torch.zeros(tokens, device=device, dtype=torch.int32)
     lengths = torch.ones_like(requests)
     offsets, scores = dsa_index_candidates(

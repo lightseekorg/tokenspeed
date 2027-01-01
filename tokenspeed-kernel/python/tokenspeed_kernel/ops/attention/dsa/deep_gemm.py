@@ -1158,7 +1158,9 @@ if _HAS_DEEP_GEMM:
         rows' whole key span, a block at a time per CTA on its grid of
         ``get_num_sms()`` CTAs. With fewer rows than one block per CTA some
         SMs idle, while the paged kernel spreads every row's keys over all of
-        them.
+        them; the measured crossover is in the README. sm90's ragged and paged
+        kernels are separate implementations whose logits are not known to be
+        equal, so the leaf keeps sm90 paged.
         """
         return 128 // heads * deep_gemm.get_num_sms()
 
@@ -1196,7 +1198,7 @@ if _HAS_DEEP_GEMM:
             )
         else:
             page_table, positions, lengths = pages.pages, pages.positions, pages.lengths
-        # Each row lists a prefix of the request's pages (compact_index_pages), so their column-wise maximum lists them all.
+        # Every row lists a prefix of one page sequence (compact_index_pages); the column-wise maximum is the longest.
         slots = page_table.amax(dim=0).long().unsqueeze(-1) * page_size + torch.arange(
             page_size, device=q_fp8.device
         )
@@ -1259,16 +1261,21 @@ if _HAS_DEEP_GEMM:
             softmax_scale,
             weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
         )
-        # sm100's UE8M0 scale words; one request, as a query block spans keys from its rows' smallest start.
+        # A query block spans keys from its rows' smallest start, so only one request's rows share a workspace.
         one_request = (
             _MX_SCORING
             and query_group_size == 1
             and schedule is None
             and local_page_table.shape[0] == 1
         )
-        if one_request and (
-            q.shape[0] >= _ragged_rows(q_fp8.shape[1]) or is_warming_up()
-        ):
+        # Supplied pages come from the same table (plan_dsa_index_candidates), so they hold one request too.
+        ragged = one_request and q.shape[0] >= _ragged_rows(q_fp8.shape[1])
+        warming = (
+            one_request
+            and is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if ragged or warming:
             candidates = _deep_gemm_dsa_index_candidates_ragged(
                 q_fp8,
                 weights,
@@ -1284,7 +1291,7 @@ if _HAS_DEEP_GEMM:
                 scores_out=scores_out,
             )
             # The startup prefill is short: it only compiles the ragged kernels for the long ones.
-            if q.shape[0] >= _ragged_rows(q_fp8.shape[1]):
+            if ragged:
                 return candidates
         q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[2])
         return _deep_gemm_dsa_index_candidates_impl(
