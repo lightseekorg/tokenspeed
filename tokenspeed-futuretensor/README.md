@@ -44,7 +44,7 @@ with safe_open("model.safetensors", device=0) as weights:
 
 For a sharded checkpoint, pass a list of file paths. To share reads, pass an
 initialized `torch.distributed` process group as `process_group` on every rank.
-Use the same files on all ranks and set `device` to each rank's local GPU.
+Use the same files on all ranks and set `device` to each rank's local device.
 Each rank can pass a different list of glob patterns in `tensor_filter`.
 The iterator yields tensors as they become ready, so their order can vary.
 
@@ -55,46 +55,12 @@ selected library when both are loaded.
 
 ### Ascend NPU
 
-On Ascend 910B/A2 hardware, import `torch_npu` and pass an NPU device:
-`torch.device("npu")` or `"npu:N"`.
+In the Python example above, add `import torch_npu` and set
+`device="npu:0"` for the first NPU.
 
-```python
-import torch
-import torch_npu
-from futuretensor import safe_open
-
-with safe_open("model.safetensors", device="npu:0") as weights:
-    for name, tensor in weights.tensors():
-        print(name, tensor.shape, tensor.dtype)
-```
-
-Pass an initialized HCCL process group on every rank. HCCL exchanges
-metadata using all-reduce. When each tensor has at most one target rank,
-each rank reads its own data into a local buffer and skips ACLSHMEM.
-
-For multi-rank NPU loads from disk with `MMAP`, the default allows two
-reader threads per CPU left after reserving four for polling, with at
-least one and at most 32 readers per rank. This overlaps page faults
-while reading from storage. An explicit `io_depth` overrides the default.
-
-For shared reads, install `cann-shmem` (tested with 1.9.1) alongside
-`torch_npu`. The first shared load initializes ACLSHMEM on each rank's
-selected device. The ranks allocate signal words and one symmetric transfer
-buffer together before opening the native loaders. They reuse both for the
-life of the process, regardless of `keep_transfer_window`. Later shared
-loads must use the same local device, rank mapping and ACLSHMEM domain.
-
-The heap holds the negotiated device buffer plus signal words and a margin,
-rounded up to 2 MiB. Later shared loads size their device buffer within the
-existing symmetric buffer instead of charging free device memory again: a
-default size is capped to that buffer, and a load fails when an explicit
-`device_buffer_size`, or twice its largest tensor, exceeds it. To allow
-larger transfers later, set `FUTURETENSOR_SHMEM_HEAP_BYTES` to the same
-larger value on every rank before the first shared load; a smaller value has
-no effect. Overlapping transfer loads fail explicitly. After a failed or
-aborted NPU transfer, restart the process before sharing reads again because
-remote writes may still be in flight. A load with only local reads leaves
-the transfer state untouched.
+For multi-rank loads, pass an initialized HCCL group as `process_group`.
+Install `cann-shmem` only if ranks share reads. After a failed or aborted
+transfer, restart the processes before sharing reads again.
 
 ## Weight loading benchmark
 
@@ -116,8 +82,8 @@ for the test setup and when preloading pays off across restarts.
 | Python | 3.11 or later. |
 | Linux | Linux only. Kernel 5.6 or later for `URING` (io_uring read); Linux 6.5 or later for page-cache detection (`cachestat`). `MMAP` works on older kernels. |
 | NCCL / RCCL | NCCL 2.29 or later, or RCCL 2.29 or later, with host RMA and symmetric windows for multi-rank loading on GPUs. Single-rank loads and CPU-only preload do not require NCCL or RCCL. |
-| Ascend NPU | CANN with a matching `torch_npu`. Multi-rank loading uses HCCL. Shared reads also need `cann-shmem` (`libshmem.so`) for host RMA. |
-| Hardware | NVIDIA GPUs with CUDA, AMD GPUs with ROCm/HIP, and Ascend NPUs on Ascend 910B/A2. Mooncake RDMA needs RDMA-capable NICs; active InfiniBand ports are selected automatically. |
+| Ascend NPU | CANN and a compatible `torch_npu`. |
+| Hardware | NVIDIA GPUs with CUDA, AMD GPUs with ROCm/HIP, and Ascend 910B/A2 NPUs. Mooncake RDMA needs RDMA-capable NICs; active InfiniBand ports are selected automatically. |
 | Backends | `URING` reads local SSD/NVMe and NFS files with direct I/O via io_uring. `MMAP` reads memory files (tmpfs/ramfs) and page-cached files, and is the fallback when io_uring is unavailable. `MOONCAKE` reads preloaded weights from Mooncake Store over RDMA, with TCP also supported. |
 
 ## Design acknowledgements
