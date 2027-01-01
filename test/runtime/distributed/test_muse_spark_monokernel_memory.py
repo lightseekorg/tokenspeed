@@ -24,9 +24,9 @@ Four layers on eight gfx950 ranks: the front launch of a full first layer, the
 launches of a sliding and a full layer, and the front launch of a sliding last
 layer. A step runs them eagerly on random weights, with the hand-overs of
 serving: the boundary's entry buffers, the owned residual columns, the
-projection and a draft's tap. After each of repeated ``weights`` release
-cycles, ordinary Torch allocator segments hold only what the communication
-preparation allocated; after resume, a step gives its first outputs bit for
+projection and a draft's tap. A ``weights`` release right after a step of each
+shape leaves only the communication preparation's memory in ordinary Torch
+allocator segments; after resume, every step gives its first outputs bit for
 bit."""
 
 import dataclasses
@@ -210,7 +210,7 @@ def _pack(layers: list[_Layer], rank: int, device: torch.device, shared: dict) -
             assert layer.fused is not None
 
 
-def _check_release(rank: int, device: torch.device, release_cycles: int) -> None:
+def _check_release(rank: int, device: torch.device) -> None:
     from tokenspeed_kernel.benchmark.muse_spark_monokernel import (
         layer_rank_weights,
         layer_shared,
@@ -265,10 +265,14 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
             )
 
     # As at startup: reserve the launches' mailbox, then the communication
-    # preparation makes the heap and the launches' state.
+    # preparation makes the heap. The launches' own buffers, made after it,
+    # must not stay in ordinary segments.
     reserve_monokernel_heap(model)
     initialize_comm_backend()
     assert prepare_all_reduce_runtime((RANKS,), torch.bfloat16, backend=None)
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    communication_bytes = _ordinary_bytes(device)
     prepare_monokernel_state(
         model,
         pg_manager.get_device_process_group(RANKS),
@@ -276,9 +280,6 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         rank,
     )
     state = model.monokernel_state
-    torch.cuda.synchronize(device)
-    torch.cuda.empty_cache()
-    communication_bytes = _ordinary_bytes(device)
 
     def step(requests: int, chain: int) -> list[torch.Tensor]:
         """An eager decode step; its outputs and cache rows on the CPU."""
@@ -336,21 +337,23 @@ def _check_release(rank: int, device: torch.device, release_cycles: int) -> None
         t.isfinite().all() for outputs in expected.values() for t in outputs
     ), "a launch gave a value that is not finite"
 
-    for cycle in range(release_cycles):
+    for last in SHAPES:
+        # The release must drop what this step leaves: no later step clears it.
+        step(*last)
         torch.cuda.synchronize(device)
         dist.barrier()
         saver.pause(tag="weights")
         torch.cuda.empty_cache()
         released = _ordinary_bytes(device)
-        assert released == communication_bytes, (cycle, released, communication_bytes)
+        assert released == communication_bytes, (last, released, communication_bytes)
         saver.resume(tag="weights")
         for shape in SHAPES:
             for got, want in zip(step(*shape), expected[shape], strict=True):
-                assert torch.equal(got, want), (cycle, shape)
+                assert torch.equal(got, want), (last, shape)
     torch.cuda.synchronize(device)
 
 
-def _worker(rank: int, rendezvous: str, release_cycles: int) -> None:
+def _worker(rank: int, rendezvous: str) -> None:
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager as pg_manager,
     )
@@ -371,7 +374,7 @@ def _worker(rank: int, rendezvous: str, release_cycles: int) -> None:
     pg_manager.init_process_group(RANKS)
     global_server_args_dict["mapping"] = mapping
     try:
-        _check_release(rank, device, release_cycles)
+        _check_release(rank, device)
     finally:
         dist.destroy_process_group()
 
@@ -388,7 +391,7 @@ def test_eager_decode_keeps_no_ordinary_memory_across_release(tmp_path):
     with memory_saver.configure_subprocess():
         mp.spawn(
             _worker,
-            args=(f"file://{tmp_path / 'rendezvous'}", 3),
+            args=(f"file://{tmp_path / 'rendezvous'}",),
             nprocs=WORLD,
             join=True,
         )

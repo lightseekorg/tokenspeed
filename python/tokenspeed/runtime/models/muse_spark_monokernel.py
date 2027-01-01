@@ -92,6 +92,9 @@ from tokenspeed.runtime.models.monokernel import (
     unserved_error,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -475,9 +478,17 @@ class MuseSparkMonokernelState(MonokernelState):
         # word (the plan's fixed regions) reads as not yet stored while it is
         # 0, and the launches zero these words again. Nothing else clears
         # the scratch: the tags make old pairs stale.
-        super().__init__(
-            context.zeros(self.scratch_shape(fused, fronts), dtype=torch.int64)
+        scratch = context.zeros(self.scratch_shape(fused, fronts), dtype=torch.int64)
+        # Every other buffer that outlives a step goes to the memory saver's
+        # ``runtime_states`` region: a ``weights`` release unmaps them, and
+        # resume restores their addresses and contents. The step counter must
+        # agree with the tags in the scratch, which stays mapped.
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=device.type,
         )
+        with saver.named_region("runtime_states"):
+            super().__init__(scratch)
         self.fused = fused
         # By the step's number of requests.
         self.served = {
@@ -513,24 +524,26 @@ class MuseSparkMonokernelState(MonokernelState):
         # each rank into its own buffer, so it is plain device memory: no
         # peer writes or reads it.
         taps_shape = self.taps_shape(fused, taps)
-        self.taps: torch.Tensor | None = (
-            None
-            if taps_shape is None
-            else torch.zeros(taps_shape, dtype=torch.bfloat16, device=device)
-        )
-        self.bases = iris_group.bases.to(device)
-        # The q | k | v projection a launch hands to the next one (past one
-        # row, between two launching layers): launch ``i`` writes copy
-        # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start.
-        self.proj = torch.zeros(
-            (2, MAX_ROWS, MUSE_SPARK_PROJ_WORDS), dtype=torch.int32, device=device
-        )
-        # Row t of a request of c rows is c - 1 - t tokens short of the
-        # request's length: the last c values (row_lengths), made once
-        # instead of an arange every step.
-        self.row_offsets = torch.arange(
-            1 - MAX_ROWS, 1, dtype=torch.int32, device=device
-        )
+        with saver.named_region("runtime_states"):
+            self.taps: torch.Tensor | None = (
+                None
+                if taps_shape is None
+                else torch.zeros(taps_shape, dtype=torch.bfloat16, device=device)
+            )
+            # A copy: the Iris group's own tensor is in ordinary memory.
+            self.bases = iris_group.bases.to(device, copy=True)
+            # The q | k | v projection a launch hands to the next one (past one
+            # row, between two launching layers): launch ``i`` writes copy
+            # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start.
+            self.proj = torch.zeros(
+                (2, MAX_ROWS, MUSE_SPARK_PROJ_WORDS), dtype=torch.int32, device=device
+            )
+            # Row t of a request of c rows is c - 1 - t tokens short of the
+            # request's length: the last c values (row_lengths), made once
+            # instead of an arange every step.
+            self.row_offsets = torch.arange(
+                1 - MAX_ROWS, 1, dtype=torch.int32, device=device
+            )
         iris_group.finish_prepare()
         # The launches compiled on every rank.
         self.compiled = CompiledLaunches()
