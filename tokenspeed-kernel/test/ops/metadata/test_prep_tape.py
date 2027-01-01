@@ -75,6 +75,19 @@ def test_gather_negative_index_pads():
     assert dst.tolist() == [3, -7, 7, -7]
 
 
+def test_uploaded_registers_replace_the_tapes_own():
+    dev = "cuda"
+    dst = torch.zeros(6, dtype=torch.int32, device=dev)
+    tape = PrepTape(dev)
+    tape.filltail(dst, live=Reg.TOKENS, total=6, value=9)
+    tape.finalize()
+    tape.run({Reg.TOKENS: 5})
+    # Only the slots the tape refers to: BS, REAL_BS, TOKENS.
+    tape.run_uploaded(torch.tensor([0, 0, 3], dtype=torch.int64, device=dev))
+    torch.cuda.synchronize()
+    assert dst.tolist() == [0, 0, 0, 9, 9, 9]
+
+
 def test_finalized_tape_rejects_new_ops():
     dev = "cuda"
     buf = torch.zeros(8, dtype=torch.int32, device=dev)

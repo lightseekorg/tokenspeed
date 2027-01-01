@@ -872,9 +872,7 @@ class ModelExecutor:
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
             # the control plane's word for publishing a request's state.
-            self.request_ends = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
-            )
+            self.request_ends = sampling_backend.request_ends_buf[:max_bs]
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
         self.nan_guard = NanGuard.create(
             config.enable_nan_detection,
@@ -3982,10 +3980,13 @@ class ModelExecutor:
                     output_tokens, output_lengths
                 )
                 if packed is not None:
-                    output_tokens, output_lengths = packed
+                    output_tokens, output_lengths, request_ends = packed
                 else:
                     output_tokens = output_tokens.to("cpu", non_blocking=True)
                     output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    request_ends = self.request_ends.to("cpu", non_blocking=True)
+                # Every row as the stop conditions and the commit left it.
+                output_request_ends = request_ends[:bs]
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)
@@ -4004,10 +4005,6 @@ class ModelExecutor:
                     else self.nan_guard.flags_with_invalid_drafts(
                         invalid_drafts, num_extends
                     )
-                )
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
                 )
 
                 copy_event = self.device_module.Event()

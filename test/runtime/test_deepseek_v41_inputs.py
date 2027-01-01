@@ -138,19 +138,12 @@ def buffers(request, monkeypatch):
             req_pool_indices,
             valid_cache_lengths,
             uniform_input_length,
-            *,
-            state_write_req_pool_indices_out=None,
-            input_lengths_out=None,
         ):
             starts = valid_cache_lengths[req_pool_indices]
             positions_ptr.copy_(
                 (starts[:, None] + torch.arange(uniform_input_length)).flatten()
             )
             seq_lens_out_ptr.copy_(starts + uniform_input_length)
-            if state_write_req_pool_indices_out is not None:
-                state_write_req_pool_indices_out.copy_(req_pool_indices)
-            if input_lengths_out is not None:
-                input_lengths_out.fill_(uniform_input_length)
 
         monkeypatch.setattr(InputBuffers, "_bulk_pinned", bulk)
         monkeypatch.setattr(input_buffer, "compute_position_triton", positions)
@@ -1124,7 +1117,7 @@ def test_executor_input_capacity_covers_decode_capture(
             runner,
             None,
             SimpleNamespace(arena=SimpleNamespace(runtime_contract=None)),
-            None,
+            SimpleNamespace(request_ends_buf=torch.zeros(4, dtype=torch.int32)),
             None,
             None,
             None,
