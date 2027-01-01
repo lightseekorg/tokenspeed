@@ -1179,6 +1179,92 @@ def test_mamba2_replay_commit_matches_the_staged_verify_states(state_dtype, tree
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "batch, rows, match",
+    [
+        (2, 2, "needs one request"),
+        (2, 1, "no exact one-row tree verify"),
+        (1, 1, "no exact one-row tree verify"),
+    ],
+)
+def test_mamba2_refuses_tree_verifies_it_does_not_declare(batch, rows, match):
+    """Mamba2 declares neither a batch's narrower tree verify
+    (``packed_tree_verify_supported``) nor a one-row one, each request's root
+    alone (``root_verify_decode_supported``), so its forward refuses either,
+    even declared, before any kernel runs."""
+    from test.runtime.test_gdn_state_paging import _ContractPool
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+        TreeVerifyInputs,
+    )
+
+    heads, head_dim, groups, d_state, nodes = 8, 64, 2, 128, 4
+    key_dim, value_dim = groups * d_state, heads * head_dim
+    conv_dim = 2 * key_dim + value_dim
+    backend = _backend(
+        heads, head_dim, groups, d_state, verify_width=nodes, draft_tree=True
+    )
+    assert not backend.packed_tree_verify_supported()
+    assert not backend.root_verify_decode_supported()
+    backend.bind_tree_verify(
+        TreeVerifyInputs(
+            torch.zeros(batch * nodes, dtype=torch.int64, device="cuda"),
+            nodes,
+            parent=torch.tensor(
+                [list(range(-1, nodes - 1))] * batch, dtype=torch.int32, device="cuda"
+            ),
+        )
+    )
+    conv = torch.zeros(8, conv_dim, 3, dtype=torch.bfloat16, device="cuda")
+    ssm = torch.zeros(8, heads, head_dim, d_state, device="cuda")
+    pool = _ContractPool({0: ("linear_attention", conv, ssm)})
+    backend.set_kv_pool(pool)
+    backend.init_cuda_graph_state(batch)
+    backend.refresh_decode_metadata(
+        batch,
+        batch,
+        torch.arange(batch, dtype=torch.int32, device="cuda"),
+        torch.full((batch,), 7, dtype=torch.int32, device="cuda"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={
+            "linear_attention": torch.tensor(
+                [[1, 5], [2, 6]][:batch], dtype=torch.int32, device="cuda"
+            )
+        },
+    )
+    backend.set_verify_query_width(rows)
+    with pytest.raises(ValueError, match=match):
+        backend.forward_decode(
+            None,
+            None,
+            None,
+            layer=None,
+            out_cache_loc=None,
+            token_to_kv_pool=pool,
+            bs=batch,
+            mixed_qkv=torch.zeros(
+                batch * rows, conv_dim, dtype=torch.bfloat16, device="cuda"
+            ),
+            conv_weights=torch.zeros(conv_dim, 4, dtype=torch.bfloat16, device="cuda"),
+            bias=None,
+            activation="silu",
+            key_dim=key_dim,
+            value_dim=value_dim,
+            attention_tp_size=1,
+            head_k_dim=d_state,
+            head_v_dim=head_dim,
+            a=torch.zeros(batch * rows, heads, dtype=torch.bfloat16, device="cuda"),
+            b=None,
+            A_log=torch.zeros(heads, device="cuda"),
+            dt_bias=torch.zeros(heads, device="cuda"),
+            D=torch.zeros(heads, device="cuda"),
+            layer_id=0,
+            seq_len=batch * rows,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_mamba2_prefill_conv_writing_qkv_matches_conv_then_split():
     """Two prefill chunks give the same outputs and states bit for bit whether
     the split pass or the convolution writes the C, B and x rows."""

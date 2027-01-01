@@ -774,6 +774,7 @@ def _replay(
     accepted: torch.Tensor,
     *,
     rows_aligned: bool,
+    verify_window: int | None = None,
 ) -> None:
     """Pack one layer into the same layer-major API used by the runtime."""
     batch, draft_tokens, num_k_heads, head_k_dim = k.shape
@@ -800,6 +801,7 @@ def _replay(
         write_indices=write.unsqueeze(0),
         accepted_length=accepted,
         draft_token_num=draft_tokens,
+        verify_window=verify_window,
         geometry=(num_k_heads, num_v_heads, head_k_dim, head_v_dim),
         state_dtype=pool.dtype,
         solution="triton",
@@ -920,6 +922,68 @@ def test_gdn_replay_commit_ring_matches_reference_kernel_bitwise(
     assert taken == [True]
     assert torch.equal(pools[0].view(torch.int16), pools[1].view(torch.int16))
     assert torch.equal(pools[1][0], guarded[0])
+
+
+@pytest.mark.parametrize("window", [4, 8, 16, 32])
+def test_gdn_replay_commit_picks_the_kernel_from_the_verify_window(
+    device: str, window: int, monkeypatch, require
+):
+    """A narrower verify's replay (4 rows per request of a ``window``-row
+    verify) asks the pipelined-kernel gate about the window, not its rows: it
+    takes the kernel the window's replay takes (on NVIDIA the pipelined one up
+    to 8 tokens, the per-tile one past them), so serving compiles no other,
+    and replays the accepted prefix all the same."""
+    require("attention", "gdn_replay_commit", "triton", torch.bfloat16, "q")
+    k, v, a, b, A_log, dt_bias, pool, read, write, accepted = _inputs(
+        device, torch.bfloat16, head_k_dim=128, head_v_dim=128
+    )
+    expected = _reference_states(
+        k, v, a, b, A_log, dt_bias, pool[read.long()], accepted
+    )
+    gate = gdn_triton._ring_replay_supported
+    asked = []
+
+    def recording_gate(payload, tokens, *args):
+        asked.append(tokens)
+        return gate(payload, tokens, *args)
+
+    monkeypatch.setattr(gdn_triton, "_ring_replay_supported", recording_gate)
+    _replay(
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        pool,
+        read,
+        write,
+        accepted,
+        rows_aligned=True,
+        verify_window=window,
+    )
+
+    assert asked == [window]
+    torch.testing.assert_close(
+        pool[write.long()].float(),
+        expected.to(torch.bfloat16).float(),
+        **_STATE_TOLERANCES[torch.bfloat16],
+    )
+    with pytest.raises(ValueError, match="below draft_token_num"):
+        _replay(
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            pool,
+            read,
+            write,
+            accepted,
+            rows_aligned=True,
+            verify_window=3,
+        )
 
 
 def test_gdn_replay_commit_ring_skips_float16_payload(
