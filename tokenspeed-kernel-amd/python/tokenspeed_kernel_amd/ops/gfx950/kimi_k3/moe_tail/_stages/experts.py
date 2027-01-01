@@ -67,7 +67,9 @@ def word_bytes(words):
 
 
 @gluon.jit
-def ug_loads(w13, w13s, expert_table, task):
+def ug_loads(w13, w13s, expert_table, task, live):
+    """Issue gate/up task ``task``'s weight and scale loads; a task that is
+    not ``live`` reads nothing (its descriptors hold no bytes)."""
     ML: gl.constexpr = matrix_layout()
     WORD: gl.constexpr = gl.DotOperandLayout(0, ML, 4)
     SCALE: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
@@ -85,8 +87,9 @@ def ug_loads(w13, w13s, expert_table, task):
     sexpert = gl.convert_layout(expert, swave.type.layout)
     rg = gate_up_row_group(task % 12, wave)
     srg = gate_up_row_group(task % 12, swave)
-    wd = descriptor(gl.multiple_of(w13, 16).to(gl.pointer_type(gl.uint32)))
-    sd = descriptor(w13s.to(gl.pointer_type(gl.uint32)))
+    nbytes = gl.where(live, 0xFFFFFFFF, 0).to(gl.uint32)
+    wd = descriptor(gl.multiple_of(w13, 16).to(gl.pointer_type(gl.uint32)), nbytes)
+    sd = descriptor(w13s.to(gl.pointer_type(gl.uint32)), nbytes)
     operands, scales = (), ()
     for i in gl.static_range(14):
         step = (wave // 4) * 14 + i

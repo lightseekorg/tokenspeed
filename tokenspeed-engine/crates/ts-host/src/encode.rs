@@ -43,7 +43,10 @@ use pyo3::{
 };
 use ts_collective::{Group, Listener, Mesh};
 use ts_control::{
-    encode::{CachePlan, EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows, Intake, Ring},
+    encode::{
+        CachePlan, EmbeddingStorage, EncodeConfig, EncodeDataPlane, EncodeLoop, EncodedRows,
+        InputLease, InputLimits, Intake, Ring, StorageConfig, StorageTransfer,
+    },
     event_loop::DataPlaneError,
     transport::EncodeIntake,
 };
@@ -81,9 +84,48 @@ struct Settings {
     sender: SenderConfig,
     config: EncodeConfig,
     cache: Option<(u64, usize, NonZeroU64)>,
+    storage: Option<StorageSettings>,
     metrics_enabled: bool,
     outputs: MetricsConfig,
     labels: EngineLabels,
+}
+
+struct StorageSettings {
+    store: ts_l3::Settings,
+    policy: StorageConfig,
+    arena: Py<PyAny>,
+}
+
+impl StorageSettings {
+    fn from_python(value: Bound<'_, PyAny>) -> PyResult<Self> {
+        let store = value.getattr("store")?;
+        let scheduler = store.getattr("runtime")?.getattr("scheduler")?;
+        let pressure = |name| -> PyResult<_> {
+            let mark = scheduler.getattr(name)?;
+            Ok(ts_l3::StoragePressure {
+                queued_operations: mark.getattr("queued_operations")?.extract()?,
+                queued_bytes: mark.getattr("queued_bytes")?.extract()?,
+                oldest_operation_us: mark.getattr("oldest_operation_us")?.extract()?,
+            })
+        };
+        let dtype = value.getattr("dtype")?;
+        Ok(Self {
+            store: ts_l3::Settings::from_python(&store)?,
+            arena: value.getattr("arena")?.unbind(),
+            policy: StorageConfig {
+                widths: value.getattr("widths")?.extract()?,
+                dtype: dtype.str()?.extract()?,
+                element_bytes: dtype.getattr("itemsize")?.extract()?,
+                timeouts_us: (
+                    scheduler.getattr("wait_timeout_us")?.extract()?,
+                    scheduler.getattr("ready_timeout_us")?.extract()?,
+                ),
+                max_host_blocks: scheduler.getattr("max_host_blocks")?.extract()?,
+                pressure_high: pressure("pressure_high")?,
+                pressure_low: pressure("pressure_low")?,
+            },
+        })
+    }
 }
 
 impl Settings {
@@ -148,6 +190,11 @@ impl Settings {
                 bootstrap_timeout: Duration::from_secs_f64(get("bootstrap_timeout_s")?.extract()?),
                 transfer_workers: get("transfer_workers")?.extract()?,
             },
+            storage: settings
+                .getattr_opt("storage")?
+                .filter(|s| !s.is_none())
+                .map(StorageSettings::from_python)
+                .transpose()?,
             cache: settings
                 .getattr_opt("cache_device_bytes")?
                 .map(|capacity| -> PyResult<_> {
@@ -247,9 +294,35 @@ metrics_app_key = 'app'
     });
 }
 
+fn input_limits() -> Result<InputLimits, HostError> {
+    let read = |name, default| match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        value => value
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| HostError::DataPlane(format!("{name} must be a positive integer"))),
+    };
+    let defaults = InputLimits::default();
+    let items = read(
+        "TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS",
+        defaults.items as u64,
+    )?;
+    let mb = read("TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB", defaults.bytes >> 20)?;
+    Ok(InputLimits {
+        items: usize::try_from(items).map_err(|_| {
+            HostError::DataPlane("TOKENSPEED_EPD_ENCODE_MAX_PENDING_ITEMS is too large".into())
+        })?,
+        bytes: mb.checked_mul(1 << 20).ok_or_else(|| {
+            HostError::DataPlane("TOKENSPEED_EPD_ENCODE_MAX_PENDING_MB is too large".into())
+        })?,
+    })
+}
+
 /// Serve an encode rank built by `bootstrap` (an `EncodeBootstrap`) until
 /// `stop` is set on the group's first rank.
 pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
+    let limits = input_limits()?;
     let (settings, data_plane) = Python::attach(|py| {
         let built = (|| {
             let bootstrap = bootstrap.bind(py);
@@ -302,15 +375,40 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
     let mut mesh = Mesh::connect(settings.rank, listener, &addresses, HANDSHAKE_TIMEOUT)?;
     mesh.set_operation_timeout(settings.cpu_collective_timeout)?;
     let group = Group::new(TP_GROUP, settings.tp_ranks.clone(), settings.rank)?;
+    let limits = limits.common(&mut mesh, &group)?;
+    let storage = if let Some(storage) = settings.storage {
+        let (capacity, _, page_bytes) = settings
+            .cache
+            .ok_or_else(|| HostError::DataPlane("encoder L3 requires an embedding cache".into()))?;
+        let executor = storage
+            .store
+            .start()
+            .map_err(|error| HostError::DataPlane(format!("starting encoder L3: {error}")))?;
+        Some(EmbeddingStorage::new(
+            executor,
+            storage.policy,
+            group.index() == 0,
+            page_bytes,
+            capacity,
+            Box::new(storage.arena),
+        ))
+    } else {
+        None
+    };
     let intake = match &settings.frontend {
         Some(dial) => {
             let mut ready: EngineCoreReadyResponse = ts_wire::decode_bytes(&dial.ready_response)?;
             ready.declare_encoder();
-            let intake = EncodeIntake::connect(
+            let capacity = ts_wire::handshake::EncoderCapacity {
+                items: limits.items as u64,
+                bytes: limits.bytes,
+            };
+            let intake = EncodeIntake::connect_with_capacity(
                 &dial.handshake_address,
                 dial.engine_index,
                 ready,
                 HANDSHAKE_TIMEOUT,
+                Some(capacity),
             )?;
             Some(Box::new(intake) as Box<dyn Intake + Send>)
         }
@@ -331,12 +429,18 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
         rank = settings.rank,
         tp_ranks = ?settings.tp_ranks,
         slots = settings.config.ring.slots,
+        max_pending_items = limits.items,
+        max_pending_bytes = limits.bytes,
         "encoding"
     );
     let mut encode = EncodeLoop::new(settings.config, data_plane, sender, intake, mesh, group)
+        .with_input_limits(limits)
         .with_metrics(logical_metrics);
     if let Some((device_bytes, host_pages, page_bytes)) = settings.cache {
         encode = encode.with_embedding_cache(device_bytes, host_pages, page_bytes);
+    }
+    if let Some(storage) = storage {
+        encode = encode.with_storage(storage);
     }
     let served = encode.run(stop);
     // Stops the forward thread and the sender's threads.
@@ -351,9 +455,10 @@ enum Op {
         requests: Vec<(u64, Vec<Bytes>)>,
         legacy_reply: Option<mpsc::SyncSender<Result<Vec<bool>, String>>>,
     },
-    Cache(CachePlan),
+    Cache(CachePlan, Option<StorageTransfer>),
     Encode(Vec<(u64, usize)>),
     Release(Vec<u64>),
+    RetireInputs(Vec<InputLease>),
 }
 
 /// The first failure of the data plane; nothing runs after it.
@@ -428,6 +533,14 @@ impl Drop for PythonEncodePlane {
         self.ops.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+            Python::attach(|py| {
+                if let Ok(Some(drain)) = self.plane.bind(py).getattr_opt("drain_cache") {
+                    if let Err(error) = drain.call0() {
+                        tracing::error!(%error, "draining the encoder copy stream");
+                        std::mem::forget(self.plane.clone_ref(py));
+                    }
+                }
+            });
         }
     }
 }
@@ -480,8 +593,20 @@ fn forward_loop(
                 }
                 result.map(drop)
             }
-            Op::Cache(plan) => plane
-                .call_method1(
+            Op::Cache(plan, transfer) => if let Some(transfer) = transfer {
+                plane.call_method1(
+                    "apply_cache",
+                    (
+                        plan.loads,
+                        plan.hits,
+                        plan.fill,
+                        plan.evictions,
+                        plan.discard,
+                        (transfer.fence, transfer.mirror, transfer.restored),
+                    ),
+                )
+            } else {
+                plane.call_method1(
                     "apply_cache",
                     (
                         plan.loads,
@@ -491,8 +616,13 @@ fn forward_loop(
                         plan.discard,
                     ),
                 )
-                .map(drop),
+            }
+            .map(drop),
             Op::Encode(batch) => plane.call_method1("encode", (batch,)).map(drop),
+            Op::RetireInputs(inputs) => {
+                drop(inputs);
+                Ok(())
+            }
             Op::Release(admissions) => plane.call_method1("release", (admissions,)).map(drop),
         })();
         if let Err(error) = ran {
@@ -532,8 +662,26 @@ impl EncodeDataPlane for PythonEncodePlane {
         Ok(vec![false; requests.len()])
     }
 
+    fn completed_copies(&mut self) -> Result<Vec<u64>, DataPlaneError> {
+        self.failed()?;
+        Python::attach(|py| {
+            self.plane
+                .call_method0(py, "completed_copies")
+                .and_then(|done| done.extract(py))
+                .map_err(|error| DataPlaneError(describe(py, &error)))
+        })
+    }
+
     fn apply_cache(&mut self, plan: CachePlan) -> Result<(), DataPlaneError> {
-        self.queue(Op::Cache(plan))
+        self.queue(Op::Cache(plan, None))
+    }
+
+    fn apply_storage(
+        &mut self,
+        plan: CachePlan,
+        transfer: StorageTransfer,
+    ) -> Result<(), DataPlaneError> {
+        self.queue(Op::Cache(plan, Some(transfer)))
     }
 
     fn encode(&mut self, batch: &[(u64, usize)]) -> Result<(), DataPlaneError> {
@@ -542,6 +690,11 @@ impl EncodeDataPlane for PythonEncodePlane {
 
     fn release(&mut self, admissions: &[u64]) -> Result<(), DataPlaneError> {
         self.queue(Op::Release(admissions.to_vec()))
+    }
+
+    fn retire_inputs(&mut self, leases: Vec<InputLease>) -> Result<(), DataPlaneError> {
+        // An event may complete before the forward call drops its tensors.
+        self.queue(Op::RetireInputs(leases))
     }
 
     fn rvq_bytes(&mut self, slot: usize, nbytes: usize) -> Result<Bytes, DataPlaneError> {

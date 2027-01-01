@@ -44,7 +44,11 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.lds import (
     load_f32,
     store_mask_i32,
 )
-from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.polls import poll_pairs
+from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.polls import (
+    finish_pairs,
+    issue_pairs,
+    poll_pairs,
+)
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.sentinel import (
     rearm_sent,
     sent_ix,
@@ -53,16 +57,40 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.sentinel import (
 
 
 @gluon.jit
-def load_latq(region, workspace, tag, S: gl.constexpr, guard):
+def _latq_indices(S: gl.constexpr):
     tid = thread_ids()
     indices = ()
     for i in gl.static_range(gl.cdiv(S * 560, 512)):
         indices += (gl.minimum(tid + 512 * i, S * 560 - 1),)
-    got = poll_pairs(
+    return indices
+
+
+@gluon.jit
+def issue_latq(region, S: gl.constexpr):
+    """The first poll of :func:`load_latq`, issued ahead of the gate/up
+    weights: the rows are usually there already, and this poll then returns
+    without waiting behind those loads."""
+    tid = thread_ids()
+    return issue_pairs(
+        region,
+        _latq_indices(S),
+        gl.full([512], True, gl.int1, tid.type.layout),
+        "sys",
+    )
+
+
+@gluon.jit
+def load_latq(region, workspace, tag, S: gl.constexpr, guard, first):
+    """Wait for the quantized latent rows (from :func:`issue_latq`'s poll
+    ``first``) and stage them in LDS."""
+    tid = thread_ids()
+    indices = _latq_indices(S)
+    got = finish_pairs(
         region,
         indices,
         tag,
         gl.full([512], True, gl.int1, tid.type.layout),
+        first,
         "sys",
         guard,
     )

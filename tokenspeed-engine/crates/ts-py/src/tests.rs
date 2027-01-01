@@ -197,6 +197,8 @@ assert chunks[0]["request_timing"] == {
     "kv_output_tokens": 1, "e2e_latency_s": 0.75,
 }
 assert chunks[1]["request_timing"] is None
+assert chunks[0]["input_token_ids_logprobs"] == [None, [-1.0, -7.5], None]
+assert chunks[1]["input_token_ids_logprobs"] is None
 "#,
         )
         .unwrap();
@@ -279,5 +281,41 @@ assert "flush_cache" in str(queue) and "flush_cache" in str(fatal)
             None,
         )
         .unwrap();
+    });
+}
+
+#[test]
+fn abandoned_handshake_releases_the_listener_before_timeout() {
+    Python::initialize();
+    Python::attach(|py| {
+        let bind = |address: String| {
+            FrontendListener::bind(
+                py,
+                address,
+                "tcp://127.0.0.1:0".into(),
+                "tcp://127.0.0.1:0".into(),
+                0,
+                1,
+                "round_robin",
+                30.0,
+                5.0,
+            )
+        };
+        let listener = bind("tcp://127.0.0.1:0".into()).unwrap();
+        let pending = listener.accept().unwrap();
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| pending.cancel());
+            assert!(pending.wait(py).is_err());
+        });
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // The ZMQ accept loop shuts down asynchronously.
+        loop {
+            match bind(listener.handshake_address().to_owned()) {
+                Ok(_) => break,
+                Err(e) if start.elapsed() > std::time::Duration::from_secs(5) => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
     });
 }

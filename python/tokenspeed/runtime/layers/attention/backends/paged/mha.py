@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention.mha import (
+    OwnerHeads,
     mha_decode_schedule,
     mha_decode_takes_schedule,
     mha_decode_with_kvcache,
@@ -274,6 +275,16 @@ class MHAAttnBackend(PagedAttentionBackend):
     def reads_fp8_kv_scales(self, layer: PagedAttention) -> bool:
         # Both reads hand them to the kernel (_fp8_scale_kwargs).
         return True
+
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        # Only the dense cached-prefix arm consumes no live K/V rows.
+        metadata = self.forward_extend_metadata
+        return (
+            type(self) is MHAAttnBackend
+            and metadata is not None
+            and not metadata.is_mixed
+            and (metadata.max_extend_prefix_len > 0 or is_warming_up())
+        )
 
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
@@ -710,6 +721,9 @@ class MHAAttnBackend(PagedAttentionBackend):
                 pdl_enabled(),
             )
 
+        # A tree verify of the root alone decodes it over the committed prefix,
+        # where that is exact (_tree_verify_rows refused it elsewhere).
+        root_seq_lens = self._tree_root_seq_lens(bs, max_seqlen_q)
         scale_kwargs = {}
         if self.is_mxfp8:
             q, q_sf = self._quantize_mxfp8_tokens(q)
@@ -722,12 +736,13 @@ class MHAAttnBackend(PagedAttentionBackend):
 
         k_cache, v_cache = self._get_kv_cache(layer, token_to_kv_pool)
         sinks = kwargs.get("sinks")
+        cache_seqlens = metadata.seq_lens if root_seq_lens is None else root_seq_lens
         schedule = self._decode_schedule(
             layer,
             q,
             k_cache,
             v_cache,
-            metadata.seq_lens,
+            cache_seqlens,
             max_seqlen_q,
             sinks,
             scale_kwargs,
@@ -737,11 +752,13 @@ class MHAAttnBackend(PagedAttentionBackend):
             k_cache=k_cache,
             v_cache=v_cache,
             page_table=metadata.page_table,
-            cache_seqlens=metadata.seq_lens,
+            cache_seqlens=cache_seqlens,
             window_left=layer.sliding_window_size,
             window_sink=layer.sliding_window_sink,
             logit_cap=layer.logit_cap,
             sinks=sinks,
+            # The root's row of a wider verify takes the cascade's scale.
+            softmax_scale=None if root_seq_lens is None else layer.scaling,
             max_seqlen_k=self.max_context_len,
             max_seqlen_q=max_seqlen_q,
             schedule=schedule,
@@ -760,6 +777,18 @@ class MHAAttnBackend(PagedAttentionBackend):
             **scale_kwargs,
         )
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def root_verify_decode_supported(self) -> bool:
+        """``forward_decode`` decodes a one-row verify's root over
+        ``_tree_root_seq_lens``, on a model-dtype cache only: over an FP8
+        cache that decode would quantize the query, which the tree decode
+        keeps in the model dtype (``query_dtype``)."""
+        return self.kv_cache_dtype == self.qkv_dtype
+
+    def packed_tree_verify_supported(self) -> bool:
+        """The verify cascade reads each request's leading rows' mask words
+        request-major (``_tree_cascade``)."""
+        return True
 
     def tree_support(self) -> TreeSupport:
         # The Triton cascade reads model-dtype K/V; the one-pass tree decode
@@ -931,8 +960,8 @@ class MHAAttnBackend(PagedAttentionBackend):
     def forward_extend(
         self,
         q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
         layer: PagedAttention,
         out_cache_loc: torch.Tensor,
         token_to_kv_pool,
@@ -940,12 +969,10 @@ class MHAAttnBackend(PagedAttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         assert layer.qk_head_dim == layer.v_head_dim
-        assert k is not None and v is not None
-
+        if k is None or v is None:
+            assert k is None and v is None and self.can_prepare_cached_extend(layer)
+            assert self.forward_extend_metadata.max_extend_prefix_len > 0
         q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-        k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
-        v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-
         metadata = self.forward_extend_metadata
         sinks = kwargs.get("sinks")
         plan = self.plan(
@@ -970,9 +997,25 @@ class MHAAttnBackend(PagedAttentionBackend):
                 # cached-prefix kernel a later prefix-cache hit runs. Run that
                 # too, on the same rows, so it compiles its variants now; its
                 # output is not used.
-                self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+                self._forward_extend(
+                    q,
+                    layer,
+                    token_to_kv_pool,
+                    metadata,
+                    sinks,
+                    owner_heads=kwargs.get("owner_heads"),
+                )
+            k = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+            v = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
             return self._forward_prefill(q, k, v, layer, metadata, sinks)
-        return self._forward_extend(q, layer, token_to_kv_pool, metadata, sinks)
+        return self._forward_extend(
+            q,
+            layer,
+            token_to_kv_pool,
+            metadata,
+            sinks,
+            owner_heads=None if metadata.is_mixed else kwargs.get("owner_heads"),
+        )
 
     def _forward_mixed(
         self,
@@ -1056,6 +1099,8 @@ class MHAAttnBackend(PagedAttentionBackend):
         token_to_kv_pool,
         metadata: MHAExtendMetadata,
         sinks: torch.Tensor | None,
+        *,
+        owner_heads: OwnerHeads | None = None,
     ) -> torch.Tensor:
         (q,) = _slice_extend_inputs(metadata, q)
 
@@ -1084,8 +1129,11 @@ class MHAAttnBackend(PagedAttentionBackend):
             logit_cap=layer.logit_cap,
             sinks=sinks,
             solution=self.kernel_solution,
+            owner_heads=owner_heads,
             **scale_kwargs,
         )
+        if owner_heads is not None and output is owner_heads.output:
+            return output
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     # ------------------------------------------------------------------

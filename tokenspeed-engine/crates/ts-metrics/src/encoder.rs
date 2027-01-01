@@ -36,6 +36,9 @@ pub struct EncoderMetrics {
     labels: [String; 3],
     arrivals: Metric,
     invalid: Metric,
+    overloaded: Metric,
+    pending_items: Metric,
+    pending_bytes: Metric,
     duplicates: Metric,
     encoded: Metric,
     failed: Metric,
@@ -51,6 +54,7 @@ pub struct EncoderMetrics {
     images: Metric,
     cache_lookups: Metric,
     cache_hits: Metric,
+    l3_hits: Metric,
 }
 impl EncoderMetrics {
     /// Create logical encode metrics using the standard engine labels.
@@ -73,6 +77,18 @@ impl EncoderMetrics {
             invalid: counter(
                 "tokenspeed:encoder_invalid_requests",
                 "Malformed or invalid encode requests.",
+            ),
+            overloaded: counter(
+                "tokenspeed:encoder_overloaded_requests",
+                "Encode requests refused by the pending input budget.",
+            ),
+            pending_items: gauge(
+                "tokenspeed:encoder_pending_items",
+                "Media items still charged to the encoder input budget.",
+            ),
+            pending_bytes: gauge(
+                "tokenspeed:encoder_pending_bytes",
+                "Input bytes held on the first encoder TP rank.",
             ),
             duplicates: counter(
                 "tokenspeed:encoder_duplicate_requests",
@@ -136,6 +152,10 @@ impl EncoderMetrics {
                 "tokenspeed:encoder_cache_lookups",
                 "Whole-item embedding cache lookups.",
             ),
+            l3_hits: counter(
+                "tokenspeed:encoder_l3_hits",
+                "Items dispatched after every encode rank restored the embedding from L3.",
+            ),
             cache_hits: counter(
                 "tokenspeed:encoder_cache_hits",
                 "Whole-item embedding cache hits.",
@@ -153,9 +173,24 @@ impl EncoderMetrics {
     pub fn invalid(&self) {
         self.invalid.inc(&self.labels(), 1.0);
     }
+    /// Record an input refused by the encoder budget.
+    pub fn overloaded(&self) {
+        self.overloaded.inc(&self.labels(), 1.0);
+    }
+
+    /// Report inputs retained through data-plane completion.
+    pub fn pending_inputs(&self, items: usize, bytes: u64) {
+        self.pending_items.set(&self.labels(), items as f64);
+        self.pending_bytes.set(&self.labels(), bytes as f64);
+    }
+
     /// Record one duplicate room call, separately from item success or failure.
     pub fn duplicate(&self) {
         self.duplicates.inc(&self.labels(), 1.0);
+    }
+    /// Record a dispatch that used shared embedding storage.
+    pub fn l3_hit(&self) {
+        self.l3_hits.inc(&self.labels(), 1.0);
     }
     /// Record a whole-item embedding cache lookup and, when `hit` is true, a hit.
     pub fn cache_lookup(&self, hit: bool) {

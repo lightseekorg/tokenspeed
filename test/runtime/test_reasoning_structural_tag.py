@@ -70,8 +70,8 @@ class _NoTokenizer:
     def convert_ids_to_tokens(self, ids):
         return [None for _ in ids]
 
-    def tokenize(self, text):
-        return [text]
+    def encode(self, text, add_special_tokens=True):
+        return []
 
 
 class _MarkerTokenizer:
@@ -82,8 +82,8 @@ class _MarkerTokenizer:
         tokens = {1: "<think>", 2: "</think>", 3: "<｜DSML｜ calls>"}
         return [tokens.get(token_id) for token_id in ids]
 
-    def tokenize(self, text):
-        return [text]
+    def encode(self, text, add_special_tokens=True):
+        return []
 
 
 def _host_tag(grammar: ReasoningGrammar, prompt_ids: list[int]) -> str:
@@ -147,7 +147,7 @@ class _GreedyTokenizer:
                 raise ValueError(f"no token spells {text[start]!r}")
         return pieces
 
-    def encode(self, text):
+    def encode(self, text, add_special_tokens=True):
         return [self._ids[piece] for piece in self.tokenize(text)]
 
     def convert_tokens_to_ids(self, token):
@@ -470,8 +470,8 @@ class _BlockTokenizer:
         names = {token_id: name for name, token_id in self._ids.items()}
         return [names.get(token_id) for token_id in ids]
 
-    def tokenize(self, text):
-        return [text]
+    def encode(self, text, add_special_tokens=True):
+        return []
 
 
 # Ids 1 and 2 are the block's markers. "<" and "</" are the prefixes of the

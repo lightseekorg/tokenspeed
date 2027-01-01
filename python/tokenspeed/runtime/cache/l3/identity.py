@@ -277,7 +277,7 @@ def checkpoint_id(
         fmt = "safetensors"
     else:
         extra_for_id = model_loader_extra_config
-        fmt = raw_fmt
+        fmt = "safetensors" if raw_fmt in ("futuretensor", "mooncake") else raw_fmt
     extra_json = json.dumps(extra_for_id, sort_keys=True, separators=(",", ":"))
     ext_digest = _extensible_fingerprint(ext_yaml, load_format=fmt)
     # A live reload can replace files under the same path. Its caller retains
@@ -434,7 +434,7 @@ def _resolved_model_dir(model_path: str, *, revision: str) -> str | None:
     if _is_object_store_uri(model_path):
         return None
     try:
-        from huggingface_hub import snapshot_download
+        from tokenspeed.runtime.model_hub import snapshot_download
 
         return snapshot_download(
             model_path,

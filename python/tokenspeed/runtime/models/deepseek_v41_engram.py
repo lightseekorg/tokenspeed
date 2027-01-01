@@ -39,6 +39,8 @@ Integration contract:
   GPU-resident tables are row-sharded across attention TP and all-reduced.
   With an Engram group, every process maps all packed row shards and reads its
   own query rows directly. Only the local shard is loaded from the checkpoint.
+  When every reader uses MXFP8, each owner canonicalizes its rows in place
+  before the group publishes the table.
   Host tables keep one packed [codes | scales] row per entry in host memory
   and gather through UVA. ``shared`` tables live in host-NUMA cuMem memory,
   which GPUs map with 2 MiB pages rather than a tmpfs file's 4-64 KiB base
@@ -53,10 +55,9 @@ Integration contract:
   ``shared`` keeps one full copy per node and skips the lookup all-reduce.
   ``sharded`` keeps a host shard per attention-TP rank and retains the all-reduce.
   ``auto`` selects sharded when attention TP > 1. Output matches the GPU path.
-* Intercept embed.weight/scale BEFORE a generic GPU weight iterator. Open the
-  safetensors file on CPU, pass get_slice(name) to embed.load_sharded(), and mark
-  the corresponding runtime parameter name loaded. GPU and host-sharded tables
-  copy local rows; shared host tables copy every row on the writer rank.
+* Stream embed.weight/scale into local rows with FutureTensor on GPU or
+  pass a CPU safetensors slice to embed.load_sharded(). Shared host tables
+  copy every row on the writer rank.
   Do not cast the model wholesale to BF16: table codes/scales must stay bytes.
 * wkv uses the caller-selected V4.1 Linear method for checkpoint scale
   expansion, hardware storage and post-load preparation. Engram owns the
@@ -79,6 +80,7 @@ import sys
 import tempfile
 import time
 import weakref
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TypeAlias
@@ -731,6 +733,8 @@ class EngramGroup:
         device: Local CUDA device that reads the mapped rows.
         host: Allocate each shard in its local host NUMA node when true, HBM otherwise.
         timeout: Maximum wait for peers at one startup stage.
+        namespace: Optional key prefix isolating disjoint subgroups sharing one
+            store. ``None`` uses the store's root namespace.
     """
 
     def __init__(
@@ -741,6 +745,7 @@ class EngramGroup:
         *,
         host: bool,
         timeout: timedelta = timedelta(minutes=30),
+        namespace: str | None = None,
     ):
         if device.type != "cuda" or torch.version.cuda is None:
             raise ValueError("Engram group shards require NVIDIA CUDA devices")
@@ -751,11 +756,14 @@ class EngramGroup:
         )
         self.size = size
         self.host = host
+        self.namespace = namespace
         self.ready = False
         self.timeout = timeout
         # Retain the exporting tables until every peer has finished mapping and loading.
         self._loading_tables: list[torch.Tensor] = []
-        self.store, self.rank = join_engram_group(store, size, host, timeout)
+        self.store, self.rank = join_engram_group(
+            store, size, host, timeout, namespace=namespace
+        )
         try:
             if not fabric_allocation_supported(self.device.index):
                 raise RuntimeError(
@@ -819,18 +827,35 @@ class EngramGroup:
             )
             self._loading_tables.append(table)
             placement = "host NUMA" if self.host else "HBM"
+            group_label = f" ({self.namespace})" if self.namespace is not None else ""
             logger.info(
-                f"Engram layer {layer}: {local_bytes / 2**30:.2f} GiB of {placement} on group rank {self.rank}/{self.size}"
+                f"Engram layer {layer}: {local_bytes / 2**30:.2f} GiB of {placement} "
+                f"on group rank {self.rank}/{self.size}{group_label}"
             )
             return table, bounds[self.rank], bounds[self.rank + 1], local_bytes
         except Exception as exc:
             self._fail(exc)
             raise
 
-    def publish_loaded(self) -> None:
-        """Make completed checkpoint writes visible before any engine can serve."""
+    def publish_loaded(
+        self, *, mxfp8_tables: Iterable[RowShardedEngramEmbedding]
+    ) -> None:
+        """Publish the final checkpoint rows once all owners have finished writing.
+
+        Args:
+            mxfp8_tables: Tables this engine reads exclusively as MXFP8. A table
+                keeps its checkpoint bytes if any peer needs BF16 lookups.
+        """
         if not self.ready:
             try:
+                # The activation amax floor can change checkpoint values. Agree
+                # on all eligible layers before any owner rewrites its shard.
+                tables = {table.layer_id: table for table in mxfp8_tables}
+                common = set(tables)
+                for peer in self.exchange("mxfp8", json.dumps(list(tables)).encode()):
+                    common.intersection_update(json.loads(peer))
+                for layer in common:
+                    tables[layer]._canonicalize_group_shard()
                 torch.cuda.synchronize(self.device)
                 self.exchange("loaded", b"")
             except Exception as exc:
@@ -1179,12 +1204,10 @@ class RowShardedEngramEmbedding(nn.Module):
         """
         if parameter_name not in ("weight", "scale") or chunk_rows < 1:
             raise ValueError("Expected weight/scale and a positive row chunk size")
-        # Clear on every rank, including followers that skip the host copy:
-        # this prevents followers from serving canonical gathers over the
-        # writer's freshly copied, not-yet-canonicalized rows across a reload
-        # and keeps sync=True callers entering any shared barrier in lockstep.
-        self._mxfp8_canonical = False
+        # Writers invalidate the canonical layout in _copy_rows, after the
+        # immutability check. Shared-host followers skip that copy.
         if not self._shared_writer:
+            self._mxfp8_canonical = False
             return
         param = getattr(self, parameter_name)
         if tuple(tensor_slice.get_shape()) != (self.num_embeddings, param.shape[1]):
@@ -1195,6 +1218,19 @@ class RowShardedEngramEmbedding(nn.Module):
             if rows.device.type != "cpu":
                 raise ValueError("Open Engram safetensors on CPU before slicing")
             self._copy_rows(param, rows, start - self.row_start)
+
+    def _canonicalize_group_shard(self) -> None:
+        """Rewrite only this owner's interval in the global FABRIC mapping."""
+        assert self.group is not None and not self.group.ready
+        assert self.packed is not None
+        host_gather.canonicalize_mxfp8_table(
+            self.packed,
+            start_row=self.row_start,
+            end_row=self.row_end,
+            device=self.group.device,
+        )
+        # Empty owners also read canonical rows from peers after publication.
+        self._mxfp8_canonical = True
 
     def prepare_mxfp8_rows(self, *, device: torch.device, sync: bool) -> bool:
         """Canonicalize packed host rows in place once after loading.
@@ -1289,6 +1325,13 @@ class RowShardedEngramEmbedding(nn.Module):
         if self.group is not None and not self.group.ready:
             raise RuntimeError("Engram group weights are not ready")
         if self._mxfp8_canonical:
+            if self.group is not None:
+                return host_gather.group_mxfp8_row_gather(
+                    self.packed,
+                    indices,
+                    host=self.group.host,
+                    scale_layout=scale_layout,
+                )
             return host_gather.canonical_mxfp8_row_gather(
                 self.packed, indices, None, None, scale_layout=scale_layout
             )
@@ -1315,7 +1358,7 @@ class RowShardedEngramEmbedding(nn.Module):
         """
         if self._mxfp8_canonical:
             raise RuntimeError(
-                f"Engram layer {self.layer_id}: host table was canonicalized "
+                f"Engram layer {self.layer_id}: packed table was canonicalized "
                 "in place for MXFP8 gathers (1e-4 amax floor) and cannot serve "
                 "the BF16 dequantization path; call mxfp8_rows() with 2D CUDA "
                 "indices instead"
@@ -1497,6 +1540,15 @@ class DeepseekV41Engram(nn.Module):
                     "armed; the Engram embedding reduce falls back to NCCL"
                 )
 
+    @property
+    def uses_mxfp8_rows(self) -> bool:
+        """Whether the CUDA WKV path reads the full table as MXFP8."""
+        return (
+            self.embed.has_full_packed_table
+            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
+            and self.wkv.weight.dtype == torch.float8_e4m3fn
+        )
+
     def prepare_mxfp8_rows(self, *, sync: bool) -> bool:
         """Canonicalize a GPU-registered host table in place for MXFP8 gathers.
 
@@ -1515,9 +1567,7 @@ class DeepseekV41Engram(nn.Module):
         """
         if (
             self.embed.group is None
-            and self.embed.has_full_packed_table
-            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
-            and self.wkv.weight.dtype == torch.float8_e4m3fn
+            and self.uses_mxfp8_rows
             and torch.cuda.is_available()
             and self.embed._host_gpu_registered
         ):
@@ -1534,13 +1584,7 @@ class DeepseekV41Engram(nn.Module):
         gather them ahead with mxfp8_rows() and pass them to forward() as
         ``prefetched``. No collective runs on this path.
         """
-        return (
-            hash_ids.is_cuda
-            and hash_ids.ndim == 2
-            and self.embed.has_full_packed_table
-            and isinstance(self.wkv.quant_method, Fp8LinearMethod)
-            and self.wkv.weight.dtype == torch.float8_e4m3fn
-        )
+        return hash_ids.is_cuda and hash_ids.ndim == 2 and self.uses_mxfp8_rows
 
     def wkv_scale_layout(self) -> str:
         """The group-32 scale layout of the MXFP8 rows wkv reads.
@@ -1598,6 +1642,8 @@ class DeepseekV41Engram(nn.Module):
         *,
         query_shard: QueryShardPlan | None,
         prefetched: tuple[torch.Tensor, torch.Tensor] | None = None,
+        out: torch.Tensor | None = None,
+        mhc_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Inject Engram into [..., 4, hidden_size] with the same shape/dtype.
 
@@ -1609,6 +1655,12 @@ class DeepseekV41Engram(nn.Module):
             query_shard: Optional attention-TP query shard plan.
             prefetched: Pre-gathered ``mxfp8_rows(hash_ids)`` when
                 ``serves_mxfp8_rows(hash_ids)`` holds, or None to gather here.
+            out: Optional contiguous output buffer matching ``hidden_states``;
+                may alias ``hidden_states`` when the caller owns it exclusively.
+            mhc_post: Optional ``(x_prev, post_mix, comb_mix)`` tuple of an
+                unfinished mHC post-mapping on ``hidden_states``; fused with
+                Engram gating on CUDA without materializing the post-mapped
+                residual streams. Mutually exclusive with ``out``.
 
         Returns:
             Updated hidden states with the same shape and dtype as
@@ -1623,13 +1675,40 @@ class DeepseekV41Engram(nn.Module):
             raise ValueError("Engram hidden states, hashes and mask shapes disagree")
         if token_mask.dtype != torch.bool:
             raise TypeError("Engram token mask must be bool")
+        if mhc_post is not None and out is not None:
+            raise ValueError("Engram mhc_post cannot be combined with out")
+        if mhc_post is not None:
+            x_prev, post_mix, comb_mix = mhc_post
+            if (
+                x_prev.shape != (*shape, self.dim)
+                or post_mix.shape
+                not in ((*shape, self.hc_mult), (*shape, self.hc_mult, 1))
+                or comb_mix.shape != (*shape, self.hc_mult, self.hc_mult)
+                or x_prev.dtype != hidden_states.dtype
+                or post_mix.dtype != torch.float32
+                or comb_mix.dtype != torch.float32
+                or any(
+                    t.device != hidden_states.device
+                    for t in (x_prev, post_mix, comb_mix)
+                )
+            ):
+                raise ValueError("Engram mhc_post operands disagree with hidden_states")
+        if out is not None and (
+            out.shape != hidden_states.shape
+            or out.dtype != hidden_states.dtype
+            or out.device != hidden_states.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "Engram out buffer must be contiguous and match hidden_states"
+            )
         if hidden_states.numel() == 0 and query_shard is None:
-            return hidden_states
+            return hidden_states if out is None else out
         if self.serves_mxfp8_rows(hash_ids):
             # The table rows are MXFP8 already: hand wkv its quantized input
             # without the BF16 round trip. No collective runs on this path.
             if hidden_states.numel() == 0:
-                return hidden_states
+                return hidden_states if out is None else out
             codes, scales = (
                 self.mxfp8_rows(hash_ids) if prefetched is None else prefetched
             )
@@ -1652,13 +1731,65 @@ class DeepseekV41Engram(nn.Module):
         else:
             embeddings = self.embed(hash_ids, query_shard=query_shard).flatten(-2)
             if hidden_states.numel() == 0:
-                return hidden_states
+                return hidden_states if out is None else out
             kv, _ = self.wkv(embeddings, block_scale=None, output_dtype=None)
+        if mhc_post is not None:
+            x_prev, post_mix, comb_mix = mhc_post
+            if (
+                hidden_states.device.type == "cuda"
+                and self.hc_mult == 4
+                and hidden_states.dtype == torch.bfloat16
+                and x_prev.is_contiguous()
+                and hidden_states.is_contiguous()
+                and post_mix.is_contiguous()
+                and comb_mix.is_contiguous()
+            ):
+                from tokenspeed_kernel.ops.residual import (
+                    mhc_post_normalized_dot_gate,
+                )
+
+                return mhc_post_normalized_dot_gate(
+                    x_prev,
+                    hidden_states,
+                    post_mix,
+                    comb_mix,
+                    kv,
+                    self.q_weight,
+                    self.k_weight,
+                    token_mask,
+                    self.eps,
+                )
+            if hidden_states.device.type in ("cuda", "npu"):
+                from tokenspeed_kernel.ops.residual import mhc_post as mhc_post_op
+
+                hidden_states = mhc_post_op(
+                    x_prev.contiguous(),
+                    hidden_states.contiguous(),
+                    post_mix.contiguous(),
+                    comb_mix.contiguous(),
+                )
+                out = hidden_states
+            else:
+                hidden_states = (
+                    post_mix.reshape(*shape, self.hc_mult, 1).float()
+                    * x_prev.float().unsqueeze(-2)
+                    + torch.einsum(
+                        "...ik,...ih->...kh",
+                        comb_mix.float(),
+                        hidden_states.float(),
+                    )
+                ).to(hidden_states.dtype)
         if hidden_states.device.type in ("cuda", "npu"):
             from tokenspeed_kernel.ops.residual import normalized_dot_gate
 
             return normalized_dot_gate(
-                hidden_states, kv, self.q_weight, self.k_weight, token_mask, self.eps
+                hidden_states,
+                kv,
+                self.q_weight,
+                self.k_weight,
+                token_mask,
+                self.eps,
+                out=out,
             )
         key, value = kv.split([self.hc_mult * self.dim, self.dim], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.dim))
@@ -1670,9 +1801,17 @@ class DeepseekV41Engram(nn.Module):
         dot = (h * weight * key).sum(-1) * rstd * self.dim**-0.5
         gate = torch.sigmoid(torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot))
         gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
-        return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
+        updated = (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(
             hidden_states.dtype
         )
+        # Preserve masked rows bitwise even if value contains nonfinite entries.
+        result = torch.where(
+            token_mask.unsqueeze(-1).unsqueeze(-1), updated, hidden_states
+        )
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result
 
 
 @dataclass(frozen=True)

@@ -20,7 +20,6 @@
 
 """Distributed sparse selection over sharded Index-K storage."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -48,7 +47,9 @@ from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
 from tokenspeed_kernel.ops.kvcache.triton_cache_placement import (
     virtual_pages_to_local_table,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 
+from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.distributed.comm_ops import (
     acquire_exchange_input,
     all_gather,
@@ -58,9 +59,11 @@ from tokenspeed.runtime.distributed.comm_ops import (
     lends_exchange_input,
     owned_scores,
     prepare_score_gather,
+    score_gather_takes_rider,
     supports_gather_owned_topk,
 )
 from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
+from tokenspeed.runtime.utils.cuda_stream import StreamFork
 
 # Some leaves offset logits rows in int32: a tile's padded logits stay < 2**31.
 _MAX_TILE_LOGITS = 1 << 31
@@ -218,6 +221,17 @@ def merge_index_candidates(
     valid = selected_scores > -float("inf")
     result = torch.where(valid, result, -1)
     return result, valid.sum(dim=-1, dtype=torch.int32)
+
+
+def warmup_index_candidate_merge(
+    offsets: torch.Tensor, scores: torch.Tensor, *, topk: int, degree: int
+) -> None:
+    """Run :func:`merge_index_candidates`' merge of packed records, without
+    the gather, on ``degree`` copies of one rank's candidates laid out as the
+    gather lands them: its kernels compile for this group and score dtype."""
+    packed = pack_index_candidates(offsets, scores)
+    records = packed.unsqueeze(0).expand(degree, *packed.shape).contiguous()
+    dsa_merge_candidates(records, topk=topk, solution=None)
 
 
 def merge_index_candidates_row_owner(
@@ -450,6 +464,13 @@ def build_dcp_index_metadata(
                 )
             )
         candidate_plans = tuple(plans)
+        # Warm before row count, tiling or a missing query rider rules out
+        # multicast for this particular dummy forward.
+        if is_warming_up() and len(placement.group) > 1:
+            selection = get_global_backend().multicast_selection(placement.group)
+            if selection is not None:
+                for plan in candidate_plans:
+                    selection.warmup(plan)
     elif (
         columns is not None
         and q.shape[0] * columns * _PAGES_BYTES_PER_COLUMN <= _MAX_FORWARD_PAGES_BYTES
@@ -706,6 +727,50 @@ def _score_rows(
     )
 
 
+def _score_owned_rows(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    metadata: DCPIndexMetadata,
+    *,
+    page_size: int,
+    topk: int,
+    softmax_scale: float,
+    initial_tokens: int,
+    local_tokens: int,
+    q_scales: torch.Tensor | None,
+    scores_out: torch.Tensor,
+) -> torch.Tensor:
+    """Local candidates of every row for the owned selections: each prepared
+    tile scores its rows into their rows of ``scores_out``; returns the
+    candidates' int32 ``[rows, topk]`` positions."""
+    rows = q.shape[0]
+    tile = metadata.tile_rows or rows
+
+    def score(start: int, end: int) -> torch.Tensor:
+        return _score_rows(
+            q,
+            weights,
+            index_k_cache,
+            metadata,
+            start,
+            end,
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=softmax_scale,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            q_scales=q_scales,
+            scores_out=scores_out[start:end],
+        )[0]
+
+    if tile >= rows:
+        return score(0, rows)
+    return torch.cat(
+        [score(start, min(rows, start + tile)) for start in range(0, rows, tile)]
+    )
+
+
 def owned_dsa_topk_fits(
     rows: int,
     metadata: DCPIndexMetadata,
@@ -715,16 +780,15 @@ def owned_dsa_topk_fits(
     rider_bytes: int,
 ) -> bool:
     """Whether :func:`select_owned_dsa_topk`, gathering ``rider_bytes`` per
-    rank with the scores, serves ``metadata``'s rows in one tile. Host values
-    only, the same on every rank."""
-    tile_rows = metadata.tile_rows
-    if tile_rows is None:
+    rank with the scores, serves ``metadata``'s rows: over a decode plan's
+    tiles, or else in one tile. Host values only, the same on every rank."""
+    if metadata.tile_rows is None:
         columns = metadata.columns or metadata.local_page_table.shape[1]
         tile_rows = _tile_rows(
             rows, columns, page_size, None, logits_dtype=metadata.logits_dtype
         )
-    if tile_rows < rows:
-        return False
+        if tile_rows < rows:
+            return False
     return dsa_select_owned_candidates_supported(
         ranks=len(metadata.placement.group),
         rows=rows,
@@ -734,10 +798,11 @@ def owned_dsa_topk_fits(
     )
 
 
-def _owned_topm_sent(topk: int) -> int:
+def _owned_topm_sent(topk: int, ranks: int) -> int:
     """Best scores of its ``topk`` candidates a rank gathers per row on the
-    owned top-m path."""
-    return topk // 4
+    owned top-m path: twice its even share of the top-k, so the ranks' best
+    scores outnumber the top-k and a rank is read in full only past that."""
+    return 2 * topk // ranks
 
 
 def owned_topm_score_bytes(
@@ -749,7 +814,7 @@ def owned_topm_score_bytes(
     if max_rows < OWNED_TOPM_MIN_ROWS or not dsa_select_owned_topm_supported(
         ranks=ranks,
         topk=topk,
-        sent=_owned_topm_sent(topk),
+        sent=_owned_topm_sent(topk, ranks),
         score_dtype=score_dtype,
         solution=None,
     ):
@@ -773,6 +838,30 @@ def takes_owned_topm(
     )
 
 
+def owned_dsa_topk_takes_rider(
+    rows: int,
+    *,
+    topk: int,
+    group: tuple[int, ...],
+    score_dtype: torch.dtype,
+    rider_bytes: int,
+) -> bool:
+    """Whether :func:`select_owned_dsa_topk` over ``rows`` rows should carry a
+    rider of ``rider_bytes`` per row in its exchange, rather than the caller
+    gathering the rider on its own beside the scoring. Host values only, the
+    same on every rank."""
+    if len(group) <= 1 or supports_gather_owned_topk(rows, topk, group, rider_bytes):
+        return True
+    sent = (
+        _owned_topm_sent(topk, len(group))
+        if takes_owned_topm(rows, topk, group, score_dtype)
+        else topk
+    )
+    return score_gather_takes_rider(
+        rows, sent * score_dtype.itemsize, rider_bytes, group
+    )
+
+
 def select_owned_dsa_topk(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -785,7 +874,7 @@ def select_owned_dsa_topk(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
-    rider_ready: Callable[[], None] | None,
+    rider_fork: StreamFork | None,
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
@@ -796,10 +885,10 @@ def select_owned_dsa_topk(
 
     Only the candidates' scores are gathered: every rank derives the same
     k-th score from all of them and keeps its own candidates through it, so
-    positions never leave their rank. ``rider`` bytes of every row ride the
-    same all-gather, saving a later gather of the same rows. Where the group's
-    backend merges the candidates itself (:func:`supports_gather_owned_topk`),
-    the rider rides that exchange, which moves only the scores near the k-th.
+    positions never leave their rank. The same all-gather normally carries
+    the ``rider`` bytes. Multicast gathers them separately alongside scoring.
+    If the backend merges candidates itself (:func:`supports_gather_owned_topk`),
+    its exchange carries the rider and only the scores near the k-th.
 
     Args:
         q: Index queries ``[rows, index_heads, head_dim]``, BF16, or FP8 E4M3
@@ -818,9 +907,9 @@ def select_owned_dsa_topk(
         local_tokens: Trailing tokens of each row's window always selected.
         rider: Contiguous uint8 ``[rows, width]`` of this rank, ``width`` a
             multiple of 4, or None.
-        rider_ready: Called once the scores are enqueued and before
-            ``rider`` is read, to order the current stream after the
-            rider's producer; None when ``rider`` is already ordered.
+        rider_fork: Open fork producing the rider, or None if already ordered.
+            Multicast continues the query gather on this fork. Other paths
+            join it before reading the rider.
         q_scales: FP32 ``[rows, index_heads]`` scales of FP8 queries, int32
             UE8M0 scale words of mxfp4 ones, or None.
         out: Preallocated int32 ``[rows, topk]`` local slots.
@@ -837,8 +926,6 @@ def select_owned_dsa_topk(
     rows = q.shape[0]
     if metadata.query_requests.shape != (rows,):
         raise ValueError("DCP index metadata was built for other rows")
-    if metadata.tile_rows is not None and metadata.tile_rows < rows:
-        raise ValueError("Owned decode top-k requires one complete tile")
     if rider is not None and (
         rider.dtype != torch.uint8
         or rider.dim() != 2
@@ -864,7 +951,7 @@ def select_owned_dsa_topk(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             rider=rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
             q_scales=q_scales,
             out=out,
             lens_out=lens_out,
@@ -881,23 +968,56 @@ def select_owned_dsa_topk(
             initial_tokens=initial_tokens,
             local_tokens=local_tokens,
             rider=rider,
-            rider_ready=rider_ready,
+            rider_fork=rider_fork,
             q_scales=q_scales,
             out=out,
             lens_out=lens_out,
         )
     score_dtype = metadata.logits_dtype
+    if (
+        rider_fork is not None
+        and rider is not None
+        and len(metadata.candidate_plans) == 1
+        and not (initial_tokens or local_tokens)
+    ):
+        plan = metadata.candidate_plans[0]
+        selection = get_global_backend().multicast_selection(group)
+        if selection is not None and selection.supports(
+            q,
+            q_scales,
+            plan,
+            rider,
+            page_size=page_size,
+            topk=topk,
+            logits_dtype=score_dtype,
+            index_k_format=metadata.index_k_format,
+        ):
+            # Only the query uses the regular exchange. The score mailbox
+            # has its own clock, so neither stream waits for the other here.
+            with rider_fork.branch():
+                gathered_rider = selection.gather_query(rider)
+            selection.score_and_select(
+                q,
+                q_scales,
+                weights,
+                index_k_cache,
+                softmax_scale,
+                plan,
+                out,
+                lens_out,
+                query_overlap=rider_fork.overlaps,
+            )
+            rider_fork.join()
+            return out, lens_out, gathered_rider
     if len(group) > 1:
         local, gather = prepare_score_gather((rows, topk), score_dtype, q, group, rider)
     else:
         local = torch.empty((rows, topk), device=q.device, dtype=score_dtype)
-    positions, _ = _score_rows(
+    positions = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
@@ -907,8 +1027,8 @@ def select_owned_dsa_topk(
         scores_out=local,
     )
     # The rider's producer may run beside the scoring until here.
-    if rider_ready is not None:
-        rider_ready()
+    if rider_fork is not None:
+        rider_fork.join()
     if len(group) > 1:
         scores, gathered_rider = gather()
     else:
@@ -941,13 +1061,14 @@ def _select_owned_topm(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
-    rider_ready: Callable[[], None] | None,
+    rider_fork: StreamFork | None,
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """:func:`select_owned_dsa_topk` gathering each rank's best quarter of
-    its scores (:func:`takes_owned_topm`), with the same result.
+    """:func:`select_owned_dsa_topk` gathering each rank's best
+    ``_owned_topm_sent`` scores (:func:`takes_owned_topm`), with the same
+    result.
 
     Every rank scores its rows into the region its peers read in place
     (``owned_scores``), so the selection reads a rank in full where its best
@@ -959,13 +1080,11 @@ def _select_owned_topm(
     region = owned_scores(rows * topk * score_dtype.itemsize, group)
     # Peers read them until the value exchange, which each rank enters after its selection.
     scores = region.local.view(score_dtype).view(rows, topk)
-    positions, _ = _score_rows(
+    positions = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        rows,
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
@@ -974,7 +1093,7 @@ def _select_owned_topm(
         q_scales=q_scales,
         scores_out=scores,
     )
-    sent = _owned_topm_sent(topk)
+    sent = _owned_topm_sent(topk, len(group))
     local, gather = prepare_score_gather((rows, sent), score_dtype, q, group, rider)
     dsa_send_owned_topm(
         scores,
@@ -983,8 +1102,8 @@ def _select_owned_topm(
         solution=None,
     )
     # The rider's producer may run beside the scoring until here.
-    if rider_ready is not None:
-        rider_ready()
+    if rider_fork is not None:
+        rider_fork.join()
     gathered_scores, gathered_rider = gather()
     out, lens_out = dsa_select_owned_topm(
         gathered_scores,
@@ -1014,7 +1133,7 @@ def _merge_owned_dsa_topk(
     initial_tokens: int,
     local_tokens: int,
     rider: torch.Tensor | None,
-    rider_ready: Callable[[], None] | None,
+    rider_fork: StreamFork | None,
     q_scales: torch.Tensor | None,
     out: torch.Tensor,
     lens_out: torch.Tensor,
@@ -1023,13 +1142,11 @@ def _merge_owned_dsa_topk(
     every rank's local candidates (:func:`gather_owned_topk`)."""
     group = metadata.placement.group
     scores = torch.empty((q.shape[0], topk), device=q.device, dtype=torch.float32)
-    positions, _ = _score_rows(
+    positions = _score_owned_rows(
         q,
         weights,
         index_k_cache,
         metadata,
-        0,
-        q.shape[0],
         page_size=page_size,
         topk=topk,
         softmax_scale=softmax_scale,
@@ -1041,8 +1158,8 @@ def _merge_owned_dsa_topk(
     gathered_rider = None
     if rider is not None:
         # The rider's producer may run beside the scoring until here.
-        if rider_ready is not None:
-            rider_ready()
+        if rider_fork is not None:
+            rider_fork.join()
         gathered_rider = torch.empty(
             (len(group), *rider.shape), device=q.device, dtype=torch.uint8
         )
@@ -1058,8 +1175,8 @@ def _merge_owned_dsa_topk(
         rider=rider,
         gathered_rider=gathered_rider,
     )
-    if rider is None and rider_ready is not None:
-        rider_ready()
+    if rider is None and rider_fork is not None:
+        rider_fork.join()
     return out, lens_out, gathered_rider
 
 

@@ -119,6 +119,10 @@ the unsharded embedding lookup clamps graph-capture warmup ids. Hidden size,
 `eps` and the mask are compile-time; rows, the window start and width are
 runtime.
 
+Without `input_ids` (None), `embed_weight` holds the rows' embeddings already,
+`[rows, hidden]` with any row stride (a vocab-parallel lookup's reduced rows),
+and row `t` reads `embed_weight[t]`; the same kernel, `HAS_IDS` off.
+
 Tests: `test/ops/test_nextn_input_rmsnorm.py` (every TP1-TP8 window bitwise
 against the eager statements, strided hidden rows, clamped ids, no
 recompilation across row counts).

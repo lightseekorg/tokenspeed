@@ -41,6 +41,7 @@ def make_dsa_decode_plan(
     topk_layout: str = "global_slots",
     index_k_format: str | None = None,
     forced_initial_local: bool = False,
+    required_features: frozenset[str] = frozenset(),
     solution: str | None = None,
     override: str | None = None,
 ) -> dsa.DSADecodePlan:
@@ -57,6 +58,7 @@ def make_dsa_decode_plan(
         batch_invariant=batch_invariant,
         forced_initial_local=forced_initial_local,
         topk_layout=topk_layout,
+        required_features=required_features,
         **dsa._index_k_plane_traits(index_k_cache, head_dim, index_k_format),
     )
     return dsa.dsa_plan(

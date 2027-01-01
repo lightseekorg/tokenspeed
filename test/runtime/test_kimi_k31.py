@@ -756,7 +756,142 @@ def _indexer_attention(*, index_topk: int):
             )
     finally:
         torch.set_default_dtype(default_dtype)
+    # As startup reserves it for the scheduler's decode rows.
+    attention.reserve_decode_topk_workspace(64, torch.device("cuda"))
     return attention
+
+
+def _record_calls(monkeypatch, owner, name, record):
+    """Wrap ``owner.name`` so each call appends ``record(*args, **kwargs)``."""
+    calls, original = [], getattr(owner, name)
+
+    def recorded(*args, **kwargs):
+        calls.append(record(*args, **kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, recorded)
+    return calls
+
+
+@requires_gpu
+def test_prefill_index_topk_warmup_covers_a_long_prefill() -> None:
+    """The startup warmup prepares the GVR prefill plans and, under KVP, the
+    paged candidate scoring a prefill over a long cached prefix runs."""
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+    from tokenspeed_kernel.ops.attention.dsa import dsa_index_candidates, gvr_topk
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel.platform import pdl_enabled
+
+    from tokenspeed.runtime.layers.attention.dcp.placement import CachePlacement
+
+    if not gvr_topk.has_gvr_topk():
+        pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7")
+    host = gvr_topk._gvr_host
+    paged_api = dsa_deep_gemm.deep_gemm
+    attention = _indexer_attention(index_topk=2048)
+    page, slots = 64, 6144
+    pool, _ = _k31_pool("cuda", num_lcm_blocks=(page + slots + 1535) // 1536)
+    plane = pool.get_index_k_buffer(3)
+    kv_slots = torch.arange(page, page + slots, device="cuda", dtype=torch.int64)
+    pool.set_index_k_buffer(
+        3,
+        kv_slots,
+        torch.randn(slots, 128, device="cuda", dtype=torch.bfloat16),
+        write_mask=None,
+    )
+
+    def plans(monkeypatch):
+        return (
+            _record_calls(
+                monkeypatch,
+                host,
+                "warmup_prefill",
+                lambda top_k, cols, *a, dtype=torch.float32, pdl, **k: (
+                    dtype,
+                    top_k,
+                    pdl,
+                ),
+            ),
+            _record_calls(
+                monkeypatch,
+                host,
+                "run_prefill",
+                lambda logits, starts, ends, out, *a, pdl, **k: (
+                    logits.dtype,
+                    out.shape[1],
+                    pdl,
+                ),
+            ),
+            _record_calls(
+                monkeypatch,
+                paged_api,
+                "fp8_fp4_paged_mqa_logits",
+                lambda q, cache, weights, *a, **k: (
+                    q[0].dtype if isinstance(q, tuple) else q.dtype,
+                    tuple((q[0] if isinstance(q, tuple) else q).shape[1:]),
+                    weights.dtype,
+                    "indices" in k,
+                ),
+            ),
+        )
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        warmed_plans, _, warmed_scoring = plans(monkeypatch)
+        with kernel_warmup(enabled=True):
+            attention.warmup_prefill_index_topk(
+                pool,
+                activation_dtype=torch.bfloat16,
+                placement=CachePlacement(1, slots // page + 2, (0, 1), 0),
+            )
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _, served_plans, served_scoring = plans(monkeypatch)
+        # 128 new rows over a cached prefix that fills the workspace.
+        rows = 128
+        ends_cpu = slots - rows + torch.arange(1, rows + 1, dtype=torch.int64)
+        q = torch.randn(rows, 32, 128, device="cuda", dtype=torch.bfloat16)
+        weights = torch.randn(rows, 32 + 128, device="cuda", dtype=torch.bfloat16)[
+            :, 128:
+        ]
+        attention._score_prefill_topk_rows(
+            query=q,
+            max_visible_keys=int(ends_cpu.max()),
+            weights=weights,
+            kv_workspace_slots=kv_slots,
+            row_starts=torch.zeros(rows, device="cuda", dtype=torch.int32),
+            row_ends=ends_cpu.to(device="cuda", dtype=torch.int32),
+            candidate_lens_cpu=ends_cpu,
+            index_k_cache=plane,
+            page_size=page,
+            max_logits_bytes=1 << 30,
+            topk=2048,
+            index_k_format=pool.index_k_format,
+            out=None,
+            lens_out=None,
+        )
+        index_q, q_scales, index_weights, softmax_scale = (
+            attention._scorer_index_query_and_weights(q, weights, plane)
+        )
+        table = (kv_slots[::page] // page).to(torch.int32).view(1, -1)
+        dsa_index_candidates(
+            index_q,
+            index_weights,
+            plane,
+            table,
+            torch.zeros(rows, device="cuda", dtype=torch.int32),
+            ends_cpu.to(device="cuda", dtype=torch.int32),
+            page_size=page,
+            topk=2048,
+            softmax_scale=softmax_scale,
+            initial_tokens=0,
+            local_tokens=0,
+            solution=None,
+            q_scales=q_scales,
+            index_k_format=pool.index_k_format,
+            logits_dtype=attention.indexer_logits_dtype,
+        )
+    assert served_plans and set(served_plans) <= set(warmed_plans)
+    assert all(pdl == pdl_enabled() for _, _, pdl in warmed_plans)
+    assert served_scoring and set(served_scoring) <= set(warmed_scoring)
 
 
 @requires_gpu
@@ -1010,6 +1145,31 @@ def test_the_kvp_decode_topk_merge_holds_no_rows_off_gfx950() -> None:
     torch.nn.Module.__init__(attention)
     attention.owned_decode_topk = True
     assert attention.kvp_decode_topk_merge_capacity(64) == (0, 0)
+
+
+@pytest.mark.skipif(
+    not current_platform().is_cdna4, reason="only gfx950 merges the KVP top-k"
+)
+@pytest.mark.parametrize("kvp_size, merges", [(2, False), (4, False), (8, True)])
+def test_the_kvp_decode_topk_merge_holds_rows_where_packets_cover_the_topk(
+    kvp_size: int, merges: bool
+) -> None:
+    """Two or four ranks' packets cannot hold the top-2048, so their groups
+    keep the gathered selection and allocate no mailbox; eight ranks' can."""
+    from tokenspeed.runtime.distributed import Mapping
+    from tokenspeed.runtime.models import kimi_k31
+
+    attention = object.__new__(kimi_k31.KimiK31SparseMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.owned_decode_topk = True
+    attention.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=8, attn_kvp_size=kvp_size
+    )
+    attention.index_topk = 2048
+    attention.kv_lora_rank, attention.qk_rope_head_dim = 512, 64
+    attention.num_local_heads = 12
+    want = (64, 12 * 576 * 2) if merges else (0, 0)
+    assert attention.kvp_decode_topk_merge_capacity(64) == want
 
 
 def test_k31_layers_take_the_attention_iris_state(
@@ -1716,7 +1876,6 @@ def test_decode_topk_selects_every_visible_key_below_topk(
         page_table=page_table,
         q_len_per_req=q_len_per_req,
         decode_start=0,
-        num_tokens=q_len_per_req,
         num_decode_tokens=q_len_per_req,
         topk=2048,
     )
@@ -1780,7 +1939,6 @@ def test_decode_topk_keeps_the_best_topk_of_a_longer_history(
         page_table=_kernel_page_table(block_ids, "cuda"),
         q_len_per_req=1,
         decode_start=0,
-        num_tokens=1,
         num_decode_tokens=1,
         topk=2048,
     )
@@ -1856,13 +2014,13 @@ def test_decode_topk_scores_the_query_the_index_k_write_quantized(
             page_table=table,
             q_len_per_req=q_len_per_req,
             decode_start=start,
-            num_tokens=start + q_len_per_req,
             num_decode_tokens=q_len_per_req,
             topk=2048,
         )
-        assert (selected.topk_indices[:start] == -1).all()
-        assert (selected.topk_lens[:start] == 0).all()
-        return selected.topk_indices[start:].clone(), selected.topk_lens[start:].clone()
+        # The selections cover the decode rows only, from the first of them.
+        assert selected.row_start == start
+        assert selected.topk_indices.shape[0] == q_len_per_req
+        return selected.topk_indices.clone(), selected.topk_lens.clone()
 
     # The prefill prefix must never enter the query pack or the schedule.
     prefix = 3
@@ -2732,6 +2890,10 @@ def _k31_attention_stack(
     if dsa_kvp_history_prefill(config):
         router.preallocate_history_gather_workspace(context_len)
     router.init_cuda_graph_state(4, max_extend_tokens=256)
+    # As startup reserves it: the batch bound times the decode rows a request feeds.
+    attention.reserve_decode_topk_workspace(
+        config.max_bs * spec_width, torch.device("cuda")
+    )
     return attention, comm, router, pool
 
 
@@ -3902,6 +4064,7 @@ def test_kvp_mxfp4_decode_fuses_index_k_write_and_query_pack(monkeypatch) -> Non
         return GlmDsaDecodeTopK(
             topk_indices=torch.zeros((rows, 64), dtype=torch.int32, device="cuda"),
             topk_lens=torch.ones(rows, dtype=torch.int32, device="cuda"),
+            row_start=0,
         )
 
     monkeypatch.setattr(pool, "set_index_k_buffer_and_pack_query", spy_pack)

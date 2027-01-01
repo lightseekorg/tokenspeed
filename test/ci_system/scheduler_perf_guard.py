@@ -57,6 +57,8 @@ HIT_AND_PINNED = "tokenspeed_scheduler_hit_and_pinned_benchmark"
 GDS_RECOVERY = "tokenspeed_scheduler_gds_benchmark"
 GDS_INTERVALS = "tokenspeed_scheduler_gds_intervals_benchmark"
 HYBRID_POLICY = "tokenspeed_scheduler_hybrid_policy_benchmark"
+HYBRID_CHAIN_EVICTION = "tokenspeed_scheduler_hybrid_chain_eviction_benchmark"
+HYBRID_HOST_SEGMENTS = "tokenspeed_scheduler_hybrid_host_segments_benchmark"
 FORWARD_BATCH = "tokenspeed_scheduler_forward_batch_benchmark"
 BLOCK_POOL = "tokenspeed_scheduler_block_pool_benchmark"
 GROUP_ALLOCATOR = "tokenspeed_scheduler_group_allocator_benchmark"
@@ -93,6 +95,11 @@ GDS_TIERED_EVICTION_FUNCTION = "tokenspeed::PlanTieredDeviceEviction("
 GDS_RECOVERY_FUNCTIONS = (GDS_EVICTION_FUNCTION,)
 GDS_INTERVALS_FUNCTIONS = ("tokenspeed::benchmark::RunGdsIntervalsStep(",)
 HYBRID_POLICY_FUNCTIONS = ("tokenspeed::benchmark::RunHybridPolicyStep(",)
+HYBRID_CHAIN_EVICTION_FUNCTIONS = (
+    "tokenspeed::benchmark::RunHybridChainEvictionStep(",
+)
+HYBRID_HOST_SEGMENTS_FUNCTIONS = ("tokenspeed::benchmark::RunHybridHostSegmentsStep(",)
+HOST_SEGMENTS_ACQUIRE_FUNCTION = "tokenspeed::HostCache::AcquireHostSegments("
 FORWARD_BATCH_FUNCTIONS = ("tokenspeed::benchmark::BuildForwardBatchStep(",)
 BLOCK_POOL_ACQUIRE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolAcquireStep("
 BLOCK_POOL_RELEASE_FUNCTION = "tokenspeed::benchmark::RunBlockPoolReleaseStep("
@@ -127,6 +134,14 @@ GDS_INTERVALS_METRICS: tuple[tuple[str, str | None], ...] = (
 HYBRID_POLICY_METRICS: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("gds", GDS_EVICTION_FUNCTION),
+)
+HYBRID_CHAIN_EVICTION_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("admit", ADMIT_FUNCTION),
+)
+HYBRID_HOST_SEGMENTS_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+    ("acquire", HOST_SEGMENTS_ACQUIRE_FUNCTION),
 )
 FORWARD_BATCH_METRICS: tuple[tuple[str, str | None], ...] = (("build", None),)
 BLOCK_POOL_METRICS: tuple[tuple[str, str | None], ...] = (
@@ -242,6 +257,12 @@ class InstructionCase:
                 str(samples),
                 kv_blocks,
             ]
+        if self.binary == HYBRID_CHAIN_EVICTION:
+            # MODE CHAIN_PAGES EVICT_PAGES WARMUPS REPEATS.
+            return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
+        if self.binary == HYBRID_HOST_SEGMENTS:
+            # MODE NUM_SESSIONS BLOCKS_PER_SESSION SEGMENTS_PER_STEP WARMUPS REPEATS.
+            return [str(bin_dir / self.binary), *self.args, "0", str(samples)]
         if self.binary in (FORWARD_BATCH, BLOCK_POOL, GROUP_ALLOCATOR):
             # Fixed workload args followed by sample/repeat count.
             return [str(bin_dir / self.binary), *self.args, str(samples)]
@@ -505,6 +526,60 @@ INSTRUCTION_CASES = (
         HYBRID_POLICY_METRICS,
     ),
     InstructionCase(
+        "hybrid_chain_eviction_lru_15k",
+        HYBRID_CHAIN_EVICTION,
+        ("hybrid_lru", "240", "200"),
+        1,
+        6,
+        HYBRID_CHAIN_EVICTION_FUNCTIONS,
+        HYBRID_CHAIN_EVICTION_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_chain_eviction_lru_150k",
+        HYBRID_CHAIN_EVICTION,
+        ("hybrid_lru", "2400", "200"),
+        1,
+        6,
+        HYBRID_CHAIN_EVICTION_FUNCTIONS,
+        HYBRID_CHAIN_EVICTION_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_lru_256",
+        HYBRID_HOST_SEGMENTS,
+        ("lru", "256", "4", "1"),
+        2,
+        12,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_lru_2048",
+        HYBRID_HOST_SEGMENTS,
+        ("lru", "2048", "4", "1"),
+        2,
+        12,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_aged_tail_first_256",
+        HYBRID_HOST_SEGMENTS,
+        ("lru_tail_first_aged", "256", "4", "1"),
+        2,
+        8,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_host_segments_aged_tail_first_1024",
+        HYBRID_HOST_SEGMENTS,
+        ("lru_tail_first_aged", "1024", "4", "1"),
+        2,
+        8,
+        HYBRID_HOST_SEGMENTS_FUNCTIONS,
+        HYBRID_HOST_SEGMENTS_METRICS,
+    ),
+    InstructionCase(
         "forward_batch_4k",
         FORWARD_BATCH,
         ("64", "4096"),
@@ -711,6 +786,30 @@ SCALING_CHECKS = (
         "hybrid GDS admission planning with partial Host mirroring stays bounded as checkpoints grow 4x",
     ),
     ScalingCheck(
+        "hybrid_chain_eviction_lru_vs_depth",
+        "admit",
+        "hybrid_chain_eviction_lru_15k",
+        "hybrid_chain_eviction_lru_150k",
+        1.50,
+        "write-back LRU eviction of a fixed Hybrid suffix must not scale per evicted page with chain depth",
+    ),
+    ScalingCheck(
+        "hybrid_host_segments_lru_vs_sessions",
+        "acquire",
+        "hybrid_host_segments_lru_256",
+        "hybrid_host_segments_lru_2048",
+        1.35,
+        "write-back LRU Host segment placement must not scan all resident Host State entries as Host L2 grows 8x",
+    ),
+    ScalingCheck(
+        "hybrid_host_segments_aged_tail_first_vs_sessions",
+        "acquire",
+        "hybrid_host_segments_aged_tail_first_256",
+        "hybrid_host_segments_aged_tail_first_1024",
+        1.35,
+        "tail-first Host segment placement with nonzero retention must not drain aged aligned checkpoints as Host L2 grows 4x",
+    ),
+    ScalingCheck(
         "forward_batch_vs_released_prefix",
         "build",
         "forward_batch_4k",
@@ -839,12 +938,27 @@ def per_sample(low_count: int, high_count: int, low: int, high: int) -> float:
     return (high_count - low_count) / (high - low)
 
 
-def _run(command: Sequence[str], log: Path) -> str:
-    completed = subprocess.run(list(command), capture_output=True, text=True)
+def _run(command: Sequence[str], log: Path, env: Mapping[str, str] | None) -> str:
+    """Runs ``command`` and returns its stdout; ``env`` None inherits ours."""
+    completed = subprocess.run(list(command), capture_output=True, text=True, env=env)
     log.write_text(f"$ {' '.join(command)}\n{completed.stderr}", encoding="utf-8")
     if completed.returncode != 0:
         raise GuardError(f"{command[0]} exited {completed.returncode}; see {log}")
     return completed.stdout
+
+
+def callgrind_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """Returns ``environ`` with the largest glibc thread cache bins.
+
+    A thread cache bin keeps few chunks by default. Whether it is full after a
+    benchmark's setup depends on the heap layout, and then every measured
+    allocation takes malloc's slow path. An unrelated change in setup can flip
+    that and move a count by more than the budget. With a large bin, all
+    allocations take the same path, and an added allocation still counts. 65535
+    chunks per bin is the most that glibc accepts.
+    """
+    tunables = [environ.get("GLIBC_TUNABLES", ""), "glibc.malloc.tcache_count=65535"]
+    return {**environ, "GLIBC_TUNABLES": ":".join(filter(None, tunables))}
 
 
 def measure_instructions(
@@ -861,10 +975,15 @@ def measure_instructions(
             f"--callgrind-out-file={out}",
             *case.command(bin_dir, samples),
         ]
-        _run(command, work / f"{case.name}-{samples}.log")
+        _run(
+            command,
+            work / f"{case.name}-{samples}.log",
+            env=callgrind_environment(os.environ),
+        )
         annotated = _run(
             [annotate, "--inclusive=yes", "--threshold=100", str(out)],
             work / f"{case.name}-{samples}.annotate.log",
+            env=None,
         )
         totals_text = out.read_text(encoding="utf-8", errors="replace")
         counts[samples] = {
@@ -1012,7 +1131,7 @@ def missing_required_symbols(
 
 def _defined_code_symbols(binary_path: Path, nm: str, log: Path) -> set[str]:
     return parse_defined_code_symbols(
-        _run([nm, "-C", "--defined-only", str(binary_path)], log)
+        _run([nm, "-C", "--defined-only", str(binary_path)], log, env=None)
     )
 
 
@@ -1134,6 +1253,7 @@ def run_timing(args: argparse.Namespace) -> int:
                 stdout = _run(
                     [*pin, str(bin_dir / case.binary), *case.args],
                     output / f"{side}-{case.name}-r{round_index}.log",
+                    env=None,
                 )
                 result = json.loads(stdout)
                 for metric in case.metrics:

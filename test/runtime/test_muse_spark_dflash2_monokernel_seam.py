@@ -259,7 +259,7 @@ def test_the_draft_reserves_every_iris_heap_buffer_it_allocates(
     monkeypatch, requests
 ) -> None:
     """What the draft's monokernels allocate on the Iris heap once it exists
-    (the layers', the context write's and the head's mailbox scratch) is
+    (the layers', the context write's and both heads' mailbox scratch) is
     exactly what the draft reserved before, since the heap is created with
     only the reservations on top of its planned size: at one and two
     requests a launch."""
@@ -292,10 +292,16 @@ def test_the_draft_reserves_every_iris_heap_buffer_it_allocates(
 
     monkeypatch.setattr(_iris, "existing_context", Heap)
     monkeypatch.setattr(_iris, "IrisGroup", Group)
-    # The layers', the context write's and the head's scratch, in one group.
-    draft.monokernel_state.prepare(None, None, 0)
-    assert len(allocated) == 3
+    state = draft.monokernel_state
+    state.prepare(None, None, 0)
     assert sum(allocated) == reserved
+    # Verification and proposal generation can overlap. A target tag
+    # must never satisfy a wait in the draft head.
+    assert state.target_scratch.numel() > 0
+    assert state.head_scratch.numel() > 0
+    state.target_scratch.fill_(31)
+    state.head_scratch.fill_(47)
+    assert torch.all(state.target_scratch == 31)
 
 
 def _packed_draft() -> DFlash2DraftModel:
@@ -492,3 +498,41 @@ def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
     one = request_seq_lens(leaf, 1)
     assert one.tolist() == [100]
     assert one.data_ptr() == leaf.decode_seq_lens_buffer.data_ptr()
+
+
+def test_greedy_target_head_rejects_unsupported_inputs_and_refreshes_tags(monkeypatch):
+    from tokenspeed.runtime.models import muse_spark_dflash2_monokernel as seam
+
+    def select(
+        head, *, x, out_ids, scratch, step, peer_bases, compile_only, vocab_mask
+    ):
+        if not compile_only:
+            # A repeated launch tag would let peers read the preceding IDs.
+            assert not torch.equal(scratch[:1], step)
+            scratch[:1].copy_(step)
+            scores = x @ head.T
+            if vocab_mask is not None:
+                allowed = (vocab_mask[: len(x)] & torch.tensor([1, 2])) != 0
+                scores.masked_fill_(~allowed, -torch.inf)
+            out_ids.copy_(scores.argmax(dim=1))
+
+    monkeypatch.setattr(seam, "muse_spark_target_head_decode", select)
+    monkeypatch.setattr(seam.dist, "barrier", lambda group: None)
+    weight = torch.zeros(2, seam.HIDDEN, dtype=torch.bfloat16)
+    weight[0, 0] = weight[1, 1] = 1
+    choose = seam.TargetHeadMonokernel(
+        {8: weight, 16: weight},
+        torch.zeros(4, dtype=torch.int64),
+        torch.zeros(8, dtype=torch.int64),
+        None,
+    )
+    x = torch.zeros(16, seam.HIDDEN, dtype=torch.bfloat16)
+    assert choose(x[:7]) is None
+    assert choose(x.float()) is None
+    assert choose(x[:, 1:]) is None
+    for rows, token in ((8, 1), (16, 0), (8, 0)):
+        x.zero_()
+        x[:, token] = 1
+        torch.testing.assert_close(choose(x[:rows])(None), torch.full((rows,), token))
+        mask = torch.tensor([[1], [2]], dtype=torch.int32).repeat(8, 1)
+        torch.testing.assert_close(choose(x[:rows])(mask), torch.arange(rows) % 2)

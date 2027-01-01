@@ -463,11 +463,14 @@ def gdn_retained_round_kernel(
     STATE_DTYPE: tl.constexpr,
     DOT_PRECISION: tl.constexpr,
     SINGLE_HISTORY_TILE: tl.constexpr,
+    SPLIT_FIRST: tl.constexpr,
 ):
     """Prepare live pages or publish acceptance in one cross-layer launch."""
-    row = tl.program_id(0).to(tl.int64)
+    SPLIT_AXIS: tl.constexpr = 0 if SPLIT_FIRST else 2
+    row = tl.program_id(2 - SPLIT_AXIS).to(tl.int64)
     layer = tl.program_id(1).to(tl.int64)
-    split = tl.program_id(2)
+    split = tl.program_id(SPLIT_AXIS)
+    splits = tl.num_programs(SPLIT_AXIS)
     slot = tl.load(slots + row).to(tl.int64)
     owned = (slot > 0) & (slot < slot_count - 1)
     group = tl.load(group_indices + layer)
@@ -510,7 +513,7 @@ def gdn_retained_round_kernel(
         stride = tl.load(state_strides + layer)
         slot_records = records + layer * record_layer_stride + slot * record_slot_stride
         tiles: tl.constexpr = HV * tl.cdiv(K, BK) * tl.cdiv(V, BV)
-        for tile in tl.range(split, tiles, tl.num_programs(2), num_stages=1):
+        for tile in tl.range(split, tiles, splits, num_stages=1):
             _fold_retained_tile(
                 base + source * stride,
                 base + destination * stride,
@@ -536,9 +539,7 @@ def gdn_retained_round_kernel(
             channel_stride = tl.load(strides + 1)
             tap_stride = tl.load(strides + 2)
             ring_slot = ring + layer * ring_layer_stride + slot * ring_slot_stride
-            for tile in tl.range(
-                split, tl.cdiv(CHANNELS, CONV_BLOCK), tl.num_programs(2)
-            ):
+            for tile in tl.range(split, tl.cdiv(CHANNELS, CONV_BLOCK), splits):
                 _write_retained_taps(
                     ring_slot,
                     conv + destination * page_stride,
@@ -701,3 +702,372 @@ def gdn_retained_prefill_kernel(
                     RING_ROWS,
                     BLOCK,
                 )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "slot_count",
+        "request_count",
+        "read_stride",
+        "write_stride",
+    ],
+    do_not_specialize_on_alignment=["accepted", "request_slots"],
+)
+def gdn_retained_round_select_kernel(
+    slot_state,
+    slots,
+    read_pages,
+    write_pages,
+    request_slots,
+    stopped,
+    accepted,
+    prepared_lengths,
+    prepared_heads,
+    selected_rows,
+    selected_lens,
+    selected_heads,
+    selected_count,
+    batch,
+    slot_count,
+    request_count,
+    read_stride,
+    write_stride,
+    GROUPS: tl.constexpr,
+    GROUP_BLOCK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    TAPS: tl.constexpr,
+    ACCEPT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Update per-row retained metadata and compact rows needing dense folding."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    count = tl.full((), 0, tl.int32)
+    groups = tl.arange(0, GROUP_BLOCK).to(tl.int64)
+    gmask = groups < GROUPS
+    for first in range(tl.cdiv(batch, BLOCK)):
+        row = first.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        valid = row < batch
+        slot = tl.load(slots + row, valid, 0).to(tl.int64)
+        owned = valid & (slot > 0) & (slot < slot_count - 1)
+        w_pages = tl.load(
+            write_pages + groups[:, None] * write_stride + row[None, :],
+            gmask[:, None] & valid[None, :],
+            -1,
+        )
+        if ACCEPT:
+            request = tl.load(request_slots + row, valid, 0).to(tl.int64)
+            owned &= (request > 0) & (request < request_count - 1)
+            ended = tl.load(stopped + request, owned, False)
+            acc_val = tl.load(accepted + row, valid, 1)
+            keep_n = tl.maximum(1, tl.minimum(WIDTH, acc_val))
+            length = tl.load(prepared_lengths + row, valid, 0) + keep_n
+            prev_head = tl.load(prepared_heads + row, valid, 0)
+            head = (tl.where(prev_head > 0, prev_head - 1, TAPS) + keep_n) % (
+                WIDTH + TAPS
+            ) + 1
+            any_pos = tl.sum((w_pages > 0).to(tl.int32), axis=0) > 0
+            pub = owned & any_pos
+            tl.store(slot_state + slot * 2, tl.where(ended, 0, length), pub)
+            tl.store(slot_state + slot * 2 + 1, tl.where(ended, 0, head), pub)
+            keep_row = pub & ended
+            sel_len = length
+            sel_head = head
+        else:
+            cnt = tl.load(slot_state + slot * 2, owned, 0)
+            head = tl.load(slot_state + slot * 2 + 1, owned, 0)
+            overflow = cnt > CAPACITY - WIDTH
+            tl.store(prepared_lengths + row, tl.where(overflow, 0, cnt), valid)
+            tl.store(prepared_heads + row, head, valid)
+            r_pages = tl.load(
+                read_pages + groups[:, None] * read_stride + row[None, :],
+                gmask[:, None] & valid[None, :],
+                -1,
+            )
+            need_any = (
+                tl.sum(
+                    ((w_pages > 0) & ((r_pages != w_pages) | overflow[None, :])).to(
+                        tl.int32
+                    ),
+                    axis=0,
+                )
+                > 0
+            )
+            keep_row = owned & need_any
+            sel_len = tl.where(overflow, cnt, 0)
+            sel_head = head
+
+        prefix = tl.cumsum(keep_row.to(tl.int32), axis=0)
+        idx = (count + prefix - 1).to(tl.int64)
+        tl.store(selected_rows + idx, row.to(tl.int32), keep_row)
+        tl.store(selected_lens + idx, sel_len.to(tl.int32), keep_row)
+        if ACCEPT:
+            tl.store(selected_heads + idx, sel_head.to(tl.int32), keep_row)
+        count += tl.sum(keep_row.to(tl.int32), axis=0)
+    tl.store(selected_count, count)
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
+    do_not_specialize=[
+        "read_stride",
+        "write_stride",
+        "record_slot_stride",
+        "record_layer_stride",
+    ],
+)
+def gdn_retained_round_head_fold_kernel(
+    records,
+    slots,
+    read_pages,
+    write_pages,
+    selected_rows,
+    selected_lens,
+    selected_count,
+    state_addresses,
+    state_strides,
+    group_indices,
+    read_stride,
+    write_stride,
+    record_slot_stride,
+    record_layer_stride,
+    LAYERS: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_DTYPE: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Work-stealing per-value-head fold for single-tile retained history.
+
+    Loads normalized keys and decay weights once per ``(row, layer, value_head)``
+    and streams ``BV``-row strips of the dense state with ``evict_first``.
+    """
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    count = tl.load(selected_count).to(tl.int64)
+    if count <= 0:
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+    NV: tl.constexpr = tl.cdiv(V, BV)
+    total_heads = count * LAYERS * HV
+    pid = tl.program_id(0).to(tl.int64)
+    n_progs = tl.num_programs(0).to(tl.int64)
+    keys = tl.arange(0, BK)
+    k_mask = keys < K
+    for work in tl.range(pid, total_heads, n_progs, num_stages=1):
+        value_head = (work % HV).to(tl.int32)
+        rem = work // HV
+        layer = rem % LAYERS
+        sel = rem // LAYERS
+        group = tl.load(group_indices + layer)
+        row = tl.load(selected_rows + sel).to(tl.int64)
+        source = tl.load(read_pages + group * read_stride + row).to(tl.int64)
+        dest = tl.load(write_pages + group * write_stride + row).to(tl.int64)
+        length = tl.load(selected_lens + sel)
+        if (dest > 0) & ((source != dest) | (length > 0)):
+            base = tl.load(state_addresses + layer).to(tl.pointer_type(STATE_DTYPE))
+            stride = tl.load(state_strides + layer)
+            head_off = value_head.to(tl.int64) * V * K
+            src_page = base + source * stride + head_off
+            dst_page = base + dest * stride + head_off
+            has_source = source > 0
+            if length > 0:
+                slot = tl.load(slots + row).to(tl.int64)
+                slot_records = (
+                    records + layer * record_layer_stride + slot * record_slot_stride
+                )
+                key_head = value_head // (HV // H)
+                rec_row, valid, weights, base_decay = gdn_history_tile(
+                    slot_records,
+                    length,
+                    tl.full((), 0, tl.int32),
+                    value_head,
+                    H,
+                    HV,
+                    K,
+                    V,
+                )
+                norm_k = tl.load(
+                    rec_row[:, None] + key_head * K + keys[None, :],
+                    valid[:, None] & k_mask[None, :],
+                    0.0,
+                )
+                for vi in tl.static_range(NV):
+                    values = vi * BV + tl.arange(0, BV)
+                    v_mask = values < V
+                    corr = (
+                        tl.load(
+                            rec_row[None, :] + H * K + value_head * V + values[:, None],
+                            valid[None, :] & v_mask[:, None],
+                            0.0,
+                        )
+                        * weights[None, :]
+                    )
+                    off = values[:, None] * K + keys[None, :]
+                    mask = v_mask[:, None] & k_mask[None, :]
+                    state = tl.load(
+                        src_page + off,
+                        mask & has_source,
+                        0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    state = tl.where(base_decay > 0, state * base_decay, 0.0)
+                    state = gdn_history_dot(corr, norm_k, state, DOT_PRECISION)
+                    tl.store(dst_page + off, state, mask, eviction_policy="evict_first")
+            else:
+                for vi in tl.static_range(NV):
+                    values = vi * BV + tl.arange(0, BV)
+                    v_mask = values < V
+                    off = values[:, None] * K + keys[None, :]
+                    mask = v_mask[:, None] & k_mask[None, :]
+                    state = tl.load(
+                        src_page + off,
+                        mask & has_source,
+                        0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    tl.store(dst_page + off, state, mask, eviction_policy="evict_first")
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
+    do_not_specialize=[
+        "read_stride",
+        "write_stride",
+        "record_slot_stride",
+        "record_layer_stride",
+        "ring_slot_stride",
+        "ring_layer_stride",
+    ],
+)
+def gdn_retained_round_compact_tile_kernel(
+    records,
+    ring,
+    slots,
+    read_pages,
+    write_pages,
+    selected_rows,
+    selected_lens,
+    selected_heads,
+    selected_count,
+    state_addresses,
+    state_strides,
+    conv_addresses,
+    conv_strides,
+    group_indices,
+    read_stride,
+    write_stride,
+    record_slot_stride,
+    record_layer_stride,
+    ring_slot_stride,
+    ring_layer_stride,
+    LAYERS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    CHANNELS: tl.constexpr,
+    TAPS: tl.constexpr,
+    CONV_BLOCK: tl.constexpr,
+    ACCEPT: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    STATE_DTYPE: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+    SINGLE_HISTORY_TILE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """General work-stealing compact fold (plus conv tap writeback on ACCEPT)."""
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    count = tl.load(selected_count).to(tl.int64)
+    if count <= 0:
+        if ENABLE_PDL:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+    NK: tl.constexpr = tl.cdiv(K, BK)
+    NV: tl.constexpr = tl.cdiv(V, BV)
+    TILES: tl.constexpr = HV * NK * NV
+    pid = tl.program_id(0).to(tl.int64)
+    n_progs = tl.num_programs(0).to(tl.int64)
+    for work in tl.range(pid, count * LAYERS * TILES, n_progs, num_stages=1):
+        tile = (work % TILES).to(tl.int32)
+        rem = work // TILES
+        layer = rem % LAYERS
+        sel = rem // LAYERS
+        group = tl.load(group_indices + layer)
+        row = tl.load(selected_rows + sel).to(tl.int64)
+        dest = tl.load(write_pages + group * write_stride + row).to(tl.int64)
+        source = (
+            dest
+            if ACCEPT
+            else tl.load(read_pages + group * read_stride + row).to(tl.int64)
+        )
+        length = tl.load(selected_lens + sel)
+        if (dest > 0) & (ACCEPT | (source != dest) | (length > 0)):
+            base = tl.load(state_addresses + layer).to(tl.pointer_type(STATE_DTYPE))
+            stride = tl.load(state_strides + layer)
+            slot = tl.load(slots + row).to(tl.int64)
+            _fold_retained_tile(
+                base + source * stride,
+                base + dest * stride,
+                source > 0,
+                records + layer * record_layer_stride + slot * record_slot_stride,
+                length,
+                tile,
+                H,
+                HV,
+                K,
+                V,
+                BK,
+                BV,
+                DOT_PRECISION,
+                SINGLE_HISTORY_TILE,
+            )
+    if ACCEPT and TAPS > 0:
+        CONV_TILES: tl.constexpr = tl.cdiv(CHANNELS, CONV_BLOCK)
+        for cwork in tl.range(pid, count * LAYERS * CONV_TILES, n_progs):
+            ctile = (cwork % CONV_TILES).to(tl.int32)
+            rem = cwork // CONV_TILES
+            layer = rem % LAYERS
+            sel = rem // LAYERS
+            group = tl.load(group_indices + layer)
+            row = tl.load(selected_rows + sel).to(tl.int64)
+            dest = tl.load(write_pages + group * write_stride + row).to(tl.int64)
+            if dest > 0:
+                slot = tl.load(slots + row).to(tl.int64)
+                head = tl.load(selected_heads + sel)
+                conv = tl.load(conv_addresses + layer).to(
+                    tl.pointer_type(ring.dtype.element_ty)
+                )
+                strides = conv_strides + layer * 3
+                page_stride = tl.load(strides)
+                channel_stride = tl.load(strides + 1)
+                tap_stride = tl.load(strides + 2)
+                ring_slot = ring + layer * ring_layer_stride + slot * ring_slot_stride
+                _write_retained_taps(
+                    ring_slot,
+                    conv + dest * page_stride,
+                    channel_stride,
+                    tap_stride,
+                    head,
+                    ctile,
+                    CHANNELS,
+                    TAPS,
+                    WIDTH + TAPS,
+                    CONV_BLOCK,
+                )
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()

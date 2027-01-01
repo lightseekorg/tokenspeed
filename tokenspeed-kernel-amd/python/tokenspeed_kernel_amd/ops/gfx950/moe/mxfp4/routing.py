@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 _ROUTE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -521,9 +522,11 @@ def sigmoid_bias_topk_row_gfx950(
     EP: gl.constexpr,
     TKP: gl.constexpr,
     NORMALIZE_TOPK_WEIGHTS: gl.constexpr,
-    ROUTED_SCALING_FACTOR: gl.constexpr,
+    # A run-time value; the name is kept for callers that pass it by keyword.
+    ROUTED_SCALING_FACTOR,
     X_DTYPE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    STORE_CACHE: gl.constexpr = "",
 ):
     """Select one token's experts as a tournament over per-lane candidates.
 
@@ -650,15 +653,18 @@ def sigmoid_bias_topk_row_gfx950(
         topk_ids_ptr,
         (token * stride_tim + topk_lane * stride_tik).to(gl.int32),
         mask=topk_mask,
+        cache=STORE_CACHE,
     )
     cdna4.buffer_store(
         selected_weights,
         topk_weights_ptr,
         (token * stride_twm + topk_lane * stride_twk).to(gl.int32),
         mask=topk_mask,
+        cache=STORE_CACHE,
     )
 
 
+@cached_launch
 @gluon.jit
 def gluon_sigmoid_bias_topk_gfx950(
     logits_ptr,

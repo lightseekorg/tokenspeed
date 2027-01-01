@@ -662,18 +662,25 @@ class CacheGroupRouter(AttentionBackend):
         """The forward's rows padded with the dummy slot 0 to the rows a
         graph-padded forward carries: the extend span, then a MIXED round's
         decode rows, then the stack buffer's zero tail; decode rows carry their
-        own slots, and a narrower tree verify of one request its window's
-        first ``rows`` (``_tree_verify_rows``). A forward wider than the buffer
-        runs eager and gets a fresh tensor."""
+        own slots, and a narrower tree verify each request's window's leading
+        ``rows / bs`` slots (``_tree_verify_rows``). A forward wider than the
+        buffer runs eager and gets a fresh tensor."""
         locations = self.forward_write_locations(layer, forward_mode)
         if locations.numel() == rows:
             return locations
+        window = self._decode_tokens_per_req
         if (
             forward_mode.is_decode()
             and self._tree_verify_armed
-            and rows < locations.numel() == self._decode_tokens_per_req
+            and rows < locations.numel()
+            and locations.numel() % window == 0
+            and rows % (locations.numel() // window) == 0
         ):
-            return locations[:rows]
+            bs = locations.numel() // window
+            if bs == 1:
+                return locations[:rows]
+            # contiguous: a one-row verify's reshape is a strided view.
+            return locations.view(bs, window)[:, : rows // bs].reshape(-1).contiguous()
         if not forward_mode.is_extend_or_mixed():
             raise ValueError(
                 f"{locations.numel()} {forward_mode.name.lower()} write slots for {rows} rows"
@@ -1123,6 +1130,11 @@ class CacheGroupRouter(AttentionBackend):
 
     def gates_decode_output(self, layer):
         return self._leaf_for(layer).gates_decode_output(layer)
+
+    def can_prepare_cached_extend(self, layer):
+        return self._offload_adapter is None and self._leaf_for(
+            layer
+        ).can_prepare_cached_extend(layer)
 
     def decode_kv_view(self, layer, token_to_kv_pool):
         return self._leaf_for(layer).decode_kv_view(layer, token_to_kv_pool)

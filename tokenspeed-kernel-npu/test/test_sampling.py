@@ -215,3 +215,158 @@ def test_prepare_sampling_scores_native_matches_torch_and_replays(dtype):
         captured.cpu(), replayed_expected.cpu(), atol=1e-5, rtol=1e-5
     )
     assert torch.isneginf(captured[0, 3].cpu())
+
+
+def _ref_philox4x32_uniform(seed: int, c0: int, c1: int) -> float:
+    m0, m1 = 0xD2511F53, 0xCD9E8D57
+    w0, w1 = 0x9E3779B9, 0xBB67AE85
+    mask = 0xFFFFFFFF
+    s = seed & 0xFFFFFFFFFFFFFFFF
+    k0, k1 = s & mask, (s >> 32) & mask
+    x0, x1, x2, x3 = c0 & mask, c1 & mask, 0, 0
+    for _ in range(10):
+        p0 = x0 * m0
+        p1 = x2 * m1
+        x0 = (((p1 >> 32) & mask) ^ x1 ^ k0) & mask
+        x2 = (((p0 >> 32) & mask) ^ x3 ^ k1) & mask
+        x1 = p1 & mask
+        x3 = p0 & mask
+        k0 = (k0 + w0) & mask
+        k1 = (k1 + w1) & mask
+    uniform = float((x0 >> 8) & 0xFFFFFF) * (1.0 / (1 << 24))
+    return max(uniform, torch.finfo(torch.float32).tiny)
+
+
+def _load_kernel_test_utils():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "sampling_kernel_test_utils",
+        Path(__file__).resolve().parents[2] / "tokenspeed-kernel/test/utils.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_chain_verify_coins_ascend_matches_reference_and_replays():
+    from tokenspeed_kernel.ops.sampling import chain_verify_coins
+    from tokenspeed_kernel.ops.sampling.triton.ascend import _ascend_chain_verify_coins
+    from tokenspeed_kernel.selection import select_kernel
+    from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+
+    selected = select_kernel(
+        "sampling",
+        "chain_verify_coins",
+        format_signature(coins=dense_tensor_format(torch.float32)),
+    )
+    assert selected.name == "ascend_chain_verify_coins"
+
+    position = torch.iinfo(torch.int32).max
+    seeds = torch.tensor(
+        [0, 17, 17, 17 + 2**40, 17, -1, -(1 << 62)], dtype=torch.int64, device="npu"
+    )
+    positions = torch.tensor(
+        [0, position, position, position, position - 1, 123456, 789],
+        dtype=torch.int64,
+        device="npu",
+    )
+    slots = torch.tensor([1, 2, 3, 4, 5, 6, 0, 0], dtype=torch.int32, device="npu")
+
+    def run(req_slots, width):
+        rows = req_slots.numel()
+        accept = torch.empty((rows, width), dtype=torch.float32, device="npu")
+        final = torch.empty((rows,), dtype=torch.float32, device="npu")
+        chain_verify_coins(req_slots, seeds, positions, coins=accept, final_coins=final)
+        return accept, final
+
+    accept, final = run(slots, 8)
+    assert ((accept > 0) & (accept < 1)).all()
+    assert ((final > 0) & (final < 1)).all()
+    assert torch.equal(accept[0], accept[1])
+    assert torch.equal(final[0], final[1])
+    assert torch.equal(accept[6], accept[7])
+    assert torch.equal(final[6], final[7])
+    # Change only the high seed bits (slot 1 vs 3), then only round position (slot 1 vs 4).
+    assert not torch.equal(accept[0], accept[2])
+    assert not torch.equal(final[0], final[2])
+    assert not torch.equal(accept[0], accept[3])
+    assert not torch.equal(final[0], final[3])
+    assert not torch.equal(accept[3, 1:], accept[0, :-1])
+    assert (accept != final[:, None]).any(dim=0).all()
+
+    accept_cpu, final_cpu = accept.cpu(), final.cpu()
+    seeds_cpu, pos_cpu, slots_cpu = seeds.cpu(), positions.cpu(), slots.cpu()
+    for row in range(slots.numel()):
+        slot = int(slots_cpu[row].item())
+        seed = int(seeds_cpu[slot].item())
+        round_tag = (int(pos_cpu[slot].item()) & 0xFFFFFFFF) | 0x80000000
+        assert final_cpu[row].item() == _ref_philox4x32_uniform(seed, 0, round_tag)
+        for depth in range(8):
+            assert accept_cpu[row, depth].item() == _ref_philox4x32_uniform(
+                seed, depth + 1, round_tag
+            )
+
+    # Width 1 compiles its own BLOCK=1 bucket; test it before the reuse guard.
+    actual_a1, actual_f1 = run(slots[:1], 1)
+    assert torch.equal(actual_a1, accept[:1, :1])
+    assert torch.equal(actual_f1, final[:1])
+
+    helper = _load_kernel_test_utils()
+    with helper.assert_no_triton_compile(_ascend_chain_verify_coins):
+        for rows, width, stride in ((3, 5, 1), (7, 6, 2), (13, 7, 3)):
+            row_order = torch.arange(rows - 1, -1, -1, device="npu") % slots.numel()
+            reordered = torch.empty_strided(
+                (rows,), (stride,), dtype=slots.dtype, device="npu"
+            )
+            reordered.copy_(slots[row_order])
+            actual_accept, actual_final = run(reordered, width)
+            assert torch.equal(actual_accept, accept[row_order, :width])
+            assert torch.equal(actual_final, final[row_order])
+
+    # Verify NPU Graph capture and replay with mutated request slots.
+    g_slots = torch.zeros(4, dtype=torch.int32, device="npu")
+    g_accept = torch.empty((4, 8), dtype=torch.float32, device="npu")
+    g_final = torch.empty((4,), dtype=torch.float32, device="npu")
+    chain_verify_coins(g_slots, seeds, positions, coins=g_accept, final_coins=g_final)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        chain_verify_coins(
+            g_slots, seeds, positions, coins=g_accept, final_coins=g_final
+        )
+    for live in ([4, 1, 0, 5], [2, 3, 1, 6]):
+        g_slots.copy_(torch.tensor(live, dtype=torch.int32, device="npu"))
+        g_accept.zero_()
+        g_final.zero_()
+        graph.replay()
+        expected_accept, expected_final = run(g_slots, 8)
+        assert torch.equal(g_accept, expected_accept)
+        assert torch.equal(g_final, expected_final)
+    graph.reset()
+
+
+def test_chain_verify_coins_ascend_read_slot_past_int32_offset():
+    from tokenspeed_kernel.ops.sampling import chain_verify_coins
+
+    stride = 2**30 + 1
+    free_bytes, _ = torch.npu.mem_get_info()
+    if free_bytes < (2 * stride + 1) * 4 + 2**30:
+        pytest.skip("requires an 8 GiB strided slot buffer")
+    compact = torch.tensor([1, 2, 3], dtype=torch.int32, device="npu")
+    slots = torch.empty_strided((3,), (stride,), dtype=compact.dtype, device="npu")
+    slots.copy_(compact)
+    seeds = torch.tensor([0, 100, 200, 300], dtype=torch.int64, device="npu")
+    positions = torch.tensor([0, 1024, 2048, 4096], dtype=torch.int64, device="npu")
+    expected_accept = torch.empty((3, 4), dtype=torch.float32, device="npu")
+    expected_final = torch.empty((3,), dtype=torch.float32, device="npu")
+    actual_accept = torch.empty_like(expected_accept)
+    actual_final = torch.empty_like(expected_final)
+    chain_verify_coins(
+        compact, seeds, positions, coins=expected_accept, final_coins=expected_final
+    )
+    chain_verify_coins(
+        slots, seeds, positions, coins=actual_accept, final_coins=actual_final
+    )
+    assert torch.equal(actual_accept, expected_accept)
+    assert torch.equal(actual_final, expected_final)

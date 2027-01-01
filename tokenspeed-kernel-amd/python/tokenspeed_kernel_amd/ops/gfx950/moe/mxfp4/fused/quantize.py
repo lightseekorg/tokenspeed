@@ -27,6 +27,7 @@ from typing import Any, Optional
 
 import torch
 from tokenspeed_kernel_amd._triton import tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.moe._common import (
     RaggedTensorMetadata,
 )
@@ -243,6 +244,7 @@ def _mxfp4_quantize_cdna4_scale_kernel(
     )
 
 
+@cached_launch
 @triton.jit
 def _mxfp4_quantize_cdna4_scale_tiled_kernel(
     x_ptr,

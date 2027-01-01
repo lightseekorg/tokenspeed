@@ -27,10 +27,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 import torch
-from tokenspeed_kernel.ops.attention._signature import (
-    attention_format_signature,
-    mxfp8_attention_format_signature,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     candidate_record_width,
 )
@@ -65,6 +62,7 @@ from tokenspeed_kernel.signature import (
 )
 from tokenspeed_kernel.traits import (
     CANDIDATE_LENS_CPU_FEATURE,
+    FLASHINFER_TIE_ORDER_FEATURE,
     INDEX_K_WORKSPACE_ROWS_FEATURE,
     ROW_STARTS_CPU_FEATURE,
     SLOT_ORDERS,
@@ -196,31 +194,6 @@ def dsa_interleave_rope(
         cos_sin_cache=cos_sin_cache,
         rope_dim=rope_dim,
     )
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -452,6 +425,21 @@ def _index_k_rows_kwargs(
     if index_k_bf16 is not None:
         return {"index_k_bf16": index_k_bf16}
     return {"index_k_fp8": index_k_fp8, "index_k_scale": index_k_scale}
+
+
+def dsa_topk_tie_order_features() -> frozenset[str]:
+    """Features that a model with FlashInfer's tie order requires of its DSA
+    top-k leaves: ``FLASHINFER_TIE_ORDER_FEATURE`` where this platform has a
+    decode and a prefill leaf that declare it. Other platforms keep the leaves
+    they select."""
+    required = frozenset({FLASHINFER_TIE_ORDER_FEATURE})
+    declared = all(
+        KernelRegistry.get().get_for_operator(
+            "attention", operator, features=required, platform=current_platform()
+        )
+        for operator in ("dsa_decode_topk", "dsa_prefill_topk")
+    )
+    return required if declared else frozenset()
 
 
 def select_dsa_prefill_topk_for_rows(
@@ -1420,6 +1408,30 @@ class DSAIndexCandidatePlan:
     pages: DSAIndexCandidatePages
     schedule: object | None
 
+    @property
+    def trt_overlap_sms(self) -> int:
+        """Overlap grid size, also available before allocating its schedule."""
+        assert isinstance(self.schedule, torch.Tensor)
+        # The ordinary schedule has one boundary per SM plus the end sentinel.
+        sm_count = self.schedule.shape[0] - 1
+        return sm_count - 2 if sm_count > 2 else sm_count
+
+    @functools.cached_property
+    def trt_schedule_for_overlap(self) -> torch.Tensor:
+        """Leave room for the concurrent query gather without changing the shared grid."""
+        from tokenspeed_kernel.ops.attention.dsa.trtllm_cutedsl import _paged_schedule
+
+        assert isinstance(self.schedule, torch.Tensor)
+        num_sms = self.trt_overlap_sms
+        if num_sms == self.schedule.shape[0] - 1:
+            return self.schedule
+        return _paged_schedule(
+            self.pages.lengths.view(-1, self.pages.query_group_size),
+            skip_scoring_up_to=0,
+            out=None,
+            num_sms=num_sms,
+        )
+
 
 @dataclass(frozen=True)
 class DSAIndexCandidatePages:
@@ -1669,6 +1681,24 @@ def plan_dsa_index_candidates(
     )
 
 
+def _check_folded_query_kernel(
+    q: torch.Tensor,
+    q_scales: torch.Tensor | None,
+    kernel: SelectedKernel,
+    spec: KernelSpec,
+) -> None:
+    # Any other kernel would requantize the already quantized queries.
+    if (
+        q.dtype == torch.float8_e4m3fn
+        and q_scales is None
+        and "folded_query_weights" not in spec.features
+    ):
+        raise ValueError(
+            f"{kernel.name} does not take FP8 queries with scales folded into "
+            "the weights; pass their per-head scales"
+        )
+
+
 def _check_index_candidate_pages(
     pages: DSAIndexCandidatePages, *, rows: int, columns: int
 ) -> None:
@@ -1748,9 +1778,13 @@ def dsa_index_candidates(
     rows) receives the scores, -inf for every invalid (-1) offset and NaN
     score. The offsets then come back as their own contiguous matrix.
     ``q_scales`` are FP32 per-head scales for FP8 queries, or int32 UE8M0
-    scale words for mxfp4 (uint8) ones. ``index_k_format`` names the plane's
-    format; None reads ``fp8_scaled`` or ``bf16`` off its dtype, so an
-    ``mxfp4`` plane must be named.
+    scale words for mxfp4 (uint8) ones. FP8 queries without scales carry them
+    folded into ``weights`` with ``softmax_scale`` 1, as
+    ``quantize_index_query_weights`` and the decode front write them; a
+    kernel taking them declares ``folded_query_weights``
+    (:func:`dsa_decode_index_candidates_take_folded_fp8`). ``index_k_format``
+    names the plane's format; None reads ``fp8_scaled`` or ``bf16`` off its
+    dtype, so an ``mxfp4`` plane must be named.
     The caller validates that topk is a positive power of two during setup.
     """
     if scores_out is not None and (
@@ -1777,8 +1811,13 @@ def dsa_index_candidates(
             raise ValueError(
                 "FP8 or mxfp4 candidate queries require matching per-head scales"
             )
-    elif q.dtype in scale_dtypes:
-        raise ValueError("quantized candidate queries require explicit per-head scales")
+    elif q.dtype == torch.uint8 or (
+        q.dtype == torch.float8_e4m3fn and softmax_scale != 1.0
+    ):
+        raise ValueError(
+            "quantized candidate queries require explicit per-head scales, or FP8 "
+            "ones scales folded into the weights with softmax_scale 1"
+        )
     query_requests = query_requests.contiguous()
     causal_lens = causal_lens.contiguous()
     if initial_tokens < 0 or local_tokens < 0 or initial_tokens + local_tokens > topk:
@@ -1849,8 +1888,10 @@ def dsa_index_candidates(
             solution=solution,
             index_k_format=index_k_format,
         )
+        _check_folded_query_kernel(q, q_scales, kernel, spec)
     else:
         kernel, spec = binding.kernel, binding.spec
+        _check_folded_query_kernel(q, q_scales, kernel, spec)
         if decode:
             if initial_tokens or local_tokens:
                 raise ValueError(
@@ -1867,8 +1908,8 @@ def dsa_index_candidates(
             if index_k_format == "mxfp4":
                 if q.dtype != torch.uint8:
                     raise ValueError("MXFP4 candidates require packed queries")
-            elif q_scales is not None:
-                raise ValueError("FP8 decode candidates require unquantized queries")
+            elif q_scales is not None and q.dtype != torch.float8_e4m3fn:
+                raise ValueError("FP8 decode candidates take scales with E4M3 queries")
             with kernel_scope(
                 "attention", binding.mode, q.dtype, kernel_name=kernel.name
             ):
@@ -2259,6 +2300,58 @@ def _candidate_geometry(
     )
 
 
+def dsa_decode_index_candidates_take_folded_fp8(
+    index_k_cache: torch.Tensor,
+    *,
+    index_heads: int,
+    head_dim: int,
+    page_size: int,
+    topk: int,
+    query_group_size: int,
+    logits_dtype: torch.dtype,
+    index_k_format: str,
+) -> bool:
+    """Whether the KVP decode candidates over this plane take FP8 E4M3 index
+    queries whose scales are folded into the head weights (``softmax_scale``
+    1, no ``q_scales``), as the decode front writes them.
+
+    Args:
+        index_k_cache: The rank's Index-K plane.
+        index_heads: Index query heads.
+        head_dim: Index query head width.
+        page_size: Index-K page size.
+        topk: Candidates a row keeps.
+        query_group_size: Consecutive rows of one request.
+        logits_dtype: Score dtype.
+        index_k_format: The plane's format.
+
+    Returns:
+        True when the decode selection for such queries picks a kernel
+        declaring ``folded_query_weights``.
+    """
+    traits = dict(
+        requests=1,
+        index_heads=index_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        topk=topk,
+        query_group_size=query_group_size,
+        logits_dtype=logits_dtype,
+        **_index_k_plane_traits(index_k_cache, head_dim, index_k_format),
+    )
+    try:
+        kernel = select_kernel(
+            "attention",
+            "dsa_decode_index_candidates",
+            format_signature(q=dense_tensor_format(torch.float8_e4m3fn)),
+            traits=traits,
+        )
+        spec = _check_logits_dtype(kernel, logits_dtype)
+    except NoKernelFoundError:
+        return False
+    return "folded_query_weights" in spec.features
+
+
 def plan_dsa_decode_index_candidates(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -2424,6 +2517,7 @@ def dsa_prefill_topk(
     solution: str | None = None,
     kernel_plan: KernelPlan | None = None,
     index_k_format: str | None = None,
+    required_features: frozenset[str] = frozenset(),
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute DSA prefill top-k over packed workspace rows.
 
@@ -2508,6 +2602,9 @@ def dsa_prefill_topk(
         index_k_format: The plane's format: ``"fp8_scaled"``, ``"bf16"`` or
             ``"mxfp4"``. None reads it off ``index_k_cache``'s dtype as above;
             an ``mxfp4`` plane, uint8 too, must be named.
+        required_features: Registry features the leaf must declare besides
+            those that the inputs need, such as
+            ``FLASHINFER_TIE_ORDER_FEATURE``. No leaf with them is an error.
 
     Implementations may accept a strided outer weight dimension, including the
     fused model projection view. q, kv_workspace_slots, row_starts, and row_ends
@@ -2601,15 +2698,15 @@ def dsa_prefill_topk(
         )
     initial_tokens = int(initial_tokens)
     local_tokens = int(local_tokens)
-    required_features = set()
+    features = set(required_features)
     if initial_tokens or local_tokens:
-        required_features.add("forced_initial_local")
+        features.add("forced_initial_local")
     if batch_invariant:
-        required_features.add("batch_invariant")
+        features.add("batch_invariant")
     if has_workspace_rows:
-        required_features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
+        features.add(INDEX_K_WORKSPACE_ROWS_FEATURE)
     if row_starts_cpu is not None:
-        required_features.add(ROW_STARTS_CPU_FEATURE)
+        features.add(ROW_STARTS_CPU_FEATURE)
     signature = _index_query_signature(q.dtype, weights.dtype)
     if kernel_plan is None:
         kernel = select_kernel(
@@ -2617,7 +2714,7 @@ def dsa_prefill_topk(
             "dsa_prefill_topk",
             signature,
             traits=traits,
-            features=frozenset(required_features) if required_features else None,
+            features=frozenset(features) or None,
             solution=solution,
             override=override,
         )
@@ -2629,7 +2726,7 @@ def dsa_prefill_topk(
             "dsa_prefill_topk",
             signature,
             traits=traits,
-            features=frozenset(required_features),
+            features=frozenset(features),
             solution=solution,
             override=override,
         )
@@ -2791,6 +2888,8 @@ class DSADecodeTopKConfig:
     topk_layout: str
     index_k_format: str
     index_k_layout: str
+    # Registry features the scorer must declare besides those of the settings.
+    required_features: frozenset[str] = frozenset()
 
     def traits_and_features(self, q_len: int) -> tuple[dict, frozenset[str]]:
         traits = dict(
@@ -2806,7 +2905,7 @@ class DSADecodeTopKConfig:
         )
         if self.batch_invariant or self.slot_order == "sorted":
             traits["deterministic_logits_dtype"] = self.logits_dtype
-        features = set()
+        features = set(self.required_features)
         if self.topk_layout == "logical_offsets":
             features.add("logical_offsets")
         elif self.topk_layout != "global_slots":
@@ -3274,12 +3373,14 @@ __all__ = [
     "dsa_prefill_dcp_records",
     "dsa_prefill_dcp_records_supported",
     "dsa_prefill_topk",
+    "dsa_topk_tie_order_features",
     "warmup_dsa_prefill_topk",
     "dsa_decode_topk",
     "dsa_plan",
     "dsa_quantize_index_query_mxfp4",
     "plan_dsa_index_candidates",
     "plan_dsa_decode_index_candidates",
+    "dsa_decode_index_candidates_take_folded_fp8",
     "plan_dsa_topk",
     "select_dsa_prefill_topk_for_rows",
 ]

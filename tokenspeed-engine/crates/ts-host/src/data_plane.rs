@@ -47,6 +47,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    path::PathBuf,
     sync::{mpsc, Arc, Condvar, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
@@ -59,7 +60,7 @@ use pyo3::{
 };
 use ts_control::eplb::{ExpertLoad, SlotMoves};
 use ts_control::{
-    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, SpeculativeLanding},
+    event_loop::{DataPlane, DataPlaneError, Dispatch, DpRound, ResumeWatch, SpeculativeLanding},
     ingress::Admission,
     output::{ForwardResult, HistorySeeds, LogprobPlan, NgramWindows},
 };
@@ -76,6 +77,7 @@ use crate::{
 };
 
 mod result_buffers;
+mod resume_watch;
 
 /// A forward the forward thread launched, by launch order.
 pub type ForwardId = u64;
@@ -385,6 +387,7 @@ impl Drop for CompletionExitedGuard {
 pub struct PythonDataPlane {
     /// The Python `HostDataPlane`.
     plane: Py<PyAny>,
+    resume_sampler: Option<(Duration, PathBuf)>,
     /// The rank's shared L2 handle: the loads of a rank that joined a pool
     /// are acknowledged from there.
     shared_l2_handle: Py<shared_l2::Handle>,
@@ -416,6 +419,8 @@ impl PythonDataPlane {
         shared_l2_handle: Py<shared_l2::Handle>,
         forward_lane: bool,
     ) -> Result<Self, String> {
+        let resume_timeout =
+            resume_watch::resolve_timeout(std::env::var(resume_watch::TIMEOUT_ENV))?;
         // Python polls publish copy observations and Host overflow reports before ACKs.
         let cache_lanes = cache_events.is_none()
             && Python::attach(|py| {
@@ -425,7 +430,7 @@ impl PythonDataPlane {
                     .map_err(|error| describe(py, &error))
             })?;
         let signal_poller = Arc::new(SignalPoller::new(cache_lanes, forward_lane));
-        let (guard, plane_control, plane_complete) = Python::attach(|py| {
+        let (guard, plane_control, plane_complete, resume_sampler) = Python::attach(|py| {
             let handle = Py::new(py, signal_poller::Handle::new(signal_poller.clone()))
                 .map_err(|error| describe(py, &error))?;
             plane
@@ -435,13 +440,28 @@ impl PythonDataPlane {
                 .call_method0(py, "control_thread_guard")
                 .and_then(|guard| guard.call_method0(py, "__enter__").map(|_| guard))
                 .map_err(|error| describe(py, &error))?;
-            Ok::<_, String>((guard, plane.clone_ref(py), plane.clone_ref(py)))
+            // Resolve while Python is available. A stalled forward may hold the GIL.
+            let resume_sampler = resume_timeout.map(|timeout| {
+                let executable = py
+                    .import("sys")
+                    .and_then(|sys| sys.getattr("executable"))
+                    .and_then(|value| value.extract::<PathBuf>())
+                    .ok();
+                (timeout, resume_watch::sampler(executable.as_deref()))
+            });
+            Ok::<_, String>((
+                guard,
+                plane.clone_ref(py),
+                plane.clone_ref(py),
+                resume_sampler,
+            ))
         })?;
         let (ops, queue) = mpsc::channel();
         let (launched_forward_tx, launched_forward_rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let mut data_plane = Self {
             plane: plane_control,
+            resume_sampler,
             shared_l2_handle,
             guard: Some(guard),
             ops: Some(ops),
@@ -824,6 +844,11 @@ impl DataPlane for PythonDataPlane {
         self.ask(|reply| Op::ReleaseMemory { tags, reply })
     }
 
+    fn watch_memory_resume(&self, rank: usize) -> Option<ResumeWatch> {
+        let (timeout, sampler) = self.resume_sampler.as_ref()?;
+        resume_watch::start(rank, sampler.clone(), *timeout)
+    }
+
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         let tags = tags.to_vec();
         self.ask(|reply| Op::ResumeMemory { tags, reply })
@@ -1086,6 +1111,15 @@ fn forward_loop(
     }
 }
 
+fn token_id_bytes<'py>(py: Python<'py>, ids: &[i32]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(py, std::mem::size_of_val(ids), |buf| {
+        for (dst, id) in buf.chunks_exact_mut(4).zip(ids) {
+            dst.copy_from_slice(&id.to_le_bytes());
+        }
+        Ok(())
+    })
+}
+
 /// Run one operation; a failure ends the data plane.
 fn run(
     py: Python<'_>,
@@ -1169,21 +1203,26 @@ fn run(
                 plan
             };
             let plan = plan.into_python(py).map_err(python)?;
-            // `(prompt rows (row starts, counts, positions, top k) or None,
-            // sampled top k)`, None for a plan without a batch.
-            let logprobs = logprobs.map(|plan| {
-                (
-                    plan.input.map(|input| {
-                        (
-                            input.row_starts,
-                            input.counts,
-                            input.position_starts,
-                            input.top_k,
-                        )
-                    }),
-                    plan.sampled_top_k,
-                )
-            });
+            // `(prompt rows (row starts, counts, positions, top k, token id
+            // counts, token ids as little-endian i32 bytes) or None, sampled
+            // top k)`, None for a plan without a batch.
+            let logprobs = if let Some(plan) = logprobs {
+                let input = if let Some(input) = plan.input {
+                    Some((
+                        input.row_starts,
+                        input.counts,
+                        input.position_starts,
+                        input.top_k,
+                        input.token_id_counts,
+                        token_id_bytes(py, &input.token_ids).map_err(python)?,
+                    ))
+                } else {
+                    None
+                };
+                Some((input, plan.sampled_top_k))
+            } else {
+                None
+            };
             let ngram = ngram.map(|windows| (windows.tokens, windows.positions));
             let dp = dp.map(|dp| {
                 (
@@ -1466,6 +1505,7 @@ type Completed = (
         Option<TopLogprobBuffers>,
         Option<TopLogprobBuffers>,
         Option<TopLogprobBuffers>,
+        Option<Py<PyAny>>,
     )>,
     Option<Py<PyAny>>,
     Option<Vec<i32>>,
@@ -1487,8 +1527,13 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         request_ends,
         draft_bootstrap_rows,
     ): Completed = plane.call_method1("complete", (launched,))?.extract()?;
-    let (input_token_logprobs, input_top_logprobs, output_top_logprobs, full_vocab_topk) =
-        logprobs.unwrap_or_default();
+    let (
+        input_token_logprobs,
+        input_top_logprobs,
+        output_top_logprobs,
+        full_vocab_topk,
+        input_token_ids_logprobs,
+    ) = logprobs.unwrap_or_default();
     let py = plane.py();
     let floats = |value: Py<PyAny>| result_buffers::float_vector(value.bind(py));
     let top = |(values, ids): TopLogprobBuffers| {
@@ -1511,6 +1556,7 @@ fn complete(plane: &Bound<'_, PyAny>, launched: &Py<PyAny>) -> PyResult<ForwardR
         grammar_terminated_at,
         input_token_logprobs: input_token_logprobs.map(floats).transpose()?,
         input_top_logprobs: input_top_logprobs.map(top).transpose()?,
+        input_token_ids_logprobs: input_token_ids_logprobs.map(floats).transpose()?,
         output_top_logprobs: output_top_logprobs.map(top).transpose()?,
         full_vocab_topk: full_vocab_topk
             .map(|(values, rows)| result_buffers::full_vocab_topk(values.bind(py), rows.bind(py)))

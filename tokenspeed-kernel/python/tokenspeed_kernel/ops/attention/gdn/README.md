@@ -1,5 +1,13 @@
 # GDN kernels
 
+## Decode workspace
+
+FlashInfer caches two index arrays for each batch size and device in its
+pretransposed decode path. The audited host adapter allocates these arrays
+in the registered persistent workspace region, including batch sizes seen
+after warmup. Only these cached arrays need to survive release and resume.
+The output and other temporary tensors retain their usual allocator.
+
 ## Indexed prefill state
 
 `gdn_chunk_prefill` accepts `GdnPrefillStatePages` when the selected scan
@@ -543,6 +551,30 @@ the history capacity fits in one tile, each CTA prepares the rank-one
 updates before loading the dense checkpoint and folds them without a
 history loop.
 The NVIDIA BF16 dot path uses a wider value tile in this case.
+
+A retained round updates the dense state when the next window would
+overflow the arena, a page moves or a request ends. `triton_gdn_retained_round`
+runs a two-stage compact work-stealing launch instead of a sparse
+`(batch, layers, splits)` grid:
+
+1. `gdn_retained_round_select_kernel` updates per-row prepared metadata (or
+   `slot_state` on `ACCEPT=True`) and compacts only rows requiring a dense
+   fold (`overflow | (source != dest)` on prepare; ended requests on commit)
+   into either caller-provided `round_scratch`/`round_count` buffers or the
+   shared Triton workspace.
+2. For single-tile FP32 prepares (`capacity <= 16`, `K <= 128`),
+   `gdn_retained_round_head_fold_kernel` distributes `(selected_row, layer,
+   value_head)` work evenly across all SMs (`num_warps=4` on NVIDIA), loads
+   normalized keys and decay weights once per value head, and streams `BV = 16`
+   state strips with `evict_first` (eliminating per-CTA serial tile loops and
+   cross-rank wave quantization skew). Other shapes, dtypes, capacities, and
+   `ACCEPT=True` commits with conv-tap writeback use
+   `gdn_retained_round_compact_tile_kernel` over the same compacted row list
+   (with a small `2 * sm_count` grid on `ACCEPT=True` so empty-exit launches
+   complete quickly). When supported, all three stages chain via Programmatic
+   Dependent Launch (PDL), and prepare callers may pass `fold_stream`,
+   `fold_ready_event`, and `fold_done_event` to overlap the dense fold with
+   independent full-attention, draft, and input preparation on the main stream.
 
 Retained verify convolution shares the pre-convolution ring update with
 KDA. GDN seeds an empty execution slot from the dense input page, then

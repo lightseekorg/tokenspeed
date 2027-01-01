@@ -28,95 +28,75 @@ from tokenspeed_kernel.platform import current_platform
 DEFAULT_RANDOM_SEED = 48
 
 if TYPE_CHECKING:
-    from transformers import PretrainedConfig
-
+    from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
 
-BUILTIN_SAMPLING_BACKENDS = frozenset(
-    {
-        "greedy",
-        "flashinfer",
-        "flashinfer_full",
-        "triton",
-        "triton_full",
-        "sonic",
-        "ascend_full",
-    }
-)
-_BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
-    name: ImportRef(f"tokenspeed.runtime.sampling.backends.{name}", cls)
-    for name, cls in (
-        ("greedy", "GreedySamplingBackend"),
-        ("flashinfer", "FlashInferSamplingBackend"),
-        ("flashinfer_full", "FlashInferFullSamplingBackend"),
-        ("triton", "TritonSamplingBackend"),
-        ("triton_full", "TritonFullSamplingBackend"),
-    )
+DEFAULT_SAMPLING_BACKEND = "deepinfer"
+_NVIDIA_ONLY_BACKENDS = frozenset({"flashinfer", "sonic"})
+_BUILTIN_BACKEND_SPECS: dict[str, tuple[str, str]] = {
+    "deepinfer": (
+        "tokenspeed.runtime.sampling.backends.deepinfer",
+        "DeepInferSamplingBackend",
+    ),
+    "flashinfer": (
+        "tokenspeed.runtime.sampling.backends.flashinfer",
+        "FlashInferSamplingBackend",
+    ),
+    "greedy": (
+        "tokenspeed.runtime.sampling.backends.greedy",
+        "GreedySamplingBackend",
+    ),
+    "sonic": (
+        "tokenspeed.runtime.sampling.backends.sonic",
+        "SonicSamplingBackend",
+    ),
+    "triton": (
+        "tokenspeed.runtime.sampling.backends.triton",
+        "TritonSamplingBackend",
+    ),
 }
-if current_platform().is_nvidia:
-    _BACKEND_REGISTRY["sonic"] = ImportRef(
-        "tokenspeed.runtime.sampling.backends.sonic", "SonicSamplingBackend"
-    )
-if current_platform().is_npu:
-    _BACKEND_REGISTRY["ascend_full"] = ImportRef(
-        "tokenspeed.runtime.sampling.backends.ascend_full", "AscendFullSamplingBackend"
-    )
+BUILTIN_SAMPLING_BACKENDS = frozenset(_BUILTIN_BACKEND_SPECS)
+_BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
+    name: ImportRef(*spec)
+    for name, spec in _BUILTIN_BACKEND_SPECS.items()
+    if name not in _NVIDIA_ONLY_BACKENDS or current_platform().is_nvidia
+}
 
 
-def _resolve_backend_name(name: str | None) -> str:
+def resolve_sampling_backend_name(name: str | None) -> str:
+    """Resolve an optional sampling backend name using the platform default."""
     if name is not None:
         return name
-    if current_platform().is_nvidia:
-        return "flashinfer"
-    if current_platform().is_npu:
-        return "ascend_full"
-    return "greedy"
-
-
-def _is_sampling_backend_available(backend_name: str) -> bool:
-    """Check if a sampling backend is available."""
     platform = current_platform()
+    if platform.is_nvidia:
+        return "flashinfer"
+    if platform.is_amd:
+        return "greedy"
+    return DEFAULT_SAMPLING_BACKEND
 
-    if backend_name == "greedy":
-        return True
-    if backend_name == "flashinfer":
-        if not platform.is_nvidia:
-            return False
-        try:
-            from tokenspeed.runtime.sampling.backends import flashinfer  # noqa: F401
 
-            return True
-        except ImportError:
-            return False
-    if backend_name == "flashinfer_full":
-        if not platform.is_nvidia:
-            return False
-        try:
-            from tokenspeed.runtime.sampling.backends import (  # noqa: F401
-                flashinfer_full,
-            )
+def sampling_backend_supports_dp_verify(name: str | None) -> bool:
+    """Whether the resolved sampling backend supports Batch-DP verification.
 
-            return True
-        except ImportError:
-            return False
-    if backend_name == "triton":
-        return True
-    if backend_name == "triton_full":
-        return True
-    if backend_name == "sonic":
-        return platform.is_nvidia
-    if backend_name == "ascend_full":
-        if not platform.is_npu:
-            return False
-        try:
-            from tokenspeed.runtime.sampling.backends import ascend_full  # noqa: F401
-
-            return True
-        except ImportError:
-            return False
-    return False
+    Resolves unmodified built-in backends without importing device modules,
+    while checking ``_SUPPORTS_DP_VERIFY`` for plugin backends and overridden
+    built-in names.
+    """
+    resolved_name = resolve_sampling_backend_name(name)
+    entry = _BACKEND_REGISTRY.get(resolved_name)
+    expected = _BUILTIN_BACKEND_SPECS.get(resolved_name)
+    if expected is not None and (
+        entry is None
+        or (isinstance(entry, ImportRef) and (entry.module, entry.qualname) == expected)
+        or (
+            isinstance(entry, type)
+            and (entry.__module__, entry.__qualname__) == expected
+        )
+    ):
+        return resolved_name == "flashinfer"
+    return bool(resolve_sampling_backend_class(resolved_name)._SUPPORTS_DP_VERIFY)
 
 
 def validate_sampling_backend_name(name: str | None) -> None:
@@ -139,7 +119,7 @@ def get_sampling_backend_class(server_args: ServerArgs) -> type[SamplingBackend]
 
 def resolve_sampling_backend_class(name: str | None) -> type[SamplingBackend]:
     """Resolve a registered backend name, using the platform default for None."""
-    name = _resolve_backend_name(name)
+    name = resolve_sampling_backend_name(name)
     if name not in _BACKEND_REGISTRY:
         raise ValueError(
             f"Unknown sampling backend: {name!r}. Available: {list(_BACKEND_REGISTRY)}"
@@ -160,6 +140,7 @@ def create_sampling_backend(
     server_args: ServerArgs,
     *,
     hf_config: PretrainedConfig,
+    eos_token_ids: set[int] | None = None,
     max_bs: int,
     max_draft_tokens_per_req: int,
     device: str,
@@ -176,6 +157,7 @@ def create_sampling_backend(
         SamplingBackendConfig.from_server_args(
             server_args,
             hf_config=hf_config,
+            eos_token_ids=eos_token_ids,
             max_bs=max_bs,
             max_draft_tokens_per_req=max_draft_tokens_per_req,
             device=device,

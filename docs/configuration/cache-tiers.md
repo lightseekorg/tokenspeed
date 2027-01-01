@@ -231,6 +231,11 @@ they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
 
+An external Host L2 allocator caps both `--kvstore-ratio` and `--kvstore-size`
+to the smallest requested or available whole-LCM block count across scheduler
+ranks, with the capped size logged. An unreadable external pool or a rank
+without capacity for one block still stops startup.
+
 ### Lossless Host KV compression
 
 Use `--kvstore-huffman-config` to pack more full-history KV blocks into each
@@ -259,12 +264,15 @@ configuration is
   its temporary reservations. The `Host Huffman L2` startup log reports
   `tail_slots_per_parent`, the number of slots per overflow parent.
 - `chunk_blocks` optionally sets the maximum KV blocks processed together on
-  the GPU, up to the Device group's block count. By default the raw buffer
-  in each direction fits 32 MiB or one larger block, capped by that count.
-  Larger chunks reduce launches but increase GPU memory use. For example,
-  with 3.25 MiB blocks, setting `"chunk_blocks":64` instead of the default 9
-  adds about 715 MiB across both directions, including slots and tails.
-  This does not reduce the tails reserved for the whole write.
+  the GPU, up to the Device group's block count. By default each raw buffer
+  fits 32 MiB or one larger block, capped by that count. Larger chunks reduce
+  launches but increase GPU memory use. With 3.25 MiB blocks, raising
+  `"chunk_blocks"` from 9 to 64 adds about 358 MiB for reads, including slots
+  and tails. Online calibration or staged writes require the same amount
+  again for writes. A saved codebook with direct writes needs only the read
+  buffers. The `Host Huffman writer` startup log reports the selected writer
+  and whether staged buffers were allocated. The whole write still reserves
+  its tails up front.
 - Choose exactly one codebook source. `online` learns from the first
   `target_pages` codec pages on each start. All pages written during calibration and
   background table construction use raw storage and retain their tails.
@@ -693,6 +701,7 @@ The following table lists the peer prefix sharing flags and their defaults:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
+| `--peer-prefix-preconnect` | off | Warm reader links within one memory domain on KV resume before publishing the restored layout. Cross-engine links remain cold. Decode-only workers and workers without peer sharing or Memory Saver log a warning and skip warmup. |
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
@@ -717,7 +726,15 @@ Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
-RDMA devices come from `--disaggregation-ib-device`. Replicas read
+RDMA devices come from `--disaggregation-ib-device`.
+
+Each RDMA device registers the whole Host L2 pool and Device cache. If a large
+pool stops startup with
+`peer prefix sharing: registering N bytes at ADDRESS failed (-202)`, back it with
+2 MiB pages as described in
+[RDMA registration of the Host pool fails](../operations/host-memory-troubleshooting.md#rdma-registration-of-the-host-pool-fails).
+
+Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At
@@ -793,10 +810,11 @@ defaults:
 | `queue_depth` | 32 | Requests in flight on the drive; with `psync`, threads. |
 | `write_queue_depth` | 8 | Of those, at most this many writes. |
 | `max_io_bytes` | 4194304 | Longer ranges are issued as several requests; a multiple of 4096. |
-| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations, and one operation is reserved for reads when `max_operations > 1`. |
+| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations (or up to `max(1, max_operations / 2)` when `clean_reserve_fraction` is set, no read is in flight, and fewer than 10% of Host parents are empty), and one operation is reserved for reads when `max_operations > 1`. |
 | `max_blocks_per_operation` | 4096 | Blocks one operation moves. |
 | `host_blocks_fraction` | 0.25 | The share of Host L2 blocks Disk operations may hold at once. |
-| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the Host clean-reserve watermark (in whole LCM parents) below which background cleaning runs. |
+| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the default Host clean-reserve watermark (in whole LCM parents) when `clean_reserve_fraction` is unset. |
+| `clean_reserve_fraction` | `null` | Optional share of Host L2 blocks in `(0, 1]` to maintain as clean (Disk-backed or empty) reserve, decoupling the cleaning watermark from `write_host_blocks_fraction`. When unset (`null`), falls back to `host_blocks_fraction * write_host_blocks_fraction`. |
 | `max_queued_cleanings` | 65536 | Deprecated compatibility field (must remain positive); cleaning discovers dirty Host entries directly from residency under both GDS and LRU. |
 | `min_prefetch_tokens` | 256 | The fewest tokens past the local hit worth a read. |
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |

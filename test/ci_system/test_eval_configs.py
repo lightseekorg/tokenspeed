@@ -67,7 +67,7 @@ DATASETS = {
         "dataset_args": {"dataset_id": "math-ai/aime25"},
     },
     "aime26": {
-        "count": 16,
+        "count": 19,
         "dataset_args": {"dataset_id": "math-ai/aime26"},
     },
     "gpqa_diamond": {
@@ -284,6 +284,35 @@ def test_muse_spark_aime26_uses_validated_mxfp4_configuration(tp_size, ep_size):
     assert task["score_threshold"] == 0.91
 
 
+def test_glm54_aime26_samples_each_problem_twice_and_retries_once():
+    path = EVAL_CONFIG_DIR / "glm-5.4-mxfp8-mtp-evalscope-aime26-amd.yaml"
+    task = yaml.safe_load(path.read_text(encoding="utf-8"))
+    server_tokens = shlex.split(task["server"]["command"])
+    eval_tokens = shlex.split(task["eval"]["command"])
+    generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
+
+    assert task["triggers"] == ["manual"]
+    assert task["runner"]["labels"] == ["amd-mi350-8gpu"]
+    assert task["retries"] == 1
+    # AMD samples only with this backend; the default ignores temperature and top_p.
+    assert flag_value(server_tokens, "--sampling-backend") == "triton"
+    assert generation_config["temperature"] == 1.0
+    assert generation_config["top_p"] == 0.95
+    assert generation_config["max_tokens"] < int(
+        flag_value(server_tokens, "--max-model-len")
+    )
+    assert flag_value(eval_tokens, "--timeout") == flag_value(
+        server_tokens, "--request-timeout-secs"
+    )
+    # One monokernel launch serves 16 rows; a larger batch takes the regular kernels.
+    assert "--decode-monokernel" in server_tokens
+    rows_per_request = int(flag_value(server_tokens, "--speculative-num-draft-tokens"))
+    assert int(flag_value(eval_tokens, "--eval-batch-size")) * rows_per_request == 16
+    # EvalScope reports the share of right answers with four decimals.
+    answers = 30 * int(flag_value(eval_tokens, "--repeats"))
+    assert round(51 / answers, 4) < task["score_threshold"] <= round(52 / answers, 4)
+
+
 def test_qwen38_flash_next_runs_gsm8k_with_kvstore_enabled():
     path = EVAL_CONFIG_DIR / "qwen3.8-flash-next-fp8-evalscope-gsm8k.yaml"
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -363,6 +392,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
         assert "--disable-kvstore" in server_tokens
         assert "--trust-remote-code" in server_tokens
+        assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
         # Both gates exercise the split prefill graph (encoder and decoder
         # graphs around the eager narrowing layer).
         assert "--disable-prefill-graph" not in server_tokens
@@ -379,6 +409,61 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         else:
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
+            assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
+
+
+@pytest.mark.parametrize(
+    ("filename", "name", "label"),
+    [
+        (
+            "deepseek-v4.1-flash-dspark-evalscope-aime26.yaml",
+            "eval-deepseek-v4.1-flash-dspark-aime26",
+            "b200-4gpu",
+        ),
+        (
+            "deepseek-v4.1-flash-dspark-evalscope-aime26-amd.yaml",
+            "eval-deepseek-v4.1-flash-dspark-aime26-amd",
+            "amd-mi350-4gpu",
+        ),
+    ],
+)
+def test_deepseek_v41_flash_dspark_aime26_uses_deepinfer_sampling(
+    filename, name, label
+):
+    path = EVAL_CONFIG_DIR / filename
+    task = yaml.safe_load(path.read_text(encoding="utf-8"))
+    server_tokens = shlex.split(task["server"]["command"])
+    eval_tokens = shlex.split(task["eval"]["command"])
+    generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
+
+    assert task["name"] == name
+    assert task["triggers"] == ["manual", "nightly"]
+    assert task["retries"] == 1
+    assert task["runner"]["labels"] == [label]
+    assert (
+        flag_value(server_tokens, "--model") == "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    )
+    assert flag_value(server_tokens, "--speculative-algorithm") == "DSPARK"
+    assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
+    assert flag_value(server_tokens, "--reasoning-parser") == "deepseek_v41"
+    assert flag_value(server_tokens, "--tensor-parallel-size") == "4"
+    if label == "b200-4gpu":
+        assert "--enable-expert-parallel" in server_tokens
+        assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
+    else:
+        assert "--enable-expert-parallel" not in server_tokens
+        assert "--moe-backend" not in server_tokens
+        assert (
+            flag_value(server_tokens, "--deepseek-v41-indexer-query-parallel-size")
+            == "4"
+        )
+    assert flag_value(eval_tokens, "--datasets") == "aime26"
+    assert flag_value(eval_tokens, "--eval-batch-size") == "32"
+    assert "--stream" in eval_tokens
+    assert generation_config["do_sample"] is True
+    assert generation_config["temperature"] == 1.0
+    assert generation_config["top_p"] == 0.95
+    assert task["score_threshold"] == 0.80
 
 
 KIMI_K31_AMD_RECIPE_CONFIGS = (

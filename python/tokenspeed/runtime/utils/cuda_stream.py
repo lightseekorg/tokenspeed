@@ -86,6 +86,8 @@ class StreamFork:
         )
         self._overlap = overlap
         if self._active:
+            assert self.aux_stream is not None
+            assert self.fork_event is not None
             self._current = torch.cuda.current_stream()
             self.fork_event.record(self._current)
             self._joined = True
@@ -98,6 +100,11 @@ class StreamFork:
                 self._overlap = True
                 self._current = None
 
+    @property
+    def overlaps(self) -> bool:
+        """Whether branches of the current scope run beside the main stream."""
+        return self._active and self._overlap and self.aux_stream != self._current
+
     def join(self):
         """Order the main stream after the latest branch without closing the scope.
 
@@ -106,6 +113,7 @@ class StreamFork:
         two dependencies loses its programmatic (PDL) launch.
         """
         if self._active and not self._joined:
+            assert self.join_event is not None
             self.join_event.wait(self._current)
             self._joined = True
 
@@ -116,11 +124,14 @@ class StreamFork:
         join_checkpoint in each scope; later branch work is not part of it.
         """
         if self._active:
+            assert self.aux_stream is not None
+            assert self.checkpoint_event is not None
             self.checkpoint_event.record(self.aux_stream)
 
     def join_checkpoint(self):
         """Order main after the recorded checkpoint, not the whole branch."""
         if self._active:
+            assert self.checkpoint_event is not None
             self.checkpoint_event.wait(self._current)
 
     @contextmanager
@@ -132,6 +143,7 @@ class StreamFork:
         A subsequent join waits for this branch's new completion generation.
         """
         if self._active:
+            assert self.fork_event is not None
             self.fork_event.record(self._current)
         with self.branch():
             yield
@@ -141,6 +153,9 @@ class StreamFork:
         if not self._active:
             yield
             return
+        assert self.aux_stream is not None
+        assert self.fork_event is not None
+        assert self.join_event is not None
         with torch.cuda.stream(self.aux_stream):
             self.fork_event.wait(self.aux_stream)
             yield

@@ -66,7 +66,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
                                    bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                    BlockPool* snapshot_pool, bool stream_device_cache_to_host,
                                    bool write_back_evictions, std::int64_t checkpoint_retention_requests,
-                                   std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins)
+                                   std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound)
     : store_{std::move(groups),
              prefix_granularity,
              pool,
@@ -74,8 +74,9 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              disk_pool,
              snapshot_pool,
              write_back_evictions,
+             checkpoint_retention_requests > 0,
              checkpoint_retention_leaf_distance,
-             reuse_device_pins},
+             use_pinned_entry_bound},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
       write_back_evictions_{write_back_evictions},
       history_{store_.Checkpoints(), checkpoint_retention_requests},
@@ -110,14 +111,13 @@ CacheCoordinator::RecoveryMetadata CacheCoordinator::TrackRecoveryMetadata(const
 }
 
 CacheCoordinator::~CacheCoordinator() {
-    // Dropping the groups releases their Host entries, which the boundary
-    // tree reports to the mutation sink. Its owner (the scheduler) is already
-    // tearing down, so the sink goes first.
+    // Teardown order: detach the external KV sink while the scheduler is
+    // tearing down, drain recorded write-back segments while the rank worker is
+    // still alive, shut down and join the rank worker, then clear groups before
+    // reverse member destruction.
     store_.SetMutationSink(nullptr);
-    // The recorded write-backs and the index entries point at the store's
-    // boundary tree and at the evictor's pending keys: drop them while both
-    // still exist.
     evictor_.ClearSegments();
+    evictor_.Shutdown();
     store_.ClearGroups();
 }
 
@@ -222,7 +222,7 @@ bool CacheCoordinator::CacheIsClearableRetainingStorage(std::span<const CacheBlo
 void CacheCoordinator::ClearCacheRetainingStorage() {
     FatalCheck(ClearDeviceCache(), "retaining-storage clear keeps its Device preflight valid");
     evictor_.InvalidateHostEntries();
-    evictor_.InvalidateDiskEntries();
+    disk_.InvalidateAll();
     store_.Boundaries().ClearAfterCacheClear();
     boundary_routes_disk_enabled_.reset();
     store_.Checkpoints().Clear();
@@ -750,9 +750,9 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
                 if (const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(pool, block)) {
                     if (BoundaryTree::Node* node = store_.Boundaries().Find(key->content_hash)) {
                         if (first_state_group) {
-                            out.resumed_checkpoint_last_use = node->latest_state_access_epoch;
+                            out.resumed_checkpoint_last_use = node->LatestStateAccessEpoch();
                         }
-                        node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+                        store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
                     }
                 }
             }
@@ -815,7 +815,7 @@ CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& p
             }
             out.state_at_prompt_end[i] = std::move(match.blocks.front());
             if (BoundaryTree::Node* node = store_.Boundaries().Find(probe.state_at_prompt_end->hash)) {
-                node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+                store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
             }
         }
     }
@@ -1248,7 +1248,7 @@ void CacheCoordinator::cacheBlocksForGroup(std::size_t group_index, std::span<Ca
             if (blocks[j]) {
                 BoundaryTree::Node* node = store_.Boundaries().Find(keys[j].content_hash);
                 _assert(node != nullptr, "a published State checkpoint has a boundary");
-                node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+                store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
             }
         }
     }
@@ -1483,7 +1483,7 @@ std::int32_t CacheCoordinator::DemoteEntries(std::span<const CacheKey> keys) {
 
 std::uint64_t CacheCoordinator::LatestStateAccessEpoch(const ContentHash& hash) const {
     const BoundaryTree::Node* node = store_.Boundaries().Find(hash);
-    return node == nullptr ? 0 : node->latest_state_access_epoch;
+    return node == nullptr ? 0 : node->LatestStateAccessEpoch();
 }
 
 void CacheCoordinator::recordCheckpoints(const CompletedPages& completed, std::uint64_t access_epoch) {
@@ -1715,7 +1715,7 @@ void CacheCoordinator::RefreshRetainedCheckpoint(std::span<CacheBlockRef> blocks
         if (GroupIsState(key->group_id)) {
             BoundaryTree::Node* node = store_.Boundaries().Find(key->content_hash);
             _assert(node != nullptr, "a cached checkpoint has a boundary-tree node");
-            node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+            store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
         }
     }
 }
@@ -1938,7 +1938,7 @@ void CacheCoordinator::CacheDeviceBlock(CacheBlockRef& block_ref, const CacheKey
     if (GroupIsState(key.group_id)) {
         BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
-        node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+        store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
     }
     if (!store_.MutationSink()) {
         return;
@@ -1971,7 +1971,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                                  BlockPool& pool, bool enable_l3_storage, BlockPool* host_pool, BlockPool* disk_pool,
                                  BlockPool* snapshot_pool, bool stream_device_cache_to_host, bool write_back_evictions,
                                  std::int64_t checkpoint_retention_requests,
-                                 std::int32_t checkpoint_retention_leaf_distance, bool reuse_device_pins) {
+                                 std::int32_t checkpoint_retention_leaf_distance, bool use_pinned_entry_bound) {
     _assert(!specs.empty(), "MakeCoordinator requires at least one spec");
     _assert(prefix_granularity > 0, "prefix_granularity must be > 0");
     _assert(specs.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
@@ -2012,7 +2012,7 @@ CacheCoordinator MakeCoordinator(std::span<const CacheGroupSpec> specs, std::int
                             write_back_evictions,
                             checkpoint_retention_requests,
                             checkpoint_retention_leaf_distance,
-                            reuse_device_pins};
+                            use_pinned_entry_bound};
 }
 
 }  // namespace tokenspeed

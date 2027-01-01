@@ -24,14 +24,13 @@ and the attention output exchange across four ranks."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -364,11 +363,11 @@ def _regular_reduce_conv(dims, parts, taps, ring, slots, positions, chain):
     return folded, conv
 
 
-def _exchange_worker(rank, port, dims, rows, chain):
+def _exchange_worker(rank, init_method, dims, rows, chain):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -531,7 +530,10 @@ def _exchange_worker(rank, port, dims, rows, chain):
 def test_attention_output_exchange_folds_ranks_in_order(dims, rows, chain):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_exchange_worker, args=(port, dims, rows, chain), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _exchange_worker,
+            args=(init_method, dims, rows, chain),
+            nprocs=WORLD,
+            join=True,
+        )

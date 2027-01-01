@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 import torch
+from tokenspeed_kernel.ops.layernorm import nextn_input_rmsnorm
 from torch import nn
 
 from tokenspeed.runtime.configs.glm53_flash_config import Glm53FlashConfig
@@ -38,7 +39,7 @@ from tokenspeed.runtime.layers.attention.dsa.utils import (
 )
 from tokenspeed.runtime.layers.dense.fp8_weight_only import Fp8WeightOnlyLMHead
 from tokenspeed.runtime.layers.layernorm import RMSNorm
-from tokenspeed.runtime.layers.linear import ReplicatedLinear
+from tokenspeed.runtime.layers.linear import ReplicatedLinear, RowParallelLinear
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
@@ -47,6 +48,11 @@ from tokenspeed.runtime.layers.quantization.mxfp4 import (
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+)
+from tokenspeed.runtime.models.deepseek_nextn import (
+    nextn_zero_residual,
+    project_nextn_input,
+    warm_nextn_projection,
 )
 from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.glm53_flash import (
@@ -67,19 +73,28 @@ class Glm53FlashModelNextN(nn.Module):
     ) -> None:
         super().__init__()
         self.mapping = mapping
+        # The draft keeps its own whole token table (loaded from the
+        # checkpoint's, which the target shards over its attention group):
+        # each rank gathers its rows and normalizes the eh_proj input window
+        # it multiplies, with no exchange before the projection.
         self.embed_tokens = VocabParallelEmbedding(
-            config.vocab_size,
-            config.hidden_size,
-            tp_rank=mapping.attn.tp_rank,
-            tp_size=mapping.attn.tp_size,
-            tp_group=mapping.attn.tp_group,
+            config.vocab_size, config.hidden_size
         )
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.eh_proj = nn.Linear(
+        # The checkpoint keeps eh_proj in BF16 (excluded from quantization).
+        # Row-parallel over the attention group: each rank multiplies its
+        # input window, and project_embedding_and_hidden sums the partials.
+        self.eh_proj = RowParallelLinear(
             2 * config.hidden_size,
             config.hidden_size,
             bias=False,
+            input_is_parallel=True,
+            reduce_results=False,
+            quant_config=None,
+            tp_rank=mapping.attn.tp_rank,
+            tp_size=mapping.attn.tp_size,
+            tp_group=mapping.attn.tp_group,
         )
         alt_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
         self.decoder = Glm53FlashDecoderLayer(
@@ -96,6 +111,48 @@ class Glm53FlashModelNextN(nn.Module):
             config.hidden_size,
             eps=config.rms_norm_eps,
         )
+        self.register_buffer(
+            "zero_residual",
+            nextn_zero_residual(mapping, config.hidden_size),
+            persistent=False,
+        )
+
+    def project_embedding_and_hidden(
+        self,
+        input_ids: torch.Tensor,
+        captured_hidden_states: torch.Tensor,
+        *,
+        ctx: ForwardContext | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The decoder's input: ``eh_proj([enorm(embed(input_ids)),
+        hnorm(captured_hidden_states)])``.
+
+        One launch gathers this rank's rows and normalizes the input columns
+        its eh_proj shard multiplies (bitwise those columns of the two norms'
+        concatenation); the group sums the BF16 partial products, each an
+        FP32 sum rounded once, as a row-parallel projection does
+        (``project_nextn_input``, which also gives the residual).
+        """
+        eh_proj = self.eh_proj
+        width = eh_proj.input_size_per_partition
+        window = nextn_input_rmsnorm(
+            self.embed_tokens.weight,
+            input_ids,
+            None,
+            captured_hidden_states,
+            self.enorm.weight,
+            self.hnorm.weight,
+            self.enorm.variance_epsilon,
+            column_start=eh_proj.tp_rank * width,
+            width=width,
+        )
+        return project_nextn_input(
+            eh_proj,
+            window,
+            self.zero_residual,
+            self.decoder.comm_manager,
+            ctx=ctx,
+        )
 
     def forward(
         self,
@@ -104,27 +161,23 @@ class Glm53FlashModelNextN(nn.Module):
         ctx: ForwardContext,
         captured_hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None]:
-        hidden_states = self.embed_tokens(input_ids)
         if captured_hidden_states is None:
             if not ctx.forward_mode.is_idle():
                 raise ValueError(
                     "GLM-5.3-Flash MTP requires captured target hidden states"
                 )
-            captured_hidden_states = hidden_states
-        hidden_states = self.eh_proj(
-            torch.cat(
-                (
-                    self.enorm(hidden_states),
-                    self.hnorm(captured_hidden_states),
-                ),
-                dim=-1,
+            # A DP idle forward carries no rows and only joins the collectives.
+            captured_hidden_states = self.enorm.weight.new_empty(
+                (input_ids.shape[0], self.enorm.weight.shape[0])
             )
+        hidden_states, residual = self.project_embedding_and_hidden(
+            input_ids, captured_hidden_states, ctx=ctx
         )
         hidden_states, residual = self.decoder(
             positions,
             hidden_states,
             ctx,
-            None,
+            residual,
         )
         if not ctx.forward_mode.is_idle():
             hidden_states, _ = self.decoder.comm_manager.final_norm(
@@ -194,9 +247,11 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
         embed: torch.Tensor,
         head: torch.Tensor,
     ) -> None:
-        del self.model.embed_tokens.weight
+        """Share the target's LM head. The draft keeps the whole token table
+        it loaded (``Glm53FlashModelNextN.embed_tokens``); the target's is a
+        vocab-parallel shard."""
+        del embed
         del self.lm_head.weight
-        self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
 
     def quantize_lm_head(self, quantization: str) -> None:
@@ -246,6 +301,15 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
             LogitsMetadata.from_forward_context(ctx),
         )
 
+    def warmup_prefill_boundaries(self, num_tokens: int) -> None:
+        """Warm the all-reduce between a prompt's projection and its layer."""
+        warm_nextn_projection(
+            self.model.eh_proj,
+            self.model.zero_residual,
+            self.model.decoder.comm_manager,
+            num_tokens,
+        )
+
     def get_hot_token_id(self) -> None:
         return None
 
@@ -270,8 +334,14 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
             return None
         return f"model.layers.{layer_id}"
 
+    _EMBED_TOKENS = "model.embed_tokens.weight"
+
     def checkpoint_weight_name_filter(self, name: str) -> bool:
-        return self._nextn_layer_prefix(name) is not None
+        # The NextN layer and the token table the draft keeps whole.
+        return (
+            self._nextn_layer_prefix(name) is not None
+            or self._normalize_checkpoint_name(name) == self._EMBED_TOKENS
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         # Quark MXFP4 checkpoints name block-FP8 weight scales
@@ -282,10 +352,13 @@ class Glm53FlashForConditionalGenerationNextN(nn.Module):
 
         def nextn_weights() -> Iterable[tuple[str, torch.Tensor]]:
             for raw_name, loaded_weight in weights:
+                name = self._normalize_checkpoint_name(raw_name)
+                if name == self._EMBED_TOKENS:
+                    yield name, loaded_weight
+                    continue
                 nextn_prefix = self._nextn_layer_prefix(raw_name)
                 if nextn_prefix is None:
                     continue
-                name = self._normalize_checkpoint_name(raw_name)
                 if "shared_head.head" in name or "embed_tokens" in name:
                     continue
                 if any(

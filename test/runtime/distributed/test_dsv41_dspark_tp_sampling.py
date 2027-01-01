@@ -78,16 +78,21 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
         block_size=width - 1,
         target_layer_ids=[0],
         hidden_size=64,
+        aux_stream=None,
         markov_projection=projection,
         markov_embedding=embedding,
         markov_head=DSparkVanillaMarkov(embedding, projection),
         forward_backbone=lambda *args, **kwargs: base,
-        local_base_logits=lambda hidden, weight: hidden,
+        # The backbone supplies the precomputed local head scores. The
+        # Markov projection still multiplies the actual predecessor embedding.
+        local_base_logits=lambda hidden, weight: (
+            hidden if hidden.ndim == 3 else hidden.float() @ weight.float().T
+        ),
     )
     draft = SimpleNamespace(
         model=model,
         lm_head=head,
-        mapping=SimpleNamespace(attn=head),
+        mapping=SimpleNamespace(attn=head, lm_head=head),
         logits_processor=LogitsProcessor(
             PretrainedConfig(vocab_size=vocab),
             dp_lm_head_tp=False,
@@ -97,7 +102,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
     )
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=rows,
@@ -126,6 +131,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
 
 
 def _prepare_requests(drafter, verifier, order, *, filtered: bool):
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     buffers = drafter.input_buffers
@@ -135,10 +141,13 @@ def _prepare_requests(drafter, verifier, order, *, filtered: bool):
     drafter.runtime_states.reset_draft_probs(slots)
     # Both filters keep just the highest score. Sonic replays its other graph
     # when the batch contains unfiltered requests.
+    # The DeepInfer and Sonic streams use different random keys. Seeds 3
+    # and 4 make the first DeepInfer TP2 draw cross the argmax on each rank.
+    offset = 2 if isinstance(verifier, DeepInferSamplingBackend) else 0
     params = (
         [SamplingParams(temperature=0), SamplingParams(top_p=0.1, seed=order[1])]
         if filtered
-        else [SamplingParams(seed=i) for i in order]
+        else [SamplingParams(seed=i + offset) for i in order]
     )
     verifier.prepare_step(order, order, params, drafter.spec_num_tokens)
     head = drafter.lm_head
@@ -149,7 +158,7 @@ def _prepare_requests(drafter, verifier, order, *, filtered: bool):
 
 @torch.no_grad()
 def _check_tp_drafts(rank, world_size, device, group):
-    for backend in ("flashinfer", "sonic"):
+    for backend in ("flashinfer", "deepinfer", "sonic"):
         drafter, verifier, ctx = _build_drafter(
             rank, world_size, device, group, backend, memory_saver=False
         )
@@ -225,21 +234,29 @@ def _check_verifier(drafter, verifier, ctx):
     check(*run(), filtered=False)
     eager = tokens.clone()
     graphs = {}
+    stream = torch.cuda.Stream()
     try:
         for variant in verifier.cuda_graph_capture_variants(width):
             verifier.prepare_capture_variant(rows, width, variant)
-            run()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                run()
+            torch.cuda.current_stream().wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            with torch.cuda.graph(graph, stream=stream):
                 result = run()
             graphs[variant] = graph, result
         for order, filtered in (([3, 4], True), ([2, 1], False)):
             _prepare_requests(drafter, verifier, order, filtered=filtered)
+            stream.wait_stream(torch.cuda.current_stream())
             graph, result = graphs[verifier.cuda_graph_replay_variant(width)]
-            graph.replay()
+            with torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
             check(*result, filtered=filtered)
         assert torch.equal(tokens, eager.flip(0))
     finally:
+        stream.synchronize()
         for graph, _ in graphs.values():
             graph.reset()
 
@@ -247,24 +264,34 @@ def _check_verifier(drafter, verifier, ctx):
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_distributed_markov_proposals_and_verification(world_size):
     if torch.version.cuda is None:
-        pytest.skip("FlashInfer and Sonic verification require NVIDIA GPUs")
+        pytest.skip("This suite exercises Sonic and DeepInfer on NVIDIA GPUs")
     _run(world_size, _check_tp_drafts)
 
 
 @torch.no_grad()
 def _check_drafting_after_resume(rank, world_size, device, group):
+    from functools import partial
+
+    from tokenspeed_kernel.workspace import register_workspace_region
+
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
 
     # NCCL barriers retain a device scalar in the ordinary allocator.
     barrier = process_group_manager.get_process_group("gloo", group)
-    for backend in ("greedy", "sonic"):
+    for backend in ("greedy", "sonic", "deepinfer"):
         drafter, verifier, ctx = _build_drafter(
             rank, world_size, device, group, backend, memory_saver=True
         )
-        _prepare_requests(drafter, verifier, [1, 2], filtered=False)
-        _check_release_cycles(drafter, ctx, barrier)
+        register_workspace_region(
+            partial(drafter.memory_saver_adapter.named_region, "workspace")
+        )
+        try:
+            _prepare_requests(drafter, verifier, [1, 2], filtered=False)
+            _check_release_cycles(drafter, ctx, barrier)
+        finally:
+            register_workspace_region(None)
 
 
 def _check_release_cycles(drafter, ctx, barrier):
@@ -301,9 +328,13 @@ def _check_release_cycles(drafter, ctx, barrier):
         # Both vocabulary shards contribute to every conditional distribution.
         assert (expected_probs[:, :, ::columns] > 0).all()
         assert drafter.candidates is None and drafter.partials is None
-        retained.extend(
-            (states.draft_probs, drafter._sampled_workspace.kernel_ws.probs)
+        from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
+            DsparkSampledWorkspace,
         )
+
+        retained.extend((states.draft_probs, states.draft_sample_ids))
+        if isinstance(drafter._sampled_workspace, DsparkSampledWorkspace):
+            retained.append(drafter._sampled_workspace.kernel_ws.probs)
     saved = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for cycle in range(3):
         torch.cuda.synchronize()

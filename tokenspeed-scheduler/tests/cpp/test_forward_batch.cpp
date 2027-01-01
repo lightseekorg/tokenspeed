@@ -20,7 +20,7 @@
 
 // ForwardBatch resolves borrowed cache tables into one owned row-major buffer.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <array>
 #include <cstdint>
@@ -94,17 +94,17 @@ std::vector<std::int32_t> PageIds(const GroupSource& source, const BlockTable& t
     return source.allocator.BlockTablePageIds(table);
 }
 
-TEST(ForwardBatch, EmptyOpsProducesEmpty) {
+TEST_CASE("ForwardBatch.EmptyOpsProducesEmpty") {
     ForwardBatch batch{std::vector<ForwardOperation>{}};
 
-    EXPECT_TRUE(batch.empty());
-    EXPECT_EQ(batch.NumExtends(), 0u);
-    EXPECT_TRUE(batch.request_ids.empty());
-    EXPECT_TRUE(batch.block_tables.empty());
-    EXPECT_TRUE(batch.BlockTables().empty());
+    CHECK(batch.empty());
+    CHECK(batch.NumExtends() == 0u);
+    CHECK(batch.request_ids.empty());
+    CHECK(batch.block_tables.empty());
+    CHECK(batch.BlockTables().empty());
 }
 
-TEST(ForwardBatch, OwnsInputWindowsAndPadsAtThePromptBoundaryAfterSourcesDie) {
+TEST_CASE("ForwardBatch.OwnsInputWindowsAndPadsAtThePromptBoundaryAfterSourcesDie") {
     std::optional<ForwardBatch> batch;
     {
         TokenContainer tokens(std::vector<std::int32_t>{1, 2, 3, 4, 5});
@@ -133,15 +133,15 @@ TEST(ForwardBatch, OwnsInputWindowsAndPadsAtThePromptBoundaryAfterSourcesDie) {
         batch.emplace(std::move(operations));
         tokens.Extend(std::vector<std::int32_t>(10000, 101));
     }
-    EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"0", "1", "2", "decode"}));
-    EXPECT_EQ(batch->input_ids, (std::vector<std::int32_t>{1, 2, 3, 3, 4, 5}));
-    EXPECT_EQ(batch->shifted_input_ids, (std::vector<std::int32_t>{2, 3, 4, 4, 5, -1}));
-    EXPECT_EQ(batch->input_lengths, (std::vector<std::int32_t>{3, 3, 0, 1}));
-    EXPECT_EQ(batch->extend_replay_lens, (std::vector<std::int32_t>{0, 1, 0}));
-    EXPECT_EQ(batch->decode_input_ids, (std::vector<std::int32_t>{99}));
+    CHECK(batch->request_ids == (std::vector<std::string>{"0", "1", "2", "decode"}));
+    CHECK(batch->input_ids == (std::vector<std::int32_t>{1, 2, 3, 3, 4, 5}));
+    CHECK(batch->shifted_input_ids == (std::vector<std::int32_t>{2, 3, 4, 4, 5, -1}));
+    CHECK(batch->input_lengths == (std::vector<std::int32_t>{3, 3, 0, 1}));
+    CHECK(batch->extend_replay_lens == (std::vector<std::int32_t>{0, 1, 0}));
+    CHECK(batch->decode_input_ids == (std::vector<std::int32_t>{99}));
 }
 
-TEST(ForwardBatch, ContiguousAndNestedTablesMatchForRealAllocatorIds) {
+TEST_CASE("ForwardBatch.ContiguousAndNestedTablesMatchForRealAllocatorIds") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full", /*packing=*/3);
     GroupSource& swa = sources.AddGroup("swa", /*packing=*/2);
@@ -175,18 +175,17 @@ TEST(ForwardBatch, ContiguousAndNestedTablesMatchForRealAllocatorIds) {
     const auto expected_full1 = PageIds(full, full1);
     const auto expected_swa0 = PageIds(swa, swa0);
     const auto expected_swa1 = PageIds(swa, swa1);
-    EXPECT_EQ(batch.block_tables.at("full").AbsoluteRows(),
-              (std::vector<std::int32_t>{expected_full0[0], expected_full0[1], expected_full0[2], expected_full0[3],
-                                         expected_full1[0], -1, -1, -1}));
-    EXPECT_EQ(
-        batch.block_tables.at("swa").AbsoluteRows(),
-        (std::vector<std::int32_t>{expected_swa0[0], expected_swa0[1], expected_swa0[2], expected_swa1[0], -1, -1}));
-    EXPECT_EQ(nested.at("full"),
-              (std::vector<std::vector<std::int32_t>>{expected_full0, {expected_full1[0], -1, -1, -1}}));
-    EXPECT_EQ(nested.at("swa"), (std::vector<std::vector<std::int32_t>>{expected_swa0, {expected_swa1[0], -1, -1}}));
+    CHECK(batch.block_tables.at("full").AbsoluteRows() ==
+          (std::vector<std::int32_t>{expected_full0[0], expected_full0[1], expected_full0[2], expected_full0[3],
+                                     expected_full1[0], -1, -1, -1}));
+    CHECK(batch.block_tables.at("swa").AbsoluteRows() ==
+          (std::vector<std::int32_t>{expected_swa0[0], expected_swa0[1], expected_swa0[2], expected_swa1[0], -1, -1}));
+    CHECK(nested.at("full") ==
+          (std::vector<std::vector<std::int32_t>>{expected_full0, {expected_full1[0], -1, -1, -1}}));
+    CHECK(nested.at("swa") == (std::vector<std::vector<std::int32_t>>{expected_swa0, {expected_swa1[0], -1, -1}}));
 }
 
-TEST(ForwardBatch, NullHoleZeroAndPaddingMinusOneRemainDistinct) {
+TEST_CASE("ForwardBatch.NullHoleZeroAndPaddingMinusOneRemainDistinct") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& with_hole = full.AddRow({0, 1, 2});
@@ -204,19 +203,19 @@ TEST(ForwardBatch, NullHoleZeroAndPaddingMinusOneRemainDistinct) {
     const ForwardBatch batch{std::move(ops)};
     const auto nested = batch.BlockTables();
     const auto& rows = batch.block_tables.at("full");
-    ASSERT_EQ(batch.block_tables.at("full").AbsoluteRows().size(), 6u);
-    EXPECT_EQ(batch.block_tables.at("full").AbsoluteRows().at(0), 0);
-    EXPECT_EQ(batch.block_tables.at("full").AbsoluteRows().at(4), -1);
-    EXPECT_EQ(rows.Spans(), (std::vector<std::int32_t>{0, 3, 0, 1}));
-    EXPECT_EQ(rows.WindowRows(), (std::vector<std::int32_t>{0, full.allocator.BlockTablePageIds(with_hole)[1],
-                                                            full.allocator.BlockTablePageIds(with_hole)[2],
-                                                            full.allocator.BlockTablePageIds(short_row)[0], -1, -1}));
-    EXPECT_EQ(nested.at("full").at(0).at(0), 0);
-    EXPECT_EQ(nested.at("full").at(1),
-              (std::vector<std::int32_t>{full.allocator.BlockTablePageIds(short_row)[0], -1, -1}));
+    REQUIRE(batch.block_tables.at("full").AbsoluteRows().size() == 6u);
+    CHECK(batch.block_tables.at("full").AbsoluteRows().at(0) == 0);
+    CHECK(batch.block_tables.at("full").AbsoluteRows().at(4) == -1);
+    CHECK(rows.Spans() == (std::vector<std::int32_t>{0, 3, 0, 1}));
+    CHECK(rows.WindowRows() == (std::vector<std::int32_t>{0, full.allocator.BlockTablePageIds(with_hole)[1],
+                                                          full.allocator.BlockTablePageIds(with_hole)[2],
+                                                          full.allocator.BlockTablePageIds(short_row)[0], -1, -1}));
+    CHECK(nested.at("full").at(0).at(0) == 0);
+    CHECK(nested.at("full").at(1) ==
+          (std::vector<std::int32_t>{full.allocator.BlockTablePageIds(short_row)[0], -1, -1}));
 }
 
-TEST(ForwardBatch, CheckpointPageIsThirdStateSlot) {
+TEST_CASE("ForwardBatch.CheckpointPageIsThirdStateSlot") {
     Sources sources;
     GroupSource& state = sources.AddGroup("state", /*packing=*/2);
     auto& row = state.AddRow({1, 2});
@@ -230,11 +229,11 @@ TEST(ForwardBatch, CheckpointPageIsThirdStateSlot) {
     const ForwardBatch batch{std::move(ops)};
     const auto nested = batch.BlockTables();
     const auto ids = PageIds(state, row);
-    EXPECT_EQ(batch.block_tables.at("state").AbsoluteRows(), (std::vector<std::int32_t>{ids[0], ids[1], checkpoint}));
-    EXPECT_EQ(nested.at("state"), (std::vector<std::vector<std::int32_t>>{{ids[0], ids[1], checkpoint}}));
+    CHECK(batch.block_tables.at("state").AbsoluteRows() == (std::vector<std::int32_t>{ids[0], ids[1], checkpoint}));
+    CHECK(nested.at("state") == (std::vector<std::vector<std::int32_t>>{{ids[0], ids[1], checkpoint}}));
 }
 
-TEST(ForwardBatch, MissingGroupAndEmptyTableRowsArePadded) {
+TEST_CASE("ForwardBatch.MissingGroupAndEmptyTableRowsArePadded") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     GroupSource& state = sources.AddGroup("state");
@@ -257,12 +256,12 @@ TEST(ForwardBatch, MissingGroupAndEmptyTableRowsArePadded) {
 
     const ForwardBatch batch{std::move(ops)};
     const auto nested = batch.BlockTables();
-    EXPECT_EQ(nested.at("full").at(1), (std::vector<std::int32_t>{-1, -1}));
-    EXPECT_EQ(nested.at("state").at(0), (std::vector<std::int32_t>{-1, -1}));
-    EXPECT_EQ(nested.at("state").at(1), (std::vector<std::int32_t>{-1, -1}));
+    CHECK(nested.at("full").at(1) == (std::vector<std::int32_t>{-1, -1}));
+    CHECK(nested.at("state").at(0) == (std::vector<std::int32_t>{-1, -1}));
+    CHECK(nested.at("state").at(1) == (std::vector<std::int32_t>{-1, -1}));
 }
 
-TEST(ForwardBatch, ReclaimedPrefixUsesCompactWindowAndRaggedRowsStayAligned) {
+TEST_CASE("ForwardBatch.ReclaimedPrefixUsesCompactWindowAndRaggedRowsStayAligned") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& reclaimed = full.AddRow({1, 2, 3, 4, 5, 6, 7, 8});
@@ -280,16 +279,16 @@ TEST(ForwardBatch, ReclaimedPrefixUsesCompactWindowAndRaggedRowsStayAligned) {
     const ForwardBatch batch{std::move(ops)};
     const auto& table = batch.block_tables.at("full");
 
-    EXPECT_EQ(table.Rows(), 2u);
-    EXPECT_EQ(table.Columns(), 8u);
-    EXPECT_EQ(table.WindowColumns(), 2u);
-    EXPECT_EQ(table.Spans(), (std::vector<std::int32_t>{6, 8, 0, 0}));
-    EXPECT_EQ(table.WindowRows(), (std::vector<std::int32_t>{ids[6], ids[7], -1, -1}));
-    EXPECT_EQ(table.AbsoluteRows(),
-              (std::vector<std::int32_t>{0, 0, 0, 0, 0, 0, ids[6], ids[7], -1, -1, -1, -1, -1, -1, -1, -1}));
+    CHECK(table.Rows() == 2u);
+    CHECK(table.Columns() == 8u);
+    CHECK(table.WindowColumns() == 2u);
+    CHECK(table.Spans() == (std::vector<std::int32_t>{6, 8, 0, 0}));
+    CHECK(table.WindowRows() == (std::vector<std::int32_t>{ids[6], ids[7], -1, -1}));
+    CHECK(table.AbsoluteRows() ==
+          (std::vector<std::int32_t>{0, 0, 0, 0, 0, 0, ids[6], ids[7], -1, -1, -1, -1, -1, -1, -1, -1}));
 }
 
-TEST(ForwardBatch, AllReclaimedRowsKeepLogicalZeroWidthWindow) {
+TEST_CASE("ForwardBatch.AllReclaimedRowsKeepLogicalZeroWidthWindow") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& row = full.AddRow({1, 2, 3, 4});
@@ -302,14 +301,14 @@ TEST(ForwardBatch, AllReclaimedRowsKeepLogicalZeroWidthWindow) {
 
     const ForwardBatch batch{std::move(ops)};
     const auto& table = batch.block_tables.at("full");
-    EXPECT_EQ(table.Columns(), 4u);
-    EXPECT_EQ(table.WindowColumns(), 0u);
-    EXPECT_EQ(table.Spans(), (std::vector<std::int32_t>{4, 4}));
-    EXPECT_TRUE(table.WindowRows().empty());
-    EXPECT_EQ(table.AbsoluteRows(), (std::vector<std::int32_t>{0, 0, 0, 0}));
+    CHECK(table.Columns() == 4u);
+    CHECK(table.WindowColumns() == 0u);
+    CHECK(table.Spans() == (std::vector<std::int32_t>{4, 4}));
+    CHECK(table.WindowRows().empty());
+    CHECK(table.AbsoluteRows() == (std::vector<std::int32_t>{0, 0, 0, 0}));
 }
 
-TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
+TEST_CASE("ForwardBatch.PrefillBeforeDecodeKeepsRowsAligned") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& decode_row = full.AddRow({1});
@@ -339,18 +338,17 @@ TEST(ForwardBatch, PrefillBeforeDecodeKeepsRowsAligned) {
 
     const ForwardBatch batch{std::move(ops)};
     const auto nested = batch.BlockTables();
-    EXPECT_EQ(batch.request_ids, (std::vector<std::string>{"p", "d"}));
+    CHECK(batch.request_ids == (std::vector<std::string>{"p", "d"}));
     // The per-request fields follow the rows through the partition.
-    EXPECT_EQ(batch.request_pool_indices, (std::vector<std::int32_t>{5, 3}));
-    EXPECT_EQ(batch.execution_slots, (std::vector<std::int32_t>{5, 2}));
-    EXPECT_EQ(batch.execution_slot_fresh, (std::vector<bool>{true, false}));
-    EXPECT_EQ(batch.input_lengths, (std::vector<std::int32_t>{2, 1}));
-    EXPECT_EQ(batch.prefill_lengths, (std::vector<std::int32_t>{4, 6}));
-    EXPECT_EQ(nested.at("full").at(0), PageIds(full, prefill_row));
-    EXPECT_EQ(nested.at("full").at(1),
-              (std::vector<std::int32_t>{full.allocator.BlockTablePageIds(decode_row)[0], -1}));
-    EXPECT_EQ(batch.input_ids, (std::vector<std::int32_t>{7, 8}));
-    EXPECT_EQ(batch.decode_input_ids, (std::vector<std::int32_t>{99}));
+    CHECK(batch.request_pool_indices == (std::vector<std::int32_t>{5, 3}));
+    CHECK(batch.execution_slots == (std::vector<std::int32_t>{5, 2}));
+    CHECK(batch.execution_slot_fresh == (std::vector<bool>{true, false}));
+    CHECK(batch.input_lengths == (std::vector<std::int32_t>{2, 1}));
+    CHECK(batch.prefill_lengths == (std::vector<std::int32_t>{4, 6}));
+    CHECK(nested.at("full").at(0) == PageIds(full, prefill_row));
+    CHECK(nested.at("full").at(1) == (std::vector<std::int32_t>{full.allocator.BlockTablePageIds(decode_row)[0], -1}));
+    CHECK(batch.input_ids == (std::vector<std::int32_t>{7, 8}));
+    CHECK(batch.decode_input_ids == (std::vector<std::int32_t>{99}));
 }
 
 ForwardBatch BuildBatchAfterSourcesGoOutOfScope() {
@@ -364,19 +362,19 @@ ForwardBatch BuildBatchAfterSourcesGoOutOfScope() {
     prefill.block_tables.emplace("full", ForwardBlockTable{full.allocator, row, 0});
     ops.emplace_back(std::move(prefill));
     ForwardBatch batch{std::move(ops)};
-    EXPECT_EQ(batch.block_tables.at("full").AbsoluteRows(), ids);
+    CHECK(batch.block_tables.at("full").AbsoluteRows() == ids);
     return batch;
 }
 
-TEST(ForwardBatch, OwnsResolvedSnapshotAfterSourcesAreDestroyed) {
+TEST_CASE("ForwardBatch.OwnsResolvedSnapshotAfterSourcesAreDestroyed") {
     const ForwardBatch batch = BuildBatchAfterSourcesGoOutOfScope();
-    EXPECT_EQ(batch.request_ids, (std::vector<std::string>{"r0"}));
-    ASSERT_EQ(batch.block_tables.at("full").AbsoluteRows().size(), 3u);
+    CHECK(batch.request_ids == (std::vector<std::string>{"r0"}));
+    REQUIRE(batch.block_tables.at("full").AbsoluteRows().size() == 3u);
     const auto nested = batch.BlockTables();
-    EXPECT_EQ(nested.at("full").at(0), batch.block_tables.at("full").AbsoluteRows());
+    CHECK(nested.at("full").at(0) == batch.block_tables.at("full").AbsoluteRows());
 }
 
-TEST(ForwardBatch, OwnsResolvedSnapshotAfterSourceTableIsFreed) {
+TEST_CASE("ForwardBatch.OwnsResolvedSnapshotAfterSourceTableIsFreed") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full", /*packing=*/2);
     auto& row = full.AddRow({1, 2, 3});
@@ -391,14 +389,14 @@ TEST(ForwardBatch, OwnsResolvedSnapshotAfterSourceTableIsFreed) {
     const ForwardBatch copied{batch};
 
     full.allocator.Free(row);
-    EXPECT_TRUE(full.allocator.BlockTablePageIds(row).empty());
-    EXPECT_EQ(batch.block_tables.at("full").AbsoluteRows(), ids);
-    EXPECT_EQ(batch.BlockTables().at("full").at(0), ids);
-    EXPECT_EQ(copied.block_tables.at("full").WindowRows(), ids);
-    EXPECT_EQ(copied.block_tables.at("full").WindowRows().data(), batch.block_tables.at("full").WindowRows().data());
+    CHECK(full.allocator.BlockTablePageIds(row).empty());
+    CHECK(batch.block_tables.at("full").AbsoluteRows() == ids);
+    CHECK(batch.BlockTables().at("full").at(0) == ids);
+    CHECK(copied.block_tables.at("full").WindowRows() == ids);
+    CHECK(copied.block_tables.at("full").WindowRows().data() == batch.block_tables.at("full").WindowRows().data());
 }
 
-TEST(ForwardBatch, AbsoluteRowsMaterializeOnceAcrossThreads) {
+TEST_CASE("ForwardBatch.AbsoluteRowsMaterializeOnceAcrossThreads") {
     Sources sources;
     GroupSource& full = sources.AddGroup("full");
     auto& row = full.AddRow({1, 2, 3, 4, 5});
@@ -421,12 +419,12 @@ TEST(ForwardBatch, AbsoluteRowsMaterializeOnceAcrossThreads) {
     }
     for (auto& thread : threads) thread.join();
 
-    ASSERT_NE(materialized[0], nullptr);
-    for (const auto* rows : materialized) EXPECT_EQ(rows, materialized[0]);
-    EXPECT_EQ(*materialized[0], (std::vector<std::int32_t>{0, 0, 0, expected[3], expected[4]}));
+    REQUIRE(materialized[0] != nullptr);
+    for (const auto* rows : materialized) CHECK(rows == materialized[0]);
+    CHECK(*materialized[0] == (std::vector<std::int32_t>{0, 0, 0, expected[3], expected[4]}));
 }
 
-TEST(ForwardBatch, CarriesExtendReplayAndCheckpointLengthsAlongRows) {
+TEST_CASE("ForwardBatch.CarriesExtendReplayAndCheckpointLengthsAlongRows") {
     std::vector<ForwardOperation> ops;
     PrefillOperation replayed;
     replayed.request_id = "r0";
@@ -449,11 +447,11 @@ TEST(ForwardBatch, CarriesExtendReplayAndCheckpointLengthsAlongRows) {
     ops.emplace_back(std::move(plain));
 
     const ForwardBatch batch{std::move(ops)};
-    EXPECT_EQ(batch.request_ids, (std::vector<std::string>{"r0", "r1", "d0"}));
-    EXPECT_EQ(batch.extend_prefix_lens, (std::vector<std::int32_t>{16, 0}));
-    EXPECT_EQ(batch.extend_replay_lens, (std::vector<std::int32_t>{3, 0}));
-    EXPECT_EQ(batch.extend_state_checkpoint_lens, (std::vector<std::int32_t>{2, 0}));
-    EXPECT_EQ(batch.NumExtends(), 2);
+    CHECK(batch.request_ids == (std::vector<std::string>{"r0", "r1", "d0"}));
+    CHECK(batch.extend_prefix_lens == (std::vector<std::int32_t>{16, 0}));
+    CHECK(batch.extend_replay_lens == (std::vector<std::int32_t>{3, 0}));
+    CHECK(batch.extend_state_checkpoint_lens == (std::vector<std::int32_t>{2, 0}));
+    CHECK(batch.NumExtends() == 2);
 }
 
 }  // namespace

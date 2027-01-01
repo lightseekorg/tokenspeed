@@ -215,7 +215,8 @@ HostCache::HostAllocationBatch HostCache::acquireGdsBlocks(std::span<const std::
     std::vector<std::size_t> ends(groups.size());
     std::iota(ends.begin(), ends.end(), 1);
     if (whole && !ends.empty()) ends = {groups.size()};
-    auto selected = PlanTieredHostAllocation(store_, groups, buckets, ends, allow_logical_loss, false);
+    auto selected =
+        PlanTieredHostAllocation(store_, evictor_.GdsRanker(), groups, buckets, ends, allow_logical_loss, false);
     if (whole && !std::ranges::all_of(selected.accepted, [](bool accepted) { return accepted; })) {
         HostAllocationBatch rejected;
         rejected.blocks.resize(groups.size());
@@ -419,8 +420,8 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (store_.GroupIsState(key.group_id)) {
         node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
-        node->latest_state_access_epoch =
-            std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
+        store_.Boundaries().RaiseLatestStateAccessEpoch(
+            *node, std::max(metadata.eviction.last_access_epoch, metadata.max_access_epoch));
     }
     if (store_.DiskPool() != nullptr && !metadata.demoted && index.Membership(*store_.HostPool()) != prev_membership) {
         if (node == nullptr) {

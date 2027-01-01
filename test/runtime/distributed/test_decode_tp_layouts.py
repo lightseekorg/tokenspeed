@@ -277,9 +277,6 @@ def test_batch_invariant_dense_matches_replicated(tmp_path):
 
 
 def _worker_lm_head(rank: int, rendezvous: str) -> None:
-    from unittest import mock
-
-    from tokenspeed.runtime.layers import logits_processor as lp_module
     from tokenspeed.runtime.layers.logits_processor import (
         LogitsMetadata,
         LogitsProcessor,
@@ -309,16 +306,9 @@ def _worker_lm_head(rank: int, rendezvous: str) -> None:
         own = hidden_full[_own_rows(rank)].contiguous()
         expected = (own @ weight.T)[:, :vocab]
 
-        # The decode path reads the row counts from the host tables: no
-        # count exchange (a device sync) is issued.
+        # Decode reads the row counts from the host tables.
         decode = LogitsMetadata.from_forward_context(_ctx(SimpleNamespace(), rank))
-        with mock.patch.object(
-            lp_module, "all_gather", wraps=lp_module.all_gather
-        ) as ag:
-            logits = processor._get_logits(
-                own, lm_head, decode, require_full_vocab=False
-            )
-            assert ag.call_count == 0
+        logits = processor._get_logits(own, lm_head, decode, require_full_vocab=False)
         assert tuple(logits.shape) == (ROW_COUNTS[rank], vocab)
         torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-5)
 
@@ -336,13 +326,7 @@ def _worker_lm_head(rank: int, rendezvous: str) -> None:
         mixed = LogitsMetadata(
             ForwardMode.DECODE, all_decode_or_idle=False, query_shard=None
         )
-        with mock.patch.object(
-            lp_module, "all_gather", wraps=lp_module.all_gather
-        ) as ag:
-            logits = processor._get_logits(
-                own, lm_head, mixed, require_full_vocab=False
-            )
-            assert ag.call_count == 1
+        logits = processor._get_logits(own, lm_head, mixed, require_full_vocab=False)
         torch.testing.assert_close(logits, expected, atol=1e-5, rtol=1e-5)
 
         # The full forward: a rank whose model selected no logits rows still
@@ -362,6 +346,68 @@ def _worker_lm_head(rank: int, rendezvous: str) -> None:
 def test_lm_head_tp_under_dp_matches_replicated(tmp_path):
     mp.spawn(
         _worker_lm_head, args=((tmp_path / "rv").as_uri(),), nprocs=WORLD, join=True
+    )
+
+
+@torch.no_grad()
+def _worker_dspark_head(rank: int, rendezvous: str) -> None:
+    from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import (
+        DeepseekV41DSpark,
+    )
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.models.deepseek_v41_dspark import (
+        DeepseekV41ForCausalLMDSpark,
+    )
+
+    mapping = _mapping(rank, head_tp=False)
+    init_gloo(rank, rendezvous, mapping)
+    try:
+        vocab, steps = 1000, 5
+        config = SimpleNamespace(
+            text_config=SimpleNamespace(
+                model_type="deepseek_v41", vocab_size=vocab, hidden_size=HIDDEN
+            )
+        )
+        draft = DeepseekV41ForCausalLMDSpark.__new__(DeepseekV41ForCausalLMDSpark)
+        torch.nn.Module.__init__(draft)
+        draft.mapping = mapping
+        with set_default_torch_dtype(torch.bfloat16):
+            draft.lm_head = draft.resolve_lm_head(config, None, "")
+            draft.logits_processor = draft.resolve_logits_processor(config)
+        gen = torch.Generator().manual_seed(971)
+        table = torch.randint(-2, 3, (vocab, HIDDEN), generator=gen).bfloat16()
+        draft.lm_head.weight_loader(draft.lm_head.weight, table)
+        drafter = object.__new__(DeepseekV41DSpark)
+        drafter.draft_model = draft
+        drafter.lm_head = draft.lm_head
+        gen.manual_seed(30 + rank)
+        for counts, decode in (
+            ([2] * WORLD, True),
+            (ROW_COUNTS, True),
+            (ROW_COUNTS, False),
+        ):
+            rows = counts[rank]
+            ctx = _ctx(None, rank, counts)
+            ctx.global_num_tokens = [count * steps for count in counts]
+            ctx.input_num_tokens = rows * steps
+            ctx.all_decode_or_idle = decode
+            hidden = torch.randint(
+                -2, 3, (rows, steps, HIDDEN), generator=gen
+            ).bfloat16()
+            if rows:
+                logits = drafter._block_base_logits(hidden, ctx)
+            else:
+                empty = torch.empty(0, dtype=torch.int64)
+                out = draft.exit_logits(empty, hidden.flatten(0, 1), None, ctx)
+                logits = out.next_token_logits.view(0, steps, vocab)
+            torch.testing.assert_close(logits, hidden @ table.T, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dspark_head_across_dp_returns_each_owners_full_block(tmp_path):
+    mp.spawn(
+        _worker_dspark_head, args=((tmp_path / "rv").as_uri(),), nprocs=WORLD, join=True
     )
 
 

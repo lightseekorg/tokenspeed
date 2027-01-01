@@ -41,7 +41,7 @@ import time
 import uuid
 
 import msgspec
-from tokenspeed_engine import FrontendListener
+from tokenspeed_engine import Frontend, FrontendListener, PendingFrontend
 
 from tokenspeed.runtime.engine import zmq_wire
 from tokenspeed.runtime.engine.io_struct import (
@@ -102,6 +102,10 @@ class Completion:
     output_token_cumulative_probs: list[float] = dataclasses.field(default_factory=list)
     # The prompt logprobs (None for the first position) and their tokens.
     input_token_logprobs: tuple[list[float | None], list[int]] | None = None
+    # The logprobs of the request's own token ids per prompt position
+    # (``token_ids_logprob_rows``): None for the first position and for an
+    # empty list.
+    input_token_ids_logprobs: list[list[float] | None] | None = None
     # With speculative decoding: verify rounds, and accepted tokens per round.
     spec_verify_ct: int | None = None
     accept_draft_tokens: float | None = None
@@ -133,6 +137,8 @@ class Completion:
         self.cached_tokens = chunk["cached_tokens"]
         if chunk["input_token_logprobs"] is not None:
             self.input_token_logprobs = chunk["input_token_logprobs"]
+        if chunk["input_token_ids_logprobs"] is not None:
+            self.input_token_ids_logprobs = chunk["input_token_ids_logprobs"]
         self.spec_verify_ct = chunk["spec_verify_ct"]
         self.accept_draft_tokens = chunk["accept_draft_tokens"]
         timing = chunk.get("request_timing")
@@ -174,6 +180,13 @@ class WireDriver:
         Raises:
             RuntimeError: the engine exited, or did not register in time.
         """
+        # What the engine was started with, for callers that borrow it.
+        self.server_args = list(server_args)
+        self.num_engines = num_engines
+        self.routing = routing
+        self.startup_timeout_s = startup_timeout_s
+        self._encoder = MsgpackEncoder()
+
         listener = FrontendListener.bind(
             handshake_address="tcp://127.0.0.1:0",
             input_address="tcp://127.0.0.1:0",
@@ -184,34 +197,42 @@ class WireDriver:
             handshake_timeout_s=startup_timeout_s,
             send_timeout_s=_SEND_TIMEOUT_S,
         )
-        handshake_port = listener.handshake_address.rsplit(":", 1)[1]
-        pending = listener.accept()
-        # What the engine was started with, for callers that borrow it.
-        self.server_args = list(server_args)
-        self.num_engines = num_engines
-        self.routing = routing
-        self.startup_timeout_s = startup_timeout_s
-        self._encoder = MsgpackEncoder()
-        has_port = any(a == "--port" or a.startswith("--port=") for a in server_args)
-        port_args = [] if has_port else ["--port", str(get_free_port())]
-        self.process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "tokenspeed.runtime.entrypoints.engine",
-                *server_args,
-                *port_args,
-                "--data-parallel-address",
-                "127.0.0.1",
-                "--data-parallel-rpc-port",
-                handshake_port,
-                "--zmq-engine-index",
-                "0",
-            ],
-            env={**os.environ, **(env or {})},
-            # Its own process group, so a shutdown reaches every rank.
-            start_new_session=True,
-        )
+        try:
+            handshake_port = listener.handshake_address.rsplit(":", 1)[1]
+            has_port = any(
+                a == "--port" or a.startswith("--port=") for a in server_args
+            )
+            port_args = [] if has_port else ["--port", str(get_free_port())]
+            self.process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "tokenspeed.runtime.entrypoints.engine",
+                    *server_args,
+                    *port_args,
+                    "--data-parallel-address",
+                    "127.0.0.1",
+                    "--data-parallel-rpc-port",
+                    handshake_port,
+                    "--zmq-engine-index",
+                    "0",
+                ],
+                env={**os.environ, **(env or {})},
+                # Its own process group, so a shutdown reaches every rank.
+                start_new_session=True,
+            )
+        except BaseException:
+            # A retained traceback must not keep the bound sockets alive.
+            del listener
+            raise
+
+        try:
+            self.frontend = self._wait_for_frontend(listener.accept())
+        except BaseException:
+            self._stop_process()
+            raise
+
+    def _wait_for_frontend(self, pending: PendingFrontend) -> Frontend:
         accepted: dict = {}
 
         def accept() -> None:
@@ -220,9 +241,10 @@ class WireDriver:
             except Exception as error:  # noqa: BLE001 - re-raised below
                 accepted["error"] = error
 
-        waiter = threading.Thread(target=accept, daemon=True)
-        waiter.start()
+        waiter = None
         try:
+            waiter = threading.Thread(target=accept, daemon=True)
+            waiter.start()
             while waiter.is_alive():
                 if self.process.poll() is not None:
                     raise RuntimeError(
@@ -234,10 +256,22 @@ class WireDriver:
                 raise RuntimeError(
                     f"the engine did not register: {accepted['error']}"
                 ) from accepted["error"]
+            return accepted["frontend"]
         except BaseException:
-            self._stop_process()
+            # Cancel even if Thread.start failed. Registration can also finish
+            # while we report a launcher exit, leaving a connected frontend.
+            try:
+                pending.cancel()
+            except AttributeError:
+                # Older native wheels only support the handshake timeout.
+                pass
+            else:
+                if waiter is not None and waiter.is_alive():
+                    waiter.join()
+            finally:
+                accepted.clear()
+                del pending
             raise
-        self.frontend = accepted["frontend"]
 
     def engines(self) -> list[dict]:
         """The engines as they registered: index, ``max_model_len``, DP rank

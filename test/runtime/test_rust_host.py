@@ -39,6 +39,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -62,6 +63,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
     SchedulerConfig,
 )
 
+from tokenspeed.runtime.engine import rank_setup  # noqa: E402
 from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     MsgpackEncoder,
@@ -375,8 +377,11 @@ def _patch_bootstrap(monkeypatch, *, cache_groups, scheduler_cls=None):
         lambda *a, **k: _FakeModelConfig(),
     )
     monkeypatch.setattr(
-        "tokenspeed.runtime.engine.rust_host.get_tokenizer",
-        lambda *a, **k: SimpleNamespace(eos_token_id=2),
+        "tokenspeed.runtime.engine.rust_host.get_tokenizer_dir", lambda *a, **k: ""
+    )
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.SmgTokenizer",
+        lambda path, eos_token: SimpleNamespace(eos_token_id=2),
     )
     monkeypatch.setattr(
         "tokenspeed.runtime.engine.rust_host.init_distributed", lambda *a, **k: 1.0
@@ -1033,6 +1038,177 @@ def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypa
     assert not list((metrics / "rust").glob("*/gauge_livemax_*.db"))
 
 
+@pytest.mark.parametrize(
+    "algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected",
+    [
+        (None, "deepinfer", False, False, None, False),
+        ("DUMMY", "deepinfer", False, False, None, False),
+        ("DFLASH", "deepinfer", False, False, None, True),
+        ("EAGLE3", "deepinfer", False, False, None, True),
+        ("MTP", "deepinfer", False, False, None, True),
+        ("DFLASH", "triton", True, False, None, False),
+        ("DFLASH", "flashinfer", False, False, None, False),
+        ("DFLASH", "flashinfer", True, False, None, True),
+        ("DFLASH", "sonic", True, False, None, False),
+        ("DSPARK", "deepinfer", False, False, "DSparkDraftModel", True),
+        ("DSPARK", "deepinfer", False, False, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "deepinfer", True, True, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "greedy", True, True, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "sonic", True, True, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "greedy", False, False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "flashinfer", False, False, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "sonic", False, False, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "triton", False, False, "DeepseekV41ForCausalLMDSpark", False),
+        ("DSPARK", "flashinfer", False, False, "DSparkDraftModel", False),
+        ("DSPARK", "sonic", False, False, "DSparkDraftModel", False),
+        ("DSPARK", "flashinfer", False, False, None, False),
+    ],
+)
+def test_uses_draft_position_hash_covers_all_position_keyed_modes(
+    algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected
+):
+    assert (
+        rank_setup.uses_draft_position_hash(
+            speculative_algorithm=algorithm,
+            sampling_backend=backend,
+            enable_adaptive_verify=adaptive,
+            enable_dsv41_adaptive_dspark=adaptive_dspark,
+            draft_architecture=draft_arch,
+        )
+        is expected
+    )
+
+
+def test_request_length_limits_only_rejects_position_hashed_modes(monkeypatch):
+    monkeypatch.setattr(rank_setup, "_draft_pos_hash_limit", lambda: 10_000_019)
+    args = dict(
+        context_len=10_000_019,
+        max_single_request_tokens=10_000_019,
+        decode_input_tokens=1,
+        max_kv_page_num=0,
+        prefix_granularity=128,
+    )
+    assert request_length_limits(**args) == (10_000_019, 10_000_018)
+    assert request_length_limits(
+        context_len=10_000_018,
+        max_single_request_tokens=10_000_018,
+        decode_input_tokens=1,
+        max_kv_page_num=0,
+        prefix_granularity=128,
+        use_draft_position_hash=True,
+    ) == (10_000_018, 10_000_017)
+    with pytest.raises(ValueError, match="must be < DRAFT_POS_HASH_MUL"):
+        request_length_limits(**args, use_draft_position_hash=True)
+
+
+def test_request_length_limits_fails_closed_when_draft_pos_hash_limit_unavailable(
+    monkeypatch,
+):
+    import builtins
+
+    args = dict(
+        context_len=10_000_019,
+        max_single_request_tokens=10_000_019,
+        decode_input_tokens=1,
+        max_kv_page_num=0,
+        prefix_granularity=128,
+        use_draft_position_hash=True,
+    )
+    monkeypatch.setitem(
+        sys.modules, "tokenspeed_kernel.ops.sampling.packed_verify", None
+    )
+    with pytest.raises(ImportError):
+        request_length_limits(**args)
+
+    real_import = builtins.__import__
+
+    def _raising_import(name, *import_args, **import_kwargs):
+        if name == "tokenspeed_kernel.ops.sampling.packed_verify":
+            raise RuntimeError("kernel unavailable")
+        return real_import(name, *import_args, **import_kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _raising_import)
+    with pytest.raises(RuntimeError, match="kernel unavailable"):
+        request_length_limits(**args)
+
+
+@pytest.mark.parametrize("backend", ["sonic"])
+def test_bootstrap_rejects_v41_dspark_at_or_above_draft_pos_hash_limit(
+    monkeypatch, backend
+):
+    from types import SimpleNamespace
+
+    args = ServerArgs(
+        model="fake",
+        speculative_algorithm="DSPARK",
+        sampling_backend=backend,
+        enable_memory_saver=False,
+    )
+    args.mapping.rank = 0
+    port_args = PortArgs.init_new(args)
+
+    class _FakeScheduler:
+        def __init__(self, cfg):
+            del cfg
+
+        def max_single_request_tokens(self):
+            return 256
+
+    _patch_bootstrap(
+        monkeypatch,
+        cache_groups=(
+            CacheGroupConfig(
+                group_id="full_attention",
+                block_granularity=16,
+                total_pages=33,
+                attn_kind=AttnKind.Full,
+            ),
+        ),
+        scheduler_cls=_FakeScheduler,
+    )
+
+    def _fake_load_model_config(server_args, model_path, *, draft_of):
+        del server_args, model_path
+        arch = (
+            "DeepseekV41ForCausalLMDSpark"
+            if draft_of is not None
+            else "DeepseekV41ForCausalLM"
+        )
+        return SimpleNamespace(
+            context_len=256,
+            vocab_size=1024,
+            hidden_size=64,
+            dtype=torch.bfloat16,
+            is_multimodal_active=False,
+            requires_request_token_history=False,
+            hf_eos_token_id=(2,),
+            hf_config=SimpleNamespace(model_type="deepseek_v41", architectures=[arch]),
+            hf_text_config=SimpleNamespace(),
+            model_profile=None,
+            tokenizer_kwargs={},
+            dspark_prefix_replay_tokens=0,
+        )
+
+    monkeypatch.setattr(
+        "tokenspeed.runtime.engine.rust_host.load_model_config",
+        _fake_load_model_config,
+    )
+    monkeypatch.setattr(rank_setup, "_draft_pos_hash_limit", lambda: 256)
+
+    with pytest.raises(ValueError, match="must be < DRAFT_POS_HASH_MUL"):
+        HostBootstrap(
+            args,
+            port_args,
+            None,
+            None,
+            None,
+            None,
+            peer_outbox=None,
+            shared_l2_handle=None,
+            replica_memory_transitions=False,
+        )
+
+
 def test_request_length_limits_reserve_the_first_decode_window():
     assert request_length_limits(
         context_len=4096,
@@ -1159,6 +1335,8 @@ class _CpuExecutor:
 
     def __init__(self, *, output_token_cumulative_probs: torch.Tensor | None) -> None:
         self.device = "cpu"
+        self.default_stream = "default-stream"
+        self.execution_stream = "execution-stream"
         self.output_token_cumulative_probs: torch.Tensor | None = (
             output_token_cumulative_probs
         )
@@ -1214,6 +1392,8 @@ class _CpuExecutor:
             return torch.tensor(values), torch.tensor(ids)
 
         input_top = alternatives(positions, plan.top_k) if plan and plan.top_k else None
+        # Each token id the plan names scores -id/100.
+        token_ids = np.frombuffer(plan.token_ids, dtype="<i4") if plan else []
         output_top = (
             alternatives(list(range(100, 100 + rows)), sampled_top_k)
             if sampled_top_k
@@ -1231,6 +1411,11 @@ class _CpuExecutor:
             input_logprob_plan=plan,
             input_top_logprobs_val=input_top[0] if input_top else None,
             input_top_logprobs_idx=input_top[1] if input_top else None,
+            input_token_ids_logprobs=(
+                torch.tensor([-int(i) / 100 for i in token_ids])
+                if len(token_ids)
+                else None
+            ),
             output_top_logprobs_val=output_top[0] if output_top else None,
             output_top_logprobs_idx=output_top[1] if output_top else None,
         )
@@ -1242,7 +1427,7 @@ class _CpuExecutor:
         # No drafter: no round is ever pending, only the call recorded.
         self.settles += 1
 
-    def zero_cache_pages(self, pages) -> None:
+    def zero_cache_pages(self, pages, *, stream) -> None:
         pass
 
     def copy_cache_pages(self, copies) -> None:
@@ -1450,8 +1635,14 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
+    token_ids = np.array([7, 300, 7], dtype="<i4").tobytes()
     pending = plane.execute(
-        _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
+        _plan_with_one_request("r1"),
+        None,
+        None,
+        None,
+        (([0], [2], [0], 2, [1, 2], token_ids), 1),
+        None,
     )
 
     *_, logprobs, returned_cumulative_probs, request_ends, draft_bootstrap = (
@@ -1464,11 +1655,17 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         assert returned_cumulative_probs.tolist() == pytest.approx(cumulative_probs)
     ((plan, sampled_top_k),) = executor.logprob_plans
     assert plan == InputLogprobPlan(
-        row_starts=(0,), counts=(2,), position_starts=(0,), top_k=2
+        row_starts=(0,),
+        counts=(2,),
+        position_starts=(0,),
+        top_k=2,
+        token_id_counts=(1, 2),
+        token_ids=token_ids,
     )
     assert sampled_top_k == 1
-    input_logprobs, input_top, output_top, full_vocab_topk = logprobs
+    input_logprobs, input_top, output_top, full_vocab_topk, input_token_ids = logprobs
     assert full_vocab_topk is None
+    assert input_token_ids.tolist() == pytest.approx([-0.07, -3.0, -0.07])
     assert input_logprobs.tolist() == pytest.approx([0.0, -0.1])
     assert input_top[1].tolist() == [[0, 1], [1, 2]]
     assert tuple(column.tolist() for column in output_top) == ([[-10.0]], [[100]])

@@ -69,6 +69,64 @@ def _glm53_flash_recipe():
     return _recipe(tp_size=8, mla_cache_dtype=torch.bfloat16)
 
 
+def _glm_loop_recipe():
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.glm_loop import (
+        GlmLoopAttentionConfig,
+    )
+
+    layer_types = ("full_attention",) * 3 + ("sliding_attention",)
+    dsa = GlmLoopAttentionConfig(
+        backend_name="dsa",
+        num_attention_heads=64,
+        num_kv_heads=64,
+        head_dim=256,
+        attn_tp_size=8,
+        cache_layer_types=layer_types,
+        sliding_window_tokens=128,
+        kv_lora_rank=512,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        scaling=256**-0.5,
+        kv_cache_dim=576,
+        index_topk=2048,
+        index_head_dim=128,
+        index_n_heads=32,
+        index_k_format="fp8_scaled",
+        indexer_logits_dtype=torch.float32,
+    )
+    return setup.cache_recipe(
+        "glm_loop",
+        server_args=SimpleNamespace(
+            kv_offload_config=None,
+            max_total_tokens=None,
+            chunked_prefill_size=8192,
+            disaggregation_mode="null",
+            enable_prefix_caching=True,
+            speculative_algorithm=None,
+            speculative_num_draft_tokens=None,
+        ),
+        model_config=SimpleNamespace(num_attention_layers=len(layer_types)),
+        attn_config=AttnConfig(
+            device="cpu",
+            dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_quant_method="none",
+            context_len=4096,
+            max_bs=16,
+            max_resident_requests=16,
+            components=(dsa,),
+        ),
+        draft_model_config=None,
+        draft_attn_config=None,
+        cache_budget_bytes=1 << 34,
+        probe_batch_rows=None,
+        decode_input_tokens=1,
+        overlap_schedule_depth=0,
+    )
+
+
 def _deepseek_v41_recipe():
     from test.runtime.test_deepseek_v41_cache import _recipe
 
@@ -79,6 +137,7 @@ def _deepseek_v41_recipe():
 _RECIPES = {
     "kimi_k3": _kimi_k3_recipe,
     "glm53_flash": _glm53_flash_recipe,
+    "glm_loop": _glm_loop_recipe,
     "deepseek_v41": _deepseek_v41_recipe,
 }
 _NO_FIXTURE = {
@@ -145,6 +204,152 @@ def test_probe_holds_disjoint_parents_for_every_capture_group(family) -> None:
         for group in built.spec.memory_plan.groups
     )
     assert built.spec.memory_plan.num_lcm_blocks >= parents
+
+
+def _dummy_prefill_graph(built, *, max_bs: int, context_len: int):
+    """A prefill graph over the arena of ``built``, for its dummy batches: the
+    real arena, request buffers and block-table packer, and a backend that
+    takes the metadata."""
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    graph = prefill_graph.PrefillGraph.__new__(prefill_graph.PrefillGraph)
+    graph.memory_saver_adapter = TorchMemorySaverAdapter.create(
+        enable=False, device="cpu"
+    )
+    graph.attn_backend = SimpleNamespace(init_forward_metadata=lambda **_: None)
+    graph.token_to_kv_pool = SimpleNamespace(
+        arena=CacheArena(
+            built.spec.memory_plan,
+            "cpu",
+            cache_group_specs=built.spec.cache_group_specs,
+            storage_plan=built.spec.storage_plan,
+        )
+    )
+    graph.config = SimpleNamespace(
+        device="cpu",
+        context_len=context_len,
+        physical_context_len=context_len,
+        world_size=1,
+        query_shard_size=1,
+        query_shard_rank=0,
+    )
+    graph.dp_size = 1
+    graph.drafter = None
+    graph.input_buffers = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=max_bs,
+        state_write_padding_pool_index=0,
+        device="cpu",
+    )
+    return graph
+
+
+@pytest.mark.parametrize("family", sorted(_RECIPES))
+def test_the_largest_dummy_batch_is_what_the_arena_holds(family) -> None:
+    recipe = _RECIPES[family]()
+    recipe.cache_budget_bytes = 0
+    recipe.probe_batch_rows = 16
+    graph = _dummy_prefill_graph(recipe.setup(), max_bs=2048, context_len=4096)
+    most = graph.max_dummy_requests()
+    assert 16 <= most < 2048
+    assert graph.make_dummy_batch(most, most).bs == most
+    with pytest.raises(ValueError, match="page ID outside"):
+        graph.make_dummy_batch(most + 1, most + 1)
+
+
+def test_a_default_mtp_server_drafts_after_prompts_on_its_probe_arena(tmp_path) -> None:
+    """GLM-5's MTP draft at the default concurrency: the decode graphs go up to
+    80 requests, more than the probe arena has blocks for."""
+    import json
+    from test.runtime.test_glm_dsa_prefill_graph import _GLM_CONFIG
+
+    from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
+    )
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.utils.server_args import ServerArgs
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({**_GLM_CONFIG, "index_share_for_mtp_iteration": True})
+    )
+    args = ServerArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        chunked_prefill_size=8192,
+        speculative_algorithm="MTP",
+        draft_model_path_use_base=True,
+        speculative_num_steps=5,
+        speculative_num_draft_tokens=6,
+        speculative_eagle_topk=1,
+        disable_kvstore=True,
+    )
+    args.mapping.rank = 0
+    target, draft = (
+        ModelConfig(
+            str(tmp_path),
+            trust_remote_code=False,
+            model_override_args="{}",
+            dtype="bfloat16",
+            is_draft_worker=is_draft,
+            server_args=args,
+        )
+        for is_draft in (False, True)
+    )
+    recipe = setup.cache_recipe(
+        "dsa",
+        server_args=args,
+        model_config=target,
+        attn_config=registry._create_attn_config(args, target),
+        draft_model_config=draft,
+        draft_attn_config=registry._create_attn_config(args, draft, is_draft=True),
+        cache_budget_bytes=0,
+        decode_input_tokens=6,
+        overlap_schedule_depth=1,
+        probe_batch_rows=device.probe_arena_floor(
+            args,
+            target,
+            args.chunked_prefill_size,
+            decoder_rows_per_request=None,
+        ),
+    )
+    graph = _dummy_prefill_graph(
+        recipe.setup(), max_bs=args.max_num_seqs, context_len=target.context_len
+    )
+    ladder = get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=args.cudagraph_capture_sizes,
+            max_num_seqs=args.max_num_seqs,
+            data_parallel_size=args.mapping.attn.dp_size,
+            disable_cuda_graph_padding=args.disable_cuda_graph_padding,
+            max_cudagraph_capture_size=args.max_cudagraph_capture_size,
+        )
+    )
+    rounds = []
+    graph.drafter = SimpleNamespace(
+        run=lambda *, base_ctx, **_: rounds.append(base_ctx.bs)
+    )
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.prefill_graph = graph
+    executor.drafter = graph.drafter
+    executor.input_buffers = graph.input_buffers
+    executor.forward_step = SimpleNamespace(capture_bs=ladder)
+    executor.draft_attn_backend = None
+    executor.device = "cpu"
+    executor._forward_dummy_extend = lambda ctx, rows: LogitsProcessorOutput(
+        next_token_logits=None, hidden_states=torch.zeros(rows, 1)
+    )
+    executor._warm_prompt_rounds()
+    most = graph.max_dummy_requests()
+    assert 16 <= most < max(ladder)
+    counts = {min(count, most) for bs in ladder for count in (bs, bs + 1)}
+    assert rounds == sorted(counts, reverse=True)
 
 
 def test_the_probe_arena_does_not_grow_with_max_num_seqs() -> None:
@@ -321,6 +526,10 @@ def test_the_floor_is_the_widest_row_count_the_probe_fabricates(
         # Unset capture batch sizes fabricate the default 4 requests, up to max_num_seqs.
         (None, None, 4096, None, 80, None, 4),
         (None, None, 40960, None, 3, None, 3),
+        # At a fixed 8192-token budget, shortening the context can raise
+        # the probe above the default four requests.
+        (None, None, 2048, None, 80, None, 4),
+        (None, None, 1024, None, 80, None, 8),
         # A graph ladder wider than the per-forward token budget.
         (65536, None, 4096, None, 80, None, 16),
         (None, [1, 8, 32], 40960, None, 80, None, 32),
@@ -444,7 +653,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             assert charged
             free[0] -= 1 << 20
 
-        def capture_graphs(self, *, entries, observer):
+        def capture_graphs(self, *, entries, observer, prefill_archive=None):
             raise _ServingCapture
 
     def build(*args, **kwargs):
@@ -488,6 +697,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
         model=torch.nn.Module(),
         prepare_multimodal_runtime=lambda: None,
         prepare_communication_runtime=lambda _tokens: None,
+        lamport_two_shot_capacities=lambda max_decode_tokens: {},
     )
     built = SimpleNamespace(
         attn_backend=None,
@@ -584,6 +794,7 @@ def _startup_charge(monkeypatch, *, init_keeps, tune_keeps, enforce_eager, is_nv
             kv_transfer_builder=functools.partial(build_host_peer, outbox=None),
             peer_outbox=None,
             shared_l2_handle=None,
+            host_l2_allocator=None,
         )
     return charged, set(reads), stack[0]
 
@@ -707,6 +918,7 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
     forwarder = _function("execution/device.py", "build_components")
     for keyword in (
         "graph_reserve_bytes",
+        "prefill_graphs",
         "profiled_cache_bytes",
         "reuse_target_backend",
         "reuse_draft_backend",
@@ -728,7 +940,7 @@ def test_the_boot_probes_rebuilds_and_captures_in_order() -> None:
     lines = [line.strip() for line in ast.unparse(factory).splitlines()]
     assert (
         "cache_memory = reserve_cache_budget(profiled_cache_bytes, "
-        "graph_reserve_bytes)" in lines
+        "graph_reserve_bytes, prefill_graphs=prefill_graphs)" in lines
     )
 
 
@@ -801,44 +1013,6 @@ def test_each_refusal_turns_the_probe_off_and_names_itself() -> None:
     assert "tagged CUDA-graph probe pool" in refusal(memory_saver=True)
 
 
-def test_the_roles_that_replay_prefill_graphs_agree_on_the_plan() -> None:
-    """The prefill role, and the aggregated role of a model that declares
-    the DSA padded-replay contract (Kimi-K3.1's DSA prefill graph is
-    admitted on both), agree on the prefill graph plan before any capture,
-    keyed on the role and the checkpoint so every rank enters the
-    collective. The decode role and other models' aggregated role do not
-    enter that collective."""
-    build = _function("execution/device.py", "build_device_side")
-    (assigned,) = [
-        node.value
-        for node in ast.walk(build)
-        if isinstance(node, ast.Assign)
-        and [ast.unparse(target) for target in node.targets]
-        == ["replays_prefill_graphs"]
-    ]
-    assert ast.unparse(assigned) == "_replays_prefill_graphs(server_args, model_config)"
-    replays = _function("execution/device.py", "_replays_prefill_graphs")
-    (returned,) = [n.value for n in ast.walk(replays) if isinstance(n, ast.Return)]
-    assert ast.unparse(returned) == (
-        "server_args.disaggregation_mode == 'prefill' or "
-        "(server_args.disaggregation_mode == 'null' and "
-        "model_config.dsa_padded_prefill_replay)"
-    )
-    guards = []
-    for node in ast.walk(build):
-        if not isinstance(node, ast.If):
-            continue
-        called = {
-            _callee(call)
-            for statement in node.body
-            for call in ast.walk(statement)
-            if isinstance(call, ast.Call)
-        }
-        if "check_rank_uniform_prefill_plan" in called:
-            guards.append(ast.unparse(node.test))
-    assert guards == ["replays_prefill_graphs"]
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU allocator")
 @pytest.mark.parametrize("capture_graph", [False, True], ids=["eager", "graph"])
 def test_startup_releases_unused_allocator_cache(capture_graph):
@@ -850,7 +1024,7 @@ def test_startup_releases_unused_allocator_cache(capture_graph):
             self.output = None
             self.cached_before_cleanup = 0
 
-        def capture_graphs(self, *, entries, observer):
+        def capture_graphs(self, *, entries, observer, prefill_archive):
             if self.graph is not None:
                 self.output = self.live + 1
                 torch.cuda.synchronize()
@@ -872,6 +1046,7 @@ def test_startup_releases_unused_allocator_cache(capture_graph):
             enforce_eager=not capture_graph,
             disable_prefill_graph=not capture_graph,
         ),
+        prefill_archive=None,
     )
     cached_after_cleanup = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
     assert cached_after_cleanup < executor.cached_before_cleanup

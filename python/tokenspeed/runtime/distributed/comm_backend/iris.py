@@ -50,9 +50,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
-# Fewer decode rows keep the gathered owned top-k: the gather-merge's
-# whole-row round, which skewed rows take, costs more than it saves there.
-_TOPK_MERGE_MIN_ROWS = 48
 
 
 class IrisBackend(CommBackend):
@@ -74,6 +71,9 @@ class IrisBackend(CommBackend):
         self._producer_direct_max_bytes = producer_direct_max_bytes
         # Staged payload bounds a model prepared above the default, per group.
         self._staged_limits: dict[tuple[Group, torch.dtype], int] = {}
+        # Elements of each group's Lamport two-shot that the heap reserves
+        # (reserve_lamport_two_shot), for its later preparation.
+        self._lamport_two_shot_reservations: dict[Group, int] = {}
 
     @property
     def producer_direct_max_bytes(self) -> int:
@@ -164,11 +164,7 @@ class IrisBackend(CommBackend):
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
         state = self._topk_merges.get(group)
-        return (
-            state is not None
-            and rows >= _TOPK_MERGE_MIN_ROWS
-            and state.serves(rows, topk, rider_bytes)
-        )
+        return state is not None and state.serves(rows, topk, rider_bytes)
 
     def gather_owned_topk(
         self,
@@ -319,6 +315,31 @@ class IrisBackend(CommBackend):
             self.install_word_max(group, state)
         return state.max_rows >= max_rows
 
+    def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
+        """Prepare ``group``'s rank-zero broadcast of int32 words, unless one is
+        installed already; its mailboxes come from the group's shared heap.
+
+        Collective, before graph capture. Only calls that fit one round of
+        the mailboxes take it (``iris_broadcast_supported``); larger ones keep
+        RCCL. Returns whether calls of up to ``cap_bytes`` take one round of
+        the group's broadcast.
+        """
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_broadcast_capacity_bytes,
+            iris_broadcast_supported,
+            prepare_iris_broadcast,
+        )
+
+        if not iris_broadcast_supported(len(group), cap_bytes):
+            return False
+        state = self._broadcasts.get(group)
+        if state is None:
+            state = prepare_iris_broadcast(
+                self._get_or_create(group, torch.bfloat16), -(-cap_bytes // 4)
+            )
+            self.install_broadcast(group, state)
+        return iris_broadcast_capacity_bytes(state) >= cap_bytes
+
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         state = self._word_maxes.get(group)
         if state is None:
@@ -370,6 +391,53 @@ class IrisBackend(CommBackend):
         if len(group) <= 1 or not current_platform().is_amd or dtype != torch.bfloat16:
             return False
         self._get_or_create(group, dtype)
+        return True
+
+    def reserve_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> None:
+        """Reserve the heap of ``group``'s Lamport two-shot (CDNA4 TP4 BF16)
+        before the heap exists; nothing for other groups."""
+        from tokenspeed_kernel.ops.communication.iris import (
+            IrisAllReduce,
+            reserve_iris_heap,
+        )
+
+        if not IrisAllReduce.lamport_two_shot_supported(len(group), dtype):
+            return
+        reserve_iris_heap(
+            f"lamport_two_shot{group}",
+            IrisAllReduce.lamport_two_shot_heap_bytes(max_numel, len(group)),
+        )
+        self._lamport_two_shot_reservations[group] = max_numel
+
+    def prepare_lamport_two_shot(
+        self, group: Group, max_numel: int, dtype: torch.dtype
+    ) -> bool:
+        """Enable the Lamport two-shot on ``group``'s all-reduce state, which
+        is created here if no earlier preparation did.
+
+        On CDNA4 TP4 it beat the producer pull at every measured decode size,
+        with the mHC post fused or not, and it reads its input locally, so a
+        partial in ordinary memory needs no staging copy. Larger payloads keep
+        the state's other reductions.
+
+        Raises:
+            RuntimeError: ``reserve_lamport_two_shot`` reserved fewer than
+                ``max_numel`` elements for ``group``: the live heap cannot grow.
+        """
+        from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
+
+        if not IrisAllReduce.lamport_two_shot_supported(len(group), dtype):
+            return False
+        reserved = self._lamport_two_shot_reservations.get(group, 0)
+        if reserved < max_numel:
+            raise RuntimeError(
+                f"The Iris heap reserves {reserved} elements of the Lamport "
+                f"two-shot of group {group}, not {max_numel}: reserve them "
+                "before the heap exists"
+            )
+        self._get_or_create(group, dtype).enable_lamport_two_shot(max_numel)
         return True
 
     def prepare_all_reduce_buffers(

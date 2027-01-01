@@ -161,17 +161,20 @@ def _select_launch_config(
     bf16_kv: bool,
     sm_count: int,
     wide_cluster_capacity: int,
+    *,
+    heads_per_kv: int,
 ) -> tuple[int, int, int, bool]:
     """Return query rows/CTA, KV splits, BF16 slots and async publication.
 
     These thresholds come from joint tile/stage measurements. They are not
     occupancy guarantees: query the compiled launch's occupancy separately.
-    Large FP8 grids pick rows/CTA and splits by wave count; smaller grids
-    use the split rule below.
+    FP8 grids use wave counts for eight heads per KV head or enough
+    output tiles. Other small grids use the cluster capacity below.
     """
     output_tiles = num_rows * head_tiles_per_row
-    if not bf16_kv and output_tiles * 16 >= sm_count * 3:
-        # FP8 keeps synchronous gather/conversion; size its grid by waves.
+    # With eight heads, wide clusters lose on short prefixes even on tiny
+    # grids. The wave model caps the split count at four without reading slots.
+    if not bf16_kv and (heads_per_kv == 8 or output_tiles * 16 >= sm_count * 3):
         query_rows_per_cta, splits = _fp8_launch_config(
             num_rows, head_tiles_per_row, sm_count
         )
@@ -237,6 +240,29 @@ def ld_shared_remote_f32(remote_addr, *, loc=None, ip=None):
             loc=loc,
             ip=ip,
         )
+    )
+
+
+@dsl_user_op
+def copy_gmem_to_smem_u32(smem_ptr, gmem_ptr, *, loc=None, ip=None):
+    """Stage one 4-byte reader word with cp.async (only 4-byte alignment required)."""
+    _llvm.inline_asm(
+        None,
+        [
+            smem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            gmem_ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        ".reg .u32 smem_addr;\n"
+        "cvt.u32.u64 smem_addr, $0;\n"
+        "cp.async.ca.shared.global [smem_addr], [$1], 4;\n"
+        "}\n",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 

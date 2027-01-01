@@ -9,8 +9,9 @@ metrics.
 
 The attention tensor-parallel (TP) group's first rank reports logical requests,
 image items, queues, cache decisions, batching, and copy-complete outcomes.
-Each dispatched item counts as one cache lookup. A hit requires a local
-hit on every rank.
+Each dispatched item counts as one cache lookup. A hit requires either a local
+hit on every rank or a complete shared restore on every rank.
+`tokenspeed:encoder_l3_hits_total` counts the latter subset at dispatch.
 Every encode TP rank reports its physical writes with a `tp_rank` label. A write
 timeout is counted as a transfer failure. Vision and ring-copy failures belong
 to the logical failed-item counter and do not increment transfer failures.
@@ -22,6 +23,16 @@ same value when constructing transfer metrics.
 ranges within one image are not separate images. Encode wire requests usually
 carry one item; an original HTTP request with multiple images can create
 multiple encode items.
+
+`tokenspeed:encoder_overloaded_requests_total` counts media requests
+refused by the encoder input limits. A frontend that reserves inputs
+reports local refusals to its caller before the encoder sees them.
+Requests refused by the encoder count towards
+arrivals and image counts and skip cache lookup and encoding. `tokenspeed:encoder_pending_items`
+and `tokenspeed:encoder_pending_bytes` report the first rank's charged
+inputs, including running items and those awaiting forward-thread release.
+The byte count includes serialized frames and shared tensor data. Other
+TP ranks may still hold inputs that the first rank has released.
 
 Queue snapshots refresh on state changes and at most once per second while
 unchanged. Oldest age reads the head of the admission queue. Queue time

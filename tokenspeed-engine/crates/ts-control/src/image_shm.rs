@@ -33,28 +33,7 @@ use std::{
 use ts_wire::{multimodal::IMAGE_SHM_PREFIX, EngineRequest, Modality, ShmTensorHandle};
 
 const SHM_DIR: &str = "/dev/shm";
-
-/// Count bytes using the torch dtype names carried by ShmTensorHandle.
-/// Reject empty dimensions and products outside the signed tensor size range.
-fn image_bytes(handle: &ShmTensorHandle) -> Option<u64> {
-    let width: i64 = match handle.dtype.as_str() {
-        "bool" | "uint8" | "int8" | "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e5m2"
-        | "float8_e5m2fnuz" | "float8_e8m0fnu" => 1,
-        "int16" | "uint16" | "float16" | "bfloat16" => 2,
-        "int32" | "uint32" | "float32" | "complex32" => 4,
-        "int64" | "uint64" | "float64" | "complex64" => 8,
-        "complex128" => 16,
-        _ => return None,
-    };
-    let size = handle.shape.iter().try_fold(width, |bytes, &dim| {
-        if dim <= 0 {
-            None
-        } else {
-            bytes.checked_mul(dim)
-        }
-    })?;
-    u64::try_from(size).ok()
-}
+const ATTACHED_PREFIX: &str = "tsimg_attached_";
 
 /// The receiver's links survive sender cancellation. On refusal or a dropped
 /// admission the last owner removes them. After collective attachment Python's
@@ -74,7 +53,7 @@ impl ImageClaim {
 
     fn take(&mut self, handle: &mut ShmTensorHandle) -> io::Result<()> {
         static NEXT_LINK: AtomicU64 = AtomicU64::new(0);
-        let bytes = image_bytes(handle).ok_or_else(|| {
+        let bytes = handle.nbytes().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid image shape or dtype")
         })?;
         let root = Path::new(SHM_DIR);
@@ -91,7 +70,7 @@ impl ImageClaim {
                 // Different Adds can outlive one another even when they refer
                 // to the same source. The sender alone unlinks that source.
                 let id = NEXT_LINK.fetch_add(1, Ordering::Relaxed);
-                let name = format!("tsimg_attached_{}_{id}_{suffix}", std::process::id());
+                let name = format!("{ATTACHED_PREFIX}{}_{id}_{suffix}", std::process::id());
                 fs::hard_link(root.join(link.key()), root.join(&name))?;
                 link.insert(name)
             }
@@ -107,6 +86,64 @@ impl ImageClaim {
             ));
         }
         Ok(())
+    }
+}
+
+/// The encode wire transfers a POSIX segment to its consumers, including
+/// legacy producers' custom names. After all ranks have opened a segment,
+/// one rank unlinks it and a new publication can reuse the name.
+#[derive(Debug)]
+pub(crate) struct EncoderSegment {
+    pub inode: u64,
+    pub bytes: Option<u64>,
+    name: String,
+    disposable: bool,
+}
+
+impl EncoderSegment {
+    pub(crate) fn inspect(handle: &ShmTensorHandle) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let name = handle
+            .shm_name
+            .strip_prefix('/')
+            .unwrap_or(&handle.shm_name);
+        if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
+            return None;
+        }
+        let meta = fs::symlink_metadata(Path::new(SHM_DIR).join(name)).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let bytes = handle.nbytes().filter(|&size| meta.len() == size);
+        // Legacy producers may grant read access to peers. Only accept
+        // custom names for cleanup when the tensor fills the segment.
+        let published = name.strip_prefix("psm_").is_some_and(|suffix| {
+            suffix.len() == 8 && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+        let mode = meta.mode() & 0o777;
+        let disposable = !name.starts_with(IMAGE_SHM_PREFIX)
+            && !name.starts_with(ATTACHED_PREFIX)
+            && !name.starts_with("sem.")
+            && meta.nlink() == 1
+            && ((published && mode == 0o600) || (bytes.is_some() && mode & !0o044 == 0o600));
+        Some(Self {
+            inode: meta.ino(),
+            bytes,
+            name: name.to_owned(),
+            disposable,
+        })
+    }
+
+    /// A refused input never reaches the Python consumers. The name
+    /// might already refer to a subsequent publication.
+    pub(crate) fn discard(self) {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = Path::new(SHM_DIR).join(self.name);
+        if self.disposable && fs::symlink_metadata(&path).is_ok_and(|m| m.ino() == self.inode) {
+            unlink(&path);
+        }
     }
 }
 

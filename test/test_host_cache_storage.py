@@ -142,6 +142,7 @@ def test_invalid_pinned_allocation_is_rejected(monkeypatch, null_address):
             num_host_lcm_blocks=2,
             block_alignment=1,
             align_host_buffer=False,
+            host_l2_allocator=None,
         )
 
 
@@ -156,6 +157,7 @@ def test_block_offsets_follow_group_packing_without_overlap():
         num_host_lcm_blocks=2,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
 
     # The 80-byte State rounds the parent up to three whole KV pages.
@@ -187,6 +189,7 @@ def test_direct_io_alignment_pads_every_block_after_its_fields():
         num_host_lcm_blocks=3,
         block_alignment=4096,
         align_host_buffer=True,
+        host_l2_allocator=None,
     )
 
     assert storage.host_cache_block_bytes == (8192, 12288)
@@ -210,6 +213,7 @@ def test_direct_io_alignment_pads_every_block_after_its_fields():
             num_host_lcm_blocks=1,
             block_alignment=0,
             align_host_buffer=False,
+            host_l2_allocator=None,
         )
 
 
@@ -225,6 +229,7 @@ def test_aligned_buffer_rejects_incompatible_block_alignment(block_alignment):
             num_host_lcm_blocks=2,
             block_alignment=block_alignment,
             align_host_buffer=True,
+            host_l2_allocator=None,
         )
 
 
@@ -239,6 +244,7 @@ def test_the_host_block_capacity_is_the_densest_groups_blocks():
         num_host_lcm_blocks=5,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
     assert storage.group_packing == (3, 1)
     assert host_block_capacity(storage, (1, 1)) == 15
@@ -258,6 +264,7 @@ def test_null_and_out_of_range_blocks_are_rejected(group_index, block_id):
         num_host_lcm_blocks=2,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
 
     with pytest.raises(IndexError):
@@ -299,6 +306,7 @@ def test_host_fields_are_packed_without_padding():
         num_host_lcm_blocks=1,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
 
     assert storage.host_cache_block_bytes == (80, 1200)
@@ -327,6 +335,7 @@ def test_host_storage_does_not_retain_device_buffers():
         num_host_lcm_blocks=2,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
     del layout, buffer
     gc.collect()
@@ -355,6 +364,7 @@ def test_shared_host_storage_packs_payloads_independently_of_device_strides():
         num_host_lcm_blocks=2,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
 
     # Three 32-byte KV pages make the 96-byte parent: 19 aux payloads fit it.
@@ -397,6 +407,7 @@ def test_parent_packs_whole_kv_pages_beside_a_larger_state_checkpoint():
         num_host_lcm_blocks=2,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
 
     # The State checkpoint is 8.63 full-attention pages: 8 pages leave a 7.3%

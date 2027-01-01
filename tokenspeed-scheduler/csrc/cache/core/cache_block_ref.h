@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -92,11 +91,12 @@ private:
 
     void retain() noexcept;
     void release() noexcept;
-    std::uint32_t useCount() const noexcept { return strong_count_.load(std::memory_order_acquire); }
+    std::uint32_t useCount() const noexcept { return strong_count_; }
     bool hasPinnedCounters() const noexcept {
-        return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr;
+        return pinned_counter_ != nullptr || secondary_pinned_counter_ != nullptr ||
+               tertiary_pinned_counter_ != nullptr;
     }
-    void bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary) noexcept;
+    void bindPinnedCounters(std::int32_t* primary, std::int32_t* secondary, std::int32_t* tertiary) noexcept;
     void unbindPinnedCounters() noexcept;
 
     CacheBlock& object() noexcept { return object_; }
@@ -104,17 +104,20 @@ private:
     bool isOwnedBy(const BlockPool& pool) const noexcept;
 
     CacheBlock object_;
-    std::atomic<std::uint32_t> strong_count_{1};
+    std::uint32_t strong_count_{1};
     CacheBlockUniqueObserver* unique_observers_{nullptr};
     // Optional scheduler-thread counters incremented on 1 -> 2 and decremented
     // on 2 -> 1. A CacheBlock belongs to at most one PrefixCacheIndex entry at a time.
     std::int32_t* pinned_counter_{nullptr};
     std::int32_t* secondary_pinned_counter_{nullptr};
+    std::int32_t* tertiary_pinned_counter_{nullptr};
 };
 
 }  // namespace internal_cache_block_ref
 
 // Pool-scoped shared owner. Its BlockPool must outlive every non-empty copy.
+// All handles to the same block require exclusive cache access, including
+// count reads and destruction. A synchronized handoff may change threads.
 class CacheBlockRef {
 public:
     CacheBlockRef() noexcept = default;
@@ -202,7 +205,7 @@ private:
     void* context_{nullptr};
 };
 
-// Binds up to two scheduler-thread pinned-entry counters to a CacheBlock's
+// Binds up to three scheduler-thread pinned-entry counters to a CacheBlock's
 // 1 <-> 2 ownership transitions for the lifetime of this handle. Requires
 // exclusive cache access. A CacheBlock may hold at most one active
 // binding at a time, and destruction unbinds before the block or counters go
@@ -214,7 +217,8 @@ public:
     CacheBlockPinnedCounterBinding& operator=(const CacheBlockPinnedCounterBinding&) = delete;
     ~CacheBlockPinnedCounterBinding() noexcept { Reset(); }
 
-    void Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary = nullptr) noexcept;
+    void Bind(const CacheBlockRef& block, std::int32_t* primary, std::int32_t* secondary = nullptr,
+              std::int32_t* tertiary = nullptr) noexcept;
     void Reset() noexcept;
 
 private:

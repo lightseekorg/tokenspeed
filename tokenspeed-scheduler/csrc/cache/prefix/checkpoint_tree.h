@@ -34,12 +34,19 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
-#include "cache/coordinator/gds_rank_worker.h"
-#include "cache/coordinator/recovery_index.h"
 #include "cache/core/checkpoint_lifecycle.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
 
 namespace tokenspeed {
+
+struct CacheCoordinatorTestAccess;
+
+struct CheckpointUseEvent {
+    enum class Cause { kAcquire, kPeerUse, kLastRelease };
+    ContentHash hash;
+    Cause cause{Cause::kAcquire};
+};
 
 // State checkpoints ordered by token prefix, including checkpoints inside a
 // page, with each checkpoint's distance to the nearest leaf below it: the
@@ -122,9 +129,9 @@ public:
             tails_by_prior_[prior(node)].insert(&node);
         }
         refresh(&node);
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kCheckpointObserve,
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kCheckpointObserve,
                 .flag = node.fresh,
                 .hash = hash,
                 .parent = parent ? *parent->hash : ContentHash{},
@@ -134,14 +141,13 @@ public:
                 .value2 = node.host_stamp,
             });
             for (Node* child : node.children) {
-                gds_ranker_->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kCheckpointReparent,
+                prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kCheckpointReparent,
                     .hash = *child->hash,
                     .parent = hash,
                 });
             }
         }
-        if (recovery_index_) node.recovery = recovery_index_->Register(hash, node.num_tokens);
         return true;
     }
 
@@ -181,6 +187,14 @@ public:
     std::int32_t AgedDistance(const ContentHash& hash, CacheTier tier) const {
         const auto it = nodes_.find(hash);
         return it == nodes_.end() ? 0 : it->second.aged_distance[static_cast<std::size_t>(tier)];
+    }
+
+    // Registers a lightweight observer notified whenever a checkpoint's Host
+    // aged distance changes (0 when unaged or incomplete on Host).
+    using HostAgedDistanceFn = void (*)(void*, const ContentHash&, std::int32_t);
+    void SetHostAgedDistanceObserver(HostAgedDistanceFn fn, void* context) noexcept {
+        host_aged_observer_ = fn;
+        host_aged_observer_context_ = context;
     }
 
     // Visits the hashes AgedDistance(hash, tier) == distance, in no order.
@@ -288,6 +302,19 @@ public:
         std::uint64_t sequence;
     };
 
+    std::optional<RecoveryPoint> FindRecoveryPoint(const ContentHash& hash) const {
+        const auto it = nodes_.find(hash);
+        if (it == nodes_.end()) return std::nullopt;
+        const Node& node = it->second;
+        return RecoveryPoint{hash,
+                             node.parent ? std::optional{*node.parent->hash} : std::nullopt,
+                             node.num_tokens,
+                             node.stamp,
+                             node.host_stamp,
+                             node.fresh,
+                             node.sequence};
+    }
+
     std::vector<RecoveryPoint> RecoveryPoints() const {
         std::vector<RecoveryPoint> result;
         result.reserve(nodes_.size());
@@ -317,10 +344,8 @@ public:
     }
 
     void SetGdsEnabled(bool enabled) { gds_enabled_ = enabled; }
-    void SetRecoveryIndex(RecoveryIndex* index) { recovery_index_ = index; }
-    RecoveryIndex* RecoveryDependencies() const { return recovery_index_; }
-    void SetGdsRanker(GdsRankWorker* ranker) { gds_ranker_ = ranker; }
-    GdsRankWorker* GdsRanker() const { return gds_ranker_; }
+    void SetPrefixMutationSink(PrefixMutationSink* sink) noexcept { prefix_mutation_sink_ = sink; }
+    PrefixMutationSink* PrefixMutations() const noexcept { return prefix_mutation_sink_; }
     ContentHash PrefixHashAt(const ContentHash& hash, std::int32_t page) const {
         return segmentAt(nodes_.at(hash), page + 1)->hash;
     }
@@ -329,9 +354,9 @@ public:
     double HostWatermark() const { return host_watermark_; }
     void CommitHostWatermark(double value) {
         host_watermark_ = std::max(host_watermark_, value);
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kWatermarkUpdate,
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kWatermarkUpdate,
                 .value1 = watermark_,
                 .value2 = host_watermark_,
             });
@@ -339,9 +364,9 @@ public:
     }
     void CommitWatermark(double watermark) {
         watermark_ = std::max(watermark_, watermark);
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kWatermarkUpdate,
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kWatermarkUpdate,
                 .value1 = watermark_,
                 .value2 = host_watermark_,
             });
@@ -360,9 +385,9 @@ public:
             it->second.stamp = watermark_;
             it->second.host_stamp = host_watermark_;
             if (event.cause != CheckpointUseEvent::Cause::kLastRelease) it->second.fresh = false;
-            if (gds_ranker_) {
-                gds_ranker_->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kCheckpointStamp,
+            if (prefix_mutation_sink_) {
+                prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kCheckpointStamp,
                     .flag = it->second.fresh,
                     .hash = event.hash,
                     .value1 = it->second.stamp,
@@ -380,8 +405,8 @@ public:
         watermark_ = 0;
         host_watermark_ = 0;
         publication_sequence_ = 0;
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{.kind = GdsMutationKind::kCheckpointClear});
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kCheckpointClear});
         }
         nodes_.clear();
         roots_.clear();
@@ -400,6 +425,8 @@ public:
     bool Contains(const ContentHash& hash) const { return nodes_.contains(hash); }
 
 private:
+    friend struct CacheCoordinatorTestAccess;
+
     // One full page of tokens, shared by every checkpoint whose prefix holds it.
     struct PrefixSegment {
         ContentHash hash;
@@ -428,7 +455,6 @@ private:
         double host_stamp{0};
         bool fresh{true};
         std::uint64_t sequence{0};
-        RecoveryIndex::Registration recovery;
         std::shared_ptr<CheckpointLifecycle> production;
         // How many children report each value (index 0 unused).
         std::array<std::uint32_t, kMaxDistance + 2> child_values{};
@@ -514,6 +540,9 @@ private:
                 aged_[tier][static_cast<std::size_t>(wanted)].insert(&node);
             }
             current = wanted;
+            if (tier == static_cast<std::size_t>(CacheTier::kHost) && host_aged_observer_ != nullptr) {
+                host_aged_observer_(host_aged_observer_context_, *node.hash, wanted);
+            }
         }
     }
 
@@ -599,15 +628,15 @@ private:
 
     void remove(std::unordered_map<ContentHash, Node>::iterator it) {
         Node& node = it->second;
-        if (gds_ranker_) {
-            gds_ranker_->PushEvent(GdsMutationEvent{
-                .kind = GdsMutationKind::kCheckpointRemove,
+        if (prefix_mutation_sink_) {
+            prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kCheckpointRemove,
                 .hash = *node.hash,
             });
             const ContentHash new_parent = node.parent ? *node.parent->hash : ContentHash{};
             for (Node* child : node.children) {
-                gds_ranker_->PushEvent(GdsMutationEvent{
-                    .kind = GdsMutationKind::kCheckpointReparent,
+                prefix_mutation_sink_->Emit(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kCheckpointReparent,
                     .hash = *child->hash,
                     .parent = new_parent,
                 });
@@ -762,8 +791,9 @@ private:
 
     std::uint64_t generation_{0};
     bool gds_enabled_{false};
-    RecoveryIndex* recovery_index_{nullptr};
-    GdsRankWorker* gds_ranker_{nullptr};
+    PrefixMutationSink* prefix_mutation_sink_{nullptr};
+    HostAgedDistanceFn host_aged_observer_{nullptr};
+    void* host_aged_observer_context_{nullptr};
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};

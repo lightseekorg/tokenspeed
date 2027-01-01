@@ -29,8 +29,8 @@ leases each item a slot of the send ring, and the sender (``ts-pd``'s
 tower, the cached tensors and the ring's memory. Its data plane, on the
 forward thread:
 
-* ``admit``: take requests, open their shared-memory pixels on every rank
-  before any rank consumes them;
+* ``admit``: take requests, map shared pixels on every rank before the first
+  rank unlinks their names;
 * ``apply_cache``: execute the host's placements and attach TP-agreed hits;
 * ``encode``: run the tower on a batch's other items, cache the results, and
   copy each item's rows into its send slot;
@@ -43,11 +43,12 @@ from __future__ import annotations
 
 import faulthandler
 import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -67,6 +68,7 @@ from tokenspeed.runtime.metrics.config import metrics_enabled
 from tokenspeed.runtime.metrics.service import metrics_service
 from tokenspeed.runtime.multimodal.embedder import _item_token_count
 from tokenspeed.runtime.multimodal.inputs import MultimodalDataItem
+from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 from tokenspeed.runtime.pd.host_peer import (
     enable_mooncake_ipv6_for_host,
     mooncake_library,
@@ -85,6 +87,9 @@ from tokenspeed.runtime.utils.network import (
     split_host_port,
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.l3.embedding import EmbeddingL3
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +267,7 @@ class EncodeSettings:
         cache_device_bytes: Device bytes available to the embedding cache.
         cache_host_pages: Whole pages in this rank's Host buffer.
         cache_page_bytes: Size of each Host page in bytes.
+        storage: Optional shared embedding store and its Host arena.
     """
 
     rank: int
@@ -294,6 +300,7 @@ class EncodeSettings:
     metrics_relay_endpoint: str | None
     metrics_model_name: str
     metrics_app_key: str
+    storage: EmbeddingL3 | None = None
 
     @property
     def attn_tp_rank(self) -> int:
@@ -318,19 +325,22 @@ class EncodeDataPlane:
         device: Any,
         tp_cpu_group,
         metrics_options: dict | None = None,
+        storage: EmbeddingL3 | None = None,
     ) -> None:
         self._metrics_options = metrics_options
-        self._metric_observers = []
+        self._metric_observers: list[Any] = []
         self._model = model
         self._cache = cache
+        self._storage = storage
+        self._cache_copies: list[tuple[int, Any]] = []
         self._ring = ring
         self._device = torch.device(device)
         # The attention-TP group the shared-memory pixels are opened over;
         # None with one rank.
         self._tp_cpu_group = tp_cpu_group
         self._decoder = MsgpackDecoder(EncodeRequest)
-        # Admission -> the request's item, until it is encoded or released.
-        self._items: dict[int, MultimodalDataItem] = {}
+        # Admission -> (item, whether its feature is a private SHM mapping).
+        self._items: dict[int, tuple[MultimodalDataItem, bool]] = {}
         # (the event after a batch's ring copies, its items' outcomes), in
         # batch order: appended by the forward thread, read by the control
         # thread.
@@ -367,45 +377,98 @@ class EncodeDataPlane:
                     logger.warning("encoder metric observer unavailable", exc_info=True)
         self._observe("start", [])
 
-    def admit(self, requests: list[tuple[int, list[bytes]]]) -> None:
-        """Keep pixels until the host resolves cache hits across the TP group.
+    def _map_pixels(
+        self, handles: list[ShmTensorHandle]
+    ) -> dict[ShmTensorHandle, torch.Tensor]:
+        """Keep private mappings valid even after the producer reuses a name."""
+        mappings = {}
+        owners = {}
+        for handle in handles:
+            name = handle.shm_name.removeprefix("/")
+            if not name or "/" in name or name in (".", ".."):
+                raise ValueError(f"Invalid pixel SHM name {handle.shm_name!r}")
+            # from_file closes the descriptor after mmap. A queued image only
+            # holds the mapping, even if prefill has no receive slot yet.
+            mappings[handle] = torch.from_file(
+                f"/dev/shm/{name}",
+                shared=False,
+                size=math.prod(handle.shape),
+                dtype=handle.dtype,
+                device="cpu",
+            ).reshape(handle.shape)
+            owners[name] = handle
 
-        A request carries one item; one that does not is still taken, so its
-        shared-memory pixels are consumed, and the host releases it.
-        """
+        group = self._tp_cpu_group
+        if group is not None:
+            dist.barrier(group=group)
+        # One unlink per publication. A late reader must never unlink a new
+        # segment published under the same name.
+        if group is None or dist.get_rank(group) == 0:
+            for handle in owners.values():
+                handle.release()
+        return mappings
+
+    def admit(self, requests: list[tuple[int, list[bytes]]]) -> None:
+        """Map shared inputs until the TP group agrees on hits or drops the item."""
         decoded = [
             (admission, self._decoder.decode(frames)) for admission, frames in requests
         ]
+        # Even a malformed multi-item request transfers ownership of its pixels.
         handles = [
             item.feature_shm
             for _, request in decoded
             for item in request.items
             if item.feature_shm is not None
         ]
-        for handle in handles:
-            handle.attach()
-        if handles and self._tp_cpu_group is not None:
-            # Consuming a segment unlinks it, even on a cache hit: every rank
-            # opens all of them before any rank consumes one.
-            dist.barrier(group=self._tp_cpu_group)
+        mappings = self._map_pixels(handles) if handles else {}
         for admission, request in decoded:
-            for item in request.items:
-                if item.feature_shm is not None:
-                    handle, item.feature_shm = item.feature_shm, None
-                    item.feature = handle.consume()
-            if len(request.items) == 1:
-                item = request.items[0]
-                self._observe("admit", [item])
-                self._items[admission] = item
+            if len(request.items) != 1:
+                continue
+            item = request.items[0]
+            handle = item.feature_shm
+            if handle is not None:
+                item.feature = mappings.pop(handle)
+                item.feature_shm = None
+            self._observe("admit", [item])
+            self._items[admission] = (item, handle is not None)
 
-    def apply_cache(self, loads, hits, fill, evictions, discard) -> None:
+    def apply_cache(self, loads, hits, fill, evictions, discard, transfer=None) -> None:
         """Apply one ordered cache plan from the encode loop."""
+        if transfer is not None:
+            if self._storage is None:
+                raise RuntimeError("encoder storage transfer without an L3 backend")
+            fence, mirror, restored = transfer
+            for key, rows in restored:
+                self._cache.require_host().restore(
+                    key, rows, self._storage.widths, self._storage.dtype
+                )
         for admission, value in self._cache.apply(
             loads, hits, fill, evictions, discard
         ):
-            item = self._items[admission]
+            item, _ = self._items[admission]
             item.feature = None
             item.encoded, item.encoded_deepstack = value
+        if transfer is not None:
+            if mirror is not None:
+                self._cache.publish(*mirror)
+            event = self._cache.require_host().record_event()
+            with self._lock:
+                self._cache_copies.append((fence, event))
+
+    def completed_copies(self) -> list[int]:
+        """Only release pages once the copy stream has finished with them."""
+        done = []
+        with self._lock:
+            for fence, event in self._cache_copies:
+                if event is not None and not event.query():
+                    break
+                done.append(fence)
+            del self._cache_copies[: len(done)]
+        return done
+
+    def drain_cache(self) -> None:
+        if self._storage is not None:
+            self._cache.require_host().synchronize()
 
     def release(self, admissions: list[int]) -> None:
         """Forget admitted requests that will not be encoded."""
@@ -421,39 +484,69 @@ class EncodeDataPlane:
             raise ValueError(f"unsupported modality for encode: {modality}")
         return spec.fn
 
-    def encode(self, batch: list[tuple[int, int]]) -> None:
-        """Embed a batch ``(admission, slot)``: run the tower on the items
-        the cache did not hold, cache them, and copy every item's rows into
-        its slot. An item that fails, or a tower failure, fails only its own
-        rooms."""
-        hits, misses = [], []
-        for admission, slot in batch:
-            item = self._items.pop(admission)
-            entries = misses if item.encoded is None else hits
-            entries.append((admission, slot, item))
+    def _pin_pixels(self, items: list[MultimodalDataItem]) -> str | None:
+        failure = None
+        try:
+            for item in items:
+                item.feature = item.feature.pin_memory()
+        except Exception as error:
+            logger.exception("failed to pin EPD inputs")
+            failure = f"failed to pin encoder inputs: {error}"
 
-        # Let the sender see completed hits while the tower runs on misses.
+        # A local allocation failure must not leave peers in tower collectives.
+        if self._tp_cpu_group is not None:
+            ready = torch.tensor(
+                [int(failure is None)], dtype=torch.int32, device="cpu"
+            )
+            dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=self._tp_cpu_group)
+            if not ready.item() and failure is None:
+                return "another TP rank failed to pin encoder inputs"
+        return failure
+
+    def encode(self, batch: list[tuple[int, int]]) -> None:
+        """Publish cached rows first, then encode the misses in this batch.
+
+        A pinning or tower failure affects only the batch's misses. A failed
+        copy into a send slot affects only that item.
+        """
+        hits, misses, mapped_misses = [], [], []
+        for admission, slot in batch:
+            item, mapped = self._items.pop(admission)
+            if item.encoded is not None:
+                hits.append((admission, slot, item))
+            else:
+                misses.append((admission, slot, item))
+                if mapped:
+                    mapped_misses.append(item)
+
         if hits:
             self._publish(hits, from_cache=True, failure=None)
         if misses:
-            failure = None
-            try:
-                by_modality: dict = {}
-                for _, _, item in misses:
-                    by_modality.setdefault(item.modality, []).append(item)
-                with torch.inference_mode():
-                    for modality, items in by_modality.items():
-                        output = self._feature_fn(modality)(items)
-                        assign_encoded_embeddings(items, output, self._model)
-            except Exception as error:  # noqa: BLE001 - fails this batch's misses only
-                logger.exception("an EPD encode batch failed")
-                failure = f"the vision tower failed: {error}"
+            failure = self._pin_pixels(mapped_misses) if mapped_misses else None
+            if failure is None:
+                failure = self._run_tower(misses)
             self._publish(misses, from_cache=False, failure=failure)
         self._observe("encoded", [])
         self._gc_hooks.note_round(forwarded=True)
 
+    def _run_tower(
+        self, misses: list[tuple[int, int, MultimodalDataItem]]
+    ) -> str | None:
+        try:
+            by_modality: dict = {}
+            for _, _, item in misses:
+                by_modality.setdefault(item.modality, []).append(item)
+            with torch.inference_mode():
+                for modality, items in by_modality.items():
+                    output = self._feature_fn(modality)(items)
+                    assign_encoded_embeddings(items, output, self._model)
+        except Exception as error:
+            logger.exception("an EPD encode batch failed")
+            return f"the vision tower failed: {error}"
+        return None
+
     def _publish(self, entries, *, from_cache: bool, failure: str | None) -> None:
-        outcomes = []
+        outcomes: list[tuple[int, str | tuple]] = []
         for admission, slot, item in entries:
             if failure is not None:
                 outcomes.append((admission, failure))
@@ -525,6 +618,13 @@ class EncodeBootstrap:
         metrics_relay_endpoint: str | None,
     ) -> None:
         from tokenspeed_engine import _host
+
+        if server_args.encoder_storage_backend and not getattr(
+            _host, "epd_embedding_l3_v1", False
+        ):
+            raise RuntimeError(
+                "Encoder L3 requires a newer tokenspeed-engine. Upgrade or rebuild the engine."
+            )
 
         # Older hosts expect hit decisions from admit even with caching disabled.
         if not getattr(_host, "epd_embedding_cache_v1", False):
@@ -619,6 +719,18 @@ class EncodeBootstrap:
             if len(tp_ranks) > 1
             else None
         )
+        storage = None
+        if server_args.encoder_storage_backend:
+            from tokenspeed.runtime.cache.l3.embedding import embedding_l3
+            from tokenspeed.runtime.execution.device import EncoderModelFacts
+
+            storage = embedding_l3(
+                server_args,
+                model_config,
+                cache=cache,
+                output=EncoderModelFacts.from_model(model, device=device),
+                tp_group=tp_cpu_group,
+            )
         self._world_cpu_group = pg_manager.get_process_group(
             "gloo", mapping.world_group
         )
@@ -672,6 +784,7 @@ class EncodeBootstrap:
             max_batch_items=server_args.max_num_seqs,
             cache_device_bytes=cache.device_bytes,
             cache_host_pages=host_pages,
+            storage=storage,
             metrics_enabled=server_args.enable_metrics,
             metrics_prometheus_dir=(
                 os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -699,6 +812,7 @@ class EncodeBootstrap:
         self.data_plane = EncodeDataPlane(
             model=model,
             cache=cache,
+            storage=storage,
             ring=ring,
             device=device,
             tp_cpu_group=tp_cpu_group,

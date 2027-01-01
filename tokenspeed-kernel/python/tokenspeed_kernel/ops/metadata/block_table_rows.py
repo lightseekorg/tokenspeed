@@ -59,7 +59,9 @@ def uses_compact_block_table_upload(
     produce the same absolute device tables, including null holes and padding.
     """
     if device.type != "npu":
-        return True
+        # The bridge bounds each window by its absolute width. Equal totals
+        # mean every row is already complete and needs no expansion.
+        return sum(rows * width for rows, width in window_shapes) < absolute_entries
     if host_tables or not current_platform().is_ascend_950:
         return False
     compact_entries = sum(

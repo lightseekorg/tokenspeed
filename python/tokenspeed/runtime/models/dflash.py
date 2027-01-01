@@ -69,8 +69,8 @@ from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
     RopeScaling,
     RotaryEmbedding,
-    deepseek_yarn_native_positions,
     get_rope,
+    yarn_native_positions,
 )
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.kimi_k3_comm import draft_all_reduce
@@ -104,7 +104,7 @@ def _draft_rope_cache_positions(
     verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
     if context is None or context <= 0 or verify_width is None or verify_width <= 0:
         return None
-    native_rows = deepseek_yarn_native_positions(rope_scaling)
+    native_rows = yarn_native_positions(rope_scaling)
     if native_rows is None or native_rows < context:
         return None
     # Raw draft positions can extend past the last admitted token.

@@ -167,6 +167,7 @@ def _prepare_value_tail(attention, heads: int):
     from tokenspeed_kernel.ops.attention.mla.cute_dsl import DcpValueTail
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
 
+    from tokenspeed.runtime.distributed.comm_backend import get_global_backend
     from tokenspeed.runtime.distributed.process_group_manager import (
         process_group_manager,
     )
@@ -182,15 +183,20 @@ def _prepare_value_tail(attention, heads: int):
         group,
         _GROUP_TIMEOUT_S,
         value_heads=heads,
+        merge_shape=None,
         decode_rows=64,
         float_words=True,
         pull_bytes=0,
         score_pull_bytes=0,
     )
-    assert comm.takes_group_value_weight(group)
-    attention.group_value_weight = comm.gather_group_value_weight(
-        attention.owned_decode_value_weight(), group, None
-    )
+    # This FP8 indexer needs the float exchange but not the score mailbox.
+    comm.prepare_decode_multicast(group, [attention])
+    assert get_global_backend().multicast_selection(group) is None
+    weight = attention.owned_decode_value_weight()
+    assert comm.takes_group_value_weight(group, weight)
+    # The tail refuses values twice as wide as its own.
+    assert not comm.takes_group_value_weight(group, torch.cat((weight, weight), 2))
+    attention.group_value_weight = comm.gather_group_value_weight(weight, group, None)
     attention.group_value_streams = comm.streams_group_value_projection(group)
     assert attention.group_value_streams
     return (
@@ -368,7 +374,7 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
 
     def record_select(*args, **kwargs):
         rider = kwargs["query_rider"] is not None
-        selected.append((torch.cuda.current_stream(), rider, kwargs["rider_ready"]))
+        selected.append((torch.cuda.current_stream(), rider, kwargs["rider_fork"]))
         return select(*args, **kwargs)
 
     # The prefill rewrites what the first round's decode read.
@@ -381,9 +387,9 @@ def _overlap_case(rank: int, kv_cache_dtype, spec_width: int, fraction: float):
     # The eager step and the capture each absorb on the fork's stream.
     assert absorbed.count(aux) == 2
     assert len(selected) == 2
-    for stream, rider, ready in selected:
+    for stream, rider, rider_fork in selected:
         assert stream != aux
-        assert ready == (fork.join if rider else None)
+        assert rider_fork is (fork if rider else None)
     *expected, (expected_slots, expected_counts) = expected
     # The KVP selection's order, and with it the rounding, varies run to run.
     assert torch.equal(counts, expected_counts)

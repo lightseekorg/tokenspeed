@@ -103,6 +103,28 @@ def test_staged_branch_event_generations(monkeypatch, enable, overlap):
     assert calls == expected
 
 
+@pytest.mark.parametrize("aux", [None, "main", "aux"])
+@pytest.mark.parametrize("enable", [False, True])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_branches_overlap_main_only_inside_an_enabled_overlapping_scope(
+    monkeypatch, aux, enable, overlap
+):
+    class Event:
+        def record(self, stream):
+            pass
+
+        def wait(self, stream):
+            pass
+
+    monkeypatch.setattr(cuda_stream.torch.cuda, "Event", Event)
+    monkeypatch.setattr(cuda_stream.torch.cuda, "current_stream", lambda: "main")
+    fork = cuda_stream.StreamFork(aux)
+    assert not fork.overlaps
+    with fork.scope(enable=enable, overlap=overlap):
+        assert fork.overlaps == (aux == "aux" and enable and overlap)
+    assert not fork.overlaps
+
+
 @pytest.mark.parametrize("fork_in_hip_graph", [False, True])
 @pytest.mark.parametrize(
     "hip, capturing",
@@ -141,9 +163,11 @@ def test_hip_graph_capture_keeps_branches_on_main_unless_asked(
     )
     fork = cuda_stream.StreamFork("aux")
     with fork.scope(enable=True, fork_in_hip_graph=fork_in_hip_graph):
+        overlap = fork.overlaps
         with fork.branch():
             branch_streams.append(streams[-1])
     folded = hip is not None and capturing and not fork_in_hip_graph
+    assert overlap == (not folded)
     assert branch_streams == ["main" if folded else "aux"]
 
 
