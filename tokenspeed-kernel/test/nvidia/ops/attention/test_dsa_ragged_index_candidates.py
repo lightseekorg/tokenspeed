@@ -89,7 +89,14 @@ def _candidates(inputs, *, logits_dtype=torch.float32, **kwargs):
 def _paged(inputs):
     """The same call with an unused second table row: compaction is identical, and two rows keep it paged."""
     q, weights, cache, table, requests, causal = inputs
-    return (q, weights, cache, torch.cat([table, torch.full_like(table, -1)]), requests, causal)
+    return (
+        q,
+        weights,
+        cache,
+        torch.cat([table, torch.full_like(table, -1)]),
+        requests,
+        causal,
+    )
 
 
 def _recorded(monkeypatch):
@@ -106,7 +113,7 @@ def _recorded(monkeypatch):
     return taken
 
 
-# Past or at the threshold, full or holed pages, rows ending mid block, causal or shuffled, 32 or 64 heads.
+# Past or at the threshold, full or holed pages, rows ending mid block, causal or shuffled.
 @pytest.mark.parametrize(
     "extra, table_row, heads, shuffled",
     [
@@ -114,7 +121,7 @@ def _recorded(monkeypatch):
         (752, 0, 32, False),
         (0, 0, 32, False),
         (153, 0, 32, True),
-        (77, 1, 64, False),
+        (77, 1, 32, False),
     ],
 )
 @pytest.mark.parametrize("windows", [(0, 0), (4, 8)])
@@ -156,7 +163,9 @@ def test_bf16_ragged_logits_select_the_paged_leaf_scores(monkeypatch):
     taken = _recorded(monkeypatch)
     _, values = _candidates(inputs, logits_dtype=torch.bfloat16, **windows)
     assert taken == [rows]
-    _, paged_values = _candidates(_paged(inputs), logits_dtype=torch.bfloat16, **windows)
+    _, paged_values = _candidates(
+        _paged(inputs), logits_dtype=torch.bfloat16, **windows
+    )
     assert torch.equal(
         values.float().sort(dim=1).values.view(torch.int32),
         paged_values.float().sort(dim=1).values.view(torch.int32),
@@ -176,10 +185,15 @@ def test_short_or_several_requests_keep_the_paged_leaf(monkeypatch):
     for rows_per_request in ((1100, 1000), (1101, 999), (1500, 1)):
         logical, _ = _candidates(_inputs(rows_per_request, seed=4), **windows)
         assert (logical >= 0).any()
-    assert not taken
+    # 64-head indexers measured slower until about 4000 rows.
+    q, weights, cache, table, requests, causal = _inputs((2000,), seed=5, heads=64)
+    logical, _ = _candidates((q, weights, cache, table[:1], requests, causal), **windows)
+    assert not taken and (logical >= 0).any()
 
 
-def test_planned_pages_tiles_and_short_rows_select_the_paged_leaf_candidates(monkeypatch):
+def test_planned_pages_tiles_and_short_rows_select_the_paged_leaf_candidates(
+    monkeypatch,
+):
     # Pages planned once at a narrower width than the table, scored in two tiles; rows from empty to long.
     from tokenspeed_kernel.ops.attention.dsa import plan_dsa_index_candidates
 
@@ -201,11 +215,26 @@ def test_planned_pages_tiles_and_short_rows_select_the_paged_leaf_candidates(mon
     windows = dict(initial_tokens=4, local_tokens=8)
     empty = []
     for start, end in ((0, half), (half, rows)):
-        inputs = (q[start:end], weights[start:end], cache, table, requests[start:end], causal[start:end])
+        inputs = (
+            q[start:end],
+            weights[start:end],
+            cache,
+            table,
+            requests[start:end],
+            causal[start:end],
+        )
         tile = pages.rows(start, end)
         scores = torch.empty((end - start, 512), device="cuda")
-        logical, values = _candidates(inputs, pages=tile, scores_out=scores, logits_dtype=torch.bfloat16, **windows)
-        paged_logical, paged_values = _candidates(_paged(inputs), pages=tile, logits_dtype=torch.bfloat16, **windows)
+        logical, values = _candidates(
+            inputs,
+            pages=tile,
+            scores_out=scores,
+            logits_dtype=torch.bfloat16,
+            **windows,
+        )
+        paged_logical, paged_values = _candidates(
+            _paged(inputs), pages=tile, logits_dtype=torch.bfloat16, **windows
+        )
         empty.append(bool((logical < 0).all(dim=1).any()))
         # BF16 scores: the same values, tied positions free.
         assert torch.equal(
@@ -220,7 +249,9 @@ def test_verify_groups_keep_the_paged_leaf(monkeypatch):
     rows = deep_gemm._ragged_rows(32) + 2
     q, weights, cache, table, requests, causal = _inputs((rows,), seed=19)
     inputs = (q, weights, cache, table[:1], requests, causal)
-    logical, _ = _candidates(inputs, query_group_size=2, initial_tokens=0, local_tokens=0)
+    logical, _ = _candidates(
+        inputs, query_group_size=2, initial_tokens=0, local_tokens=0
+    )
     assert not taken and (logical >= 0).any()
 
 

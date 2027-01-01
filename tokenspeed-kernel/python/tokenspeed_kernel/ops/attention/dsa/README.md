@@ -316,8 +316,8 @@ in this order:
   installations without these selectors retain the `torch.topk`
   selection.
 
-On sm100, a call of one request with at least one query block per CTA
-(`128 / heads` rows times `get_num_sms()`, 848 rows at 32 heads on 212 SMs)
+On sm100, a 32-head call of one request with at least one query block per
+CTA (`128 / heads` rows times `get_num_sms()`, 848 rows on 212 SMs)
 gathers that request's owned Index-K rows once, in its compact pages' column
 order, into a transient workspace and scores every row over it with the
 ragged `fp8_fp4_mqa_logits`. Its logits equal the paged kernel's bit for bit,
@@ -326,7 +326,10 @@ tied at the k-th place, which GVR (run non-deterministically) already picks
 freely; FP32 logits rarely tie. With fewer rows the unscheduled ragged kernel
 leaves SMs idle. Measured on 212 SMs (one request, scoring plus selection,
 ragged against paged): 1.04x at 848 rows, 1.11x at 2000, 1.37x at 6000 and
-1.50x at 8000 over 23.3k keys at 32 heads. Calls of several requests stay
+1.50x at 8000 over 23.3k keys, and 1.48x at 848 and 2000 rows and 1.82x at
+6000 over 93k keys, at 32 heads. 64-head indexers stay paged: there the ragged
+leaf measured 0.71x at 424 rows, 0.89x at 1000 and 1.11x only at 4000 (23.3k
+keys). Calls of several requests stay
 paged: the ragged kernel spans each query block's keys from its rows'
 smallest start, so rows of two requests in one block would score over the
 wrong keys. sm90's ragged and paged kernels are separate implementations

@@ -1150,6 +1150,9 @@ if _HAS_DEEP_GEMM:
             scores_out=scores_out,
         )
 
+    # The indexer heads the ragged leaf serves (16-head queries are padded to 32); 64 stays paged (measured).
+    _RAGGED_HEADS = 32
+
     def _ragged_rows(heads: int) -> int:
         """Rows of one request from which the ragged leaf serves a call.
 
@@ -1160,7 +1163,8 @@ if _HAS_DEEP_GEMM:
         SMs idle, while the paged kernel spreads every row's keys over all of
         them; the measured crossover is in the README. sm90's ragged and paged
         kernels are separate implementations whose logits are not known to be
-        equal, so the leaf keeps sm90 paged.
+        equal, so the leaf keeps sm90 paged; 64-head indexers measured slower
+        until about 4000 rows, so they keep it too (``_RAGGED_HEADS``).
         """
         return 128 // heads * deep_gemm.get_num_sms()
 
@@ -1267,6 +1271,7 @@ if _HAS_DEEP_GEMM:
             and query_group_size == 1
             and schedule is None
             and local_page_table.shape[0] == 1
+            and q_fp8.shape[1] == _RAGGED_HEADS
         )
         # Supplied pages come from the same table (plan_dsa_index_candidates), so they hold one request too.
         ragged = one_request and q.shape[0] >= _ragged_rows(q_fp8.shape[1])
