@@ -48,7 +48,6 @@ from tokenspeed_kernel.ops.gemm import (  # noqa: E402
     grouped_bf16_projection_quantize_fp8,
 )
 from tokenspeed_kernel.ops.residual import (  # noqa: E402
-    mhc_apply_pre,
     mhc_mixes,
     mhc_post,
 )
@@ -149,7 +148,13 @@ def _worker(rank, init_method, rows, chain):
             folded = rank_ordered_fold(parts, torch.empty_like(part))
             want_res = mhc_post(folded, res, post.unsqueeze(-1), comb)
             assert torch.equal(res_out, want_res), f"launch {k}: res'"
-            want_y = mhc_apply_pre(want_res, pre, norm_weight=None, norm_eps=None)
+            # Match seam.publish's FMA order (normalized mhc_apply_pre's collapse).
+            streams = want_res.double()
+            pre_f64 = pre.double()
+            acc = (pre_f64[:, 0:1] * streams[:, 0]).float()
+            for s in range(1, 4):
+                acc = (pre_f64[:, s : s + 1] * streams[:, s] + acc.double()).float()
+            want_y = acc.bfloat16()
             got_y = torch.stack(
                 [words(scratch, plan, "yw", H // 2, row=r) for r in range(rows)]
             ).view(torch.bfloat16)
