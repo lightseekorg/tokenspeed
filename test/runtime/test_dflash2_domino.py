@@ -877,7 +877,7 @@ def _sampling_drafter(monkeypatch, device: torch.device) -> tuple:
     backend = TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=bs,
             max_draft_tokens_per_req=verify,

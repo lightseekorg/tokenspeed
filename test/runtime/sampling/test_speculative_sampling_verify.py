@@ -33,7 +33,6 @@ from tokenspeed_kernel.ops.sampling._deferred_target import (
 
 from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
 from tokenspeed.runtime.sampling.backends import flashinfer as fi
-from tokenspeed.runtime.sampling.backends import flashinfer_full as ff
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
 from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
@@ -45,7 +44,7 @@ POOL, VOCAB, MAX_BS, N = 6, 16, 4, 3
 def _config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=N,
@@ -56,7 +55,7 @@ def _config() -> SamplingBackendConfig:
     )
 
 
-def _fake_kernels(monkeypatch, module, seen: dict) -> None:
+def _fake_kernels(monkeypatch, seen: dict) -> None:
     def gather(
         index, *, temperature, top_k, top_p, min_p=None, seed=None, offsets=None, n=1
     ):
@@ -79,8 +78,7 @@ def _fake_kernels(monkeypatch, module, seen: dict) -> None:
         kwargs["accept_token_num"].zero_()
 
     monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_AVAILABLE", False)
-    monkeypatch.setattr(module, "gather_and_expand_scalars", gather)
-    # Both backends inherit _verify_softmax from flashinfer.
+    monkeypatch.setattr(fi, "gather_and_expand_scalars", gather)
     monkeypatch.setattr(
         fi, "softmax", lambda logits, temperature: torch.softmax(logits.float(), -1)
     )
@@ -88,9 +86,7 @@ def _fake_kernels(monkeypatch, module, seen: dict) -> None:
     monkeypatch.setattr(
         fi, "top_p_renorm_prob", lambda probs, top_ps, is_deterministic: probs
     )
-    monkeypatch.setattr(module, "chain_speculative_sampling_target_only", chain)
-    if module is ff:
-        monkeypatch.setattr(module, "min_p_renorm_prob", lambda probs, min_ps: probs)
+    monkeypatch.setattr(fi, "chain_speculative_sampling_target_only", chain)
 
 
 def _info(draft_probs: torch.Tensor | None) -> SamplingBatchInfo:
@@ -111,18 +107,12 @@ def _recorded_draft_probs() -> torch.Tensor:
     return probs
 
 
-@pytest.mark.parametrize("module", [fi, ff], ids=["flashinfer", "flashinfer_full"])
 @pytest.mark.parametrize("vocab", [32, 1023, 1024])
 def test_verify_small_vocab_uses_generic_filters_and_rank_zero_lengths(
-    monkeypatch, module, vocab
+    monkeypatch, vocab
 ):
-    _fake_kernels(monkeypatch, module, {})
-    backend_cls = (
-        fi.FlashInferSamplingBackend
-        if module is fi
-        else ff.FlashInferFullSamplingBackend
-    )
-    backend = backend_cls(replace(_config(), vocab_size=vocab))
+    _fake_kernels(monkeypatch, {})
+    backend = fi.FlashInferSamplingBackend(replace(_config(), vocab_size=vocab))
 
     def fused(probs, top_ks, top_ps, *, in_place_skip):
         assert probs.shape[1] >= 1024
@@ -145,16 +135,10 @@ def test_verify_small_vocab_uses_generic_filters_and_rank_zero_lengths(
     assert lengths.tolist() == [N if vocab < 1024 else 1] * 2
 
 
-@pytest.mark.parametrize("module", [fi, ff], ids=["flashinfer", "flashinfer_full"])
-def test_verify_passes_the_recorded_table_and_request_slots(monkeypatch, module):
+def test_verify_passes_the_recorded_table_and_request_slots(monkeypatch):
     seen: dict = {}
-    _fake_kernels(monkeypatch, module, seen)
-    backend_cls = (
-        fi.FlashInferSamplingBackend
-        if module is fi
-        else ff.FlashInferFullSamplingBackend
-    )
-    backend = backend_cls(_config())
+    _fake_kernels(monkeypatch, seen)
+    backend = fi.FlashInferSamplingBackend(_config())
     torch.manual_seed(0)
     recorded = _recorded_draft_probs()
     logits = torch.randn(2 * N, VOCAB)
@@ -178,12 +162,8 @@ def test_verify_passes_the_recorded_table_and_request_slots(monkeypatch, module)
     assert seen["target_probs"].shape == (2, N, VOCAB)
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [fi.FlashInferSamplingBackend, ff.FlashInferFullSamplingBackend]
-)
-@pytest.mark.parametrize("stream", ["per-request", "batch"])
-def test_multistep_verify_requires_full_fp32_proposals(backend_cls, stream):
-    backend = backend_cls(replace(_config(), sampling_stream=stream))
+def test_multistep_verify_requires_full_fp32_proposals():
+    backend = fi.FlashInferSamplingBackend(_config())
     shape = (POOL + 1, N, VOCAB)
     for probs in (
         None,
@@ -219,7 +199,7 @@ def test_sampled_draft_synthetic_runs_the_draft_prob_rule_then_forces_lengths(
     monkeypatch, al, allowed
 ):
     seen: dict = {}
-    _fake_kernels(monkeypatch, fi, seen)
+    _fake_kernels(monkeypatch, seen)
     monkeypatch.setattr(fi, "block_speculative_sampling", _block_kernel_must_not_run)
     backend = fi.FlashInferSamplingBackend(_sampled_synthetic_config(monkeypatch, al))
 
@@ -259,11 +239,8 @@ def test_sampled_draft_synthetic_runs_the_draft_prob_rule_then_forces_lengths(
         assert observed == allowed
 
 
-@pytest.mark.parametrize(
-    "cls", [fi.FlashInferSamplingBackend, ff.FlashInferFullSamplingBackend]
-)
-def test_only_a_single_step_can_omit_recorded_proposals(cls):
-    backend = cls(_config())
+def test_only_a_single_step_can_omit_recorded_proposals():
+    backend = fi.FlashInferSamplingBackend(_config())
     assert backend._validate_draft_probs(None, 1) is None
     with pytest.raises(RuntimeError, match="draft_probs"):
         backend.verify(
@@ -311,7 +288,7 @@ def test_flashinfer_block_verify_passes_pool_indexed_draft_probs_without_gather(
         global_server_args_dict, "speculative_rejection_sample_method", "block"
     )
     seen: dict = {}
-    _fake_kernels(monkeypatch, fi, seen)
+    _fake_kernels(monkeypatch, seen)
 
     def _capture_block(**kwargs):
         seen.update(kwargs)
@@ -349,7 +326,7 @@ def test_flashinfer_verify_forwards_deferred_target_to_chain_and_synthetic(
 ) -> None:
     """Eligible chain and synthetic verify forward deferred descriptors."""
     seen: dict = {}
-    _fake_kernels(monkeypatch, fi, seen)
+    _fake_kernels(monkeypatch, seen)
     monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_MIN_VOCAB", 1)
     monkeypatch.setattr(fi, "deferred_chain_verify_supports", lambda **_kw: True)
@@ -401,14 +378,14 @@ def test_flashinfer_verify_forwards_deferred_target_to_chain_and_synthetic(
 
 @pytest.mark.parametrize(
     "reason",
-    ["output_logprobs", "rl_bitwise", "block_verify", "unsupported_vocab"],
+    ["output_logprobs", "block_verify", "unsupported_vocab"],
 )
 def test_flashinfer_verify_disables_deferred_target_when_ineligible(
     monkeypatch, reason: str
 ) -> None:
     """Ineligible modes keep dense target_probs and deferred_target=None."""
     seen: dict = {}
-    _fake_kernels(monkeypatch, fi, seen)
+    _fake_kernels(monkeypatch, seen)
     monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(fi, "_FUSED_TOPK_TOPP_MIN_VOCAB", 1)
     monkeypatch.setattr(
@@ -436,14 +413,6 @@ def test_flashinfer_verify_disables_deferred_target_when_ineligible(
             ),
         ),
     )
-    if reason == "rl_bitwise":
-        monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
-        monkeypatch.setattr(
-            fi,
-            "softmax_batch_invariant",
-            lambda logits, *, temperature: torch.softmax(logits.float(), -1),
-        )
-        monkeypatch.setattr(fi, "canonical_greedy_verify", lambda **_kw: None)
     if reason == "block_verify":
         monkeypatch.setitem(
             global_server_args_dict, "speculative_rejection_sample_method", "block"

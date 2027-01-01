@@ -28,6 +28,9 @@ from tokenspeed_kernel.platform import pdl_enabled
 
 from tokenspeed.runtime.configs.qwen3_5_config import Qwen3_5TextConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.layers.layernorm import GemmaRMSNorm
 from tokenspeed.runtime.models.qwen3_5 import Qwen3_5GatedDeltaNet
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -69,7 +72,16 @@ def make_gdn(*, hidden_size, overlap):
 
 def project_and_pack(gdn, norm, x):
     hidden = norm(x)
-    qkvz, ba = gdn._forward_input_proj(hidden, None)
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=1,
+        num_extends=1,
+        input_num_tokens=len(hidden),
+        forward_mode=ForwardMode.EXTEND,
+        output_layout=ForwardOutputLayout(1, 1, 0, 1),
+    )
+    qkvz, ba = gdn._forward_input_proj(hidden, None, ctx)
     qkv = qkvz[:, : gdn.key_dim * 2 + gdn.value_dim]
     b, a = ba.chunk(2, dim=-1)
     packed = pack_gdn_projection(qkv, a, b)

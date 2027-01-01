@@ -205,7 +205,7 @@ def torch_dflash2_sample_path(
             best = (row == row_max).nonzero()
             best_lane = int(best[0]) if best.numel() else 0
             if sampled and finite:
-                scaled = row / t
+                scaled = (row - row_max) / t
                 noisy = scaled + gumbel[request, step]
                 ties = (noisy == noisy.max()).nonzero().flatten()
                 lane = int(ties[torch.argmin(ids[ties])])

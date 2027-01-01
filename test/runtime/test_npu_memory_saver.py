@@ -501,3 +501,117 @@ def test_output_projection_scales_refresh_and_resume(monkeypatch, groups):
         assert cached.data_ptr() == ptr
         torch.testing.assert_close(cached.cpu(), view.cpu(), rtol=0, atol=0)
         torch.testing.assert_close(project(cached).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_NPU_MEMORY_SAVER_TESTS") != "1",
+    reason="requires RUN_NPU_MEMORY_SAVER_TESTS=1 and an exclusively assigned NPU",
+)
+@pytest.mark.parametrize("policy", ["discard", "cpu_backup"])
+def test_deepinfer_packed_verify_survives_graph_and_weight_release(policy):
+    import torch
+
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("torch_npu_memory_saver")
+    if not torch.npu.is_available():
+        pytest.skip("requires an NPU")
+    from test.runtime.sampling.test_deepinfer import _backend, _info, _scores, _state
+
+    from tokenspeed_kernel.ops.attention.dsv41 import verify_layout
+
+    from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    torch.npu.set_device(0)
+    saver = TorchMemorySaverAdapter.create(enable=True, device="npu")
+    with saver.named_region("runtime_states"):
+        backend = _backend("npu", "null", 4, logprobs=False)
+        info = _info("npu", [1, 2], [23, 19])
+        info.draft_probs = _state("npu", 4).draft_probs
+        info.draft_probs.zero_()
+        info.draft_probs[:, :-1, 0] = 1
+        history = torch.zeros(2, 3, device="npu")
+        rows = torch.empty(5, dtype=torch.int64, device="npu")
+        indptr = torch.empty(3, dtype=torch.int64, device="npu")
+        counts = torch.empty(2, dtype=torch.int64, device="npu")
+        valid = torch.empty((), dtype=torch.bool, device="npu")
+        window = torch.zeros(2, 4, dtype=torch.int32, device="npu")
+        logits = _scores("npu", 5, [0.0])
+    backend.prepare_step([1, 2], [1, 2], [SamplingParams(seed=i) for i in (21, 43)], 4)
+
+    def layout():
+        verify_layout(
+            history,
+            query_capacity=5,
+            rows_out=rows,
+            indptr_out=indptr,
+            counts_out=counts,
+            valid_out=valid,
+            latest_scores=None,
+            request_slots=None,
+            active_count=None,
+        )
+
+    def verify():
+        return backend.verify(
+            LogitsProcessorOutput(logits),
+            info,
+            window,
+            tree=None,
+            query_start_loc=indptr,
+        )
+
+    stream = torch.npu.Stream()
+    decode, allocation = torch.npu.NPUGraph(), torch.npu.NPUGraph()
+    for _ in range(3):
+        layout()
+        verify()
+    torch.npu.synchronize()
+    try:
+        with saver.npu_graph(
+            decode,
+            pool=None,
+            stream=stream,
+            tag="acl_graph",
+            policy=policy,
+            pool_scope="decode",
+            auto_dispatch_capture=True,
+        ):
+            tokens, lengths = verify()
+        with saver.npu_graph(
+            allocation,
+            pool=decode.pool(),
+            stream=stream,
+            tag="acl_graph",
+            policy=policy,
+            pool_scope="decode",
+            auto_dispatch_capture=False,
+        ):
+            layout()
+        tensors = (history, indptr, rows, info.draft_probs, tokens, lengths)
+        addresses = [t.data_ptr() for t in tensors]
+        for winner in range(2):
+            history.fill_(-12)
+            history[winner].fill_(12)
+            torch.npu.synchronize()
+            saver.pause("acl_graph")
+            saver.pause("weights")
+            for block in saver.stats()["blocks"]:
+                if block["tag"] in ("weights", "acl_graph"):
+                    assert not block["physical_live"]
+            saver.resume("weights")
+            saver.resume("acl_graph")
+            allocation.replay()
+            decode.replay()
+            torch.npu.synchronize()
+            assert [t.data_ptr() for t in tensors] == addresses
+            assert lengths.tolist() == ([4, 1] if winner == 0 else [1, 4])
+            assert valid.item() and not tokens.any()
+    finally:
+        saver.resume()
+        allocation.reset()
+        decode.reset()
+        torch.npu.synchronize()

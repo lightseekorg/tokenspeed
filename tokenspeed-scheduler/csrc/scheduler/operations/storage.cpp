@@ -55,8 +55,7 @@ StorageStats Scheduler::GetStorageStats() const {
     for (const auto& request : requests_) {
         stats.waiting_requests += request->Is<fsm::Prefetching>();
         const auto* admission = request->AdmissionResourcesPtr();
-        stats.ready_requests +=
-            admission != nullptr && (admission->storage_hold.has_value() || admission->storage_base_hold.has_value());
+        stats.ready_requests += admission != nullptr && (admission->storage.Ready() || admission->peer.Ready());
     }
     return stats;
 }
@@ -115,7 +114,7 @@ void Scheduler::expireStorage(Request& request) {
         spdlog::debug("[L3] rid={} op_id={} prefetch timed out", request.Id(), prefetch->lease.OperationId());
         ++storage_wait_timeouts_;
     } else if (const auto* admission = request.AdmissionResourcesPtr();
-               admission != nullptr && admission->storage_hold && ownsStorageLease(admission->storage_hold->lease)) {
+               admission != nullptr && admission->storage.Ready()) {
         spdlog::debug("[L3] rid={} ready hold expired before admission", request.Id());
         ++storage_ready_expirations_;
     }
@@ -177,8 +176,8 @@ void Scheduler::reconcileStoragePrefetches() {
         const auto* admission = request->AdmissionResourcesPtr();
         // A peer landing into Host keeps the peer clock (handleEvent(PeerTick)).
         if ((prefetch != nullptr && ownsStorageLease(prefetch->lease) && storage_now_us_ >= prefetch->deadline_us) ||
-            (admission != nullptr && admission->storage_hold && ownsStorageLease(admission->storage_hold->lease) &&
-             storage_now_us_ >= admission->storage_hold->deadline_us)) {
+            (admission != nullptr && admission->storage.Ready() &&
+             storage_now_us_ >= admission->storage.Ready()->deadline_us)) {
             expireStorage(*request);
         }
     }
@@ -209,12 +208,8 @@ void Scheduler::releaseStorage(Request& request) {
         request.Apply(fsm::FinishPrefetchEvent{std::nullopt});
     }
     if (auto* admission = request.AdmissionResourcesPtr()) {
-        if (admission->storage_hold && ownsStorageLease(admission->storage_hold->lease)) {
-            admission->storage_hold.reset();
-        }
-        // The base of a landed peer prefix is an L3/Disk hold as well.
-        admission->storage_base_hold.reset();
-        admission->storage_prepared = true;
+        admission->storage.Finish();
+        admission->peer.ReleaseBase();
     }
 }
 
@@ -272,8 +267,8 @@ void Scheduler::prepareStorage(Request& request) {
 
     if (request.Is<fsm::PeerLooking>()) return;
     auto* admission = request.AdmissionResourcesPtr();
-    if (admission == nullptr || admission->storage_prepared || !storage_allowed_) return;
-    admission->storage_prepared = true;
+    if (admission == nullptr || admission->storage.Prepared() || !storage_allowed_) return;
+    admission->storage.Finish();
     // Decode uses its ordinary remote landing. No extra L3 handshake here.
     if (config_.role == Role::kD || config_.disable_prefix_cache) return;
     if (!storage_transfers_->CanStart()) {

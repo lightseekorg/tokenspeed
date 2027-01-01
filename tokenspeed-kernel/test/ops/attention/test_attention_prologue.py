@@ -86,7 +86,11 @@ from tokenspeed_kernel.ops.layernorm import qk_rmsnorm
 from tokenspeed_kernel.ops.quantization.triton import fp8_quantize
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry
-from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from utils import (
     ARENA_DIM,
@@ -559,7 +563,7 @@ def test_an_mla_override_past_its_token_head_limit_raises():
         pytest.skip("only NVIDIA caps the one-launch MLA prologue's token-heads")
     tokens, heads, rank, rope = 2049, 16, 512, 64
     q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=145)
-    with pytest.raises(ValueError, match="does not serve"):
+    with pytest.raises(NoKernelFoundError, match="does not serve"):
         mla_prologue(
             mla_query(q_nope, rope),
             q_pe,
@@ -658,7 +662,7 @@ def test_an_override_must_serve_the_request(override):
     tokens = 4
     q, k, v = split(qkv(tokens, 4, 2, 64, seed=140), 4, 2, 64)
     k_cache, v_cache = gqa_cache(256, 2, 64, BF16)
-    with pytest.raises(ValueError, match="does not serve"):
+    with pytest.raises(NoKernelFoundError, match="does not serve"):
         gqa_prologue(
             q,
             k,
@@ -1861,7 +1865,7 @@ def test_mla_triton_declines_what_it_does_not_cover(case):
             solution="triton",
             override=None,
         )
-    with pytest.raises(ValueError, match="does not serve"):
+    with pytest.raises(NoKernelFoundError, match="does not serve"):
         mla_prologue(
             query,
             q_pe,
@@ -2746,6 +2750,25 @@ def test_prologue_kernels_constrain_only_traits_the_entries_state(monkeypatch):
             assert set(spec.traits) <= keys | bounds, spec.name
 
 
+@pytest.mark.parametrize(
+    "mode,entry,request_args",
+    [
+        ("gqa_prologue", gqa_prologue, _gqa_request),
+        ("mla_prologue", mla_prologue, _mla_request),
+    ],
+)
+def test_a_scoped_override_applies_to_a_request_selected_before(
+    mode, entry, request_args
+):
+    other = "triton_mla_prologue" if mode == "gqa_prologue" else "triton_gqa_prologue"
+    request = request_args()
+    entry(**request)
+    with kernel_override("attention", mode, other):
+        with pytest.raises(NoKernelFoundError, match="does not serve"):
+            entry(**request)
+    entry(**request)
+
+
 @pytest.mark.parametrize("inline_scales", [False, True], ids=["separate", "inline"])
 @pytest.mark.parametrize("tokens", [7, 513], ids=["small", "prefill"])
 @pytest.mark.parametrize(
@@ -3059,7 +3082,7 @@ def test_the_fused_kernel_declines_the_storeless_form():
     admitted for ``cache=None``."""
     heads, rank, rope, tokens = 4, 512, 64, 8
     q_nope, q_pe, latent = mla_inputs(tokens, heads, rank, rope, seed=14)
-    with pytest.raises(ValueError):
+    with pytest.raises(NoKernelFoundError):
         mla_prologue(
             mla_query(q_nope, rope),
             q_pe,
@@ -3386,9 +3409,9 @@ def test_relative_head_steps_select_the_fused_kernel_for_native_caches():
     assert bytes_equal(fp8_query.rel_logits, fused.rel_logits)
     composite = run(FP8, solution=None, override=None)
     assert bytes_equal(composite.rel_logits, fused.rel_logits)
-    with pytest.raises(ValueError):
+    with pytest.raises(NoKernelFoundError):
         run(FP8, solution=None, override="triton_relative_gqa_prologue")
-    with pytest.raises(ValueError):
+    with pytest.raises(NoKernelFoundError):
         run(BF16, solution=None, override="triton_gqa_prologue")
 
 
@@ -3516,7 +3539,7 @@ def test_relative_kv_convolution_of_extend_batches_takes_the_composite():
     assert decode.rel_logits is not None
     extend = run(True, None)
     assert bytes_equal(extend.q, run(True, "composite_gqa_prologue").q)
-    with pytest.raises(ValueError):
+    with pytest.raises(NoKernelFoundError):
         run(True, "triton_relative_gqa_prologue")
 
 

@@ -270,12 +270,16 @@ def _set_sampled_top_logprobs(
     logits = sampled_rows.next_token_logits
     if top_k <= 0 or logits.shape[0] == 0:
         return
-    values, ids = top_token_logprobs(logits, top_k)
+    # A grammar can remove every candidate. A forced terminal token on
+    # that row has no model mass, as do all its reported alternatives.
+    logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+    logprobs.masked_fill_(torch.isneginf(logits.amax(dim=-1, keepdim=True)), -torch.inf)
+    values, ids = top_token_logprobs(logits, top_k, logprobs=logprobs)
     logits_output.sampled_top_logprobs_val = values
     logits_output.sampled_top_logprobs_idx = ids
     if sampled_rows.next_token_logprobs is not None:
         sampled_rows.next_token_logprobs.copy_(
-            gather_token_logprobs_torch(logits, sampled.long())
+            gather_token_logprobs_torch(logits, sampled.long(), logprobs=logprobs)
         )
 
 
@@ -872,9 +876,7 @@ class ModelExecutor:
             # Per row of a forward (sized like InputBuffers.max_bs), whether
             # the device ended its request, and with a complete decode state:
             # the control plane's word for publishing a request's state.
-            self.request_ends = torch.zeros(
-                max_bs, dtype=torch.int32, device=self.device
-            )
+            self.request_ends = sampling_backend.request_ends_buf[:max_bs]
         # Sized like InputBuffers.max_bs so the padded graph-bucket bs fits.
         self.nan_guard = NanGuard.create(
             config.enable_nan_detection,
@@ -1091,7 +1093,7 @@ class ModelExecutor:
         if not self.sampling_backend.supports_tree_verify:
             raise NotImplementedError(
                 f"{type(self.sampling_backend).__name__} cannot verify draft trees; "
-                "use --sampling-backend greedy, triton, flashinfer or sonic"
+                "use --sampling-backend greedy, triton or flashinfer"
             )
         if self.draft_attn_backend is self.attn_backend:
             raise NotImplementedError(
@@ -1099,24 +1101,27 @@ class ModelExecutor:
             )
         resolve_tree_support(self.attn_backend, self.draft_attn_backend)
         config = self.config
-        self.tree_spec = TreeSpec(
-            TreeSpecConfig(
-                topk=config.spec_topk,
-                num_steps=config.spec_num_steps,
-                num_nodes=config.spec_num_tokens,
-            ),
-            max_bs=max_bs,
-            device=torch.device(self.device),
-        )
-        self.runtime_states.init_draft_trees(config.spec_num_tokens)
-        self.attn_backend.bind_tree_verify(
-            TreeVerifyInputs(
-                self.tree_spec.mask_buf,
-                config.spec_num_tokens,
-                parent=self.tree_spec.parent_buf,
+        # Tree state and the drafter's tree buffers (bind_tree) persist
+        # across memory saver releases, as the drafter itself does.
+        with self.memory_saver_adapter.named_region("runtime_states"):
+            self.tree_spec = TreeSpec(
+                TreeSpecConfig(
+                    topk=config.spec_topk,
+                    num_steps=config.spec_num_steps,
+                    num_nodes=config.spec_num_tokens,
+                ),
+                max_bs=max_bs,
+                device=torch.device(self.device),
             )
-        )
-        self.drafter.bind_tree(self.tree_spec)
+            self.runtime_states.init_draft_trees(config.spec_num_tokens)
+            self.attn_backend.bind_tree_verify(
+                TreeVerifyInputs(
+                    self.tree_spec.mask_buf,
+                    config.spec_num_tokens,
+                    parent=self.tree_spec.parent_buf,
+                )
+            )
+            self.drafter.bind_tree(self.tree_spec)
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput
@@ -2955,6 +2960,12 @@ class ModelExecutor:
         shard = None
         if self._samples_from_vocab_shard and not config.prefill_only:
             shard = self._draft_probs_shard()
+        self.runtime_states.validate_remote_draft = (
+            self.sampling_backend.validate_remote_draft
+        )
+        self.runtime_states.validate_local_drafts = (
+            self.sampling_backend.validates_local_drafts
+        )
         self.runtime_states.init_draft_probs(
             spec_num_tokens=spec_num_tokens,
             reject_threshold=DRAFT_REJECT_THRESHOLD,
@@ -3979,10 +3990,13 @@ class ModelExecutor:
                     output_tokens, output_lengths
                 )
                 if packed is not None:
-                    output_tokens, output_lengths = packed
+                    output_tokens, output_lengths, request_ends = packed
                 else:
                     output_tokens = output_tokens.to("cpu", non_blocking=True)
                     output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    request_ends = self.request_ends.to("cpu", non_blocking=True)
+                # Every row as the stop conditions and the commit left it.
+                output_request_ends = request_ends[:bs]
 
                 if output_logprobs is not None:
                     output_logprobs = output_logprobs.to("cpu", non_blocking=True)
@@ -4001,10 +4015,6 @@ class ModelExecutor:
                     else self.nan_guard.flags_with_invalid_drafts(
                         invalid_drafts, num_extends
                     )
-                )
-                # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
                 )
 
                 copy_event = self.device_module.Event()

@@ -9,11 +9,12 @@ from typing import NamedTuple
 import uuid
 
 import psutil
-import torch
 import torch.distributed as dist
 
+from futuretensor._runtime import hccl
 from futuretensor._runtime.budget_plan import collect_records
 from futuretensor._runtime.budget_plan import current_boot_uuid
+from futuretensor._runtime.devices import device_module
 
 _FAMILY_TO_IPVERSION = {"AF_INET": 4, "AF_INET6": 6}
 
@@ -180,25 +181,44 @@ def bind_control_listener(group, device, rank, world_size):
         raise
 
 
+def communicator_address(process_group, device):
+    """Return the address that names the group's communicator to the native loader and keys its kept window.
+
+    Call after a collective on ``device``, which creates the communicator.
+    """
+    if device.type == "npu":
+        # HCCL handles metadata only. The native transfer path needs no communicator or kept window.
+        return None
+    # pylint: disable-next=protected-access
+    return process_group._get_backend(device)._comm_ptr()
+
+
 class ControlChannel:
-    """The listener the native loader accepts on, and the process group's NCCL communicator, borrowed until close."""
+    """The listener the native loader accepts on, and the process group's communicator, borrowed until close.
+
+    Only NCCL and RCCL pass a native communicator to the loader.
+    """
 
     def __init__(self, process_group, device):
+        self._device = device
         self.session_token, self.listener, self.endpoints = bind_control_listener(process_group, device,
                                                                                   dist.get_rank(process_group),
                                                                                   dist.get_world_size(process_group))
         try:
             # The address collective initialized the process group's communicator.
-            self.nccl_backend = process_group._get_backend(device)
-            stream = torch.cuda.current_stream(device)
+            self.backend = process_group._get_backend(device)
+            stream = device_module(device).current_stream(device)
             stream.synchronize()
-            self.communicator = self.nccl_backend._comm_ptr()
+            self.communicator = communicator_address(process_group, device)
         except BaseException:
             self.close()
             raise
 
     def abort(self):
-        self.nccl_backend.abort()
+        if self._device.type == "npu":
+            hccl.abort(self.backend)
+        else:
+            self.backend.abort()
 
     def start(self, native_loader):
         native_loader.start_control_transport(self.listener.fileno(), self.session_token, self.endpoints, self.abort)
