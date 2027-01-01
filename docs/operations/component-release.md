@@ -111,7 +111,7 @@ If publication fails, recover the recorded run instead of starting a new release
 1. Inspect the recorded child run and repair the failure.
 2. In **Scheduler release pipeline**, select **Re-run failed jobs**.
 
-The `weekly-state-scheduler-*` artifacts retain the reserved version, PRs, pinned
+The `component-release-state-scheduler-*` artifacts retain the reserved version, PRs, pinned
 source, and publisher run. A rerun never dispatches the publisher again. Start a
 new pipeline only for a new release, not to recover a partial one. Pinned
 scheduler release branches remain available for recovery. If `main` moves after
@@ -150,7 +150,7 @@ stop the MLA pipeline.
 
 To recover a failed publication:
 
-1. Inspect the recorded child run and `weekly-state-mla-*` artifacts, and then
+1. Inspect the recorded child run and `component-release-state-mla-*` artifacts, and then
    repair the failure.
 2. In **MLA release pipeline**, select **Re-run failed jobs**.
 
@@ -169,7 +169,7 @@ To start a FutureTensor release:
    and published versions. Leave it blank to increment the greater version's
    patch.
 4. Select **Run workflow**, wait for the run to finish, and then confirm that
-   both stages succeed.
+   all three stages succeed.
 
 The workflow completes these stages in order:
 
@@ -179,22 +179,33 @@ The workflow completes these stages in order:
    `tokenspeed-futuretensor` compatibility distribution, publishes both to PyPI
    and the `futuretensor-v<version>` wheelhouse release, and waits for the
    source provenance, artifact hashes, and both pip indexes to match.
+3. Raise only the `futuretensor>=<version>` minimum in `python/pyproject.toml`
+   through a second signed metadata PR. The TokenSpeed version stays unchanged.
 
-The metadata PR merges without waiting for main or PR CI, using the same bot
+Both metadata PRs merge without waiting for main or PR CI, using the same bot
 exemption and exact-diff lease as the scheduler and MLA pipelines. Publication
 checks remain mandatory. The three pipelines share a concurrency group and the
 existing token and publisher.
 
 ### Recover a FutureTensor release
 
-If publication fails, recover the recorded run instead of starting a new release:
+If publication succeeds but the dependency stage fails, check whether
+`tokenspeed-futuretensor/` changed on `main` after the version commit or the
+`futuretensor` requirement in `python/pyproject.toml` changed outside this run.
+Either change can stop the dependency update. Rerunning the job cannot resolve
+the mismatch.
 
-1. Inspect the recorded child run and repair the failure.
-2. In **FutureTensor release pipeline**, select **Re-run failed jobs**.
+- To use the verified release, raise the minimum in `python/pyproject.toml`
+  through a normal PR, preserving any stricter requirement.
+- To include newer source changes, start a new FutureTensor release from
+  current `main`. Its dependency stage will use the new version.
 
-The `weekly-state-futuretensor-*` artifacts retain the reserved version, PRs,
-pinned source, and publisher run. A rerun never dispatches the publisher again.
-Start a new pipeline only for a new release, not to recover a partial one. Pinned
-FutureTensor release branches remain available for recovery. If `main` moves
-after the pipeline records a metadata PR's base, or someone edits the PR, manual
-resolution is required. A rerun does not rebase or overwrite the recorded PR.
+For a transient failure, repair the failed stage or its recorded publisher run,
+then select **Re-run failed jobs** in **FutureTensor release pipeline**.
+The `component-release-state-futuretensor-*` artifacts retain the reserved
+version, PRs, pinned source, and publisher run. A rerun never dispatches the
+publisher again. Pinned release branches remain available for recovery.
+
+If `main` moves after the pipeline records a metadata PR's base, or someone
+edits the PR, resolve it manually. A rerun does not rebase or overwrite the
+recorded PR.
