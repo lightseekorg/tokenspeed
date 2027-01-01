@@ -66,15 +66,19 @@ with safe_open("model.safetensors", device="npu:0") as weights:
 Multi-rank loads share reads on NPUs as they do on GPUs: pass an initialized
 `torch.distributed` process group on every rank. The transfers between ranks
 use the host RMA of the CANN SHMEM library (ACLSHMEM, `libshmem.so`); HCCL
-symmetric-window APIs are not used. Install the `cann-shmem` package from the
-Huawei CANN PyPI index into the same Python environment as `torch_npu`.
+symmetric-window APIs are not used. Install the `cann-shmem` package
+(`pip install cann-shmem`) into the same Python environment as `torch_npu`.
 
-Each rank initializes ACLSHMEM collectively, and the loader allocates its
-symmetric transfer buffer and signal words from the ACLSHMEM heap. By default
-the heap holds at least the negotiated device buffer size plus the signal words
-and a margin, rounded up to ACLSHMEM's 2 MiB heap alignment. Set
-`FUTURETENSOR_SHMEM_HEAP_BYTES` to the same value on every rank to override it. A later loader that needs more than the initialized heap
-reports an error.
+The ranks initialize ACLSHMEM together, once per process, and the loader
+allocates its symmetric transfer buffer and signal words from the ACLSHMEM
+heap. By default the heap holds the negotiated device buffer size plus the
+signal words and a margin, rounded up to ACLSHMEM's 2 MiB heap alignment. Set
+`FUTURETENSOR_SHMEM_HEAP_BYTES` to the same value on every rank for a larger
+heap; a smaller value has no effect. A later load in the same process that
+needs more than the initialized heap reports an error. After a failed or
+aborted multi-rank NPU load, ACLSHMEM signal state can no longer be trusted;
+later FutureTensor multi-rank NPU loads in that process report an error, so
+restart the process before retrying.
 
 ## Weight loading benchmark
 

@@ -15,12 +15,12 @@ namespace futuretensor::ascend {
 // call them. One process binds once: the wrappers share the bound runtime.
 Result<cuda::Api> Bind(const dl::DynamicLibrary& library);
 
-// The ACL memcpy kind for a CUDA one, such as cuda::kMemcpyHostToDevice. Host to device, device to host and
-// device to device carry over; a kind ACL does not have, such as cudaMemcpyDefault, becomes host to host.
+// The ACL memcpy kind for a CUDA one, such as cuda::kMemcpyHostToDevice. The four fixed directions carry over;
+// any other kind, such as cudaMemcpyDefault, leaves the direction for ACL to tell from the addresses.
 int MemcpyKind(int cuda_memcpy_kind);
 
-// The ACL host registration type for CUDA host registration flags: a read-only mapping keeps that attribute,
-// and every other mapping is registered mapped.
+// The ACL host registration flags for CUDA ones: every mapping is registered mapped, and a read-only one keeps
+// that attribute.
 unsigned HostRegisterFlag(unsigned cuda_host_register_flags);
 
 // The cuda::Error reporting an ACL recorded event status: kErrorNotReady until the recorded work completes.

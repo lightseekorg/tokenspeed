@@ -30,11 +30,13 @@ Result<Api> BindNccl(const dl::DynamicLibrary& library) {
   return api;
 }
 
-// The ACLSHMEM ABI this adapter uses. The entry points return void and report failure by aborting, so the
-// adapter below only reports the errors it detects itself, through the codes of this file.
+// The ACLSHMEM ABI this adapter uses. Its stream entry points return void and diagnostics do not come back
+// through return codes, so the adapter below reports only the errors it detects itself, through the codes of
+// this file.
 inline constexpr Error kAllocationFailed = 1;
 inline constexpr Error kInvalidPeer = 2;
 inline constexpr Error kInvalidArgument = 3;
+inline constexpr Error kPoisoned = 4;
 
 // ACLSHMEM_SIGNAL_SET: the signal word carries a count, so the sender sets it rather than adding to it.
 inline constexpr int kSignalSet = 0;
@@ -64,29 +66,52 @@ Shmem shmem;
 // One word per sender rank: a sender writes the receiver's word at its own index with how many signals it has
 // sent to that receiver, and the receiver waits on the word of the sender it expects. Counting instead of
 // consuming a flag keeps a signal that arrives before its wait, which matches the loader's single put stream
-// order and per-peer wait order. The words live in the symmetric heap, so every rank allocates them at the
-// same point in its own run.
+// order and per-peer wait order. The words live in the symmetric heap, so every rank allocates them before
+// its first device buffer and at the same point in its own run.
 struct HostRma {
   std::int32_t* words = nullptr;
-  int my_pe = 0;
+  int my_pe = -1;
   int peer_count = 0;
+  Error init_error = kSuccess;
   std::vector<std::int32_t> sent;    // Signals sent to each peer.
   std::vector<std::int32_t> waited;  // Signals consumed from each peer.
 };
 
+// Set after a failed or aborted load: remote signal words and in-flight puts remain owned by peers, so a later
+// open must not reuse the counters or words.
+bool host_rma_poisoned = false;
+
 HostRma& GetHostRma() {
   static HostRma state = [] {
     HostRma created;
-    created.my_pe = shmem.my_pe();
     created.peer_count = shmem.n_pes();
+    created.my_pe = shmem.my_pe();
+    if (created.peer_count <= 0 || created.my_pe < 0 || created.my_pe >= created.peer_count) {
+      created.init_error = kInvalidPeer;
+      return created;
+    }
     const auto word_count = static_cast<std::size_t>(created.peer_count);
     created.words = static_cast<std::int32_t*>(shmem.calloc(word_count, sizeof(std::int32_t)));
+    if (created.words == nullptr) {
+      created.init_error = kAllocationFailed;
+      return created;
+    }
     created.sent.assign(word_count, 0);
     created.waited.assign(word_count, 0);
     return created;
   }();
   return state;
 }
+
+Error HostRmaStateError() {
+  if (host_rma_poisoned) {
+    return kPoisoned;
+  }
+  const Error error = GetHostRma().init_error;
+  return error != kSuccess ? error : kSuccess;
+}
+
+void HostRmaPoison() { host_rma_poisoned = true; }
 
 Error RaiseSignal(HostRma& state, int peer, cuda::StreamHandle stream) {
   std::int32_t& sent = state.sent[static_cast<std::size_t>(peer)];
@@ -98,10 +123,10 @@ Error RaiseSignal(HostRma& state, int peer, cuda::StreamHandle stream) {
 // The communicator stays unused: ACLSHMEM addresses peers by PE, which is the rank of the loader's world.
 Error HostRmaSignal(int peer, int /*signal_index*/, int /*context*/, unsigned /*flags*/, Communicator /*communicator*/,
                     cuda::StreamHandle stream) {
-  HostRma& state = GetHostRma();
-  if (state.words == nullptr) {
-    return kAllocationFailed;
+  if (const Error error = HostRmaStateError(); error != kSuccess) {
+    return error;
   }
+  HostRma& state = GetHostRma();
   if (peer < 0 || peer >= state.peer_count) {
     return kInvalidPeer;
   }
@@ -112,6 +137,11 @@ Error HostRmaMemAlloc(void** pointer, std::size_t size) {
   if (pointer == nullptr) {
     return kInvalidArgument;
   }
+  // Allocate the signal words before the first device buffer. The symmetric heap only grows, and a later
+  // allocation would permanently split the heap around the larger device buffer.
+  if (const Error error = HostRmaStateError(); error != kSuccess) {
+    return error;
+  }
   void* allocated = shmem.malloc(size);
   if (allocated == nullptr) {
     return kAllocationFailed;
@@ -121,21 +151,23 @@ Error HostRmaMemAlloc(void** pointer, std::size_t size) {
 }
 
 Error HostRmaMemFree(void* pointer) {
+  if (host_rma_poisoned) {
+    return kPoisoned;
+  }
   shmem.free(pointer);
   return kSuccess;
 }
 
 // An ACLSHMEM allocation is already symmetric and remotely addressable, so the window is the allocation
-// itself and registration is local. The signal words are allocated here instead, on the first window, so that
-// every rank allocates them before the first put. The adapter calls no collective: the caller runs the rank
-// agreement its own protocol needs.
+// itself and registration is local. The signal words were allocated before the device buffer, and the
+// adapter calls no collective here: the caller runs the rank agreement its own protocol needs.
 Error HostRmaWindowRegister(Communicator /*communicator*/, void* pointer, std::size_t /*size*/, Window* window,
                             int /*flags*/) {
   if (pointer == nullptr || window == nullptr) {
     return kInvalidArgument;
   }
-  if (GetHostRma().words == nullptr) {
-    return kAllocationFailed;
+  if (const Error error = HostRmaStateError(); error != kSuccess) {
+    return error;
   }
   *window = pointer;
   return kSuccess;
@@ -150,10 +182,10 @@ Error HostRmaPutSignal(const void* source, std::size_t count, int /*datatype*/, 
   if (count == 0) {
     return HostRmaSignal(peer, signal_index, context, flags, communicator, stream);
   }
-  HostRma& state = GetHostRma();
-  if (state.words == nullptr) {
-    return kAllocationFailed;
+  if (const Error error = HostRmaStateError(); error != kSuccess) {
+    return error;
   }
+  HostRma& state = GetHostRma();
   if (source == nullptr || window == nullptr) {
     return kInvalidArgument;
   }
@@ -172,10 +204,10 @@ Error HostRmaWaitSignal(int descriptor_count, WaitSignalDescriptor* descriptors,
   if (descriptor_count > 0 && descriptors == nullptr) {
     return kInvalidArgument;
   }
-  HostRma& state = GetHostRma();
-  if (state.words == nullptr) {
-    return kAllocationFailed;
+  if (const Error error = HostRmaStateError(); error != kSuccess) {
+    return error;
   }
+  HostRma& state = GetHostRma();
   for (int index = 0; index < descriptor_count; ++index) {
     const int peer = descriptors[index].peer;
     if (peer < 0 || peer >= state.peer_count) {
@@ -196,6 +228,8 @@ const char* HostRmaGetErrorString(Error error) {
       return "Invalid peer, must be a PE of the ACLSHMEM job";
     case kInvalidArgument:
       return "Invalid null pointer for ACLSHMEM host RMA";
+    case kPoisoned:
+      return "ACLSHMEM host RMA state is unusable after an earlier failed or aborted load";
     default:
       return "ACLSHMEM host RMA error";
   }
@@ -219,6 +253,8 @@ Result<Api> BindAclshmem(const dl::DynamicLibrary& library) {
       .put_signal = HostRmaPutSignal,
       .signal = HostRmaSignal,
       .wait_signal = HostRmaWaitSignal,
+      .abort_revokes_inflight_puts = false,
+      .poison_host_rma = HostRmaPoison,
   };
 }
 

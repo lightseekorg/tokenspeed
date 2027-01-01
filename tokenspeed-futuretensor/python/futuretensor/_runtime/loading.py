@@ -221,7 +221,8 @@ class safe_open:  # pylint: disable=invalid-name
         staging_buffer_size: Bytes of pinned host staging, a multiple of the page size.
         device_buffer_size: Bytes of device buffer: a multiple of 16 that fits the largest tensor twice.
             Distributed Mooncake loads with identical whole-tensor selections can grow the default up to
-            32 GiB within the shared budget unless keeping the window. An explicit size overrides this policy.
+            32 GiB within the shared budget unless keeping the window or loading onto Ascend NPUs, whose
+            ACLSHMEM heap is never released. An explicit size overrides this policy.
         chunk_size: Largest storage read in bytes, rounded up to a page, at most 1 GiB.
         io_depth: Maximum outstanding storage reads on this rank, at most 1024; the worker count for MMAP.
         free_memory_fraction: Fraction of the free host and device memory the buffers may use (default 0.5).
@@ -335,7 +336,10 @@ class safe_open:  # pylint: disable=invalid-name
 
         page_bytes = _page_bytes()
         mooncake = isinstance(self.backend, MooncakeBackend)
-        grow_window = mooncake and same_selection and not self._keep_transfer_window and not self._row_ranges
+        # On NPU the window is part of the ACLSHMEM heap, which the process keeps until it exits: only an explicit
+        # device_buffer_size makes it larger than the default.
+        grow_window = (mooncake and same_selection and not self._keep_transfer_window and not self._row_ranges and
+                       self._device.type != "npu")
         resolve = functools.partial(buffer_sizing.resolve_buffer_sizes,
                                     self._plan.targeted_sizes(),
                                     self._plan.largest_span(page_bytes),

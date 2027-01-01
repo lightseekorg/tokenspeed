@@ -16,16 +16,19 @@ constexpr int kAclMemcpyHostToHost = 0;
 constexpr int kAclMemcpyHostToDevice = 1;
 constexpr int kAclMemcpyDeviceToHost = 2;
 constexpr int kAclMemcpyDeviceToDevice = 3;
+constexpr int kAclMemcpyDefault = 4;
 
+constexpr int kCudaMemcpyHostToHost = 0;
 constexpr int kCudaMemcpyDeviceToHost = 2;
 constexpr int kCudaMemcpyDeviceToDevice = 3;
 constexpr int kCudaMemcpyDefault = 4;
 
 CATCH_TEST_CASE("AscendTest.TranslatesTheCudaMemcpyKindsTheLoaderUses") {
+  CATCH_CHECK(ascend::MemcpyKind(kCudaMemcpyHostToHost) == kAclMemcpyHostToHost);
   CATCH_CHECK(ascend::MemcpyKind(cuda::kMemcpyHostToDevice) == kAclMemcpyHostToDevice);
   CATCH_CHECK(ascend::MemcpyKind(kCudaMemcpyDeviceToHost) == kAclMemcpyDeviceToHost);
   CATCH_CHECK(ascend::MemcpyKind(kCudaMemcpyDeviceToDevice) == kAclMemcpyDeviceToDevice);
-  CATCH_CHECK(ascend::MemcpyKind(kCudaMemcpyDefault) == kAclMemcpyHostToHost);
+  CATCH_CHECK(ascend::MemcpyKind(kCudaMemcpyDefault) == kAclMemcpyDefault);
 }
 
 CATCH_TEST_CASE("AscendTest.RegistersHostMemoryReadOnlyOnlyWhenAsked") {

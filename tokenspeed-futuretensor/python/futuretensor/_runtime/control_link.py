@@ -7,7 +7,6 @@ import socket
 import struct
 from typing import NamedTuple
 import uuid
-import warnings
 
 import psutil
 import torch.distributed as dist
@@ -196,15 +195,18 @@ def communicator_address(process_group, device):
 
 
 def _abort_hccl(backend):
-    """Abort the HCCL communicators of torch_npu's process group, which has no abort() of NCCL's signature."""
+    """Abort the HCCL communicators of torch_npu's process group, which has no abort() of NCCL's signature.
+
+    Raises RuntimeError if the backend has no abort, so that the native loader does not take the communicator for
+    aborted and free device buffers that its ranks still share.
+    """
     if hasattr(backend, "abort_hccl_comm"):
         backend.abort_hccl_comm("FutureTensor load failed")
     elif hasattr(backend, "abort"):
         backend.abort()
     else:
-        # The native loader calls this while it fails a load: say so and leave it to report the failure.
-        warnings.warn(f"Fail to abort the HCCL communicator: {type(backend).__name__} has no abort_hccl_comm",
-                      RuntimeWarning)
+        raise RuntimeError(f"Fail to abort the HCCL communicator: {type(backend).__name__} has neither "
+                           "abort_hccl_comm nor abort")
 
 
 class ControlChannel:

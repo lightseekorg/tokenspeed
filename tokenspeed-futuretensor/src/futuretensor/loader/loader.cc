@@ -219,9 +219,13 @@ Result<> Loader::Close() {
     JoinWorkers();
     const std::int64_t joined = MonotonicNanoseconds();
     stats_.join_ns = joined - closing;
-    // A successful abort removes the registration. Workers have stopped using the handle.
-    if (communicator_aborted_) {
+    // A successful abort removes the NCCL registration. ACLSHMEM has no communicator abort, so peers may
+    // still write into the window and the buffer must stay alive.
+    if (communicator_aborted_ && nccl::GetApi().abort_revokes_inflight_puts) {
       transfer_window_ = nullptr;
+    }
+    if (outcome_.PipelineFailed() && config_.world_size > 1 && nccl::GetApi().poison_host_rma != nullptr) {
+      nccl::GetApi().poison_host_rma();
     }
     if (Status released = DestroyBuffers(); !released.ok()) {
       // Report cleanup failures even during cancellation.

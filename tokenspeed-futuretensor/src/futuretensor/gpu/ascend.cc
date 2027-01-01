@@ -34,8 +34,10 @@ inline constexpr int kMemcpyHostToHost = 0;
 inline constexpr int kMemcpyHostToDevice = 1;
 inline constexpr int kMemcpyDeviceToHost = 2;
 inline constexpr int kMemcpyDeviceToDevice = 3;
+inline constexpr int kMemcpyDefault = 4;
 
-// cudaMemcpyKind. cuda.h names the kind the loader copies with; these are the other device transfers.
+// cudaMemcpyKind. cuda.h names the kind the loader copies with; these are the other fixed directions.
+inline constexpr int kCudaMemcpyHostToHost = 0;
 inline constexpr int kCudaMemcpyDeviceToHost = 2;
 inline constexpr int kCudaMemcpyDeviceToDevice = 3;
 
@@ -95,8 +97,7 @@ cuda::Error MemcpyAsync(void* destination, const void* source, std::size_t count
   return acl.memcpy_async(destination, count, source, count, MemcpyKind(kind), stream);
 }
 
-// ACL requires an explicit event flag in aclrtCreateEventWithFlag; the default event constructor has none, and
-// the loader uses no timing or cross-stream flags.
+// aclrtCreateEvent takes no flags, and the loader passes the CUDA ones only to disable timing.
 cuda::Error EventCreate(cuda::EventHandle* event, unsigned /*flags*/) { return acl.create_event(event); }
 
 cuda::Error EventRecord(cuda::EventHandle event, cuda::StreamHandle stream) { return acl.record_event(event, stream); }
@@ -154,6 +155,8 @@ Result<Runtime> BindRuntime(const dl::DynamicLibrary& library) {
 
 int MemcpyKind(int cuda_memcpy_kind) {
   switch (cuda_memcpy_kind) {
+    case kCudaMemcpyHostToHost:
+      return kMemcpyHostToHost;
     case cuda::kMemcpyHostToDevice:
       return kMemcpyHostToDevice;
     case kCudaMemcpyDeviceToHost:
@@ -161,7 +164,7 @@ int MemcpyKind(int cuda_memcpy_kind) {
     case kCudaMemcpyDeviceToDevice:
       return kMemcpyDeviceToDevice;
     default:
-      return kMemcpyHostToHost;
+      return kMemcpyDefault;
   }
 }
 

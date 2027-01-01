@@ -41,16 +41,22 @@ def usable_device(device) -> torch.device:
     return device
 
 
+def _drives(device_type) -> bool:
+    """Whether this PyTorch has the module of the device type, and the module has a device to use."""
+    module = getattr(torch, device_type, None)
+    return module is not None and module.is_available()
+
+
 def fallback_device(device) -> torch.device:
     """Return the current device for a rank to tell its peers that ``device`` is unusable.
 
-    It has the type asked for if that is supported, and otherwise the type this PyTorch drives.
+    It has the type asked for if this PyTorch drives it, and otherwise NPU where torch_npu does, else CUDA.
     """
     try:
         device_type = torch.device(device).type
     except (RuntimeError, TypeError, ValueError):
         device_type = None
-    if device_type not in SUPPORTED_DEVICE_TYPES:
-        # torch_npu adds torch.npu to a PyTorch built without CUDA.
-        device_type = "npu" if hasattr(torch, "npu") and not torch.cuda.is_available() else "cuda"
+    if device_type not in SUPPORTED_DEVICE_TYPES or not _drives(device_type):
+        # torch_npu adds torch.npu to a PyTorch built without CUDA, where asking torch.cuda for a device raises.
+        device_type = "npu" if _drives("npu") else "cuda"
     return torch.device(device_type, device_module(device_type).current_device())

@@ -29,6 +29,9 @@ class FakeStream:
 class FakeNpu:
     """Stands in for torch.npu, which torch_npu adds to PyTorch. Devices 0 and 1 exist, and 1 is current."""
 
+    def is_available(self):
+        return True
+
     def current_device(self):
         return 1
 
@@ -111,7 +114,7 @@ def test_every_rank_initializes_once_with_the_unique_id_of_rank_zero(monkeypatch
     rank_zero = Exchange(monkeypatch, rank=0)
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
     assert shmem == [("set_conf_store_tls", False, ""), ("get_unique_id",), initialize(0)]
-    assert npu_shmem._heap == (0, 2, 66 * MIB)
+    assert npu_shmem._heap == (0, 2, 66 * MIB, npu_shmem._domain_id(b"unique-id"))
 
     # A later load that fits the heap only agrees with the other rank that it does.
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 32 * MIB)
@@ -144,6 +147,21 @@ def test_initialized_heap_cannot_grow_for_a_later_load(monkeypatch, npu, shmem):
     with pytest.raises(RuntimeError, match=f"heap of {66 * MIB} bytes.*{npu_shmem.HEAP_BYTES_ENV}"):
         npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 128 * MIB)
     assert [call[0] for call in shmem].count("init") == 1
+
+
+def test_ranks_initialized_in_different_domains_cannot_share_a_load(monkeypatch, npu, shmem):
+    rank_zero = Exchange(monkeypatch, rank=0)
+    npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
+    npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
+    first_state, later_state = rank_zero.sent[0], rank_zero.sent[2]
+
+    # Rank 1 of another group, whose rank 0 generated another unique ID, has the same heap size.
+    monkeypatch.setattr(npu_shmem, "_heap", None)
+    Exchange(monkeypatch, rank=1, peer_records=[first_state, b"other--id", later_state])
+    npu_shmem.ensure_initialized(GROUP, npu, 1, 2, 64 * MIB)
+    with pytest.raises(RuntimeError, match="ACLSHMEM is initialized in different domains across ranks"):
+        npu_shmem.ensure_initialized(GROUP, npu, 1, 2, 64 * MIB)
+    assert [call[0] for call in shmem].count("init") == 2
 
 
 def test_one_rank_or_a_cuda_device_needs_no_aclshmem(monkeypatch, npu):
@@ -205,5 +223,9 @@ def test_control_channel_borrows_an_hccl_group(monkeypatch, npu):
         assert channel.communicator == control_link.communicator_address(group, npu)
         channel.abort()
         assert len(group.backend.abort_reasons) == 1
+        # The native loader frees the device buffers of a communicator whose abort did not raise.
+        channel.nccl_backend = object()
+        with pytest.raises(RuntimeError, match="object has neither abort_hccl_comm nor abort"):
+            channel.abort()
     finally:
         channel.close()

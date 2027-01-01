@@ -1,5 +1,6 @@
 """Initialize ACLSHMEM, the host RMA through which the ranks of a load on Ascend NPUs share what they read."""
 
+import hashlib
 import os
 import struct
 from typing import NamedTuple, Optional
@@ -15,18 +16,27 @@ SIGNAL_WORD_BYTES = 8
 
 
 class Heap(NamedTuple):
-    """The symmetric heap this process initialized ACLSHMEM with, and as which rank of how many."""
+    """The symmetric heap this process initialized ACLSHMEM with, as which rank of how many, and in which domain."""
 
     rank: int
     world_size: int
     size: int
+    # The same on the ranks that initialized together, which are the only ones this rank's PE indices name.
+    domain: int
 
 
 # ACLSHMEM is initialized once and never finalized: the library cleans up when the process exits.
 _heap: Optional[Heap] = None
 
-# Whether the rank failed, the size of its heap or zero without one, the size it asks for, the unique ID length.
-_STATE = struct.Struct("!?qqq")
+# Whether the rank failed, the size and the domain of its heap or zeros without one, the size it asks for, the
+# unique ID length.
+_STATE = struct.Struct("!?qQqq")
+
+
+def _domain_id(unique_id):
+    """Return 64 bits that name the domain the ranks join with ``unique_id``, the same in every process."""
+    # hash() of bytes differs from one process to another.
+    return int.from_bytes(hashlib.blake2b(unique_id, digest_size=8).digest(), "big")
 
 
 def required_heap_bytes(device_buffer_size, world_size):
@@ -74,8 +84,8 @@ def ensure_initialized(process_group, device, rank, world_size, device_buffer_si
     same collectives whether or not it fails. A load of one rank, or on another kind of device, needs no ACLSHMEM.
 
     Raises ImportError without the cann-shmem package, ValueError if the ranks ask for different heap sizes, and
-    RuntimeError if the heap this process already has is too small or belongs to another group, or if another
-    rank failed.
+    RuntimeError if the heap this process already has is too small or belongs to another group, if the ranks
+    initialized ACLSHMEM in different domains, or if another rank failed.
     """
     global _heap
     if world_size == 1 or device.type != "npu":
@@ -94,17 +104,22 @@ def ensure_initialized(process_group, device, rank, world_size, device_buffer_si
     except Exception as failure:  # pylint: disable=broad-exception-caught
         # Report the failure in the collective so peers can exit.
         error = failure
-    state = _STATE.pack(error is not None, 0 if _heap is None else _heap.size, required, len(unique_id))
+    heap_size, domain = (0, 0) if _heap is None else (_heap.size, _heap.domain)
+    state = _STATE.pack(error is not None, heap_size, domain, required, len(unique_id))
     states = [_STATE.unpack(record) for record in collect_records(state, process_group, device)]
     if error is not None:
         raise error
-    failed, heap_sizes, required_sizes, unique_id_lengths = zip(*states)
+    failed, heap_sizes, domains, required_sizes, unique_id_lengths = zip(*states)
     if any(failed):
         raise RuntimeError("Fail to init ACLSHMEM on another rank")
     if len(set(required_sizes)) > 1:
         raise ValueError(f"ACLSHMEM heap sizes differ across ranks, set the same {HEAP_BYTES_ENV} on every rank")
     if len(set(heap_sizes)) > 1:
         raise RuntimeError("ACLSHMEM is initialized on some ranks only, or with different heap sizes")
+    if len(set(domains)) > 1:
+        # The same rank and heap size in another domain: a PE index names a rank outside this group.
+        raise RuntimeError("ACLSHMEM is initialized in different domains across ranks, "
+                           "a load needs the ranks that initialized it together")
     if _heap is not None:
         if required > _heap.size:
             raise RuntimeError(f"ACLSHMEM is already initialized with a heap of {_heap.size} bytes, this load needs "
@@ -115,4 +130,4 @@ def ensure_initialized(process_group, device, rank, world_size, device_buffer_si
     padded = unique_id.ljust(unique_id_lengths[0], b"\0")
     unique_id = collect_records(padded, process_group, device)[0]
     shmem.core.init(rank=rank, nranks=world_size, mem_size=required, uid=unique_id, initializer_method="uid")
-    _heap = Heap(rank, world_size, required)
+    _heap = Heap(rank, world_size, required, _domain_id(unique_id))

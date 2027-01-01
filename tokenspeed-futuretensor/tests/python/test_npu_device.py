@@ -16,7 +16,11 @@ class FakeNpu:
 
     def __init__(self, current):
         self.current = current
+        self.available = True
         self.entered = []
+
+    def is_available(self):
+        return self.available
 
     def current_device(self):
         return self.current
@@ -69,3 +73,17 @@ def select_npu_devices():
         assert npu.entered == [torch.device("npu:0"), torch.device("npu:1")]
         with pytest.raises(ValueError, match=r"^Invalid device='npu:2': Invalid device ID\.$"):
             devices.usable_device(torch.device("npu:2"))
+
+
+def test_unusable_device_falls_back_to_a_type_this_pytorch_drives():
+    run_ranks(fall_back_from_unusable_devices, ranks=1)
+
+
+def fall_back_from_unusable_devices():
+    with npu_host(current=1) as npu, mock.patch.object(torch.cuda, "is_available", lambda: False):
+        # PyTorch is built without CUDA on an NPU host: asking torch.cuda for its current device raises.
+        for unusable in ("cuda:0", "npu:2", "cpu", None):
+            assert devices.fallback_device(unusable) == torch.device("npu:1")
+        npu.available = False
+        with mock.patch.object(torch.cuda, "current_device", lambda: 0):
+            assert devices.fallback_device("npu:0") == torch.device("cuda:0")
