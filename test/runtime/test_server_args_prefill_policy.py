@@ -148,15 +148,21 @@ def test_early_prefill_window_defaults_off_and_parses_cli_flags():
 
 def test_early_prefill_window_fields_do_not_shift_positional_server_args():
     defaults = ServerArgs(model="x")
+    values = dataclasses.asdict(defaults)
     positional_fields = tuple(
         field
         for field in dataclasses.fields(ServerArgs)
         if field.init and not field.kw_only
     )
-    values = dataclasses.asdict(defaults)
-    values["enable_state_checkpoint_in_forward"] = True
-    values["checkpoint_retention_requests"] = 3
-    reconstructed = ServerArgs(*(values[field.name] for field in positional_fields))
+    prefill_single_round = next(
+        index
+        for index, field in enumerate(positional_fields)
+        if field.name == "prefill_single_round"
+    )
+    positional_values = [
+        values[field.name] for field in positional_fields[: prefill_single_round + 1]
+    ]
+    reconstructed = ServerArgs(*positional_values, True, 3)
     assert reconstructed.enable_state_checkpoint_in_forward is True
     assert reconstructed.checkpoint_retention_requests == 3
     assert reconstructed.prefill_delay_min_tokens == 0
@@ -193,7 +199,7 @@ def test_early_prefill_window_rejects_ineffective_settings(
 def test_early_prefill_window_requires_a_dp_coordination_group_or_kvstore_backend():
     with pytest.raises(
         ValueError,
-        match="TP, EP, or pipeline group spanning multiple ranks, or --kvstore-storage-backend",
+        match="TP or EP group spanning multiple ranks, or --kvstore-storage-backend",
     ):
         ServerArgs(
             model="x",

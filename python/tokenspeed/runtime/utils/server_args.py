@@ -4538,7 +4538,7 @@ class ServerArgs:
                 or self.kvstore_storage_backend is not None
             ):
                 raise ValueError(
-                    "Early prefill window requires attention DP with at least one TP, EP, or pipeline "
+                    "Early prefill window requires attention DP with at least one TP or EP "
                     "group spanning multiple ranks, or --kvstore-storage-backend"
                 )
             if window >= intervals[1]:
@@ -5492,7 +5492,7 @@ class ServerArgs:
             help="Allow one idle replica to request an early prefill window when its "
             "sole waiting prompt has an uncached suffix strictly shorter than this "
             "threshold, excluding replayed cache tokens. Requires attention DP, both "
-            "gate intervals, and either a TP, EP, or pipeline group spanning multiple ranks or "
+            "gate intervals, and either a TP or EP group spanning multiple ranks or "
             "--kvstore-storage-backend. Set to at least 2 (and < 2**31), or 0 to disable.",
         )
         delay.add_argument(
