@@ -1041,32 +1041,30 @@ def test_quantize_fp8_group32_packed_ue8m0_and_concat_parity(
                 atol=0,
             )
 
-        # Keep both factors inside int32 (row 2 * 2**30 == 2**31) so only the
-        # product overflows int32; stride stays i32 so zero recompiles occur.
-        far_stride = 2**30
-        backing = torch.empty(
-            (2 * far_stride + 128,), dtype=torch.bfloat16, device=device
-        )
-        far_rows = torch.randn((3, 128), dtype=torch.bfloat16, device=device)
-        for idx in range(3):
-            backing[idx * far_stride : idx * far_stride + 128].copy_(far_rows[idx])
-        strided_x = backing.as_strided((3, 128), (far_stride, 1))
-        far_codes, far_scales = quantize_fp8_group32_packed_concat(
-            (strided_x,), enable_pdl=False
-        )
-        ref_far_codes, ref_far_exp = quantize_fp8_ue8m0_groups(
-            far_rows, 32, min_amax=1e-4
-        )
-        torch.testing.assert_close(
-            far_codes.view(torch.uint8),
-            ref_far_codes.view(torch.uint8),
-            rtol=0,
-            atol=0,
-        )
-        torch.testing.assert_close(
-            unpack_ue8m0_words(far_scales, 128 // 32),
-            ref_far_exp.to(torch.uint8),
-            rtol=0,
-            atol=0,
-        )
-        del backing
+    # Keep both factors inside int32 (row 2 * 2**30 == 2**31) so only the
+    # product overflows int32. Kept outside assert_no_triton_compile because
+    # AMD ROCm Triton compiles a separate large-tensor specialization for
+    # buffers exceeding 2 GiB (32-bit buffer loads disabled).
+    far_stride = 2**30
+    backing = torch.empty((2 * far_stride + 128,), dtype=torch.bfloat16, device=device)
+    far_rows = torch.randn((3, 128), dtype=torch.bfloat16, device=device)
+    for idx in range(3):
+        backing[idx * far_stride : idx * far_stride + 128].copy_(far_rows[idx])
+    strided_x = backing.as_strided((3, 128), (far_stride, 1))
+    far_codes, far_scales = quantize_fp8_group32_packed_concat(
+        (strided_x,), enable_pdl=False
+    )
+    ref_far_codes, ref_far_exp = quantize_fp8_ue8m0_groups(far_rows, 32, min_amax=1e-4)
+    torch.testing.assert_close(
+        far_codes.view(torch.uint8),
+        ref_far_codes.view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        unpack_ue8m0_words(far_scales, 128 // 32),
+        ref_far_exp.to(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    del backing
