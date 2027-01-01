@@ -276,10 +276,11 @@ faster at high concurrency because it avoids exchanging logits.
 A BF16 draft head sharded across DP ranks always emits BF16 base logits. A
 non-DP-sharded BF16 head (`local_base_logits`) emits BF16 base logits on CUDA
 for Sonic or greedy outside the bitwise envelopes. It keeps FP32 base logits
-for DeepInfer, under `rl-bitwise`, on CDNA5, on
-Ascend, and on CPU. BF16 base logits can affect acceptance length. On the
-in-place sampled path, Markov-corrected logits also stay in BF16 while
-recorded proposal probabilities remain FP32.
+for DeepInfer, under `rl-bitwise`, on CDNA5, on Ascend, and on CPU. With
+`--decode-monokernel` on AMD, steps of up to 32 draft rows emit FP32 base
+logits. BF16 base logits can affect acceptance length. On the in-place sampled
+path, Markov-corrected logits also stay in BF16 while recorded proposal
+probabilities remain FP32.
 
 ### Dense proposals across PD
 

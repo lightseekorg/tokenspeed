@@ -105,6 +105,7 @@ def test_public_argument_defaults():
             if (name, parameter.name) in {
                 ("decode_rows", "cache_addresses"),
                 ("decode_window", "rope_positions"),
+                ("dspark_block", "reads"),
                 ("dspark_block", "rope_positions"),
                 ("index_logit_rows", "budget_bytes"),
                 ("index_topk", "index_metadata"),

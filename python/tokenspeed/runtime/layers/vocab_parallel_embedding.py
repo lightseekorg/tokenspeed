@@ -677,6 +677,10 @@ class ParallelLMHead(VocabParallelEmbedding):
             use_presharded_weights=use_presharded_weights,
         )
         self.quant_config = quant_config
+        # An E4M3 copy of the weight and its FP32 row scales, for a model
+        # whose logits read it (DeepSeek V4.1 under the decode monokernel).
+        self.fp8_weight: torch.Tensor | None = None
+        self.fp8_scale: torch.Tensor | None = None
         if bias:
             self.bias = Parameter(
                 torch.empty(self.num_embeddings_per_partition, dtype=params_dtype)

@@ -39,7 +39,11 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import engram, seam
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    engram,
+    moe_input,
+    seam,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import Stage, placement
 
 cdna4 = gl.amd.cdna4
@@ -48,41 +52,69 @@ HC = seam.HC
 XA_COLUMNS = 128  # columns of an exa task (moe_input.COLUMNS)
 
 
-def regions(hidden: int) -> tuple[tuple[str, int], ...]:
+# The entry's stage and region names; an FFN launch's tail entry past an
+# entered front (both in one launch) takes the second set.
+NAMES = ("ent", "exn", "exa", "emx")
+REGIONS = ("eyw", "eyf", "esp", "exf", "ers")
+TAIL_NAMES = ("tnt", "txn", "txa", "tmx")
+TAIL_REGIONS = ("tyw", "tyf", "tsp", "txf", "trs")
+
+
+def regions(
+    hidden: int, names: tuple[str, ...] = REGIONS
+) -> tuple[tuple[str, int], ...]:
     t = seam.tasks(hidden)
+    yw, yf, sp, xf, rs = names
     return (
-        ("eyw", hidden // 4),  # y as BF16 words a row
-        ("eyf", t),  # row 0: a flag an ent task
-        ("esp", t * int(seam.SP)),  # [task][SP] FP32 partial sums a row
-        ("exf", hidden // XA_COLUMNS),  # row 0: a flag an exa task
+        (yw, hidden // 4),  # y as BF16 words a row
+        (yf, t),  # row 0: a flag an ent task
+        (sp, t * int(seam.SP)),  # [task][SP] FP32 partial sums a row
+        (xf, hidden // XA_COLUMNS),  # row 0: a flag an exa task
+        (rs, 1),  # FP32 rsqrt of the row's mean square of y (exn)
     )
 
 
 def stages(
-    bases: dict[str, int], rows: int, hidden: int, after: tuple[str, ...]
+    bases: dict[str, int],
+    rows: int,
+    hidden: int,
+    after: tuple[str, ...],
+    publish: bool,
+    names: tuple[str, ...] = NAMES,
+    region_names: tuple[str, ...] = REGIONS,
 ) -> tuple[Stage, ...]:
     """Return the entry's stages.
 
     The entry's stages; ent also reads ``after`` (an FFN launch's tail:
-    the Engram's streams and the FFN pre).
+    the Engram's streams and the FFN pre); with ``publish`` (a front's
+    entry) emx also puts the mixes in ``amx``. ``names`` and
+    ``region_names`` (:data:`NAMES`, :data:`REGIONS`): the stages' and
+    their regions' names.
     """
-    ent, exa, emx = placement(bases, ("ent", "exa", "emx"))
+    n_ent, n_exn, n_exa, n_emx = names
+    yw, yf, sp, xf, rs = region_names
+    ent, exn, exa, emx = placement(
+        {n: bases[n] for n in names}, (n_ent, n_exn, n_exa, n_emx)
+    )
+    # Past moe_input.XN_ROWS rows exn sums a row's partials once for exa.
+    norm = rows > moe_input.XN_ROWS
     return (
         Stage(
-            "ent",
+            n_ent,
             seam.tasks(hidden),
             ent,
             reads=after,
-            writes=("eyw", "eyf", "esp"),
+            writes=(yw, yf, sp),
         ),
+        *((Stage(n_exn, rows, exn, reads=(sp,), writes=(rs,)),) if norm else ()),
         Stage(
-            "exa",
+            n_exa,
             hidden // XA_COLUMNS,
             exa,
-            reads=("eyw", "eyf", "esp"),
-            writes=("exf",),
+            reads=(yw, yf, rs if norm else sp),
+            writes=(xf,),
         ),
-        Stage("emx", rows, emx, reads=("esp",)),
+        Stage(n_emx, rows, emx, reads=(sp,), writes=("amx",) if publish else ()),
     )
 
 
@@ -110,7 +142,15 @@ class EntryOps:
 
 @gluon.jit
 def ent_stage(
-    mb, task, ops, H: gl.constexpr, ENGRAM: gl.constexpr, STAGE: gl.constexpr
+    mb,
+    task,
+    ops,
+    H: gl.constexpr,
+    ENGRAM: gl.constexpr,
+    STAGE: gl.constexpr,
+    YW: gl.constexpr = "eyw",
+    YF: gl.constexpr = "eyf",
+    SP: gl.constexpr = "esp",
 ):
     """Run task ``task`` of ent: 32 columns of every row.
 
@@ -129,11 +169,13 @@ def ent_stage(
     outs = ()
     pre = ()
     if ENGRAM:
-        engram.wait_streams(mb, R)
+        # The pre mixes (fmx: written early in the launch) before the wait
+        # on the Engram's streams: their round trip passes under it.
         k = gl.arange(0, 32, gl.SliceLayout(0, cl))[None, :]
         got = mb.poll("fmx", mb.row_offset(rc)[:, None] + gl.minimum(k, HC - 1)).to(
             gl.float32, bitcast=True
         )
+        engram.wait_streams(mb, R)
         for s in gl.static_range(HC):
             pre += (gl.sum(gl.where(k == s, got, 0.0), axis=1)[:, None],)
     else:
@@ -150,7 +192,7 @@ def ent_stage(
         )
     fn = seam.load_fn(ops.fn, task, H)
     mb.stamp(STAGE, trace.READY)
-    seam.publish(mb, task, outs, pre, fn, "eyw", "eyf", "esp", None)
+    seam.publish(mb, task, outs, pre, fn, YW, YF, SP, None, WIDE=True)
     mb.stamp(STAGE, trace.END)
 
 

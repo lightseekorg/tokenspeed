@@ -3811,6 +3811,7 @@ class _TinyFp8Model(BaseCausalLM):
             quant_config=v41_mxfp8_config(_quant()),
             prefix="proj",
         )
+        self.monokernel = None
 
     def post_load_weights(self):
         DeepseekV41ForCausalLM.post_load_weights(self)
@@ -3886,6 +3887,7 @@ class _TinyFp8WoAModel(BaseCausalLM):
         self.model.config = config
         self.model.engram_host_layout = None
         self.model.layers = nn.ModuleList([layer])
+        self.monokernel = None
 
     def post_load_weights(self):
         DeepseekV41ForCausalLM.post_load_weights(self)
@@ -6502,6 +6504,7 @@ class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
             None,
         )
         _initialize(self)
+        self.monokernel = None
 
     def post_load_weights(self):
         DeepseekV41ForCausalLM.post_load_weights(self)
@@ -6631,9 +6634,8 @@ def test_monokernel_launch_hands_on_its_outputs_in_order(join):
         def engram_joins(self, *args):
             return False
 
-        def run(self, *args, proj, core):
+        def run(self, *args):
             calls.append(args)
-            assert not proj and core is None
             return outputs if args[-1] else outputs[:5]
 
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
@@ -7708,11 +7710,12 @@ def test_v41_decode_capture_threads_live_token_mask_dspark(monkeypatch):
     draft.block_size = 4
     draft.noise_token_id = 0
     draft.random_decode_gate = False
+    draft.monokernel = None
     draft.aux_stream = None
     draft._workspace_device_module = None
     draft._workspace_fork_event = None
     draft._workspace_join_event = None
-    draft.config = SimpleNamespace(hc_mult=4, hidden_size=256)
+    draft.config = SimpleNamespace(hc_mult=4, hidden_size=256, decode_monokernel=False)
     draft.norm = v41.RMSNorm(256, eps=1e-5)
     draft.embed_tokens = lambda ids: torch.zeros(ids.numel(), 256, dtype=torch.bfloat16)
     seen_draft_masks = []

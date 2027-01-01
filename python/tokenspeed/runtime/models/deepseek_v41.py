@@ -265,6 +265,32 @@ logger = logging.getLogger(__name__)
 _ROPE_TABLES = WeakValueDictionary()
 
 
+def v41_fp8_rows(
+    weight: torch.Tensor, out: tuple[torch.Tensor, torch.Tensor] | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """An E4M3 copy of a 16-bit ``[N, K]`` weight and one FP32 scale a row (its
+    absolute maximum over 448), for the weight-only FP8 GEMV
+    (``mv_fp8_weight``); built in row chunks to bound the FP32 temporary,
+    into ``out`` (the codes and scales) when given."""
+    rows = weight.shape[0]
+    if out is None:
+        out = (
+            torch.empty(
+                rows, weight.shape[1], dtype=torch.float8_e4m3fn, device=weight.device
+            ),
+            torch.empty(rows, dtype=torch.float32, device=weight.device),
+        )
+    codes, scale = out
+    for start in range(0, rows, 4096):
+        part = weight[start : start + 4096].float()
+        amax = part.abs().amax(dim=1).clamp(min=1e-12)
+        scale[start : start + 4096] = amax / 448.0
+        codes[start : start + 4096] = (part * (448.0 / amax)[:, None]).to(
+            torch.float8_e4m3fn
+        )
+    return codes, scale
+
+
 def v41_quantize_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Return FP8 codes and uint8 E8M0 scales using reference 1x32 quantization.
 
@@ -5224,18 +5250,18 @@ class DeepseekV41DecoderLayer(nn.Module):
         capture_input: bool,
         join_next: bool,
     ):
-        """The attention sublayer, then the FFN half as one monokernel launch
-        from the attention's unreduced output. With ``join_next`` and a
-        launch packed with the next layer's boundary, the launch also
-        computes that boundary (``V41HCJoined``). A layer packed with the
-        attention front runs as two launches: the front (projections, norms,
-        RoPE and this step's SWA rows), then the FFN launch from the rotated
-        query (the attention core, the output projections and the FFN half).
-        Its input is the previous launch's joined boundary, or else the
-        regular attention entry computes it; between the launches an index
-        or KV source runs its compressor and indexer with the regular code."""
-        core = None
-        streams = None
+        """The layer as one monokernel launch (a layer packed with the
+        attention front): the front (projections, norms, RoPE and this
+        step's SWA rows; an index or KV source's compressor and selection),
+        the attention core, the output projections and the FFN half. The
+        front's input is the previous launch's joined boundary, or the
+        layer's residual streams (its own entry), or else the regular
+        attention entry computes it. Any other layer runs the attention
+        sublayer, then the FFN half as one launch from the attention's
+        unreduced output. With ``join_next`` and a launch packed with the
+        next layer's boundary, the launch also computes that boundary
+        (``V41HCJoined``)."""
+        join = join_next and self.monokernel.joins(self.layer_id)
         if self.monokernel.fronts(self.layer_id) and rows.keep_rows is None:
             if isinstance(pending_post, V41HCJoined):
                 joined = pending_post
@@ -5258,10 +5284,11 @@ class DeepseekV41DecoderLayer(nn.Module):
                         ),
                     )
 
-            elif pending_post is None and self.monokernel.enters(self.layer_id):
+                streams = None
+            elif pending_post is None and self.monokernel.enters(
+                self.layer_id, hidden_states.shape[0]
+            ):
                 # The front starts from the residual streams (its own entry).
-                streams = hidden_states, pre_mix
-
                 def entry():
                     return (
                         hidden_states,
@@ -5272,6 +5299,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                         mhc_stream_mean(hidden_states) if capture_input else None,
                     )
 
+                streams = hidden_states, pre_mix
             else:
 
                 def entry():
@@ -5279,38 +5307,36 @@ class DeepseekV41DecoderLayer(nn.Module):
                         hidden_states, pre_mix, pending_post, capture_input
                     )
 
-            core = self._front(
-                ctx, rows, entry, streams, isinstance(pending_post, V41HCJoined)
+                streams = None
+            launched = self._launch_layer(
+                ctx, rows, entry, streams, isinstance(pending_post, V41HCJoined), join
             )
-        if core is not None:
-            core, (residual, (attn_pre, post, comb), captured) = core
-            partial = core[0]
-        else:
-            residual, partial, (attn_pre, post, comb), _, captured = (
-                self._attention_sublayer(
-                    hidden_states,
-                    pre_mix,
-                    positions,
-                    ctx,
-                    rows,
-                    pending_post=pending_post,
-                    capture_input=capture_input,
-                    decoder_view=None,
-                    partial_output=True,
-                )
+            if launched is not None:
+                outputs, captured = launched
+                return self._launch_boundary(join, outputs, captured)
+        residual, partial, (attn_pre, post, comb), _, captured = (
+            self._attention_sublayer(
+                hidden_states,
+                pre_mix,
+                positions,
+                ctx,
+                rows,
+                pending_post=pending_post,
+                capture_input=capture_input,
+                decoder_view=None,
+                partial_output=True,
             )
-        join = join_next and self.monokernel.joins(self.layer_id)
-        residual, ffn_pre, ffn_post, ffn_comb, out, *joined = self.monokernel.run(
-            self.layer_id,
-            residual,
-            partial,
-            post,
-            comb,
-            attn_pre,
-            join,
-            proj=core is not None,
-            core=core,
         )
+        outputs = self.monokernel.run(
+            self.layer_id, residual, partial, post, comb, attn_pre, join
+        )
+        return self._launch_boundary(join, outputs, captured)
+
+    def _launch_boundary(self, join: bool, outputs, captured):
+        """Return a launch's layer boundary: the residual, the FFN pre mix,
+        the pending post (or with ``join`` the next layer's
+        ``V41HCJoined``) and the input tap."""
+        residual, ffn_pre, ffn_post, ffn_comb, out, *joined = outputs
         if join:
             residual2, pre2, post2, comb2, x2, codes, scales, tap = joined
             if self.monokernel.engram_joins(self.layer_id, x2.shape[0]):
@@ -5367,19 +5393,20 @@ class DeepseekV41DecoderLayer(nn.Module):
             codes, scales = v41_quantize_fp8(x)
         return residual, x, codes, scales, mixes, captured
 
-    def _front(self, ctx, rows: V41RowPlan, entry, streams, joined: bool):
-        """Run the first launch of a decode step's layer.
+    def _launch_layer(
+        self, ctx, rows: V41RowPlan, entry, streams, joined: bool, join: bool
+    ):
+        """Run a decode step's layer as one launch.
 
-        The first launch of a decode step's layer: the monokernel's
-        attention front from ``entry()``'s boundary, or with ``streams``
-        (the residual streams and incoming pre mix) from them, the front's
-        entry computing the boundary; after a ``joined`` launch it computes
-        the boundary's mixes (a KV source's front also writes its
-        compressed rows, an index source's selects its top-k rows). Returns
-        the attention core's
-        operands for the FFN launch (the rotated query first) and the
-        boundary's (residual, mixes, tap), or None when the rows are not the
-        decode window (nothing ran).
+        The monokernel's layer launch from ``entry()``'s boundary, or with
+        ``streams`` (the residual streams and incoming pre mix) from them,
+        the front's entry computing the boundary; after a ``joined`` launch
+        the front computes the boundary's mixes (a KV source's front also
+        writes its compressed rows, an index source's selects its top-k
+        rows). With ``join`` the launch ends with the next layer's
+        boundary. Returns the launch's outputs (:meth:`run_layer`'s) and the
+        input tap, or None when the rows are not the decode window (nothing
+        ran).
         """
         attn = self.attn
         backend, mode = ctx.attn_backend, ctx.forward_mode
@@ -5402,9 +5429,19 @@ class DeepseekV41DecoderLayer(nn.Module):
                 if event is not None:
                     stream.wait_event(event)
             select = backend.fused_index_selection(
-                self.layer_id, positions, requests, mode
+                self.layer_id,
+                positions,
+                requests,
+                mode,
+                self.monokernel.selection_outputs(self.layer_id, positions.shape[0]),
             )
-        q, entered = self.monokernel.run_front(
+        # An index source's global selection is the buffers its front fills.
+        swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
+            self.layer_id, positions, requests, mode
+        )
+        if glb is None:
+            glb, glb_slots, glb_lens = self.monokernel.no_global(positions.shape[0])
+        outputs = self.monokernel.run_layer(
             self.layer_id,
             codes,
             scales,
@@ -5417,28 +5454,23 @@ class DeepseekV41DecoderLayer(nn.Module):
             streams,
             # The previous launch's join left the mixes to this front.
             mixes if joined and self.monokernel.front_mixes(self.layer_id) else None,
+            residual,
+            mixes,
+            join,
+            (
+                swa,
+                swa_slots,
+                swa_lens,
+                glb,
+                glb_slots,
+                glb_lens,
+                attn._kernel_attn_sink(),
+                positions,
+                attn.rotary_emb.inverse_cos_sin_cache,
+                attn.head_dim**-0.5,
+            ),
         )
-        if entered is not None:
-            mixes = entered[:3]
-        swa_slots, swa_lens, glb, glb_slots, glb_lens = backend.decode_core_inputs(
-            self.layer_id, positions, requests, mode
-        )
-        if glb is None:
-            glb, glb_slots, glb_lens = self.monokernel.no_global(q.shape[0])
-        core = (
-            q,
-            swa,
-            swa_slots,
-            swa_lens,
-            glb,
-            glb_slots,
-            glb_lens,
-            attn._kernel_attn_sink(),
-            positions,
-            attn.rotary_emb.inverse_cos_sin_cache,
-            attn.head_dim**-0.5,
-        )
-        return core, (residual, mixes, captured)
+        return outputs, captured
 
     def _attention_sublayer(
         self,
@@ -6688,21 +6720,34 @@ class DeepseekV41Model(nn.Module):
                 self.embed_tokens.num_embeddings_padded,
             )
         else:
-            h = (
-                self.embed_tokens(input_ids, query_shard=ctx.query_shard)
-                if input_embeds is None
-                else input_embeds
-            )
-            if h.shape != (input_ids.numel(), self.config.hidden_size):
-                raise ValueError("V4.1 input embeddings have the wrong shape")
-            if _uses_mhc_kernels(h):
-                from tokenspeed_kernel.ops.residual import mhc_init
-
-                h, pre_mix = mhc_init(h, self.config.hc_mult)
+            entry = None
+            if (
+                input_embeds is None
+                and ctx.query_shard is None
+                and self._joins_stages(ctx, input_ids.numel(), image_mask)
+            ):
+                # Every row read from its owner's shard, repeated a stream.
+                entry = self.monokernel.entry(input_ids)
+            if entry is not None:
+                h, pre_mix = entry
             else:
-                h = h.unsqueeze(1).repeat(1, self.config.hc_mult, 1)
-                pre_mix = torch.zeros(h.shape[:2], dtype=torch.float32, device=h.device)
-                pre_mix[:, 0] = 1
+                h = (
+                    self.embed_tokens(input_ids, query_shard=ctx.query_shard)
+                    if input_embeds is None
+                    else input_embeds
+                )
+                if h.shape != (input_ids.numel(), self.config.hidden_size):
+                    raise ValueError("V4.1 input embeddings have the wrong shape")
+                if _uses_mhc_kernels(h):
+                    from tokenspeed_kernel.ops.residual import mhc_init
+
+                    h, pre_mix = mhc_init(h, self.config.hc_mult)
+                else:
+                    h = h.unsqueeze(1).repeat(1, self.config.hc_mult, 1)
+                    pre_mix = torch.zeros(
+                        h.shape[:2], dtype=torch.float32, device=h.device
+                    )
+                    pre_mix[:, 0] = 1
         live_token_mask = self._decode_live_token_mask(ctx, h, image_mask)
         state = V41RowState(
             h,
@@ -7276,6 +7321,11 @@ def _v41_greedy_exchange_sizes(local_vocab: int) -> tuple[int, int]:
 class DeepseekV41ForCausalLM(BaseCausalLM):
     """V4.1 language and vision model with strict checkpoint coverage."""
 
+    # Under the decode monokernel on AMD the logits read an E4M3 copy of the
+    # head shard (post_load_weights).
+    fp8_head = True
+    # The packed decode launches (post_quant_warmup), else None.
+    monokernel: DeepseekV41Monokernel | None = None
     supports_expert_placement = True
     # MegaMoE dispatches rank-local attention rows itself.
     expert_placement_local_rows = True
@@ -7954,6 +8004,23 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             torch.distributed.barrier()
 
     def post_load_weights(self) -> None:
+        head = getattr(self, "lm_head", None)
+        if (
+            isinstance(head, ParallelLMHead)
+            and self.fp8_head
+            and current_platform().is_amd
+            and head.weight.dtype == torch.bfloat16
+            and self.model is not None
+            and self.model.config.decode_monokernel
+        ):
+            # The logits stream the head shard every step: an E4M3 copy with a
+            # scale a row halves its bytes (LogitsProcessor._project_logits).
+            # A weight update refreshes it in place: captured graphs and a
+            # DSpark draft sharing the head read these buffers.
+            if head.fp8_weight is None:
+                head.fp8_weight, head.fp8_scale = v41_fp8_rows(head.weight)
+            else:
+                v41_fp8_rows(head.weight, (head.fp8_weight, head.fp8_scale))
         for module in self.modules():
             if isinstance(module, MoELayer):
                 module.process_weights_after_loading(module)
@@ -7979,6 +8046,9 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             elif isinstance(module, DeepseekV41DecoderLayer):
                 module.refresh_decode_mhc_weights()
                 module.prepare_shifted_mhc_weights()
+        if self.monokernel is not None:
+            # A weight update: the packed launches' copies of the weights.
+            self.monokernel.refresh()
         if (
             self.model is not None
             and self.model.config.engram_layer_ids
@@ -8001,10 +8071,15 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
         for module in self.modules():
             if isinstance(module, DeepseekV41Model) and module.config.decode_monokernel:
                 if self.monokernel is None:
+                    # A DSpark draft model's forward runs its block rows.
+                    draft_block = int(getattr(module, "block_size", 0) or 0)
                     self.monokernel = DeepseekV41Monokernel(
                         module,
                         self.mapping,
-                        global_server_args_dict["speculative_num_draft_tokens"] or 1,
+                        draft_block
+                        or global_server_args_dict["speculative_num_draft_tokens"]
+                        or 1,
+                        draft_block,
                     )
                 self.monokernel.pack()
         warmed = set()
