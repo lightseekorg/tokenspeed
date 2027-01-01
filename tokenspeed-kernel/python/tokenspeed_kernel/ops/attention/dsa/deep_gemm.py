@@ -1180,7 +1180,7 @@ if _HAS_DEEP_GEMM:
         scored over it with DeepGEMM's ragged kernel, whose logits equal the
         paged kernel's bit for bit. ``q_fp8`` is ``[rows, heads, dim]`` E4M3
         with its scales in ``weights``; ``index_k_cache`` the ``[slots,
-        row_bytes]`` page-planar plane.
+        row_bytes]`` page-planar plane with sm100's UE8M0 scale words.
         """
         if pages is None:
             page_table, positions, lengths = index_candidates.compact_index_pages(
@@ -1204,10 +1204,7 @@ if _HAS_DEEP_GEMM:
         # Every row's keys start at the workspace's first row.
         logits = deep_gemm.fp8_fp4_mqa_logits(
             (q_fp8, _query_scales(q_fp8)),
-            (
-                codes.view(q_fp8.dtype),
-                scale_words if _MX_SCORING else scale_words.view(torch.float32),
-            ),
+            (codes.view(q_fp8.dtype), scale_words),
             weights,
             _zero_row_starts(q_fp8.shape[0], q_fp8.device),
             lengths.view(-1),
