@@ -105,26 +105,51 @@ batches spanning more than `2**31` elements never wrap.
 ## Engram gate
 
 `normalized_dot_gate` uses a shared Triton kernel on NVIDIA, AMD and Ascend.
-Each program owns one token row (with `int64` row base offsets) and runs a
-two-pass tiled sweep over the hidden dimension (`block_d` up to 1,024 with
-eight warps for wide rows) to avoid register spills: pass one accumulates the
-normalized query–key dot product, signed square root, and sigmoid gate in FP32
-per stream while streaming keys with `evict_first`, and pass two loads the
-shared value once across all four streams (`hc=4`) and writes the gated update
-with `evict_first`.
+Each program owns one `(token, stream)` pair across a 1-D `(tokens * hc,)`
+grid (with `int64` base offsets) and runs a two-pass tiled sweep over the
+hidden dimension (`block_d` up to 1,024 with eight warps for wide rows) to
+avoid register spills. Parallelizing across hyper-connection streams multiplies
+SM occupancy by `hc` at low batch sizes while keeping consecutive programs for
+the same token adjacent in L2 to reuse the shared value vector and mask: pass
+one accumulates the normalized query–key dot product, signed square root, and
+sigmoid gate in FP32 while streaming keys with `evict_first`, and pass two
+writes the gated update with `evict_first`. On Ascend NPU, launches exceeding
+65,535 programs chunk along flattened token rows.
+
+On an NVIDIA GB300 (`hc=4`, `dim=5120`, cold L2 under CUDA graph replay),
+`(tokens * hc,)` is never slower than `(tokens,)` across all tested batch
+sizes: 19.2 to 11.0&nbsp;microseconds at `tokens=1..32`, 19.2 to
+13.1&nbsp;microseconds at `tokens=64..128`, 25.4 to 25.4&nbsp;microseconds at
+`tokens=512`, 43.8 to 39.7&nbsp;microseconds at `tokens=1,024`, and 480.1 to
+447.3&nbsp;microseconds at `tokens=16,384`.
 
 `mhc_post_normalized_dot_gate` (`triton_mhc_post_normalized_dot_gate`) fuses an
-unreduced `hc=4` mHC post-mapping with Engram's normalized dot-product gate in
-one two-pass tiled kernel (`block_d` up to 1,024 with two warps and scalar
-gate accumulators to keep vectorized loads and limit register pressure) on
-NVIDIA and AMD GPUs. Pass one forms the BF16-rounded post-mapped streams on
-the fly using the exact FP32 FMA order of `_mhc_post_hc4_triton_kernel`,
-requesting `evict_last` on the input residual and previous output to encourage
-cache reuse while streaming keys with `evict_first`; pass two reloads those
-tiles with `evict_first` to recompute the post-mapped tile, applies the shared
-value once, and writes the updated streams without materializing the
-intermediate post-mapped residual in HBM. False mask rows complete in a single
-pass writing only the post-mapped streams.
+unreduced `hc=4` mHC post-mapping with Engram's normalized dot-product gate on
+NVIDIA and AMD GPUs. At `tokens >= 3 * multi_processor_count` (or single-chunk
+hidden widths), it runs one two-pass tiled kernel
+(`_mhc_post_normalized_dot_gate_hc4_kernel`, `block_d` up to 1,024 with two
+warps and scalar gate accumulators to keep vectorized loads and limit register
+pressure): pass one forms the BF16-rounded post-mapped streams on the fly using
+the exact FP32 FMA order of `_mhc_post_hc4_triton_kernel`, requesting
+`evict_last` on the input residual and previous output to encourage cache reuse
+while streaming keys with `evict_first`; pass two reloads those tiles with
+`evict_first` to recompute the post-mapped tile, applies the shared value once,
+and writes the updated streams without materializing the intermediate
+post-mapped residual in HBM. False mask rows complete in a single pass writing
+only the post-mapped streams.
+
+Below `3 * multi_processor_count` tokens on multi-chunk hidden widths, it
+dispatches a PDL-chained 2-stage pair (`_mhc_post_engram_stage1_hc4_kernel` and
+`_mhc_post_engram_stage2_hc4_kernel`) across `(tokens * chunks,)` programs to
+raise SM occupancy while accumulating ephemeral `partials[row, 0..chunks-1]`
+in exact `0..chunks-1` order for bit-exact parity with the single-CTA kernel.
+Startup warmup precompiles both regimes via `tokenspeed_kernel.warmup` so
+crossing the threshold never compiles during serving. On an NVIDIA GB300
+(152 SMs, threshold 456, `dim=5120`, cold L2 under CUDA graph replay), the
+2-stage path cuts latency from 33.9 to 17.5&nbsp;microseconds at `tokens=1..8`,
+31.8 to 17.5&nbsp;microseconds at `tokens=32..128`, and 35.9 to
+29.8&nbsp;microseconds at `tokens=384`, crossing over to single-CTA at
+`tokens=512` (35.9 vs. 38.0&nbsp;microseconds).
 
 A false token mask exits early without loading keys, weights, or values. An
 optional `out` buffer must either alias `residual` at the exact same address
