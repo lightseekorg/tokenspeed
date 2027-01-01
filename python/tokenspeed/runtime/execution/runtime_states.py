@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.metadata import (
     bind_stop_rows,
     commit_drafted_rows,
     fuses_admission_rows,
+    publish_point_window,
     reset_request_rows,
 )
 
@@ -798,12 +799,23 @@ class RuntimeStates:
         self, slots: torch.Tensor, window: torch.Tensor, *, proposed: bool
     ) -> None:
         """Publish to the slots captured before the draft tail released the stream."""
+        if proposed and self.point_proposals:
+            assert self.draft_sample_ids is not None
+            publish_point_window(
+                slots,
+                window.to(torch.int32),
+                self.future_input_map,
+                self.draft_sample_ids,
+                self.spec_candidates_ready,
+                self.vocab_size,
+            )
+            return
         commit_drafted_rows(
             window,
             slots,
             self.future_input_map,
             self.spec_candidates_ready if proposed and window.is_cuda else None,
-            self.draft_sample_ids if proposed and self.point_proposals else None,
+            None,
             self.vocab_size,
             bound_draws=not self.point_proposals,
         )

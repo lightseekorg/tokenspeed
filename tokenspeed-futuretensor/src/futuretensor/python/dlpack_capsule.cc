@@ -22,6 +22,16 @@ struct ExportedTensor {
 
 void DeleteExportedTensor(dlpack::ManagedTensor* self) { delete static_cast<ExportedTensor*>(self->manager_ctx); }
 
+// The device type tells the consumer which of its backends owns the buffer.
+dlpack::DeviceType ExportedDeviceType() {
+  // DLPack has no Ascend device type. torch_npu serves the NPU as PyTorch's privateuse1 device, which
+  // PyTorch exchanges as the extension device, so a CUDA capsule would be imported as a CUDA tensor.
+  if (cuda::IsNpu()) {
+    return dlpack::kExtDev;
+  }
+  return cuda::IsHip() ? dlpack::kRocm : dlpack::kCuda;
+}
+
 // A consumer renames the capsule. An abandoned batch may still own unconsumed descriptors.
 void DeleteUnconsumedTensor(PyObject* capsule) {
   if (PyCapsule_IsValid(capsule, "dltensor")) {
@@ -38,7 +48,7 @@ nb::object MakeDlpackCapsule(void* data, std::size_t size, int device) {
       .dl_tensor =
           dlpack::Tensor{
               .data = data,
-              .device = dlpack::Device{cuda::IsHip() ? dlpack::kRocm : dlpack::kCuda, device},
+              .device = dlpack::Device{ExportedDeviceType(), device},
               .ndim = 1,
               .dtype = dlpack::DataType{.code = dlpack::kInt, .bits = 8, .lanes = 1},
               .shape = &exported->shape,

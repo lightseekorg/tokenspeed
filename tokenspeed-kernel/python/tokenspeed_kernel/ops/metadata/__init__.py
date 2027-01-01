@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.metadata.k_row_lengths import (
     expand_k_row_lengths,
     expand_k_row_requests,
 )
+from tokenspeed_kernel.ops.metadata.point_window import publish_point_window
 from tokenspeed_kernel.ops.metadata.prep_tape import PrepTape, Reg
 from tokenspeed_kernel.ops.metadata.stop_conditions import (
     REQUEST_ENDED,
@@ -70,6 +71,7 @@ __all__ = [
     "Reg",
     "advance_accepted_frontier",
     "advance_draft_chain_step",
+    "publish_point_window",
     "apply_stop_conditions",
     "broadcast_block_lengths",
     "causal_window_slots",

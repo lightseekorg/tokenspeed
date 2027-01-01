@@ -207,6 +207,13 @@ have the bits of a pair. A plan can declare which regions hold plain words
 compile. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
 
+A captured block draft can combine its length broadcast and KV slot
+lookup with input preparation. The attention leaf must expose every
+length buffer that this replaces. MHA writes the clamped block end
+once per position and once per request, and the draft launches read the
+contiguous request view. Both views must stay current on every replay.
+Other backends keep their own updates unless they opt in.
+
 The GLM-5.4 launches use a second scheme, which needs no host counter. Each
 scratch buffer has one step counter per CTA. A CTA reads its counter at the
 start of a launch and adds one to it in the same launch, and the tag always

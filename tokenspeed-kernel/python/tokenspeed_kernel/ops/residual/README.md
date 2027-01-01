@@ -40,10 +40,19 @@ Shared GPU tests compare the kernels with the CPU equations.
 
 On SM107 the fused CuTe mixer covers up to 448 token rows for
 (4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
-rows and stream larger batches when the token tiles fit one resident
+rows and stream larger batches when the 64-row tiles fit one resident
 round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
-Larger calls beyond each limit use GEMM/Triton. Selection uses actual
-token rows, independently of eager/graph execution or injection rows.
+
+For (4, 2560, 320) with injection, 96-row tiles beat split-K at 288 and
+320 rows in all five paired decode runs on a 212-CTA stream. Use them
+for 257–320 rows when 64-row tiles need a second round and 96-row tiles
+cover the whole range in one. The measurements used four resident workers
+and a five-tile split-K grid. Three workers cover only 288 rows, and at
+321 rows split-K needs six tiles. Without injection, 64-row tiles already
+cover 320 rows on that stream.
+
+Beyond the automatic limits, eager and graph execution both use
+GEMM/Triton with or without injection.
 Diagnostic overrides support up to 1,024 rows.
 
 Warmup prepares eligible plans and workspaces on the execution stream
@@ -220,6 +229,24 @@ versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
 views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
 NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
 without going through kernel selection.
+
+## Column block add
+
+`column_block_add_` adds `source` into `target` in place, where `target` is a
+column block of a wider tensor (`wide[:, start : start + width]`) and `source`
+any `[rows, width]` tensor with unit column stride. PyTorch's `target += source`
+runs such a strided view through its generic elementwise kernel, one element per
+load; `triton_column_block_add` loads 16-byte vectors and computes the same FP32
+sum with one rounding to the target dtype, so the result has PyTorch's bits.
+
+Row offsets are `int64`; the row count is a runtime argument (no specialization),
+so one compile serves every batch size, while 16-aligned pointers and row strides
+keep vectorized accesses. At Kimi K3's 896-column block of 7168 on a 212-SM GPU,
+inside a CUDA graph, it takes 1.1 µs instead of 2.0 µs at 256 rows and 3.0 µs
+instead of 13.4 µs at 8192 rows. The Triton kernel serves NVIDIA and AMD GPUs;
+`torch_column_block_add` serves NPUs, and tensors off the GPU take
+`target += source` without kernel selection unless the call passes `override`
+or `solution`.
 
 ## Blackwell CuTe DSL mHC boundary
 

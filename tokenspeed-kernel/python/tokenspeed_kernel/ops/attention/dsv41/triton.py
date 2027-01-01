@@ -6252,7 +6252,8 @@ def candidate_scores(logits, candidates):
 
 
 @triton.jit(
-    do_not_specialize=["X0", "X1", "L0", "S0", "W", "SW"],
+    do_not_specialize=["X0", "X1", "L0", "S0", "W", "SW", "alignment"],
+    do_not_specialize_on_alignment=["X", "L"],
 )
 def _prepare_dense(
     X,
@@ -6265,16 +6266,73 @@ def _prepare_dense(
     S0,
     W,
     SW,
+    alignment,
     B: tl.constexpr,
+    full_width: tl.constexpr,
+    contiguous_x: tl.constexpr,
+    aligned_16b: tl.constexpr,
     enable_pdl: tl.constexpr,
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1)
-    p = tile * B + tl.arange(0, B)
+    row, tile = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    num_tiles = tl.num_programs(1).to(tl.int64)
     end = tl.minimum(tl.maximum(tl.load(L + row * L0), 0), W)
-    value = tl.load(X + row * X0 + p * X1, (p < W) & (p < end), other=-float("inf"))
-    tl.store(S + row * S0 + p, value, p < SW)
+    end64 = end.to(tl.int64)
+    sw64 = SW.to(tl.int64)
+    if full_width:
+        stop = sw64
+    else:
+        # Native selection may prefetch the final aligned segment before
+        # masking, so only live columns and that tail segment need writing.
+        align64 = alignment.to(tl.int64)
+        stop = tl.minimum(tl.cdiv(end64, align64) * align64, sw64)
+    x_row = X + row * X0
+    s_row = S + row * S0
+    step = num_tiles * B
+    raw_offs = tl.arange(0, B)
+    for start in range(tile * B, stop, step):
+        pos = start + raw_offs
+        s_ptr = s_row + pos
+        if aligned_16b:
+            s_ptr = tl.max_contiguous(tl.multiple_of(s_ptr, 16), B)
+        if start + B <= end64:
+            if contiguous_x:
+                x_ptr = x_row + pos
+                if aligned_16b:
+                    x_ptr = tl.max_contiguous(tl.multiple_of(x_ptr, 16), B)
+                value = tl.load(x_ptr, eviction_policy="evict_first")
+            else:
+                value = tl.load(x_row + pos * X1, eviction_policy="evict_first")
+            tl.store(s_ptr, value, eviction_policy="evict_first")
+        elif start < end64:
+            if contiguous_x:
+                x_ptr = x_row + pos
+                if aligned_16b:
+                    x_ptr = tl.max_contiguous(tl.multiple_of(x_ptr, 16), B)
+                value = tl.load(
+                    x_ptr,
+                    pos < end64,
+                    other=-float("inf"),
+                    eviction_policy="evict_first",
+                )
+            else:
+                value = tl.load(
+                    x_row + pos * X1,
+                    pos < end64,
+                    other=-float("inf"),
+                    eviction_policy="evict_first",
+                )
+            if start + B <= stop:
+                tl.store(s_ptr, value, eviction_policy="evict_first")
+            else:
+                tl.store(s_ptr, value, pos < stop, eviction_policy="evict_first")
+        else:
+            neg_inf = tl.full((B,), -float("inf"), tl.float32).to(S.dtype.element_ty)
+            if start + B <= stop:
+                tl.store(s_ptr, neg_inf, eviction_policy="evict_first")
+            else:
+                tl.store(s_ptr, neg_inf, pos < stop, eviction_policy="evict_first")
     if tile == 0:
         tl.store(E + row, end)
     if enable_pdl:
@@ -6519,28 +6577,125 @@ def _clamp_selection_ends(L, E, COUNT, WIDTH, L0, TILE: tl.constexpr):
     tl.store(E + row, tl.minimum(tl.maximum(value, 0), WIDTH), row < COUNT)
 
 
+def _prepare_dense_vec_params(
+    logits: torch.Tensor,
+    scores: torch.Tensor,
+    tile_cols: int,
+) -> tuple[bool, bool]:
+    """Compute vectorization flags for ``_prepare_dense``.
+
+    Args:
+        logits: 2D input score tensor ``[rows, width]``.
+        scores: 2D output score tensor ``[rows, stride]``.
+        tile_cols: Number of columns processed per tile iteration.
+
+    Returns:
+        Tuple ``(contiguous_x, aligned_16b)`` controlling the 1D vectorized
+        copy path and its 16-byte alignment hints.
+    """
+    contiguous_x = logits.stride(1) == 1
+    elem_bytes = logits.element_size()
+    vec_align = max(1, 16 // elem_bytes)
+    aligned_16b = (
+        contiguous_x
+        and (logits.stride(0) * elem_bytes) % 16 == 0
+        and logits.stride(0) % vec_align == 0
+        and logits.data_ptr() % 16 == 0
+        and (scores.stride(0) * scores.element_size()) % 16 == 0
+        and scores.stride(0) % vec_align == 0
+        and scores.data_ptr() % 16 == 0
+        and tile_cols % vec_align == 0
+    )
+    return contiguous_x, aligned_16b
+
+
+def _launch_prepare_dense(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    alignment: int,
+    *,
+    full_width: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate aligned score storage and launch ``_prepare_dense``.
+
+    Args:
+        logits: 2D input score tensor ``[rows, width]``.
+        lengths: 1D integer visible lengths ``[rows]``.
+        alignment: Row-stride alignment in elements.
+        full_width: When True, fill every padded column past ``end`` with
+            ``-inf``; when False, initialize only through the final aligned
+            live segment ``cdiv(end, alignment) * alignment``.
+
+    Returns:
+        Tuple ``(scores, ends)`` of aligned scores ``[rows, stride]`` and
+        clamped int32 exclusive row ends ``[rows]``.
+    """
+    rows, width = logits.shape
+    stride = (width + alignment - 1) // alignment * alignment
+    scores = torch.empty((rows, stride), dtype=logits.dtype, device=logits.device)
+    ends = torch.empty(rows, dtype=torch.int32, device=logits.device)
+    if rows:
+        tile_cols = 2048
+        # Cap tiles per row on large batches to avoid spawning empty CTAs, while
+        # keeping enough column tiles on small batches to saturate the device.
+        max_tiles = min(65535, max(32, triton.cdiv(512, rows)))
+        num_tiles = max(1, min(triton.cdiv(stride, tile_cols), max_tiles))
+        contiguous_x, aligned_16b = _prepare_dense_vec_params(logits, scores, tile_cols)
+        enable_pdl = pdl_enabled()
+        kernel_launcher(_prepare_dense, (rows, num_tiles))(
+            logits,
+            lengths,
+            scores,
+            ends,
+            logits.stride(0),
+            logits.stride(1),
+            lengths.stride(0),
+            stride,
+            width,
+            stride,
+            alignment,
+            tile_cols,
+            full_width,
+            contiguous_x,
+            aligned_16b,
+            enable_pdl=enable_pdl,
+            num_warps=4,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        )
+    return scores, ends
+
+
 def prepare_native_dense_scores(logits, lengths, alignment):
     """Borrow aligned read-only logits; native exclusive ends enforce causality.
 
-    Full aligned logical rows avoid vector-load access beyond tensor storage.
-    Unaligned/strided channels keep the masked/aligned copy implementation.
-    Unlike prepare_scores, future score values in a borrowed view are unspecified
-    to the consumer and must never be accessed beyond the clamped ends.
+    Padded rows whose backing storage covers the final aligned segment avoid
+    vector-load access beyond tensor storage without copying. Unaligned or
+    strided inputs fall back to ``_prepare_dense`` with ``full_width=False``,
+    writing only live columns and their final aligned segment. Unlike
+    ``prepare_scores``, future score values beyond the final aligned live
+    segment are unspecified and must never be accessed past the clamped ends.
     """
+    rows, columns = logits.shape
+    aligned_width = (columns + alignment - 1) // alignment * alignment
+    needed = (
+        0
+        if rows == 0
+        else logits.storage_offset() + (rows - 1) * logits.stride(0) + aligned_width
+    )
     if (
-        logits.shape[1] % alignment == 0
-        and logits.stride(1) == 1
-        and logits.stride(0) >= logits.shape[1]
+        logits.stride(1) == 1
+        and logits.stride(0) >= aligned_width
         and logits.stride(0) % alignment == 0
         and logits.data_ptr() % (alignment * logits.element_size()) == 0
+        and needed * logits.element_size() <= logits.untyped_storage().nbytes()
     ):
-        ends = torch.empty(logits.shape[0], dtype=torch.int32, device=logits.device)
-        if logits.shape[0]:
-            _clamp_selection_ends[(triton.cdiv(logits.shape[0], 256),)](
-                lengths, ends, logits.shape[0], logits.shape[1], lengths.stride(0), 256
+        ends = torch.empty(rows, dtype=torch.int32, device=logits.device)
+        if rows:
+            _clamp_selection_ends[(triton.cdiv(rows, 256),)](
+                lengths, ends, rows, columns, lengths.stride(0), 256
             )
         return logits, ends
-    return prepare_scores(logits, lengths, 1, alignment, False)
+    return _launch_prepare_dense(logits, lengths, alignment, full_width=False)
 
 
 def _reduce_blocks_vec_params(
@@ -6585,8 +6740,9 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
     pinning are exact in BF16, avoiding FP32 widening and letting native
     selection run its BF16 Top-K). Rows have ``alignment``-element padding.
     Only live blocks and their final aligned segment are initialized; native
-    consumers must honor the ends. Using 32 programs per row shortens the
-    longest per-program loops when a batch mixes short and long contexts.
+    consumers must honor the ends. Rows split over enough programs to fill the
+    GPU, which shortens the longest per-program loop when a batch mixes short
+    and long contexts.
     """
     width = logits.shape[1]
     logical_width = (width + block_size - 1) // block_size
@@ -6607,7 +6763,22 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
         contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
             logits, scores, block_size, group, tile_blocks
         )
-        kernel_launcher(_reduce_blocks, (logits.shape[0], 32))(
+        # A row's tiles stride over its programs, so the longest row sets the
+        # kernel's time. Decode runs this beside the layer's FFN, whose expert
+        # kernel needs every SM on every EP rank and so waits for the last
+        # program. On NVIDIA GPUs, each program takes 4 of an SM's 64 warps (16
+        # programs fill one wave). Short rows exit on their first tile check, so
+        # budgeting two waves (32 * sm_count) gives long rows in uneven batches
+        # more programs without inflating short-context launches. Other
+        # platforms keep the previous 32 programs per row.
+        platform = current_platform()
+        if logits.is_cuda and platform.is_nvidia:
+            num_sms = platform.sm_count
+            max_tiles = max(1, triton.cdiv(stride, tile_blocks))
+            num_tiles = min(max_tiles, triton.cdiv(32 * num_sms, logits.shape[0]))
+        else:
+            num_tiles = 32
+        kernel_launcher(_reduce_blocks, (logits.shape[0], num_tiles))(
             logits,
             lengths,
             scores,
@@ -6637,60 +6808,46 @@ def prepare_native_block_scores(logits, lengths, block_size, alignment):
 
 def prepare_scores(logits, lengths, block_size, alignment, pin_newest):
     """Fuse causal masking/alignment, optionally block maxima and newest pin."""
+    if block_size == 1 and not pin_newest:
+        return _launch_prepare_dense(logits, lengths, alignment, full_width=True)
     width = logits.shape[1]
     logical_width = (width + block_size - 1) // block_size
     stride = (logical_width + alignment - 1) // alignment * alignment
-    dtype = logits.dtype if block_size == 1 and not pin_newest else torch.float32
-    scores = torch.empty((logits.shape[0], stride), dtype=dtype, device=logits.device)
+    scores = torch.empty(
+        (logits.shape[0], stride), dtype=torch.float32, device=logits.device
+    )
     end = torch.empty(logits.shape[0], dtype=torch.int32, device=logits.device)
     enable_pdl = pdl_enabled()
-    if block_size == 1 and not pin_newest:
-        _prepare_dense[(logits.shape[0], triton.cdiv(stride, 1024))](
-            logits,
-            lengths,
-            scores,
-            end,
-            logits.stride(0),
-            logits.stride(1),
-            lengths.stride(0),
-            stride,
-            width,
-            stride,
-            1024,
-            enable_pdl=enable_pdl,
-            **({"launch_pdl": True} if enable_pdl else {}),
-        )
-    else:
-        group = triton.next_power_of_2(block_size)
-        tile_blocks = 128
-        contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
-            logits, scores, block_size, group, tile_blocks
-        )
-        kernel_launcher(
-            _reduce_blocks, (logits.shape[0], triton.cdiv(stride, tile_blocks))
-        )(
-            logits,
-            lengths,
-            scores,
-            end,
-            logits.stride(0),
-            logits.stride(1),
-            lengths.stride(0),
-            stride,
-            width,
-            stride,
-            block_size,
-            group,
-            pin_newest,
-            True,
-            alignment,
-            tile_blocks,
-            contiguous_pow2,
-            aligned_16b,
-            vec_align,
-            enable_pdl=enable_pdl,
-            **({"launch_pdl": True} if enable_pdl else {}),
-        )
+    group = triton.next_power_of_2(block_size)
+    tile_blocks = 128
+    contiguous_pow2, aligned_16b, vec_align = _reduce_blocks_vec_params(
+        logits, scores, block_size, group, tile_blocks
+    )
+    kernel_launcher(
+        _reduce_blocks, (logits.shape[0], triton.cdiv(stride, tile_blocks))
+    )(
+        logits,
+        lengths,
+        scores,
+        end,
+        logits.stride(0),
+        logits.stride(1),
+        lengths.stride(0),
+        stride,
+        width,
+        stride,
+        block_size,
+        group,
+        pin_newest,
+        True,
+        alignment,
+        tile_blocks,
+        contiguous_pow2,
+        aligned_16b,
+        vec_align,
+        enable_pdl=enable_pdl,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
     return scores, end
 
 
@@ -9535,6 +9692,21 @@ register_triton_warmup(
     variants=({"pool_block": _SELECTION_BLOCKS},),
 )
 register_triton_warmup(
+    _prepare_dense,
+    variants=(
+        {
+            "contiguous_x": (True,),
+            "aligned_16b": (False, True),
+            "full_width": (False, True),
+        },
+        {
+            "contiguous_x": (False,),
+            "aligned_16b": (False,),
+            "full_width": (False, True),
+        },
+    ),
+)
+register_triton_warmup(
     _reduce_blocks,
     variants=lambda args: (
         ({"aligned_16b": (False, True)},) if args["contiguous_pow2"] else ({},)
@@ -9697,7 +9869,10 @@ def triton_dsv41_verify_layout(
     )
 
 
-@triton.jit(do_not_specialize=["page_stride", "pages"])
+@triton.jit(
+    do_not_specialize=["page_stride", "pages"],
+    do_not_specialize_on_alignment=["descriptor"],
+)
 def _snapshot_swa_prefix(
     cache,
     descriptor,
@@ -9709,36 +9884,137 @@ def _snapshot_swa_prefix(
     SCALE_BYTES: tl.constexpr,
     FORMAT: tl.constexpr,
     ROW_BYTES: tl.constexpr,
+    vectorized_swa: tl.constexpr,
+    row_tile: tl.constexpr,
+    enable_pdl: tl.constexpr,
 ):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
     slots = tl.load(descriptor).to(tl.pointer_type(tl.int64))
-    out = tl.load(descriptor + 1).to(tl.pointer_type(tl.bfloat16))
+    out_addr = tl.load(descriptor + 1)
     count = tl.load(descriptor + 2)
     tl.device_assert(count <= tl.load(descriptor + 3), "SWA snapshot exceeds workspace")
     pid = tl.program_id(0).to(tl.int64)
-    row = pid
-    while row < count:
-        # _gather_kernel addresses its row by program_id(0).
-        offset = row - pid
-        _gather_kernel(
-            cache,
-            slots + offset,
-            out + offset * 512,
-            page_stride,
-            ROW_BYTES,
-            1,
-            512,
-            1,
-            64,
-            pages.to(tl.int64) * 64,
-            512,
-            GROUP,
-            VALUES,
-            QUANTIZED,
-            SCALE_BYTES,
-            FORMAT,
-            True,
-        )
-        row += tl.num_programs(0)
+    capacity = pages.to(tl.int64) * 64
+    if vectorized_swa:
+        # Vectorized 128-bit page-planar FP8 SWA decode matching
+        # _gather_swa_u32_kernel (128 uint32 data words + 4 uint32 scale words).
+        c_u32 = cache.to(tl.pointer_type(tl.uint32))
+        out_aligned = (out_addr & 3) == 0
+        out_u32 = out_addr.to(tl.pointer_type(tl.uint32))
+        out_bf16 = out_addr.to(tl.pointer_type(tl.bfloat16))
+        cp_vec = page_stride.to(tl.int64) // 16
+        w = tl.arange(0, 128)[None, :]
+        grp = w // 8
+        o_u32_col = tl.arange(0, 256)[None, :]
+        o_bf16_col = tl.arange(0, 512)[None, :]
+        step = tl.num_programs(0).to(tl.int64) * row_tile
+        row_base = pid * row_tile
+        while row_base < count:
+            rows = row_base + tl.arange(0, row_tile)
+            rmask = rows < count
+            slot = tl.load(slots + rows, mask=rmask, other=-1).to(tl.int64)
+            valid = rmask & (slot >= 0) & (slot < capacity)
+            slot = tl.where(valid, slot, 0)
+            page = slot // 64
+            prow = slot % 64
+            pbase = c_u32 + (page[:, None] * cp_vec) * 4
+
+            word = tl.load(
+                pbase + prow[:, None] * 128 + w, mask=valid[:, None], other=0
+            )
+            sw_word = tl.load(
+                pbase + 64 * 128 + prow[:, None] * 4 + (grp // 4),
+                mask=valid[:, None],
+                other=0,
+            )
+            s_byte = ((sw_word >> ((grp & 3) * 8)) & 0xFF).to(tl.int32)
+            scale = tl.where(
+                s_byte == 0,
+                2.0**-127,
+                (s_byte << 23).to(tl.float32, bitcast=True),
+            )
+            b0 = (
+                (word & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+            )
+            b1 = (
+                ((word >> 8) & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+            )
+            b2 = (
+                ((word >> 16) & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+            )
+            b3 = (
+                ((word >> 24) & 0xFF)
+                .to(tl.uint8)
+                .to(tl.float8e4nv, bitcast=True)
+                .to(tl.float32)
+            )
+            v0 = tl.where(valid[:, None], b0 * scale, 0.0).to(tl.bfloat16)
+            v1 = tl.where(valid[:, None], b1 * scale, 0.0).to(tl.bfloat16)
+            v2 = tl.where(valid[:, None], b2 * scale, 0.0).to(tl.bfloat16)
+            v3 = tl.where(valid[:, None], b3 * scale, 0.0).to(tl.bfloat16)
+            if out_aligned:
+                p0 = (v1.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v0.to(
+                    tl.uint16, bitcast=True
+                ).to(tl.uint32)
+                p1 = (v3.to(tl.uint16, bitcast=True).to(tl.uint32) << 16) | v2.to(
+                    tl.uint16, bitcast=True
+                ).to(tl.uint32)
+                p01 = tl.reshape(tl.join(p0, p1), (row_tile, 256))
+                tl.store(
+                    out_u32 + rows[:, None] * 256 + o_u32_col,
+                    p01,
+                    mask=rmask[:, None],
+                    eviction_policy="evict_first",
+                )
+            else:
+                v0123 = tl.reshape(
+                    tl.join(tl.join(v0, v2), tl.join(v1, v3)), (row_tile, 512)
+                )
+                tl.store(
+                    out_bf16 + rows[:, None] * 512 + o_bf16_col,
+                    v0123,
+                    mask=rmask[:, None],
+                    eviction_policy="evict_first",
+                )
+            row_base += step
+    else:
+        out = out_addr.to(tl.pointer_type(tl.bfloat16))
+        row = pid
+        while row < count:
+            # _gather_kernel addresses its row by program_id(0).
+            offset = row - pid
+            _gather_kernel(
+                cache,
+                slots + offset,
+                out + offset * 512,
+                page_stride,
+                ROW_BYTES,
+                1,
+                512,
+                1,
+                64,
+                capacity,
+                512,
+                GROUP,
+                VALUES,
+                QUANTIZED,
+                SCALE_BYTES,
+                FORMAT,
+                True,
+            )
+            row += tl.num_programs(0)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @register_kernel(
@@ -9766,7 +10042,18 @@ def triton_dsv41_snapshot_swa_prefix(cache, descriptor, cache_format):
         raise ValueError("SWA snapshot requires six contiguous int64 descriptor words")
     _same_device(cache, (descriptor,))
     _, group, values, row_bytes, quantized = _layout(cache_format)
-    _snapshot_swa_prefix[(256,)](
+    vectorized_swa = (
+        cache.device.type == "cuda"
+        and cache_format == "swa"
+        and cache.stride(0) >= 0
+        and cache.stride(0) % 16 == 0
+        and cache.data_ptr() % 16 == 0
+    )
+    enable_pdl = pdl_enabled()
+    grid_ctas = (
+        max(1, min(current_platform().sm_count * 4, 512)) if vectorized_swa else 256
+    )
+    _snapshot_swa_prefix[(grid_ctas,)](
         cache,
         descriptor,
         cache.stride(0),
@@ -9777,7 +10064,11 @@ def triton_dsv41_snapshot_swa_prefix(cache, descriptor, cache_format):
         _scale_bytes(cache_format),
         cache_format,
         row_bytes,
+        vectorized_swa=vectorized_swa,
+        row_tile=4,
+        enable_pdl=enable_pdl,
         num_warps=4,
+        **({"launch_pdl": True} if enable_pdl else {}),
     )
 
 

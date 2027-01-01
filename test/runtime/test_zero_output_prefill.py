@@ -414,7 +414,6 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
             owner=owner,
             is_breakable_capture_active=lambda: False,
         )
-        _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
         _attention = load_symbol(
             path,
             "_attention",

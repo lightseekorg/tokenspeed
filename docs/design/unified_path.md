@@ -955,6 +955,12 @@ something the idle refresh cannot express:
 * **HybridLinearAttnBackend / Qwen4ExpBackend / MSAHybrid**: pure fan-out to
   their children so the real captures described earlier are reached.
 
+For a noncausal MHA draft block, the same broadcast writes the clamped
+block end once per request and once per query position. Draft layers read
+the contiguous request vector directly. Both views belong to the current
+batch and refresh together, including inside graph replay. Neither is
+indexed by request slot.
+
 A new backend implements `refresh_decode_metadata` and inherits both
 `init_cuda_graph_state` (the page-table / cache-seqlens pair, sized by
 `block_decode_expansion`; extend it for extra persistent state) and
@@ -2147,6 +2153,8 @@ on a valid request row and select column zero for overflow before addressing
 the table. Overflow still produces dummy slot zero, even if the first page
 is live. A table with zero columns yields zero slots without a page load.
 Only the active output prefix is written.
+The drafters' Triton launches (`execution/cache_loc_kernel.py`) apply the same
+rule on the device through one helper, `page_table_slots`.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the
@@ -2254,11 +2262,13 @@ history destinations through `write_locations`.
   KV follows the draft group's pages even when its retention differs from
   the target's. Extend rows take the draft's extend span. Verify rows take
   the target's verify width from each request's first verify position,
-  resolved through `draft_write_locations_uniform`: the draft's own decode
-  window has the draft's query width, which DSpark narrows by the anchor
-  row. The runner refreshes both routers before the target forward;
-  capture-tap writes and the fallback context write resolve over that same
-  round's draft table.
+  resolved through the draft router. A uniform decode with matching query
+  and verify widths reuses that router's freshly published window. Mixed,
+  packed and narrower queries (including DSpark) resolve the verify slots
+  separately through `draft_write_locations_uniform`. The context write
+  precedes proposal publication on the same stream. During decode only
+  `dflash_prepare_decode` advances the accepted prefix. Other rounds derive
+  it from the last accepted target position.
 * **Writes outside the backend** (the attention prologue) fetch their slots
   immediately before the write. An offloaded latent
   projection uses the compute slots returned by its sparse prepare. When a draft step-0

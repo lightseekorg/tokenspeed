@@ -445,6 +445,9 @@ def _two_requests_worker(
                 k: torch.cat([a[k], b[k]])
                 for k in ("x", "residual", "seq_len", "positions", "slots")
             }
+            # Production hands the drafter's original int64 positions to the
+            # layer. The two individual launches use the int32 reference.
+            joined["positions"] = joined["positions"].long()
             both = run(joined, tables, step + 2, keys_a + keys_b)
             step += 3
             for q in range(2):
