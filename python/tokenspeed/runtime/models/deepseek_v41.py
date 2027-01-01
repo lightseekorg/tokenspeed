@@ -132,6 +132,7 @@ from tokenspeed_kernel.ops.quantization import (
 )
 from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
+    mhc_shifted_supports_elided_y_bf16,
     mhc_stream_mean,
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
@@ -1051,34 +1052,56 @@ def _alloc_mega_mhc_warmup_inputs(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _MegaMhcWarmupStep:
+    """Execution status for one MegaMHC warmup token count.
+
+    Attributes:
+        fp8_ok: Whether FP8 MegaMHC with ``store_y_bf16=True`` executed.
+        fp8_no_bf16_ok: Whether FP8 MegaMHC with ``store_y_bf16=False``
+            executed.
+        bf16_ok: Whether BF16 MegaMHC executed.
+        staged_ok: Whether the MegaMoE-staged FFN join executed.
+    """
+
+    fp8_ok: bool
+    fp8_no_bf16_ok: bool
+    bf16_ok: bool
+    staged_ok: bool
+
+
 def _try_warmup_mega_mhc_step(
     module: DeepseekV41DecoderLayer,
     inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     *,
     run_fp8: bool,
+    run_fp8_no_bf16: bool,
     run_bf16: bool,
     run_staged: bool,
-) -> tuple[bool, bool, bool]:
+) -> _MegaMhcWarmupStep:
     """Run one MegaMHC warmup token count for each join variant.
 
     Matches serving pairing: attention uses FP8-quantized output when
-    ``wq_a_wkv`` is FP8-quantized, while FFN uses BF16 output, or writes FP8
-    straight into MegaMoE's staging buffers on uncaptured forwards. The FP8
-    and BF16 variants are warmed for every eligible layer key regardless of
-    sublayer pairing.
+    ``wq_a_wkv`` is FP8-quantized (with ``store_y_bf16=False`` on FP8-only
+    attention layers and ``store_y_bf16=True`` on indexer/compressor layers),
+    while FFN uses BF16 output, or writes FP8 straight into MegaMoE's staging
+    buffers on uncaptured forwards. The FP8 and BF16 variants are warmed for
+    every eligible layer key regardless of sublayer pairing.
 
     Args:
         module: Decoder layer providing MegaMHC weights and norm parameters.
         inputs: Dummy ``(x, res, pre, post, comb)`` tensors for one batch size.
-        run_fp8: Whether to launch the FP8-quantized MegaMHC kernel.
+        run_fp8: Whether to launch FP8 MegaMHC with ``store_y_bf16=True``.
+        run_fp8_no_bf16: Whether to launch FP8 MegaMHC with
+            ``store_y_bf16=False``.
         run_bf16: Whether to launch the BF16 MegaMHC kernel.
         run_staged: Whether to launch the FFN join that writes the layer's
             MegaMoE staging buffers.
 
     Returns:
-        ``(fp8_ok, bf16_ok, staged_ok)`` indicating whether each enabled
-        kernel executed rather than returning ``None`` (for the staged join,
-        also whether the batch fits the staging buffers).
+        ``_MegaMhcWarmupStep`` recording whether each enabled kernel executed
+        rather than returning ``None`` (for the staged join, also whether the
+        batch fits the staging buffers).
     """
     x, res, pre, post, comb = inputs
     fp8_ok = (
@@ -1097,6 +1120,27 @@ def _try_warmup_mega_mhc_step(
             module.hc_sinkhorn_iters,
             module.attn_norm.weight,
             module.attn_norm.variance_epsilon,
+            store_y_bf16=True,
+        )
+        is not None
+    )
+    fp8_no_bf16_ok = (
+        run_fp8_no_bf16
+        and try_mhc_shifted_post_pre_norm_quantize_fp8(
+            x,
+            res,
+            pre,
+            post,
+            comb,
+            module.hc_attn_fn,
+            module.hc_attn_scale,
+            module.hc_attn_base,
+            module.norm_eps,
+            module.hc_eps,
+            module.hc_sinkhorn_iters,
+            module.attn_norm.weight,
+            module.attn_norm.variance_epsilon,
+            store_y_bf16=False,
         )
         is not None
     )
@@ -1136,6 +1180,7 @@ def _try_warmup_mega_mhc_step(
             module.hc_sinkhorn_iters,
             module.ffn_norm.weight,
             module.ffn_norm.variance_epsilon,
+            store_y_bf16=True,
             y_fp8_out=staging.x,
             y_routed_sf_out=staging.x_sf,
             y_shared_sf_out=staging.shared_x_sf,
@@ -1143,7 +1188,12 @@ def _try_warmup_mega_mhc_step(
         )
         is not None
     )
-    return fp8_ok, bf16_ok, staged_ok
+    return _MegaMhcWarmupStep(
+        fp8_ok=fp8_ok,
+        fp8_no_bf16_ok=fp8_no_bf16_ok,
+        bf16_ok=bf16_ok,
+        staged_ok=staged_ok,
+    )
 
 
 def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> None:
@@ -1165,10 +1215,15 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
             # Probe m=1 first so ineligible platforms skip the full warmup
             # buffer allocation and count sweep.
             probe = _alloc_mega_mhc_warmup_inputs(warm_counts[0], hidden, dev)
-            fp8_ok, bf16_ok, staged_ok = _try_warmup_mega_mhc_step(
-                module, probe, run_fp8=True, run_bf16=True, run_staged=staged
+            step = _try_warmup_mega_mhc_step(
+                module,
+                probe,
+                run_fp8=True,
+                run_fp8_no_bf16=True,
+                run_bf16=True,
+                run_staged=staged,
             )
-            if not fp8_ok and not bf16_ok:
+            if not step.fp8_ok and not step.fp8_no_bf16_ok and not step.bf16_ok:
                 logger.debug(
                     f"Skipping MegaMHC warmup for hidden={hidden}, "
                     f"sinkhorn_iters={module.hc_sinkhorn_iters} on {dev}: "
@@ -1187,14 +1242,15 @@ def _warmup_mega_mhc(layers: list[DeepseekV41DecoderLayer], max_tokens: int) -> 
                     bufs[3][:m],
                     bufs[4][:m],
                 )
-                fp8_ok, bf16_ok, staged_ok = _try_warmup_mega_mhc_step(
+                step = _try_warmup_mega_mhc_step(
                     module,
                     views,
-                    run_fp8=fp8_ok,
-                    run_bf16=bf16_ok,
-                    run_staged=staged_ok,
+                    run_fp8=step.fp8_ok,
+                    run_fp8_no_bf16=step.fp8_no_bf16_ok,
+                    run_bf16=step.bf16_ok,
+                    run_staged=step.staged_ok,
                 )
-                if not fp8_ok and not bf16_ok:
+                if not step.fp8_ok and not step.fp8_no_bf16_ok and not step.bf16_ok:
                     break
 
 
@@ -2583,20 +2639,23 @@ class DeepseekV41Attention(nn.Module):
 
         When False, forward only inspects ``hidden_states`` for shape, dtype,
         and device metadata while ``wq_a_wkv`` consumes ``hidden_fp8``.
+
+        Args:
+            rows: Layer row plan describing source/query/narrowing rows.
+            ctx: Forward context with forward mode and attention backend.
+            has_hidden_fp8: Whether ``hidden_fp8`` is supplied to forward.
+            decoder_view: Optional replayed CED decoder view.
+
+        Returns:
+            True if any sublayer path reads BF16 ``hidden_states`` values.
         """
-        backend = ctx.attn_backend
         return (
             not has_hidden_fp8
             or ctx.forward_mode is None
-            or not ctx.forward_mode.is_decode()
             or decoder_view is not None
             or rows.keep_rows is not None
             or self.indexer is not None
             or self.compressor is not None
-            or (
-                isinstance(backend, DeepseekV41AttentionBackend)
-                and backend.prefill_stage is not None
-            )
         )
 
     def forward(
@@ -4091,7 +4150,16 @@ def _warmup_query_projections(
 class DeepseekV41MoE(DeepseekV4MoE):
     """V4 expert execution with V4.1 routing and lossless MegaMoE alignment."""
 
-    def __init__(self, config, mapping, quant_config, layer_index, prefix, aux_stream):
+    def __init__(
+        self,
+        config,
+        mapping,
+        quant_config,
+        layer_index,
+        prefix,
+        aux_stream,
+        load_stream: torch.cuda.Stream | None,
+    ):
         expert_config = config
         mega_moe = get_moe_backend().is_mega_moe()
         # Parameters are allocated before moe_plan can select a kernel. Match
@@ -4111,7 +4179,13 @@ class DeepseekV41MoE(DeepseekV4MoE):
             )
             expert_config.n_shared_experts = None
         super().__init__(
-            expert_config, mapping, quant_config, layer_index, prefix, aux_stream
+            expert_config,
+            mapping,
+            quant_config,
+            layer_index,
+            prefix,
+            aux_stream,
+            load_stream=load_stream,
         )
         self.routed_fp8_input_buffers = self.experts.plan.get(
             "routed_fp8_input_buffers", False
@@ -4567,9 +4641,10 @@ def _v41_hc_post_pre(
             does not serve the boundary.
         quantize_fp8: Whether to emit FP8 codes and group-32 scales alongside
             the join.
-        store_y_bf16: Whether the fused packed decode boundary writes the BF16
-            normalized input. Set False only when an FP8 consumer reads
-            ``quantized`` exclusively and no BF16 consumer reads ``x``.
+        store_y_bf16: Whether the fused FP8 boundary (packed CuTe decode or
+            MegaMHC) writes the BF16 normalized input. Set False only when an
+            FP8 consumer reads ``quantized`` exclusively and no BF16 consumer
+            reads ``x``.
         fp8_staging: Optional MegaMoE symmetric-buffer views for direct FP8
             and routed/shared scale staging.
         routed_out: Optional Ascend routed FP8 destination views.
@@ -4698,6 +4773,7 @@ def _v41_hc_post_pre(
                 sinkhorn_iters,
                 norm.weight,
                 norm.variance_epsilon,
+                store_y_bf16=store_y_bf16,
                 y_fp8_out=fp8_staging.x,
                 y_routed_sf_out=fp8_staging.x_sf,
                 y_shared_sf_out=fp8_staging.shared_x_sf,
@@ -4706,25 +4782,38 @@ def _v41_hc_post_pre(
             if shifted is not None:
                 residual, x, pre, post, comb, *_ = shifted
                 return residual, x, (pre, post, comb), fp8_staging.x_quantized
-        join = (
-            try_mhc_shifted_post_pre_norm_quantize_fp8
-            if quantize_fp8
-            else try_mhc_shifted_post_pre_norm
-        )
-        shifted = join(
-            pending.x,
-            residual,
-            pre_mix,
-            pending.post,
-            pending.comb,
-            *hc_weights,
-            hc_norm_eps,
-            hc_eps,
-            sinkhorn_iters,
-            norm.weight,
-            norm.variance_epsilon,
-            **({"routed_out": routed_out} if routed_out is not None else {}),
-        )
+        if quantize_fp8:
+            shifted = try_mhc_shifted_post_pre_norm_quantize_fp8(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                *hc_weights,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+                store_y_bf16=store_y_bf16,
+                **({"routed_out": routed_out} if routed_out is not None else {}),
+            )
+        else:
+            if not store_y_bf16:
+                raise ValueError("store_y_bf16=False requires FP8 quantization")
+            shifted = try_mhc_shifted_post_pre_norm(
+                pending.x,
+                residual,
+                pre_mix,
+                pending.post,
+                pending.comb,
+                *hc_weights,
+                hc_norm_eps,
+                hc_eps,
+                sinkhorn_iters,
+                norm.weight,
+                norm.variance_epsilon,
+            )
         if shifted is not None:
             residual, x, pre, post, comb, *quantized = shifted
             if quantized and routed_out is None:
@@ -4771,6 +4860,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         aux_stream,
         hc_stream: torch.cuda.Stream | None,
         engram_storage: EngramStorage,
+        eplb_load_stream: torch.cuda.Stream | None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -4798,6 +4888,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             layer_id,
             add_prefix("ffn", prefix),
             aux_stream=aux_stream,
+            load_stream=eplb_load_stream,
         )
         self.comm_manager = CommManager(
             mapping=mapping,
@@ -5532,17 +5623,30 @@ class DeepseekV41DecoderLayer(nn.Module):
             )
             else None
         )
-        # Skip y_bf16 stores when the packed FP8 boundary serves attention that
-        # does not read BF16 hidden states.
+        # Skip y_bf16 stores when packed CuTe decode or a capable shifted FP8
+        # join serves an FP8-only attention layer without BF16 readers.
+        attn_hc_weight = (
+            self.hc_attn_fn
+            if self.hc_attn_shifted_weight is None
+            else self.hc_attn_shifted_weight
+        )
         attn_store_y_bf16 = not (
-            decode_hc
-            and attn_packed_weight is not None
+            attn_quantize_fp8
             and self.engram is None
             and not self.attn.reads_bf16_hidden_states(
                 rows,
                 ctx,
-                has_hidden_fp8=attn_quantize_fp8,
+                has_hidden_fp8=True,
                 decoder_view=decoder_view,
+            )
+            and (
+                attn_packed_weight is not None
+                or (
+                    (not decode_hc or not prefer_attn_overlap)
+                    and mhc_shifted_supports_elided_y_bf16(
+                        hidden_states, attn_hc_weight
+                    )
+                )
             )
         )
         residual, x, attn_mixes, attn_quantized = _v41_hc_post_pre(
@@ -5550,11 +5654,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             pre_mix,
             pending_post,
             hc_weights=(
-                (
-                    self.hc_attn_fn
-                    if self.hc_attn_shifted_weight is None
-                    else self.hc_attn_shifted_weight
-                ),
+                attn_hc_weight,
                 self.hc_attn_scale,
                 self.hc_attn_base,
             ),
@@ -5632,9 +5732,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                         attn_quantized = MXFP8Rows(codes, scales, "rowwise")
                 else:
                     x = _v41_hc_input(residual, pre_mix, self.attn_norm)
-            # When the packed boundary elided y_bf16 on an FP8-only attention
-            # layer, forward pending_post.x solely for shape/dtype/device
-            # metadata; wq_a_wkv reads attn_quantized directly.
+            # When the fused FP8 boundary elided y_bf16 on an FP8-only
+            # attention layer, forward pending_post.x solely for shape, dtype,
+            # and device metadata; wq_a_wkv reads attn_quantized directly.
             attn_x = pending_post.x if x is None else x
             # wo_b returns contiguous BF16 with these rows and hidden width;
             # CED narrows, while graph handoffs keep padding. HC mixes have
@@ -6115,6 +6215,12 @@ class DeepseekV41Model(nn.Module):
         self.hc_stream = (
             torch.cuda.Stream(device=device) if device.type == "cuda" else None
         )
+        # Dedicated stream for staged EPLB load updates so joining inside a
+        # fused MegaMoE layer never stalls unjoined cross-layer work on
+        # aux_stream.
+        self.eplb_load_stream = (
+            torch.cuda.Stream(device=device) if device.type == "cuda" else None
+        )
         self.layers = nn.ModuleList(
             [
                 DeepseekV41DecoderLayer(
@@ -6127,6 +6233,7 @@ class DeepseekV41Model(nn.Module):
                     self.aux_stream,
                     self.hc_stream,
                     engram_storage,
+                    eplb_load_stream=self.eplb_load_stream,
                 )
                 for layer_id in range(config.num_hidden_layers)
             ]
