@@ -77,12 +77,19 @@ def test_offsets_past_int32_reach_the_far_rows():
     stride = 2**28 + 64
     width = heads * dim
     first_row = 2**31 // width + 1
-    storage = torch.empty((rows - 1) * stride + padded * dim, dtype=torch.uint8, device="cuda")
+    storage = torch.empty(
+        (rows - 1) * stride + padded * dim, dtype=torch.uint8, device="cuda"
+    )
     attended = storage.as_strided((rows, padded, dim), (stride, dim, 1))
     attended[-1].copy_(torch.randint(0, 256, (padded, dim), dtype=torch.uint8))
-    buffers = [torch.zeros((rows, heads, dim), dtype=torch.uint8, device="cuda") for _ in range(world)]
+    buffers = [
+        torch.zeros((rows, heads, dim), dtype=torch.uint8, device="cuda")
+        for _ in range(world)
+    ]
     peers = torch.tensor(
-        [b.data_ptr() - first_row * width for b in buffers], dtype=torch.int64, device="cuda"
+        [b.data_ptr() - first_row * width for b in buffers],
+        dtype=torch.int64,
+        device="cuda",
     )
     triton_push_head_rows(attended, heads, peers, first_row, 1)
     torch.cuda.synchronize()
@@ -101,7 +108,9 @@ def test_the_push_refuses_a_layout_it_does_not_read():
     stride = 2**31 // 7 + 1
     wide = torch.empty(stride + 128, device="cuda", dtype=torch.uint8)
     with pytest.raises(ValueError):
-        triton_push_head_rows(wide.as_strided((2, 16, 8), (stride, 8, 1)), 3, peers, 0, 0)
+        triton_push_head_rows(
+            wide.as_strided((2, 16, 8), (stride, 8, 1)), 3, peers, 0, 0
+        )
 
 
 def test_row_counts_and_offsets_do_not_recompile():
