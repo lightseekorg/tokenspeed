@@ -277,8 +277,9 @@ def _require_fused_cuda():
         pytest.skip("requires the native V4.1 fused-decode kernel")
 
 
+@pytest.mark.parametrize("layer_id", [2, 20])
 @torch.inference_mode()
-def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
+def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm, layer_id):
     """Fusing the write and overlapping it must apply query RoPE exactly once."""
     from torch.profiler import ProfilerActivity, profile
 
@@ -296,33 +297,48 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
         attn = DeepseekV41Attention(
             config,
             _mapping(0, 1, 1),
-            2,
+            layer_id,
             20,
             v41_mxfp8_config(_quant()),
-            "layers.2.attn",
+            f"layers.{layer_id}.attn",
             aux_stream=None,
         )
     _initialize(attn)
     _load_decode_projections(attn, seed=4978)
     attn.prepare_fused_decode()
+    attn.prepare_joint_compressor()
     backend, tables = _real_backend(index_topk=config.index_topk)
     hidden = torch.randn(1, config.hidden_size, dtype=torch.bfloat16, device="cuda")
     mode = ForwardMode.DECODE
     ctx = _ctx(backend, 1, mode)
     assert attn.fused_q_weight is not None
 
-    def decode():
-        backend.cache_pool.arena.buffer.zero_()
-        # A nonzero position makes an extra query rotation observable.
+    def read_cache():
+        pool = backend.cache_pool
+        return (
+            pool.swa(layer_id).clone(),
+            pool.global_kv(layer_id).clone(),
+            pool.index_k(layer_id).clone(),
+        )
+
+    # A nonzero position makes an extra query rotation observable.
+    req_pool_indices = torch.tensor([0], device="cuda", dtype=torch.int64)
+    seq_lens = torch.tensor([70], device="cuda", dtype=torch.int32)
+
+    def refresh(*, for_graph_replay: bool):
         backend.refresh_decode_metadata(
             1,
             1,
-            torch.tensor([0], device="cuda"),
-            torch.tensor([70], device="cuda"),
+            req_pool_indices,
+            seq_lens,
             forward_mode=mode,
             block_tables=tables,
-            for_graph_replay=False,
+            for_graph_replay=for_graph_replay,
         )
+
+    def decode():
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=False)
         positions = backend.query_metadata(mode).positions
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             output = attn(positions, hidden, ctx, reduce_output=True)
@@ -332,7 +348,7 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
             for event in prof.events()
             if event.device_type == torch.autograd.DeviceType.CUDA
         )
-        return output, backend.cache_pool.swa(2).clone(), fused_write
+        return output, read_cache(), fused_write
 
     expected, cache, fused = decode()
     assert fused
@@ -340,9 +356,32 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
     actual, written, fused = decode()
     assert not fused
     assert torch.isfinite(expected).all() and expected.count_nonzero() > 0
-    assert cache.count_nonzero() > 0
     _assert_bitwise(actual, expected)
-    _assert_bitwise(written, cache)
+    for result, reference in zip(written, cache, strict=True):
+        assert reference.count_nonzero() > 0
+        _assert_bitwise(result, reference)
+
+    backend.init_forward_metadata_capture_cuda_graph(
+        1, req_pool_indices, seq_lens, mode, block_tables=tables
+    )
+    positions = backend.query_metadata(mode).positions
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = attn(positions, hidden, ctx, reduce_output=True)
+    attn.stream_fork = v41_model.StreamFork(None)
+    for _ in range(2):
+        hidden.normal_()
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=False)
+        expected = attn(positions, hidden, ctx, reduce_output=True)
+        reference_cache = read_cache()
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=True)
+        graph.replay()
+        _assert_bitwise(captured, expected)
+        for result, reference in zip(read_cache(), reference_cache, strict=True):
+            assert reference.count_nonzero() > 0
+            _assert_bitwise(result, reference)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

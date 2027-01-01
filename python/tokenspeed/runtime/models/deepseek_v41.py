@@ -3266,18 +3266,70 @@ class DeepseekV41Attention(nn.Module):
         consumer = torch.cuda.current_stream() if overlap else None
         early_index_weights: torch.Tensor | None = None
         deferred_candidates: DeferredCandidateExtraction | None = None
+        early_kv = overlap and mode.is_decode() and fused_decode and self.is_kv_source
+        start_early = early_weights_overlap or early_kv
+
+        def write_global() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            compressor_projection = joint_index_weights = None
+            if (
+                self.joint_compressor_weight is not None
+                and needs_scores
+                and partition is None
+                and rows.keep_rows is None
+                and rows.query_shard is None
+                and rows.source_shard is None
+                and source_gather is None
+                and hidden_states.shape[0] > 0
+            ):
+                compressor_projection, joint_index_weights = (
+                    self._project_joint_compressor(hidden_states)
+                )
+            fuse_wkv = (
+                self.fused_wkv_weights_proj is not None
+                and compressor_projection is None
+                and needs_scores
+                and partition is None
+                and rows.keep_rows is None
+                and rows.source_shard is None
+                and hidden_states.shape[0] > 0
+            )
+            precomputed_latent, precomputed_weights = (
+                self._project_ratio1_wkv_and_weights(hidden_states)
+                if fuse_wkv
+                else (None, early_index_weights)
+            )
+            self._write_global_kv(
+                hidden_states,
+                source_positions,
+                source_requests,
+                backend,
+                mode,
+                key_rows=source_gather,
+                precomputed_latent=precomputed_latent,
+                projected=compressor_projection,
+            )
+            return joint_index_weights, precomputed_weights
+
+        if hidden_states.is_cuda:
+            self.rotary_emb._prepare_cache(hidden_states.device)
+        if overlap:
+            for tensor in (hidden_states, positions, requests):
+                if tensor is not None:
+                    tensor.record_stream(self.stream_fork.aux_stream)
         with (
             self.stream_fork.scope(enable=overlap, overlap=True)
-            if early_weights_overlap
+            if start_early
             else contextlib.nullcontext()
         ) as early_fork:
-            if early_weights_overlap:
+            if start_early:
                 assert early_fork is not None
-                hidden_states.record_stream(self.stream_fork.aux_stream)
                 with early_fork.branch():
-                    early_index_weights, _ = self.indexer.weights_proj(
-                        hidden_states, block_scale=None, output_dtype=None
-                    )
+                    if early_weights_overlap:
+                        early_index_weights, _ = self.indexer.weights_proj(
+                            hidden_states, block_scale=None, output_dtype=None
+                        )
+                    if early_kv:
+                        joint_index_weights, precomputed_weights = write_global()
             qkv = self._project_qkv(hidden_states, hidden_fp8)
             qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
             need_normalized = (
@@ -3378,67 +3430,25 @@ class DeepseekV41Attention(nn.Module):
                 # Both reference methods read the layout _q_scale_layout agreed
                 # on with this projection, so they share one quantization of Q.
                 index_q_input, index_q_scale = q_input, q_scale
-            if hidden_states.is_cuda:
-                # Lazy shared constants are produced before the fork event, so
-                # both branches observe them even on the first eager decode.
-                self.rotary_emb._prepare_cache(hidden_states.device)
             if overlap:
-                for tensor in (hidden_states, qr, positions, requests):
-                    if tensor is not None:
-                        tensor.record_stream(self.stream_fork.aux_stream)
+                if qr is not None:
+                    qr.record_stream(self.stream_fork.aux_stream)
                 if index_q_scale is not None:
                     for tensor in (index_q_input, index_q_scale):
                         tensor.record_stream(self.stream_fork.aux_stream)
             joint_main_q = None
+            wait_for_joint_q = False
             with (
                 contextlib.nullcontext(early_fork)
-                if early_weights_overlap
+                if start_early
                 else self.stream_fork.scope(enable=overlap, overlap=True)
             ) as fork:
                 # Submit the longer compressor/index branch first. Serial
                 # eager and captured decode execute identical ops and joins.
-                index_branch = (
-                    fork.branch_after_main if early_weights_overlap else fork.branch
-                )
+                index_branch = fork.branch_after_main if start_early else fork.branch
                 with index_branch():
-                    compressor_projection = joint_index_weights = None
-                    if (
-                        self.joint_compressor_weight is not None
-                        and needs_scores
-                        and partition is None
-                        and rows.keep_rows is None
-                        and rows.query_shard is None
-                        and rows.source_shard is None
-                        and source_gather is None
-                        and hidden_states.shape[0] > 0
-                    ):
-                        compressor_projection, joint_index_weights = (
-                            self._project_joint_compressor(hidden_states)
-                        )
-                    fuse_wkv = (
-                        self.fused_wkv_weights_proj is not None
-                        and compressor_projection is None
-                        and needs_scores
-                        and partition is None
-                        and rows.keep_rows is None
-                        and rows.source_shard is None
-                        and hidden_states.shape[0] > 0
-                    )
-                    precomputed_latent, precomputed_weights = (
-                        self._project_ratio1_wkv_and_weights(hidden_states)
-                        if fuse_wkv
-                        else (None, early_index_weights)
-                    )
-                    self._write_global_kv(
-                        hidden_states,
-                        source_positions,
-                        source_requests,
-                        backend,
-                        mode,
-                        key_rows=source_gather,
-                        precomputed_latent=precomputed_latent,
-                        projected=compressor_projection,
-                    )
+                    if not early_kv:
+                        joint_index_weights, precomputed_weights = write_global()
                     if rows.keep_rows is not None:
                         # Preserve the projection batch: narrowing before QKV
                         # can change quantized GEMM arithmetic for retained
@@ -3582,14 +3592,26 @@ class DeepseekV41Attention(nn.Module):
                                 and q_scale is not None
                                 and q_scale.dtype == torch.int32
                             ):
-                                joint_out = fp8_projection(
-                                    q_input,
-                                    q_scale,
-                                    self.fused_joint_q_weight,
-                                    self.fused_joint_q_scales,
-                                    None,
-                                    plan=self._fused_joint_q_fp8_plan,
+                                kv_stream = (
+                                    self.stream_fork.aux_stream if early_kv else None
                                 )
+                                # The joint projection can run while the index stream writes KV.
+                                query_stream = (
+                                    consumer if kv_stream is not None else None
+                                )
+                                with torch.cuda.stream(query_stream):
+                                    joint_out = fp8_projection(
+                                        q_input,
+                                        q_scale,
+                                        self.fused_joint_q_weight,
+                                        self.fused_joint_q_scales,
+                                        None,
+                                        plan=self._fused_joint_q_fp8_plan,
+                                    )
+                                if kv_stream is not None:
+                                    assert query_stream is not None
+                                    joint_out.record_stream(kv_stream)
+                                    kv_stream.wait_stream(query_stream)
                                 joint_main_q, index_projection = joint_out.split(
                                     (
                                         self.fused_q_weight.shape[0],
@@ -3597,9 +3619,10 @@ class DeepseekV41Attention(nn.Module):
                                     ),
                                     dim=-1,
                                 )
-                                if overlap:
+                                if overlap and kv_stream is None:
                                     joint_main_q.record_stream(consumer)
                                     fork.record_checkpoint()
+                                    wait_for_joint_q = True
                                 weights = (
                                     joint_index_weights
                                     if joint_index_weights is not None
@@ -3679,7 +3702,7 @@ class DeepseekV41Attention(nn.Module):
                             index_q = index_weights = None
                 out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
                 if joint_main_q is not None:
-                    if overlap:
+                    if wait_for_joint_q:
                         fork.join_checkpoint()
                     q = joint_main_q
                 elif q_input.shape[0]:
