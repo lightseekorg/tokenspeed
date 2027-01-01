@@ -18,8 +18,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-//! One optional early prefill per ordinary ANY interval. The only local state
-//! is the admission or lease just voted for. Timing uses the gathered rows.
+//! Optional early prefill window for a sole short prompt on an idle replica.
+//! After an early prefill, further early votes wait until the carried ANY
+//! deadline passes; the next closed ALL point or release window can vote
+//! again. The only local state is the admission or lease just voted for;
+//! timing uses the gathered rows.
 use super::PrefillDelay;
 use std::num::NonZeroU64;
 
@@ -159,7 +162,7 @@ mod tests {
         release_window: 2,
     };
     const DECODING: [i64; 7] = [1, 1, 0, 0, 0, 1, 0];
-    const LANDING: [i64; 7] = [0, 0, 0, 0, 2, 0, 0];
+    const CANDIDATE: [i64; 7] = [0, 0, 0, 0, 2, 0, 0];
     const ID: Option<Candidate> = Some(Candidate::Peer(NonZeroU64::new(42).unwrap()));
 
     #[test]
@@ -167,7 +170,7 @@ mod tests {
         let policy = POLICY;
         let local = Some(Candidate::Local(NonZeroU64::new(42).unwrap()));
         let mut w = Window::new(1);
-        let rows = [LANDING.to_vec(), DECODING.to_vec()];
+        let rows = [CANDIDATE.to_vec(), DECODING.to_vec()];
         w.advance(policy, 3, 4, &rows, local, false);
         assert!(w.permits(|| local));
         assert!(!w.permits(|| ID));
@@ -183,7 +186,7 @@ mod tests {
     fn only_the_identical_lease_can_use_a_closed_all_point() {
         for size in [2, 3, 4, 8, 16] {
             let mut rows = vec![DECODING.to_vec(); size];
-            rows[1] = LANDING.to_vec();
+            rows[1] = CANDIDATE.to_vec();
             for rank in 0..size {
                 let mut w = Window::new(1);
                 w.advance(
@@ -205,7 +208,7 @@ mod tests {
     #[test]
     fn competing_work_and_normal_windows_keep_precedence() {
         for (a, b, normal) in [(1, 0, false), (2, 1, false), (2, 2, false), (2, 0, true)] {
-            let mut rows = vec![LANDING.to_vec(), DECODING.to_vec()];
+            let mut rows = vec![CANDIDATE.to_vec(), DECODING.to_vec()];
             rows[0][4] = a;
             rows[1][4] = b;
             let mut w = Window::new(1);
@@ -215,12 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn grace_requires_an_empty_any_and_expires() {
+    fn release_window_requires_an_empty_any_and_expires() {
         for offset in 1..=3 {
             for empty in [true, false] {
                 let mut w = Window::new(1);
                 let idle = vec![DECODING.to_vec(); 2];
-                let pending = vec![LANDING.to_vec(), DECODING.to_vec()];
+                let pending = vec![CANDIDATE.to_vec(), DECODING.to_vec()];
                 w.advance(
                     POLICY,
                     7,
@@ -242,11 +245,11 @@ mod tests {
     fn successful_extra_preserves_next_any_on_every_rank() {
         for local in [ID, None] {
             let mut w = Window::new(1);
-            let mut rows = vec![LANDING.to_vec(), DECODING.to_vec()];
+            let mut rows = vec![CANDIDATE.to_vec(), DECODING.to_vec()];
             w.advance(POLICY, 19, 20, &rows, local, false);
             rows[0] = vec![279, 1, 1, 0, 0, 0, 0];
             w.advance(POLICY, 20, 0, &rows, None, false);
-            rows[0] = LANDING.to_vec();
+            rows[0] = CANDIDATE.to_vec();
             for age in 1..=4 {
                 w.advance(POLICY, age - 1, age, &rows, local, false);
                 assert_eq!(w.due(&[true, false]), age == 3);
@@ -259,7 +262,7 @@ mod tests {
     #[test]
     fn unspent_permission_does_not_shift_the_clock() {
         let mut w = Window::new(1);
-        let rows = vec![LANDING.to_vec(), DECODING.to_vec()];
+        let rows = vec![CANDIDATE.to_vec(), DECODING.to_vec()];
         w.advance(POLICY, 3, 4, &rows, ID, false);
         w.advance(POLICY, 4, 5, &rows, ID, false);
         assert!(!w.permits(|| ID));
@@ -272,7 +275,7 @@ mod tests {
     fn mirrored_votes_must_cover_one_entire_replica() {
         for width in [2, 4, 8] {
             let mut rows = (0..width)
-                .flat_map(|_| [LANDING.to_vec(), DECODING.to_vec()])
+                .flat_map(|_| [CANDIDATE.to_vec(), DECODING.to_vec()])
                 .collect::<Vec<_>>();
             let mut w = Window::new(width);
             w.advance(POLICY, 3, 4, &rows, ID, false);
@@ -292,7 +295,7 @@ mod tests {
     #[test]
     fn ordinary_prefill_restarts_the_any_interval() {
         let mut w = Window::new(1);
-        let demand = [LANDING.to_vec(), DECODING.to_vec()];
+        let demand = [CANDIDATE.to_vec(), DECODING.to_vec()];
         let prompt = [vec![32, 1, 1, 0, 0, 0, 0], DECODING.to_vec()];
         w.advance(POLICY, 3, 4, &demand, ID, false);
         w.advance(POLICY, 4, 0, &prompt, None, true);
@@ -309,7 +312,7 @@ mod tests {
     #[test]
     fn release_window_starts_after_an_empty_carried_any() {
         let mut w = Window::new(1);
-        let demand = [LANDING.to_vec(), DECODING.to_vec()];
+        let demand = [CANDIDATE.to_vec(), DECODING.to_vec()];
         let prompt = [vec![32, 1, 1, 0, 0, 0, 0], DECODING.to_vec()];
         let idle = [DECODING.to_vec(), DECODING.to_vec()];
         w.advance(POLICY, 3, 4, &demand, ID, false);
@@ -337,7 +340,7 @@ mod tests {
             },
             ..POLICY
         };
-        let demand = [LANDING.to_vec(), DECODING.to_vec()];
+        let demand = [CANDIDATE.to_vec(), DECODING.to_vec()];
         let prefill_without_demand = [vec![32, 1, 1, 0, 0, 0, 0], DECODING.to_vec()];
 
         let mut empty = Window::new(1);
@@ -376,7 +379,7 @@ mod tests {
                 policy,
                 3,
                 4,
-                &[LANDING.to_vec(), DECODING.to_vec()],
+                &[CANDIDATE.to_vec(), DECODING.to_vec()],
                 ID,
                 false,
             );

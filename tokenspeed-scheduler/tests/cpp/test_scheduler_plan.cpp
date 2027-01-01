@@ -168,8 +168,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>,
     scheduler_ = std::make_unique<Scheduler>(config_);
     Submit(RequestSpec{.request_id = "r1", .tokens = MakeTokens(4)});
 
-    const auto early =
-        scheduler_->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 4});
+    const auto early = scheduler_->NextEarlyPrefillPlan(4);
     const auto* early_batch = FindForwardBatch(early);
     CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
     AckWriteBacks(early);

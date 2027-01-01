@@ -1104,9 +1104,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         }
     }
 
-    /// Opt in to supplemental prefill votes on fused attention DP. A zero
-    /// threshold leaves the ordinary gate unchanged. The window counts
-    /// scheduling rounds after an empty ANY point.
+    /// Opt in to early prefill windows on fused attention DP. A zero threshold
+    /// leaves the ordinary gate unchanged. The window counts scheduling rounds
+    /// after an empty ANY point.
     pub fn with_short_prefill(
         mut self,
         min_tokens: i32,
@@ -1117,10 +1117,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(self);
         }
         let gate = self.config.prefill_delay.ok_or_else(|| {
-            LoopError::Control("short prefill requires the ALL and ANY intervals".into())
+            LoopError::Control("early prefill window requires the ALL and ANY intervals".into())
         })?;
         if min_tokens < 2 || release_window >= gate.any_interval {
-            return Err(LoopError::Control("short prefill needs a threshold of at least two tokens and a release window below ANY".into()));
+            return Err(LoopError::Control(
+                "early prefill window needs a threshold of at least two tokens and a release window below ANY"
+                    .into(),
+            ));
         }
         if self
             .ranks
@@ -1129,7 +1132,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .is_none_or(|world| world.size() <= self.ranks.replica.size())
         {
             return Err(LoopError::Control(
-                "short prefill requires attention DP".into(),
+                "early prefill window requires attention DP".into(),
             ));
         }
         self.short_policy = Some(short_prefill::Policy {
@@ -4870,7 +4873,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.rounds_since_prefill,
                 &rows,
                 candidate,
-                self.prefill_allowed(),
+                self.prefill_gate_open(false),
             );
         }
         Ok(Some(DpRound {
@@ -4907,6 +4910,10 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// This is the group's permission. Whether *this* rank plans prefill is
     /// [`Self::plan_with_prefill_delay`].
     fn prefill_allowed(&self) -> bool {
+        self.prefill_gate_open(true)
+    }
+
+    fn prefill_gate_open(&self, log: bool) -> bool {
         let Some(delay) = self.config.prefill_delay.as_ref() else {
             return true;
         };
@@ -4937,28 +4944,32 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .zip(&self.dp_has_decode_work)
                 .all(|(want, decodes)| *want || !*decodes)
         };
-        tracing::debug!(
-            rounds,
-            any_point,
-            all_point,
-            open,
-            wants = ?self.dp_wants_prefill,
-            decodes = ?self.dp_has_decode_work,
-            "prefill gate"
-        );
+        if log {
+            tracing::debug!(
+                rounds,
+                any_point,
+                all_point,
+                open,
+                wants = ?self.dp_wants_prefill,
+                decodes = ?self.dp_has_decode_work,
+                "prefill gate"
+            );
+        }
         open
     }
 
-    /// Whether this rank plans prefill this round: the group's permission
-    /// and this rank's own probe, read now rather than from the last round's
-    /// publication.
+    /// Build this round's execution plan under the prefill-delay gate,
+    /// combining the group's permission (or a granted early window) with this
+    /// rank's live scheduler probe.
     ///
-    /// A window its peers open must not drag a rank into an admission it
-    /// does not want: a resident chunk, or a new prompt at or below the
-    /// watermark, is the same condition the vote publishes. A resident
-    /// chunk must be able to consume its own reservation above the watermark;
-    /// the scheduler independently checks pressure before any new admission
-    /// in that window, including after the resident's final chunk.
+    /// A regular window its peers open must not drag a rank into an admission
+    /// it does not want: a resident chunk, or a new prompt at or below the
+    /// watermark, is the same condition the vote publishes. A resident chunk
+    /// must be able to consume its own reservation above the watermark; the
+    /// scheduler independently checks pressure before any new admission in
+    /// that window, including after the resident's final chunk. When the
+    /// regular gate is closed and an early window was granted to this replica,
+    /// recheck the candidate under the lock and plan with `max_early_tokens`.
     fn plan_with_prefill_delay(&mut self) -> ExecutionPlan {
         if self.config.prefill_delay.is_none() {
             return self.scheduler.next_execution_plan(true, false);

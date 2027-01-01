@@ -715,9 +715,11 @@ Scheduler::FirstChunkOutcome Scheduler::finalizeFirstChunkAdmission(
 Scheduler::FirstChunkOutcome Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
     ExecutionPlan& plan, AdmissionFeedback& feedback, Request& request, const FirstChunkColdStartInputs& inputs) {
     const std::int32_t prompt_tokens = request.PrefillSize();
-    // A cold fallback recomputes the whole prompt. It must never bypass the
-    // early-vote suffix limit simply because the prefix-hit admission failed.
-    if (inputs.max_early_tokens > 0 && prompt_tokens > inputs.max_early_tokens) {
+    // An early window is advisory: defer silently instead of reporting a
+    // capacity failure when the cold fallback exceeds the limit, cannot finish
+    // the prompt in one forward, or lacks capacity.
+    const bool early_vote = inputs.max_early_tokens > 0;
+    if (early_vote && prompt_tokens > inputs.max_early_tokens) {
         return FirstChunkOutcome{};
     }
     const std::int32_t landing_end = inputs.source == fsm::PrefillSource::kRemote ? prompt_tokens : 0;
@@ -731,14 +733,16 @@ Scheduler::FirstChunkOutcome Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
                                          /*junction_tokens=*/0);
     }
     if (cold_tokens == 0) {
-        feedback.admission_failed = true;
-        feedback.last_shortfall = inputs.prior_shortfall;
+        if (!early_vote) {
+            feedback.admission_failed = true;
+            feedback.last_shortfall = inputs.prior_shortfall;
+        }
         return FirstChunkOutcome{};
     }
-    // A supplemental vote may only take a cold fallback when the first
-    // forward covers the entire prompt. Check before admission so a partial
-    // cold chunk does not reserve pages and then need to be rolled back.
-    if (inputs.max_early_tokens > 0 && cold_tokens != prompt_tokens) {
+    // An early window may only take a cold fallback when the first forward
+    // covers the entire prompt. Check before admission so a partial cold chunk
+    // does not reserve pages and then need to be rolled back.
+    if (early_vote && cold_tokens != prompt_tokens) {
         return FirstChunkOutcome{};
     }
     CheckpointMaterializationPlan cold_plan = PlanCheckpointMaterialization(
@@ -749,7 +753,7 @@ Scheduler::FirstChunkOutcome Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
     }
     // Check after checkpoint shaping as an interior checkpoint can shorten an
     // otherwise full cold chunk.
-    if (inputs.max_early_tokens > 0 && cold_plan.chunk_tokens != prompt_tokens) {
+    if (early_vote && cold_plan.chunk_tokens != prompt_tokens) {
         return FirstChunkOutcome{};
     }
     std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator_.NumGroups()));
@@ -770,8 +774,10 @@ Scheduler::FirstChunkOutcome Scheduler::tryAdmitLoneFirstChunkWithoutPrefixHit(
         }
     }
     if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome)) {
-        feedback.admission_failed = true;
-        feedback.last_shortfall = *shortfall;
+        if (!early_vote) {
+            feedback.admission_failed = true;
+            feedback.last_shortfall = *shortfall;
+        }
         return FirstChunkOutcome{};
     }
     recordColdStartPeerLandingMiss(request);
@@ -937,14 +943,12 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             "a junction lies inside the unmatched prompt");
 
     const std::int32_t unscheduled = request->PrefillSize() - hit_tokens;
-    // An early vote is useful only when this admission can finish the prompt
-    // in the same forward. A token bound alone still permits a partial first
-    // chunk after replay, a junction cut or checkpoint materialization.
+    // Early-window admission (NextEarlyPrefillPlan) requires the live suffix
+    // to fit in max_early_tokens, complete in one forward, and defer silently
+    // on a capacity miss (see docs/design/prefill-delay.md).
     const bool early_vote = max_early_tokens > 0;
     const bool require_complete = must_complete || early_vote;
-    // The ready lease and the vote are estimates. A displaced tail, lost
-    // checkpoint or evicted base can enlarge the actual suffix before admission.
-    if (max_early_tokens > 0 && unscheduled > max_early_tokens) return FirstChunkOutcome{};
+    if (early_vote && unscheduled > max_early_tokens) return FirstChunkOutcome{};
     // A first chunk that cannot finish its prompt gives way to the whole
     // prompts carried behind it (prefill_chunk_yield_tokens); unchanged
     // without them.
@@ -1512,13 +1516,12 @@ DecodeOperation Scheduler::applyEventAndBuildOperation(Request* request, fsm::Sc
 std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(PlanBuild& build, AdmissionFeedback& feedback,
                                                                     Request* request, std::int32_t token_budget,
                                                                     std::int32_t decode_reserve,
-                                                                    std::vector<LoadBackOperation>& load_backs,
-                                                                    std::int32_t kv_page_budget,
                                                                     std::int32_t yield_tokens, bool must_complete) {
     auto& plan = build.plan;
-    const std::int64_t kv_token_limit = config_.max_kv_page_num == 0 || config_.role == Role::kD
-                                            ? std::numeric_limits<std::int64_t>::max()
-                                            : static_cast<std::int64_t>(kv_page_budget) * config_.prefix_granularity;
+    const std::int64_t kv_token_limit =
+        config_.max_kv_page_num == 0 || config_.role == Role::kD
+            ? std::numeric_limits<std::int64_t>::max()
+            : static_cast<std::int64_t>(build.kv_page_budget) * config_.prefix_granularity;
     if (request->Is<fsm::Prefilling>()) {
         _assert(!must_complete, "only a Submitted prompt is carried whole");
         if (auto event =
@@ -1529,11 +1532,11 @@ std::optional<PrefillOperation> Scheduler::schedulePrefillCandidate(PlanBuild& b
     }
     FirstChunkOutcome outcome =
         schedulePrefillFirstChunk(plan, feedback, request, token_budget, decode_reserve, kv_token_limit, yield_tokens,
-                                  must_complete, build.options.max_early_tokens);
+                                  must_complete, build.max_early_tokens);
     if (outcome.event) {
         const auto* reason = request->GetIf<fsm::Submitted>()->admission.peer_local_reason;
         if (reason) plan.peer_local_choices.emplace_back(request->Id(), reason);
-        PrefillOperation operation = applyEventAndBuildOperation(request, std::move(*outcome.event), load_backs);
+        PrefillOperation operation = applyEventAndBuildOperation(request, std::move(*outcome.event), build.load_backs);
         operation.state_prefix_cached = outcome.state_prefix_cached;
         return operation;
     }
@@ -1762,8 +1765,7 @@ void Scheduler::buildDecodeWorkerPlan(AdmissionFeedback& feedback, PlanBuild& bu
             }
             feedback.admission_failed = false;
             if (auto admitted = schedulePrefillCandidate(build, feedback, request, request->PrefillSize(),
-                                                         config_.decode_input_tokens, build.load_backs,
-                                                         build.kv_page_budget, /*yield_tokens=*/0,
+                                                         config_.decode_input_tokens, /*yield_tokens=*/0,
                                                          /*must_complete=*/false)) {
                 build.scheduled.insert(request);
                 build.remote_prefill.emplace_back(std::move(*admitted));
@@ -1888,12 +1890,12 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
 
 Scheduler::BuiltOperations Scheduler::buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
                                                              std::vector<WriteBackOperation>& write_back_operations,
-                                                             PlanOptions options) {
+                                                             PlanOptions options, std::int32_t max_early_tokens) {
     ProfileSpan profile_span{"Scheduler::buildForwardOperations"};
     // The candidates arrive in submission order (requests_ is the FIFO),
     // identical on every rank -- so within a phase, older requests win.
     AdmissionFeedback feedback;
-    PlanBuild build{plan, options};
+    PlanBuild build{plan, options, max_early_tokens};
     build.token_budget = config_.max_scheduled_tokens;
     build.kv_page_budget = config_.max_kv_page_num;
     switch (config_.role) {

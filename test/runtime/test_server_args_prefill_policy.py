@@ -117,22 +117,7 @@ def test_engine_rejects_the_gateway_prefill_policy_flag(policy, capsys):
     assert "unrecognized arguments: --prefill-policy" in capsys.readouterr().err
 
 
-def test_prefill_delay_help_groups_gate_and_window_options(capsys):
-    with pytest.raises(SystemExit) as result:
-        prepare_server_args(["--help"])
-    assert result.value.code == 0
-    help_text = capsys.readouterr().out
-    group = help_text.split("\nPrefill Delay:\n", 1)[1]
-    assert "--prefill-attempt-interval" in group
-    assert "--prefill-any-attempt-interval" in group
-    assert "--prefill-single-round" in group
-    assert "--prefill-delay-min-tokens" in group
-    assert "--prefill-delay-release-window" in group
-    assert "--prefill-delay-peer-" not in help_text
-    assert "--peer-prefill-" not in help_text
-
-
-def test_short_prefill_defaults_off_and_needs_no_peer_service():
+def test_early_prefill_window_defaults_off_and_parses_cli_flags():
     args = ServerArgs(model="x")
     assert args.prefill_delay is None
     assert (args.prefill_delay_min_tokens, args.prefill_delay_release_window) == (0, 0)
@@ -159,6 +144,26 @@ def test_short_prefill_defaults_off_and_needs_no_peer_service():
     )
 
 
+def test_early_prefill_window_fields_do_not_shift_positional_server_args():
+    import dataclasses
+
+    positional_names = [
+        f.name for f in dataclasses.fields(ServerArgs) if f.init and not f.kw_only
+    ]
+    assert "prefill_delay_min_tokens" not in positional_names
+    assert "prefill_delay_release_window" not in positional_names
+    idx = positional_names.index("prefill_single_round")
+    assert positional_names[idx + 1 : idx + 3] == [
+        "enable_state_checkpoint_in_forward",
+        "checkpoint_retention_requests",
+    ]
+    defaults = ServerArgs(model="x")
+    values = [getattr(defaults, name) for name in positional_names]
+    reconstructed = ServerArgs(*values)
+    assert reconstructed.prefill_delay_min_tokens == 0
+    assert reconstructed.prefill_delay_release_window == 0
+
+
 @pytest.mark.parametrize(
     "minimum,window,dp,gate,message",
     [
@@ -166,12 +171,15 @@ def test_short_prefill_defaults_off_and_needs_no_peer_service():
         (512, 0, 1, True, "requires attention DP"),
         (0, 1, 2, True, "requires --prefill-delay-min-tokens"),
         (1, 0, 2, True, "requires --prefill-delay-min-tokens"),
+        (2**31, 0, 2, True, r"smaller than 2\*\*31"),
         (512, 8, 2, True, "smaller than the ANY interval"),
         (512, -1, 2, True, "non-negative"),
         (-1, 0, 2, True, "non-negative"),
     ],
 )
-def test_short_prefill_rejects_ineffective_settings(minimum, window, dp, gate, message):
+def test_early_prefill_window_rejects_ineffective_settings(
+    minimum, window, dp, gate, message
+):
     with pytest.raises(ValueError, match=message):
         ServerArgs(
             model="x",
@@ -183,10 +191,10 @@ def test_short_prefill_rejects_ineffective_settings(minimum, window, dp, gate, m
         )
 
 
-def test_short_prefill_requires_a_dp_coordination_group_or_kvstore_backend():
+def test_early_prefill_window_requires_a_dp_coordination_group_or_kvstore_backend():
     with pytest.raises(
         ValueError,
-        match="TP, EP, or pipeline group spanning multiple ranks, or --kvstore-storage-backend",
+        match="TP or EP group spanning multiple ranks, or --kvstore-storage-backend",
     ):
         ServerArgs(
             model="x",

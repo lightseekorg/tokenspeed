@@ -7241,8 +7241,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
         Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
         // The one-token early estimate must not authorize a cold 13-token
         // prefill after the prefix-hit admission falls back to cold start.
-        const auto early = scheduler_->NextExecutionPlan(
-            {.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 1});
+        const auto early = scheduler_->NextEarlyPrefillPlan(1);
         CHECK(early.aborts.empty());
         const ForwardBatch* early_batch = FindForwardBatch(early);
         CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
@@ -7334,8 +7333,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
         AckWriteBacks(closed);
     }
 
-    const auto early =
-        scheduler_->NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 13});
+    const auto early = scheduler_->NextEarlyPrefillPlan(13);
     CHECK(early.aborts.empty());
     const ForwardBatch* early_batch = FindForwardBatch(early);
     CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
@@ -7525,8 +7523,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
         std::vector<std::int32_t> longer_prompt = cached_prompt;
         longer_prompt.push_back(77);
         Submit(RequestSpec{.request_id = "r2", .tokens = longer_prompt, .max_new_tokens = 3});
-        const ExecutionPlan early = scheduler_->NextExecutionPlan(
-            {.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 13});
+        const ExecutionPlan early = scheduler_->NextEarlyPrefillPlan(13);
         REQUIRE(early.aborts.empty());
         const ForwardBatch* early_batch = FindForwardBatch(early);
         if (in_forward) {

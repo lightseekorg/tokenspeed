@@ -138,6 +138,24 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
     CHECK(scheduler_->SoleLocalPrefill(12, true) == 0u);
 }
 
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
+                 "PrefillGateSuite.NextEarlyPrefillPlanAdmitsOnlyASoleSubmittedPrompt") {
+    // Two waiting Submitted prompts: early plan refuses to admit either.
+    Submit(MakeRequestSpec("first", 1, /*start=*/1));
+    Submit(MakeRequestSpec("second", 1, /*start=*/50));
+    const auto two_waiting = Batch(scheduler_->NextEarlyPrefillPlan(10));
+    CHECK((!two_waiting || two_waiting->request_ids.empty()));
+
+    // A resident Prefilling chunk is also held back by NextEarlyPrefillPlan.
+    config_.max_scheduled_tokens = 2;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    Submit(MakeRequestSpec("chunked", 2, /*start=*/1));
+    REQUIRE(InBatch(Batch(Plan(true)), "chunked"));
+    SendForwardDone("chunked", {});
+    const auto resident_chunk = Batch(scheduler_->NextEarlyPrefillPlan(10));
+    CHECK((!resident_chunk || resident_chunk->request_ids.empty()));
+}
+
 TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>, "PrefillGateSuite.ProbeReportsTheRanksOwnWork") {
     // A submitted prompt, nothing decoding.
     Submit(MakeRequestSpec("r0", /*num_pages=*/2, /*start=*/1));

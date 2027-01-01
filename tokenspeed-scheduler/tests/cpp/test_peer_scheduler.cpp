@@ -3259,8 +3259,7 @@ TEST_CASE("PeerLandingReuseMissTest.ReadyHoldExpiryWarmBaseCacheClearAndTailDisp
         }
 
         release_blocker(reader);
-        const ExecutionPlan early =
-            reader.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = true, .max_early_tokens = 1});
+        const ExecutionPlan early = reader.NextEarlyPrefillPlan(1);
         CHECK(early.aborts.empty());
         CHECK(PrefillRows(early).empty());
         AckWriteBacks(reader, early);

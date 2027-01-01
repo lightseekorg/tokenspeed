@@ -602,9 +602,9 @@ class ServerArgs:
     # consecutive prefill rounds. Requires prefill_attempt_interval.
     prefill_single_round: bool = False
     # Suffixes strictly below this threshold can use an early window.
-    prefill_delay_min_tokens: int = 0
-    # Number of scheduling rounds after an empty ANY point that accept a late vote.
-    prefill_delay_release_window: int = 0
+    prefill_delay_min_tokens: int = dataclasses.field(default=0, kw_only=True)
+    # Number of scheduling rounds after an empty ANY point that accept an early-window vote.
+    prefill_delay_release_window: int = dataclasses.field(default=0, kw_only=True)
     # Opt-in: the prefill forward that spans a long prompt's last prefix-page
     # boundary before its replay tail (normally the final token) also writes
     # the recurrent state there, where hybrid models publish a checkpoint;
@@ -4513,25 +4513,32 @@ class ServerArgs:
         minimum = self.prefill_delay_min_tokens
         window = self.prefill_delay_release_window
         if minimum < 0 or window < 0:
-            raise ValueError("Short prefill settings must be non-negative")
+            raise ValueError(
+                "--prefill-delay-min-tokens and --prefill-delay-release-window "
+                "must be non-negative"
+            )
         if minimum or window:
             if minimum < 2:
                 raise ValueError(
-                    "Short prefill requires --prefill-delay-min-tokens >= 2"
+                    "Early prefill window requires --prefill-delay-min-tokens >= 2"
+                )
+            if minimum >= 2**31:
+                raise ValueError(
+                    "--prefill-delay-min-tokens must be smaller than 2**31"
                 )
             if intervals is None:
                 raise ValueError(
-                    "Short prefill requires --prefill-attempt-interval "
+                    "Early prefill window requires --prefill-attempt-interval "
                     "and --prefill-any-attempt-interval"
                 )
             if not self.mapping.has_attn_dp:
-                raise ValueError("Short prefill requires attention DP")
+                raise ValueError("Early prefill window requires attention DP")
             if not (
                 self.mapping.requires_forward_coordination
                 or self.kvstore_storage_backend is not None
             ):
                 raise ValueError(
-                    "Short prefill requires attention DP with at least one TP, EP, or pipeline "
+                    "Early prefill window requires attention DP with at least one TP or EP "
                     "group spanning multiple ranks, or --kvstore-storage-backend"
                 )
             if window >= intervals[1]:
@@ -5482,10 +5489,11 @@ class ServerArgs:
             metavar="TOKENS",
             type=int,
             default=ServerArgs.prefill_delay_min_tokens,
-            help="A single idle replica may request early admission when the "
-            "uncached prompt suffix is strictly shorter than this threshold, excluding replayed cache tokens. "
-            "Requires attention DP, both gate intervals, and either a TP, EP, or pipeline group "
-            "spanning multiple ranks or --kvstore-storage-backend. Set to at least 2 or zero to disable it.",
+            help="Allow one idle replica to request an early prefill window when its "
+            "sole waiting prompt has an uncached suffix strictly shorter than this "
+            "threshold, excluding replayed cache tokens. Requires attention DP, both "
+            "gate intervals, and either a TP or EP group spanning multiple ranks or "
+            "--kvstore-storage-backend. Set to at least 2 (and < 2**31), or 0 to disable.",
         )
         delay.add_argument(
             "--prefill-delay-release-window",
@@ -5493,8 +5501,8 @@ class ServerArgs:
             type=int,
             default=ServerArgs.prefill_delay_release_window,
             help="Number of scheduling rounds after an empty ANY point that "
-            "allow a late short-prompt vote. Requires --prefill-delay-min-tokens. Must be smaller than the ANY "
-            "interval. Zero limits extra attempts to ALL points.",
+            "allow an early-window vote. Requires --prefill-delay-min-tokens. Must be "
+            "smaller than the ANY interval. Zero limits early windows to closed ALL points.",
         )
 
         # Other runtime options

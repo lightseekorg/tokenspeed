@@ -4897,6 +4897,83 @@ fn short_prefill_carried_deadline_script(
     ranks[tp_size].prefixes.clone()
 }
 
+#[test]
+fn short_prefill_cached_prefix_recheck_admits_only_with_live_prefix() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (_, tp_size, engines) = layout.sizes();
+        let mut scripts: Vec<Script> = (0..engines)
+            .map(|_| (0..30).map(|_| Vec::new()).collect())
+            .collect();
+        scripts[0][0].push(add("busy", 1, 33, 22));
+        // Warm a 32-token prefix on replica 1 at turn 0 while the engine is idle.
+        scripts[1][0].push(add("seed", 100, 32, 1));
+        // Total prompt is 40 tokens (>= threshold 18), so only the 8-token uncached
+        // suffix after rechecking the cached prefix qualifies for the early window.
+        scripts[1][2].push(add("cached", 100, 40, 1));
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 4,
+                    any_interval: 8,
+                    single_round: true,
+                }),
+                short_prefill: (18, 0),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert_eq!(rank.outcome, Ok(()));
+        }
+        assert_eq!(
+            ranks[tp_size].prefixes,
+            [(0, "seed".into(), 0), (5, "cached".into(), 32)]
+        );
+    }
+}
+
+#[test]
+fn short_prefill_revokes_vote_when_second_request_arrives_before_plan() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (_, tp_size, engines) = layout.sizes();
+        let mut scripts: Vec<Script> = (0..engines)
+            .map(|_| (0..30).map(|_| Vec::new()).collect())
+            .collect();
+        scripts[0][0].push(add("busy", 1, 33, 22));
+        scripts[1][1].push(add("short", 100, 17, 1));
+        // A second arrival right before turn 5's plan breaks the sole-prompt
+        // invariant, revoking the vote so both wait for the regular ANY point.
+        scripts[1][5].push(add("second", 200, 17, 1));
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 4,
+                    any_interval: 8,
+                    single_round: true,
+                }),
+                short_prefill: (18, 0),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert_eq!(rank.outcome, Ok(()));
+        }
+        assert_eq!(
+            ranks[tp_size].prefixes,
+            [(9, "short".into(), 0), (9, "second".into(), 0)]
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_requests_each_get_their_own_tokens() {
     let engine = start_engine(1).await;

@@ -290,6 +290,9 @@ public:
     // Compute only the requested prompt prefix; storage can be bounded below
     // the admission frontier. Later calls extend the same immutable chain.
     std::span<const std::string> PromptPrefixHashes(std::int32_t num_pages);
+    // Read-only view of already-computed prompt prefix hashes (populated at
+    // submission when prefix caching is enabled).
+    std::span<const std::string> CachedPromptPrefixHashes(std::int32_t num_pages) const;
     // Append complete pages, reusing prompt identities already computed by
     // admission or storage. Does not force hashing an unfinished prompt.
     void AppendPrefixHashes(std::vector<std::string>& hashes, std::int32_t num_pages) const;
