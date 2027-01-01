@@ -165,36 +165,6 @@ def transform_select_experts_inputs(
     return router_logits, correction_bias
 
 
-def _kernel_expert_map(
-    info: ExpertLocationDispatchInfo | None,
-) -> torch.Tensor | None:
-    """The per-rank static map the sigmoid-bias kernels apply, or None.
-
-    The kernels take the per-rank static map; the token-pure replica choice of
-    replicated-input EP is applied after routing instead.
-    """
-    if (
-        info is not None
-        and info.ep_dispatch_algorithm == "static"
-        and info.replica_dispatch is None
-    ):
-        return info.partial_logical_to_rank_dispatch_physical_map
-    return None
-
-
-def _routes_with_sigmoid_bias_topk(
-    topk_config: TopKConfig,
-    num_experts: int,
-    info: ExpertLocationDispatchInfo | None,
-) -> bool:
-    """Whether ``select_experts`` routes this call with the sigmoid-bias top-k."""
-    return (
-        topk_config.uses_sigmoid_bias_topk
-        and 0 < topk_config.top_k <= num_experts
-        and (info is None or _kernel_expert_map(info) is not None)
-    )
-
-
 def topk_ids_logical_to_physical(
     topk_ids: torch.Tensor,
     info: ExpertLocationDispatchInfo | None,
@@ -723,6 +693,36 @@ def map_zero_expert_routes(
         topk_ids.masked_fill(zero_mask, 0), info, num_experts=num_real_experts
     )
     return mapped.to(topk_ids.dtype).masked_fill(zero_mask, -1)
+
+
+def _kernel_expert_map(
+    info: ExpertLocationDispatchInfo | None,
+) -> torch.Tensor | None:
+    """The per-rank static map the sigmoid-bias kernels apply, or None.
+
+    The kernels take the per-rank static map; the token-pure replica choice of
+    replicated-input EP is applied after routing instead.
+    """
+    if (
+        info is not None
+        and info.ep_dispatch_algorithm == "static"
+        and info.replica_dispatch is None
+    ):
+        return info.partial_logical_to_rank_dispatch_physical_map
+    return None
+
+
+def _routes_with_sigmoid_bias_topk(
+    topk_config: TopKConfig,
+    num_experts: int,
+    info: ExpertLocationDispatchInfo | None,
+) -> bool:
+    """Whether ``select_experts`` routes this call with the sigmoid-bias top-k."""
+    return (
+        topk_config.uses_sigmoid_bias_topk
+        and 0 < topk_config.top_k <= num_experts
+        and (info is None or _kernel_expert_map(info) is not None)
+    )
 
 
 def select_experts(

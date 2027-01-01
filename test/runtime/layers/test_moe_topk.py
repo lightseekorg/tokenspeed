@@ -213,7 +213,10 @@ def _sigmoid_bias_config(**overrides) -> TopKConfig:
     [({}, True, True), ({}, False, False), ({"num_expert_group": 2}, True, False)],
 )
 def test_routes_write_output_buffers_only_where_their_kernel_does(
-    monkeypatch: pytest.MonkeyPatch, overrides: dict, kernel_writes: bool, expected: bool
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict,
+    kernel_writes: bool,
+    expected: bool,
 ) -> None:
     asked: list[dict] = []
 
