@@ -3817,8 +3817,6 @@ class MuseIrisState:
         pre_eps: float,
         pre_weight_offset: float,
         *,
-        step: torch.Tensor | None = None,
-        entry: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None,
         write_fp8: bool,
     ) -> tuple[
         torch.Tensor,
@@ -3837,12 +3835,6 @@ class MuseIrisState:
         ``gemv_all_gather_boundary_writes_fp8(rows)``),
         also writes per-row FP8 E4M3 codes and FP32 scale in the same launch,
         matching ``post_norm_residual_pre_norm_bf16_fp8`` bit for bit.
-
-        For the boundary before the first monokernel, pass an entry tuple
-        of FP32 owned residual output, int32 request end lengths, int32 row
-        lengths output and chain length. For the boundary after the last
-        monokernel, pass its step counter instead. Program zero advances it
-        once and the pre-norm uses the final affine RMSNorm reduction order.
         """
         projection = self._moetail_projection(
             x.shape[0], weight, stream, post_weight, alpha, beta, pre_weight
@@ -3863,33 +3855,6 @@ class MuseIrisState:
             pre_eps = pre_weight_offset = 0.0
         rank = self.all_reduce.rank_in_group
         local_width = _MUSE_BOUNDARY_WIDTH // self.world_size
-        owned = ends = lengths = chain = None
-        if entry is not None:
-            owned, ends, lengths, chain = entry
-            if not (
-                step is None
-                and pre_weight is not None
-                and owned.shape == (rows, local_width)
-                and owned.dtype == torch.float32
-                and chain > 0
-                and rows % chain == 0
-                and ends.shape == (rows // chain,)
-                and lengths.shape == (rows,)
-                and ends.dtype == lengths.dtype == torch.int32
-                and all(
-                    t.is_contiguous() and t.device == x.device
-                    for t in (owned, ends, lengths)
-                )
-            ):
-                raise ValueError("Invalid monokernel entry buffers or chain length")
-        if step is not None and not (
-            pre_weight is not None
-            and step.shape == (2,)
-            and step.dtype == torch.int32
-            and step.device == x.device
-            and step.is_contiguous()
-        ):
-            raise ValueError("The last boundary needs a gain and an int32 step pair")
         reduction = self.reduction
         out_stream = torch.empty_like(stream)
         pre_bf16 = (
@@ -3899,8 +3864,6 @@ class MuseIrisState:
         )
         local_weight = weight[rank * local_width : (rank + 1) * local_width]
         if projection is _MoetailProjection.PARTIALS:
-            if entry is not None or step is not None:
-                raise ValueError("The partials launch has no monokernel boundary")
             pre_fp8_pair: tuple[torch.Tensor, torch.Tensor] | None = None
             if write_fp8:
                 pre_fp8_pair = (
@@ -3982,11 +3945,6 @@ class MuseIrisState:
                 # the warmup does, so the compiled form does not depend on `x`.
                 pre_bf16 if pre_bf16 is not None else columns,
                 rows,
-                step_ptr=step,
-                owned_ptr=owned,
-                lens_ptr=ends,
-                row_lens_ptr=lengths,
-                chain=chain,
                 RANK=rank,
                 WORLD_SIZE=self.world_size,
                 LOCAL_WIDTH=local_width,
@@ -4021,11 +3979,6 @@ class MuseIrisState:
             out_stream,
             pre_bf16 if pre_bf16 is not None else x,
             rows,
-            step_ptr=step,
-            owned_ptr=owned,
-            lens_ptr=ends,
-            row_lens_ptr=lengths,
-            chain=chain,
             RANK=rank,
             WORLD_SIZE=self.world_size,
             K=_MUSE_ROUTE_WIDTH,

@@ -24,7 +24,6 @@ import json
 import math
 import os
 import sys
-import weakref
 from dataclasses import dataclass, replace
 from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
@@ -710,95 +709,6 @@ class _StepState(MonokernelState):
 
     def tap_rows(self, rows: int) -> torch.Tensor:
         return self.taps[:rows]
-
-
-def test_final_capture_keeps_the_residual_when_the_boundary_returns_the_head_input():
-    model, sink, ctx = _tapping_model([2])
-    state = _StepState(stores_taps=False, taps=None)
-    model.monokernel_state = state
-    hidden = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    head = torch.full_like(hidden, 7.0, dtype=torch.bfloat16)
-
-    def finish(layer, inputs, result):
-        state.launched = True
-        state.step[:1].add_(1)
-        state.lm_head_input = head
-
-    with model.layers[-1].register_forward_hook(finish):
-        out, _ = model.forward(torch.tensor([0, 1]), torch.tensor([0, 1]), ctx, hidden)
-    assert torch.equal(out, head) and state.step.tolist() == [1, 0]
-    torch.testing.assert_close(sink.captures[0][1], hidden + 6.0, rtol=0, atol=0)
-    # An ordinary next forward must normalize the new stream again.
-    out, _ = model.forward(
-        torch.tensor([0, 1]), torch.tensor([0, 1]), ctx, hidden + 2.0
-    )
-    assert torch.equal(out, -(hidden + 8.0).bfloat16()) and state.step.tolist() == [
-        1,
-        0,
-    ]
-
-
-@pytest.mark.parametrize("requests", [1, 2])
-def test_monokernel_entry_reads_the_bound_group_at_decode(requests: int) -> None:
-    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
-    from tokenspeed.runtime.layers.attention.backends.paged.mha import (
-        MHAAttnBackend,
-        MHADecodeMetadata,
-    )
-    from tokenspeed.runtime.layers.attention.backends.paged.router import (
-        CacheGroupRouter,
-    )
-
-    # Skip model weights and the distributed Iris heap. Communication setup
-    # connects the layers before the executor creates the KV pool.
-    model = _stub(module.MuseSparkModel)
-    first = _stub(MuseSparkDecoderLayer)
-    second = _stub(MuseSparkDecoderLayer)
-    second.self_attn = _stub(MuseSparkAttention)
-    attn = module.PagedAttention(16, 64, 0.125, 2, 1, rotary_emb=None, qk_norm=None)
-    second.self_attn.attn = attn
-    model.layers = torch.nn.ModuleList([first, second])
-    state = module.MuseSparkMonokernelState.__new__(module.MuseSparkMonokernelState)
-    state.fused = {1: None}
-    model.monokernel_state = state
-    model.bind_monokernel_boundaries()
-
-    rows = 8 * requests
-    stream = torch.empty((rows, 8192))
-    state.start_step()
-    assert first._prepare_launch_entry(stream, _forward_context("EXTEND", rows)) is None
-    assert state.owned is None and not state.seq_lens
-
-    attn.bind_cache_group("full")
-    leaf = MHAAttnBackend.__new__(MHAAttnBackend)
-    router = CacheGroupRouter(
-        lambda group, size: leaf,
-        is_draft=False,
-        spec_num_tokens=8,
-        device="cpu",
-        consumed_group_ids=None,
-    )
-    router.leaves["full"] = leaf
-    ctx = _forward_context("DECODE", requests)
-    ctx.attn_backend = router
-    ctx.input_num_tokens = rows
-    ctx.output_layout = ForwardOutputLayout(0, 0, requests, 8)
-    for offset in (0, 32):
-        state.start_step()
-        ends = torch.tensor([100, 239], dtype=torch.int32) + offset
-        leaf.forward_decode_metadata = MHADecodeMetadata(
-            page_table=torch.empty((requests, 1), dtype=torch.int32), seq_lens=ends
-        )
-        owned, current, lengths, chain = first._prepare_launch_entry(stream, ctx)
-        assert chain == 8 and torch.equal(current, ends[:requests])
-        assert state.owned is owned and owned.shape == (rows, 1024)
-        assert state.row_lengths("full", ends, requests, chain) is lengths
-        assert lengths.shape == (rows,)
-        # After the step nothing keeps its buffers.
-        buffers = [weakref.ref(owned), weakref.ref(lengths)]
-        del owned, current, lengths
-        state.finish_step()
-        assert [buffer() for buffer in buffers] == [None, None]
 
 
 def test_a_monokernel_step_brackets_the_layers_and_keeps_the_regular_capture() -> None:

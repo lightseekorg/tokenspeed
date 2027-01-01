@@ -359,14 +359,6 @@ _MOETAIL = dict(
     PRE_WEIGHT_OFFSET=1.0,
     HAS_PRE=True,
 )
-# The TP8 launches also take the monokernel handoffs, absent here.
-_MOETAIL_NO_HANDOFF = dict(
-    step_ptr=None,
-    owned_ptr=None,
-    lens_ptr=None,
-    row_lens_ptr=None,
-    chain=None,
-)
 _MOETAIL_POINTERS = {
     "region": "*bf16",
     "epochs": "*i32",
@@ -390,7 +382,6 @@ def _moetail_fused():
     types = dict(_MOETAIL_POINTERS, x_ptr="*bf16", weight_ptr="*bf16")
     constexprs = dict(
         _MOETAIL,
-        **_MOETAIL_NO_HANDOFF,
         K=4096,
         LOCAL_WIDTH=1024,
         BLOCK_M=8,
@@ -413,7 +404,6 @@ def _moetail_columns():
     types = dict(_MOETAIL_POINTERS, y_ptr="*bf16")
     constexprs = dict(
         _MOETAIL,
-        **_MOETAIL_NO_HANDOFF,
         LOCAL_WIDTH=_MUSE_BOUNDARY_WIDTH // 8,
         BLOCK_M=16,
         OUTPUTS=_MUSE_MOETAIL_COLUMN_OUTPUTS,

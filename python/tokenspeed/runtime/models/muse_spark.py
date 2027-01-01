@@ -159,7 +159,6 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (
     MuseSparkMonokernelState,
     enable_decode_monokernels,
     prepare_monokernel_state,
-    takes_monokernels,
 )
 from tokenspeed.runtime.models.muse_spark_vision import MuseSparkVisionTower
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
@@ -3269,12 +3268,6 @@ class MuseSparkDecoderLayer(nn.Module):
             config.hidden_size, self.residual_gate_temperature
         )
         self.iris_state: MuseIrisState | None = None
-        # Adjacent regular layers can also prepare the launch inputs or
-        # finish the step. Neither binding owns the state or loads weights.
-        self.launch_entry: tuple[MuseSparkMonokernelState, PagedAttention] | None = None
-        self.launch_exit: tuple[MuseSparkMonokernelState, MuseSparkRMSNorm] | None = (
-            None
-        )
 
     def decode_front(
         self,
@@ -3335,21 +3328,6 @@ class MuseSparkDecoderLayer(nn.Module):
             pre_norm,
             iris,
         )
-
-    def _prepare_launch_entry(
-        self, stream: torch.Tensor, ctx: ForwardContext
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
-        """Share the boundary outputs with the next launch on this stream."""
-        if self.launch_entry is None or not takes_monokernels(stream.shape[0], ctx):
-            return None
-        state, attn = self.launch_entry
-        group = attn.group_id
-        ends = ctx.attn_backend.leaves[group].forward_decode_metadata.seq_lens
-        entry = state.entry_buffers(stream, ends, ctx.bs)
-        if entry is not None:
-            state.owned = entry[0]
-            state.seq_lens[group] = entry[2]
-        return entry
 
     def refresh_residual_gates(self) -> None:
         """Re-derive ``(alpha, beta)`` in place so captured graphs read reloaded gates."""
@@ -3626,21 +3604,6 @@ class MuseSparkDecoderLayer(nn.Module):
                 front=routes,
             )
         if project_in_boundary:
-            entry = self._prepare_launch_entry(hidden_states, ctx)
-            step = None
-            if self.launch_exit is not None:
-                state, norm = self.launch_exit
-                if (
-                    state.launched
-                    and resolve_kernel_override("layernorm", "affine_rmsnorm", None)
-                    is None
-                ):
-                    step = state.step
-                    next_weight, next_eps, next_weight_offset = (
-                        norm.weight,
-                        norm.eps,
-                        norm.weight_offset,
-                    )
             write_fp8 = (
                 next_weight is not None
                 and self.iris_state.gemv_all_gather_boundary_writes_fp8(
@@ -3667,12 +3630,8 @@ class MuseSparkDecoderLayer(nn.Module):
                     next_eps,
                     next_weight_offset,
                     write_fp8=write_fp8,
-                    step=step,
-                    entry=entry,
                 )
             )
-            if step is not None:
-                state.lm_head_input = next_attention_input
             return hidden_states, next_attention_input, next_attention_input_fp8
         boundary_args = (
             hidden_states,
@@ -3840,23 +3799,6 @@ class MuseSparkModel(BaseTransformerModel):
         # set by prepare_monokernel_state once the Iris collectives exist.
         # None with the regular layers.
         self.monokernel_state: MuseSparkMonokernelState | None = None
-
-    def bind_monokernel_boundaries(self) -> None:
-        """Connect regular decoders adjacent to the prepared launches."""
-        state = self.monokernel_state
-        assert state is not None
-        layers = self.layers
-        if 0 not in state.fused and 1 in state.fused:
-            # The cache group is bound later, with the KV pool.
-            layers[0].launch_entry = (state, layers[1].self_attn.attn)
-        if (
-            len(layers) - 1 not in state.fused
-            and self.embed_tokens.weight.dtype == torch.bfloat16
-            and isinstance(self.norm, MuseSparkRMSNorm)
-            and self.norm.weight is not None
-            and self.norm.weight.dtype == torch.bfloat16
-        ):
-            layers[-1].launch_exit = (state, self.norm)
 
     def resolve_norm(self, config: MuseSparkConfig) -> nn.Module:
         return MuseSparkRMSNorm(
@@ -4049,7 +3991,8 @@ class MuseSparkModel(BaseTransformerModel):
                 next_input_layernorm=next_input_layernorm,
                 owned_global_rows=owned_global_rows,
             )
-        head_input = state.finish_step() if state is not None else None
+        if state is not None:
+            state.finish_step()
         if launch_taps:
             aux_hidden_states = [state.tap_rows(rows)]
         if taps_live:
@@ -4062,12 +4005,7 @@ class MuseSparkModel(BaseTransformerModel):
                     aux_hidden_states,
                     ctx,
                 )
-            # The optional final capture above still observes the FP32 stream.
-            hidden_states = (
-                self.norm(hidden_states, self.embed_tokens.weight.dtype)
-                if head_input is None
-                else head_input
-            )
+            hidden_states = self.norm(hidden_states, self.embed_tokens.weight.dtype)
         if owned_global_rows is not None:
             iris = self.iris_state
             hidden_states = (
@@ -4823,7 +4761,6 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 process_group_manager.get_process_group("gloo", group),
                 group.index(dist.get_rank()),
             )
-            self.model.bind_monokernel_boundaries()
         return True
 
     def __init__(

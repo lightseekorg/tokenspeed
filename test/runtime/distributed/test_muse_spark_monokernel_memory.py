@@ -23,8 +23,7 @@ and resume of the weights (``docs/design/event-loop.md``).
 Four layers on eight gfx950 ranks: the front launch of a full first layer, the
 launches of a sliding and a full layer, and the front launch of a sliding last
 layer. A step runs them eagerly on random weights, with the hand-overs of
-serving: the boundary's entry buffers, the owned residual columns, the
-projection and a draft's tap. A ``weights`` release right after a step of each
+serving: the owned residual columns, the projection and a draft's tap. A ``weights`` release right after a step of each
 shape leaves only the communication preparation's memory in ordinary Torch
 allocator segments; after resume, every step gives its first outputs bit for
 bit."""
@@ -306,13 +305,6 @@ def _check_release(rank: int, device: torch.device) -> None:
         state.start_step()
         assert state.claim_taps(rows, ctx)
         stream, x = front(layers[0], hidden[:rows], normed[:rows]), normed[:rows]
-        # The boundary after layer 0's experts hands layer 1 its residual
-        # columns and each row's length.
-        owned, ends, lengths, _ = state.entry_buffers(stream, inputs.seq_lens, requests)
-        owned.copy_(stream.tensor_split(WORLD, dim=1)[rank])
-        offsets = torch.arange(1 - chain, 1, dtype=torch.int32, device=device)
-        lengths.copy_((ends[:, None] + offsets).flatten())
-        state.owned, state.seq_lens[GROUP] = owned, lengths
         for layer in layers[1:3]:
             stream, x, _ = layer(
                 positions=inputs.slots,

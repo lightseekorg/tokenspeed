@@ -447,18 +447,3 @@ scales, supply `fp8_out=MXFP8Rows.empty_swizzled(rows, 5120, device)`.
 The routed kernel then quantizes in registers and clears padding up to
 128 rows. Omitting the destination skips quantization and scale writes.
 Inputs and outputs belong to one forward or its captured graph.
-
-## Muse Spark post-expert gather
-
-The Iris gather can also write the input buffers of a following decode
-monokernel. For each row it stores the rank's contiguous residual slice
-and computes the row length from the request's end length and the chain
-position. These side outputs leave the full residual and next input intact.
-
-With a step counter from the preceding monokernels, the final gather
-computes the head input and advances only the first counter word. The
-ordinary affine RMSNorm assigns eight consecutive columns to each lane
-of four waves, then repeats at offsets of 2048 columns. The gather uses
-sixteen waves. Four copies of the four-wave layout reproduce the affine
-sum of squares before the BF16 rounding. Using the intermediate layer's
-sixteen-wave sum here can change the last bit of the head input.

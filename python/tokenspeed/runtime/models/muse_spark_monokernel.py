@@ -628,13 +628,12 @@ class MuseSparkMonokernelState(MonokernelState):
         self.owned = None
         self.seq_lens = {}
 
-    def finish_step(self) -> torch.Tensor | None:
-        lm_head_input = super().finish_step()
+    def finish_step(self) -> None:
+        super().finish_step()
         # The next step makes its own. Kept until then, they would hold GPU
         # memory while the weights are released between steps.
         self.owned = None
         self.seq_lens = {}
-        return lm_head_input
 
     def stores_taps(self, rows: int, ctx: ForwardContext) -> bool:
         """Whether a step of ``rows`` rows would store every tap in its
@@ -658,31 +657,6 @@ class MuseSparkMonokernelState(MonokernelState):
         """The taps the launches stored: BF16 ``[rows, taps * 8192]``, the
         concatenated captures."""
         return self.taps[:rows].view(rows, -1)
-
-    @staticmethod
-    def entry_buffers(
-        stream: torch.Tensor, ends: torch.Tensor, requests: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
-        """Outputs for the preceding Iris boundary, with the request end lengths.
-
-        A launch normally gathers its own residual slice and expands the
-        chain lengths. If the metadata layout differs, keep that fallback.
-        """
-        rows = stream.shape[0]
-        if (
-            ends.ndim != 1
-            or ends.numel() < requests
-            or ends.dtype != torch.int32
-            or ends.device != stream.device
-            or not ends.is_contiguous()
-        ):
-            return None
-        return (
-            stream.new_empty((rows, OWNED)),
-            ends[:requests],
-            ends.new_empty(rows),
-            rows // requests,
-        )
 
     def row_lengths(
         self, group_id: str, seq_lens: torch.Tensor, requests: int, chain: int
