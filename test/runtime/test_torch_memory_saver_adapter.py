@@ -1982,10 +1982,18 @@ def _check_dsv41_fused_joint_q_and_compressor_on_cuda():
             _load_indexer_q_projection(attn, seed=4812, scale_exp=123)
             attn.prepare_fused_decode()
             attn.prepare_joint_compressor()
+        assert attn.wq_b.weight.data_ptr() == attn.fused_q_weight.data_ptr()
+        assert attn.wo_a.weight.data_ptr() == attn.fused_wo_a_weight.data_ptr()
+        index_rows = attn.fused_joint_q_weight[attn.wq_b.weight.shape[0] :]
+        assert attn.indexer.wq_b.weight.data_ptr() == index_rows.data_ptr()
         buffers = (
+            attn.wq_b.weight,
+            attn.wo_a.weight,
+            attn.indexer.wq_b.weight,
             attn.fused_joint_q_weight,
             attn.fused_joint_q_scales,
             attn.fused_q_weight,
+            attn.fused_wo_a_weight,
             attn.joint_compressor_weight,
         )
         assert all(b is not None for b in buffers)

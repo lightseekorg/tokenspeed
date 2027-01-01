@@ -668,6 +668,13 @@ class AttnResRowJunction:
             dtype=torch.int64,
             device=device,
         )
+        # Lent to the DSA prefill's inverse row exchange between gathers (prefill_head_exchange).
+        self.gathered_handle = gathered_handle
+        self.gathered_peers = torch.tensor(
+            [int(p) for p in gathered_handle.buffer_ptrs],
+            dtype=torch.int64,
+            device=device,
+        )
         self.ready_peers = self.flag_peers + ready_offset * flags.element_size()
         torch.cuda.synchronize(device)
         dist.barrier(group=group)
@@ -883,7 +890,7 @@ class AttnResRowJunction:
 
         Returns:
             BF16 ``[rows, H]``, a view of ``gathered`` that the next gather
-            overwrites.
+            overwrites, as does a DSA prefill's inverse row exchange it is lent to.
         """
         _load_attn_res_module().attn_res_rows_gather(
             owned.contiguous(),

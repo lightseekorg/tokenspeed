@@ -38,6 +38,7 @@ from tokenspeed.runtime.layers.logits_processor import (
     should_apply_lm_head_quant_method,
 )
 from tokenspeed.runtime.models.target_capture import TargetCaptureConfigurator
+from tokenspeed.runtime.moe.expert_location_updater import build_expert_location_updater
 from tokenspeed.runtime.sampling.registry import create_sampling_backend
 from tokenspeed.runtime.utils.nvtx import set_nvtx_enabled
 from tokenspeed.runtime.utils.server_args import AUX_CAPTURE_SPEC_ALGORITHMS, ServerArgs
@@ -304,6 +305,26 @@ def create_model_runner(
             draft_model_runner.drafter_impl = configure_draft_target(
                 server_args, model_runner, draft_model_runner
             )
+
+    if server_args.enable_eplb:
+        # The global placement is back to the target. Each model keeps its own
+        # placement, but their serial updates can share the target's staging.
+        shared_workspace = None
+        for runner in (model_runner, draft_model_runner):
+            if runner is None or runner.expert_placement is None:
+                continue
+            if runner.is_draft_worker and server_args.eplb_balance_draft is False:
+                continue
+            with runner.memory_saver_adapter.named_region("runtime_states"):
+                updater = build_expert_location_updater(
+                    runner.model,
+                    runner.model_config,
+                    server_args,
+                    placement=runner.expert_placement,
+                    shared_workspace=shared_workspace,
+                )
+            runner.expert_location_updater = updater
+            shared_workspace = updater.workspace
 
     return model_runner, draft_model_runner
 
