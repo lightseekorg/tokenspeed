@@ -2503,6 +2503,45 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillChunkYieldSuite>,
         SchedulerTestAccess::BackdateSubmission(*scheduler_, "old_holder", 60);
         CHECK(Round() == (PrefillRows{{"resident", 32, 60, 60}, {"old_holder", 0, 4, 40}}));
     }
+
+    // Resident holder where the feasible-yield cap binds: with a replayable
+    // sliding-window group (window = 12, MinPrefillChunkTokens = 24), a
+    // page-aligned resident in a 32-token round can yield at most 8 tokens
+    // even with prefill_chunk_yield_tokens = 16, completing 8 of 16 waiting
+    // one-token prompts beside a 24-token resident chunk instead of running a
+    // full 32-token chunk with none carried.
+    {
+        batch_ = 32;
+        Restart(16);
+        config_.enable_short_prefill_first = true;
+        config_.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "swa_replayable",
+            .block_granularity = kPage,
+            .total_pages = config_.device_allocator.total_pages,
+            .attn_kind = AttnKind::kSlidingWindow,
+            .sliding_window_tokens = 12,
+            .replayable = true,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        scheduler_ = std::make_unique<Scheduler>(config_);
+        SubmitPrompt("resident", MakeTokens(100, 1000));
+        CHECK(Round() == (PrefillRows{{"resident", 0, 32, 100}}));
+        for (int i = 0; i < 16; ++i) {
+            SubmitPrompt("s" + std::to_string(i), MakeTokens(1, 10000 + 100 * i));
+        }
+        PrefillRows expected_round2;
+        for (int i = 0; i < 8; ++i) {
+            expected_round2.push_back({"s" + std::to_string(i), 0, 1, 1});
+        }
+        expected_round2.push_back({"resident", 32, 56, 100});
+        CHECK(Round() == expected_round2);
+        PrefillRows expected_round3;
+        for (int i = 8; i < 16; ++i) {
+            expected_round3.push_back({"s" + std::to_string(i), 0, 1, 1});
+        }
+        expected_round3.push_back({"resident", 56, 80, 100});
+        CHECK(Round() == expected_round3);
+    }
 }
 
 // When an earlier admission in the same round evicts cached pages, rebuilding
