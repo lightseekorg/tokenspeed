@@ -21,6 +21,7 @@
 //! Per-rank embedding cache. Rust owns residency; the forward
 //! thread applies each plan in FIFO order on a single cache copy stream.
 
+use super::CacheDecision;
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroU64,
@@ -123,8 +124,15 @@ impl EmbeddingCache {
         }
     }
 
-    pub(super) fn contains(&self, key: u64) -> bool {
-        self.device.entries.contains_key(&key) || self.host.entries.contains_key(&key)
+    pub(super) fn probe(&self, key: u64) -> CacheDecision {
+        // A write-through mirror can be present in both tiers.
+        if self.device.entries.contains_key(&key) {
+            CacheDecision::Device
+        } else if self.host.entries.contains_key(&key) {
+            CacheDecision::Host
+        } else {
+            CacheDecision::Miss
+        }
     }
 
     /// All hits refer to one snapshot. Repeated keys load once, and an
@@ -274,7 +282,7 @@ mod tests {
         assert!(cache.fill(4, 4, 101).is_none());
         let plan = cache.fill(5, 5, 36).unwrap().plan;
         assert_eq!(plan.evictions, [(2, vec![])]);
-        assert!(!cache.contains(2));
+        assert!(!cache.probe(2).hit());
         cache.fill(6, 1, 28).unwrap();
         assert!(cache.fill(7, 7, 36).unwrap().plan.evictions.is_empty());
     }
@@ -304,8 +312,8 @@ mod tests {
         cache.fill(3, 3, PAGE_BYTES + 1).unwrap();
         let next = cache.fill(4, 4, PAGE_BYTES + 1).unwrap().plan;
         assert_eq!(next.discard, [1]);
-        assert!(!cache.contains(1));
-        assert!(cache.contains(2));
+        assert!(!cache.probe(1).hit());
+        assert!(cache.probe(2).hit());
         assert_eq!(next.evictions[0].1.len(), 2);
         let replace = cache.fill(5, 3, PAGE_BYTES).unwrap().plan;
         assert_eq!(replace.discard, [3]);
@@ -343,7 +351,7 @@ mod tests {
         let write = cache.fill(2, 2, 128).unwrap();
         let mut plan = CachePlan::default();
         assert!(cache.reserve(256, &mut plan).is_none());
-        assert!(cache.contains(1));
+        assert!(cache.probe(1).hit());
         drop(write);
         let read = cache.lookup(vec![(3, 1)]);
         assert_ne!(read.plan.loads[0].1, read.plan.evictions[0].1);
@@ -359,7 +367,7 @@ mod tests {
         cache.fill(2, 2, PAGE_BYTES + 1).unwrap();
         let plan = cache.fill(3, 3, 64).unwrap().plan;
         assert_eq!(plan.evictions, [(2, vec![])]);
-        assert!(cache.contains(1));
-        assert!(!cache.contains(2));
+        assert!(cache.probe(1).hit());
+        assert!(!cache.probe(2).hit());
     }
 }

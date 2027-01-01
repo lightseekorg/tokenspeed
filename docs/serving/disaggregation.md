@@ -371,6 +371,14 @@ disables L3 until restart. All ranks then skip shared lookups and serve
 local misses through the vision tower. Local caching continues on the
 remaining pages.
 
+To verify reuse, start two compatible encode workers with `--enable-metrics`.
+Send an image to the first worker and wait for its asynchronous PUT to
+complete. Send the same image to the second worker with cold local caches.
+Check that `tokenspeed:encoder_l3_hits_total` increases on the second
+worker and that the answer matches the first with greedy decoding.
+If the tower runs again, check the [encoder cache metrics](../design/encoder-metrics.md#embedding-cache)
+for the fallback reason and the store's health on each rank.
+
 ### Optional: Send RVQ embeddings over HTTP
 
 RVQ-based VLMs can enable `TOKENSPEED_EPD_RVQ_TRANSPORT=http` on the native Encoder

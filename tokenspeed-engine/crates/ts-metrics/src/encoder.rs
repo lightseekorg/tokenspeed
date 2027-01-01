@@ -54,7 +54,10 @@ pub struct EncoderMetrics {
     images: Metric,
     cache_lookups: Metric,
     cache_hits: Metric,
+    l2_hits: Metric,
     l3_hits: Metric,
+    l3_fallbacks: Metric,
+    l3_lookup_time: Metric,
 }
 impl EncoderMetrics {
     /// Create logical encode metrics using the standard engine labels.
@@ -152,6 +155,21 @@ impl EncoderMetrics {
                 "tokenspeed:encoder_cache_lookups",
                 "Whole-item embedding cache lookups.",
             ),
+            l2_hits: counter(
+                "tokenspeed:encoder_l2_hits",
+                "Local hits requiring a Host copy on at least one encode rank.",
+            ),
+            l3_fallbacks: Metric::counter(
+                exporter,
+                "tokenspeed:encoder_l3_fallbacks",
+                "Cacheable items dispatched to the tower after an L3 miss or bypass.",
+                &["model_name", "app_key", "dp_rank", "reason"],
+            ),
+            l3_lookup_time: histogram(
+                "tokenspeed:encoder_l3_lookup_seconds",
+                "Time from starting a shared lookup to its first TP decision, before send-slot wait.",
+                &[0.0001, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.5, 1.0],
+            ),
             l3_hits: counter(
                 "tokenspeed:encoder_l3_hits",
                 "Items dispatched after every encode rank restored the embedding from L3.",
@@ -187,6 +205,19 @@ impl EncoderMetrics {
     /// Record one duplicate room call, separately from item success or failure.
     pub fn duplicate(&self) {
         self.duplicates.inc(&self.labels(), 1.0);
+    }
+    /// Record one local dispatch that needs L2 on any rank.
+    pub fn l2_hit(&self) {
+        self.l2_hits.inc(&self.labels(), 1.0);
+    }
+    /// Record one logical lookup, including any wait for peer reads.
+    pub fn l3_lookup(&self, seconds: f64) {
+        self.l3_lookup_time.observe(&self.labels(), seconds);
+    }
+    /// Record the agreed reason a dispatched item fell back to the tower.
+    pub fn l3_fallback(&self, reason: &'static str) {
+        let [model, app, dp] = self.labels();
+        self.l3_fallbacks.inc(&[model, app, dp, reason], 1.0);
     }
     /// Record a dispatch that used shared embedding storage.
     pub fn l3_hit(&self) {

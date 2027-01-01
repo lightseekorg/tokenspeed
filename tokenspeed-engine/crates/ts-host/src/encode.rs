@@ -50,7 +50,10 @@ use ts_control::{
     event_loop::DataPlaneError,
     transport::EncodeIntake,
 };
-use ts_metrics::{EncoderMetrics, EncoderTransferMetrics, EngineLabels, Exporter, MetricsConfig};
+use ts_metrics::{
+    EncoderMetrics, EncoderTransferMetrics, EngineLabels, Exporter, L3Labels, L3Metrics,
+    MetricsConfig,
+};
 use ts_pd::{
     bootstrap::{BootstrapServer, Registry},
     epd::sender::{Sender, SenderConfig},
@@ -384,14 +387,27 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
             .store
             .start()
             .map_err(|error| HostError::DataPlane(format!("starting encoder L3: {error}")))?;
-        Some(EmbeddingStorage::new(
+        let mut storage = EmbeddingStorage::new(
             executor,
             storage.policy,
             group.index() == 0,
             page_bytes,
             capacity,
             Box::new(storage.arena),
-        ))
+        );
+        if let Some(exporter) = &exporter {
+            storage = storage.with_metrics(L3Metrics::new(
+                exporter,
+                &L3Labels {
+                    model_name: settings.labels.model_name.clone(),
+                    app_key: settings.labels.app_key.clone(),
+                    dp_rank: settings.labels.dp_rank,
+                    tp_rank: settings.tp_rank as i64,
+                    engine_role: "encode".into(),
+                },
+            ));
+        }
+        Some(storage)
     } else {
         None
     };
@@ -443,8 +459,7 @@ pub fn serve(bootstrap: Py<PyAny>, stop: &AtomicBool) -> Result<(), HostError> {
         encode = encode.with_storage(storage);
     }
     let served = encode.run(stop);
-    // Stops the forward thread and the sender's threads.
-    drop(encode);
+    encode.shutdown();
     shutdown.wait();
     Ok(served?)
 }

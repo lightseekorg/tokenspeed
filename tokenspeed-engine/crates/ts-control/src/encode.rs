@@ -46,7 +46,7 @@ mod inputs;
 mod storage;
 
 pub use storage::{EmbeddingStorage, StorageConfig, StorageTransfer};
-use storage::{Object, Vote};
+use storage::{Fallback, Object, Vote};
 
 pub use cache::CachePlan;
 use cache::EmbeddingCache;
@@ -241,6 +241,23 @@ struct Admitted {
     started: Option<Instant>,
 }
 
+// The local vote takes the minimum: a miss on any rank wins, then a Host
+// hit on any rank. Only storage resolution can produce the last two outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CacheDecision {
+    Miss,
+    Host,
+    Device,
+    Shared,
+    Fallback(Fallback),
+}
+
+impl CacheDecision {
+    fn hit(self) -> bool {
+        matches!(self, Self::Device | Self::Host | Self::Shared)
+    }
+}
+
 /// The round as every rank agrees on it.
 #[derive(Debug)]
 struct Round {
@@ -252,7 +269,7 @@ struct Round {
     /// Some rank has work in flight.
     busy: bool,
     /// Ready admissions and whether every rank has their embedding this round.
-    ready: HashMap<u64, bool>,
+    ready: HashMap<u64, CacheDecision>,
     /// The queued admissions some rank can no longer write: its room timed
     /// out waiting for the prefill ranks, they cancelled it, or it already
     /// concluded and was reclaimed. Every rank drops them, so the queues stay
@@ -374,6 +391,16 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         }
     }
 
+    /// Stop the forward and sender threads before closing the registered
+    /// storage arena and exporting final executor counters.
+    pub fn shutdown(mut self) {
+        let storage = self.storage.take();
+        drop(self);
+        if let Some(storage) = storage {
+            storage.shutdown();
+        }
+    }
+
     fn step(&mut self, stop: bool, received: Vec<Vec<Bytes>>) -> Result<bool, EncodeError> {
         if let Some(storage) = &mut self.storage {
             let copies = if storage.has_copies() {
@@ -398,6 +425,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 &mut round.ready,
                 &self.queued,
                 &self.requests,
+                self.metrics.as_deref(),
             )?,
             None => Default::default(),
         };
@@ -458,6 +486,9 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     }
 
     fn record_snapshot(&mut self) {
+        if let Some(storage) = &mut self.storage {
+            storage.record_io();
+        }
         let Some(metrics) = &self.metrics else {
             return;
         };
@@ -564,9 +595,14 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
         for (&admission, &hit) in &ready {
             part.count(usize::try_from(admission).map_err(|_| EncodeError::Exchange)?);
             part.flag(self.requests[&admission].cached);
-            part.flag(hit);
+            part.u8(match hit {
+                CacheDecision::Miss => 0,
+                CacheDecision::Host => 1,
+                CacheDecision::Device => 2,
+                _ => unreachable!("only local hits are exchanged"),
+            });
             if self.storage.is_some() {
-                part.count(votes[&admission] as usize);
+                part.u8(votes[&admission].code());
             }
         }
         part.count(dropped.len());
@@ -664,14 +700,18 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                     )
                     .into());
                 }
-                theirs.insert(admission, reader.flag().ok_or(EncodeError::Exchange)?);
+                let local = match reader.u8() {
+                    Some(0) => CacheDecision::Miss,
+                    Some(1) => CacheDecision::Host,
+                    Some(2) => CacheDecision::Device,
+                    _ => return Err(EncodeError::Exchange),
+                };
+                theirs.insert(admission, local);
                 if self.storage.is_some() {
-                    let peer = match reader.count() {
-                        Some(0) => Vote::Success,
-                        Some(1) => Vote::Pending,
-                        Some(2) => Vote::Failed,
-                        _ => return Err(EncodeError::Exchange),
-                    };
+                    let peer = reader
+                        .u8()
+                        .and_then(Vote::decode)
+                        .ok_or(EncodeError::Exchange)?;
                     if let Some(vote) = round.votes.get_mut(&admission) {
                         *vote = (*vote).max(peer);
                     }
@@ -681,7 +721,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 let Some(&peer_hit) = theirs.get(admission) else {
                     return false;
                 };
-                *hit &= peer_hit;
+                *hit = (*hit).min(peer_hit);
                 true
             });
             let count = reader.count().ok_or(EncodeError::Exchange)?;
@@ -982,7 +1022,7 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     /// owns it, and a duplicate of a room the prefill ranks have not asked
     /// for yet stays out of the ready set, so the exchange payload tracks
     /// the pools rather than the retry queue.
-    fn hand_over_states(&self) -> (HashMap<u64, bool>, HashSet<u64>) {
+    fn hand_over_states(&self) -> (HashMap<u64, CacheDecision>, HashSet<u64>) {
         let mut ready = HashMap::new();
         let mut dropped = HashSet::new();
         for admission in self.queued.iter().copied() {
@@ -996,9 +1036,14 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                     dropped.insert(admission);
                 }
                 Readiness::Ready => {
-                    let hit =
-                        request.cached || request.key.is_some_and(|key| self.cache.contains(key));
-                    ready.insert(admission, hit);
+                    let decision = if request.cached {
+                        CacheDecision::Device
+                    } else {
+                        request
+                            .key
+                            .map_or(CacheDecision::Miss, |key| self.cache.probe(key))
+                    };
+                    ready.insert(admission, decision);
                 }
                 Readiness::Waiting => {}
             }
@@ -1051,7 +1096,11 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
     /// Only the admissions ready on every rank are batched: handing over an
     /// item the prefill ranks have no receive slot for would park it on its
     /// send slot while the receive slot it needs waits for that slot.
-    fn batch(&mut self, free: usize, ready: &HashMap<u64, bool>) -> Result<bool, EncodeError> {
+    fn batch(
+        &mut self,
+        free: usize,
+        ready: &HashMap<u64, CacheDecision>,
+    ) -> Result<bool, EncodeError> {
         if free == 0 || ready.is_empty() {
             return Ok(false);
         }
@@ -1067,11 +1116,12 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             let Some(admission) = self.queued.pop_front() else {
                 break;
             };
-            let Some(&hit) = ready.get(&admission) else {
+            let Some(&decision) = ready.get(&admission) else {
                 kept.push_back(admission);
                 continue;
             };
             let item = self.requests.get_mut(&admission).expect("queued admission");
+            let hit = decision.hit();
             if !hit {
                 // A first miss always runs. Following misses must fit both budgets.
                 if items > 0
@@ -1097,9 +1147,6 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
                 .as_mut()
                 .map_or(Ok(None), |storage| storage.detach(admission))?
             {
-                if let Some(metrics) = &self.metrics {
-                    metrics.l3_hit();
-                }
                 let key = item.key.expect("L3 hit");
                 if restored.insert(key, item.rows).is_none() {
                     self.cache.restore(key, entry);
@@ -1113,6 +1160,12 @@ impl<D: EncodeDataPlane, S: EmbeddingSender> EncodeLoop<D, S> {
             if let Some(metrics) = &self.metrics {
                 batch_rows = batch_rows.saturating_add(item.rows);
                 metrics.cache_lookup(hit);
+                match decision {
+                    CacheDecision::Host => metrics.l2_hit(),
+                    CacheDecision::Shared => metrics.l3_hit(),
+                    CacheDecision::Fallback(reason) => metrics.l3_fallback(reason.label()),
+                    _ => {}
+                }
                 metrics.dispatched(item.queued_at.elapsed().as_secs_f64());
             }
         }
@@ -1824,6 +1877,41 @@ mod tests {
         owner
     }
 
+    fn observe_cache(ranks: &mut [Rank]) -> tempfile::TempDir {
+        use ts_metrics::{
+            EncoderMetrics, EngineLabels, Exporter, L3Labels, L3Metrics, MetricsConfig,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        for (tp_rank, rank) in ranks.iter_mut().enumerate() {
+            let exporter = Exporter::new(&MetricsConfig {
+                prometheus_dir: Some(directory.path().to_owned()),
+                relay_endpoint: None,
+            })
+            .unwrap();
+            let labels = EngineLabels {
+                model_name: "encoder".into(),
+                app_key: "test.encoder".into(),
+                dp_rank: 0,
+            };
+            if tp_rank == 0 {
+                rank.encode.metrics = Some(Arc::new(EncoderMetrics::new(&exporter, &labels)));
+            }
+            if let Some(storage) = rank.encode.storage.take() {
+                rank.encode.storage = Some(storage.with_metrics(L3Metrics::new(
+                    &exporter,
+                    &L3Labels {
+                        model_name: labels.model_name,
+                        app_key: labels.app_key,
+                        dp_rank: labels.dp_rank,
+                        tp_rank: tp_rank as i64,
+                        engine_role: "encode".into(),
+                    },
+                )));
+            }
+        }
+        directory
+    }
+
     fn shared_image() -> EncodeRequest {
         let mut image: EncodeRequest =
             ts_wire::decode_frames(&request("image", 1, vec![vec![(0, 3)]])).unwrap();
@@ -2132,6 +2220,79 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_counts_the_put_submitted_in_the_stop_round() {
+        let store = Arc::new(ts_l3::MemoryStore::new());
+        let mut ranks = shared_ranks(
+            &store,
+            ts_wire::encode_frames(&shared_image()),
+            &[0],
+            5_000_000,
+        );
+        let directory = observe_cache(&mut ranks);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ranks[0].log.lock().unwrap().mirrors == 0 {
+            assert!(Instant::now() < deadline);
+            assert!(run_round(&mut ranks, false));
+        }
+        // The last poll sees the D2H fence. The worker may finish the PUT
+        // or reject it during shutdown, but it must report one completion.
+        assert!(!run_round(&mut ranks, true));
+        ranks.pop().unwrap().encode.shutdown();
+        let samples = prometheus_test::samples(directory.path());
+        assert!(samples
+            .iter()
+            .any(|row| row["name"] == "tokenspeed:l3_io_events_total"
+                && row["labels"]["kind"] == "put"
+                && row["labels"]["event"] == "completed"
+                && row["value"] == 1.0));
+    }
+
+    #[test]
+    fn ready_expiration_does_not_time_the_lookup_twice() {
+        let store = Arc::new(ts_l3::MemoryStore::new());
+        let frames = ts_wire::encode_frames(&shared_image());
+        drain(&mut shared_ranks(&store, frames.clone(), &[0], 5_000_000));
+        let mut reader = ranks(1, &[0], vec![vec![frames]]);
+        let now = Arc::new(Mutex::new(0.0));
+        let clock = now.clone();
+        attach_storage_with_clock(
+            &mut reader[0],
+            Box::new(store),
+            5_000_000,
+            32,
+            Arc::new(move || *clock.lock().unwrap()),
+        );
+        let directory = observe_cache(&mut reader);
+        let slots = std::mem::take(&mut reader[0].encode.free);
+        run_round(&mut reader, false); // Admit.
+        for _ in 0..2 {
+            run_round(&mut reader, false); // QUERY, then GET.
+            wait_for_io(&mut reader[0]);
+        }
+        run_round(&mut reader, false); // Ready with no slot.
+        let before = prometheus_test::values(directory.path());
+        let sum = "tokenspeed:encoder_l3_lookup_seconds_sum";
+        assert!(before[sum].as_f64().unwrap() > 0.0);
+        *now.lock().unwrap() = 6.0;
+        run_round(&mut reader, false);
+        reader[0].encode.free = slots;
+        drain(&mut reader);
+        let after = prometheus_test::values(directory.path());
+        // Check live gauges before the exporter removes its files.
+        assert_eq!(after["tokenspeed:l3_backend_state"], 0.0);
+        assert!(after["tokenspeed:l3_scheduler_resources"].is_null());
+        assert_eq!(after["tokenspeed:encoder_l3_lookup_seconds_count"], 1.0);
+        assert_eq!(after[sum], before[sum]);
+        assert!(after["tokenspeed:encoder_l3_hits_total"].is_null());
+        let samples = prometheus_test::samples(directory.path());
+        assert!(samples
+            .iter()
+            .any(|row| row["name"] == "tokenspeed:encoder_l3_fallbacks_total"
+                && row["labels"]["reason"] == "ready_timeout"
+                && row["value"] == 1.0));
+    }
+
+    #[test]
     fn duplicate_images_share_the_first_query_across_batch_boundaries() {
         let store = Arc::new(ts_l3::MemoryStore::new());
         let image = shared_image();
@@ -2158,11 +2319,57 @@ mod tests {
         for rank in &mut ranks {
             attach_storage(rank, Box::new(store.clone()), 5_000_000, 32);
         }
+        let directory = observe_cache(&mut ranks);
         drain(&mut ranks);
+        assert!(!run_round(&mut ranks, true));
         for rank in ranks {
+            rank.encode.shutdown();
             let log = rank.log.lock().unwrap();
             assert_eq!(log.hits, (2..=34).filter(|&id| id != 3).collect::<Vec<_>>());
             assert_eq!(log.restored, 1);
+        }
+        let samples = prometheus_test::samples(directory.path());
+        let value = |name: &str, labels: &[(&str, &str)]| {
+            samples
+                .iter()
+                .find(|row| {
+                    row["name"] == name
+                        && labels.iter().all(|&(key, val)| row["labels"][key] == val)
+                })
+                .and_then(|row| row["value"].as_f64())
+        };
+        // One physical read per rank served 32 logical hits.
+        assert_eq!(
+            value("tokenspeed:encoder_cache_lookups_total", &[]),
+            Some(34.0)
+        );
+        assert_eq!(
+            value("tokenspeed:encoder_l3_lookup_seconds_count", &[]),
+            Some(34.0)
+        );
+        assert_eq!(
+            value("tokenspeed:encoder_cache_hits_total", &[]),
+            Some(32.0)
+        );
+        assert_eq!(value("tokenspeed:encoder_l3_hits_total", &[]), Some(32.0));
+        assert_eq!(value("tokenspeed:encoder_l2_hits_total", &[]), None);
+        for reason in ["query_miss", "capacity"] {
+            assert_eq!(
+                value(
+                    "tokenspeed:encoder_l3_fallbacks_total",
+                    &[("reason", reason)]
+                ),
+                Some(1.0)
+            );
+        }
+        for tp in ["0", "1"] {
+            assert_eq!(
+                value(
+                    "tokenspeed:l3_io_adapter_bytes_total",
+                    &[("engine_role", "encode"), ("kind", "get"), ("tp_rank", tp)]
+                ),
+                Some(64.0)
+            );
         }
     }
 
@@ -2286,7 +2493,7 @@ mod tests {
         run_round(&mut ranks, false);
         let storage = ranks[0].encode.storage.as_ref().unwrap();
         assert_eq!(storage.vote(1), Vote::Success);
-        assert_eq!(storage.vote(2), Vote::Failed);
+        assert_eq!(storage.vote(2), Vote::Failed(Fallback::Capacity));
         ranks[0].encode.free = slots;
         drain(&mut ranks);
         assert_eq!(ranks[0].log.lock().unwrap().hits, [1]);
@@ -2370,6 +2577,7 @@ mod tests {
         drain(&mut shared_ranks(&store, frames.clone(), &[0], 5_000_000));
         for timeout in [0, 5_000_000] {
             let mut ranks = shared_ranks(&store, frames.clone(), &[0, 0], timeout);
+            let directory = observe_cache(&mut ranks);
             let _busy_pages = (timeout != 0).then(|| {
                 ranks[1]
                     .encode
@@ -2378,6 +2586,17 @@ mod tests {
                     .unwrap()
             });
             drain(&mut ranks);
+            let reason = if timeout == 0 {
+                "wait_timeout"
+            } else {
+                "capacity"
+            };
+            let samples = prometheus_test::samples(directory.path());
+            assert!(samples
+                .iter()
+                .any(|row| row["name"] == "tokenspeed:encoder_l3_fallbacks_total"
+                    && row["labels"]["reason"] == reason
+                    && row["value"] == 1.0));
             for rank in ranks {
                 assert!(rank.log.lock().unwrap().hits.is_empty());
                 assert_eq!(rank.sends.lock().unwrap().sent.len(), 1);
@@ -2473,8 +2692,13 @@ mod tests {
             rank.encode.cache.fill(0, 2, 64).unwrap();
         }
         ranks[1].encode.cache.fill(0, 3, 64).unwrap();
+        let directory = observe_cache(&mut ranks);
         assert!(run_round(&mut ranks, false));
         assert!(run_round(&mut ranks, false));
+        let values = prometheus_test::values(directory.path());
+        assert_eq!(values["tokenspeed:encoder_l2_hits_total"], 1.0);
+        assert_eq!(values["tokenspeed:encoder_cache_hits_total"], 1.0);
+        assert!(values["tokenspeed:encoder_l3_hits_total"].is_null());
         for rank in &ranks {
             let log = rank.log.lock().unwrap();
             assert_eq!(log.hits, [2]);
