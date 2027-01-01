@@ -28,6 +28,7 @@ columns, bitwise the standalone quantizer."""
 
 import socket
 import traceback
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -681,7 +682,8 @@ def _check_fp8_outputs_on_one_gpu(world_size):
                     **outputs,
                 )
 
-            with assert_no_triton_compile(*(kernels if index else ())):
+            # The first row count warms the kernels.
+            with assert_no_triton_compile(*kernels) if index else nullcontext():
                 check(plain, rows, width)
 
     # The MoE combine variant at GLM-5's width, with and without the shared
@@ -712,7 +714,8 @@ def _check_fp8_outputs_on_one_gpu(world_size):
                     **outputs,
                 )
 
-            with assert_no_triton_compile(*(kernels if index else ())):
+            # The first row count warms the kernels.
+            with assert_no_triton_compile(*kernels) if index else nullcontext():
                 check(moe, rows, MOE_HIDDEN)
     torch.cuda.synchronize()
     for state in states:

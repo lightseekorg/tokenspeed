@@ -38,7 +38,7 @@ Compiles without a GPU, at 8 rows and at 16 where a 16-row launch compiles a
 different variant (the few-row GEMV at 4, the largest row count it serves).
 The Muse Spark monokernels compile through their own launchers, at the row
 counts serving launches (1, 8 and 16 target rows; the DFlash2 draft's 8 and
-16, its head's 7 and 14).
+16, its head's 7 and 14). The GLM-5.3 launches compile at 12.
 Inline asm that existed before this gate is listed separately in
 ``INLINE_ASM_ON_MAIN``.
 """
@@ -714,6 +714,92 @@ _F32 = torch.float32
 _I32 = torch.int32
 
 
+def _meta(dtype, *shape):
+    return torch.empty(shape or (16,), dtype=dtype, device="meta")
+
+
+def _glm5_index_ops(rows):
+    """The projection and index tensors of a GLM-5.3 indexer front launch and
+    the query that it writes, at TP8 (shapes only)."""
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_proj
+
+    x, bf16 = _meta(torch.bfloat16, rows, 6144), _meta(torch.bfloat16)
+    fp8, f32, i64 = _meta(torch.float8_e4m3fn), _meta(_F32), _meta(_I64)
+    kv = _meta(torch.float8_e4m3fn, 1 << 10, 576)
+    plane = _meta(torch.uint8, 16, 4 * int(index_proj.PAGE_WORDS))
+    proj = (x, bf16, fp8, f32, bf16, bf16, fp8, f32, bf16, kv, i64, i64, f32)
+    index = (fp8, f32, bf16, f32, f32, plane, i64, i64, f32, fp8, f32, bf16)
+    return proj, index, fp8
+
+
+def _glm5_index_front(rows, chain):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
+        attn_words,
+        dims,
+        index_front,
+    )
+
+    plan = index_front.index_front_plan(dims.GLM53_TP8, rows, chain)
+    words = _meta(_I64, attn_words.buffer_words(plan))
+    kernel, compiled = index_front.gluon_glm5_index_front_gfx950, []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
+        index_front.compile_gluon_glm5_index_front_gfx950(
+            plan, (words, _meta(_I32), *_glm5_index_ops(rows)),
+            None,
+            input_eps=1e-5, latent_eps=1e-6, key_eps=1e-6,
+        )  # fmt: skip
+    (kernel,) = compiled
+    return kernel
+
+
+def _glm5_index_topk(rows, chain):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import index_topk
+
+    kernel, compiled = index_topk.gluon_glm5_index_topk_gfx950, []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
+        index_topk.compile_gluon_glm5_index_topk_gfx950(
+            _meta(_I64, index_topk.WORDS), _meta(torch.float8_e4m3fn, rows, 32, 128),
+            _meta(_F32, rows, 32), _meta(torch.bfloat16, rows, 32),
+            _meta(_I32, rows // chain), _meta(_I32, rows // chain, 4096),
+            _meta(torch.uint8, 16, int(index_topk.PAGE_BYTES)),
+            softmax_scale=0.0884, reqs=rows // chain, q_len_per_req=chain,
+            out=_meta(_I32, rows, int(index_topk.TOPK)), lens_out=_meta(_I32, rows),
+            trace_buf=None,
+        )  # fmt: skip
+    (kernel,) = compiled
+    return kernel
+
+
+def _glm5_index_select(rows, chain):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
+        attn_words,
+        dims,
+        index_select,
+        index_topk,
+    )
+
+    plan = index_select.index_select_plan(dims.GLM53_TP8, rows, chain)
+    words = _meta(_I64, attn_words.buffer_words(plan))
+    kernel, compiled = index_select.gluon_glm5_index_select_gfx950, []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
+        index_select.compile_gluon_glm5_index_select_gfx950(
+            plan,
+            (
+                words, _meta(_I32), _meta(_I64, index_topk.WORDS),
+                *_glm5_index_ops(rows), _meta(_I32, rows // chain),
+                _meta(_I32, rows // chain, 4096),
+                _meta(_I32, rows, int(index_topk.TOPK)), _meta(_I32, rows),
+            ),
+            None,
+            softmax_scale=0.0884, input_eps=1e-5, latent_eps=1e-6, key_eps=1e-6,
+        )  # fmt: skip
+    (kernel,) = compiled
+    return kernel
+
+
 @cache
 def _layer_weights(full):
     from muse_spark_reference import preprocessed_experts
@@ -856,6 +942,42 @@ def _draft_context(rows):
     )  # fmt: skip
 
 
+def _glm5_layer(rows, chain):
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5 import (
+        attn_words,
+        dims,
+        layer,
+    )
+
+    def meta(dtype, *shape):
+        return torch.empty(shape or (16,), dtype=dtype, device="meta")
+
+    d = dims.GLM53_TP8
+    plan = layer.layer_plan(d, rows, chain)
+    x, bf16 = meta(torch.bfloat16, rows, d.hidden), meta(torch.bfloat16)
+    cache, fp8 = meta(torch.float8_e4m3fn, 1 << 20, 576), meta(torch.float8_e4m3fn)
+    f32, i32, i64 = meta(_F32), meta(_I32), meta(_I64)
+    kernel, compiled = layer.gluon_glm5_layer_gfx950, []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kernel, "warmup", _offline_warmup(kernel, compiled))
+        layer.compile_gluon_glm5_layer_gfx950(
+            plan,
+            (
+                meta(_I64, attn_words.buffer_words(plan)),
+                meta(_I64, layer.word_table(d).words), i32, i64,
+            ),
+            (
+                (x, bf16, fp8, f32, bf16, bf16, fp8, f32, bf16, cache, i64, i32, f32),
+                (cache, i32, i32, i64, bf16, fp8),
+                (x, fp8, f32, x),
+            ),
+            (bf16, bf16, f32, (meta(torch.uint8),) * 8),
+            None, None, rank=5, softmax_scale=0.0625, input_eps=1e-5, latent_eps=1e-6,
+        )  # fmt: skip
+    (kernel,) = compiled
+    return kernel
+
+
 VARIANTS = {
     "mha_decode_split": _mha_decode_split,
     "mha_decode_sliding_split": _mha_decode_sliding_split,
@@ -877,6 +999,10 @@ VARIANTS = {
     "dsa_persistent_topk": _dsa_persistent_topk,
     "dsa_prefill_union_build": _dsa_prefill_union_build,
     "kimi_k3_moe_tail-rows8": _kimi_k3_moe_tail,
+    # The GLM-5.3 indexer layers: the front, the selection, and both at once.
+    "glm5_index_front-rows12": lambda: _glm5_index_front(12, 6),
+    "glm5_index_topk-rows12": lambda: _glm5_index_topk(12, 6),
+    "glm5_index_select-rows12": lambda: _glm5_index_select(12, 6),
     # The target layer: decode (1 row), one verify (8) and two (16).
     "muse_layer-rows1-sliding": lambda: _layer(1, 1, False),
     "muse_layer-rows1-full": lambda: _layer(1, 1, True),
@@ -900,6 +1026,8 @@ VARIANTS = {
     "muse_draft_head-rows14": lambda: _draft_head(2),
     "muse_draft_context-rows8": lambda: _draft_context(8),
     "muse_draft_context-rows16": lambda: _draft_context(16),
+    # The whole GLM-5.3 layer: the attention's stages and the FFN's.
+    "glm5_layer-rows12": lambda: _glm5_layer(12, 6),
 }
 
 
@@ -978,6 +1106,49 @@ INLINE_ASM = {
         _MONO + "muse_spark.moe_experts:_slot_expert_ballot",
         "a slot's expert by a ballot, s_ff1 and v_readlane (8 rows)",
         "a Gluon ballot (wave vote) op and a lane read at a scalar lane",
+    ),
+    # The GLM-5.3 launches: polls of untagged words, and code that only some
+    # waves of a CTA run.
+    "poll": (
+        _MONO + "glm5.words:poll",
+        "a loop of uncached loads of zero-sentinel words that retries only the"
+        " late lanes",
+        "a volatile load that a loop keeps, and a not-equal poll",
+    ),
+    "wave_index": (
+        _MONO + "glm5.wave_lds:wave_index",
+        "a wave's index as a scalar that a branch takes",
+        "a Gluon wave index op",
+    ),
+    "any_lane": (
+        _MONO + "glm5.wave_lds:any_lane",
+        "a wave vote whose result is a scalar that a branch takes",
+        "a Gluon ballot (wave vote) op with a scalar result",
+    ),
+    "_address": (
+        _MONO + "glm5.wave_lds:_address",
+        "a shared-memory allocation's LDS address, for the extern library's"
+        " masked accesses that add no workgroup barrier",
+        "a Gluon op that exposes a shared-memory allocation's address",
+    ),
+    # The GLM-5.3 index selection: a poll, an empty type bridge (no
+    # instruction) and a wait.
+    "_take_words": (
+        _MONO + "glm5.topk_select:_take_words",
+        "a loop of uncached loads of a row's listed words, a lane's at constant"
+        " offsets of one address",
+        "a volatile load that a loop keeps, and a not-equal poll",
+    ),
+    "scalar": (
+        _MONO + "glm5.wave_lds:scalar",
+        "types a value that all lanes of a wave share as a scalar that a branch"
+        " takes, which may differ between waves",
+        "a Gluon op that reads a wave's lane as a scalar",
+    ),
+    "_first_keys": (
+        _MONO + "glm5.index_select:_first_keys",
+        "waits for a wave's last load, so that the loads issued before it are done",
+        "a Gluon op that waits for issued loads",
     ),
     # The Kimi-K3 MoE tail's two empty type bridges (no instruction).
     "wave_pending": (

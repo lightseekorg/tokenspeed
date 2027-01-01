@@ -775,7 +775,7 @@ private:
     // admission (Prefetching), and holds what it read until then.
     void prepareDisk(Request& request);
     // Transition an already-completed Disk or L3 Prefetching read into
-    // Submitted + storage_hold so StorageTick cannot falsely expire it.
+    // its continuation with a Ready hold before checking timeouts.
     bool settleCompletedPrefetch(Request& request);
     // Reconcile Disk/L3 Prefetching settlement and timeout expiry after all
     // cancellations and completions in the current Advance() batch ran.

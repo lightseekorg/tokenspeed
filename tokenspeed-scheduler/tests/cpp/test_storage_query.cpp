@@ -38,6 +38,7 @@
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/tier/peer_host_landings.h"
 #include "cache/tier/storage_manager.h"
+#include "fsm/admission_states.h"
 
 namespace tokenspeed::test {
 namespace {
@@ -163,6 +164,47 @@ TEST_CASE("PeerYieldHintTest.ReturnsTheAbsoluteEndOnlyWhileTheSuccessfulLandingI
     CHECK(other.PublishedPrefixTokens(ready->lease) == 0);
     ready->lease.reset();
     CHECK(landings.PublishedPrefixTokens(ready->lease) == 0);
+}
+
+TEST_CASE("PeerPreparation.RejectsInvalidTransitionsWithoutLosingTheLiveLanding") {
+    QueryCache cache(4, FullAndStates(4, 4, 0), 32);
+    QueryPrompt prompt(8, 4);
+    PeerConfig config{};
+    config.max_host_landing_bytes = 16;
+    config.host_block_bytes = {1};
+    config.host_rank_count = 1;
+    PeerHostLandings landings(cache.coordinator, config);
+    fsm::StoragePreparation storage;
+    fsm::PeerPreparation peer;
+    CHECK_THROWS_AS(peer.Expire(), std::runtime_error);
+    CHECK_THROWS_AS(peer.Retry(), std::runtime_error);
+    CHECK_THROWS_AS(peer.TakeHit(), std::runtime_error);
+
+    storage.RetryDisk(4);
+    peer.StartLookup(storage);
+    CHECK_THROWS_AS(peer.WaitForDisk(1, 10), std::runtime_error);
+    auto first = landings.Start(prompt.Prefix(4, false), "first", {}, "holder", 0);
+    REQUIRE(first);
+    REQUIRE(landings.Finish("first", 4) == 4);
+    peer.Land(0, 4, false, {std::move(first->lease), 10}, storage);
+    // Disk had no Ready hold to transfer. Its outstanding retry must still end.
+    CHECK(storage.Prepared());
+    CHECK_FALSE(storage.Blocked(4));
+
+    auto second = landings.Start(prompt.Prefix(8, false), "second", {}, "holder", 4);
+    REQUIRE(second);
+    REQUIRE(landings.Finish("second", 8) == 4);
+    CHECK_THROWS_AS(peer.Land(4, 8, false, {std::move(second->lease), 20}, storage), std::runtime_error);
+    REQUIRE(peer.Ready());
+    CHECK(landings.PublishedPrefixTokens(peer.Ready()->hold.lease) == 4);
+    CHECK(landings.NumLandings() == 1u);
+
+    peer.Retry();
+    CHECK_THROWS_AS(peer.Retry(), std::runtime_error);
+    peer.StartLookup(storage);
+    CHECK(landings.NumLandings() == 0u);
+    CHECK_THROWS_AS(peer.Expire(), std::runtime_error);
+    CHECK(peer.Landing()->ReleasedBy(fsm::PeerLandingOutcome::Released::kRepair));
 }
 
 class StorageQueryHighestTest : public scheduler_test::Fixture, public scheduler_test::Parameter<std::size_t> {};

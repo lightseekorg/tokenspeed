@@ -24,12 +24,17 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.attention.prologue import (
+    fp8_projection_prologue,
+    fp8_projection_prologue_folds,
+)
 from tokenspeed_kernel.ops.gemm import (
     fp32_router_gemv_counters,
     fp32_router_gemv_execute,
@@ -83,6 +88,7 @@ from tokenspeed_kernel.ops.tuning import is_warming_up, kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.muse_spark_config import (
     MUSE_OWNED_ROWS_MAX_TOKENS,
@@ -1344,6 +1350,7 @@ class MuseSparkAttention(nn.Module):
                 return self._project_owned_heads(output, owner_gate, owned_global_rows)
             gated = False
         else:
+            fused = None
             if gathered:
                 owned = self.owned_projections
                 qkv_gate = owned.gather_mm(
@@ -1367,6 +1374,9 @@ class MuseSparkAttention(nn.Module):
                         payload=_collective_payload(ctx.forward_mode),
                         gate=not heads_to_owners,
                     )
+                    if is_warming_up():
+                        # Smaller decodes own no rows and take the merged launch.
+                        self._fp8_projection_prologue(qkv_gate, None, positions, ctx)
                     if heads_to_owners:
                         q, k, v = qkv_gate.split(
                             (self.q_size, self.kv_size, self.kv_size), dim=-1
@@ -1394,14 +1404,22 @@ class MuseSparkAttention(nn.Module):
             elif normalized.shape[0] == 0:
                 return normalized.new_empty((0, self.hidden_size)), None, 1
             else:
-                qkv_gate = (
-                    self.qkv_proj.forward_rows(normalized, normalized_fp8)
-                    if _fp8_projections(ctx.forward_mode)
-                    else self.qkv_proj(normalized)[0]
+                fused = self._fp8_projection_prologue(
+                    normalized, normalized_fp8, positions, ctx
                 )
-            q, k, v, output_gate = qkv_gate.split(
-                (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
-            )
+                if fused is None:
+                    qkv_gate = (
+                        self.qkv_proj.forward_rows(normalized, normalized_fp8)
+                        if _fp8_projections(ctx.forward_mode)
+                        else self.qkv_proj(normalized)[0]
+                    )
+            if fused is not None:
+                # K/V are in the cache and the query is prepared.
+                (q, output_gate), k, v = fused, None, None
+            else:
+                q, k, v, output_gate = qkv_gate.split(
+                    (self.q_size, self.kv_size, self.kv_size, self.q_size), dim=-1
+                )
             # Attention gates its own output (in the decode kernel's store
             # where it can); a single row keeps it for the output GEMV below.
             gated = q.shape[0] > 1
@@ -1462,6 +1480,73 @@ class MuseSparkAttention(nn.Module):
             # No QKVG exchange ran (all rows projected here): gated already.
             return self._project_owned_heads(output, None, heads_to_owners_rows)
         return self._project(output)
+
+    def _fp8_projection_prologue(
+        self,
+        normalized: torch.Tensor,
+        normalized_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Decode rows' FP8 projection and prologue in two launches: the prepared
+        query and the output gate, with K/V written. None where the regular
+        projection and prologue run."""
+        rows = normalized.shape[0]
+        projection = self.qkv_proj.dense_fp8
+        # The fused launch replaces the FP8 GEMM and the GQA prologue, so a
+        # numerics policy or an override of either keeps them apart.
+        if (
+            not ctx.forward_mode.is_decode()
+            or not _fp8_projections(ctx.forward_mode)
+            or projection.weight is None
+            or _gemm_dispatch_required()
+            or resolve_kernel_override("attention", "gqa_prologue", None) is not None
+        ):
+            return None
+        serves = projection.applies(rows)
+        if rows == 0 or not (serves or is_warming_up()):
+            return None
+        request = self.attn.prologue_request(normalized, positions, ctx)
+        if not serves:
+            # A startup decode outside the window may be the only one before
+            # serving, so it compiles the window's binaries without running
+            # them. Nothing reads the stand-in rows, slots or positions.
+            rows = projection.max_rows
+            normalized_fp8 = (
+                normalized.new_empty(
+                    (rows, self.hidden_size), dtype=torch.float8_e4m3fn
+                ),
+                normalized.new_empty((rows,), dtype=torch.float32),
+            )
+            cache, rotary = request["cache"], request["rotary"]
+            request["cache"] = replace(cache, slots=cache.slots.new_empty(rows))
+            if rotary is not None:
+                request["rotary"] = replace(
+                    rotary,
+                    positions=rotary.positions.new_empty(
+                        (*rotary.positions.shape[:-1], rows)
+                    ),
+                )
+        if not fp8_projection_prologue_folds(
+            rows, projection.weight, **request, solution=None, override=None
+        ):
+            return None
+        codes, scales = (
+            normalized_fp8
+            if normalized_fp8 is not None
+            else _quantize_rows_fp8(normalized)
+        )
+        prepared = fp8_projection_prologue(
+            codes,
+            scales,
+            projection.weight,
+            projection.scale,
+            **request,
+            solution=None,
+            override=None,
+            compile_only=not serves,
+        )
+        return prepared if serves else None
 
     def _project_owned_heads(
         self, heads: torch.Tensor, gate: torch.Tensor | None, rows: int
@@ -4466,6 +4551,28 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             pre_norm.eps,
             pre_norm.weight_offset,
         )
+        # Warm the TP8 column-sharded MLP boundary (intermediate and last-layer
+        # forms) using post_feedforward_layernorm and the next input_layernorm;
+        # post_attention_layernorm above has no weight (has_weight=False).
+        mlp_post_norm = self.model.layers[0].post_feedforward_layernorm
+        next_input_norm = (
+            self.model.layers[1].input_layernorm if len(self.model.layers) > 1 else None
+        )
+        if mlp_post_norm.weight is not None:
+            state.warmup_moetail_boundary(
+                mlp_post_norm.weight,
+                None if next_input_norm is None else next_input_norm.weight,
+                mlp_post_norm.eps,
+                mlp_post_norm.weight_offset,
+                0.0 if next_input_norm is None else next_input_norm.eps,
+                0.0 if next_input_norm is None else next_input_norm.weight_offset,
+            )
+        # A short prefill takes a form of the one-shot routed sum that no warm
+        # forward may reach; every layer shares the routed norm's eps and center.
+        routed_norm = self.model.layers[0].mlp.post_expert_norm
+        state.warmup_routed_lamport(
+            routed_norm.weight, routed_norm.eps, routed_norm.weight_offset
+        )
         # A gathered projection takes the column gather only past what its
         # fused paths serve (rows past _GATHER_MXFP4_MAX_ROWS when the
         # owned-row layout is not taken, such as a mixed round), which startup
@@ -4845,27 +4952,46 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 1,
             )
 
-    def begin_weight_update(self) -> None:
+    @override
+    def weight_update_rejection(self, *, distributed: bool) -> str | None:
+        """Refuse an update that some copy of the weights could not follow.
+
+        Admission asks before it flushes a cache or starts the update.
+        """
+        del distributed
+        name = f"{type(self).__name__}: live weight updates are not supported"
         # The column-split down copy is laid out for its kernel once and keeps
-        # no checkpoint layout, so it cannot take new weights. Refuse before the
-        # first tensor is written instead of failing partway through the update.
+        # no checkpoint layout, so it cannot take new weights.
         if any(layer.mlp.down_columns is not None for layer in self.model.layers):
-            raise RuntimeError(
-                f"{type(self).__name__}: live weight updates are not supported "
-                "while the expert down projections keep a column-split copy "
-                "(MXFP4 experts at MoE TP8, EP1 on gfx950)"
+            return (
+                f"{name} while the expert down projections keep a column-split "
+                "copy (MXFP4 experts at MoE TP8, EP1 on gfx950)"
             )
         if any(
             layer.self_attn.owned_output_proj is not None for layer in self.model.layers
         ):
-            raise RuntimeError(
-                f"{type(self).__name__}: live weight updates are not supported "
-                "with --owned-attention-output all-to-all's gathered output "
-                "projections"
+            return (
+                f"{name} with --owned-attention-output all-to-all's gathered "
+                "output projections"
+            )
+        if self.model.config.decode_monokernel:
+            # Captured graphs hold the addresses of the launches' packed
+            # copies, the draft's tiled LM head among them.
+            return (
+                f"{name} with --decode-monokernel, whose launches read weights "
+                "packed once after loading"
             )
         if global_server_args_dict["dense_fp8_small_m"] != "none":
             # Its FP8 weight copies are made once, after loading.
-            raise RuntimeError("live weight updates do not support --dense-fp8-small-m")
+            return f"{name} with --dense-fp8-small-m"
+        return None
+
+    def begin_weight_update(self) -> None:
+        # Direct callers skip admission: refuse before the first tensor is
+        # written instead of failing partway through the update.
+        reason = self.weight_update_rejection(distributed=False)
+        if reason is not None:
+            raise RuntimeError(reason)
         super().begin_weight_update()
         # The ranks agreed on the old weight aliases. Return to one pull
         # until communication preparation checks the replacement banks.

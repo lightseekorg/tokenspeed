@@ -28,6 +28,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 # CPU-only test scheduled in runtime-1gpu because it imports the full runtime.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -105,6 +106,7 @@ def _entry(model_cls, num_layers: int = NUM_LAYERS):
     """A causal LM whose backbone has ``num_layers`` stand-in layers."""
     backbone = _shell(
         model_cls.model_cls,
+        config=PretrainedConfig(decode_monokernel=False),
         layers=nn.ModuleList(nn.Identity() for _ in range(num_layers)),
     )
     backbone.init_aux_capture()

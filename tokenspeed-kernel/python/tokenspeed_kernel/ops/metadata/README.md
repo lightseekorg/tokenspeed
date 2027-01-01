@@ -87,8 +87,8 @@ run a clamp and a copy or subtraction.
 `causal_window_slots` maps each query row's last `window` tokens to cache slots
 through its request's page table, for a sliding-window read that takes explicit
 slots. A `k`-token verify passes request lengths; prefill rows pass their own
-lengths and page-table rows. AMD GPUs run one Triton launch with one program per
-row; other devices run the same integer arithmetic as tensor ops.
+lengths and page-table rows. NVIDIA and AMD GPUs run one Triton launch with one
+program per row. Other devices use equivalent tensor operations.
 
 ## Decode tables and write locations
 
