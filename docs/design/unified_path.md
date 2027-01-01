@@ -163,10 +163,10 @@ hands the heads back (the row-sharded arm).
 The row-sharded arm's workspace holds `min(context_len, 128k)` latent
 tokens, and a group's gather takes the group size times its busiest owner's
 page count. Index-K rows are narrower than latent rows, so the workspace's
-bytes hold a longer history of them. A request whose latent pages exceed the
-workspace gathers them in segments of the workspace's pages per owner: each
-segment's slots of every row's selection attend that segment, and the
-segments' partial states merge by their LSE.
+bytes hold a longer history of them. A request whose owner-padded latent
+pages exceed the workspace gathers them in segments, each the workspace's
+pages divided over the owners: each segment's slots of every row's selection
+attend that segment, and the segments' partial states merge by their LSE.
 
 On AMD every pure KVP extend takes the gathered arm. Where the core shards
 rows, an extend takes the row-sharded arm only if its rows pay for the gather

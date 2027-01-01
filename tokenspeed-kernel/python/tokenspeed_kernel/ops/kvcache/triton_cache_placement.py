@@ -396,7 +396,8 @@ def compact_owned_slots(
         "SEND_PAGES",
         "FIRST_PAGE",
         "SEGMENT_PAGES",
-    ]
+    ],
+    do_not_specialize_on_alignment=["Slots", "Lens"],
 )
 def _compact_segment_slots(
     Slots,
@@ -410,7 +411,7 @@ def _compact_segment_slots(
     SEND_PAGES,
     FIRST_PAGE,
     SEGMENT_PAGES,
-    PAGE: tl.constexpr,
+    ROWS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # One program per row carries the segment's count, so its slots keep selection order.
@@ -422,10 +423,11 @@ def _compact_segment_slots(
         live = col < length
         raw = tl.load(Slots + row * SSTRIDE + col, mask=live, other=-1).to(tl.int64)
         safe = tl.maximum(raw, 0)
-        page = safe // PAGE
-        offset = page % SEND_PAGES - FIRST_PAGE
-        valid = live & (raw >= 0) & (offset >= 0) & (offset < SEGMENT_PAGES)
-        local = ((page // SEND_PAGES) * SEGMENT_PAGES + offset) * PAGE + safe % PAGE
+        page = safe // ROWS
+        segment_page = page % SEND_PAGES - FIRST_PAGE
+        valid = live & (raw >= 0) & (segment_page >= 0) & (segment_page < SEGMENT_PAGES)
+        run_page = (page // SEND_PAGES) * SEGMENT_PAGES + segment_page
+        local = run_page * ROWS + safe % ROWS
         dest = count + tl.cumsum(valid.to(tl.int32), axis=0) - 1
         tl.store(Out + row * OSTRIDE + dest, local.to(tl.int32), mask=valid)
         count += tl.sum(valid.to(tl.int32), axis=0)
@@ -463,8 +465,8 @@ def compact_segment_slots(
     attends the segment's share of the selection against its gather.
 
     Args:
-        slots: Int32 CUDA gathered slots [rows, width]; negative entries are
-            invalid.
+        slots: Int32 CUDA gathered slots [rows, width] within the whole
+            gather; negative entries are invalid.
         lengths: Int32 or int64 live entries per row [rows], clamped to
             [0, width].
         page_size: Rows per gathered page.
@@ -482,8 +484,10 @@ def compact_segment_slots(
         raise ValueError("segment geometry must be positive")
     if not 0 <= first_page <= send_pages - segment_pages:
         raise ValueError("the segment must lie within each rank's run of pages")
-    if slots.dtype != torch.int32 or slots.dim() != 2:
-        raise TypeError("segment compaction takes int32 [rows, width] slots")
+    if slots.dtype != torch.int32:
+        raise TypeError("segment compaction takes int32 slots")
+    if slots.dim() != 2:
+        raise ValueError("segment compaction takes [rows, width] slots")
     if (
         lengths.shape != slots.shape[:1]
         or lengths.dtype not in (torch.int32, torch.int64)
@@ -511,7 +515,7 @@ def compact_segment_slots(
         send_pages,
         first_page,
         segment_pages,
-        PAGE=page_size,
+        ROWS=page_size,
         BLOCK=256,
     )
     return out, counts

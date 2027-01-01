@@ -318,7 +318,9 @@ class HistoryPrefillGroup:
     Every rank sends ``send_pages`` kernel pages of a cache plane -- the
     group's history pages it owns, in history order, then padding pages no
     row maps to -- and one all-gather lands them rank-major: rank ``k``'s
-    pages from gathered page ``k * send_pages``.
+    pages from gathered page ``k * send_pages``. Under the row-sharded arm a
+    group whose latent pages exceed the workspace gathers them in segments of
+    those pages (:meth:`DSABackend._attend_history_segments`).
 
     Attributes:
         requests: The extend requests in the group (a contiguous range).
@@ -766,10 +768,11 @@ class DSABackend(PagedAttentionBackend):
         """Compile what an extend over a cached prefix first runs here.
 
         The composed warmup covers the child backends. Under KVP the sparse
-        prefill's local steps follow: the owned-slot compaction of a top-k row
-        and, for a padded trtllm-gen query, the gathered heads' token-major
-        layout, each on scratch rows; the gather itself is a collective and
-        does not run.
+        prefill's local steps follow: the owned-slot compaction of a top-k row,
+        under the row-sharded arm a segment's compaction and partial
+        normalization, and, for a padded trtllm-gen query, the gathered heads'
+        token-major layout, each on scratch rows; the gather itself is a
+        collective and does not run.
         """
         super().warmup_prefill_kernels()
         placement = self.cache_placement(None)
@@ -782,6 +785,28 @@ class DSABackend(PagedAttentionBackend):
         )
         gathered_heads = self.num_local_heads * len(self.kvp_group)
         core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
+        if self._history_rows_sharded:
+            # A history past the workspace compacts and normalizes each segment's partials.
+            _, lens = compact_segment_slots(
+                torch.full(
+                    (1, self.index_topk), -1, dtype=torch.int32, device=self.device
+                ),
+                torch.zeros(1, dtype=torch.int32, device=self.device),
+                page_size=self.kernel_page_size,
+                send_pages=1,
+                first_page=0,
+                segment_pages=1,
+            )
+            normalize_dcp_partials(
+                torch.zeros(
+                    (1, core_heads, self.kv_lora_rank),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                ),
+                torch.zeros((1, core_heads), dtype=torch.float32, device=self.device),
+                lens,
+                None,
+            )
         if (
             self.kvp_prefill_query_layout
             and self._dcp_padded_query
@@ -1235,6 +1260,11 @@ class DSABackend(PagedAttentionBackend):
         self._history_workspace = HistoryGatherWorkspace(
             rows=rows, kv=kv, index_k=index_k, index_k_format=self.index_k_format
         )
+        if self._history_rows_sharded and self._history_kv_segment_pages() == 0:
+            raise ValueError(
+                f"a {rows}-row history workspace holds no latent segment for each "
+                f"of {len(self.kvp_group)} page owners"
+            )
         return self._history_workspace.nbytes
 
     def history_gather_workspace(self) -> HistoryGatherWorkspace | None:
@@ -1855,9 +1885,10 @@ class DSABackend(PagedAttentionBackend):
         ``histories`` fits where it lands (:meth:`_history_index_k_landing`):
         each gather, ``degree`` times its largest owner's page count as the
         planner sizes it, must fit, since the planner groups requests but
-        never splits one. The latent rows of a request past the workspace's
-        ``min(max_model_len, DSA_KVP_HISTORY_TOKENS)`` tokens gather and
-        attend in segments (:meth:`_attend_history_segments`)."""
+        never splits one. A request whose owner-padded latent pages exceed the
+        workspace's gathers and attends them in segments of
+        :meth:`_history_kv_segment_pages` pages per owner
+        (:meth:`_attend_history_segments`)."""
         workspace = self._history_workspace
         if workspace is None:
             raise RuntimeError(

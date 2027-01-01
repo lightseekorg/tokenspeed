@@ -1182,9 +1182,9 @@ is the same page range of every run, gathered alone in that layout. It moves
 a row's selected slots in the segment, translated to the segment gather's
 slots, to the front in selection order, fills the rest with `-1`, and returns
 the count, so a sparse core attends the segment's share of the selection.
-A row with no slot in a segment has no defined output; the caller makes it
-the merge identity (`normalize_dcp_partials`) before merging the segments'
-states by their LSE.
+The caller makes a row's partial with no slot in the segment the merge
+identity (`normalize_dcp_partials`) before merging the segments' states by
+their LSE. It runs on CUDA tensors only.
 
 The Triton FP8 indexer skips Q/K scoring for tiles with no causally visible,
 owned entries. Empty tiles still write negative-infinite logits, including

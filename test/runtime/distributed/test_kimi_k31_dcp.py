@@ -481,11 +481,16 @@ def _segmented_prefix_case(rank: int, kv_cache_dtype, fraction: float):
     assert segments == [2, 3]
     _assert_close_to_reference(segmented, expected.float(), fraction)
     errors = [
-        ((got.float() - expected.float()).norm() / expected.float().norm()).item()
-        for got in (segmented, single)
+        ((got.float() - want.float()).norm() / want.float().norm()).item()
+        for got, want in (
+            (segmented, expected),
+            (single, expected),
+            (segmented, single),
+        )
     ]
-    print(f"segmented vs single-gather relative error: {errors}")
+    print(f"segmented, single-gather vs one prefill, segmented vs single: {errors}")
     assert errors[0] <= errors[1] * 1.25 + 1e-3
+    assert errors[2] <= fraction
 
 
 def _setup(rank: int, world_size: int, rendezvous: str) -> None:

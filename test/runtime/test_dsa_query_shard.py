@@ -880,6 +880,109 @@ def test_index_k_gathers_fill_the_whole_workspace_the_latent_rows_share():
     assert backend._history_fits_workspace(_owners([capacity]))
     assert not backend._history_fits_workspace(_owners([capacity + 1]))
     assert backend._history_kv_segment_pages() == workspace.rows // PAGE
+    # Each of three owners sends a third of the workspace's 32 pages per segment.
+    backend.kvp_group = (0, 1, 2)
+    assert backend._history_kv_segment_pages() == 10
+    with pytest.raises(ValueError, match="no latent segment"):
+        backend.preallocate_history_gather_workspace(4)
+
+
+def _reference_sparse_core(
+    *, q, kv_cache, topk_slots, topk_lens, softmax_scale, kv_lora_rank, return_lse, **_
+):
+    """FP32 sparse attention over each row's first ``topk_lens`` slots; a row
+    without a slot outputs NaN, which no sparse core promises to avoid."""
+    live = torch.arange(topk_slots.shape[1], device=q.device) < topk_lens[:, None]
+    keys = kv_cache.float()[topk_slots.clamp_min(0).long()]
+    logits = torch.einsum("rhd,rkd->rhk", q.float(), keys) * softmax_scale
+    logits = logits.masked_fill(~live[:, None], float("-inf"))
+    out = torch.einsum("rhk,rkd->rhd", logits.softmax(-1), keys[..., :kv_lora_rank])
+    out = out.bfloat16()
+    return (out, logits.logsumexp(-1)) if return_lse else out
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="the segment compaction and the partials' merge run on CUDA",
+)
+def test_a_history_past_the_workspace_attends_in_segments_like_one_gather(
+    monkeypatch,
+):
+    """A one-owner history of ten pages past a four-page workspace attends
+    in three segments and merges their partials as one gather of it does:
+    a row selecting only the last segment's keys (its first two partials
+    are empty and merge to NaN before the repair), a row without a
+    selection (zero output), and a rank holding no rows of the group still
+    joins every segment's gather."""
+    backend = _history_backend(0)
+    backend._history_rows_sharded = True
+    backend.device = "cuda"
+    backend.kv_lora_rank, backend.kv_row_elements = 64, 80
+    backend.preallocate_history_gather_workspace(4 * PAGE)
+    assert backend._history_kv_segment_pages() == 4
+    gathers = []
+
+    def gather(out, send, group):
+        assert group == (0,)
+        gathers.append(send.numel())
+        out.copy_(send)
+
+    monkeypatch.setattr(dsa, "all_gather_single", gather)
+    monkeypatch.setattr(dsa, "dsa_prefill", _reference_sparse_core)
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    cache = torch.randn(24 * PAGE, 80, device="cuda", generator=generator)
+    cache = cache.bfloat16()
+    fetch = torch.randperm(23, device="cuda", generator=generator)[:10] + 1
+    group = dsa.HistoryPrefillGroup(
+        requests=slice(0, 1),
+        keys=slice(0, 10 * PAGE),
+        query=slice(0, 4),
+        rows=slice(0, 4),
+        row_width=4,
+        fetch_pages=fetch,
+    )
+    query = torch.randn(4, 3, 80, device="cuda", generator=generator).bfloat16()
+    # Gathered slots: spread over every segment, the last segment's only, none, the first's only.
+    slots = torch.tensor(
+        [
+            [0, 19, 9, 3, 12, 17],
+            [19, 16, 18, 17, -1, -1],
+            [5, -1, -1, -1, -1, -1],
+            [1, 6, 2, 7, 0, 4],
+        ],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    lens = torch.tensor([6, 4, 0, 6], dtype=torch.int32, device="cuda")
+    layer = SimpleNamespace(layer_id=0, scaling=0.25, logit_cap=0.0)
+    pool = SimpleNamespace(get_key_buffer=lambda layer_id: cache)
+    out = backend._attend_history_segments(
+        layer, query, pool, group, slots, lens, None, 16
+    )
+    assert len(gathers) == 3
+    whole = cache.view(-1, PAGE, 80)[fetch].view(-1, 80)
+    expected = _reference_sparse_core(
+        q=query,
+        kv_cache=whole,
+        topk_slots=slots,
+        topk_lens=lens,
+        softmax_scale=layer.scaling,
+        kv_lora_rank=64,
+        return_lse=False,
+    )
+    live = lens > 0
+    torch.testing.assert_close(
+        out[live].float(), expected[live].float(), rtol=2e-2, atol=1e-2
+    )
+    assert torch.equal(out[~live], torch.zeros_like(out[~live]))
+    assert not out.isnan().any()
+    assert (
+        backend._attend_history_segments(
+            layer, query[:0], pool, group, slots[:0], lens[:0], None, 16
+        )
+        is None
+    )
+    assert len(gathers) == 6
 
 
 def test_a_short_extend_on_a_long_prefix_keeps_the_sharded_arm():
