@@ -822,6 +822,7 @@ def _dispatch_dspark_markov_softmax(
     prepare_step_inputs: bool,
     write_slots: _torch.Tensor | None = None,
     draft_probs: _torch.Tensor | None = None,
+    track_any_filtered: bool,
 ) -> _torch.Tensor:
     """Select and invoke a registered DSpark Markov softmax op.
 
@@ -843,6 +844,8 @@ def _dispatch_dspark_markov_softmax(
         prepare_step_inputs: Gather per-row scalars and anchor embeddings.
         write_slots: Destination slot per row for direct recording.
         draft_probs: FP32 proposal table for direct recording.
+        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
+            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]`` from the selected kernel.
@@ -852,7 +855,7 @@ def _dispatch_dspark_markov_softmax(
         op_name,
         format_signature(base_logits=dense_tensor_format(base_logits.dtype)),
     )
-    recording = {}
+    recording: dict[str, object] = {}
     if write_slots is not None or draft_probs is not None:
         recording = {"write_slots": write_slots, "draft_probs": draft_probs}
     return kernel(
@@ -869,6 +872,7 @@ def _dispatch_dspark_markov_softmax(
         workspace,
         vocab_size,
         prepare_step_inputs=prepare_step_inputs,
+        track_any_filtered=track_any_filtered,
         **recording,
     )
 
@@ -890,6 +894,7 @@ def dspark_markov_softmax(
     prepare_step_inputs: bool,
     write_slots: _torch.Tensor | None = None,
     draft_probs: _torch.Tensor | None = None,
+    track_any_filtered: bool,
 ) -> _torch.Tensor:
     """Compute normalized probabilities for one sampled DSpark Markov step.
 
@@ -913,6 +918,8 @@ def dspark_markov_softmax(
         draft_probs: FP32 proposal table for direct recording. Supply both
             outputs only with a workspace prepared for a fused filter that
             leaves greedy and unfiltered rows untouched.
+        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
+            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]``. In direct recording mode only rows
@@ -936,6 +943,7 @@ def dspark_markov_softmax(
         prepare_step_inputs=prepare_step_inputs,
         write_slots=write_slots,
         draft_probs=draft_probs,
+        track_any_filtered=track_any_filtered,
     )
 
 
@@ -956,6 +964,7 @@ def dspark_markov_softmax_inplace(
     prepare_step_inputs: bool,
     write_slots: _torch.Tensor | None = None,
     draft_probs: _torch.Tensor | None = None,
+    track_any_filtered: bool,
 ) -> _torch.Tensor:
     """Compute DSpark Markov probabilities, mutating ``base_logits`` in place.
 
@@ -983,6 +992,8 @@ def dspark_markov_softmax_inplace(
             embeddings before running the step (required on ``step == 0``).
         write_slots: Destination slot per row for direct recording.
         draft_probs: FP32 proposal table for direct recording.
+        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
+            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]``. In direct recording mode only rows
@@ -1006,6 +1017,7 @@ def dspark_markov_softmax_inplace(
         prepare_step_inputs=prepare_step_inputs,
         write_slots=write_slots,
         draft_probs=draft_probs,
+        track_any_filtered=track_any_filtered,
     )
 
 

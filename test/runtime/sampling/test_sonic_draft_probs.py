@@ -344,6 +344,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
         topk_topp_workspace_bytes=backend.dspark_topk_topp_workspace_size(BS, vocab),
         renorm_probs=backend.renorm_dspark_probabilities,
         device=torch.device("cuda"),
+        is_batch_uncut=None,
     )
     base_logits = torch.randn(BS, block, vocab, device="cuda") * 0.25
     embedding = VocabParallelEmbedding(vocab, rank, params_dtype=torch.bfloat16).to(
@@ -506,6 +507,7 @@ def test_sonic_dspark_markov_verify_matches_target_distribution():
         topk_topp_workspace_bytes=backend.dspark_topk_topp_workspace_size(BS, VOCAB),
         renorm_probs=backend.renorm_dspark_probabilities,
         device=torch.device("cuda"),
+        is_batch_uncut=None,
     )
     base_logits = (
         row.float()

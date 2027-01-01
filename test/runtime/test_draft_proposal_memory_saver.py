@@ -348,6 +348,7 @@ def _build_dspark_inplace_state(saver, *, base_dtype: torch.dtype):
             ),
             renorm_probs=backend.renorm_dspark_probabilities,
             device="cuda",
+            is_batch_uncut=None,
         )
         source_logits = torch.randn(rows, block, vocab, dtype=base_dtype, generator=gen)
         work_logits = torch.empty_like(source_logits)

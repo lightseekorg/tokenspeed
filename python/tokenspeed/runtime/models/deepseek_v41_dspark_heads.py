@@ -324,12 +324,23 @@ def sample_dspark_block_greedy(
 
 @dataclass(frozen=True)
 class DsparkSampledWorkspace:
-    """Static CUDA-graph-safe workspace for fused sampled DSpark Markov walks."""
+    """Static CUDA-graph-safe workspace for fused sampled DSpark Markov walks.
+
+    Attributes:
+        kernel_ws: Kernel scratch buffers from
+            :func:`dspark_markov_sample_workspace`.
+        topk_topp_ws: Optional workspace for fused in-place Top-K/Top-P renorm.
+        pools: Pool-indexed per-request sampling scalars.
+        renorm_probs: Callable applying Top-K/Top-P probability filtering.
+        is_batch_uncut: Optional predicate returning True when every request in
+            the active step skips Top-K/Top-P filtering.
+    """
 
     kernel_ws: DsparkMarkovSampleWorkspace
     topk_topp_ws: torch.Tensor | None
     pools: SpeculativeSamplingPools
     renorm_probs: Callable[..., torch.Tensor]
+    is_batch_uncut: Callable[[], bool] | None
 
 
 def dspark_sampled_workspace(
@@ -342,8 +353,26 @@ def dspark_sampled_workspace(
     topk_topp_workspace_bytes: int,
     renorm_probs: Callable[..., torch.Tensor],
     device: torch.device | str,
+    is_batch_uncut: Callable[[], bool] | None,
 ) -> DsparkSampledWorkspace:
-    """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`."""
+    """Allocate static scratch buffers for :func:`sample_dspark_block_sampled`.
+
+    Args:
+        max_rows: Maximum batch size ``M`` supported by the workspace.
+        vocab_size: Vocabulary width ``V``.
+        rank: Markov bigram embedding rank.
+        embed_dtype: Dtype of the Markov embedding weights.
+        pools: Pool-indexed per-request sampling scalars.
+        topk_topp_workspace_bytes: Workspace size in bytes for fused in-place
+            Top-K/Top-P renormalization (0 disables direct recording).
+        renorm_probs: Callable applying Top-K/Top-P probability filtering.
+        device: Target accelerator device.
+        is_batch_uncut: Optional predicate returning True when every request in
+            the active step skips Top-K/Top-P filtering.
+
+    Returns:
+        Allocated :class:`DsparkSampledWorkspace`.
+    """
     # Only the fused in-place filter guarantees that it never reads an
     # already recorded row. Keep the original reduction for bitwise draws.
     record_uncut = (
@@ -368,6 +397,7 @@ def dspark_sampled_workspace(
         topk_topp_ws=topk_topp_ws,
         pools=pools,
         renorm_probs=renorm_probs,
+        is_batch_uncut=is_batch_uncut,
     )
 
 
@@ -445,9 +475,13 @@ def _sample_dspark_block_sampled_impl(
     kernel_ws = workspace.kernel_ws
     base_positions = start_pos.to(torch.int64)
     direct = kernel_ws.draw_stats is not None
+    skip_filter = (
+        direct and workspace.is_batch_uncut is not None and workspace.is_batch_uncut()
+    )
     capturing_graph = (
         capturing_cuda_graph_for_if_node(base_logits.device)
         if direct
+        and not skip_filter
         and kernel_ws.any_filtered is not None
         and workspace.topk_topp_ws is not None
         else None
@@ -472,26 +506,28 @@ def _sample_dspark_block_sampled_impl(
             prepare_step_inputs=(step == 0),
             write_slots=write_slots if direct else None,
             draft_probs=draft_probs if direct else None,
+            track_any_filtered=not skip_filter,
         )
         if direct:
-            # Wrap in-place renorm + filtered scatter in a native CUDA graph IF
-            # node keyed by step-0 any_filtered so uncut batches skip all nine
-            # launches on GPU with zero host sync.
-            with _capture_if_node(capturing_graph, kernel_ws.any_filtered):
-                filtered = workspace.renorm_probs(
-                    probs,
-                    kernel_ws.top_ks[:rows],
-                    kernel_ws.top_ps[:rows],
-                    workspace=workspace.topk_topp_ws,
-                )
-                dspark_probs_scatter_filtered(
-                    filtered,
-                    write_slots,
-                    draft_probs,
-                    step,
-                    kernel_ws,
-                    vocab_size,
-                )
+            if not skip_filter:
+                # Wrap in-place renorm + filtered scatter in a native CUDA graph
+                # IF node keyed by step-0 any_filtered so uncut batches skip all
+                # nine launches on GPU with zero host sync.
+                with _capture_if_node(capturing_graph, kernel_ws.any_filtered):
+                    filtered = workspace.renorm_probs(
+                        probs,
+                        kernel_ws.top_ks[:rows],
+                        kernel_ws.top_ps[:rows],
+                        workspace=workspace.topk_topp_ws,
+                    )
+                    dspark_probs_scatter_filtered(
+                        filtered,
+                        write_slots,
+                        draft_probs,
+                        step,
+                        kernel_ws,
+                        vocab_size,
+                    )
             dspark_probs_sample_direct(
                 write_slots,
                 draft_probs,

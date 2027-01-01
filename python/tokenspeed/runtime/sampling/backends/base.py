@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 from tokenspeed.runtime.sampling.registry import DEFAULT_RANDOM_SEED
 
 CUDA_GRAPH_VARIANT_DEFAULT = "default"
+CUDA_GRAPH_VARIANT_DSPARK_UNCUT = "dspark_uncut"
 SPECULATIVE_ACCEPT_THRESHOLD_SINGLE = 1.0
 SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
 
@@ -969,6 +970,13 @@ class SamplingBackend(ABC):
 
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
         return CUDA_GRAPH_VARIANT_DEFAULT
+
+    def enable_dspark_uncut_graph_variant(self) -> None:
+        """Opt in to a dedicated uncut CUDA graph variant for sampled DSpark."""
+
+    def dspark_batch_all_uncut(self) -> bool:
+        """Return whether the active DSpark step skips top-k/top-p filtering."""
+        return False
 
     def _prepare_step_hook(
         self,

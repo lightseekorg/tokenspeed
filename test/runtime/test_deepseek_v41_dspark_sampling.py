@@ -407,6 +407,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         topk_topp_workspace_bytes=backend.dspark_topk_topp_workspace_size(rows, vocab),
         renorm_probs=backend.renorm_dspark_probabilities,
         device="cuda",
+        is_batch_uncut=None,
     )
 
     base_logits = torch.randn(
@@ -710,6 +711,7 @@ def _build_outer_inner_if_node_fixture(
         topk_topp_workspace_bytes=backend.dspark_topk_topp_workspace_size(rows, vocab),
         renorm_probs=backend.renorm_dspark_probabilities,
         device="cuda",
+        is_batch_uncut=None,
     )
     assert ws.kernel_ws.draw_stats is not None
     assert ws.kernel_ws.any_filtered is not None

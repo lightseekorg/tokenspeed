@@ -77,6 +77,7 @@ from tokenspeed_kernel.ops.sampling.triton.gumbel import (
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     triton_large_vocab_softmax,
     triton_large_vocab_softmax_deferred,
+    triton_large_vocab_softmax_deferred_uncut,
     triton_sparse_large_vocab_softmax,
 )
 from tokenspeed_kernel.ops.sampling.triton.logprob_topk import logprob_topk
@@ -164,6 +165,7 @@ __all__ = [
     "triton_dspark_probs_scatter_filtered",
     "triton_large_vocab_softmax",
     "triton_large_vocab_softmax_deferred",
+    "triton_large_vocab_softmax_deferred_uncut",
     "triton_sparse_large_vocab_softmax",
     "min_p_renorm_prob",
     "apply_penalties_logit_bias_inplace",

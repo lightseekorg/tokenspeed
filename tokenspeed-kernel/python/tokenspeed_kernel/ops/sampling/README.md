@@ -233,7 +233,11 @@ the `k` candidate scalars in launch 1, one accepted row in launch 2, and one
 winning tile in launch 3), and resolves deferred greedy rows directly from the
 recorded winning token ID without reading full-vocabulary target or draft
 rows. Providing `deferred_target` enforces the tiled Triton contract and
-raises `ValueError` rather than falling back to FlashInfer CUDA.
+raises `ValueError` rather than falling back to FlashInfer CUDA. When the
+caller guarantees every row in the batch is greedy or uncut (`top_k == 1`, or
+`top_k > 128` and `top_p >= 1.0`), `large_vocab_softmax_deferred_uncut`
+launches only tile 0 per row in pass 2 without materializing any dense row,
+letting uncut graph variants skip `fused_topk_topp_renorm` altogether.
 
 For finite top-k, Triton's `target_probs_from_pools` clears each tile of the
 dense target row while selecting that tile's candidates. The next launch
@@ -401,22 +405,26 @@ For direct recording (`record_uncut_rows=True`) on the CUDA matrix-multiply
 path, `dspark_markov_sample_workspace` uses 2048-token vocabulary blocks
 (`num_warps=4` with 128-bit vectorized loads on aligned BF16/FP32 logits and
 proposal tables, and reciprocal multiplication in stage 2), allocates a
-scalar boolean `any_filtered` flag populated during step-0 metadata gather, and
-enables PDL handoffs between stage 1, stage 2, and the following filter.
-Callers that own `base_logits` can opt into `dspark_markov_softmax_inplace`: on
-aligned BF16 embeddings and FP32 or BF16 `base_logits` with pairwise-disjoint
-step slices and DeepGEMM available, it accumulates the bigram bias into
+scalar boolean `any_filtered` flag populated during step-0 metadata gather
+(skipped when `track_any_filtered=False`), and enables PDL handoffs between
+stage 1, stage 2, and the following filter. Callers that own `base_logits` can
+opt into `dspark_markov_softmax_inplace`: on aligned BF16 embeddings and FP32
+or BF16 `base_logits` with pairwise-disjoint step slices and DeepGEMM
+available, it accumulates the bigram bias into
 `base_logits[:rows, step, :vocab_size]` in place via `cublaslt_gemm_nt` and
 runs a read-only stage-1 reduction directly over `base_logits` (with FP32
 accumulation in stage 1 and stage 2), eliminating the intermediate logit write
 to `workspace.probs`. Because DeepGEMM caches one persistent cuBLASLt workspace
 per CUDA stream, each capture stream must run an uncaptured launch first so
-that workspace lands in `persistent_workspace_region()`. For native CUDA graph
-conditional-node capture (`begin_capture_to_if_node`), direct-recording callers
-can split `dspark_probs_scatter_filtered` (inside the `any_filtered` branch
-with in-place Top-K/Top-P renorm) from `dspark_probs_sample_direct` (after the
-branch) so uncut batches skip filtering and scatter on GPU without host
-synchronization or extra graphs. The read-only `dspark_markov_softmax` entry
+that workspace lands in `persistent_workspace_region()`. Under CUDA graph
+capture, batches known on the host to have no top-k/top-p filtering replay a
+dedicated uncut graph variant at full query capacity that skips `any_filtered`
+tracking, filter launches, and CUDA-graph IF nodes completely; packed
+query-capacity steps (and mixed or filtered batches) replay the default graph,
+which wraps each step's filter+scatter inside a native conditional IF node
+(`begin_capture_to_if_node`) keyed by `any_filtered` while keeping
+`cublaslt_gemm_nt` on the main capture stream. The read-only
+`dspark_markov_softmax` entry
 (and overlapping layouts) keeps `base_logits` unmodified via `torch.mm`.
 Workspaces without direct recording (bitwise and non-fused calls) retain the
 original 2048-token block geometry, `num_warps=4`, and reduction layout.

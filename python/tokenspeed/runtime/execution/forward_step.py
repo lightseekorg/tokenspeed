@@ -885,13 +885,21 @@ class ForwardStepRunner:
 
     def _cuda_graph_replay_variant(self, bs: int, *, verify_layout) -> str:
         variant = CUDA_GRAPH_VARIANT_DEFAULT
+        query_tokens = self._decode_query_tokens or bs * self.max_tokens_per_req
         if verify_layout is not None:
             variant = verify_layout.replay_variant
         elif self.sampling_backend is not None:
             variant = self.sampling_backend.cuda_graph_replay_variant(
                 self.max_tokens_per_req
             )
-        query_tokens = self._decode_query_tokens or bs * self.max_tokens_per_req
+            # Valid only for variants whose semantics the default graph covers
+            # (such as dspark_uncut).
+            if (
+                query_tokens != bs * self.max_tokens_per_req
+                and self.drafter is not None
+                and not self.drafter.decode_graph_query_variant_supported(variant)
+            ):
+                variant = CUDA_GRAPH_VARIANT_DEFAULT
         variant = self.attn_backend.decode_graph_replay_variant(
             variant, bs, query_tokens
         )

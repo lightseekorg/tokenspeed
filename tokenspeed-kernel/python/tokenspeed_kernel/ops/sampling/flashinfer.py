@@ -361,6 +361,45 @@ def try_verify_softmax_deferred(
     )
 
 
+def try_verify_softmax_deferred_uncut(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+) -> tuple[torch.Tensor, DeferredTargetProbs] | None:
+    """Return deferred target descriptors when every row is greedy or uncut.
+
+    Launches only tile 0 per row in pass 2 without materializing any FP32
+    probability row, allowing uncut batches to skip ``fused_topk_topp_renorm``.
+
+    Args:
+        logits: Contiguous 2D CUDA verify logits of shape ``[rows, vocab]``.
+        temperatures: Contiguous 1D FP32 per-row temperatures ``[rows]``.
+        top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
+        top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
+
+    Returns:
+        ``(probs, deferred)`` with uninitialized ``probs`` matching the
+        downstream shape contract and populated ``deferred`` descriptors, or
+        ``None`` when the regular path is required.
+    """
+    if not verify_softmax_deferred_supports(logits):
+        return None
+    kernel = select_kernel(
+        "sampling",
+        "large_vocab_softmax_deferred_uncut",
+        _LARGE_VOCAB_SOFTMAX_SIGNATURES[logits.dtype],
+    )
+    return kernel(
+        logits,
+        torch.empty_like(logits, dtype=torch.float32),
+        temp_arr=temperatures,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=pdl_enabled(),
+    )
+
+
 __all__ = [
     "DeferredTargetProbs",
     "min_p_sampling_from_probs",
@@ -374,5 +413,6 @@ __all__ = [
     "top_p_renorm_probs",
     "try_verify_softmax",
     "try_verify_softmax_deferred",
+    "try_verify_softmax_deferred_uncut",
     "verify_softmax_deferred_supports",
 ]
