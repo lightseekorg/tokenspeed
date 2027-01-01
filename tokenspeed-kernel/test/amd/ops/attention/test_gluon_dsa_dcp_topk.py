@@ -41,9 +41,11 @@ from tokenspeed_kernel.ops.attention.dsa import (  # isort: skip
     dsa_select_owned_candidates_supported,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.index_candidates import (  # isort: skip
+    _gather_candidates,
     gather_index_candidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (  # isort: skip
+    pack_index_candidates,
     rank_major_scores,
     select_through_threshold,
 )
@@ -326,6 +328,144 @@ def test_row_bounded_candidates_are_the_gathered_selection(rows):
     if rows > 3:
         assert int((positions[1] >= 0).sum()) == topk - 3
         assert int((positions[3] >= 0).sum()) == topk - 1
+
+
+@pytest.mark.parametrize("width", [24576, 24579])
+@pytest.mark.parametrize("packed", [False, True])
+def test_row_bounded_candidates_refine_or_fall_back_in_a_graph(width, packed):
+    # Both signs, exact prefix capacity and one past it, saturated tails,
+    # and enough equal threshold keys to fill only part of the tie.
+    topk, page_size, length = 2048, 64, 21293
+    sizes = [topk, topk, topk + 1, 4096, 4096, 4096]
+    scales = [1.0, -1.0, 1.0, 1e-6, -1e6, 1.0]
+    rows = len(sizes)
+    generator = torch.Generator(device="cuda").manual_seed(317)
+    logits = torch.full((rows, width), torch.inf, device="cuda")
+    for row, (size, scale) in enumerate(zip(sizes, scales)):
+        # Only the low 16 bits distinguish the scores in the central bin.
+        order = torch.randperm(length, device="cuda", generator=generator)
+        logits[row, :length] = -torch.inf
+        logits[row, order[:137]] = torch.inf
+        low = torch.arange(size, device="cuda") // 4
+        values = (1 + low * (2.0**-23)) * scale
+        if row == rows - 1:
+            values.fill_(0)
+        logits[row, order[137 : 137 + size]] = values
+    lengths = torch.full((rows,), length, device="cuda", dtype=torch.int32)
+    pages = (
+        torch.arange(
+            (width + page_size - 1) // page_size, device="cuda", dtype=torch.int32
+        )
+        .expand(rows, -1)
+        .contiguous()
+    )
+    scores_out = (
+        None if packed else torch.empty((rows, topk + 7), device="cuda")[:, :topk]
+    )
+
+    def select():
+        return gluon_dsa_row_bounded_candidates_gfx950(
+            logits,
+            lengths,
+            pages,
+            page_size=page_size,
+            topk=topk,
+            scores_out=scores_out,
+        )
+
+    select()
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(graph, stream=stream):
+        positions, scores = select()
+
+    for _ in range(2):
+        logits.copy_(logits.roll(1, dims=0))
+        graph.replay()
+        offsets = positions.long()
+        assert ((offsets >= 0) & (offsets < length)).all()
+        assert (offsets.sort(1).values.diff(dim=1) > 0).all()
+        assert torch.equal(scores, logits.gather(1, offsets))
+        assert torch.equal(
+            scores.sort(1, descending=True).values,
+            logits[:, :length].topk(topk, dim=1).values,
+        )
+
+
+def test_row_bounded_candidates_require_whole_vectors_for_rounded_loads():
+    topk, page_size = 2048, 64
+
+    def select(logits):
+        rows, width = logits.shape
+        pages = torch.arange(
+            (width + page_size - 1) // page_size,
+            device="cuda",
+            dtype=torch.int32,
+        ).expand(rows, -1)
+        return gluon_dsa_row_bounded_candidates_gfx950(
+            logits,
+            torch.full((rows,), width, device="cuda", dtype=torch.int32),
+            pages,
+            page_size=page_size,
+            topk=topk,
+            scores_out=None,
+        )
+
+    # A singleton row may be contiguous with a larger, aligned stride,
+    # yet its storage ends at the last scalar. Also test an unaligned
+    # starting address with a whole number of 4-vectors.
+    trimmed = torch.rand(8191, device="cuda").as_strided((1, 8191), (8192, 1))
+    shifted = torch.rand(8193, device="cuda")[1:].view(1, 8192)
+    for logits in (trimmed, shifted):
+        assert logits.is_contiguous()
+        offsets, scores = select(logits)
+        assert torch.equal(scores, logits.gather(1, offsets.long()))
+        assert torch.equal(scores.topk(topk).values, logits.topk(topk).values)
+
+    with pytest.raises(ValueError, match="logits must be contiguous"):
+        select(torch.rand((2, 8192), device="cuda")[:, :-1])
+
+
+def test_prefill_candidate_warmup_covers_fused_and_narrow_rows():
+    from tokenspeed_kernel.ops.attention.dsa.gluon import _select_compact_candidates
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+
+    topk, page_size = 2048, 64
+
+    def select(rows, width):
+        # As in prefill the caller provides no score buffer.
+        logits = torch.rand((rows, width), device="cuda")
+        lengths = torch.full((rows,), width - 3, dtype=torch.int32, device="cuda")
+        pages = (
+            torch.arange(width // page_size, dtype=torch.int32, device="cuda")
+            .expand(rows, -1)
+            .contiguous()
+        )
+        offsets, scores = _select_compact_candidates(
+            logits, pages, lengths, page_size, topk, scores_out=None
+        )
+        assert pack_index_candidates(offsets, scores).data_ptr() == offsets.data_ptr()
+        assert torch.equal(
+            scores,
+            torch.where(
+                offsets >= 0, logits.gather(1, offsets.clamp_min(0).long()), -torch.inf
+            ),
+        )
+        expected = logits[:, :-3].topk(min(width - 3, topk), dim=1).values
+        assert torch.equal(
+            scores.sort(1, descending=True).values[:, : expected.shape[1]], expected
+        )
+
+    with kernel_warmup(enabled=True):
+        select(1, topk + page_size)
+    with assert_no_triton_compile(
+        _gather_candidates,
+        sparse_mla._dsa_oneblock_manual_radix_topk_kernel,
+        sparse_mla._dsa_trivial_topk_kernel,
+    ):
+        select(8, 1024)
+        select(torch.cuda.get_device_properties(0).multi_processor_count + 1, 16384)
 
 
 def test_row_bounded_candidates_of_rows_past_2_31_output_elements():
