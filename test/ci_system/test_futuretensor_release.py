@@ -242,7 +242,7 @@ def test_futuretensor_build_ci_matches_release_build_config():
 @pytest.fixture
 def release_module():
     spec = importlib.util.spec_from_file_location(
-        "weekly_release", ROOT / ".github/scripts/weekly-release.py"
+        "component_release", ROOT / ".github/scripts/component-release.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -343,16 +343,28 @@ def test_futuretensor_release_publish_verifies_both_names(
         lambda stage, source: "bot/futuretensor-release-1.2.4",
     )
 
-    def child(workflow, source, ref, inputs, *, event):
-        dispatched.append((workflow, source, ref, inputs, event))
-        return 456
+    def api(path, *, data=None):
+        if data is not None:
+            dispatched.append((path, data))
+            return {"workflow_run_id": 456}
+        assert path == "actions/runs/456"
+        return {
+            "head_sha": sha,
+            "head_branch": "bot/futuretensor-release-1.2.4",
+            "event": "workflow_dispatch",
+            "path": ".github/workflows/release-tokenspeed-futuretensor.yml",
+            "html_url": path,
+            "status": "completed",
+            "conclusion": "success",
+        }
 
-    monkeypatch.setattr(controller, "child", child)
-    monkeypatch.setattr(
-        controller,
-        "published",
-        lambda package, workflow, source: published.append((package, workflow, source)),
-    )
+    def source_sha(package, version, workflow):
+        published.append((package, version, workflow))
+        return sha
+
+    monkeypatch.setattr(release_module, "api", api)
+    monkeypatch.setattr(release_module, "pypi", lambda package, version: {})
+    monkeypatch.setattr(release_module, "source_sha", source_sha)
     monkeypatch.setattr(controller, "files", lambda: files)
     indexed = []
     monkeypatch.setattr(controller, "wait_index", lambda value: indexed.append(value))
@@ -370,16 +382,16 @@ def test_futuretensor_release_publish_verifies_both_names(
     controller.publish()
     assert dispatched == [
         (
-            "release-tokenspeed-futuretensor.yml",
-            sha,
-            "bot/futuretensor-release-1.2.4",
-            {"tag_name": "futuretensor-v1.2.4", "prerelease": False},
-            "workflow_dispatch",
+            "actions/workflows/release-tokenspeed-futuretensor.yml/dispatches",
+            {
+                "ref": "bot/futuretensor-release-1.2.4",
+                "inputs": {"tag_name": "futuretensor-v1.2.4", "prerelease": False},
+            },
         )
     ]
     assert published == [
-        ("futuretensor", "release-tokenspeed-futuretensor.yml", sha),
-        ("tokenspeed-futuretensor", "release-tokenspeed-futuretensor.yml", sha),
+        ("futuretensor", "1.2.4", "release-tokenspeed-futuretensor.yml"),
+        ("tokenspeed-futuretensor", "1.2.4", "release-tokenspeed-futuretensor.yml"),
     ]
     assert indexed == [files]
     assert controller.state["publication_files"] == files

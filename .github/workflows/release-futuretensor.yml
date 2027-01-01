@@ -12,13 +12,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: weekly-release
+  group: component-release
   cancel-in-progress: false
 
 jobs:
   version:
     name: Bump FutureTensor version
-    uses: ./.github/workflows/weekly-release-stage.yml
+    uses: ./.github/workflows/component-release-stage.yml
     with:
       stage: futuretensor-version
       previous: ''
@@ -28,7 +28,7 @@ jobs:
   publish:
     name: Publish FutureTensor
     needs: version
-    uses: ./.github/workflows/weekly-release-stage.yml
+    uses: ./.github/workflows/component-release-stage.yml
     with:
       stage: futuretensor-publish
       previous: futuretensor-version
@@ -37,7 +37,7 @@ jobs:
   dependency:
     name: Update TokenSpeed dependency
     needs: publish
-    uses: ./.github/workflows/weekly-release-stage.yml
+    uses: ./.github/workflows/component-release-stage.yml
     with:
       stage: futuretensor-dependency
       previous: futuretensor-publish

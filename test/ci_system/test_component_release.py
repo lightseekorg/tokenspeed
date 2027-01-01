@@ -38,7 +38,7 @@ ROOT = Path(__file__).parents[2]
 @pytest.fixture
 def release_module():
     spec = importlib.util.spec_from_file_location(
-        "weekly_release", ROOT / ".github/scripts/weekly-release.py"
+        "component_release", ROOT / ".github/scripts/component-release.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -48,7 +48,7 @@ def release_module():
 @pytest.fixture
 def controller(release_module, tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
-    return release_module.Release(tmp_path / "state.json", "amd")
+    return release_module.SchedulerRelease(tmp_path / "state.json", "scheduler-version")
 
 
 def test_dispatch_failure_resumes_exact_child_without_dispatching_again(
@@ -57,9 +57,9 @@ def test_dispatch_failure_resumes_exact_child_without_dispatching_again(
     calls = []
     run = {
         "head_sha": "a" * 40,
-        "head_branch": "release/0.1.4",
+        "head_branch": "bot/scheduler-release-0.1.4",
         "event": "workflow_dispatch",
-        "path": ".github/workflows/release-tokenspeed-kernel-amd.yml",
+        "path": ".github/workflows/release-tokenspeed-scheduler.yml",
         "status": "completed",
         "conclusion": "failure",
         "html_url": "https://github.com/lightseekorg/tokenspeed/actions/runs/456",
@@ -70,48 +70,43 @@ def test_dispatch_failure_resumes_exact_child_without_dispatching_again(
         return {"workflow_run_id": 456} if data is not None else run
 
     monkeypatch.setattr(release_module, "api", api)
-    workflow = "release-tokenspeed-kernel-amd.yml"
+    workflow = "release-tokenspeed-scheduler.yml"
     with pytest.raises(RuntimeError, match="Child workflow failed"):
-        controller.child(
-            workflow, "a" * 40, "release/0.1.4", {}, event="workflow_dispatch"
-        )
+        controller.child(workflow, "a" * 40, "bot/scheduler-release-0.1.4", {})
     assert json.loads(controller.path.read_text())["runs"][workflow]["id"] == 456
-    resumed = release_module.Release(controller.path, "amd")
+    monkeypatch.setenv("GITHUB_RUN_ID", "124")
+    with pytest.raises(RuntimeError, match="different component release run"):
+        release_module.SchedulerRelease(controller.path, controller.stage)
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    resumed = release_module.SchedulerRelease(controller.path, controller.stage)
     run["conclusion"] = "success"
-    assert (
-        resumed.child(
-            workflow, "a" * 40, "release/0.1.4", {}, event="workflow_dispatch"
-        )
-        == 456
-    )
+    assert resumed.child(workflow, "a" * 40, "bot/scheduler-release-0.1.4", {}) == 456
     assert sum(data is not None for _, data in calls) == 1
 
 
 def test_child_success_for_wrong_commit_cannot_advance(
     controller, release_module, monkeypatch
 ):
-    workflow = "release-tokenspeed-kernel-amd.yml"
+    workflow = "release-tokenspeed-scheduler.yml"
     controller.state["runs"][workflow] = {
         "id": 456,
         "sha": "a" * 40,
-        "ref": "release/0.1.4",
+        "ref": "bot/scheduler-release-0.1.4",
         "event": "workflow_dispatch",
     }
     monkeypatch.setattr(release_module, "api", lambda *a, **kw: {"head_sha": "b" * 40})
     with pytest.raises(RuntimeError, match="source mismatch"):
-        controller.child(
-            workflow, "a" * 40, "release/0.1.4", {}, event="workflow_dispatch"
-        )
+        controller.child(workflow, "a" * 40, "bot/scheduler-release-0.1.4", {})
     assert not controller.phase.get("complete")
 
 
 def test_ambiguous_dispatch_response_recovers_by_source_without_reposting(
     controller, release_module, monkeypatch
 ):
-    workflow = "release-tokenspeed-kernel-amd.yml"
+    workflow = "release-tokenspeed-scheduler.yml"
     controller.state["runs"][workflow] = {
         "sha": "a" * 40,
-        "ref": "release/0.1.4",
+        "ref": "bot/scheduler-release-0.1.4",
         "event": "workflow_dispatch",
         "dispatch_started": True,
     }
@@ -121,7 +116,7 @@ def test_ambiguous_dispatch_response_recovers_by_source_without_reposting(
         assert data is None
         return {
             "head_sha": "a" * 40,
-            "head_branch": "release/0.1.4",
+            "head_branch": "bot/scheduler-release-0.1.4",
             "event": "workflow_dispatch",
             "path": f".github/workflows/{workflow}",
             "status": "completed",
@@ -131,23 +126,20 @@ def test_ambiguous_dispatch_response_recovers_by_source_without_reposting(
 
     monkeypatch.setattr(release_module, "api", api)
     assert (
-        controller.child(
-            workflow, "a" * 40, "release/0.1.4", {}, event="workflow_dispatch"
-        )
-        == 456
+        controller.child(workflow, "a" * 40, "bot/scheduler-release-0.1.4", {}) == 456
     )
 
 
-def test_push_run_lookup_requires_exact_source_and_actor(
+def test_dispatch_run_lookup_requires_exact_source_and_actor(
     controller, release_module, monkeypatch
 ):
     sha = "a" * 40
 
     def api(path, *, data=None):
-        assert "head_sha=" + sha in path and "event=push" in path
+        assert "head_sha=" + sha in path and "event=workflow_dispatch" in path
         common = {
             "head_branch": "main",
-            "event": "push",
+            "event": "workflow_dispatch",
             "actor": {"login": "lightseek-bot"},
         }
         return {
@@ -158,7 +150,7 @@ def test_push_run_lookup_requires_exact_source_and_actor(
         }
 
     monkeypatch.setattr(release_module, "api", api)
-    assert controller.find_run("release-pypi.yml", sha, "main", "push") == 2
+    assert controller.find_run("release-tokenspeed-scheduler.yml", sha, "main") == 2
 
 
 def test_version_pr_does_not_wait_for_repeated_ci(release_module):
@@ -177,69 +169,6 @@ def test_version_pr_does_not_wait_for_repeated_ci(release_module):
     assert release_module.version_pr_ready(pr)
     pr["mergeable"] = "UNKNOWN"
     assert not release_module.version_pr_ready(pr)
-
-
-def test_metadata_updates_both_versions_and_keeps_kernel_boundary(
-    release_module, tmp_path, monkeypatch
-):
-    files = set(sum(release_module.PR_FILES.values(), []))
-    for name in files:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / name, path)
-    monkeypatch.chdir(tmp_path)
-    versions = {
-        package: release_module.next_version(
-            release_module.read_version(package),
-            release_module.read_version(package),
-            "",
-        )
-        for package in release_module.PACKAGES.values()
-    }
-    release_module.update_metadata("amd", versions)
-    release_module.update_metadata("kernel", versions)
-    release_module.update_metadata("engine", versions)
-    release_module.update_metadata("tokenspeed", versions)
-    assert (
-        release_module.read_version("tokenspeed-kernel")
-        == versions["tokenspeed-kernel"]
-    )
-    assert release_module.read_version("tokenspeed") == versions["tokenspeed"]
-    assert (
-        f'__version__ = "{versions["tokenspeed"]}"'
-        in Path("python/tokenspeed/version.py").read_text()
-    )
-    assert (
-        release_module.read_version("tokenspeed-engine")
-        == versions["tokenspeed-engine"]
-    )
-    deps = release_module.requirements("python/pyproject.toml")
-    assert (
-        str(deps["tokenspeed-engine"].specifier) == f'=={versions["tokenspeed-engine"]}'
-    )
-    assert (
-        f'{versions["tokenspeed-engine"]}.post20261122'
-        not in deps["tokenspeed-engine"].specifier
-    )
-    assert (
-        str(deps["tokenspeed-kernel"].specifier)
-        == f'>={versions["tokenspeed-kernel"]}.dev0'
-    )
-    assert (
-        f'{versions["tokenspeed-kernel"]}.dev20260101+gitabcdef12'
-        in deps["tokenspeed-kernel"].specifier
-    )
-    assert "tokenspeed-kernel-amd" not in deps and "tokenspeed-mla" not in deps
-    assert (
-        f'tokenspeed-kernel-amd>={versions["tokenspeed-kernel-amd"]}'
-        in Path(release_module.PR_FILES["kernel"][1]).read_text()
-    )
-    assert release_module.next_version("0.1.3", "0.1.3", "") == "0.1.4"
-    assert release_module.next_version("0.1.4", "0.1.3", "") == "0.1.5"
-    with pytest.raises(ValueError, match="reuse or downgrade"):
-        release_module.next_version("0.1.4", "0.1.3", "0.1.4")
-    with pytest.raises(ValueError, match="reuse or downgrade"):
-        release_module.next_version("0.1.3", "0.1.3", "0.1.3")
 
 
 def test_pypi_source_rejects_mixed_artifact_commits(release_module, monkeypatch):
@@ -314,35 +243,9 @@ def test_pypi_source_rejects_mixed_artifact_commits(release_module, monkeypatch)
         )
 
 
-def test_stable_index_preserves_history_and_rejects_replaced_wheels(
-    release_module, tmp_path
-):
-    name = "tokenspeed-0.1.1-py3-none-any.whl"
-    release = {
-        "assets": [
-            {
-                "name": name,
-                "browser_download_url": f"https://github.com/lightseekorg/whl/releases/download/tokenspeed-v0.1.1/{name}",
-                "digest": "sha256:" + "a" * 64,
-            }
-        ]
-    }
-    index = tmp_path / "cu130/tokenspeed/index.html"
-    index.parent.mkdir(parents=True)
-    index.write_text("previous releases\n")
-    release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
-    contents = index.read_text()
-    release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
-    assert index.read_text() == contents and contents.startswith("previous releases\n")
-    assert not (tmp_path / "nightly").exists()
-    release["assets"][0]["digest"] = "sha256:" + "b" * 64
-    with pytest.raises(RuntimeError, match="Refusing to replace"):
-        release_module.index_release(tmp_path, "cu130", "tokenspeed", release)
-
-
 def test_component_release_workflows_share_lock_and_resume_state():
     reusable = yaml.safe_load(
-        (ROOT / ".github/workflows/weekly-release-stage.yml").read_text()
+        (ROOT / ".github/workflows/component-release-stage.yml").read_text()
     )
     upload = reusable["jobs"]["stage"]["steps"][-1]
     assert upload["if"] == "always()" and upload["with"]["overwrite"] is True
@@ -353,7 +256,7 @@ def test_component_release_workflows_share_lock_and_resume_state():
         )
         assert set(pipeline.get("on") or pipeline.get(True)) == {"workflow_dispatch"}
         assert pipeline["concurrency"] == {
-            "group": "weekly-release",
+            "group": "component-release",
             "cancel-in-progress": False,
         }
         jobs = {"version": "", "publish": f"{component}-version"}
@@ -362,230 +265,12 @@ def test_component_release_workflows_share_lock_and_resume_state():
         assert pipeline["jobs"].keys() == jobs.keys()
         for job, previous in jobs.items():
             stage = pipeline["jobs"][job]
-            assert stage["uses"] == "./.github/workflows/weekly-release-stage.yml"
+            assert stage["uses"] == "./.github/workflows/component-release-stage.yml"
             assert stage["with"]["stage"] == f"{component}-{job}"
             assert stage["with"]["previous"] == previous
         assert pipeline["jobs"]["publish"]["needs"] == "version"
         if "dependency" in jobs:
             assert pipeline["jobs"]["dependency"]["needs"] == "publish"
-
-
-@pytest.fixture
-def publication_state(release_module):
-    versions = {
-        package: "0.1.4"
-        for package in (*release_module.PACKAGES.values(), "tokenspeed-mla")
-    }
-    stages = {stage: {"complete": True} for stage in release_module.STAGES[:-1]}
-    for stage, letter in zip(release_module.PACKAGES, "abdc"):
-        stages[stage]["sha"] = letter * 40
-    stages["docker"]["image"] = "lightseekorg/tokenspeed:0.1.4"
-    runs = {}
-    for i, (workflow, stage, event) in enumerate(
-        (
-            ("release-tokenspeed-kernel-amd.yml", "amd", "workflow_dispatch"),
-            ("release-tokenspeed-kernel.yml", "kernel", "workflow_dispatch"),
-            ("release-tokenspeed-kernel-rocm.yml", "kernel", "workflow_dispatch"),
-            ("release-tokenspeed-engine.yml", "engine", "workflow_dispatch"),
-            ("release-pypi.yml", "tokenspeed", "push"),
-            ("publish-release-docker.yml", "tokenspeed", "workflow_dispatch"),
-        ),
-        1,
-    ):
-        runs[workflow] = {
-            "id": i,
-            "sha": stages[stage]["sha"],
-            "ref": (
-                "main"
-                if event == "push"
-                else release_module.Release.branch(stage, "0.1.4")
-            ),
-            "event": event,
-            "complete": True,
-        }
-    return {"run_id": "123", "versions": versions, "stages": stages, "runs": runs}
-
-
-def test_oversized_generated_notes_publish_bounded_body_with_all_links(
-    release_module, publication_state, tmp_path, monkeypatch
-):
-    monkeypatch.setenv("GITHUB_RUN_ID", "123")
-    path = tmp_path / "state.json"
-    path.write_text(json.dumps(publication_state))
-    release = release_module.Release(path, "release")
-    generated = (
-        "- Change 中文: https://github.com/lightseekorg/tokenspeed/pull/1\n" * 3000
-    )
-    body = []
-    monkeypatch.setattr(release, "release_exists", lambda *args: False)
-
-    def api(path, *, data=None):
-        if data is None:
-            return [{"tag_name": "v0.1.3", "draft": False, "prerelease": False}]
-        assert (
-            path == "releases/generate-notes" and data["previous_tag_name"] == "v0.1.3"
-        )
-        assert data["target_commitish"] == "c" * 40
-        return {"body": generated}
-
-    def command(*args, **kwargs):
-        if args[:2] == ("git", "ls-remote"):
-            return "c" * 40 + "\t" + args[-1]
-        assert args[:3] == ("gh", "release", "create")
-        text = Path(args[args.index("--notes-file") + 1]).read_text()
-        # Model the actual API limit, including gh's server-generated notes path.
-        submitted = text + (generated if "--generate-notes" in args else "")
-        assert len(submitted) <= 125000
-        body.append(submitted)
-        return ""
-
-    monkeypatch.setattr(release_module, "api", api)
-    monkeypatch.setattr(release_module, "command", command)
-    monkeypatch.setattr(
-        release_module,
-        "request",
-        lambda *a, **kw: {"body": body[-1], "draft": False, "prerelease": False},
-    )
-    release.release()
-    assert len(body[0].encode()) <= 100000
-    assert "Biweekly component versions" in body[0]
-    for package, version in publication_state["versions"].items():
-        assert f"https://pypi.org/project/{package}/{version}/" in body[0]
-    assert "tokenspeed-kernel-v0.1.4-rocm72" in body[0]
-    assert "https://lightseek.org/whl/cu130/" in body[0]
-    assert "actions/runs/5" in body[0]
-    assert body[0].endswith(
-        "**Full Changelog**: https://github.com/lightseekorg/tokenspeed/compare/v0.1.3...v0.1.4\n"
-    )
-
-
-def test_release_only_recovery_validates_origin_and_never_republishes(
-    release_module, publication_state, tmp_path, monkeypatch
-):
-    monkeypatch.setenv("GITHUB_RUN_ID", "999")
-    path = tmp_path / "state.json"
-    path.write_text(json.dumps(publication_state))
-    with pytest.raises(RuntimeError, match="different weekly run"):
-        release_module.Release(path, "release")
-    with pytest.raises(RuntimeError, match="release stage"):
-        release_module.Release(path, "amd", resume_run_id="123")
-    with pytest.raises(RuntimeError, match="different weekly run"):
-        release_module.Release(path, "release", resume_run_id="456")
-    release = release_module.Release(path, "release", resume_run_id="123")
-    source = {
-        "status": "completed",
-        "path": ".github/workflows/weekly-release.yml",
-        "head_branch": "main",
-        "head_repository": {"full_name": release_module.REPO},
-        "event": "workflow_dispatch",
-    }
-    jobs = [
-        {"name": f"{stage} / stage", "conclusion": "success"}
-        for stage in release_module.STAGES[:-1]
-    ]
-
-    def api(path, *, data=None):
-        assert data is None
-        if path == "actions/runs/123":
-            return source
-        record = next(
-            r
-            for r in release.state["runs"].values()
-            if path == f"actions/runs/{r['id']}"
-        )
-        workflow = next(w for w, r in release.state["runs"].items() if r is record)
-        return {
-            "status": "completed",
-            "conclusion": "success",
-            "head_sha": record["sha"],
-            "head_branch": record["ref"],
-            "event": record["event"],
-            "actor": {"login": "lightseek-bot"},
-            "path": f".github/workflows/{workflow}",
-            "head_repository": {"full_name": release_module.REPO},
-            "html_url": f"https://github.com/{release_module.REPO}/actions/runs/{record['id']}",
-        }
-
-    manifest = {
-        "manifests": [
-            {"platform": {"os": "linux", "architecture": a}} for a in ("amd64", "arm64")
-        ]
-    }
-
-    def command(*args, **kwargs):
-        if args[:2] == ("docker", "buildx"):
-            return json.dumps(manifest)
-        assert args[:2] == ("gh", "api") and "--paginate" in args
-        return json.dumps([{"jobs": jobs}])
-
-    monkeypatch.setattr(release_module, "api", api)
-    monkeypatch.setattr(release_module, "command", command)
-    monkeypatch.setattr(
-        release_module, "source_sha", lambda p, v, w: release.state["runs"][w]["sha"]
-    )
-    monkeypatch.setattr(release, "wheelhouse", lambda *a: {})
-    monkeypatch.setattr(release, "guard", lambda: None)
-    monkeypatch.setattr(
-        release, "release", lambda: setattr(release, "page_verified", True)
-    )
-    monkeypatch.setattr(release, "cleanup", lambda: None)
-    release.run("")
-    assert release.publications_verified and release.phase["complete"]
-    assert release.state["versions"] == publication_state["versions"]
-    assert release.state["resumed_by_run_id"] == "999"
-    source["status"] = "in_progress"
-    with pytest.raises(RuntimeError, match="completed release run"):
-        release.validate_recovery()
-    source["status"] = "completed"
-    jobs[-1]["conclusion"] = "failure"
-    with pytest.raises(RuntimeError, match="all publication stages"):
-        release.validate_recovery()
-    jobs[-1]["conclusion"] = "success"
-    release.state["runs"]["release-tokenspeed-engine.yml"]["sha"] = "e" * 40
-    with pytest.raises(RuntimeError, match="source mismatch"):
-        release.verify_publications()
-
-
-def test_cleanup_deletes_only_expected_refs_and_refuses_moved_branches(
-    release_module, publication_state, tmp_path, monkeypatch
-):
-    monkeypatch.setenv("GITHUB_RUN_ID", "123")
-    path = tmp_path / "state.json"
-    path.write_text(json.dumps(publication_state))
-    release = release_module.Release(path, "release")
-    refs = {
-        f"refs/heads/{release.branch(s, '0.1.4')}": publication_state["stages"][s][
-            "sha"
-        ]
-        for s in release_module.PACKAGES
-    }
-    deleted = []
-
-    def command(*args, **kwargs):
-        if args[:2] == ("git", "ls-remote"):
-            return f"{refs[args[-1]]}\t{args[-1]}" if args[-1] in refs else ""
-        ref = args[-1][1:]
-        assert (
-            args[:2] == ("git", "push")
-            and args[2] == f"--force-with-lease={ref}:{refs[ref]}"
-        )
-        deleted.append(ref)
-        del refs[ref]
-        return ""
-
-    monkeypatch.setattr(release_module, "command", command)
-    with pytest.raises(RuntimeError, match="verified publications"):
-        release.cleanup()
-    release.publications_verified = release.page_verified = True
-    moved = "refs/heads/release/kernel-0.1.4"
-    refs[moved] = "d" * 40
-    with pytest.raises(RuntimeError, match="branch that moved"):
-        release.cleanup()
-    assert not deleted
-    refs[moved] = "b" * 40
-    release.cleanup()
-    release.cleanup()
-    assert len(deleted) == 4 and not refs and release.phase["branches_cleaned"]
 
 
 def test_source_tree_check_catches_unreleased_changes(
@@ -646,89 +331,6 @@ def test_rocm_release_checks_updated_amd_requirement(tmp_path, monkeypatch):
     exec(compile(code, "rocm-release-metadata", "exec"), {})
 
 
-def test_stable_index_retries_after_concurrent_nightly_push(
-    controller, release_module, tmp_path, monkeypatch
-):
-    import subprocess
-
-    real_command = release_module.command
-    bare = tmp_path / "remote.git"
-    real_command("git", "init", "--bare", "-q", str(bare))
-    writer = tmp_path / "writer"
-    real_command("git", "clone", str(bare), str(writer))
-    real_command("git", "switch", "-c", "gh-pages", cwd=writer)
-    real_command("git", "config", "user.name", "lightseek-bot", cwd=writer)
-    real_command("git", "config", "user.email", release_module.IDENTITY, cwd=writer)
-    (writer / "index.html").write_text("<!DOCTYPE html>\n")
-    real_command("git", "add", ".", cwd=writer)
-    real_command("git", "commit", "-q", "-s", "-m", "fixture index", cwd=writer)
-    real_command("git", "push", "origin", "HEAD:gh-pages", cwd=writer)
-    controller.state["versions"] = {
-        p: "0.1.4" for p in release_module.PACKAGES.values()
-    }
-    controller.state["stages"].update(
-        {s: {"sha": "a" * 40} for s in release_module.PACKAGES}
-    )
-
-    def wheelhouse(tag, sha, count):
-        if tag.startswith("tokenspeed-kernel-v"):
-            assert count == (3 if tag.endswith("-rocm72") else 6)
-        name = f"{tag}-py3-none-any.whl"
-        return {
-            "assets": [
-                {
-                    "name": name,
-                    "browser_download_url": f"https://github.com/lightseekorg/whl/releases/download/{tag}/{name}",
-                    "digest": "sha256:" + "a" * 64,
-                }
-            ]
-        }
-
-    monkeypatch.setattr(controller, "wheelhouse", wheelhouse)
-
-    def command(*args, cwd=None, env=None):
-        if args[:2] == ("git", "clone"):
-            args = (*args[:5], str(bare), args[-1])
-        if args[:3] == ("git", "remote", "get-url"):
-            return "https://github.com/lightseekorg/whl.git"
-        if args[:2] == ("gh", "api"):
-            path = args[2].split("/contents/", 1)[1].split("?", 1)[0]
-            return base64.b64encode(
-                real_command("git", "show", f"gh-pages:{path}", cwd=bare).encode()
-                + b"\n"
-            ).decode()
-        return real_command(*args, cwd=cwd, env=env)
-
-    real_run = subprocess.run
-    pushed = []
-
-    def run(args, **kwargs):
-        if args[:2] == ["git", "push"]:
-            if not pushed:
-                (writer / "nightly.txt").write_text("concurrent nightly\n")
-                real_command("git", "add", ".", cwd=writer)
-                real_command(
-                    "git", "commit", "-q", "-s", "-m", "fixture nightly", cwd=writer
-                )
-                real_command("git", "push", "origin", "HEAD:gh-pages", cwd=writer)
-            result = real_run(args, **kwargs)
-            pushed.append(result.returncode)
-            return result
-        return real_run(args, **kwargs)
-
-    monkeypatch.setattr(release_module, "command", command)
-    monkeypatch.setattr(release_module.subprocess, "run", run)
-    controller.index()
-    assert pushed == [1, 0]
-    assert (
-        real_command("git", "show", "gh-pages:nightly.txt", cwd=bare)
-        == "concurrent nightly"
-    )
-    assert "tokenspeed-v0.1.4" in real_command(
-        "git", "show", "gh-pages:cu130/tokenspeed/index.html", cwd=bare
-    )
-
-
 def test_version_pr_refuses_requested_changes_and_conflicts(release_module):
     pr = {
         "isDraft": False,
@@ -784,10 +386,8 @@ def version_repository(release_module, tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.mkdir()
     for name in {
-        *sum(release_module.PR_FILES.values(), []),
-        release_module.PROJECTS["tokenspeed-scheduler"],
-        release_module.PROJECTS["tokenspeed-mla"],
-        release_module.PROJECTS["tokenspeed-futuretensor"],
+        *release_module.PROJECTS.values(),
+        "tokenspeed-kernel/python/setup.py",
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
     }:
         path = source / name
@@ -803,125 +403,32 @@ def version_repository(release_module, tmp_path, monkeypatch):
     return source
 
 
-def test_main_ci_inherits_only_unchanged_inputs_and_retries_once(
-    controller, release_module, version_repository, monkeypatch, tmp_path
-):
-    command = release_module.command
-    workflows = version_repository / ".github/workflows"
-    workflows.mkdir(parents=True)
-    names = ("lint.yml", "kernel.yml", "old.yml", "release-pypi.yml")
-    for name in names:
-        push = {"branches": ["main"]}
-        if name == "kernel.yml":
-            push["paths"] = [
-                "tokenspeed-kernel/test/**",
-                "!tokenspeed-kernel/test/amd/**",
-            ]
-        (workflows / name).write_text(yaml.safe_dump({"on": {"push": push}}))
-    kernel = version_repository / "tokenspeed-kernel/test/test_kernel.py"
-    kernel.parent.mkdir(parents=True)
-    kernel.write_text("# kernel test input\n")
-    command("git", "add", ".")
-    command("git", "commit", "-s", "-m", "CI inputs")
-    tested = command("git", "rev-parse", "HEAD")
-    ignored = kernel.parent / "amd/test_amd.py"
-    ignored.parent.mkdir()
-    ignored.write_text("# excluded input\n")
-    command("git", "add", ".")
-    command("git", "commit", "-s", "-m", "AMD input")
-    (version_repository / "README.md").write_text("Documentation\n")
-    command("git", "add", ".")
-    command("git", "commit", "-s", "-m", "docs")
-    head = command("git", "rev-parse", "HEAD")
-    bare = tmp_path / "origin.git"
-    command("git", "clone", "--bare", str(version_repository), str(bare))
-    command("git", "remote", "add", "origin", str(bare))
-    catalog = [
-        {
-            "id": i + 1,
-            "path": f".github/workflows/{name}",
-            "state": "disabled_manually" if name == "old.yml" else "active",
-        }
-        for i, name in enumerate(names)
-    ]
-    runs = {}
-    reruns = []
-
-    def pages(path, key):
-        if key == "workflows":
-            return catalog
-        workflow_id = int(path.split("/")[2])
-        sha = head if workflow_id == 1 else tested
-        run = {
-            "id": workflow_id,
-            "head_sha": sha,
-            "head_branch": "main",
-            "event": "push",
-            "path": catalog[workflow_id - 1]["path"]
-            + ("@refs/heads/main" if workflow_id == 1 else ""),
-            "status": "completed",
-            "conclusion": "success" if workflow_id == 1 else "failure",
-            "run_attempt": 1,
-        }
-        runs[workflow_id] = run
-        return [run]
-
-    def retry_command(*args, **kwargs):
-        if args[:3] == ("gh", "run", "rerun"):
-            run_id = int(args[3])
-            saved = json.loads(controller.path.read_text())["main_ci"]["workflows"]
-            assert saved[runs[run_id]["path"]]["retry"]["requested"] is False
-            assert args[-3:] == ("--repo", release_module.REPO, "--failed")
-            reruns.append(run_id)
-            return ""
-        return command(*args, **kwargs)
-
-    def finish_retry():
-        runs[2].update(run_attempt=2, conclusion="success")
-
-    monkeypatch.setattr(release_module, "pages", pages)
-    monkeypatch.setattr(
-        release_module, "api", lambda path: runs[int(path.split("/")[-1])]
-    )
-    monkeypatch.setattr(release_module, "command", retry_command)
-    monkeypatch.setattr(controller, "pause", finish_retry)
-    controller.check_main_ci()
-    ci = controller.state["main_ci"]
-    assert ci["validated"] and ci["sha"] == head
-    assert set(ci["workflows"]) == {catalog[0]["path"], catalog[1]["path"]}
-    assert ci["workflows"][catalog[1]["path"]]["sha"] == tested
-    assert reruns == [2]
-    runs[2]["conclusion"] = "failure"
-    resumed = release_module.Release(controller.path, "amd")
-    with pytest.raises(RuntimeError, match="Main CI failed after retry"):
-        resumed.check_main_ci()
-    assert reruns == [2]
-
-
 def test_version_diff_rejects_non_version_changes_in_metadata_file(
     controller, release_module, version_repository
 ):
     command = release_module.command
     base = command("git", "rev-parse", "HEAD")
-    versions = {
-        p: release_module.next_version(
-            release_module.read_version(p), release_module.read_version(p), ""
-        )
-        for p in release_module.PACKAGES.values()
-    }
-    controller.state["versions"] = versions
-    release_module.update_metadata("amd", versions)
+    current = release_module.read_version(controller.package)
+    controller.state.update(
+        versions={
+            controller.package: release_module.next_version(current, current, "")
+        },
+        initial_versions={controller.package: current},
+    )
+    controller.update_metadata(controller.stage)
     command("git", "add", ".")
     command("git", "commit", "-s", "-m", "version metadata")
     head = command("git", "rev-parse", "HEAD")
-    controller.verify_version_diff("amd", base, head)
+    controller.verify_version_diff(controller.stage, base, head)
     command("git", "checkout", "--detach", head)
-    metadata = Path(release_module.PR_FILES["amd"][0])
+    metadata = Path(controller.pr_files[controller.stage][0])
     metadata.write_text(metadata.read_text() + "\n# extra non-version change\n")
     command("git", "add", ".")
     command("git", "commit", "-s", "--amend", "--no-edit")
     with pytest.raises(RuntimeError, match="outside the expected metadata"):
-        controller.verify_version_diff("amd", base, command("git", "rev-parse", "HEAD"))
+        controller.verify_version_diff(
+            controller.stage, base, command("git", "rev-parse", "HEAD")
+        )
 
 
 def test_version_fast_forward_refuses_main_race(
@@ -929,17 +436,17 @@ def test_version_fast_forward_refuses_main_race(
 ):
     command = release_module.command
     base = command("git", "rev-parse", "HEAD")
-    versions = {
-        p: release_module.next_version(
-            release_module.read_version(p), release_module.read_version(p), ""
-        )
-        for p in release_module.PACKAGES.values()
-    }
-    controller.state.update(versions=versions, main_ci={"sha": base, "validated": True})
+    current = release_module.read_version(controller.package)
+    controller.state.update(
+        versions={
+            controller.package: release_module.next_version(current, current, "")
+        },
+        initial_versions={controller.package: current},
+    )
     bare = tmp_path / "origin.git"
     command("git", "clone", "--bare", str(version_repository), str(bare))
     command("git", "remote", "add", "origin", str(bare))
-    release_module.update_metadata("amd", versions)
+    controller.update_metadata(controller.stage)
     command("git", "add", ".")
     command("git", "commit", "-s", "-m", "version metadata")
     head = command("git", "rev-parse", "HEAD")
@@ -970,7 +477,7 @@ def test_version_fast_forward_refuses_main_race(
     monkeypatch.setattr(release_module, "command", racing_command)
     monkeypatch.setattr(release_module, "merge_policy", lambda: True)
     with pytest.raises(release_module.subprocess.CalledProcessError):
-        controller.fast_forward_version("amd", pr)
+        controller.fast_forward_version(controller.stage, pr)
     assert command("git", "ls-remote", "origin", "refs/heads/main").split()[0] == other
 
 
@@ -1086,7 +593,7 @@ def test_component_metadata_prs_replay_exact_diffs_without_downstream_version_bu
     current = release_module.read_version(package)
     version = release_module.next_version(current, current, "")
     runtime = release_module.read_version("tokenspeed")
-    kernel = release_module.read_version("tokenspeed-kernel")
+    kernel = Path("tokenspeed-kernel/python/setup.py").read_text()
     controller = controller_type(tmp_path / "state.json", f"{component}-version")
     dependency_path = controller.pr_files[f"{component}-dependency"][0]
     controller.state.update(
@@ -1117,7 +624,7 @@ def test_component_metadata_prs_replay_exact_diffs_without_downstream_version_bu
         == f"{operator}{version}"
     )
     assert release_module.read_version("tokenspeed") == runtime
-    assert release_module.read_version("tokenspeed-kernel") == kernel
+    assert Path("tokenspeed-kernel/python/setup.py").read_text() == kernel
     command("git", "add", ".")
     command("git", "commit", "-s", "-m", "component dependency")
     dependency.verify_version_diff(
@@ -1392,10 +899,11 @@ def test_stable_engine_requires_exact_pin_and_published_source(
     release_module, version_repository, monkeypatch
 ):
     git = lambda *args: release_module.command("git", *args)
-    versions = {
-        p: release_module.read_version(p) for p in release_module.PACKAGES.values()
-    }
-    release_module.update_metadata("tokenspeed", versions)
+    version = release_module.read_version("tokenspeed-engine")
+    metadata = Path(release_module.PROJECTS["tokenspeed"])
+    release_module.replace(
+        str(metadata), r'"tokenspeed-engine[^"]+"', f'"tokenspeed-engine=={version}"'
+    )
     git("add", ".")
     git("commit", "--allow-empty", "-s", "-m", "Pin stable engine")
     sha = git("rev-parse", "HEAD")
@@ -1404,8 +912,7 @@ def test_stable_engine_requires_exact_pin_and_published_source(
     with pytest.raises(RuntimeError, match="missing or has yanked"):
         release_module.verify_stable_engine()
     monkeypatch.setattr(release_module, "source_sha", lambda *args: sha)
-    assert release_module.verify_stable_engine() == versions["tokenspeed-engine"]
-    metadata = Path(release_module.PROJECTS["tokenspeed"])
+    assert release_module.verify_stable_engine() == version
     pinned = metadata.read_text()
     metadata.write_text(pinned.replace("tokenspeed-engine==", "tokenspeed-engine>="))
     with pytest.raises(RuntimeError, match="must pin"):

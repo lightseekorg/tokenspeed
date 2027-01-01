@@ -111,7 +111,7 @@ If publication fails, recover the recorded run instead of starting a new release
 1. Inspect the recorded child run and repair the failure.
 2. In **Scheduler release pipeline**, select **Re-run failed jobs**.
 
-The `weekly-state-scheduler-*` artifacts retain the reserved version, PRs, pinned
+The `component-release-state-scheduler-*` artifacts retain the reserved version, PRs, pinned
 source, and publisher run. A rerun never dispatches the publisher again. Start a
 new pipeline only for a new release, not to recover a partial one. Pinned
 scheduler release branches remain available for recovery. If `main` moves after
@@ -150,7 +150,7 @@ stop the MLA pipeline.
 
 To recover a failed publication:
 
-1. Inspect the recorded child run and `weekly-state-mla-*` artifacts, and then
+1. Inspect the recorded child run and `component-release-state-mla-*` artifacts, and then
    repair the failure.
 2. In **MLA release pipeline**, select **Re-run failed jobs**.
 
@@ -194,7 +194,7 @@ If publication or the dependency update fails, recover the recorded run:
 1. Inspect the failed stage and repair the failure.
 2. In **FutureTensor release pipeline**, select **Re-run failed jobs**.
 
-The `weekly-state-futuretensor-*` artifacts retain the reserved version, PRs,
+The `component-release-state-futuretensor-*` artifacts retain the reserved version, PRs,
 pinned source, and publisher run. A rerun never dispatches the publisher again.
 Start a new pipeline only for a new release, not to recover a partial one. Pinned
 FutureTensor release branches remain available for recovery. If `main` moves
