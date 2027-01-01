@@ -32,6 +32,10 @@ class Heap(NamedTuple):
     def addresses(self):
         return self.buffer.addr, self.signals.addr
 
+    @property
+    def buffer_size(self):
+        return self.size - _reserve(self.world_size)
+
 
 # ACLSHMEM is initialized once and never finalized: the library cleans up when the process exits.
 _heap: Optional[Heap] = None
@@ -41,6 +45,8 @@ _failed = False
 # Whether the rank failed, the size and the domain of its heap or zeros without one, the size it asks for, the
 # unique ID length.
 _STATE = struct.Struct("!?qQqq")
+# The symmetric buffer size and domain this rank can reuse for the load, or zeros without one.
+_USABLE = struct.Struct("!qQ")
 
 
 def _domain_id(unique_id):
@@ -104,6 +110,20 @@ def _collective_step(process_group, device, operation):
     if any(report[0] for report in reports):
         raise RuntimeError("Fail to init ACLSHMEM on another rank")
     return result
+
+
+def reusable_buffer_bytes(process_group, device, rank, world_size):
+    """Return the symmetric buffer capacity every rank can reuse for this load, or zero."""
+    if world_size == 1 or device.type != "npu":
+        return 0
+    heap = _heap if not _failed else None
+    usable = (heap is not None and heap.device_index == device.index and
+              (heap.rank, heap.world_size) == (rank, world_size))
+    record = _USABLE.pack(heap.buffer_size if usable else 0, heap.domain if usable else 0)
+    capacities, domains = zip(*(_USABLE.unpack(entry) for entry in collect_records(record, process_group, device)))
+    if len(set(capacities)) == 1 and len(set(domains)) == 1:
+        return capacities[0]
+    return 0
 
 
 def ensure_initialized(process_group, device, rank, world_size, device_buffer_size):

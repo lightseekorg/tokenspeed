@@ -13,6 +13,7 @@
 
 #include "futuretensor/base/assert.h"
 #include "futuretensor/base/status.h"
+#include "futuretensor/gpu/aclshmem.h"
 #include "futuretensor/gpu/cuda.h"
 #include "futuretensor/gpu/nccl.h"
 
@@ -20,6 +21,7 @@ namespace futuretensor {
 namespace {
 
 test::FakeGpu* gpu = nullptr;
+thread_local int current_device = 0;
 
 int Allocate(void** pointer, std::size_t size) {
   *pointer = gpu->fail_alloc ? nullptr : std::malloc(size);
@@ -74,7 +76,11 @@ const Api& GetApi() {
   static const Api api{
       .mem_alloc = Allocate,
       .mem_free = Free,
-      .set_device = [](int) { return kSuccess; },
+      .set_device =
+          [](int device) {
+            current_device = device;
+            return kSuccess;
+          },
       .device_get_pci_bus_id = [](char*, int, int) { return 1; },
       .stream_synchronize =
           [](StreamHandle) {
@@ -221,4 +227,68 @@ Error WaitSignal(int peer, Communicator communicator, cuda::StreamHandle stream)
 }
 
 }  // namespace nccl
+
+namespace aclshmem {
+
+Result<> Acquire(Window window, int rank, int world_size) {
+  if (window.buffer == nullptr || window.signals == nullptr) {
+    co_return InvalidArgument("Missing ACLSHMEM symmetric buffer or signal words");
+  }
+  if (rank < 0 || rank >= world_size) {
+    co_return InvalidArgument("ACLSHMEM PE does not match rank={} of {}", rank, world_size);
+  }
+  std::lock_guard lock{gpu->mutex};
+  if (gpu->fail_shmem_acquire) {
+    co_return FailedPrecondition("Another multi-rank NPU load with transfers is already active");
+  }
+  auto& slot = gpu->ranks.at(rank);
+  slot.buffer = static_cast<char*>(window.buffer);
+  slot.size = gpu->shmem_buffer_size;
+  ++gpu->shmem_acquires;
+  co_return OkStatus();
+}
+
+void Release(bool failed) {
+  std::lock_guard lock{gpu->mutex};
+  ++gpu->shmem_releases;
+  if (failed) {
+    ++gpu->shmem_poisoned;
+  }
+}
+
+Status PutSignal(void* source, std::size_t bytes, int peer, std::size_t offset, cuda::StreamHandle) {
+  std::unique_lock lock{gpu->mutex};
+  auto& sender = gpu->ranks.at(current_device);
+  auto& destination = gpu->ranks.at(peer);
+  if (sender.buffer == nullptr || destination.buffer == nullptr || offset > destination.size ||
+      bytes > destination.size - offset) {
+    return Unavailable("Fail to call aclshmemx_putmem_on_stream");
+  }
+  gpu->puts.emplace_back(sender.id, peer);
+  if (gpu->fail_second_put && gpu->puts.size() == 2) {
+    lock.unlock();
+    gpu->forwarding.Notify();
+    gpu->resume.WaitForNotification();
+    return Unavailable("Fail to call aclshmemx_putmem_on_stream");
+  }
+  if (bytes != 0) {
+    std::memcpy(destination.buffer + offset, source, bytes);
+  }
+  ++destination.signals.at(sender.id);
+  return OkStatus();
+}
+
+Status WaitSignal(int peer, cuda::StreamHandle) {
+  std::lock_guard lock{gpu->mutex};
+  auto& receiver = gpu->ranks.at(current_device);
+  int& pending = receiver.signals.at(peer);
+  if (pending == 0) {
+    return Unavailable("Fail to call aclshmemx_signal_wait_until_on_stream");
+  }
+  --pending;
+  gpu->waits.emplace_back(peer, receiver.id);
+  return OkStatus();
+}
+
+}  // namespace aclshmem
 }  // namespace futuretensor

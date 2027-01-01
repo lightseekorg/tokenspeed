@@ -352,6 +352,10 @@ class safe_open:  # pylint: disable=invalid-name
                                     memory_fraction=memory_fraction,
                                     staging_budget=budget.allow_host,
                                     staging_buffer_size=requested_staging_buffer_size)
+        shmem_capacity = 0
+        if self._process_group is not None and self._device.type == "npu" and self._plan.needs_transfers:
+            shmem_capacity = npu_shmem.reusable_buffer_bytes(self._process_group, self._device, self._rank,
+                                                             self._world_size)
         sizes = None
         if kept is not None:
             # Release is collective, so all ranks must make the same adoption decision.
@@ -365,6 +369,12 @@ class safe_open:  # pylint: disable=invalid-name
             if self._adopted_window is None:
                 del _kept_transfer_windows[self._communicator_address]
                 kept.release()
+        elif shmem_capacity:
+            try:
+                # The symmetric buffer is already allocated in the ACLSHMEM heap, so reuse does not take free memory.
+                sizes = resolve(device_budget=shmem_capacity, device_buffer_size=requested_device_buffer_size)
+            except ValueError:
+                pass
         if sizes is None:
             sizes = resolve(device_budget=budget.allow_gpu, device_buffer_size=requested_device_buffer_size)
         self.staging_buffer_size, self.device_buffer_size, self._aligned_maximum_tensor_size = sizes

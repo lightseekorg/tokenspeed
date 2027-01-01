@@ -4,6 +4,7 @@
 
 import contextlib
 from dataclasses import dataclass
+from dataclasses import replace
 import socket
 import sys
 import types
@@ -239,6 +240,62 @@ def test_only_shared_entries_need_symmetric_memory(machine, weights, monkeypatch
     loader._create_native_loader()
     assert native.call_args.kwargs["shmem"] == (256, 128)
     assert npu_shmem._heap.buffer.length >= loader.device_buffer_size
+
+
+def test_reusable_buffer_bytes_requires_every_rank_to_share_the_same_heap(monkeypatch, npu, shmem):
+    del shmem
+    Exchange(monkeypatch, rank=0)
+    assert npu_shmem.reusable_buffer_bytes(GROUP, npu, 0, 2) == 0
+
+    npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
+    expected = npu_shmem._heap.buffer_size
+    assert expected == 65 * MIB
+    assert npu_shmem.reusable_buffer_bytes(GROUP, npu, 0, 2) == expected
+
+    # A peer without an initialized heap, in another domain, or on another device cancels reuse for all ranks.
+    for peer_record in (npu_shmem._USABLE.pack(0, 0), npu_shmem._USABLE.pack(expected, npu_shmem._heap.domain ^ 1)):
+        Exchange(monkeypatch, rank=0, peer_records=[peer_record])
+        assert npu_shmem.reusable_buffer_bytes(GROUP, npu, 0, 2) == 0
+    Exchange(monkeypatch, rank=0)
+    assert npu_shmem.reusable_buffer_bytes(GROUP, torch.device("npu:1"), 0, 2) == 0
+
+
+def test_shared_npu_load_reuses_symmetric_buffer_without_recharging_free_memory(machine, weights, monkeypatch, npu,
+                                                                                shmem):
+    del shmem
+    Exchange(monkeypatch, rank=0)
+    gib = 1 << 30
+    npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 4 * gib)
+    assert npu_shmem._heap.buffer_size == 4 * gib + MIB
+
+    def raise_local(_self, error, _message):
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(loader_module.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(loader_module.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(loader_module.safe_open, "_raise_if_any_rank_failed", raise_local)
+    # After the 4 GiB ACLSHMEM heap is allocated from 8 GiB free, less than 2 GiB of budget remains.
+    machine.budget = replace(machine.budget, allow_gpu=2 * gib - MIB, local_ranks=2)
+
+    monkeypatch.setattr(loader_module, "collect_records", lambda record, _group, _device: [record, record])
+    shared = loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False, device_buffer_size=4 * gib)
+    assert shared.device_buffer_size == 4 * gib
+
+    # Default sizing also reuses the initialized symmetric buffer capacity without exceeding it.
+    default_shared = loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False)
+    assert default_shared.device_buffer_size <= npu_shmem._heap.buffer_size
+
+    # A disjoint load allocates a fresh local buffer and still enforces the free-memory budget.
+    def disjoint_collect(record, _group, _device):
+        if len(record) == 1:
+            return [record, bytes([0])]
+        # Differ only in the trailing selection digest so _prepare exchanges full selections.
+        return [record, record[:-8] + bytes(b ^ 1 for b in record[-8:])]
+
+    monkeypatch.setattr(loader_module, "collect_records", disjoint_collect)
+    with pytest.raises(ValueError, match="exceeds resource budget"):
+        loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False, device_buffer_size=4 * gib)
 
 
 def test_npu_devices_are_driven_by_torch_npu(monkeypatch, npu):
