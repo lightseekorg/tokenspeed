@@ -1097,6 +1097,16 @@ The dispatch limits producers to the device's CU count. Separate workgroups
 project up to 128 rows onto 64 columns with four wavefronts, accumulating
 three slices of 256 input columns in FP32.
 
+When the TP8 Iris gather feeds this packed sort, the gather writes one
+absolute maximum for each BF16 latent row into the inactive rendezvous
+bank, leaving the current bank and epoch unchanged. The next in-gather
+rendezvous clears that bank before advancing the epoch. A workgroup per
+row in the sort reduces these nonnegative FP32 maxima, computes the
+tensor-wide scale and writes the FP8 latent. Stream order makes every maximum
+available before the sort starts. This removes the inter-row wait in the
+gather while retaining the same per-tensor quantization. In this mode
+each publisher handles 256 latent columns or 512 shared SiTU columns.
+
 The general path in `_triton/kimi3_sigmoid_topk.py` sets each row's bits
 in global expert masks and increments an arrival counter. Through 32 rows,
 each row places its own routes after all rows arrive. From 33 rows, a
