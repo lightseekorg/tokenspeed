@@ -957,9 +957,10 @@ class HostDataPlane:
         # The host's matcher entries (``set_grammar_entries``), with grammar
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
-        # ``prefills``: whether this engine's role runs prefills at all.
         self._gc_hooks = GcHooks(
-            full_collection_interval=FULL_COLLECTION_INTERVAL, prefills=prefills
+            full_collection_interval=FULL_COLLECTION_INTERVAL,
+            # Whether this engine's role runs prefills at all.
+            wait_for_prefill=prefills,
         )
         self._signal_emitter = None
 

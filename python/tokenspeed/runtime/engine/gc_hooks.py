@@ -77,7 +77,7 @@ _MAX_INTERVALS_WITHOUT_PREFILL = 8
 # CPython lets pass before it starts a full collection (10 by default). The
 # hooks' collections reset that count long before it gets here; this bound only
 # matters for a process that keeps allocating without forwarding.
-_SERVING_GEN2_THRESHOLD = 10_000 * _MAX_INTERVALS_WITHOUT_PREFILL
+_SERVING_GEN2_THRESHOLD = 10_000
 
 
 def freeze_startup_heap() -> None:
@@ -142,13 +142,15 @@ class GcHooks:
     batch, which every rank of its group forms alike.
     """
 
-    def __init__(self, *, full_collection_interval: int, prefills: bool) -> None:
+    def __init__(
+        self, *, full_collection_interval: int, wait_for_prefill: bool
+    ) -> None:
         """
         Args:
             full_collection_interval: Forwarded rounds until a collection is due.
-            prefills: Whether this engine ever runs a prefill that a due
-                collection can wait for. Without one, requests still arrive
-                (by remote admission), so the collection must not wait.
+            wait_for_prefill: Whether a due collection waits for a round with
+                a prefill. False on an engine that never prefills: requests
+                still arrive there, by remote admission.
         """
         if full_collection_interval < 1:
             raise ValueError(
@@ -157,7 +159,7 @@ class GcHooks:
             )
         self._full_collection_interval = full_collection_interval
         self._max_rounds = full_collection_interval * (
-            _MAX_INTERVALS_WITHOUT_PREFILL if prefills else 1
+            _MAX_INTERVALS_WITHOUT_PREFILL if wait_for_prefill else 1
         )
         self._rounds_since_collection = 0
 
@@ -167,8 +169,9 @@ class GcHooks:
         Args:
             forwarded: Whether any rank forwarded a batch this round.
             prefilled: Whether any rank's batch had a prefill row. The
-                collection then overlaps the prefill on the device; it delays
-                that request's first token by at most its own length.
+                collection then overlaps the prefill on the device. It can
+                delay that request's first token, and the tokens of a step
+                still in flight, by at most its own length.
         """
         if not forwarded:
             return
