@@ -252,6 +252,29 @@ TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
     CHECK(scheduler_->ActiveLcmBlocks() == 0);
 }
 
+TEST_CASE_METHOD(scheduler_test::Prepared<DeferredAllocationTest>,
+                 "DeferredAllocationTest.GrantDuringEitherChunkCarriesOnlyTheFinalCandidates") {
+    for (const bool during_first : {true, false}) {
+        const std::string id = during_first ? "during-first" : "during-last";
+        SubmitPrompt(id, 6);
+        REQUIRE(FindForwardBatch(PlanOnce())->input_lengths == std::vector<std::int32_t>{4});
+        if (during_first) Grant(id);
+        SendForwardDone(id);
+        REQUIRE(FindForwardBatch(PlanOnce())->input_lengths == std::vector<std::int32_t>{2});
+        if (!during_first) Grant(id);
+        CHECK_FALSE(PlanOnce().remote_decode);
+        scheduler_->Advance(ExecutionEvent{}.With(
+            forward::ExtendResult{.request_id = id, .tokens = {17}, .spec_candidate_ids = {17, 18, 19}}));
+        Grant(id);  // A duplicate after the final result must leave the handoff intact.
+        const auto send = PlanOnce();
+        REQUIRE(send.remote_decode);
+        CHECK(send.remote_decode->decode_input_ids == std::vector<std::int32_t>{17});
+        CHECK(send.remote_decode->spec_candidate_ids.front() == (std::vector<std::int32_t>{17, 18, 19}));
+        CHECK_FALSE(PlanOnce().remote_decode);
+        Ack(id);
+    }
+}
+
 class DeferredAllocationFullPoolTest : public DeferredAllocationTest, public scheduler_test::Parameter<bool> {
 protected:
     SchedulerConfig MakeConfig() override {

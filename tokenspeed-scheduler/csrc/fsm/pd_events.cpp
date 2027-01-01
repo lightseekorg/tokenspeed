@@ -44,7 +44,8 @@ Prefetching BootstrappedEvent::operator()(Prefetching&& state) {
 }
 
 PrefillDone DestinationReadyEvent::operator()(PrefillAwaitingDestination&& state) {
-    return PrefillDone{std::move(state.resources), state.window, state.ReserveNumTokensInNextScheduleEvent()};
+    return PrefillDone{std::move(state.resources), state.window, state.ReserveNumTokensInNextScheduleEvent(),
+                       std::move(state.spec_candidate_ids)};
 }
 
 PrefillDone RemotePrefillDoneEvent::operator()(RemotePrefilling&& state) {

@@ -466,7 +466,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         Non-CDNA5 CUDA paths emit BF16 logits outside ``BITWISE_ENVELOPES``
         to halve base-logit memory bandwidth while keeping FP32 tensor-core
         accumulation inside the GEMM and Markov softmax kernels. Bitwise
-        envelopes, Ascend, CDNA5 and the CPU reference keep FP32 outputs.
+        envelopes, DeepInfer, Ascend, CDNA5, and the CPU reference keep FP32
+        outputs, including the Markov bias before it is added to base logits.
         With ``fp8`` (an E4M3 copy of ``head`` and its row scales) up to
         ``MV_FP8_WEIGHT_MAX_M`` rows read the copy instead (``mv_fp8_weight``,
         FP32 sums and output): half the bytes.
@@ -479,8 +480,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
 
         Returns:
             Base logits tensor ``[..., local_vocab]`` in BF16 (CUDA outside
-            ``BITWISE_ENVELOPES`` with BF16 inputs, unless ``fp8`` serves the
-            rows) or FP32 otherwise.
+            ``BITWISE_ENVELOPES`` and DeepInfer with BF16 inputs, unless
+            ``fp8`` serves the rows) or FP32 otherwise.
         """
         if head.ndim != 2 or head.dtype != hidden_states.dtype:
             raise ValueError(
@@ -497,10 +498,13 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             mv_fp8_weight(flat, fp8[0], fp8[1], logits)
         elif flat.is_cuda:
             # dsv4_linear_fp32's NVIDIA kernels are router GEMMs sized for
-            # expert counts, not a vocabulary shard. Keep FP32 under bitwise
-            # envelopes; otherwise emit BF16 to halve logits memory traffic.
+            # expert counts, not a vocabulary shard. DeepInfer and bitwise
+            # envelopes retain FP32; other paths halve logits memory traffic.
             if (
                 global_server_args_dict["numerics"] in BITWISE_ENVELOPES
+                or resolve_sampling_backend_class(
+                    global_server_args_dict["sampling_backend"]
+                ).dspark_requires_fp32_base_logits
                 or flat.dtype != torch.bfloat16
             ):
                 logits = torch.mm(flat, head.T, out_dtype=torch.float32)

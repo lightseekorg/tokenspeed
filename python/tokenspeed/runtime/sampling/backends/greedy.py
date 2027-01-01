@@ -277,7 +277,7 @@ def verify_packed_chain_greedy(
 
 class GreedySamplingBackend(SamplingBackend):
     """Greedy-only backend: argmax for single-step, chain-greedy verify for
-    multi-step verification. No flashinfer / min_p / penalty machinery, no
+    multi-step verification. No min_p or penalty machinery, no
     coin buffers. Verify uses the fused CUDA kernel when available; falls
     back to the shared Triton target-token verifier on CUDA/ROCm and a
     pure-torch implementation on other devices.
@@ -287,8 +287,7 @@ class GreedySamplingBackend(SamplingBackend):
 
     Single-step reads only the grammar mask of sampling_info. verify() also
     treats every request as greedy — stochastic verification is not
-    supported. Intended as the default backend and as a fallback when
-    flashinfer is unavailable."""
+    supported. Select this backend explicitly for argmax-only serving."""
 
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
@@ -448,17 +447,19 @@ class GreedySamplingBackend(SamplingBackend):
             sampling_info.apply_vocab_mask(
                 logits=logits, vocab_mask=sampling_info.vocab_mask
             )
-        bs = logits.shape[0] if shard is None else shard.logits.shape[0]
         if shard is not None:
+            bs = shard.logits.shape[0]
             tokens = self._vocab_shard_argmax(
                 shard, sampling_info.vocab_mask, self._sample_token_buf[:bs]
             )
         elif logits_output.next_token_ids is not None:
+            bs = logits_output.next_token_ids.shape[0]
             tokens = self._sample_token_buf[:bs].copy_(logits_output.next_token_ids)
         else:
+            bs = logits.shape[0]
             tokens = sampling_argmax(logits, out=self._sample_token_buf[:bs])
 
-        # TP-rank sync (rank 0 wins), mirrors FlashInferSamplingBackend.sample.
+        # TP-rank sync (rank 0 wins).
         # All-gathered logits are not bit-identical across ranks, so per-rank
         # argmax can diverge; an unsynced token id desyncs batch composition and
         # deadlocks a downstream model all-reduce.
@@ -523,12 +524,9 @@ class GreedySamplingBackend(SamplingBackend):
         # Per-draft-position grammar bitmask. Full-width masks are request-major;
         # the executor has already gathered packed masks into target-logit order.
         # A vocabulary shard applies the mask while it selects.
-        if shard is None and sampling_info.vocab_mask is not None:
-            sampling_info.apply_vocab_mask(
-                logits=logits,
-                vocab_mask=sampling_info.vocab_mask,
-            )
-        if shard is not None:
+        if logits_output.deferred_argmax is not None:
+            target_predict = logits_output.deferred_argmax(sampling_info.vocab_mask)
+        elif shard is not None:
             assert self._vocab_shard_ids is not None
             target_predict = self._vocab_shard_argmax(
                 shard,
@@ -536,8 +534,17 @@ class GreedySamplingBackend(SamplingBackend):
                 self._vocab_shard_ids[: shard.logits.shape[0]],
             )
         elif logits_output.next_token_ids is not None:
+            if sampling_info.vocab_mask is not None:
+                raise ValueError(
+                    "precomputed greedy IDs cannot apply a vocabulary mask"
+                )
             target_predict = logits_output.next_token_ids
         else:
+            if sampling_info.vocab_mask is not None:
+                sampling_info.apply_vocab_mask(
+                    logits=logits,
+                    vocab_mask=sampling_info.vocab_mask,
+                )
             target_predict = sampling_argmax(logits)
         if query_start_loc is None:
             target_predict = target_predict.reshape(bs, num_tokens_per_req)
@@ -611,8 +618,7 @@ class GreedySamplingBackend(SamplingBackend):
 
                 accept_length += 1
 
-        # TP-rank sync on the full verify-output triple, mirrors
-        # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length
+        # TP-rank sync on the full verify-output triple. Per-rank argmax / accept-length
         # divergence (logits not bit-identical across ranks) desyncs batch
         # composition and deadlocks the model all-reduce.
         self.broadcast_verify_outputs()

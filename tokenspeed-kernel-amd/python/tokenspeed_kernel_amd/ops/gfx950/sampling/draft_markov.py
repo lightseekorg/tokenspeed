@@ -290,6 +290,8 @@ def _config(rows: int, rank: int) -> tuple[int, int, int]:
     # A wave's embedding tile stays within 128 B a lane (32 VGPRs); the
     # weights take as many.
     block_k = min(rank // num_warps, 128, 4096 // block_m)
+    # gl.arange takes power-of-two extents: start from the largest that fits.
+    block_k = 1 << (block_k.bit_length() - 1)
     while (rank // num_warps) % block_k:
         block_k //= 2
     return block_m, block_k, num_warps

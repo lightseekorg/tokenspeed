@@ -1264,14 +1264,20 @@ TEST_CASE("ExtendResultEvent.AwaitingResultAbsorbsEmptyIntermediateResults") {
                                                       /*awaits_result=*/true});
     REQUIRE(request.Is<fsm::PrefillAwaitingResult>());
 
+    // Reject a handoff before the bootstrap token exists, even if a caller
+    // bypasses the planner. The real result must still be accepted afterwards.
+    CHECK_THROWS_AS(request.Apply(fsm::ScheduleDecodeEvent{1, DecodeSlotIndex{}}), std::logic_error);
+    CHECK_THROWS_AS(request.Apply(fsm::FinishEvent{&coordinator}), std::logic_error);
+    REQUIRE(request.Is<fsm::PrefillAwaitingResult>());
+
     // An older intermediate chunk's empty result.
-    request.Apply(fsm::ExtendResultEvent{{}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{{}, /*deferred_destination=*/false});
     {
         INFO("an empty result must not end the wait");
         CHECK(request.Is<fsm::PrefillAwaitingResult>());
     }
 
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});  // the final chunk's token
+    request.Apply(fsm::ExtendResultEvent{{42}, /*deferred_destination=*/false});  // the final chunk's token
     CHECK(request.Is<fsm::PrefillDone>());
     CHECK(request.LastToken() == 42);
 }
@@ -1316,7 +1322,7 @@ TEST_CASE("ExtendResultEvent.AwaitingResultCarriesForwardsInFlightIntoPrefillDon
 
     request.NoteResultLanded();
     // The final chunk's token, ahead of chunk 1's result.
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{{42}, /*deferred_destination=*/false});
     CHECK(request.Is<fsm::PrefillDone>());
     {
         INFO("chunk 1's forward is still out against these pages");
@@ -1324,7 +1330,7 @@ TEST_CASE("ExtendResultEvent.AwaitingResultCarriesForwardsInFlightIntoPrefillDon
     }
 
     request.NoteResultLanded();
-    request.Apply(fsm::ExtendResultEvent{{}, /*await_destination=*/false});  // chunk 1's empty result, late
+    request.Apply(fsm::ExtendResultEvent{{}, /*deferred_destination=*/false});  // chunk 1's empty result, late
     CHECK(request.Is<fsm::PrefillDone>());
     CHECK(request.ResultsInFlight() == 0);
 }
@@ -1360,8 +1366,15 @@ TEST_CASE("SnapshotRetractEvent.StampsResumePriorityAndKeepsTheResumePoint") {
     REQUIRE(request.Is<fsm::Prefilling>());
     request.TrackScheduledForward();
     request.NoteResultLanded();
-    request.Apply(fsm::ExtendResultEvent{{}, /*await_destination=*/false});  // the first chunk landed
+    request.Apply(fsm::ExtendResultEvent{{}, /*deferred_destination=*/false});  // the first chunk landed
 
+    // The FSM itself must release checkpoint pins even when a caller has
+    // not cleared them during prefix publication.
+    request.CacheProgressRef().published_state_checkpoint_blocks.push_back(pool.AcquireBlock(0));
+    request.CacheProgressRef().retained_input_checkpoint.push_back(pool.AcquireBlock(0));
+    request.CacheProgressRef().junction_tokens = 4;
+    request.NotePrefillDeferred();
+    ++request.GetIf<fsm::Prefilling>()->prefill.pacing.rounds_given_way;
     RetractForTest(request, coordinator, slots, /*epoch=*/1);
     const auto* retracted = request.GetIf<fsm::Retracted>();
     REQUIRE(retracted != nullptr);
@@ -1378,6 +1391,8 @@ TEST_CASE("SnapshotRetractEvent.StampsResumePriorityAndKeepsTheResumePoint") {
         INFO("a mid-prefill victim resumes its next chunk");
         REQUIRE(shape != nullptr);
     }
+    request.NotePrefillDeferred();  // the last round is charged after retraction
+    CHECK(retracted->cache_progress.junction_tokens == 4);
     CHECK(shape->window.begin == 0);
     CHECK(shape->window.size == 2);
     {
@@ -1396,6 +1411,16 @@ TEST_CASE("SnapshotRetractEvent.StampsResumePriorityAndKeepsTheResumePoint") {
         INFO("the blob slot is taken");
         CHECK(slots.AvailableSlots() == 3);
     }
+    std::vector<BlockTable> restored(coordinator.NumGroups());
+    std::vector<GroupDemand> demands{GroupDemand{.table = &restored[0], .extent = DenseGrowth{0}}};
+    REQUIRE(std::holds_alternative<AdmissionResult>(
+        coordinator.Restore(retracted->image, demands, std::nullopt, /*request_access_epoch=*/1)));
+    request.Apply(fsm::ScheduleRestoreEvent{&coordinator, std::move(restored), {}, /*restore_op=*/7});
+    request.Apply(fsm::RestoreDoneEvent{req_pool.Allocate(), DecodeSlotIndex{}});
+    REQUIRE(request.Is<fsm::Prefilling>());
+    CHECK(request.PrefillPacing().deferred_rounds == 2);
+    CHECK(request.PrefillPacing().rounds_given_way == 1);
+    CHECK(request.CacheProgress().junction_tokens == 4);
 }
 
 TEST_CASE("RetractionHeadroom.EscalatesPerRetractionAndStopsAtTheGenerationBudget") {
@@ -1474,9 +1499,9 @@ TEST_CASE("RetractionHeadroom.ReservesOnlyTheRemainingGenerationBudget") {
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{}, /*awaits_result=*/false});
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{{42}, /*deferred_destination=*/false});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
-    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(999, 7), /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(999, 7), /*deferred_destination=*/false});
     REQUIRE(request.GeneratedTokens() == 1000);
 
     constexpr std::int32_t kSafeSteps = 4096;
@@ -1564,9 +1589,9 @@ TEST_CASE("RetractionHeadroom.SpendingTheWindowNeverMakesItCoverTheRemainder") {
                                                       /*hit_tokens=*/0, fsm::CacheProgress{},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{}, /*awaits_result=*/false});
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{{42}, /*deferred_destination=*/false});
     request.Apply(fsm::ScheduleDecodeEvent{/*decode_input_tokens=*/1, DecodeSlotIndex{}});
-    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(4096, 7), /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{std::vector<std::int32_t>(4096, 7), /*deferred_destination=*/false});
     REQUIRE(request.GeneratedTokens() == 4097);
 
     constexpr std::int32_t kSafeSteps = 4096;
@@ -2511,10 +2536,10 @@ TEST_CASE("CacheProgressTest.JunctionSurvivesPrefillRounds") {
                                                       /*reserve_num_tokens_in_next_schedule_event=*/0, &req_pool,
                                                       fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
                                                       /*hit_tokens=*/0,
-                                                      fsm::CacheProgress{
+                                                      fsm::CacheProgress{fsm::CacheHistory{
                                                           .access_epoch = admission->access_epoch,
                                                           .junction_tokens = 8,
-                                                      },
+                                                      }},
                                                       /*copy_in_blocks=*/{},
                                                       /*load_pairs=*/{}, /*awaits_result=*/false});
     REQUIRE(request.Is<fsm::Prefilling>());
@@ -2537,16 +2562,16 @@ TEST_CASE("CacheProgressTest.AnAttemptThatDoesNotCommitRestoresWhatItAdvanced") 
     BlockPool pool(/*num_lcm_blocks=*/4, {1});
     const CacheBlockRef checkpoint = pool.AcquireBlock(0);
     const CacheBlockRef published = pool.AcquireBlock(0);
-    fsm::CacheProgress progress{
+    fsm::CacheProgress progress{fsm::CacheHistory{
         .prefix_hashes = {"page0", "page1"},
         .access_epoch = 7,
         .junction_tokens = 6,
         .resumed_tail_hash = "tail",
-        .state_checkpoint_tokens = 4,
-        .state_checkpoint_blocks = {checkpoint},
-        .published_state_checkpoint_blocks = {published},
-        .retained_input_checkpoint = {pool.AcquireBlock(0)},
-    };
+    }};
+    progress.state_checkpoint_tokens = 4;
+    progress.state_checkpoint_blocks = {checkpoint};
+    progress.published_state_checkpoint_blocks = {published};
+    progress.retained_input_checkpoint = {pool.AcquireBlock(0)};
     {
         StagedCacheProgress staged{progress};
         // What AdvanceRequestProgress and the chunk planner change...
@@ -2580,7 +2605,7 @@ TEST_CASE("CacheProgressTest.AnAttemptThatDoesNotCommitRestoresWhatItAdvanced") 
 }
 
 TEST_CASE("CacheProgressTest.ACommittedAttemptKeepsWhatItAdvanced") {
-    fsm::CacheProgress progress{.prefix_hashes = {"page0"}, .junction_tokens = 2};
+    fsm::CacheProgress progress{fsm::CacheHistory{.prefix_hashes = {"page0"}, .junction_tokens = 2}};
     {
         StagedCacheProgress staged{progress};
         progress.prefix_hashes.push_back("page1");
@@ -3234,13 +3259,13 @@ TEST_CASE("CacheProgressTest.RemotePrefillPreservesDecodeReserve") {
         AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{4}, .reserve_tokens = 3});
     REQUIRE(admission);
 
-    request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
-                                                      /*reserve_num_tokens_in_next_schedule_event=*/3, &req_pool,
-                                                      fsm::PrefillSource::kRemote, &coordinator, std::move(tables),
-                                                      /*hit_tokens=*/0,
-                                                      fsm::CacheProgress{.access_epoch = admission->access_epoch},
-                                                      /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+    request.Apply(fsm::SchedulePrefillFirstChunkEvent{
+        /*tokens_this_round=*/4,
+        /*reserve_num_tokens_in_next_schedule_event=*/3, &req_pool, fsm::PrefillSource::kRemote, &coordinator,
+        std::move(tables),
+        /*hit_tokens=*/0, fsm::CacheProgress{fsm::CacheHistory{.access_epoch = admission->access_epoch}},
+        /*copy_in_blocks=*/{},
+        /*load_pairs=*/{}, /*awaits_result=*/false});
     REQUIRE(request.Is<fsm::RemotePrefilling>());
 
     request.Apply(fsm::RemotePrefillDoneEvent{/*token=*/42});
@@ -3276,7 +3301,7 @@ TEST_CASE("RetractionStateFsmTest.ADecodingVictimSuspendsAndResumesDecodingWithT
         &coordinator,
         std::move(tables),
         /*hit_tokens=*/0,
-        fsm::CacheProgress{.access_epoch = admission->access_epoch},
+        fsm::CacheProgress{fsm::CacheHistory{.access_epoch = admission->access_epoch}},
         /*copy_in_blocks=*/{},
         /*load_pairs=*/{},
         /*awaits_result=*/false,
@@ -3302,6 +3327,7 @@ TEST_CASE("RetractionStateFsmTest.ADecodingVictimSuspendsAndResumesDecodingWithT
     }
     const auto* retracted = request.GetIf<fsm::Retracted>();
     REQUIRE(std::holds_alternative<fsm::ResumeDecoding>(retracted->shape));
+    CHECK_NOTHROW(request.NotePrefillDeferred());
     CHECK(retracted->ResumesGeneration());
     {
         INFO("the progress survives");
@@ -3383,19 +3409,19 @@ TEST_CASE("SnapshotRetractEvent.APrefillDoneVictimResumesAsPrefillDone") {
     REQUIRE(admission);
 
     // Whole 4-token prompt in one chunk -> PrefillDone: holds pages, no decode yet.
-    request.Apply(fsm::SchedulePrefillFirstChunkEvent{/*tokens_this_round=*/4,
-                                                      /*reserve_num_tokens_in_next_schedule_event=*/1, &req_pool,
-                                                      fsm::PrefillSource::kLocal, &coordinator, std::move(tables),
-                                                      /*hit_tokens=*/0,
-                                                      fsm::CacheProgress{.access_epoch = admission->access_epoch},
-                                                      /*copy_in_blocks=*/{},
-                                                      /*load_pairs=*/{}, /*awaits_result=*/false});
+    request.Apply(fsm::SchedulePrefillFirstChunkEvent{
+        /*tokens_this_round=*/4,
+        /*reserve_num_tokens_in_next_schedule_event=*/1, &req_pool, fsm::PrefillSource::kLocal, &coordinator,
+        std::move(tables),
+        /*hit_tokens=*/0, fsm::CacheProgress{fsm::CacheHistory{.access_epoch = admission->access_epoch}},
+        /*copy_in_blocks=*/{},
+        /*load_pairs=*/{}, /*awaits_result=*/false});
     REQUIRE(request.Is<fsm::PrefillDone>());
     CHECK(request.CacheProgress().access_epoch == admission->access_epoch);
     REQUIRE(pool.NumEmptyLcmBlocks() < 8);
 
     // The last chunk's ExtendResult lands while still PrefillDone.
-    request.Apply(fsm::ExtendResultEvent{{42}, /*await_destination=*/false});
+    request.Apply(fsm::ExtendResultEvent{{42}, /*deferred_destination=*/false});
 
     RetractForTest(request, coordinator, slots, /*epoch=*/1);
     CHECK(request.Is<fsm::Retracted>());
@@ -3411,6 +3437,7 @@ TEST_CASE("SnapshotRetractEvent.APrefillDoneVictimResumesAsPrefillDone") {
     const auto* retracted = request.GetIf<fsm::Retracted>();
     const auto* shape = std::get_if<fsm::ResumePrefillDone>(&retracted->shape);
     REQUIRE(shape != nullptr);
+    CHECK_NOTHROW(request.NotePrefillDeferred());
     CHECK(shape->window.begin + shape->window.size == 4);
     {
         INFO("every group is imaged");

@@ -56,6 +56,7 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
+    from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
 
 
@@ -87,12 +88,13 @@ class DSpark(DFlash):
         """Whether a greedy walk may propose bare token IDs.
 
         The walk takes the tiled sampler's greedy draw over the gathered head,
-        so a DP-shared head and the bitwise envelopes' canonical draw keep q.
+        so the bitwise envelopes' canonical draw keeps q. A DP-shared head keeps
+        q unless the shard walk takes it: its gathered rows go through the
+        bound draft sampler.
         """
-        return (
-            not self._shares_dp_head
-            and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
-        )
+        if self._shares_dp_head and not self._greedy_shards_tile_vocab():
+            return False
+        return global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
 
     @override
     def bind_sampling_backend(self, sampling_backend: SamplingBackend) -> None:
@@ -112,7 +114,7 @@ class DSpark(DFlash):
 
     def _markov_shard_fits(self) -> bool:
         """Whether a Markov step can run on this rank's raw head shard (see ``keep_draft_logits_vocab_sharded``)."""
-        if self._shares_dp_head:
+        if self._shares_dp_head and not self.logits_processor.head_rows_replicated:
             return False
         head = self.lm_head
         processor = self.logits_processor
@@ -173,6 +175,28 @@ class DSpark(DFlash):
             return False
         self._samples_vocab_shard = True
         return True
+
+    @override
+    def _sample_native_block(
+        self,
+        draft_hidden: torch.Tensor,
+        block_ids: torch.Tensor,
+        next_tokens: torch.Tensor,
+        *,
+        base_ctx: ForwardContext | None,
+    ) -> torch.Tensor:
+        """Walk this rank's shard of a DP-shared head within one attention TP group.
+
+        The group's ranks hold the same rows, so the greedy shard walk needs no
+        row exchange, and an idle DP replica's ranks all skip it.
+        """
+        if not (self._shares_dp_head and self._greedy_keys is not None):
+            return super()._sample_native_block(
+                draft_hidden, block_ids, next_tokens, base_ctx=base_ctx
+            )
+        if draft_hidden.shape[0] == 0:
+            return next_tokens
+        return self._sample_block(draft_hidden, block_ids, next_tokens)
 
     @nvtx_range("dspark_sample_block", color="purple")
     def _sample_block(

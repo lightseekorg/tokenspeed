@@ -32,6 +32,7 @@ proposal sampler with -inf outside the candidate set, recording a full row.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -44,10 +45,7 @@ from tokenspeed_kernel.ops.sampling import (
     vocab_topk_merge_supports,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
-    CanonicalSparseWalkWorkspace,
-    canonical_sparse_walk_workspace,
     dflash2_sample_path,
-    dflash2_sample_path_canonical,
     dflash2_sample_step,
 )
 from typing_extensions import override
@@ -59,9 +57,6 @@ from tokenspeed.runtime.distributed.comm_ops import (
 )
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.dflash import DFlash
-from tokenspeed.runtime.execution.drafter.speculative_sampling import (
-    fill_proposal_round_offsets,
-)
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.vocab_parallel_topk import (
@@ -75,6 +70,9 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+
+logger = logging.getLogger(__name__)
 
 
 class _Fp8ShardHeadMethod:
@@ -124,9 +122,6 @@ class DFlash2(DFlash):
     candidate_topk: VocabParallelTopK | None = None
     _shares_dp_head: bool = False
     _use_dp_shared_topk: bool = False
-    _canonical_sparse_q: bool = False
-    _round_offsets: torch.Tensor | None = None
-    _canonical_workspace: CanonicalSparseWalkWorkspace | None = None
     # The walk samples each step from the selector's q and records it.
     supports_speculative_sampling = True
 
@@ -167,10 +162,6 @@ class DFlash2(DFlash):
         # Each dense draw's logits over the whole vocabulary, -inf off the
         # step's candidates. Dense verifiers get this scratch at binding.
         self._pick_logits: torch.Tensor | None = None
-        # Canonical sparse-q scratch, allocated when paired with FlashInfer.
-        self._canonical_sparse_q = False
-        self._round_offsets: torch.Tensor | None = None
-        self._canonical_workspace: CanonicalSparseWalkWorkspace | None = None
 
     @override
     def supports_point_proposals(self) -> bool:
@@ -197,11 +188,10 @@ class DFlash2(DFlash):
                 candidates.
         """
         super().bind_sampling_backend(sampling_backend)
+        if self.model.monokernel_state is not None:
+            self._bind_target_head(sampling_backend)
         self._walk_positions = None
         self._point_rows = None
-        self._canonical_sparse_q = False
-        self._round_offsets = None
-        self._canonical_workspace = None
         if self.runtime_states.point_proposals:
             self._bind_point_walk()
             return
@@ -224,27 +214,7 @@ class DFlash2(DFlash):
             )
         if not 0 < self.selector_top_k <= self.runtime_states.vocab_size:
             raise ValueError("DFlash2 selector width must fit the target vocabulary")
-        self._canonical_sparse_q = sampling_backend.uses_canonical_sparse_draft_q()
-        if self._canonical_sparse_q:
-            if self.draft_vocab_size > self.runtime_states.vocab_size:
-                raise ValueError(
-                    f"DFlash2 canonical sparse sampling requires draft_vocab_size "
-                    f"({self.draft_vocab_size}) <= target vocab_size "
-                    f"({self.runtime_states.vocab_size})"
-                )
-            max_bs = self.input_buffers.max_bs
-            max_rows = max_bs * max(self.spec_num_tokens - 1, 1)
-            self._canonical_workspace = canonical_sparse_walk_workspace(
-                max_rows, self.selector_top_k, self.device
-            )
-            if sampling_backend.config.sampling_stream == "per-request":
-                self._round_offsets = torch.zeros(
-                    max_bs, dtype=torch.int64, device=self.device
-                )
-        elif sampling_backend.config.sampling_stream == "per-request":
-            self._walk_positions = torch.zeros_like(
-                self.runtime_states.valid_cache_lengths
-            )
+        self._walk_positions = torch.zeros_like(self.runtime_states.valid_cache_lengths)
         pools = sampling_backend.speculative_sampling_pools()
         # Only the target is nucleus-filtered. Passing its top-p here would
         # make the selector take the best lane on top-p-only requests.
@@ -261,6 +231,40 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
         self.runtime_states.init_draft_sample_ids(self.spec_num_tokens)
+
+    def _bind_target_head(self, sampling_backend: SamplingBackend) -> None:
+        """Give the target's logits processor the greedy head monokernel, or
+        take it away where the verifier reads more than each row's argmax."""
+        processor = self.logits_processor
+        config = sampling_backend.config
+        head = None
+        # With grammar enabled, only the sharded greedy verifier can
+        # postpone the head until the executor has joined the mask stream.
+        if (
+            processor.can_fuse_decode_head()
+            and sampling_backend.reads_only_argmax()
+            and not config.enable_nan_detection
+            and not config.enable_output_cumulative_probs
+            and not self.requires_full_target_logits
+            and self.runtime_states.point_proposals
+        ):
+            head = self.model.monokernel_state.target_argmax(
+                scale=1.0 if processor.logit_scale is None else processor.logit_scale,
+                softcap=processor.final_logit_softcapping,
+            )
+        processor.decode_argmax = head
+        if head is None:
+            logger.info("DFlash2 uses the regular target projection")
+            return
+        when = (
+            "at verification after the mask"
+            if processor.sampled_logits_vocab_sharded
+            else "during target forward"
+        )
+        logger.info(
+            f"DFlash2 greedy target head enabled {when} for decode rows "
+            f"{sorted(head.heads)}. Prefill and other shapes use the regular projection."
+        )
 
     def _bind_point_walk(self) -> None:
         """Best-edge walk for the greedy backend, whose q nothing reads.
@@ -290,18 +294,6 @@ class DFlash2(DFlash):
     def _prepare_proposal_sampling(
         self, accept_lengths: torch.Tensor, *, num_extends: int
     ) -> None:
-        round_offsets = self._round_offsets
-        if round_offsets is not None:
-            fill_proposal_round_offsets(
-                round_offsets,
-                accept_lengths,
-                num_extends=num_extends,
-                seq_lens_buf=self.input_buffers.seq_lens_buf,
-                req_pool_indices_buf=self.input_buffers.req_pool_indices_buf,
-                valid_cache_lengths=self.runtime_states.valid_cache_lengths,
-                spec_num_tokens=self.spec_num_tokens,
-            )
-            return
         positions = self._walk_positions
         if positions is None:
             super()._prepare_proposal_sampling(accept_lengths, num_extends=num_extends)
@@ -771,35 +763,11 @@ class DFlash2(DFlash):
         else:
             pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
             table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
-        if point_rows is None and self._canonical_sparse_q:
-            assert self._canonical_workspace is not None
-            dflash2_sample_path_canonical(
-                candidate_ids,
-                scores,
-                anchor_token_ids,
-                pool_indices,
-                pools.temperature,
-                pools.top_k,
-                pools.seed,
-                self.runtime_states.valid_cache_lengths,
-                self._round_offsets,
-                self.spec_num_tokens,
-                self.runtime_states.vocab_size,
-                out,
-                table_rows,
-                tables.q,
-                tables.q_ids,
-                tables.pos,
-                tables.slot,
-                self._canonical_workspace,
-                draft_vocab_size=self.draft_vocab_size,
-                step=step,
-            )
-            if step is None or step == self.spec_num_tokens - 2:
-                self.runtime_states.record_draft_samples(table_rows, out[:, 1:], step=0)
-            return
-        # The batch stream retains its pre-round position. Per-request draws
-        # use the same frontier as DraftProposalSampler.prepare_round.
+        # Only the deterministic point walk needs no proposal positions.
+        positions = self._walk_positions
+        if point_rows is not None:
+            positions = self.runtime_states.valid_cache_lengths
+        assert positions is not None
         walk_args = (
             candidate_ids,
             scores,
@@ -809,11 +777,7 @@ class DFlash2(DFlash):
             pools.top_k,
             pools.top_p,
             pools.seed,
-            (
-                self.runtime_states.valid_cache_lengths
-                if self._walk_positions is None
-                else self._walk_positions
-            ),
+            positions,
             self.spec_num_tokens,
             self.draft_vocab_size,
             out,

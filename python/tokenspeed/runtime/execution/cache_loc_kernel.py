@@ -133,8 +133,6 @@ def fused_decode_input_prep_kernel(
     # Outputs
     positions_ptr,  # [batch_size * uniform_input_length]
     seq_lens_out_ptr,  # [batch_size]
-    state_write_req_pool_indices_out_ptr,  # [batch_size] or None
-    input_lengths_out_ptr,  # [batch_size] or None
     # Scalars
     uniform_input_length,
     BLOCK_SIZE: tl.constexpr,
@@ -146,8 +144,6 @@ def fused_decode_input_prep_kernel(
       valid_cache_lengths.index_select(0, req_pool_indices)
       compute_position_triton (decode branch)
       torch.add(input_lengths, valid_cache_lengths, out=seq_lens)
-      (and optionally the redundant H2Ds for state_write_req_pool_indices and
-      uniform input_lengths).
 
     Each program handles one request. We do one GMEM read of
     `valid_cache_lengths[pool_idx]` (runtime state is pool-indexed) and reuse
@@ -163,10 +159,6 @@ def fused_decode_input_prep_kernel(
 
     # seq_lens[req_idx] = cache_start + uniform_input_length
     tl.store(seq_lens_out_ptr + req_idx, cache_start + uniform_input_length)
-    if state_write_req_pool_indices_out_ptr is not None:
-        tl.store(state_write_req_pool_indices_out_ptr + req_idx, pool_idx)
-    if input_lengths_out_ptr is not None:
-        tl.store(input_lengths_out_ptr + req_idx, uniform_input_length)
 
     output_offset = req_idx * uniform_input_length
 
@@ -190,14 +182,10 @@ def fused_decode_input_prep(
     req_pool_indices: torch.Tensor,  # [batch_size]
     valid_cache_lengths: torch.Tensor,  # [req_pool_size+1]
     uniform_input_length: int,
-    *,
-    state_write_req_pool_indices_out: torch.Tensor | None = None,
-    input_lengths_out: torch.Tensor | None = None,
 ) -> None:
     """Decode-only fast path: one Triton launch writes positions and
-    seq_lens (and optionally state_write_req_pool_indices and uniform
-    input_lengths), reading `valid_cache_lengths[pool_idx]` directly so the
-    per-iter indexSelect + add and redundant small H2Ds are gone too.
+    seq_lens, reading `valid_cache_lengths[pool_idx]` directly so the per-iter
+    indexSelect + add are gone too.
     """
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
@@ -211,8 +199,6 @@ def fused_decode_input_prep(
         valid_cache_lengths,
         positions_ptr,
         seq_lens_out_ptr,
-        state_write_req_pool_indices_out,
-        input_lengths_out,
         uniform_input_length,
         BLOCK_SIZE=BLOCK_SIZE,
         ENABLE_PDL=use_pdl,

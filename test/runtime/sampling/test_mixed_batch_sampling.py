@@ -28,10 +28,6 @@ this file pins:
   prefill results must be snapshotted before verify() overwrites the buffer
   prefix — the executor clones them; sharing the raw views corrupts the
   prefill rows' tokens and accept lengths.
-* The per-step coin buffers are filled in the step's full
-  prefill-then-decode batch order, but verify() receives only the decode
-  suffix — it must read each row's own coins at ``batch_row_offset``, not
-  the prefill rows' draws from the buffer head.
 """
 
 from __future__ import annotations
@@ -61,8 +57,6 @@ from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA"
 )
-# The FlashInfer sampling softmax/chain kernels are CUDA-only solutions;
-# ROCm has no registration for them (AMD serving uses the triton backend).
 requires_flashinfer_kernels = pytest.mark.skipif(
     not torch.cuda.is_available() or bool(torch.version.hip),
     reason="flashinfer sampling kernels require CUDA (not ROCm)",
@@ -174,19 +168,17 @@ def test_verify_reads_decode_rows_own_coins():
     torch.testing.assert_close(seen["coins"], decode_coins)
 
 
-@requires_flashinfer_kernels
+@requires_cuda
 def test_mixed_round_preserves_prefill_outputs():
     """The executor's mixed arm snapshots sample() outputs before verify()
     reuses the packed output buffers."""
     from tokenspeed.runtime.execution.model_executor import ModelExecutor
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=MAX_N,
@@ -197,12 +189,12 @@ def test_mixed_round_preserves_prefill_outputs():
         enable_nan_detection=False,
         enable_packed_verify=False,
     )
-    backend = FlashInferSamplingBackend(config)
+    backend = DeepInferSamplingBackend(config)
 
     num_extends, num_decodes, n = 2, 2, 2
     bs = num_extends + num_decodes
     rids = [f"m{i}" for i in range(bs)]
-    pool = list(range(bs))
+    pool = list(range(1, bs + 1))
     sp = [SamplingParams(temperature=0.0) for _ in range(bs)]
     for p in sp:
         p.verify(VOCAB)
@@ -272,7 +264,7 @@ def test_mixed_round_preserves_prefill_logprobs():
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=MAX_N,
@@ -288,7 +280,7 @@ def test_mixed_round_preserves_prefill_logprobs():
     num_extends, num_decodes, n = 2, 2, 2
     bs = num_extends + num_decodes
     rids = [f"m{i}" for i in range(bs)]
-    pool = list(range(bs))
+    pool = list(range(1, bs + 1))
     sp = [SamplingParams(temperature=0.0) for _ in range(bs)]
     for p in sp:
         p.verify(VOCAB)
@@ -380,7 +372,7 @@ def test_mixed_round_takes_fused_argmax_ids():
 
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=MAX_N,
