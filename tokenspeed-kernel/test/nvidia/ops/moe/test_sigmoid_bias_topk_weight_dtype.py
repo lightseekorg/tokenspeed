@@ -31,6 +31,7 @@ import pytest
 import torch
 from tokenspeed_kernel.ops import moe
 from tokenspeed_kernel.ops.moe import moe_topk, sigmoid_bias_topk_writes_output_buffers
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import minimax_biased_grouped_topk
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -114,3 +115,43 @@ def test_the_automatic_router_of_a_bf16_request_writes_fp32_buffers():
     assert not sigmoid_bias_topk_writes_output_buffers(
         wide, torch.randn(1100, device="cuda"), TOP_K, **route
     )
+
+
+@pytest.mark.parametrize("experts, topk, fused", [(896, 16, True), (1100, 16, False), (896, 20, False)])
+def test_the_minimax_router_writes_buffers_only_at_its_fused_shapes(experts, topk, fused):
+    # A name override reaches the MiniMax router at any shape; past its fused shapes it takes the reference path.
+    logits = torch.randn(64, experts, device="cuda")
+    bias = torch.randn(experts, device="cuda")
+    choice = moe._choose_sigmoid_bias_topk(
+        logits,
+        bias,
+        topk,
+        partials=False,
+        bias_space="score",
+        routed_scaling_factor=1.0,
+        normalize_topk_weights=True,
+        logical_to_physical_map=None,
+        weights_dtype=torch.bfloat16,
+        storage_dtype=torch.float32,
+        ids_dtype=torch.int32,
+        override="triton_minimax_sigmoid_bias_topk",
+        solution=None,
+        bounded=False,
+    )
+    assert choice.kernel.name == "triton_minimax_sigmoid_bias_topk"
+    assert choice.takes_buffers is fused
+    out = (
+        torch.empty(64, topk, device="cuda"),
+        torch.empty(64, topk, dtype=torch.int32, device="cuda"),
+    )
+    route = dict(
+        topk=topk, renormalize=True, num_expert_group=1, topk_group=1,
+        num_fused_shared_experts=0, routed_scaling_factor=1.0,
+        weights_dtype=torch.bfloat16, bias_space="score",
+    )  # fmt: skip
+    if fused:
+        minimax_biased_grouped_topk(logits, logits, bias, out=out, **route)
+    else:
+        with pytest.raises(ValueError, match="output buffers"):
+            minimax_biased_grouped_topk(logits, logits, bias, out=out, **route)
+        minimax_biased_grouped_topk(logits, logits, bias, **route)

@@ -54,7 +54,10 @@ from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
 from tokenspeed_kernel.ops.moe._triton.latent_input import (
     triton_latent_input_packed,
 )
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import minimax_biased_grouped_topk
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import (
+    MINIMAX_SIGMOID_BIAS_TOPK,
+    minimax_biased_grouped_topk,
+)
 from tokenspeed_kernel.ops.moe._triton.mxfp4 import _moe as _triton_mxfp4_moe_impl
 from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (
     triton_sigmoid_bias_topk_routing,
@@ -151,7 +154,7 @@ register_kernel(
 @register_kernel(
     "moe",
     "sigmoid_bias_topk",
-    name="triton_minimax_sigmoid_bias_topk",
+    name=MINIMAX_SIGMOID_BIAS_TOPK,
     solution="triton",
     capability=CapabilityRequirement(vendors=frozenset({"nvidia"})),
     signatures=format_signatures(

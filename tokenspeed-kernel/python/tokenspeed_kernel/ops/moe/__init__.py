@@ -1461,6 +1461,9 @@ def _choose_sigmoid_bias_topk(
         takes_buffers = spec is not None and True in spec.traits.get(
             "supports_output_buffers", frozenset({False})
         )
+        # The MiniMax router takes its reference path, without buffers, past its fused shapes.
+        if kernel.name == MINIMAX_SIGMOID_BIAS_TOPK:
+            takes_buffers = takes_buffers and minimax_topk_fuses(experts, topk)
         return _SigmoidBiasTopkChoice(kernel, spec, mapped, bounded, takes_buffers)
 
     if logical_to_physical_map is not None and (
@@ -1573,6 +1576,10 @@ def sigmoid_bias_topk_writes_output_buffers(
 
 from tokenspeed_kernel.ops.moe._triton.bf16 import (  # noqa: E402
     _check_route_tensors as _check_bf16_route_tensors,
+)
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import (  # noqa: E402
+    MINIMAX_SIGMOID_BIAS_TOPK,
+    minimax_topk_fuses,
 )
 from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (  # noqa: E402
     kimi3_sigmoid_bias_topk_sorted,
