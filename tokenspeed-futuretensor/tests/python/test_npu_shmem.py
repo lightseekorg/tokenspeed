@@ -270,7 +270,8 @@ def test_shared_npu_load_reuses_symmetric_buffer_without_recharging_free_memory(
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 4 * gib)
     assert npu_shmem._heap.buffer_size == 4 * gib + MIB
 
-    def raise_local(_self, error, _message):
+    def raise_local(self, error, message):
+        del self, message
         if error is not None:
             raise error
 
@@ -284,9 +285,10 @@ def test_shared_npu_load_reuses_symmetric_buffer_without_recharging_free_memory(
     shared = loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False, device_buffer_size=4 * gib)
     assert shared.device_buffer_size == 4 * gib
 
-    # Default sizing also reuses the initialized symmetric buffer capacity without exceeding it.
+    # Default sizing also relies on the symmetric buffer credit when the free-memory budget is smaller.
+    machine.budget = replace(machine.budget, allow_gpu=256 * MIB, local_ranks=2)
     default_shared = loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False)
-    assert default_shared.device_buffer_size <= npu_shmem._heap.buffer_size
+    assert default_shared.device_buffer_size == 512 * MIB + 8192
 
     # A disjoint load allocates a fresh local buffer and still enforces the free-memory budget.
     def disjoint_collect(record, _group, _device):
@@ -299,17 +301,49 @@ def test_shared_npu_load_reuses_symmetric_buffer_without_recharging_free_memory(
     with pytest.raises(ValueError, match="exceeds resource budget"):
         loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False, device_buffer_size=4 * gib)
 
+    # When the existing symmetric buffer is smaller than the default, default sizing caps to that buffer.
+    monkeypatch.setattr(npu_shmem, "_heap", None)
+    npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
+    assert npu_shmem._heap.buffer_size == 65 * MIB
+    machine.budget = replace(machine.budget, allow_gpu=4 * gib, local_ranks=2)
+    monkeypatch.setattr(loader_module, "collect_records", lambda record, _group, _device: [record, record])
+    capped_shared = loader_module.safe_open(weights, npu, process_group=GROUP, load_now=False)
+    assert capped_shared.device_buffer_size == npu_shmem._heap.buffer_size
 
-def test_npu_mmap_overlaps_disk_reads_only(machine, weights, npu):
-    machine.budget = replace(machine.budget, allow_cpus=24, local_ranks=8)
 
-    def prepare(**options):
-        return safe_open(weights, npu, backend=Backend.MMAP, load_now=False, **options)
+def test_npu_mmap_overlaps_disk_reads_only(machine, weights, monkeypatch, npu, shmem):
+    del shmem
+    Exchange(monkeypatch, rank=0)
 
+    def raise_local(self, error, message):
+        del self, message
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(loader_module.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(loader_module.dist, "get_rank", lambda group: 0)
+    monkeypatch.setattr(loader_module.safe_open, "_raise_if_any_rank_failed", raise_local)
+    monkeypatch.setattr(loader_module, "collect_records", lambda record, _group, _device: [record, record])
+
+    def prepare(process_group=GROUP, **options):
+        return safe_open(weights, npu, process_group=process_group, backend=Backend.MMAP, load_now=False, **options)
+
+    # Multi-rank NPU loads double disk readers even with one rank per host; single-rank loads do not.
+    machine.budget = replace(machine.budget, allow_cpus=24, local_ranks=1)
     assert prepare().io_depth == 32
     assert prepare(io_depth=8).io_depth == 8
+    assert prepare(process_group=None).io_depth == 20
     machine.in_memory = True
     assert prepare().io_depth == 16
+
+    # Mixed tmpfs and disk reports across ranks negotiate in_memory_files=False so every rank chooses the same depth.
+    machine.budget = replace(machine.budget, allow_cpus=8, local_ranks=2)
+    machine.in_memory, machine.other_ranks_in_memory = True, False
+    assert prepare().io_depth == 8
+    machine.in_memory, machine.other_ranks_in_memory = False, True
+    assert prepare().io_depth == 8
+    machine.in_memory, machine.other_ranks_in_memory = True, True
+    assert prepare().io_depth == 4
 
 
 def test_npu_devices_are_driven_by_torch_npu(monkeypatch, npu):

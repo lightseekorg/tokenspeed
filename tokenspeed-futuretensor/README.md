@@ -85,13 +85,16 @@ life of the process, regardless of `keep_transfer_window`. Later shared
 loads must use the same local device, rank mapping and ACLSHMEM domain.
 
 The heap holds the negotiated device buffer plus signal words and a margin,
-rounded up to 2 MiB. To allow larger transfers later, set
-`FUTURETENSOR_SHMEM_HEAP_BYTES` to the same larger value on every rank
-before the first shared load. A smaller value has no effect. Loads that
-exceed the initialized heap or overlap another transfer load fail explicitly.
-After a failed or aborted NPU transfer, restart the process before sharing
-reads again because remote writes may still be in flight. A load with only
-local reads leaves the transfer state untouched.
+rounded up to 2 MiB. Later shared loads size their device buffer within the
+existing symmetric buffer instead of charging free device memory again: a
+default size is capped to that buffer, and a load fails when an explicit
+`device_buffer_size`, or twice its largest tensor, exceeds it. To allow
+larger transfers later, set `FUTURETENSOR_SHMEM_HEAP_BYTES` to the same
+larger value on every rank before the first shared load; a smaller value has
+no effect. Overlapping transfer loads fail explicitly. After a failed or
+aborted NPU transfer, restart the process before sharing reads again because
+remote writes may still be in flight. A load with only local reads leaves
+the transfer state untouched.
 
 ## Weight loading benchmark
 

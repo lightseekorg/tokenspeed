@@ -222,11 +222,15 @@ class safe_open:  # pylint: disable=invalid-name
         device_buffer_size: Bytes of device buffer: a multiple of 16 that fits the largest tensor twice.
             Distributed Mooncake loads with identical whole-tensor selections can grow the default up to
             32 GiB within the shared budget unless keeping the window or loading onto Ascend NPUs, whose
-            ACLSHMEM heap is never released. An explicit size overrides this policy.
+            ACLSHMEM heap is never released. Once ACLSHMEM is initialized, later shared NPU loads size the
+            device buffer within the existing symmetric buffer without charging free memory, capping a
+            default size to that buffer and failing only when an explicit size or twice the largest tensor
+            exceeds it. An explicit size overrides the default policy.
         chunk_size: Largest storage read in bytes, rounded up to a page, at most 1 GiB.
         io_depth: Maximum outstanding storage reads on this rank, at most 1024; the worker count for MMAP.
         free_memory_fraction: Fraction of the free host and device memory the buffers may use (default 0.5).
-            Of cgroup limits only those of cgroup v2 are seen.
+            Of cgroup limits only those of cgroup v2 are seen. On Ascend NPUs, later shared loads reuse the
+            initialized ACLSHMEM symmetric buffer instead of charging free device memory again.
         load_now: False defers loading to context entry.
         copy: True returns tensors of their own memory; small neighbours in a file share one allocation of up to
             64 MiB, which lives as long as any of them. False returns read-only views into the loader's buffer,
@@ -449,9 +453,9 @@ class safe_open:  # pylint: disable=invalid-name
             # Reserve four CPUs for polling. Disk-backed MMAP readers block on page faults, so on
             # multi-rank Ascend loads a second reader per remaining CPU keeps more reads in flight.
             readers = budget.allow_cpus - 4
-            if in_memory:
+            if budget.in_memory_files:
                 readers = min(readers, budget.allow_cpus * 2 // 3)
-            elif self._device.type == "npu" and budget.local_ranks > 1:
+            elif self._device.type == "npu" and self._world_size > 1:
                 readers *= 2
             io_depth = max(min(32, readers), 1)
         elif io_depth is None:
