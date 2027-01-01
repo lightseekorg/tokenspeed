@@ -467,7 +467,7 @@ class K3AttnComm:
                     global_server_args_dict["distributed_timeout_seconds"]
                 ),
             )
-            # Its gather buffer is idle from a DSA core's output to the o-projection that reads the exchanged rows.
+            # Its gather buffer is idle from a DSA core's output to the value projection that reads the exchanged rows.
             junction = K3AttnComm.row_junction
             lend_head_row_workspace(
                 tuple(self.mapping.attn.tp_group),

@@ -157,11 +157,13 @@ handle for it. After the sparse core of a row-sharded prefill, every rank
 stores its rows of each peer's attention heads straight into that peer's copy,
 between two barriers of the handle: the first waits until every rank is past
 its previous use of the buffer, the second until every store landed. The rows
-the exchange returns are a view of the buffer that the o-projection reads.
+the exchange returns are a view of the buffer that the value projection reads
+(`project_values`, or `mla_project_value` after the backend returns them) into
+its own output, which the o-projection then reads.
 
-The buffer is idle from the core's output to that read. Its only writer is the
-junction's `gather`, which starts with a barrier of every rank's launch, and
-each rank launches it after its earlier o-projection on the same stream, so no
-gather overlaps the exchange or the rows' reader; `K3AttnComm.gather_rows`
-clones the gathered rows. Forwards with more rows than the junction stages
+The buffer is idle from the core's output to that value projection. Its only
+writer is the junction's `gather`, which starts with a barrier of every rank's
+launch, and each rank launches it after its earlier value projection on the
+same stream, so no gather overlaps the exchange or the rows' reader;
+`K3AttnComm.gather_rows` clones the gathered rows. Forwards with more rows than the junction stages
 keep the NCCL exchange. The loan is module state that a forward reload keeps.

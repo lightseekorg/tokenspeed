@@ -97,6 +97,24 @@ def test_offsets_past_int32_reach_the_far_rows():
         assert torch.equal(buffer, attended[:, peer * heads : (peer + 1) * heads])
 
 
+def test_row_indices_past_int32_reach_the_far_rows():
+    # One byte a row: the second tile's rows start below 2^31 and end past it.
+    world, heads, padded, dim, rows = 2, 1, 2, 1, 9
+    first_row = 2**31 - 8
+    attended = torch.randint(0, 256, (rows, padded, dim), dtype=torch.uint8).cuda()
+    buffers = [
+        torch.zeros((rows, heads, dim), dtype=torch.uint8, device="cuda")
+        for _ in range(world)
+    ]
+    peers = torch.tensor(
+        [b.data_ptr() - first_row for b in buffers], dtype=torch.int64, device="cuda"
+    )
+    triton_push_head_rows(attended, heads, peers, first_row, 0)
+    torch.cuda.synchronize()
+    for peer, buffer in enumerate(buffers):
+        assert torch.equal(buffer, attended[:, peer * heads : (peer + 1) * heads])
+
+
 def test_the_push_refuses_a_layout_it_does_not_read():
     attended = torch.randn(4, 16, 8, device="cuda").bfloat16()
     peers = torch.zeros(4, dtype=torch.int64, device="cuda")
@@ -104,8 +122,11 @@ def test_the_push_refuses_a_layout_it_does_not_read():
         triton_push_head_rows(attended.transpose(1, 2), 3, peers, 0, 0)
     with pytest.raises(ValueError):
         triton_push_head_rows(attended, 5, peers, 0, 0)
-    # Seven row strides of a tile reach 2^31.
-    stride = 2**31 // 7 + 1
+    # A strided peer table would be read at unit stride.
+    with pytest.raises(ValueError):
+        triton_push_head_rows(attended, 3, peers.repeat(2)[::2], 0, 0)
+    # Seven row strides of a tile and one row's width reach 2^31.
+    stride = (2**31 - 3 * 8) // 7 + 1
     wide = torch.empty(stride + 128, device="cuda", dtype=torch.uint8)
     with pytest.raises(ValueError):
         triton_push_head_rows(

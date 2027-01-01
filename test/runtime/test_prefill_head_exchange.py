@@ -272,6 +272,7 @@ def test_a_workspace_is_this_rank_base_of_a_buffer_over_the_group(monkeypatch):
         (torch.tensor([16, 32], dtype=torch.int32), buffer),
         (torch.tensor([16, base], dtype=torch.int64), buffer[8:]),
         (torch.tensor([base, 16], dtype=torch.int64), buffer),
+        (torch.tensor([16, 0, base, 0], dtype=torch.int64)[::2], buffer),
     ):
         with pytest.raises(ValueError, match="this rank's base"):
             exchange.lend_head_row_workspace((4, 5), lent, peers, None)

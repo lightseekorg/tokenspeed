@@ -145,6 +145,7 @@ def lend_head_row_workspace(
     if (
         peers.dtype != torch.int64
         or peers.shape != (len(group),)
+        or not peers.is_contiguous()
         or int(peers[rank]) != buffer.data_ptr()
     ):
         raise ValueError(

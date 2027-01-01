@@ -115,7 +115,7 @@ def _push_head_rows_kernel(
 ):
     # Every rank starts on a different peer, so no receiver takes all ranks' stores at once.
     peer = (tl.program_id(1) + rank) % world
-    first = tl.program_id(0) * BLOCK_ROWS
+    first = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
     row = tl.arange(0, BLOCK_ROWS)
     source += first.to(tl.int64) * source_row_stride + peer * width
     base = tl.load(peers + peer).to(tl.pointer_type(source.dtype.element_ty))
@@ -154,9 +154,10 @@ def triton_push_head_rows(
         or attended.stride(1) != dim
         or world * heads > padded_heads
         or peers.dtype != torch.int64
+        or not peers.is_contiguous()
         or not 0 <= rank < world
-        # Row offsets inside a tile stay int32.
-        or (block_rows - 1) * attended.stride(0) >= 2**31
+        # Offsets inside a tile stay int32.
+        or (block_rows - 1) * attended.stride(0) + heads * dim > 2**31 - 1
     ):
         raise ValueError("Incompatible head-row push")
     if rows == 0:
