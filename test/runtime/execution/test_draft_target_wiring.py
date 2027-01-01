@@ -509,7 +509,9 @@ def test_create_model_runner_builds_the_draft_where_it_is_used(
         is_last_pp_rank=is_last_pp_rank,
         attn=SimpleNamespace(world_group=STAGE_GROUP),
     )
-    server_args = SimpleNamespace(speculative_algorithm=spec_algo, mapping=mapping)
+    server_args = SimpleNamespace(
+        speculative_algorithm=spec_algo, mapping=mapping, enable_eplb=False
+    )
     with (
         mock.patch.object(factory, "ModelRunner", _RecordingRunner),
         mock.patch.object(

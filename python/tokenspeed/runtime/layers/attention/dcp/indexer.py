@@ -798,10 +798,11 @@ def owned_dsa_topk_fits(
     )
 
 
-def _owned_topm_sent(topk: int) -> int:
+def _owned_topm_sent(topk: int, ranks: int) -> int:
     """Best scores of its ``topk`` candidates a rank gathers per row on the
-    owned top-m path."""
-    return topk // 4
+    owned top-m path: twice its even share of the top-k, so the ranks' best
+    scores outnumber the top-k and a rank is read in full only past that."""
+    return 2 * topk // ranks
 
 
 def owned_topm_score_bytes(
@@ -813,7 +814,7 @@ def owned_topm_score_bytes(
     if max_rows < OWNED_TOPM_MIN_ROWS or not dsa_select_owned_topm_supported(
         ranks=ranks,
         topk=topk,
-        sent=_owned_topm_sent(topk),
+        sent=_owned_topm_sent(topk, ranks),
         score_dtype=score_dtype,
         solution=None,
     ):
@@ -852,7 +853,7 @@ def owned_dsa_topk_takes_rider(
     if len(group) <= 1 or supports_gather_owned_topk(rows, topk, group, rider_bytes):
         return True
     sent = (
-        _owned_topm_sent(topk)
+        _owned_topm_sent(topk, len(group))
         if takes_owned_topm(rows, topk, group, score_dtype)
         else topk
     )
@@ -1065,8 +1066,9 @@ def _select_owned_topm(
     out: torch.Tensor,
     lens_out: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """:func:`select_owned_dsa_topk` gathering each rank's best quarter of
-    its scores (:func:`takes_owned_topm`), with the same result.
+    """:func:`select_owned_dsa_topk` gathering each rank's best
+    ``_owned_topm_sent`` scores (:func:`takes_owned_topm`), with the same
+    result.
 
     Every rank scores its rows into the region its peers read in place
     (``owned_scores``), so the selection reads a rank in full where its best
@@ -1091,7 +1093,7 @@ def _select_owned_topm(
         q_scales=q_scales,
         scores_out=scores,
     )
-    sent = _owned_topm_sent(topk)
+    sent = _owned_topm_sent(topk, len(group))
     local, gather = prepare_score_gather((rows, sent), score_dtype, q, group, rider)
     dsa_send_owned_topm(
         scores,

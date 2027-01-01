@@ -262,6 +262,23 @@ checkpoint contracts are unchanged. The PDL adapter wraps the upstream
 variant table and reapplies the public API decorator, retaining logging, tensor
 dumps, trace generation and the input validation inside the API body.
 
+On SM107, dense FP32 scans that return a final state and write
+caller-supplied checkpoints use identity read and write indices when the
+state fits in one eighth of V's bytes. The comparison includes graph padding.
+This selects FlashInfer's checkpoint cursor without changing row order or
+checkpoint layout. The final state starts as a copy of the restored input
+because indexed writes skip empty rows. Startup warms both reachable variants
+on one scratch chunk, even when the largest captured graph is too small.
+
+For BF16 V and 128-wide keys the budget is 2,048 tokens per physical row.
+On SM107 (16 query heads, 48 value heads, interval 256) paired scan timings
+including index creation and the copy saved 10–14, 23–31 and 49–64 µs per
+layer at 1,024, 2,048 and 4,096 tokens per row. These are median savings
+across one and four rows, eager and graph replay, with PDL on and off.
+Including output normalization and stores in a four-row eager run, the
+1,024-token saving (5 µs) was below repeat variation (15 µs), while 2,048
+saved 24 µs. Other architectures keep dense addressing pending measurements.
+
 `flashinfer_rubin_gdn_decode_step` (`flashinfer_rubin`) calls the installed
 PR6604 T=1 kernel for BF16 input/state and K=V=128. It reads aligned projection
 and page-strided state views directly. Unaligned input views are copied to

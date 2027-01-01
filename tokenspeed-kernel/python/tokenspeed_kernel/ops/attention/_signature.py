@@ -54,8 +54,41 @@ def mxfp8_attention_format_signature(**roles: torch.Tensor) -> FormatSignature:
     )
 
 
+def blockscaled_attention_signature_and_scales(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+) -> tuple[FormatSignature, dict[str, torch.Tensor | None]]:
+    """Pick the dense or MXFP8 signature of a paged-KV-cache attention call.
+
+    Args:
+        q, k_cache, v_cache: The query and the paged K/V cache.
+        q_scale, k_scale, v_scale: MXFP8 block scales. q_scale selects the
+            MXFP8 signature for all three roles and requires k_scale and
+            v_scale; without q_scale the signature is dense.
+
+    Returns:
+        ``(signature, scale_kwargs)``: the signature to select a kernel with,
+        and the three scales as given, keyed by name, for the kernel call.
+    """
+    if q_scale is not None:
+        assert (
+            k_scale is not None and v_scale is not None
+        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
+        signature = mxfp8_attention_format_signature(
+            q=q, k_cache=k_cache, v_cache=v_cache
+        )
+    else:
+        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
+    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+
+
 __all__ = [
     "MXFP8_ATTENTION_BLOCK_SCALE",
     "attention_format_signature",
+    "blockscaled_attention_signature_and_scales",
     "mxfp8_attention_format_signature",
 ]

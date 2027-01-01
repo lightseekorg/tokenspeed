@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Memory-saver 3-cycle release/resume guard for fused small-K sampling and inter-step opts."""
+"""Memory-saver 3-cycle release/resume guard for fused small-K ops and inter-step opts."""
 
 from __future__ import annotations
 
@@ -41,23 +41,16 @@ register_cuda_ci(
 
 def _check_on_cuda():
     from tokenspeed_kernel.ops.attention.gdn import gdn_retained_round
+    from tokenspeed_kernel.ops.sampling.fused_small_k import (
+        fused_small_k_chain_verify,
+        fused_small_k_sample,
+    )
     from tokenspeed_kernel.workspace import (
         register_workspace_region,
         set_zeroed_state_region,
     )
 
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
-    from tokenspeed.runtime.sampling.backends.base import (
-        CUDA_GRAPH_VARIANT_DEFAULT,
-        SamplingBackendConfig,
-    )
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
-        FlashInferSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
-    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
         TorchMemorySaverAdapter,
@@ -73,20 +66,8 @@ def _check_on_cuda():
     set_zeroed_state_region(partial(saver.named_region, "runtime_states"))
 
     try:
-        width, pool, vocab, bs = 4, 16, 32768, 4
-        config = SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            sampling_stream="batch",
-            logprob_order="blockwise",
-            enable_packed_verify=False,
-            max_bs=bs,
-            max_draft_tokens_per_req=width,
-            max_req_pool_size=pool,
-            vocab_size=vocab,
-            device="cuda",
-        )
+        width, pool, vocab, bs, max_k = 4, 16, 32768, 4, 32
         with saver.named_region("runtime_states"):
-            backend = FlashInferSamplingBackend(config)
             states = RuntimeStates(pool, vocab, vocab, width, "cuda")
             states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
             sample_logits_small = torch.randn(
@@ -103,9 +84,47 @@ def _check_on_cuda():
                 bs * width, vocab, device="cuda", dtype=torch.bfloat16
             )
             verify_logits[:, 42] = 20.0
-            sample_snapshot = torch.empty((bs,), dtype=torch.int32, device="cuda")
+            # Give slot 2 (request 1) a valid non-sentinel step-0 proposal on
+            # token 42 so replay exercises both accepted-draft and residual
+            # output positions alongside sentinel-rejected slots.
+            verify_logits[width + 1, 42] = -20.0
+            verify_logits[width + 1, 43] = 20.0
+            states.draft_probs[2, 0].zero_()
+            states.draft_probs[2, 0, 42] = 0.5
             candidates = torch.zeros((bs, width), dtype=torch.int32, device="cuda")
+            candidates[1, 1] = 42
             req_slots = torch.arange(1, bs + 1, dtype=torch.int64, device="cuda")
+            req_slots_i32 = req_slots.to(torch.int32)
+            sample_temps = torch.full((bs,), 0.7, dtype=torch.float32, device="cuda")
+            sample_top_ks = torch.full((bs,), 20, dtype=torch.int32, device="cuda")
+            sample_top_ps = torch.full((bs,), 0.95, dtype=torch.float32, device="cuda")
+            sample_seeds = torch.arange(
+                1000, 1000 + bs, dtype=torch.int64, device="cuda"
+            )
+            sample_offsets = torch.arange(bs, dtype=torch.int64, device="cuda")
+            sample_out = torch.empty((bs,), dtype=torch.int32, device="cuda")
+            verify_temps = torch.full(
+                (bs * width,), 0.7, dtype=torch.float32, device="cuda"
+            )
+            verify_top_ks = torch.full(
+                (bs * width,), 20, dtype=torch.int32, device="cuda"
+            )
+            verify_top_ps = torch.full(
+                (bs * width,), 0.95, dtype=torch.float32, device="cuda"
+            )
+            verify_coins = torch.full(
+                (bs, width), 0.5, dtype=torch.float32, device="cuda"
+            )
+            verify_final_coins = torch.full(
+                (bs,), 0.5, dtype=torch.float32, device="cuda"
+            )
+            verify_predicts = torch.empty(
+                (bs * width,), dtype=torch.int32, device="cuda"
+            )
+            verify_accept_index = torch.empty(
+                (bs, width), dtype=torch.int32, device="cuda"
+            )
+            verify_accept_len = torch.empty((bs,), dtype=torch.int32, device="cuda")
             # GDN retained-round buffers (B1) seeded with known nonzero values.
             layers, H, HV, K, V, cap, taps = 2, 4, 8, 128, 128, 16, 3
             channels = 2 * H * K + HV * V
@@ -193,19 +212,6 @@ def _check_on_cuda():
         fold_ready = torch.cuda.Event()
         fold_done = torch.cuda.Event()
 
-        assert backend.cuda_graph_capture_variants(1) == (CUDA_GRAPH_VARIANT_DEFAULT,)
-        assert backend.cuda_graph_capture_variants(width) == (
-            CUDA_GRAPH_VARIANT_DEFAULT,
-            CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
-        )
-        assert backend._cpu_coins_ring is not None
-        assert backend._cpu_final_coins_ring is not None
-
-        # Warm eager prefill small-K sampling kernels on a scratch row before
-        # serving or VMM release cycles, ensuring zero RNG or allocator leakage.
-        backend.warmup_prefill_sampling(sample_logits)
-        assert backend._fused_small_k_sample_warmed
-
         init_gdn_states = [(c.cpu().clone(), s.cpu().clone()) for c, s in gdn_states]
 
         def reset_gdn_inputs(n: int = bs) -> None:
@@ -220,67 +226,79 @@ def _check_on_cuda():
             prep_len.fill_(99)
             prep_head.fill_(99)
 
-        params = [
-            SamplingParams(temperature=0.7, top_k=20, top_p=0.95, seed=1000 + i)
-            for i in range(bs)
-        ]
-        for p in params:
-            p.normalize(None)
-        backend.prepare_step(
-            list(range(1, bs + 1)),
-            list(range(1, bs + 1)),
-            params,
-            num_tokens_per_req=width,
-        )
-        assert (
-            backend.cuda_graph_replay_variant(width)
-            == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
-        )
-        assert backend._top_k_pool[0].item() == 1
-
         # 1. Exercise initial lazy workspace allocation on bs=2, then workspace
         # growth to bs=4 (plus GDN retained-round growth from 2 to 4 rows).
-        sampling_info_small = SamplingBatchInfo(
-            req_pool_indices=req_slots_small,
-            valid_cache_lengths=states.valid_cache_lengths,
-            draft_probs=states.draft_probs,
-            vocab_size=vocab,
-            device="cuda",
+        fused_small_k_sample(
+            sample_logits_small,
+            sample_temps[:2],
+            sample_top_ks[:2],
+            sample_top_ps[:2],
+            sample_seeds[:2],
+            sample_offsets[:2],
+            sample_out[:2],
+            max_k=max_k,
+            enable_pdl=None,
         )
-        backend.sample(
-            LogitsProcessorOutput(next_token_logits=sample_logits_small),
-            sampling_info_small,
-        )
-        backend.verify(
-            LogitsProcessorOutput(next_token_logits=verify_logits_small),
-            sampling_info_small,
+        fused_small_k_chain_verify(
+            verify_logits_small,
+            verify_temps[: 2 * width],
+            verify_top_ks[: 2 * width],
+            verify_top_ps[: 2 * width],
             candidates_small,
-            tree=None,
-        )
-
-        sampling_info = SamplingBatchInfo(
-            req_pool_indices=req_slots,
-            valid_cache_lengths=states.valid_cache_lengths,
-            draft_probs=states.draft_probs,
-            vocab_size=vocab,
-            device="cuda",
+            verify_coins[:2],
+            verify_final_coins[:2],
+            states.draft_probs,
+            req_slots_small,
+            verify_predicts[: 2 * width],
+            verify_accept_index[:2],
+            verify_accept_len[:2],
+            max_k=max_k,
+            reject_draft_prob_threshold=2.0,
+            seed_unscored_argmax=False,
+            greedy_raw_logit_argmax=False,
+            enable_pdl=None,
+            draft_q=None,
+            draft_q_ids=None,
+            draft_q_slot=None,
+            draft_q_pos=None,
         )
 
         def run_graph_work():
-            s_out, _ = backend.sample(
-                LogitsProcessorOutput(next_token_logits=sample_logits),
-                sampling_info,
+            fused_small_k_sample(
+                sample_logits,
+                sample_temps,
+                sample_top_ks,
+                sample_top_ps,
+                sample_seeds,
+                sample_offsets,
+                sample_out,
+                max_k=max_k,
+                enable_pdl=None,
             )
-            # sample() and verify() share backend._predict_buf; copy sample output
-            # before verify() overwrites it so both outputs are validated.
-            sample_snapshot.copy_(s_out)
-            v_pred, v_len = backend.verify(
-                LogitsProcessorOutput(next_token_logits=verify_logits),
-                sampling_info,
+            fused_small_k_chain_verify(
+                verify_logits,
+                verify_temps,
+                verify_top_ks,
+                verify_top_ps,
                 candidates,
-                tree=None,
+                verify_coins,
+                verify_final_coins,
+                states.draft_probs,
+                req_slots_i32,
+                verify_predicts,
+                verify_accept_index,
+                verify_accept_len,
+                max_k=max_k,
+                reject_draft_prob_threshold=2.0,
+                seed_unscored_argmax=False,
+                greedy_raw_logit_argmax=False,
+                enable_pdl=None,
+                draft_q=None,
+                draft_q_ids=None,
+                draft_q_slot=None,
+                draft_q_pos=None,
             )
-            return sample_snapshot, v_pred, v_len
+            return sample_out, verify_predicts, verify_accept_len
 
         def run_interstep_work(n: int = bs):
             from tokenspeed.runtime.execution.cache_loc_kernel import (
@@ -368,18 +386,26 @@ def _check_on_cuda():
         expected_vp = g_v_pred.cpu().clone()
         expected_vl = g_v_len.cpu().clone()
         assert expected_s.tolist() == [17] * bs
+        assert expected_vl.tolist() == [0, 1, 0, 0]
         assert expected_vp[0].item() == 42
+        assert expected_vp[width : width + 2].tolist() == [42, 43]
         retained = [
-            backend._temperature_pool,
-            backend._top_k_pool,
-            backend._top_p_pool,
-            backend._seed_pool,
-            backend._coins_buf,
-            backend._final_coins_buf,
             states.draft_probs,
             sample_logits,
             verify_logits,
-            sample_snapshot,
+            candidates,
+            req_slots_i32,
+            sample_temps,
+            sample_top_ks,
+            sample_top_ps,
+            sample_seeds,
+            sample_offsets,
+            sample_out,
+            verify_temps,
+            verify_top_ks,
+            verify_top_ps,
+            verify_coins,
+            verify_final_coins,
             records,
             ring,
             slot_state,
@@ -424,7 +450,7 @@ def _check_on_cuda():
             with torch.cuda.stream(stream):
                 # Clobber restored outputs before replay so assertions prove
                 # replay actually writes both sample and verify buffers.
-                sample_snapshot.fill_(-1)
+                sample_out.fill_(-1)
                 g_v_pred.fill_(-1)
                 g_v_len.fill_(-1)
                 graph.replay()
@@ -436,7 +462,9 @@ def _check_on_cuda():
             assert torch.equal(g_v_len.cpu(), expected_vl)
             got_vp = g_v_pred.cpu()
             for b in range(bs):
-                al = int(expected_vl[b].item())
+                # accept_token_num counts accepted drafts only; the residual or
+                # bonus token sits at index accept_token_num, so include it.
+                al = int(expected_vl[b].item()) + 1
                 assert torch.equal(
                     got_vp[b * width : b * width + al],
                     expected_vp[b * width : b * width + al],
@@ -461,12 +489,12 @@ def test_flashinfer_small_k_auto_routing():
         CUDA_GRAPH_VARIANT_DEFAULT,
         SamplingBackendConfig,
     )
+    from tokenspeed.runtime.sampling.backends.deepinfer import (
+        DeepInferSamplingBackend,
+    )
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
         FlashInferSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
     )
     from tokenspeed.runtime.sampling.sampling_params import (
         _TOP_K_DISABLED,
@@ -518,9 +546,9 @@ def test_flashinfer_small_k_auto_routing():
         CUDA_GRAPH_VARIANT_DEFAULT,
     )
 
-    # Full backend and per-request stream stay on default-only capture.
-    full_backend = FlashInferFullSamplingBackend(base_cfg)
-    assert full_backend.cuda_graph_capture_variants(width) == (
+    # DeepInfer stays on default-only capture; FlashInfer ignores sampling_stream.
+    deepinfer_backend = DeepInferSamplingBackend(base_cfg)
+    assert deepinfer_backend.cuda_graph_capture_variants(width) == (
         CUDA_GRAPH_VARIANT_DEFAULT,
     )
     per_req_backend = FlashInferSamplingBackend(
@@ -538,6 +566,7 @@ def test_flashinfer_small_k_auto_routing():
     )
     assert per_req_backend.cuda_graph_capture_variants(width) == (
         CUDA_GRAPH_VARIANT_DEFAULT,
+        CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
     )
 
     def _norm(params: list[SamplingParams]) -> list[SamplingParams]:
@@ -1164,8 +1193,8 @@ def test_flashinfer_small_k_sparse_draft_q_routing_and_warmup():
             )
 
 
-def test_interstep_decode_prep_kernels_and_legacy_coins():
-    """Verify fused decode input prep, decode ID gather/clamp, state-table mask, and single-call coins."""
+def test_interstep_decode_prep_kernels():
+    """Verify fused decode input prep, decode ID gather/clamp, and state-table mask."""
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     from contextlib import ExitStack
@@ -1179,13 +1208,8 @@ def test_interstep_decode_prep_kernels_and_legacy_coins():
         mask_stopped_state_tables,
         mask_stopped_state_tables_kernel,
     )
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
-    from tokenspeed.runtime.sampling.utils import coin_eps
 
     device = torch.device("cuda")
     pool, width = 32, 4
@@ -1305,62 +1329,9 @@ def test_interstep_decode_prep_kernels_and_legacy_coins():
     for k, mock in zip(kernels, mocks, strict=True):
         assert mock.call_count == 0, f"{k.fn.__name__} unexpectedly recompiled"
 
-    # Single-call uniform_(n + 1) in _refill_legacy_coins is bitwise identical
-    # to separate uniform_(n) + uniform_(1) and preserves CPU Generator state.
-    cfg = SamplingBackendConfig(
-        synthetic_acceptance_length=None,
-        sampling_stream="batch",
-        logprob_order="blockwise",
-        enable_packed_verify=False,
-        max_bs=8,
-        max_draft_tokens_per_req=width,
-        max_req_pool_size=pool,
-        vocab_size=256,
-        device="cuda",
-    )
-    backend = FlashInferSamplingBackend(cfg)
-    params = [
-        SamplingParams(temperature=0.7, top_k=20, top_p=0.95, seed=1000 + i)
-        for i in range(bs)
-    ]
-    for p in params:
-        p.normalize(None)
-    slot_list = [1, 3, 5, 7, 9]
-    backend.prepare_step([10, 11, 12, 13, 14], slot_list, params, width)
-    # Build exact reference generators cloned BEFORE a fresh refill.
-    ref_gens = [backend._cpu_generator_per_slot[s].clone_state() for s in slot_list]
-    lo = coin_eps(backend._coins_buf.dtype)
-    # Test both pure decode and incomplete prefill row 2.
-    for incomplete in (False, True):
-        if incomplete:
-            backend.set_prefill_chunks(
-                [0, 0, 0, 0, 0], [4, 4, 2, 4, 4], [4, 4, 8, 4, 4]
-            )
-            backend._prefill_state.prepare(capture=False)
-        else:
-            backend._prefill_state.prepare(capture=True)
-        ref_coins = torch.empty((bs, width), dtype=torch.float32)
-        ref_final = torch.empty((bs,), dtype=torch.float32)
-        for i, gen in enumerate(ref_gens):
-            row_gen = gen.clone_state() if (incomplete and i == 2) else gen
-            ref_coins[i].uniform_(lo, 1.0, generator=row_gen)
-            ref_final[i].uniform_(lo, 1.0, generator=row_gen)
-        backend._refill_legacy_coins(
-            num_tokens_per_req=width, bs=bs, request_pool_indices=slot_list
-        )
-        torch.cuda.synchronize()
-        assert torch.equal(backend._coins_buf[:bs, :width].cpu(), ref_coins)
-        assert torch.equal(backend._final_coins_buf[:bs].cpu(), ref_final)
-        for s, ref_g in zip(slot_list, ref_gens, strict=True):
-            assert torch.equal(
-                backend._cpu_generator_per_slot[s].get_state(), ref_g.get_state()
-            )
-
     # InputBuffers.load_round_inputs pure-decode contract: always loads the
     # full native draft width (W = future_input_map.shape[1]) and clamps col 0
     # to input_vocab_size - 1 and draft cols >= 1 to min(vocab, input_vocab) - 1.
-    from tokenspeed.runtime.execution.input_buffer import InputBuffers
-
     class _PureDecodeOp:
         def __init__(self, rids: list[int], widths: list[int]) -> None:
             self.request_ids = rids

@@ -26,8 +26,8 @@ class DynamicLibrary {
 
   // A global interposer may own the communicator supplied by PyTorch.
   template <typename Function>
-  void BindOptionalPreferGlobal(Function*& function, const char* name) const {
-    void* global = FindGlobalSymbol(name);
+  void BindOptional(Function*& function, const char* name, bool prefer_global) const {
+    void* global = prefer_global ? FindGlobalSymbol(name) : nullptr;
     function = reinterpret_cast<Function*>(global != nullptr ? global : FindSymbol(name));
   }
 

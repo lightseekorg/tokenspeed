@@ -2133,6 +2133,7 @@ def _muse_boundary_warmup_worker(rank, world_size, device):
                         pre_norm.weight_offset,
                         0.0 if next_norm is None else next_norm.eps,
                         0.0 if next_norm is None else next_norm.weight_offset,
+                        write_fp8=False,
                     )
         torch.cuda.synchronize()
         dist.barrier()

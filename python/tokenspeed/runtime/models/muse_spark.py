@@ -475,6 +475,15 @@ def _prepare_owned_projections(
     )
 
 
+def _residual_boundary_overridden() -> bool:
+    """Whether an override picks a kernel for the MLP boundary, with or without
+    its FP8 rows. The boundary that projects and gathers must then not run."""
+    return any(
+        resolve_kernel_override("residual", mode, None) is not None
+        for mode in ("post_norm_residual_pre_norm", "post_norm_residual_pre_norm_fp8")
+    )
+
+
 def _gemm_dispatch_required() -> bool:
     """Whether an explicit kernel or numerics policy owns dense projection."""
     return (
@@ -3566,8 +3575,7 @@ class MuseSparkDecoderLayer(nn.Module):
             and projection.replicated
             and not projection.gather_column_view
             and not _gemm_dispatch_required()
-            and resolve_kernel_override("residual", "post_norm_residual_pre_norm", None)
-            is None
+            and not _residual_boundary_overridden()
             and self.iris_state.can_gemv_all_gather_boundary(
                 mlp_input.shape[0],
                 projection.weight,
@@ -3633,7 +3641,19 @@ class MuseSparkDecoderLayer(nn.Module):
                         norm.eps,
                         norm.weight_offset,
                     )
-            hidden_states, next_attention_input = (
+            write_fp8 = (
+                next_weight is not None
+                and self.iris_state.gemv_all_gather_boundary_writes_fp8(
+                    mlp_input.shape[0]
+                )
+                and _fp8_projections(ctx.forward_mode)
+                and self.mlp_boundary_writes_fp8(
+                    hidden_states.shape[0],
+                    owned_rows=False,
+                    mailbox=False,
+                )
+            )
+            hidden_states, next_attention_input, next_attention_input_fp8 = (
                 self.iris_state.gemv_all_gather_boundary(
                     mlp_output,
                     projection.weight,
@@ -3646,13 +3666,14 @@ class MuseSparkDecoderLayer(nn.Module):
                     post_norm.weight_offset,
                     next_eps,
                     next_weight_offset,
+                    write_fp8=write_fp8,
                     step=step,
                     entry=entry,
                 )
             )
             if step is not None:
                 state.lm_head_input = next_attention_input
-            return hidden_states, next_attention_input, None
+            return hidden_states, next_attention_input, next_attention_input_fp8
         boundary_args = (
             hidden_states,
             mlp_output,
@@ -4642,9 +4663,9 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             pre_norm.eps,
             pre_norm.weight_offset,
         )
-        # Warm the TP8 column-sharded MLP boundary (intermediate and last-layer
-        # forms) using post_feedforward_layernorm and the next input_layernorm;
-        # post_attention_layernorm above has no weight (has_weight=False).
+        # Warm the TP4/TP8 column-sharded MLP boundary (intermediate and
+        # last-layer forms) using post_feedforward_layernorm and the next
+        # input_layernorm; post_attention_layernorm above has no weight.
         mlp_post_norm = self.model.layers[0].post_feedforward_layernorm
         next_input_norm = (
             self.model.layers[1].input_layernorm if len(self.model.layers) > 1 else None

@@ -21,7 +21,7 @@
 """Check the owned selection from every rank's best scores against the owned
 selection from all of them.
 
-Every rank sends its best quarter of its candidate scores
+Every rank sends its best quarter or half of its candidate scores
 (``dsa_send_owned_topm``); ``dsa_select_owned_topm`` must give each rank the
 slots and counts ``dsa_select_owned_candidates`` gives from every rank's full
 scores, bit for bit: with skewed rows whose best scores cannot vouch for one
@@ -61,8 +61,11 @@ _PAGE, _TOPK = 64, 2048
 _SENT = _TOPK // 4
 
 
-def _scores(case: str, degree: int, rows: int, seed: int) -> torch.Tensor:
-    """Every rank's FP32 ``[degree, rows, topk]`` candidate scores."""
+def _scores(
+    case: str, degree: int, rows: int, seed: int, sent: int = _SENT
+) -> torch.Tensor:
+    """Every rank's FP32 ``[degree, rows, topk]`` candidate scores; ``sent`` is how
+    many best scores each rank sends."""
     g = torch.Generator(device="cuda").manual_seed(seed)
     base = torch.randn((degree, rows, _TOPK), device="cuda", generator=g)
     live = torch.full_like(base, -torch.inf)
@@ -90,7 +93,7 @@ def _scores(case: str, degree: int, rows: int, seed: int) -> torch.Tensor:
         live[:, -1] = -torch.inf
         return live
     if case == "sent live each":
-        live[:, :, :_SENT] = base[:, :, :_SENT]
+        live[:, :, :sent] = base[:, :, :sent]
         return live
     if case == "one full rank":
         live[:, :, :300] = base[:, :, :300]
@@ -125,10 +128,12 @@ def _tables(rows: int, seed: int):
     return positions, table, row_requests.int()
 
 
-def _gather_best(scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _gather_best(
+    scores: torch.Tensor, sent: int = _SENT
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Every rank's best scores, rank-major, and every rank's score address."""
     degree, rows, _ = scores.shape
-    best = torch.empty((degree, rows, _SENT), device="cuda", dtype=torch.float32)
+    best = torch.empty((degree, rows, sent), device="cuda", dtype=torch.float32)
     for rank_scores, rank_best in zip(scores, best, strict=True):
         dsa_send_owned_topm(rank_scores, ranks=degree, out=rank_best, solution=None)
     peers = torch.tensor(
@@ -171,6 +176,7 @@ def _assert_each_rank_matches(scores, best, peers, positions, table, requests):
         torch.testing.assert_close(got[1], want[1], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("sent", [_SENT, _TOPK // 2])
 @pytest.mark.parametrize("degree", [2, 4, 8])
 @pytest.mark.parametrize(
     "case",
@@ -187,11 +193,11 @@ def _assert_each_rank_matches(scores, best, peers, positions, table, requests):
         "nan, zeros and inf",
     ],
 )
-def test_best_scores_select_each_ranks_share_bit_for_bit(degree, case):
+def test_best_scores_select_each_ranks_share_bit_for_bit(degree, case, sent):
     rows = 48
-    scores = _scores(case, degree, rows, seed=sum(map(ord, case)) + degree)
+    scores = _scores(case, degree, rows, seed=sum(map(ord, case)) + degree, sent=sent)
     positions, table, requests = _tables(rows, seed=degree)
-    best, peers = _gather_best(scores)
+    best, peers = _gather_best(scores, sent)
     _assert_each_rank_matches(scores, best, peers, positions, table, requests)
 
 

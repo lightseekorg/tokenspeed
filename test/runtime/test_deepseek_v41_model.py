@@ -5838,22 +5838,19 @@ def test_snapshot_full_text_manifest_and_wo_a_dtype(monkeypatch):
         pytest.skip("set DEEPSEEK_V41_REFERENCE_DIR for full snapshot coverage")
     path = Path(root)
     raw_config = json.loads((path / "config.json").read_text())
-    config = SimpleNamespace(
-        **raw_config["text_config"],
-        num_hash_layers=0,
-        n_group=1,
-        topk_group=1,
-        expert_dtype="fp4",
-    )
+    config = v41.DeepseekV41Config(**raw_config).text_config
     index = json.loads((path / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
+    platform = v41.current_platform()
+    routed_width = 2304 if platform.is_blackwell or platform.is_ascend_950 else 2560
     union = set()
     for rank in range(4):
         model = _loader_model(monkeypatch, config, rank, "meta")
         union.update(model._checkpoint_targets())
         assert all(
-            layer.ffn.experts.intermediate_size == 2560 for layer in model.model.layers
+            layer.ffn.experts.intermediate_size == routed_width
+            for layer in model.model.layers
         )
         assert all(
             layer.ffn.shared_experts.down_proj.input_size == 2304
@@ -6398,7 +6395,14 @@ def _native_eplb_layer(monkeypatch, mapping, n):
 
     def forward():
         return layer._forward_routed_experts(
-            x, topk, 32, 16, do_finalize=True, x_quantized=None, routing_staged=False
+            x,
+            topk,
+            32,
+            16,
+            do_finalize=True,
+            low_latency=None,
+            x_quantized=None,
+            routing_staged=False,
         )
 
     return forward, placement, tuple(weights.values())
@@ -6415,6 +6419,7 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
         _single_layer_updater,
     )
 
+    from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
     from torch.distributed.nn.functional import all_gather
 
     from tokenspeed.runtime.layers.moe import utils as moe_utils
@@ -6425,6 +6430,8 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
     pg_manager.init_distributed(mapping, device_id=device)
     try:
         group = torch.distributed.group.WORLD
+        control = torch.distributed.new_group(backend="gloo")
+        gather_fabric_map()
         monkeypatch.setattr(pg_manager, "_process_groups", {})
         pg_manager.register_process_group("nccl", mapping.moe.ep_group, group)
         monkeypatch.setattr(moe_utils, "MOE_BACKEND", MoeBackend.MEGA_MOE)
@@ -6447,7 +6454,8 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
             banks, ([7, 5, 6, 7, 4, 0, 1, 2, 3, 7], [2, 3, 3, 0, 1, 3])
         ):
             reference = [torch.cat(all_gather(w)).cpu() for w in weights]
-            updater = _single_layer_updater(p, weights, group)
+            updater = _single_layer_updater(p, weights, group, cpu_group=control)
+            updater.prewarm()
             new = torch.tensor([slots])
             updater.apply([0], new, _moves(p.physical_to_logical_map_cpu, new, p))
             local = p.local_slot_logical_experts(0, mapping.rank)

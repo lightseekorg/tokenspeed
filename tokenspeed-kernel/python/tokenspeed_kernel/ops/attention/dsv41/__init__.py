@@ -3144,6 +3144,7 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 
 # Backend registration (side-effect imports)
 # isort: off
+import tokenspeed_kernel.ops.attention.dsv41.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
@@ -3343,10 +3344,10 @@ def verify_layout(
     every request receives an anchor. query_capacity is in [B,B*(D+1)].
     Int64 outputs are packed source rows [query_capacity], CSR [B+1] and
     counts [B]; valid_out is a scalar bool. Inputs and outputs share a device.
-    Requires GPU scores with unit column stride and B*(D+1) <= 4096.
+    Requires GPU or NPU scores with unit column stride and B*(D+1) <= 4096.
     Unsupported layouts raise ValueError.
     All outputs have stable caller-owned storage and no host readback is used.
-    latest_scores [slots,D] and request_slots [B] select current GPU
+    latest_scores [slots,D] and request_slots [B] select current device
     confidence by request; pass None for both to use the history only. A
     non-finite latest row uses the entire history row from scores. Supply both
     or neither; slot indices must address the table.
@@ -3364,8 +3365,8 @@ def verify_layout(
     if scores.ndim != 2 or scores.dtype != torch.float32:
         raise ValueError("verification scores must be FP32 [batch, draft width]")
     bs, draft_width = scores.shape
-    if not scores.is_cuda:
-        raise ValueError("verification layout requires a CUDA or ROCm GPU")
+    if not scores.is_cuda and scores.device.type != "npu":
+        raise ValueError("verification layout requires a CUDA, ROCm or Ascend device")
     if scores.stride(1) != 1 or (
         latest_scores is not None
         and latest_scores.ndim == 2

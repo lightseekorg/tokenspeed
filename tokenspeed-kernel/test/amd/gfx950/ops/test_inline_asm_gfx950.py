@@ -350,11 +350,6 @@ def _rows_gemv(rows):
 
 
 _MOETAIL = dict(
-    step_ptr=None,
-    owned_ptr=None,
-    lens_ptr=None,
-    row_lens_ptr=None,
-    chain=None,
     RANK=5,
     WORLD_SIZE=8,
     MAX_ELEMENTS=43 * 4096,
@@ -363,6 +358,14 @@ _MOETAIL = dict(
     PRE_EPS=1e-5,
     PRE_WEIGHT_OFFSET=1.0,
     HAS_PRE=True,
+)
+# The TP8 launches also take the monokernel handoffs, absent here.
+_MOETAIL_NO_HANDOFF = dict(
+    step_ptr=None,
+    owned_ptr=None,
+    lens_ptr=None,
+    row_lens_ptr=None,
+    chain=None,
 )
 _MOETAIL_POINTERS = {
     "region": "*bf16",
@@ -387,6 +390,7 @@ def _moetail_fused():
     types = dict(_MOETAIL_POINTERS, x_ptr="*bf16", weight_ptr="*bf16")
     constexprs = dict(
         _MOETAIL,
+        **_MOETAIL_NO_HANDOFF,
         K=4096,
         LOCAL_WIDTH=1024,
         BLOCK_M=8,
@@ -409,9 +413,45 @@ def _moetail_columns():
     types = dict(_MOETAIL_POINTERS, y_ptr="*bf16")
     constexprs = dict(
         _MOETAIL,
+        **_MOETAIL_NO_HANDOFF,
         LOCAL_WIDTH=_MUSE_BOUNDARY_WIDTH // 8,
         BLOCK_M=16,
         OUTPUTS=_MUSE_MOETAIL_COLUMN_OUTPUTS,
+        PEER_SIGNAL_STORE_CACHE=_peer_signal_store(),
+    )
+    return _compile_gfx950(fn, types, constexprs, 16, ("region", "M"))
+
+
+def _moetail_parts(write_fp8):
+    # TP4: 2,048 columns a rank.
+    from tokenspeed_kernel.ops.communication._iris.muse_spark import (
+        _MUSE_BOUNDARY_WIDTH,
+        _MUSE_MOETAIL_COLUMN_OUTPUTS,
+        _MUSE_MOETAIL_PARTS_BLOCK_M,
+    )
+    from tokenspeed_kernel.ops.communication._iris.muse_spark.moetail import (
+        iris_parts_lamport_allgather_muse_moetail as fn,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import SKINNY_PARTIAL_M
+
+    types = dict(
+        _MOETAIL_POINTERS,
+        regions=("i64",) * 4,
+        partial_ptr="*fp32",
+        pre_fp8_ptr="*fp8e4nv",
+        pre_scale_ptr="*fp32",
+    )
+    constexprs = dict(
+        _MOETAIL,
+        RANK=3,
+        WORLD_SIZE=4,
+        MAX_ELEMENTS=80 * 4096,
+        LOCAL_WIDTH=_MUSE_BOUNDARY_WIDTH // 4,
+        PARTIAL_M=SKINNY_PARTIAL_M,
+        SPLIT_K=8,
+        BLOCK_M=_MUSE_MOETAIL_PARTS_BLOCK_M,
+        OUTPUTS=_MUSE_MOETAIL_COLUMN_OUTPUTS,
+        WRITE_FP8=write_fp8,
         PEER_SIGNAL_STORE_CACHE=_peer_signal_store(),
     )
     return _compile_gfx950(fn, types, constexprs, 16, ("region", "M"))
@@ -996,6 +1036,8 @@ VARIANTS = {
     "rows_gemv-rows4": lambda: _rows_gemv(4),
     "moetail_fused-rows8": _moetail_fused,
     "moetail_columns-rows16": _moetail_columns,
+    "moetail_parts-tp4": lambda: _moetail_parts(False),
+    "moetail_parts-tp4-fp8": lambda: _moetail_parts(True),
     "router_gemv-rows8": _router_gemv,
     "router_splitk-rows16": _router_splitk,
     "router_with_mm-rows8": lambda: _router_with_mm(8),

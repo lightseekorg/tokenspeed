@@ -7,6 +7,13 @@ NVLink fabric. Call `gather_fabric_map()` during distributed setup. Shared buffe
 use CUDA IPC locally and symmetric memory across nodes; release them collectively
 only after all graphs and stream consumers finish.
 
+Online expert exchange uses one fabric row per EP rank. Each pointer
+descriptor lists the source and destination of every field in a processed
+expert slot. The Triton copy kernel interleaves slots across peers, masking
+the final tile of each field. It needs contiguous, 8-byte aligned slot
+fields whose sizes are multiples of 8 bytes. The field sizes are fixed
+at startup. Changing the number of transfers only changes the launch grid.
+
 ## Row reduce-scatter and multicast rows
 
 `triton.row_reduce_scatter` sums a set of rows of every rank's BF16 partial,

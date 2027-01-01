@@ -43,7 +43,7 @@ def _backend(
     return GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=max_bs,
             max_draft_tokens_per_req=max_n,

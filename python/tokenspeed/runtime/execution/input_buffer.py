@@ -30,7 +30,6 @@ from tokenspeed_kernel.ops.metadata import (
     PrefillTokenIds,
     PrepTape,
     Reg,
-    load_decode_window,
     prefill_input_rows,
     stages_packed_prefill_inputs,
 )
@@ -970,6 +969,7 @@ class InputBuffers:
             if (
                 chain
                 and not runtime_states.context_only_prefill
+                and not runtime_states.validate_local_drafts
                 and -1 in decode_input_ids
             ):
                 explicit = [
@@ -1020,8 +1020,8 @@ class InputBuffers:
                 force_single
             )
         if ids is not None:
+            ids = torch.where(ids != -1, ids, window[slots, 0])
             if force_single is not None:
-                ids = torch.where(ids != -1, ids, window[slots, 0])
                 # A bootstrap without candidates still feeds a full target window.
                 # Fill the tail with valid IDs and consume only one target token.
                 if window.shape[1] > 1:
@@ -1077,7 +1077,9 @@ class InputBuffers:
             self._verify_masks_dirty = False
         invalid = None
         if num_extends < batch_size and (
-            decode_input_ids is not None or runtime_states.context_only_prefill
+            decode_input_ids is not None
+            or runtime_states.context_only_prefill
+            or runtime_states.validate_local_drafts
         ):
             self._verify_masks_dirty = runtime_states.future_input_map.shape[1] > 1
             invalid = self._prepare_decode_handoff(
@@ -1121,22 +1123,6 @@ class InputBuffers:
                     decode_ids,
                     non_blocking=True,
                 )
-        elif (
-            raw_ids is None
-            and ngram_inputs is None
-            and self.ngram_previous_tokens_buf is None
-        ):
-            # The draft is settled and any handoff has checked the raw IDs.
-            # Only the copy for the next embedding lookup may be bounded.
-            width = runtime_states.future_input_map.shape[1]
-            load_decode_window(
-                req_pool_indices_device,
-                runtime_states.future_input_map,
-                self.input_ids_buf[:total_tokens].view(-1, width),
-                input_vocab_size=runtime_states.input_vocab_size,
-                vocab_size=runtime_states.vocab_size,
-            )
-            return invalid
         else:
             width = runtime_states.future_input_map.shape[1]
             torch.index_select(

@@ -3286,7 +3286,10 @@ def _muse_routed_twoshot_warmup_worker(
         )
 
 
-def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
+def _muse_moetail_reference(
+    x, weight, stream, post, alpha, beta, pre, *, write_fp8=False
+):
+    from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16_fp8
     from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
         _launch_post_norm_residual_pre_norm,
     )
@@ -3310,6 +3313,23 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
             gluon_rowcta_bf16_gemv_gfx950(
                 x[row : row + 1], weight, branch[row : row + 1]
             )
+    if write_fp8:
+        out_stream, pre_bf16, fp8_pair = post_norm_residual_pre_norm_bf16_fp8(
+            stream,
+            branch,
+            post,
+            1e-5,
+            1.0,
+            alpha,
+            beta,
+            pre,
+            1e-6,
+            1.0,
+            False,
+            None,
+            1,
+        )
+        return out_stream, pre_bf16, fp8_pair
     out_stream, _, pre_bf16 = _launch_post_norm_residual_pre_norm(
         stream,
         branch,
@@ -3327,7 +3347,7 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
         return_pre_fp32=False,
         pre_bf16_out=None,
     )
-    return out_stream, pre_bf16
+    return out_stream, pre_bf16, None
 
 
 def _muse_moetail_shared_heap_worker(rank, world_size, device):
@@ -3378,6 +3398,7 @@ def _muse_moetail_shared_heap_worker(rank, world_size, device):
                             1.0,
                             eps,
                             offset,
+                            write_fp8=False,
                         )
                     )
             for got, want in zip(*outputs, strict=True):
@@ -3392,14 +3413,15 @@ def _muse_moetail_worker(rank, world_size, device):
 
     Up to 8 rows the senders project (column GEMV) and match per-row
     single-row GEMVs; 9-32 rows take a column-shard decode GEMM first and match
-    the replicated decode GEMM; 33-64 rows project each rank's column shard via
-    ``gemm.mm`` before the fused gather and boundary. Row counts cover every
-    power-of-two bucket at TP8 and odd counts inside them (TP4 takes one row).
+    the replicated decode GEMM. Past 32 rows each rank projects its column shard
+    first: TP8 up to 64 rows via ``gemm.mm``, TP4 up to 152 rows via the skinny
+    GEMM's split-K partials, which the senders sum. TP4 also writes the FP8 rows
+    past 32 rows. Row counts cover every TP8 power-of-two bucket and odd counts.
     Two layers alternate weights and next norms, one rank lags, row counts
     interleave in one graph, and the stage counters start at the last stage so
     eager calls and replays wrap them.
     """
-    state = _muse_state(rank, device, 64, True)
+    state = _muse_state(rank, device, 64 if world_size == 8 else 40, True)
     reduction = state.reduction
     reduction.lamport_epochs.fill_(2)
     generator = torch.Generator(device=device).manual_seed(2610)
@@ -3419,12 +3441,13 @@ def _muse_moetail_worker(rank, world_size, device):
     counts = (
         (1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 24, 32, 33, 40, 48, 56, 64)
         if world_size == 8
-        else (1,)
+        else (1, 2, 4, 8, 9, 16, 32, 33, 40, 48, 64, 80, 96, 128, 136, 144, 152)
     )
+    over = 65 if world_size == 8 else 153
     assert not state.can_gemv_all_gather_boundary(
-        65 if world_size == 8 else 2,
+        over,
         weights[0],
-        torch.empty((65 if world_size == 8 else 2, 8192), device=device),
+        torch.empty((over, 8192), device=device),
         post,
         alpha,
         beta,
@@ -3466,6 +3489,7 @@ def _muse_moetail_worker(rank, world_size, device):
                 torch.cuda._sleep(20000)
             pre_eps = 1e-6 if pres[layer] is not None else 0.0
             pre_off = 1.0 if pres[layer] is not None else 0.0
+            write_fp8 = world_size == 4 and rows > 32 and pres[layer] is not None
             outputs.append(
                 state.gemv_all_gather_boundary(
                     xs[rows][layer],
@@ -3481,6 +3505,7 @@ def _muse_moetail_worker(rank, world_size, device):
                     pre_off,
                     step=None,
                     entry=None,
+                    write_fp8=write_fp8,
                 )
             )
         return outputs
@@ -3493,7 +3518,29 @@ def _muse_moetail_worker(rank, world_size, device):
     local_w = 8192 // world_size
 
     def check(rows, outputs):
-        for layer, (out_stream, pre_bf16) in enumerate(outputs):
+        from tokenspeed_kernel.ops.residual import (
+            post_norm_residual_pre_norm_bf16_fp8,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
+            launch_gluon_mm_a16w16_skinny_parts_gfx950,
+        )
+
+        def column_shard(x, weight):
+            # The shard's product: the partials summed in split order in FP32.
+            partials, split_k = launch_gluon_mm_a16w16_skinny_parts_gfx950(x, weight)
+            total = partials[0, : x.shape[0]].clone()
+            for split in range(1, split_k):
+                total += partials[split, : x.shape[0]]
+            torch.testing.assert_close(
+                total.double(),
+                x.double() @ weight.double().T,
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            return total.bfloat16()
+
+        for layer, (out_stream, pre_bf16, pre_fp8_pair) in enumerate(outputs):
+            write_fp8 = world_size == 4 and rows > 32 and pres[layer] is not None
             if rows <= 32:
                 expected = _muse_moetail_reference(
                     xs[rows][layer],
@@ -3503,8 +3550,22 @@ def _muse_moetail_worker(rank, world_size, device):
                     alpha,
                     beta,
                     pres[layer],
+                    write_fp8=write_fp8,
                 )
-            else:
+                assert torch.equal(out_stream, expected[0])
+                assert (pre_bf16 is None) == (expected[1] is None)
+                if pre_bf16 is not None:
+                    assert torch.equal(pre_bf16, expected[1])
+                    if write_fp8:
+                        assert pre_fp8_pair is not None and expected[2] is not None
+                        assert torch.equal(
+                            pre_fp8_pair[0].view(torch.uint8),
+                            expected[2][0].view(torch.uint8),
+                        )
+                        assert torch.equal(pre_fp8_pair[1], expected[2][1])
+                    else:
+                        assert pre_fp8_pair is None
+            elif world_size == 8:
                 branch_ref = torch.cat(
                     [
                         mm(
@@ -3530,9 +3591,6 @@ def _muse_moetail_worker(rank, world_size, device):
                     None,
                     1,
                 )
-                expected = (ref_s, ref_b if pres[layer] is not None else None)
-                # Also bound and record error vs the original replicated full
-                # [8192, 4096] projection (summation-order change only).
                 full_branch = mm(xs[rows][layer], weights[layer])
                 full_s, full_b = post_norm_residual_pre_norm_bf16(
                     streams[rows][layer],
@@ -3552,31 +3610,121 @@ def _muse_moetail_worker(rank, world_size, device):
                 torch.testing.assert_close(out_stream, full_s, rtol=1e-2, atol=2e-2)
                 if pre_bf16 is not None:
                     torch.testing.assert_close(pre_bf16, full_b, rtol=2e-2, atol=5e-2)
-            assert torch.equal(out_stream, expected[0])
-            assert (pre_bf16 is None) == (expected[1] is None)
-            if pre_bf16 is not None:
-                assert torch.equal(pre_bf16, expected[1])
+                assert pre_fp8_pair is None
+                assert torch.equal(out_stream, ref_s)
+                assert (pre_bf16 is None) == (pres[layer] is None)
+                if pre_bf16 is not None:
+                    assert torch.equal(pre_bf16, ref_b)
+            else:
+                branch_ref = torch.cat(
+                    [
+                        column_shard(
+                            xs[rows][layer],
+                            weights[layer][p * local_w : (p + 1) * local_w],
+                        )
+                        for p in range(world_size)
+                    ],
+                    dim=-1,
+                )
+                if write_fp8:
+                    ref_s, ref_b, (ref_fp8, ref_sc) = (
+                        post_norm_residual_pre_norm_bf16_fp8(
+                            streams[rows][layer],
+                            branch_ref,
+                            post,
+                            1e-5,
+                            1.0,
+                            alpha,
+                            beta,
+                            pres[layer],
+                            1e-6,
+                            1.0,
+                            False,
+                            None,
+                            1,
+                        )
+                    )
+                    assert pre_fp8_pair is not None
+                    assert torch.equal(out_stream, ref_s)
+                    assert torch.equal(pre_bf16, ref_b)
+                    assert torch.equal(
+                        pre_fp8_pair[0].view(torch.uint8), ref_fp8.view(torch.uint8)
+                    )
+                    assert torch.equal(pre_fp8_pair[1], ref_sc)
+                else:
+                    ref_s, ref_b = post_norm_residual_pre_norm_bf16(
+                        streams[rows][layer],
+                        branch_ref,
+                        post,
+                        1e-5,
+                        1.0,
+                        alpha,
+                        beta,
+                        pres[layer],
+                        0.0 if pres[layer] is None else 1e-6,
+                        0.0 if pres[layer] is None else 1.0,
+                        False,
+                        None,
+                        1,
+                    )
+                    assert pre_fp8_pair is None
+                    assert torch.equal(out_stream, ref_s)
+                    assert (pre_bf16 is None) == (ref_b is None)
+                    if pre_bf16 is not None:
+                        assert torch.equal(pre_bf16, ref_b)
 
     from utils import assert_no_triton_compile
 
-    # Mirror production startup (muse_spark.py:4115): attention boundary has
-    # post_weight=None, while warmup_moetail_boundary warms the MLP boundary
-    # (both intermediate and last-layer PRE_EPS=PRE_WEIGHT_OFFSET=0.0 forms)
-    # and the column-shard projections.
+    # Mirror production startup: attention boundary has post_weight=None, while
+    # warmup_moetail_boundary warms the MLP boundary (intermediate and last-layer
+    # forms) and the column-shard projections.
     state.warmup_symmetric_boundary(None, pres[0], 1e-5, 1.0, 1e-6, 1.0)
     state.warmup_moetail_boundary(post, pres[0], 1e-5, 1.0, 1e-6, 1.0)
     dist.barrier()
 
+    if world_size == 8:
+        # The warmup compiles no FP8 form at TP8, so a caller must not get one.
+        assert not state.gemv_all_gather_boundary_writes_fp8(64)
+        with pytest.raises(ValueError, match="FP8 rows need the skinny GEMM"):
+            state.gemv_all_gather_boundary(
+                xs[64][0],
+                weights[0],
+                streams[64][0],
+                post,
+                alpha,
+                beta,
+                pres[0],
+                1e-5,
+                1.0,
+                1e-6,
+                1.0,
+                write_fp8=True,
+            )
+    else:
+        assert [
+            rows for rows in counts if state.gemv_all_gather_boundary_writes_fp8(rows)
+        ] == [rows for rows in counts if rows > 32]
+        # A mailbox of 40 rows cannot hold the partials senders' 64-row block.
+        capacity = reduction.lamport_capacity
+        reduction.lamport_capacity = 40 * 2048
+        assert not state.gemv_all_gather_boundary_writes_fp8(40)
+        reduction.lamport_capacity = 64 * 2048
+        assert state.gemv_all_gather_boundary_writes_fp8(40)
+        # A mailbox of one full row holds the sender blocks up to four rows, and
+        # the warmup must not compile the larger ones.
+        reduction.lamport_capacity = 8192
+        state.warmup_moetail_boundary(post, pres[0], 1e-5, 1.0, 1e-6, 1.0)
+        reduction.lamport_capacity = capacity
+
     # Production-equivalent first eager calls across all column-shard widths
-    # (9..64, including 16, 17, 24, 33, and 64) must trigger zero Triton/Gluon
-    # compilations across both the gather and the projection GEMMs.
+    # must trigger zero Triton/Gluon compilations across gather and GEMMs.
     tiles = torch.arange(reduction.lamport_epochs.numel(), device=device)
     for phase in range(4):
         update(phase)
         for rows in counts:
             advanced = (tiles < rows * 8192 // world_size // 512).int() * 2
             before = reduction.lamport_epochs.clone()
-            if phase == 0 and world_size == 8 and rows > 8:
+            if phase == 0:
                 with assert_no_triton_compile():
                     outputs = step(rows)
             else:
@@ -3627,14 +3775,14 @@ def _check_muse_monokernel_boundaries(
         owned = torch.empty(rows, 1024, dtype=torch.float32, device=device)
         lengths = ends.new_empty(rows)
         entry = (owned, ends[:requests], lengths, rows // requests)
-        regular, next_input = state.gemv_all_gather_boundary(
-            *args, gain, 1e-8, 1.0, 1e-5, 1.0, step=None, entry=None
+        regular, next_input, _ = state.gemv_all_gather_boundary(
+            *args, gain, 1e-8, 1.0, 1e-5, 1.0, write_fp8=False, step=None, entry=None
         )
-        first, actual_input = state.gemv_all_gather_boundary(
-            *args, gain, 1e-8, 1.0, 1e-5, 1.0, step=None, entry=entry
+        first, actual_input, _ = state.gemv_all_gather_boundary(
+            *args, gain, 1e-8, 1.0, 1e-5, 1.0, write_fp8=False, step=None, entry=entry
         )
-        last, head = state.gemv_all_gather_boundary(
-            *args, gain, 1e-8, 1.0, 1e-5, 0.0, step=counter, entry=None
+        last, head, _ = state.gemv_all_gather_boundary(
+            *args, gain, 1e-8, 1.0, 1e-5, 0.0, write_fp8=False, step=counter, entry=None
         )
         return regular, next_input, first, actual_input, last, head, owned, lengths
 
@@ -3988,6 +4136,7 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
                         1.0,
                         step=None,
                         entry=None,
+                        write_fp8=False,
                     )
                 outputs.append((boundary, packed, scales, routed, raw, tail))
             return outputs

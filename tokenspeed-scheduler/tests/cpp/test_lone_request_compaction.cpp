@@ -2510,7 +2510,8 @@ TEST_CASE("LoneRequestRecoveryTest.AdmitStepPreservesFailedShortfallAcrossZeroGr
     request.Apply(fsm::SchedulePrefillFirstChunkEvent{
         /*tokens_this_round=*/2 * kP, /*reserve_num_tokens_in_next_schedule_event=*/0, &req_pool,
         fsm::PrefillSource::kLocal, &coordinator, std::move(tables), /*hit_tokens=*/0,
-        fsm::CacheProgress{.access_epoch = first->access_epoch}, /*copy_in_blocks=*/{}, /*load_pairs=*/{},
+        fsm::CacheProgress{fsm::CacheHistory{.access_epoch = first->access_epoch}}, /*copy_in_blocks=*/{},
+        /*load_pairs=*/{},
         /*awaits_result=*/false});
     REQUIRE(request.Is<fsm::Prefilling>());
 
@@ -2568,7 +2569,8 @@ TEST_CASE("LoneRequestRecoveryTest.AdmitStepPreservesFailedShortfallAcrossZeroGr
     requests.back()->Apply(fsm::SchedulePrefillFirstChunkEvent{
         /*tokens_this_round=*/kP, /*reserve_num_tokens_in_next_schedule_event=*/0, &req_pool,
         fsm::PrefillSource::kLocal, &coordinator, std::move(peer_tables), /*hit_tokens=*/0,
-        fsm::CacheProgress{.access_epoch = peer_admit->access_epoch}, /*copy_in_blocks=*/{}, /*load_pairs=*/{},
+        fsm::CacheProgress{fsm::CacheHistory{.access_epoch = peer_admit->access_epoch}}, /*copy_in_blocks=*/{},
+        /*load_pairs=*/{},
         /*awaits_result=*/false});
     recovery.StartPlan();
     StagedCacheProgress peer_staged{request.CacheProgressRef()};

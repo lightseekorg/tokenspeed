@@ -3,11 +3,13 @@
 
 #include "futuretensor/gpu/cuda.h"
 
+#include <mutex>
+#include <optional>
 #include <string>
-#include <tuple>
 #include <utility>
 
 #include "futuretensor/base/assert.h"
+#include "futuretensor/gpu/ascend.h"
 #include "futuretensor/gpu/dynamic_library.h"
 
 namespace futuretensor::cuda {
@@ -15,9 +17,12 @@ namespace futuretensor::cuda {
 namespace {
 
 struct Binding {
-  StatusOr<Api> api;
-  bool hip{false};
+  Runtime runtime;
+  Api api;
 };
+
+// Background release threads use the same runtime as the loader. Publish it only after a successful bind.
+std::optional<Binding> binding;
 
 Result<> BindSymbol(const dl::DynamicLibrary& library, auto*& function, const char* prefix, const char* suffix) {
   const std::string name = std::string(prefix) + suffix;
@@ -46,45 +51,47 @@ Result<> BindSymbols(const dl::DynamicLibrary& library, const char* prefix, Api&
   co_return OkStatus();
 }
 
-Result<Binding> Bind() {
-  for (const auto& [stem, prefix, hip] : {std::tuple{"cudart", "cuda", false}, std::tuple{"amdhip64", "hip", true}}) {
-    const dl::DynamicLibrary library = dl::DynamicLibrary::FindLoaded(stem);
+Result<Api> Bind(Runtime runtime) {
+  if (runtime == Runtime::kAscend) {
+    const auto library = dl::DynamicLibrary::FindLoaded("ascendcl");
     if (!library) {
-      continue;
+      co_return Unavailable("AscendCL runtime is not loaded");
     }
-    Api api;
-    co_await BindSymbols(library, prefix, api);
-    co_return Binding{.api = std::move(api), .hip = hip};
+    co_return ascend::Bind(library);
   }
-  co_return Unavailable("CUDA or HIP runtime is not loaded");
-}
-
-const Binding& GetBinding() {
-  static const Binding binding = []() -> Binding {
-    Result<Binding> bound = Bind();
-    if (!bound.ok()) {
-      return Binding{.api = bound.status()};
-    }
-    return std::move(*bound);
-  }();
-  return binding;
+  const bool hip = runtime == Runtime::kHip;
+  const auto library = dl::DynamicLibrary::FindLoaded(hip ? "amdhip64" : "cudart");
+  if (!library) {
+    co_return Unavailable("{} runtime is not loaded", hip ? "HIP" : "CUDA");
+  }
+  Api api;
+  co_await BindSymbols(library, hip ? "hip" : "cuda", api);
+  co_return api;
 }
 
 }  // namespace
 
-Result<> Init() { return GetBinding().api.status(); }
+Result<> Init(Runtime runtime) {
+  static std::mutex mutex;
+  const std::lock_guard lock{mutex};
+  if (!binding) {
+    Api api = co_await Bind(runtime);
+    binding.emplace(runtime, std::move(api));
+  }
+  if (binding->runtime != runtime) {
+    co_return FailedPrecondition("A different device runtime is already bound in this process");
+  }
+  co_return OkStatus();
+}
 
 const Api& GetApi() {
-  const Binding& binding = GetBinding();
-  Assert(binding.api.ok(), "GPU runtime is not bound");
-  return *binding.api;
+  Assert(binding.has_value(), "GPU runtime is not bound");
+  return binding->api;
 }
 
-bool IsHip() {
-  const Binding& binding = GetBinding();
-  Assert(binding.api.ok(), "GPU runtime is not bound");
-  return binding.hip;
-}
+bool IsHip() { return binding->runtime == Runtime::kHip; }
+
+bool IsNpu() { return binding->runtime == Runtime::kAscend; }
 
 Result<> Check(Error error, const char* call, std::source_location location) {
   if (error == kSuccess) [[likely]] {
