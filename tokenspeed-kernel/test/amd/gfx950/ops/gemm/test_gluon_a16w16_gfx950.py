@@ -1901,6 +1901,18 @@ def test_skinny_gemm_row_count_past_one_row_tile_does_not_recompile(wide_skinny)
             _skinny(a[:m].contiguous(), weight)
 
 
+def test_skinny_partials_shape_stays_out_of_the_public_gemm():
+    # Another model's output projection has the shape of the partials-only
+    # config; gemm.mm must keep the kernel measured for it.
+    n, k = 2048, 4096
+    assert skinny_module.supports_gluon_mm_a16w16_skinny_parts_gfx950(64, n, k)
+    a = torch.randn((64, k), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16)
+    assert not supports_gluon_mm_a16w16_skinny_gfx950(64, n, k)
+    with pytest.raises(ValueError, match="no config"):
+        _skinny(a, weight)
+
+
 def test_skinny_gemm_refuses_strided_and_unaligned_tensors():
     a, weight = _skinny_problem(rows=96)
     wide = torch.empty((48, _SKINNY_N + 64), dtype=torch.bfloat16, device="cuda")
