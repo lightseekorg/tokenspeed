@@ -27,7 +27,10 @@ DSA decode can complete the same tail and KV write in its fused index-K
 write/query-packing launch, leaving the prepared FP8 prefix untouched.
 When the decode top-k `StreamFork` has an auxiliary stream, DSA decode instead
 keeps the MLA prologue on the main stream to overlap with the forked top-k
-rather than folding it into the index-K write.
+in a separate launch. With single-stream Kimi-K3.1 KVP8 decode, the
+MXFP4 index-K write can absorb the local query and update only the latent
+rows this rank owns. The top-k merge exchanges the FP8 query heads in
+parallel with candidate selection when its mailbox has room.
 
 Kimi-K3.1 DSA projects the index key and head weights together with BF16
 QKV-a and the gate in prefill and decode. With projection TP, each shard
