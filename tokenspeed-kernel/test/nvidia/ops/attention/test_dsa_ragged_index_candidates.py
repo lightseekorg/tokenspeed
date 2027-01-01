@@ -187,7 +187,9 @@ def test_short_or_several_requests_keep_the_paged_leaf(monkeypatch):
         assert (logical >= 0).any()
     # 64-head indexers measured slower until about 4000 rows.
     q, weights, cache, table, requests, causal = _inputs((2000,), seed=5, heads=64)
-    logical, _ = _candidates((q, weights, cache, table[:1], requests, causal), **windows)
+    logical, _ = _candidates(
+        (q, weights, cache, table[:1], requests, causal), **windows
+    )
     assert not taken and (logical >= 0).any()
 
 
