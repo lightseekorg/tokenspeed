@@ -184,8 +184,6 @@ def _check_on_cuda():
                 (bs * width,), device="cuda", dtype=torch.int64
             )
             prep_seq_lens = torch.empty((bs,), device="cuda", dtype=torch.int32)
-            prep_state_write = torch.empty((bs,), device="cuda", dtype=torch.int64)
-            prep_input_lens = torch.empty((bs,), device="cuda", dtype=torch.int32)
             prep_input_ids = torch.empty(
                 (bs * width,), device="cuda", dtype=torch.int32
             )
@@ -324,8 +322,6 @@ def _check_on_cuda():
                 gdn_slots[:n],
                 states.valid_cache_lengths,
                 width,
-                state_write_req_pool_indices_out=prep_state_write[:n],
-                input_lengths_out=prep_input_lens[:n],
             )
             gather_decode_input_ids(
                 states.future_input_map,
@@ -393,8 +389,6 @@ def _check_on_cuda():
             round_count,
             prep_positions,
             prep_seq_lens,
-            prep_state_write,
-            prep_input_lens,
             prep_input_ids,
             prep_state_tables,
             *(t for pair in gdn_states for t in pair),
@@ -1201,21 +1195,15 @@ def test_interstep_decode_prep_kernels_and_legacy_coins():
 
     positions = torch.empty((bs * width,), dtype=torch.int64, device=device)
     seq_lens = torch.empty((bs,), dtype=torch.int32, device=device)
-    state_write = torch.empty((bs,), dtype=torch.int64, device=device)
-    input_lens = torch.empty((bs,), dtype=torch.int32, device=device)
     fused_decode_input_prep(
         positions,
         seq_lens,
         req_slots,
         valid_cache_lengths,
         width,
-        state_write_req_pool_indices_out=state_write,
-        input_lengths_out=input_lens,
     )
     expected_starts = valid_cache_lengths.index_select(0, req_slots)
     assert torch.equal(seq_lens, expected_starts + width)
-    assert torch.equal(state_write, req_slots)
-    assert input_lens.tolist() == [width] * bs
     expected_pos = (
         expected_starts.to(torch.int64)[:, None]
         + torch.arange(width, dtype=torch.int64, device=device)[None, :]
@@ -1300,10 +1288,6 @@ def test_interstep_decode_prep_kernels_and_legacy_coins():
                 slots_b,
                 valid_cache_lengths,
                 2,
-                state_write_req_pool_indices_out=torch.empty(
-                    (b,), dtype=torch.int64, device=device
-                ),
-                input_lengths_out=torch.empty((b,), dtype=torch.int32, device=device),
             )
             gather_decode_input_ids(
                 torch.zeros((pool, 2), dtype=torch.int32, device=device),
