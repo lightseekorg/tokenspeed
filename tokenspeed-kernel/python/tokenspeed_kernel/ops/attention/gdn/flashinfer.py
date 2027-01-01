@@ -128,7 +128,76 @@ def is_decode_available() -> bool:
     return platform.is_hopper_plus
 
 
+def _use_indexed_checkpoints(
+    initial_state: torch.Tensor | GdnPrefillStatePages,
+    cu_seqlens: torch.Tensor,
+    *,
+    value_bytes: int,
+    output_final_state: bool,
+) -> bool:
+    if platform.arch_version != ArchVersion(10, 7):
+        return False
+    if not output_final_state or not isinstance(initial_state, torch.Tensor):
+        return False
+
+    # Include graph padding. Bound the state copy to one eighth of the
+    # traffic to read V and write the output.
+    return (
+        initial_state.dtype == torch.float32
+        and initial_state.shape[0] == cu_seqlens.shape[0] - 1
+        and 8 * initial_state.nbytes <= value_bytes
+    )
+
+
 CHUNK_SIZE = 64
+
+
+def warmup_prefill_checkpoints(
+    device: str | torch.device, num_q_heads: int, num_v_heads: int, *, max_tokens: int
+) -> None:
+    """Warm the reachable FP32 checkpoint cursors with one scratch chunk each."""
+    if platform.arch_version != ArchVersion(10, 7):
+        return
+
+    # FlashInfer specializes on the index tensors and boundary dtypes,
+    # but neither the token count nor the checkpoint interval.
+    dim = SUPPORTED_HEAD_DIM
+    q = torch.zeros(CHUNK_SIZE, num_q_heads, dim, dtype=torch.bfloat16, device=device)
+    v = q.new_zeros(CHUNK_SIZE, num_v_heads, dim)
+    gate = torch.zeros(CHUNK_SIZE, num_v_heads, dtype=torch.float32, device=device)
+    state = gate.new_zeros(1, num_v_heads, dim, dim)
+    starts = torch.arange(2, device=device, dtype=torch.int32)
+    bounds = starts * CHUNK_SIZE
+    checkpoints = GdnStateCheckpoints(CHUNK_SIZE, torch.empty_like(state), starts)
+    # An indexed scratch page selects the same kernel as identity indices
+    # on a long scan, without allocating a long prompt at startup.
+    inputs: list[torch.Tensor | GdnPrefillStatePages] = [state]
+    if _use_indexed_checkpoints(
+        state,
+        bounds,
+        value_bytes=max_tokens * v[0].nbytes,
+        output_final_state=True,
+    ):
+        page = starts[:1]
+        inputs.append(GdnPrefillStatePages(state, page, page))
+    for initial in inputs:
+        flashinfer_gdn_chunk_prefill(
+            q,
+            q,
+            v,
+            gate,
+            gate,
+            scale=None,
+            initial_state=initial,
+            cu_seqlens=bounds,
+            num_householder=1,
+            decay_lower_bound=None,
+            qk_l2norm=False,
+            output_final_state=True,
+            output_h=False,
+            state_checkpoints=checkpoints,
+        )
+
 
 flashinfer_gdn_chunk_prefill = error_fn
 
@@ -266,6 +335,22 @@ if is_available():
             checkpoint_every_n_tokens = state_checkpoints.every_n_tokens
             checkpoint_states = state_checkpoints.states
             checkpoint_cu_starts = state_checkpoints.cu_starts
+            if _use_indexed_checkpoints(
+                initial_state,
+                cu_seqlens,
+                value_bytes=v3.nbytes,
+                output_final_state=output_final_state,
+            ):
+                # Explicit write indices select FlashInfer's checkpoint cursor.
+                # Indexed writes skip empty rows, so seed them with their input.
+                rows = torch.arange(
+                    fi_initial_state.shape[0], dtype=torch.int32, device=q.device
+                )
+                state_page_args = {
+                    "state_indices": rows,
+                    "output_state": fi_initial_state.clone(),
+                    "output_state_indices": rows,
+                }
         if output_h:
             per_seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
             # flashinfer-native checkpoint count: only full chunks emit a checkpoint.

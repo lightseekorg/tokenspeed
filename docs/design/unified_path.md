@@ -955,6 +955,12 @@ something the idle refresh cannot express:
 * **HybridLinearAttnBackend / Qwen4ExpBackend / MSAHybrid**: pure fan-out to
   their children so the real captures described earlier are reached.
 
+For a noncausal MHA draft block, the same broadcast writes the clamped
+block end once per request and once per query position. Draft layers read
+the contiguous request vector directly. Both views belong to the current
+batch and refresh together, including inside graph replay. Neither is
+indexed by request slot.
+
 A new backend implements `refresh_decode_metadata` and inherits both
 `init_cuda_graph_state` (the page-table / cache-seqlens pair, sized by
 `block_decode_expansion`; extend it for extra persistent state) and
@@ -1533,32 +1539,23 @@ greedy pick lies within one bf16 ulp of the maximum -- and draw a request
 without top-k, top-p or min-p from its whole vocabulary, by
 `test_sonic_backend.py`).
 
-Admission uses the selected sampling backend's finite top-k bound. GPU
-backends retain the exclusive 128 bound. `ascend_full` accepts positive
-finite values and caps them at 4096 when populating its per-request scalar
-pool, before the int32 write. Whole-vocabulary top-p remains the default
-for the normalized disabled sentinel (`top_k=-1`). The model HF config
-boolean `npu_sampling_top_p_top_k_cap` opts into an effective `top_k=4096`
-when `top_p < 1`; it can be set through `--hf-overrides`. The executor
-passes the resolved target text HF config to the sampler factory. `top_p=1`
-and greedy requests keep their existing behavior. This policy is local
-to `ascend_full`; request parameters and other backends are unchanged.
-The captured graph reads that same pool for single-step sampling and
-chain verification.
-Ascend sampling consumes the logits already audited and sanitized by the
-executor's `NanGuard`; it does not repeat a host-side NaN truth test inside
-the captured graph. Per-request numerical error flags keep their existing
-executor and output-processor path.
+Admission uses the selected sampling backend's finite top-k bound. DeepInfer
+has no backend-specific top-k cap; values above vocabulary size mean the whole
+vocabulary. FlashInfer, Triton and Sonic retain their existing finite top-k
+bounds. The same request pools feed eager sampling and captured chain
+verification. DeepInfer applies min-p, penalties and bias through the
+full-vocabulary path; see [Sampling backends](../configuration/backends.md#sampling-backends)
+for selection and migration.
 
 Synthetic acceptance length shares executor scheduling, logit processing,
 persistent output buffers and downstream state updates with ordinary
-verification. The greedy and Sonic samplers support this benchmark mode.
-FlashInfer supports it with sampled drafts. Each runs its ordinary full-width
-verification before overriding the result with a forced draft prefix and a
-target token at the selected cutoff. With FlashInfer batch-DP sampling, each
-rank verifies whole requests and applies their forced lengths before the
-group gathers the outputs. A sharded head must share the attention TP
-group so every peer starts with the same request rows.
+verification. The greedy, Sonic, and FlashInfer (over sampled drafts) samplers
+support this benchmark mode. Each runs its ordinary full-width verification
+before overriding the result with a forced draft prefix and a target token at
+the selected cutoff. With FlashInfer batch-DP sampling, each rank verifies
+whole requests and applies their forced lengths before the group gathers the
+outputs. A sharded head must share the attention TP group so every peer starts
+with the same request rows.
 The sampler refreshes the persistent length buffer in `prepare_step` or
 `prepare_capture` using a private device generator outside graph capture.
 Preparation stays asynchronous so it does not stall forward launches.
@@ -1577,11 +1574,10 @@ persistent
 draft candidates. Without a drafter, `output_length == 1` — a one-column
 window that accepts nothing and resolves to exactly one sampled token
 through the same pool kernels, `accept_length == 1`
-(`test_decode_verify_n1_equivalence.py`; Triton and FlashInfer's
-`per-request` stream use the same draw in `sample()` and `verify(N=1)`;
-FlashInfer's legacy `batch` stream retains the coin route; `sonic` resolves
-the width-1 window through its single-step kernel, bitwise equal to
-`sample()`, pinned by `test_sonic_backend.py`). `future_input_map` is
+(`test_decode_verify_n1_equivalence.py`; DeepInfer and Triton use the same draw
+in `sample()` and `verify(N=1)`; FlashInfer retains its batch/coin route; Sonic
+resolves the width-1 window through its single-step kernel, pinned by
+`test_sonic_backend.py`). `future_input_map` is
 `[pool, output_length]` for the same reason: single-token decode is a width-1
 candidate window.
 
@@ -1622,8 +1618,8 @@ Samplers that do not consume positions may leave it absent. Slicing a
 mixed batch slices the prefill lengths along with its request rows; a decode
 suffix has no extend lengths. These are execution inputs, not RNG state.
 
-The sampling backend owns the pool-indexed offsets scratch required by the
-existing Gumbel/scalar-gather kernels. `_prepare_sampling_offsets` prepares it
+Backends using the Gumbel/scalar-gather kernels own their pool-indexed
+offsets scratch. `_prepare_sampling_offsets` prepares it
 immediately before consumption, on the same stream, in eager execution and
 CUDA graph replay. The executor and graph runner own no sampling-position
 buffer and run no position-preparation prologue. Non-emitting prefill chunks,
@@ -1651,44 +1647,31 @@ a cached prefix therefore supplies the same position as a cold prefill.
 The sparse DFlash2 walk rebuilds this position after a slot restore. Its
 proposal table and sampling scalars travel with their respective owners,
 `RuntimeStates` and the sampling backend. The walk's own top-p stays at one.
-Sampled adaptive V4.1 DSpark uses its own CuTe verifier, which keys each draw
-by request, position, and its draft, acceptance, rejection, or bonus namespace.
-Triton uses separate random streams for drafting, acceptance and residual
-sampling. A stochastic chain can therefore produce different fixed-seed tokens
-from plain decoding even when both sample the same target distribution.
+DeepInfer uses stateless position-keyed draws for both ordinary sampling and
+dense chain verification. It derives positions directly from the request cache
+frontier and does not prepare offsets or refill host coin buffers. Draft draws
+use a separate seed domain. Its width-one verify uses the same target draw as
+prefill. Triton uses separate streams for drafting, acceptance and residual
+sampling. A stochastic chain may therefore produce different fixed-seed tokens
+from plain decoding while preserving the target distribution.
 
-With `sampling_stream=per-request`, FlashInfer and FlashInferFull route both
-`sample()` and `verify(N=1)` through the existing Gumbel pool kernel, keyed by
-request seed and this absolute position. Sampled adaptive V4.1 DSpark uses the
-CuTe probability sampler for both. Neither consumes the CPU coin generator.
-Random-stream policy, verification geometry, and TP agreement are separate:
-
-* `per_request_stream` selects the position-keyed direct sampler for a window
-  without draft candidates. `has_draft_candidates` describes the window, not a
-  model family: wider windows still require acceptance and residual sampling.
-* In a per-request FlashInfer chain outside sampled adaptive V4.1 DSpark,
-  `verify()` generates coins immediately before
-  rejection sampling, using the request seed, its first output position in
-  the round, and a distinct counter for each acceptance decision and one for
-  the final draw. The final coin is independent of the decisions that select
-  the rejection residual or the full target distribution for the bonus. A
-  later round starts at a new position, including when it proposes again at
-  a position from the discarded suffix.
-* The batch stream and tree verify use `_refill_legacy_coins` outside capture.
-  That refill owns only generator advancement and buffer writes, not sampler
-  selection.
-* Each selected sampling implementation declares `needs_tp_sync` locally.
-  The common epilogue gathers DP-owned rows or broadcasts replicated TP outputs
-  as required; it does not infer synchronization from random-stream policy or
-  window width. These are the existing communication choices, not new guarantees
-  that per-request randomness alone makes per-rank probabilities identical.
+When `enable_tp_sync` is set, each backend synchronizes rank 0's output across
+TP explicitly (and DP-capable plugins gather DP-owned rows): Greedy and Triton
+call `broadcast_verify_outputs()` on `verify()` and `maybe_broadcast()` on
+`sample()`; DeepInfer calls `broadcast_verify_outputs()` for multi-token
+verification and `maybe_broadcast()` for `sample()` and width-one verification;
+Sonic calls `maybe_broadcast()` on gathered logits (skipping it on
+vocab-sharded rows where every rank merges the same gathered candidates).
+Backends do not infer synchronization from random-stream policy or window width,
+because per-request randomness alone does not make per-rank probabilities
+identical.
 
 `_pack_single_verify_result` only writes caller-owned output buffers (including
 DP-local buffers): one emitted token per row and its identity output index. The chain path adds its bonus token to the
 accepted-draft count before the common communication/logprob epilogue. Both paths
-therefore hand that epilogue emitted-token lengths. Full sampling reuses `sample()`
-for penalties and count updates exactly once, then packs its result.
-In full-backend chain verification, penalty counts for row `j` include the committed
+therefore hand that epilogue emitted-token lengths. Full sampling applies
+penalties and updates committed counts exactly once.
+In penalty-bearing chain verification, penalty counts for row `j` include the committed
 output history and draft columns 1 through `j`. Column zero anchors the window.
 In mixed batches the prefill token count determines the candidate window's starting
 address. The Triton penalty and shared chain verification kernels reuse their compiled specializations across those offsets.
@@ -1712,9 +1695,10 @@ snapshot. Candidate generation itself can be schedule-dependent, such as when
 a DUMMY proposal includes the request slot in its arithmetic.
 
 `test_sampling_positions.py` exercises the metadata and slot-write contract
-on CPU and CUDA, including untouched slots and duplicate padding. `test_flashinfer_position_invariance.py` exercises real CUDA sampling,
+on CPU and CUDA, including untouched slots and duplicate padding.
+`test_sampling_position_invariance.py` exercises real device sampling,
 bitwise selected-token logprobs, seed/position sensitivity, chunk counts, both
-phases, batch/slot permutations, and graph replay; it fails if CUDA is absent.
+phases, batch/slot permutations, and graph replay on CUDA.
 These are sampler tests with constructed logits, not full-model acceptance tests.
 
 ### Outputs are persistent-buffer slices on both paths
@@ -1737,11 +1721,12 @@ masking, supported configurations, and cost.
 `sample()` and `verify()` land their outputs in each sampling backend's
 persistent output buffers, on eager and replay alike. When tokens and accept
 lengths share one region (`_output_pack_buf`, where every `verify()` lands
-them), `get_packed_output_d2h` brings both back in one device-to-host copy;
-otherwise (`sonic`, which returns its own token and length buffers) it returns
-None and the executor makes two. The stop conditions cut the returned accept
+them), `get_packed_output_d2h` brings both back in one device-to-host copy,
+together with the request ends that the stop conditions wrote behind that
+region; otherwise (`sonic`, which returns its own token and length buffers) it
+returns None and the executor makes three. The stop conditions cut the returned accept
 lengths in place (0 for a stopped request), so a backend whose decode rows
-return a buffer of ones refills it on every call, as `sonic` and FlashInfer do.
+return a buffer of ones refills it on every call, as `sonic` does.
 
 ### Logits capture state follows the tensor's device
 
@@ -2168,6 +2153,8 @@ on a valid request row and select column zero for overflow before addressing
 the table. Overflow still produces dummy slot zero, even if the first page
 is live. A table with zero columns yields zero slots without a page load.
 Only the active output prefix is written.
+The drafters' Triton launches (`execution/cache_loc_kernel.py`) apply the same
+rule on the device through one helper, `page_table_slots`.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the
@@ -2275,11 +2262,13 @@ history destinations through `write_locations`.
   KV follows the draft group's pages even when its retention differs from
   the target's. Extend rows take the draft's extend span. Verify rows take
   the target's verify width from each request's first verify position,
-  resolved through `draft_write_locations_uniform`: the draft's own decode
-  window has the draft's query width, which DSpark narrows by the anchor
-  row. The runner refreshes both routers before the target forward;
-  capture-tap writes and the fallback context write resolve over that same
-  round's draft table.
+  resolved through the draft router. A uniform decode with matching query
+  and verify widths reuses that router's freshly published window. Mixed,
+  packed and narrower queries (including DSpark) resolve the verify slots
+  separately through `draft_write_locations_uniform`. The context write
+  precedes proposal publication on the same stream. During decode only
+  `dflash_prepare_decode` advances the accepted prefix. Other rounds derive
+  it from the last accepted target position.
 * **Writes outside the backend** (the attention prologue) fetch their slots
   immediately before the write. An offloaded latent
   projection uses the compute slots returned by its sparse prepare. When a draft step-0
@@ -2398,9 +2387,12 @@ buffer after the bias projection consumes it.
 The verifier keeps its recorded-probability contract; scratch is
 allocated with sampled-drafting state before serving.
 
-V4.1 DSpark replicates the Markov projection for FlashInfer and Sonic on
-both Prefill and Decode. Other backends load attention TP shards. When
-drafting is required, the drafter validates the backend at binding and
+V4.1 DSpark uses DeepInfer by default on NVIDIA and Ascend (`greedy` by default
+on AMD). Sampled drafters replicate the Markov
+projection on Prefill and Decode. Greedy loads attention TP shards. DeepInfer
+applies the Markov correction before sampling each step and stores the exact
+filtered FP32 law alongside its sampled ID. The next step uses that ID as its
+predecessor. When drafting is required, the drafter validates the backend at binding and
 allocates its workspace in `runtime_states`. Sampled drafting gathers sharded
 LM head logits once per block. Each rank records full-vocabulary proposal
 probabilities even when Sonic verifies sharded target logits.
@@ -3376,21 +3368,19 @@ Grammar verify candidates are copied to pinned storage on the main stream before
 its fork event, so the side-stream host fill reads pre-packing tokens even when
 packed verification later rewrites `input_ids_buf` in place.
 The same packed row indices gather request-major xgrammar bitmask rows into
-target-logit order. Greedy, Sonic, and sampled FlashInfer verification
+target-logit order. DeepInfer, greedy and Sonic verification
 apply those masks and support selected-token output logprobs, as does sampled
 prefill. Cumulative output probabilities remain rejected at startup.
-Packed Sonic and FlashInfer verification read the proposals by request slot.
-`--enable-dp-local-cuda-graph` also supports fixed-width greedy, Sonic,
-and FlashInfer block or synthetic verification without adaptive DSpark.
+Packed DeepInfer and Sonic read proposal rows by request slot.
+`--enable-dp-local-cuda-graph` also supports fixed-width DeepInfer, greedy and Sonic
+verification without adaptive DSpark.
 Chain
 `accept_index` entries stay flat `request * width + column` values. Output
 logprob scoring subtracts the request base before adding the packed CSR start.
-A `-1` tail entry uses the request anchor and remains excluded by the accepted
-length. This mapping is required for requests after the first whenever the
+Tail entries have index `-1` and are excluded by the accepted length.
+DeepInfer zeros unused scores after mapping results back to the native width. This mapping is required for requests after the first whenever the
 packed and fixed-width bases differ. Trailing empty requests use the last
 available row for unused slots. An entirely empty batch yields zero scores.
-FlashInfer uses the same bounded row indices when reusing a compatible
-full-vocabulary normalizer.
 After target forward, borrowed input storage and collective counts are restored.
 The context's `input_num_tokens` keeps the packed target extent until sampling and
 NaN checks consume the target outputs.

@@ -31,6 +31,7 @@ from tokenspeed_kernel.ops.metadata import (
     apply_stop_conditions,
     bind_stop_rows,
     fuses_admission_rows,
+    publish_point_window,
     reset_request_rows,
 )
 
@@ -129,10 +130,14 @@ class RuntimeStates:
         # Only a deterministic producer and a greedy verifier can share this representation.
         self.point_proposals = False
         self.context_only_prefill = False
+        self.validate_local_drafts = False
         # A local verifier may already own and snapshot its proposal storage.
         self.local_draft_mass: (
             Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
         ) = None
+        self.validate_remote_draft: Callable[[list[int], np.ndarray], bool] | None = (
+            None
+        )
         self.draft_probs_sentinel: float = 0.0
         # Token id of draft_probs column 0: this rank's shard start when it holds its columns only.
         self.draft_probs_vocab_start: int = 0
@@ -795,7 +800,15 @@ class RuntimeStates:
         """Publish to the slots captured before the draft tail released the stream."""
         ids = window.to(torch.int32)
         if proposed and self.point_proposals:
-            self.record_draft_samples(slots, ids[:, 1:], step=0)
+            assert self.draft_sample_ids is not None
+            publish_point_window(
+                slots,
+                ids,
+                self.future_input_map,
+                self.draft_sample_ids,
+                self.spec_candidates_ready,
+            )
+            return
         self.future_input_map[slots] = ids
         if proposed:
             self.mark_spec_candidates_drafted(slots)
@@ -872,21 +885,25 @@ class RuntimeStates:
                 width - 1, self.vocab_size
             )
             if self.point_proposals:
-                # A stochastic proposal cannot be consumed by exact match.
-                # Leave an invalid landing unpublished for per-request isolation.
-                if any(
-                    not 0 <= token < self.vocab_size
-                    or row[token] != 1.0
-                    or np.count_nonzero(row) != 1
+                valid = all(
+                    0 <= token < self.vocab_size
+                    and row[token] == 1.0
+                    and np.count_nonzero(row) == 1
                     for row, token in zip(rows, candidate_ids[1:], strict=True)
-                ):
-                    # N-gram preparation reads the window before the invalid
-                    # request is isolated. Never expose the previous occupant.
-                    self.future_input_map[req_pool_idx].zero_()
-                    self.draft_sample_ids[req_pool_idx].fill_(-2)
-                    self.spec_candidates_ready[req_pool_idx].fill_(False)
-                    return
+                )
             else:
+                valid = (
+                    self.validate_remote_draft is None
+                    or self.validate_remote_draft(candidate_ids, rows)
+                )
+            if not valid:
+                # Leave a failed landing unpublished. -2 distinguishes it
+                # from a fresh context-only slot, and n-gram reads see safe IDs.
+                self.future_input_map[req_pool_idx].zero_()
+                self.draft_sample_ids[req_pool_idx].fill_(-2)
+                self.spec_candidates_ready[req_pool_idx].fill_(False)
+                return
+            if not self.point_proposals:
                 start = self.draft_probs_vocab_start
                 columns = (
                     self.vocab_size

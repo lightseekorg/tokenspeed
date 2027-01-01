@@ -253,7 +253,7 @@ def _assert_inplace_graph_replay_matches_eager(
                     )
                 stream.synchronize()
                 assert torch.equal(captured_tokens, eager)
-                # Without fusion, FlashInfer's generic Top-K uses unordered
+                # Without fusion, Sonic's generic Top-K uses unordered
                 # FP32 atomics; keep exact replay for the fused path.
                 torch.testing.assert_close(
                     captured_probs,
@@ -278,29 +278,56 @@ def _assert_inplace_graph_replay_matches_eager(
         graph.reset()
 
 
+def _reference_sampled_proposals(logits, backend, slots, positions, workspace):
+    from tokenspeed_kernel.ops.sampling.packed_verify import RNG_TAG_DRAFT, sample_probs
+
+    pools = backend.speculative_sampling_pools()
+    temperatures = pools.temperature.index_select(0, slots).float()
+    greedy = pools.top_k.index_select(0, slots) == 1
+    probabilities = torch.softmax(
+        logits.float() / temperatures.clamp_min(1e-30)[:, None], dim=-1
+    )
+    if greedy.any():
+        probabilities[greedy] = torch.nn.functional.one_hot(
+            logits[greedy].argmax(dim=-1), logits.shape[-1]
+        ).float()
+    probabilities = backend.renorm_dspark_probabilities(
+        probabilities.contiguous(),
+        pools.top_k.index_select(0, slots),
+        pools.top_p.index_select(0, slots),
+        workspace=workspace.topk_topp_ws,
+    )
+    output = torch.empty(slots.shape, dtype=torch.int32, device=logits.device)
+    sample_probs(
+        probs=probabilities,
+        seeds=pools.seed.index_select(0, slots).long(),
+        positions=positions,
+        output=output,
+        rng_tag=RNG_TAG_DRAFT,
+    )
+    if greedy.any():
+        output[greedy] = logits[greedy].argmax(dim=-1).int()
+    return probabilities, output
+
+
 @pytest.mark.parametrize(
     "numerics,base_dtype",
     [("auto", torch.float32), ("auto", torch.bfloat16), ("rl-bitwise", torch.float32)],
 )
-@pytest.mark.parametrize("vocab", [64, 129280])
+@pytest.mark.parametrize("vocab", [512, 129280])
 @pytest.mark.parametrize("block", [1, 5])
 def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     monkeypatch, vocab: int, block: int, numerics: str, base_dtype: torch.dtype
 ):
     from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
     from tokenspeed_kernel.ops.sampling.packed_verify import DRAFT_POS_HASH_MUL
-    from tokenspeed_kernel.platform import current_platform
     from tokenspeed_kernel.thirdparty.deepgemm import has_cublaslt_gemm_nt
 
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    if not current_platform().is_nvidia:
-        pytest.skip("FlashInferSamplingBackend sampled DSpark requires NVIDIA CUDA")
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
     monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
     monkeypatch.setitem(
@@ -339,7 +366,7 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     # Construct the weight tables first. This test exercises the sampling
     # policy without requiring a batch-invariant LM-head GEMM provider.
     monkeypatch.setitem(global_server_args_dict, "numerics", numerics)
-    backend = FlashInferSamplingBackend(
+    backend = SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
             sampling_stream="per-request",
@@ -404,12 +431,12 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
         emb = markov.embedding(prev)
         bias = torch.mm(emb, markov.projection.weight.T, out_dtype=torch.float32)
         logits = (base_logits[:, step] + bias)[:, :vocab].contiguous()
-        sampled = torch.empty((rows,), dtype=torch.int32, device="cuda")
-        probabilities = backend.sample_dspark_proposals(
+        probabilities, sampled = _reference_sampled_proposals(
             logits,
+            backend,
             slots,
             start_pos + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
-            sampled,
+            ws,
         )
         ref_draft_probs[:, step].index_copy_(0, write_slots, probabilities)
         ref_tokens[:, step + 1].copy_(sampled)
@@ -472,12 +499,12 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
             logits = (
                 (base_logits[:, step].float() + bias).to(torch.bfloat16)[:, :vocab]
             ).contiguous()
-            sampled = torch.empty((rows,), dtype=torch.int32, device="cuda")
-            probabilities = backend.sample_dspark_proposals(
+            probabilities, sampled = _reference_sampled_proposals(
                 logits,
+                backend,
                 slots,
                 start_pos + 1 + (step + 1) * DRAFT_POS_HASH_MUL,
-                sampled,
+                ws,
             )
             bf16_ref_probs[:, step].index_copy_(0, write_slots, probabilities)
             bf16_ref_tokens[:, step + 1].copy_(sampled)
@@ -523,66 +550,43 @@ def test_fused_sampled_markov_matches_reference_with_filters_and_graph_replay(
     )
 
 
-def test_small_vocab_topk1_matches_fused_topk_topp_renorm():
-    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        _FUSED_TOPK_TOPP_AVAILABLE,
-        FlashInferSamplingBackend,
+def test_small_vocab_dspark_renorm_matches_fused_topk_topp():
+    from tokenspeed_kernel.ops.sampling.cuda import (
+        fused_topk_topp_available,
+        fused_topk_topp_renorm,
+        fused_topk_topp_workspace_size,
     )
-    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
-    if not _FUSED_TOPK_TOPP_AVAILABLE:
+    from tokenspeed.runtime.sampling.backends.dspark_renorm import (
+        torch_small_vocab_topk_topp_renorm,
+    )
+
+    if not fused_topk_topp_available:
         pytest.skip("requires fused_topk_topp CUDA extension")
 
-    vocab = 1024
-    rows = 3
-    pool_rows = 4
-    backend = FlashInferSamplingBackend(
-        SamplingBackendConfig(
-            synthetic_acceptance_length=None,
-            sampling_stream="per-request",
-            logprob_order="torch",
-            max_bs=rows,
-            max_draft_tokens_per_req=2,
-            max_req_pool_size=pool_rows - 1,
-            vocab_size=vocab,
-            device="cuda",
-            enable_packed_verify=False,
-        )
-    )
-    params = [
-        SamplingParams(temperature=0.0, top_k=-1, top_p=1.0, seed=1),
-        SamplingParams(temperature=0.0, top_k=-1, top_p=1.0, seed=2),
-        SamplingParams(temperature=1.0, top_k=1, top_p=0.9, seed=3),
-    ]
-    for i, param in enumerate(params):
-        param.resolve_seed(f"topk1-{i}")
-        param.normalize(None)
-    slots_list = [1, 2, 3]
-    backend.prepare_step([f"topk1-{i}" for i in range(rows)], slots_list, params, 2)
-    slots = torch.tensor(slots_list, device="cuda", dtype=torch.int64)
-
+    vocab, rows = 1024, 3
     logits = torch.full((rows, vocab), -4.0, device="cuda", dtype=torch.float32)
     logits[0, 17] = 2.5
     logits[1, [9, 255]] = 3.0
     logits[2, [0, 512, 1023]] = 1.5
-
-    fused = backend._dspark_probabilities(logits, slots)
-    probabilities = torch.softmax(logits, dim=-1, dtype=torch.float32)
-    top_ks = backend._top_k_pool.index_select(0, slots)
-    top_ps = backend._top_p_pool.index_select(0, slots)
-    small_vocab = backend._apply_small_vocab_topk_topp(
-        probabilities,
+    probs = torch.softmax(logits, dim=-1)
+    top_ks = torch.tensor([64, 12, 1], device="cuda", dtype=torch.int32)
+    top_ps = torch.tensor([0.9, 0.8, 0.9], device="cuda", dtype=torch.float32)
+    expected = torch_small_vocab_topk_topp_renorm(probs.clone(), top_ks, top_ps)
+    fused_topk_topp_renorm(
+        probs,
         top_ks,
         top_ps,
-        greedy_one_hot=None,
-        logits=logits,
-        in_place=False,
+        workspace=torch.empty(
+            fused_topk_topp_workspace_size(rows, vocab),
+            device="cuda",
+            dtype=torch.uint8,
+        ),
+        out=probs,
+        in_place_skip=True,
     )
-    torch.testing.assert_close(small_vocab, fused, atol=0, rtol=0)
-    assert torch.equal(
-        small_vocab.argmax(dim=-1), torch.tensor([17, 9, 0], device="cuda")
-    )
+    torch.testing.assert_close(expected, probs, atol=0, rtol=0)
+    assert expected.argmax(dim=-1).tolist() == [17, 9, 0]
 
 
 @dataclass(frozen=True)
@@ -638,9 +642,7 @@ def _build_outer_inner_if_node_fixture(
         dspark_sampled_workspace,
     )
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
-    )
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     vocab, rows, block, rank, pool_rows = 8256, 4, 2, 64, 10
@@ -667,7 +669,7 @@ def _build_outer_inner_if_node_fixture(
         )
     markov = DSparkVanillaMarkov(embedding, projection)
 
-    backend = FlashInferSamplingBackend(
+    backend = SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
             sampling_stream="per-request",

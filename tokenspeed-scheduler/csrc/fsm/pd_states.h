@@ -48,38 +48,20 @@ struct Bootstrapping {
 // The peer node is prefilling this prompt: this engine admitted and holds
 // the destination pages, and nothing here is schedulable work -- the state
 // advances only when RemotePrefillDoneEvent lands with the bootstrap token.
-// A state of its own, not Prefilling with a source flag: the two share the
-// data layout (hence the inheritance) but no lifecycle.
-struct RemotePrefilling : public Prefilling {
-    using Prefilling::Prefilling;
+struct RemotePrefilling : PrefillChunk {
+    using PrefillChunk::PrefillChunk;
 };
 
 // P role: every chunk is scheduled, but the FINAL chunk's result has not
 // landed yet -- and the remote decode that hands this prompt to the peer
-// needs the bootstrap token that arrives with it. Nothing is schedulable
-// here; the only event this state accepts is that result, which turns it
-// into PrefillDone.
-//
-// A sibling of PrefillDone, not a subclass: `Is<PrefillDone>()` must mean
-// "schedulable" with no exceptions, and inheritance would make the answer
-// depend on how the caller dispatches (holds_alternative vs derived_from vs
-// an overload set).
-struct PrefillAwaitingResult {
+// needs the bootstrap token that arrives with it. A destination grant
+// may arrive first. Only the token-bearing result ends this wait.
+struct PrefillAwaitingResult : PrefillChunk {
     PrefillAwaitingResult(ForwardResources initial_resources, TokenContainer::Window initial_window,
-                          std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(initial_resources)},
-          window{initial_window},
-          reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
+                          std::int32_t reserve, DecodeDestination initial_destination)
+        : PrefillChunk{std::move(initial_resources), initial_window, reserve}, destination{initial_destination} {}
 
-    PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
-    std::int32_t ReserveNumTokensInNextScheduleEvent() const { return reserve_num_tokens_in_next_schedule_event_; }
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
-
-    ForwardResources resources;
-    TokenContainer::Window window{};
-
-private:
-    std::int32_t reserve_num_tokens_in_next_schedule_event_{};
+    DecodeDestination destination;
 };
 
 // P role, deferred decode allocation: a computed prompt whose Decode
@@ -87,22 +69,8 @@ private:
 // the resources of PrefillAwaitingResult, pinned like every page-holding P
 // state, and is never scheduled; pd::DestinationReadyEvent moves it to
 // PrefillDone, whose remote decode sends the KV.
-struct PrefillAwaitingDestination {
-    PrefillAwaitingDestination(ForwardResources initial_resources, TokenContainer::Window initial_window,
-                               std::int32_t reserve_num_tokens_in_next_schedule_event)
-        : resources{std::move(initial_resources)},
-          window{initial_window},
-          reserve_num_tokens_in_next_schedule_event_{reserve_num_tokens_in_next_schedule_event} {}
-
-    PrefillInfo CurrentPrefillInfo() const { return MakePrefillInfo(resources, window); }
-    std::int32_t ReserveNumTokensInNextScheduleEvent() const { return reserve_num_tokens_in_next_schedule_event_; }
-    void ExtendResultTokens(const std::vector<std::int32_t>& result_tokens) { resources.ExtendTokens(result_tokens); }
-
-    ForwardResources resources;
-    TokenContainer::Window window{};
-
-private:
-    std::int32_t reserve_num_tokens_in_next_schedule_event_{};
+struct PrefillAwaitingDestination : PrefillHandoff {
+    using PrefillHandoff::PrefillHandoff;
 };
 
 // The request ended on this engine -- aborted, or its transfer failed --

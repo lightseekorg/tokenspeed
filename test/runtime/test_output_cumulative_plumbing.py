@@ -117,7 +117,7 @@ def _args(**overrides):
 
     options = dict(
         model="x",
-        sampling_backend="flashinfer",
+        sampling_backend="deepinfer",
         enable_output_logprobs=True,
         enable_output_cumulative_probs=True,
     )
@@ -138,20 +138,15 @@ def test_logprob_servability_derives_blockwise_support_from_numerical_config():
         )
 
 
-@pytest.mark.parametrize(
-    "backend", ["flashinfer", "flashinfer_full", "triton", "triton_full", "greedy"]
-)
-@pytest.mark.parametrize("stream", ["batch", "per-request"])
-def test_cumulative_diagnostics_accept_supported_tp8_sampling(backend, stream):
-    args = _args(sampling_backend=backend, sampling_stream=stream, world_size=8)
+@pytest.mark.parametrize("backend", ["deepinfer", "flashinfer", "triton", "greedy"])
+def test_cumulative_diagnostics_accept_supported_tp8_sampling(backend):
+    args = _args(sampling_backend=backend, world_size=8)
     assert args.mapping.attn.tp_size == 8
     assert args.enable_output_logprobs and args.enable_output_cumulative_probs
 
 
 @pytest.mark.parametrize("algorithm", ["DUMMY", "MTP"])
-@pytest.mark.parametrize(
-    "backend", ["flashinfer", "flashinfer_full", "triton", "triton_full", "greedy"]
-)
+@pytest.mark.parametrize("backend", ["deepinfer", "flashinfer", "triton", "greedy"])
 def test_cumulative_diagnostics_accept_real_chain_verification(algorithm, backend):
     args = _args(
         speculative_algorithm=algorithm,
@@ -175,6 +170,7 @@ def test_cumulative_diagnostics_refuse_simulated_acceptance(monkeypatch):
         ({"enable_output_logprobs": False}, "requires --enable-output-logprobs"),
         (
             {
+                "sampling_backend": "triton",
                 "speculative_algorithm": "MTP",
                 "speculative_draft_model_path": "draft",
                 "speculative_eagle_topk": 2,
@@ -184,6 +180,7 @@ def test_cumulative_diagnostics_refuse_simulated_acceptance(monkeypatch):
         ),
         (
             {
+                "sampling_backend": "triton",
                 "speculative_algorithm": "EAGLE4",
                 "speculative_exec_mode": 0,
                 "speculative_data_path": "unused-cost-data",
@@ -230,7 +227,7 @@ def test_a_backend_that_does_not_declare_aligned_logprobs_is_refused_at_startup(
     def config(enabled):
         return SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_output_logprobs=True,
             enable_output_cumulative_probs=enabled,

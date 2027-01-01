@@ -34,6 +34,7 @@ namespace {
 
 LoaderConfig Config(Files& files) {
   return {.filenames = {files.WriteBytes("weights", "_data")},
+          .runtime = cuda::Runtime::kCuda,
           .staging_buffer_size = PageSize(),
           .device_buffer_size = 3 * kTensorAlignment,
           .aligned_maximum_tensor_size = kTensorAlignment,
@@ -347,6 +348,48 @@ CATCH_TEST_CASE("LoaderTest.ThreeRanksReuseWindowsAndRetryOnlyUnfinishedReleases
   CATCH_CHECK(ReleaseProcessResources().ok());
 }
 
+CATCH_TEST_CASE("LoaderTest.AnOpenCancelledBeforeTransfersGivesTheAdoptedWindowBack") {
+  Files files;
+  FakeGpu gpu{2};
+  LoaderConfig config = Config(files);
+  config.keep_window = true;
+  std::array<TransferWindow, 2> windows{};
+  {
+    DistributedLoad load{gpu};
+    load.Open(config);
+    load.Start();
+    for (auto& rank : load.ranks) {
+      CheckData(*rank);
+      rank->Release(0);
+    }
+    for (std::size_t i = 0; i < load.ranks.size(); ++i) {
+      CATCH_REQUIRE(load.ranks[i]->Close().ok());
+      const auto kept = load.ranks[i]->TakeKeptWindow();
+      CATCH_REQUIRE(kept);
+      windows[i] = *kept;
+    }
+  }
+  config.keep_window = false;
+  DistributedLoad load{gpu};
+  load.Open(config, windows);
+  for (std::size_t i = 0; i < load.ranks.size(); ++i) {
+    CATCH_REQUIRE(load.ranks[i]->CancelOpen().ok());
+    const auto kept = load.ranks[i]->TakeKeptWindow();
+    CATCH_REQUIRE(kept);
+    CATCH_CHECK(kept->buffer == gpu.ranks[i].buffer);
+    windows[i] = *kept;
+  }
+  CATCH_CHECK(gpu.registrations == 2);
+  CATCH_CHECK(gpu.deregistrations == 0);
+  CATCH_CHECK(gpu.frees.load() == 0);
+  for (auto& window : windows) {
+    CATCH_REQUIRE(ReleaseTransferWindow(window).ok());
+  }
+  CATCH_CHECK(gpu.deregistrations == 2);
+  CATCH_CHECK(gpu.frees.load() == 2);
+  CATCH_CHECK(ReleaseProcessResources().ok());
+}
+
 CATCH_TEST_CASE("LoaderTest.AFailedSecondHopAbortsAllThreeRanks") {
   Files files;
   FakeGpu gpu{3};
@@ -373,6 +416,178 @@ CATCH_TEST_CASE("LoaderTest.AFailedSecondHopAbortsAllThreeRanks") {
   CATCH_CHECK(load.aborts == std::vector{1, 1, 1});
   CATCH_CHECK(gpu.deregistrations == 0);
   CATCH_CHECK(gpu.frees.load() == 3);
+  CATCH_CHECK(ReleaseProcessResources().ok());
+}
+
+CATCH_TEST_CASE("LoaderTest.AscendTransferLoadsGuardAndRetainTheirSymmetricWindow") {
+  Files files;
+
+  const auto start_ascend = [](DistributedLoad& load) {
+    std::vector<TcpEndpoint> endpoints;
+    for (const auto& listener : load.listeners) {
+      endpoints.push_back(listener.Endpoint());
+    }
+    for (auto& rank : load.ranks) {
+      rank->StartTransfers();
+    }
+    for (std::size_t i = 0; i < load.ranks.size(); ++i) {
+      const auto abort = [&load, i] {
+        ++load.aborts[i];
+        load.gpu.Resume();
+        return OkStatus();
+      };
+      CATCH_REQUIRE(load.ranks[i]->StartControlTransport(load.listeners[i].Fd(), 42, endpoints, abort).ok());
+    }
+  };
+
+  CATCH_SECTION("disjoint entries skip ACLSHMEM and free local buffers") {
+    FakeGpu gpu{2};
+    DistributedLoad load{gpu};
+    LoaderConfig config = Config(files);
+    config.runtime = cuda::Runtime::kAscend;
+    config.world_size = 2;
+    config.entries = {{.file_offset = 1, .size = 4, .target_ranks = {0}},
+                      {.file_offset = 1, .size = 4, .target_ranks = {1}}};
+    for (int i = 0; i < 2; ++i) {
+      config.device = i;
+      config.rank = i;
+      auto opened = Loader::Create(config);
+      CATCH_REQUIRE(opened.ok());
+      load.ranks[i] = *std::move(opened);
+    }
+    start_ascend(load);
+    for (int i = 0; i < 2; ++i) {
+      const auto entry = Next(*load.ranks[i]);
+      CATCH_REQUIRE(entry.ok());
+      load.ranks[i]->Release(entry->entry_index);
+      load.ranks[i]->RequestClose();
+    }
+    for (auto& rank : load.ranks) {
+      CATCH_REQUIRE(rank->Close().ok());
+    }
+    CATCH_CHECK(gpu.shmem_acquires == 0);
+    CATCH_CHECK(gpu.shmem_releases == 0);
+    CATCH_CHECK(gpu.shmem_poisoned == 0);
+    CATCH_CHECK(gpu.registrations == 0);
+    CATCH_CHECK(gpu.frees.load() == 2);
+  }
+
+  CATCH_SECTION("successful transfer, cancelled open, and rejected acquire balance the guard without freeing") {
+    FakeGpu gpu{2};
+    LoaderConfig config = Config(files);
+    config.runtime = cuda::Runtime::kAscend;
+    config.world_size = 2;
+    config.entries.front().target_ranks = {0, 1};
+    gpu.shmem_buffer_size = config.device_buffer_size;
+    std::array<std::vector<char>, 2> buffers{std::vector<char>(config.device_buffer_size),
+                                             std::vector<char>(config.device_buffer_size)};
+    std::array<std::array<std::int32_t, 2>, 2> signals{};
+
+    {
+      DistributedLoad load{gpu};
+      for (int i = 0; i < 2; ++i) {
+        config.device = i;
+        config.rank = i;
+        config.symmetric_window = {.buffer = buffers[i].data(), .signals = signals[i].data()};
+        auto opened = Loader::Create(config);
+        CATCH_REQUIRE(opened.ok());
+        load.ranks[i] = *std::move(opened);
+      }
+      start_ascend(load);
+      for (auto& rank : load.ranks) {
+        CheckData(*rank);
+        rank->Release(0);
+        rank->RequestClose();
+      }
+      for (auto& rank : load.ranks) {
+        CATCH_REQUIRE(rank->Close().ok());
+      }
+      CATCH_CHECK(gpu.shmem_acquires == 2);
+      CATCH_CHECK(gpu.shmem_releases == 2);
+      CATCH_CHECK(gpu.shmem_poisoned == 0);
+      CATCH_CHECK(gpu.registrations == 0);
+      CATCH_CHECK(gpu.frees.load() == 0);
+      CATCH_CHECK(gpu.puts.size() == 1);
+      CATCH_CHECK(gpu.waits == gpu.puts);
+    }
+
+    {
+      DistributedLoad load{gpu};
+      for (int i = 0; i < 2; ++i) {
+        config.device = i;
+        config.rank = i;
+        config.symmetric_window = {.buffer = buffers[i].data(), .signals = signals[i].data()};
+        auto opened = Loader::Create(config);
+        CATCH_REQUIRE(opened.ok());
+        load.ranks[i] = *std::move(opened);
+      }
+      for (auto& rank : load.ranks) {
+        CATCH_REQUIRE(rank->CancelOpen().ok());
+      }
+      CATCH_CHECK(gpu.shmem_acquires == 4);
+      CATCH_CHECK(gpu.shmem_releases == 4);
+      CATCH_CHECK(gpu.shmem_poisoned == 0);
+      CATCH_CHECK(gpu.frees.load() == 0);
+    }
+
+    gpu.fail_shmem_acquire = true;
+    config.device = 0;
+    config.rank = 0;
+    config.symmetric_window = {.buffer = buffers[0].data(), .signals = signals[0].data()};
+    auto rejected = Loader::Create(config);
+    CATCH_REQUIRE_FALSE(rejected.ok());
+    CATCH_CHECK(rejected.status().code() == StatusCode::kFailedPrecondition);
+    CATCH_CHECK(gpu.shmem_acquires == 4);
+    CATCH_CHECK(gpu.shmem_releases == 4);
+    CATCH_CHECK(gpu.shmem_poisoned == 0);
+    CATCH_CHECK(gpu.frees.load() == 0);
+  }
+
+  CATCH_SECTION("a failed transfer poisons ACLSHMEM and retains the symmetric buffers") {
+    FakeGpu gpu{3};
+    gpu.fail_second_put = true;
+    LoaderConfig config = Config(files);
+    config.runtime = cuda::Runtime::kAscend;
+    config.world_size = 3;
+    config.entries.front().target_ranks = {0, 1, 2};
+    gpu.shmem_buffer_size = config.device_buffer_size;
+    std::array<std::vector<char>, 3> buffers{std::vector<char>(config.device_buffer_size),
+                                             std::vector<char>(config.device_buffer_size),
+                                             std::vector<char>(config.device_buffer_size)};
+    std::array<std::array<std::int32_t, 3>, 3> signals{};
+
+    DistributedLoad load{gpu};
+    for (int i = 0; i < 3; ++i) {
+      config.device = i;
+      config.rank = i;
+      config.symmetric_window = {.buffer = buffers[i].data(), .signals = signals[i].data()};
+      auto opened = Loader::Create(config);
+      CATCH_REQUIRE(opened.ok());
+      load.ranks[i] = *std::move(opened);
+    }
+    start_ascend(load);
+    CATCH_REQUIRE(gpu.forwarding.WaitForNotificationWithTimeout(absl::Seconds(5)));
+    const auto [reader, relay] = gpu.puts.at(0);
+    const int last = gpu.puts.at(1).second;
+    CheckData(*load.ranks[reader]);
+    CheckData(*load.ranks[relay]);
+    gpu.Resume();
+    CATCH_CHECK(Next(*load.ranks[last]).status().code() == StatusCode::kUnavailable);
+    for (int i = 0; i < 3; ++i) {
+      const Status closed = load.ranks[i]->Close();
+      CATCH_CHECK(closed.code() == StatusCode::kUnavailable);
+      if (i == relay) {
+        CATCH_CHECK(closed.message().contains("aclshmemx_putmem_on_stream"));
+      }
+    }
+    CATCH_CHECK(load.aborts == std::vector{1, 1, 1});
+    CATCH_CHECK(gpu.shmem_acquires == 3);
+    CATCH_CHECK(gpu.shmem_releases == 3);
+    CATCH_CHECK(gpu.shmem_poisoned == 3);
+    CATCH_CHECK(gpu.deregistrations == 0);
+    CATCH_CHECK(gpu.frees.load() == 0);
+  }
+
   CATCH_CHECK(ReleaseProcessResources().ok());
 }
 

@@ -271,6 +271,7 @@ class TritonSamplingBackend(SamplingBackend):
     """TokenSpeed pool-state backend using Triton Gumbel-Max kernels."""
 
     _HAS_POOL_STATE = True
+    _USES_OFFSET_POOL = True
     supports_tree_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
 

@@ -1,8 +1,9 @@
 # FutureTensor
 
 FutureTensor is a C++23 loader that streams existing safetensors checkpoints
-to GPUs. Within a process group, one rank reads each shared byte range from
-storage and forwards it to the other ranks that need it over NCCL or RCCL.
+to GPUs and Ascend NPUs. Within a process group, one rank reads each shared
+byte range from storage and forwards it to the other ranks that need it over
+NCCL or RCCL on GPUs, or over CANN SHMEM on [Ascend NPUs](#ascend-npu).
 With Mooncake Store, you can preload a checkpoint into host memory and reuse
 it across server restarts.
 
@@ -43,9 +44,23 @@ with safe_open("model.safetensors", device=0) as weights:
 
 For a sharded checkpoint, pass a list of file paths. To share reads, pass an
 initialized `torch.distributed` process group as `process_group` on every rank.
-Use the same files on all ranks and set `device` to each rank's local GPU.
+Use the same files on all ranks and set `device` to each rank's local device.
 Each rank can pass a different list of glob patterns in `tensor_filter`.
 The iterator yields tensors as they become ready, so their order can vary.
+
+FutureTensor selects one device runtime per process using the requested
+device and the PyTorch build. CUDA uses NCCL and ROCm uses RCCL. These
+libraries share a native API, so the loader resolves the symbols from the
+selected library when both are loaded.
+
+### Ascend NPU
+
+In the Python example above, add `import torch_npu` and set
+`device="npu:0"` for the first NPU.
+
+For multi-rank loads, pass an initialized HCCL group as `process_group`.
+Install `cann-shmem` only if ranks share reads. After a failed or aborted
+transfer, restart the processes before sharing reads again.
 
 ## Weight loading benchmark
 
@@ -66,8 +81,9 @@ for the test setup and when preloading pays off across restarts.
 | --- | --- |
 | Python | 3.11 or later. |
 | Linux | Linux only. Kernel 5.6 or later for `URING` (io_uring read); Linux 6.5 or later for page-cache detection (`cachestat`). `MMAP` works on older kernels. |
-| NCCL / RCCL | NCCL 2.29 or later, or RCCL 2.29 or later, with host RMA and symmetric windows for multi-rank loading. Single-rank loads and CPU-only preload do not require NCCL or RCCL. |
-| Hardware | NVIDIA GPUs with CUDA and AMD GPUs with ROCm/HIP. Mooncake RDMA needs RDMA-capable NICs; active InfiniBand ports are selected automatically. |
+| NCCL / RCCL | NCCL 2.29 or later, or RCCL 2.29 or later, with host RMA and symmetric windows for multi-rank loading on GPUs. Single-rank loads and CPU-only preload do not require NCCL or RCCL. |
+| Ascend NPU | CANN and a compatible `torch_npu`. |
+| Hardware | NVIDIA GPUs with CUDA, AMD GPUs with ROCm/HIP, and Ascend 910B/A2 NPUs. Mooncake RDMA needs RDMA-capable NICs; active InfiniBand ports are selected automatically. |
 | Backends | `URING` reads local SSD/NVMe and NFS files with direct I/O via io_uring. `MMAP` reads memory files (tmpfs/ramfs) and page-cached files, and is the fallback when io_uring is unavailable. `MOONCAKE` reads preloaded weights from Mooncake Store over RDMA, with TCP also supported. |
 
 ## Design acknowledgements
@@ -109,5 +125,5 @@ default host and active InfiniBand device selection.
 After preload, FutureTensor reads the checkpoint from the Store as one
 distributed load. Each rank fetches only its assigned page-aligned ranges in up
 to two concurrent batches sharing one registered host staging buffer; the
-existing NCCL ring forwards tensors to other ranks that selected them. Local
-loads use the same pipeline over `URING` or `MMAP` without Mooncake.
+existing transfer path forwards tensors to other ranks that selected them.
+Local loads use the same pipeline over `URING` or `MMAP` without Mooncake.

@@ -113,9 +113,9 @@ def verify_attention(q, q_cached, keys, values, own_k, own_v, scale):
 
     ``q_cached`` scores the cached keys (``q``, or q rounded once to an FP8
     cache's dtype where the kernel's long full-layer path multiplies in FP8);
-    ``q`` scores the launch's keys. That path is not the regular path's math
-    exactly: the regular path scores every key of an FP8 cache with the FP8
-    q, and here the launch's own keys still take the BF16 q. ``scale`` is
+    ``q`` scores the launch's keys. The regular path scores every key of an
+    FP8 cache with the FP8 q. So does ``attention._long_split``; the other
+    long paths still score the launch's own keys with the BF16 q. ``scale`` is
     the logit scale (``head_dim ** -0.5``).
 
     Returns ``(out, error)``, both FP64 ``[heads, head_dim]``: ``error`` bounds the
@@ -148,7 +148,17 @@ def verify_attention(q, q_cached, keys, values, own_k, own_v, scale):
     return out[0], error + _FP32_SLACK * (w @ v.abs())
 
 
-def attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
+def _rounded_weights_attention(q, keys, values, scale):
+    """Attention of ``q [heads, 64]`` over ``keys`` / ``values [n, 64]`` in
+    FP64, except that each weight ``exp2(score)`` rounds once to BF16 before
+    the product with the values, as in ``kv_waves``. That path subtracts no
+    maximum, so the largest weight rounds too."""
+    p = torch.exp2(q.double() @ keys.double().T * (scale * math.log2(math.e)))
+    out = p.to(torch.bfloat16).double() @ values.double()
+    return out / p.sum(-1, keepdim=True)
+
+
+def attention_z(qkvg, k_cache, v_cache, table, length, window, cs, *, long_splits):
     """One rank's gated head-norm output ``z [rows, 1024]`` of the rows of one
     request (``qkvg [rows, 2304]``; row ``t`` at position ``length - 1 +
     t``), and the rows' K, V ``[rows, 2, 64]`` and cache slots.
@@ -157,16 +167,23 @@ def attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
     or FP8 e4m3 at unit scale: the rows' K and V round once to that dtype,
     and attention reads them (and the cache) exactly widened. ``cs``: FP32
     ``[rows, 64]``, the RoPE rows of the rows' positions (row ``t``: position
-    ``length - 1 + t``).
+    ``length - 1 + t``). ``long_splits``: the launch's plan is one of
+    ``attention.has_long_splits``, whose attention tasks take
+    ``attention._long_split`` from ``LONG_SPLIT_KEYS`` cached keys.
 
     Returns ``(z, k, v, slots, z_exact, z_error)``. ``z`` has the regular
-    path's BF16 roundings (the attention output and z). ``z_exact`` is z
+    path's BF16 roundings (the attention output and z), and where the launch
+    takes ``_long_split`` also its BF16 softmax weights. ``z_exact`` is z
     without them, and ``z_error`` bounds the kernel's difference from it, both
     FP32 ``[rows, 1024]``: the attention error of :func:`verify_attention`
     plus the attention output's BF16 rounding (unit roundoff 2^-8), carried
     through the head norm (``z = a / rms(a) * gate`` moves by ``(da + |z| *
     rms(da)) / rms(a) * gate``), then z's own BF16 rounding.
     """
+    # The tests import this module before they skip on other hardware, where
+    # the AMD package may be missing.
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import attention
+
     rope = window != 0
     kv_dtype = k_cache.dtype
     rows = qkvg.shape[0]
@@ -197,6 +214,7 @@ def attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
     # an FP8 cache with q rounded once from FP32 to the cache's dtype (the
     # regular path's FP8 query).
     fp8_qk = window == 0 and rows == 8 and L0 >= 32768 and kv_dtype != torch.bfloat16
+    long_split = long_splits and fp8_qk and L0 >= int(attention.LONG_SPLIT_KEYS)
     for t in range(rows):
         q_args = (qkvg[t, :K_ROW].view(HEADS, HEAD), 5.473006248474121, cs[t])
         q = norm_rope(*q_args, rope, torch.bfloat16)
@@ -207,7 +225,7 @@ def attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
         for kv in range(KV_HEADS):
             heads = slice(kv * GROUP, (kv + 1) * GROUP)
             a, da = verify_attention(
-                q[heads],
+                (q_cached if long_split else q)[heads],
                 q_cached[heads],
                 keys[seen:, kv],
                 values[seen:, kv],
@@ -225,6 +243,13 @@ def attention_z(qkvg, k_cache, v_cache, table, length, window, cs):
             # Then z's own rounding.
             dz = dz + 2**-8 * (exact.abs() * gate[heads] + dz)
             z_error[t, heads] = dz.float()
+            if long_split:
+                a = _rounded_weights_attention(
+                    q_cached[heads],
+                    torch.cat([keys[:, kv], k[: t + 1, kv].float()]),
+                    torch.cat([values[:, kv], v[: t + 1, kv].float()]),
+                    HEAD**-0.5,
+                )
             a = a.to(torch.bfloat16).double()
             inv = torch.rsqrt(a.pow(2).mean(-1, keepdim=True) + 1e-5)
             z[t, heads] = (a * inv * gate[heads]).float()

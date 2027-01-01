@@ -113,7 +113,6 @@ struct ScheduleDecodeEvent : InvalidTransitionHandler<ScheduleDecodeEvent> {
         : decode_input_tokens_{decode_input_tokens}, decode_slot_{std::move(decode_slot)} {}
 
     Decoding operator()(PrefillDone&& state);
-    Decoding operator()(PrefillAwaitingResult&& state);
     Decoding operator()(Decoding&& state);
 
 private:
@@ -133,7 +132,6 @@ struct FinishEvent : InvalidTransitionHandler<FinishEvent> {
     explicit FinishEvent(CacheCoordinator* coordinator) : coordinator_{coordinator} {}
 
     Finishing operator()(PrefillDone&& state);
-    Finishing operator()(PrefillAwaitingResult&& state);
     Finishing operator()(Decoding&& state);
     // A suspended request's image dies with the state: its Host L2 pins drop
     // (the entries stay published, now evictable), its snapshot-pool blocks
@@ -318,11 +316,11 @@ private:
 struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
     using InvalidTransitionHandler<ExtendResultEvent>::operator();
 
-    // `await_destination`: a P prompt whose Decode destination is not
-    // allocated yet parks in PrefillAwaitingDestination once its last token
-    // is real, instead of becoming PrefillDone.
-    ExtendResultEvent(std::vector<std::int32_t> result_tokens, bool await_destination)
-        : result_tokens_{std::move(result_tokens)}, await_destination_{await_destination} {}
+    ExtendResultEvent(std::vector<std::int32_t> result_tokens, bool deferred_destination,
+                      std::vector<std::int32_t> spec_candidate_ids = {})
+        : result_tokens_{std::move(result_tokens)},
+          deferred_destination_{deferred_destination},
+          spec_candidate_ids_{std::move(spec_candidate_ids)} {}
 
     template <typename State>
         requires CanExtendTokenContainer<State>
@@ -344,14 +342,16 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
         if (result_tokens_.empty()) {
             return std::move(state);
         }
-        state.ExtendResultTokens(result_tokens_);
-        if (await_destination_) {
+        state.resources.ExtendTokens(result_tokens_);
+        if (deferred_destination_ && state.destination == DecodeDestination::kUnannounced) {
             return PrefillAwaitingDestination{std::move(state.resources), state.window,
-                                              state.ReserveNumTokensInNextScheduleEvent()};
+                                              state.ReserveNumTokensInNextScheduleEvent(),
+                                              std::move(spec_candidate_ids_)};
         }
         // Older intermediate chunk results may still be landing on these
         // pages (see above): the bundle, in-flight count included, moves on.
-        return PrefillDone{std::move(state.resources), state.window, state.ReserveNumTokensInNextScheduleEvent()};
+        return PrefillDone{std::move(state.resources), state.window, state.ReserveNumTokensInNextScheduleEvent(),
+                           std::move(spec_candidate_ids_)};
     }
 
     // An intermediate chunk produces no token -- its result is KV written
@@ -370,7 +370,8 @@ struct ExtendResultEvent : InvalidTransitionHandler<ExtendResultEvent> {
 
 private:
     std::vector<std::int32_t> result_tokens_;
-    bool await_destination_;
+    bool deferred_destination_;
+    std::vector<std::int32_t> spec_candidate_ids_;
 };
 
 }  // namespace tokenspeed::fsm

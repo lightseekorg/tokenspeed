@@ -21,7 +21,7 @@
 """Row-owned Lamport all-reduce fused with the residual add and RMSNorm."""
 
 import torch
-from tokenspeed_kernel._triton import gl, gluon, triton
+from tokenspeed_kernel._triton import cached_launch, gl, gluon, triton
 from tokenspeed_kernel.ops.communication._iris import IrisGroup
 from tokenspeed_kernel.ops.communication._iris.all_reduce import (
     _iris_group_heap_base,
@@ -660,6 +660,7 @@ def _iris_residual_rmsnorm_finish(
         )
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_residual_rmsnorm_metadata, do_not_specialize=["rows"])
 def iris_lamport_residual_rmsnorm(
     input_ptr,

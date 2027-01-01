@@ -2240,11 +2240,13 @@ _PREFILL_CACHE = {}
 _PREFILL_ROW_SLAB = 32768  # gridDim.y <= 65535; slab so keys stay bounded
 # The tier-0 plan is the BLK=1024 non-split slab, whose compile-time pair-sample
 # gate is n > 16384, so under an envelope <= 16384 every row runs the unsampled
-# path. The tier-1 BLK=512 plan samples above its own gate (4096 for k <= 1024,
+# path; for k > 1024 it also samples rows past k << sd_en (``_prefill_launcher``).
+# The tier-1 BLK=512 plan samples above its own gate (4096 for k <= 1024,
 # 8192 for k > 1024); launches of at most ``wave`` rows take it when the envelope is above
 # that gate by a margin (just above the gate the freshly sampling BLK=512 plan
 # is slower than the unsampled BLK=1024 plan for b >= 32) and at most 16384
 # (above that the BLK=1024 plan samples too and is the better slab).
+# Against the sampling tier-0 plan at k = 2048: 0.4-5.5 us faster at 8 rows, mixed at 64.
 _PREFILL_T1_MARGIN = 256
 _PREFILL_T1_MAX = 16384
 # 16-bit tier-2 (BLK=256) engines stage code16 << 16 | idx16 words (GvrMainKernel v16)
@@ -2397,7 +2399,8 @@ def _prefill_launcher(
         )
         amin = (7 * k) // 2
     sfac = 64 if k >= 1024 else 32
-    sd_en = 1 if (k > 1024 and not big) else 0
+    # Small-dense sample past k << sd_en keys; tier-0 FP32 measured slower below 4k.
+    sd_en = (2 if big and not low else 1) if k > 1024 else 0
     tail = (aim_base, sfac, amin, sd_en, 0)  # tsh_en=0 (split=False)
     lc = ("main", fn, (rt["SCAP_"], rt["CMP_"]), tail)
     _PREFILL_CACHE[key] = lc

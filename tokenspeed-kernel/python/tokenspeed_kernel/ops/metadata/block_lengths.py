@@ -105,7 +105,8 @@ def broadcast_block_lengths(
     if batch_size == 0:
         return
     if not lengths.is_cuda:
-        torch.clamp(lengths, low, high, out=rows_out)
+        # Clamp before narrowing a 64-bit input to the cache metadata dtype.
+        rows_out.copy_(lengths.clamp(low, high))
         if causal:
             expansion = entries_out.shape[1]
             backoff = torch.arange(

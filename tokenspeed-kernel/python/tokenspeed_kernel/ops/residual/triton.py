@@ -1803,9 +1803,12 @@ def _mhc_pre_weighted_tile_hc4(
         other=0.0,
         eviction_policy=evict,
     ).to(tl.float32)
-    # Preserve the rounding point of the unfused path, which materializes
-    # the weighted residual sum as BF16 before RMSNorm reads it back.
-    return (p0 * r0 + p1 * r1 + p2 * r2 + p3 * r3).to(tl.bfloat16).to(tl.float32)
+    # Match the CUDA mHC epilogue's FMA order even with FP fusion disabled.
+    # Round the weighted sum to BF16 before RMSNorm.
+    acc = tl.fma(p1, r1, p0 * r0)
+    acc = tl.fma(p2, r2, acc)
+    acc = tl.fma(p3, r3, acc)
+    return acc.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit

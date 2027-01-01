@@ -144,8 +144,9 @@ def test_dflash_rebound_stream_is_eagerly_warmed_before_final_capture(
 
     class Executor:
         attn_backend = draft_attn_backend = None
-        # Read by Kimi-K3.1's aggregated plan agreement, faked out below.
-        prefill_graph = None
+        # Read by the reserve rebuild, and by Kimi-K3.1's aggregated plan
+        # agreement, faked out below.
+        prefill_graph = SimpleNamespace(disable=True)
 
         def __init__(self, token_to_kv_pool):
             self.config = SimpleNamespace(prefill_only=prefill_only)

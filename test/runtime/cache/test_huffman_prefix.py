@@ -28,6 +28,11 @@ from pathlib import Path
 import pytest
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from ci_system.ci_register import register_cuda_ci
+
+register_cuda_ci(est_time=90, suite="runtime-1gpu")
+
 # Two 64-token codec pages per block exercise partial tail returns.
 _BLOCK_TOKENS = 128
 
@@ -100,6 +105,7 @@ def _advance(scheduler, event):
 def _exercise(
     *,
     compressed_prefix: bool,
+    channels: int,
     chunk_blocks: int | None,
     host_parents: int,
     release_host_cache_on_sleep: bool,
@@ -107,6 +113,8 @@ def _exercise(
     from tempfile import TemporaryDirectory
 
     import numpy as np
+    from tokenspeed_kernel.platform import current_platform
+    from tokenspeed_kernel.registry import KernelRegistry
 
     from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
@@ -128,8 +136,11 @@ def _exercise(
     )
 
     saver = TorchMemorySaverAdapter.create(True, device="cuda")
-    source = torch.zeros((9, 8192), dtype=torch.uint8)
-    state = torch.arange(5, dtype=torch.uint8)[:, None].repeat(1, 16384)
+    field_bytes = _BLOCK_TOKENS * channels
+    block_bytes = 4 * field_bytes
+    parent_bytes = 2 * block_bytes
+    source = torch.zeros((9, block_bytes), dtype=torch.uint8)
+    state = torch.arange(5, dtype=torch.uint8)[:, None].repeat(1, parent_bytes)
     with saver.named_region("cache_transfer"):
         arena = torch.cat((source.flatten(), state.flatten())).cuda()
     kv = arena[: source.numel()].view_as(source)
@@ -142,12 +153,14 @@ def _exercise(
                 "kv",
                 2,
                 (
-                    CacheField("a.k", 0, 0, 8192, 2048),
-                    CacheField("a.v", 0, 2048, 8192, 2048),
+                    CacheField("a.k", 0, 0, block_bytes, field_bytes),
+                    CacheField("a.v", 0, field_bytes, block_bytes, field_bytes),
                 ),
             ),
             CacheGroupLayout(
-                "aux", 1, (CacheField("a.state", 0, source.numel(), 16384, 16384),)
+                "aux",
+                1,
+                (CacheField("a.state", 0, source.numel(), parent_bytes, parent_bytes),),
             ),
         ),
         (arena,),
@@ -160,8 +173,8 @@ def _exercise(
                 "kv",
                 2,
                 (
-                    CacheField("d.k", 0, 4096, 8192, 2048),
-                    CacheField("d.v", 0, 6144, 8192, 2048),
+                    CacheField("d.k", 0, 2 * field_bytes, block_bytes, field_bytes),
+                    CacheField("d.v", 0, 3 * field_bytes, block_bytes, field_bytes),
                 ),
             ),
         ),
@@ -205,9 +218,9 @@ def _exercise(
     pool, draft_pool = Pool(target), Pool(draft)
     config = None
     if compressed_prefix:
-        # The first write must contain a compressed and a raw block to test
+        # The first write must contain a compressed and a raw page to test
         # partial tail returns. Online calibration starts with raw writes.
-        pages = np.empty((2, 2, 2, 64, 16), dtype=np.uint8)
+        pages = np.empty((2, 2, 2, 64, channels), dtype=np.uint8)
         pages[:, :, 0].fill(8)
         pages[:, :, 1].fill(17)
         with TemporaryDirectory() as folder:
@@ -219,7 +232,7 @@ def _exercise(
             config = settings.resolve(
                 combine_cache_transfer_layouts(target, draft, group_ids=("kv", "aux")),
                 specs,
-                parent_bytes=16384,
+                parent_bytes=parent_bytes,
             )
     executor = HostCacheExecutor(
         pool,
@@ -249,6 +262,11 @@ def _exercise(
         cache_observation_capacity=32,
         huffman_config=config,
     )
+    if channels == 64 and KernelRegistry.get().get_for_operator(
+        "kvcache", "plan_huffman_write", platform=current_platform()
+    ):
+        # With a saved codebook, only the direct writer omits staged buffers.
+        assert executor._prefix._pool.writer is None
     handle = DeviceHandle(
         pool,
         host_cache_executor=executor,
@@ -310,12 +328,15 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
         expected_state = state[store.src_pages[0][3]]
     first, second = store.src_pages[0][:2]
     source.fill_(42)
-    source[first, :4096].fill_(8)
-    source[first, 4096:].fill_(17)
+    target_bytes = kv.shape[1] // 2
+    source[first, :target_bytes].fill_(8)
+    source[first, target_bytes:].fill_(17)
     source[first, :cycle].fill_(17)
     if len(kv_hosts) == 3:
         source[store.src_pages[0][2]].copy_(source[first])
-    source[second] = torch.arange(256, dtype=torch.uint8).roll(cycle).repeat(32)
+    source[second] = (
+        torch.arange(256, dtype=torch.uint8).roll(cycle).repeat(kv.shape[1] // 256)
+    )
     kv.copy_(source)
     expected = {
         (tier, group, host): (source, state)[group][dev]
@@ -374,7 +395,7 @@ def _round_trip(scheduler, executor, pool, draft_pool, kv, aux, *, cycle: int):
         executor.submit_load_backs([prefix_hit(op_id, 1)], prerequisite_stream=main)
         pool.tracker.wait_for_layer(0)
         assert torch.equal(aux[1].cpu(), expected_state)
-        assert torch.equal(kv[1, :4096].cpu(), source[first, :4096])
+        assert torch.equal(kv[1, :target_bytes].cpu(), source[first, :target_bytes])
         draft_pool.tracker.wait_for_layer(0)
         assert torch.equal(kv[1].cpu(), source[first])
         assert torch.equal(kv[2].cpu(), source[second])
@@ -488,5 +509,8 @@ if __name__ == "__main__":
         release_host_cache_on_sleep=sys.argv[1] == "huffman_sleep",
         compressed_prefix=sys.argv[1] != "raw",
         host_parents=int(sys.argv[2]),
+        # Exercise direct writes across Host remapping with 32 streams per
+        # page. The smaller cases keep the staged writer.
+        channels=64 if sys.argv[1] == "huffman_sleep" else 16,
         chunk_blocks=1 if sys.argv[1] == "huffman_chunked" else None,
     )

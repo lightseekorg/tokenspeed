@@ -372,6 +372,7 @@ def test_selected_logits_do_not_gather_original_input_indices():
         _resolve_logits_layout_plan=lambda *args: None,
         _get_logits=lambda h, *args, **kwargs: h,
         do_argmax=False,
+        decode_argmax=None,
     )
     output = LogitsProcessor.forward(
         processor, torch.arange(257), hidden, None, metadata
@@ -413,7 +414,6 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
             owner=owner,
             is_breakable_capture_active=lambda: False,
         )
-        _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
         _attention = load_symbol(
             path,
             "_attention",

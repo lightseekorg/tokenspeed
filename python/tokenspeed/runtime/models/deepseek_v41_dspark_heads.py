@@ -40,6 +40,10 @@ from tokenspeed_kernel.ops.sampling import (
     dspark_probs_scatter_filtered,
     single_stream_fused_topk_topp,
 )
+from tokenspeed_kernel.ops.sampling.deepinfer import (
+    deepinfer_prepare_draft_logits,
+    deepinfer_publish_draft_probs,
+)
 from tokenspeed_kernel.ops.sampling.packed_verify import (
     DRAFT_POS_HASH_MUL,
     RNG_TAG_DRAFT,
@@ -67,6 +71,7 @@ from tokenspeed.runtime.sampling.backends.base import (
     SamplingBackend,
     SpeculativeSamplingPools,
 )
+from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
@@ -77,7 +82,10 @@ def uses_sampled_dspark_proposals(backend: type[SamplingBackend]) -> bool:
     )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
 
-    return issubclass(backend, (FlashInferSamplingBackend, SonicSamplingBackend))
+    return issubclass(
+        backend,
+        (FlashInferSamplingBackend, SonicSamplingBackend, DeepInferSamplingBackend),
+    )
 
 
 class DSparkVanillaMarkov(nn.Module):
@@ -93,6 +101,78 @@ class DSparkVanillaMarkov(nn.Module):
             raise ValueError("DSpark Markov table and projection ranks differ")
         self.embedding = embedding
         self.projection = projection
+
+
+def sample_dspark_block_deepinfer(
+    base_logits: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    markov_head: DSparkVanillaMarkov,
+    slots: torch.Tensor,
+    write_slots: torch.Tensor,
+    start_pos: torch.Tensor,
+    draft_probs: torch.Tensor,
+    backend: DeepInferSamplingBackend,
+    project_logits: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    output: torch.Tensor,
+) -> torch.Tensor:
+    """Draw a Markov block and record its dense conditional proposal laws.
+
+    ``slots`` reads request sampling parameters; ``write_slots`` selects the
+    proposal destination. ``start_pos`` is the last target input position,
+    preceding the bonus anchor. ``project_logits`` is the model's FP32 head
+    projection, shared by base logits and Markov bias to avoid BF16 rounding.
+    Only ``output`` (``[rows, block]``) and live destination rows are modified.
+    """
+    rows, block, _ = base_logits.shape
+    if rows == 0:
+        return output
+    vocab_size = draft_probs.shape[-1]
+    embed_limit = markov_head.embedding.weight.shape[0] - 1
+    previous = bonus_token_ids
+    positions = start_pos.to(torch.int64) + 1
+    write_rows = write_slots.long()
+    temps, top_ks, top_ps, seeds, max_gaps = backend.gather_draft_params(slots)
+    step_logits = torch.empty(
+        (rows, vocab_size), dtype=torch.float32, device=base_logits.device
+    )
+    row_flags = torch.empty((rows,), dtype=torch.int32, device=base_logits.device)
+    step_positions = torch.empty((rows,), dtype=torch.int64, device=base_logits.device)
+    for step in range(block):
+        embedding = markov_head.embedding(previous.long().clamp(0, embed_limit))
+        bias = project_logits(embedding, markov_head.projection.weight[:vocab_size])
+        deepinfer_prepare_draft_logits(
+            base_logits[:, step, :vocab_size],
+            bias=bias,
+            out_logits=step_logits,
+            row_flags=row_flags,
+            base_positions=positions,
+            step_positions=step_positions,
+            pos_delta=(step + 1) * DRAFT_POS_HASH_MUL,
+        )
+        ids, probs, _ = backend.plan.kernel(
+            step_logits,
+            temps,
+            top_ps,
+            top_ks,
+            seeds,
+            step_positions,
+            max_gaps=max_gaps,
+            draft_probs=None,
+            draft_ids=None,
+            verify=None,
+            eos_token_id=backend.eos_token_id,
+        )
+        deepinfer_publish_draft_probs(
+            probs,
+            row_flags,
+            write_rows,
+            draft_probs,
+            step_offset=step,
+            ids=ids,
+            out_ids=output[:, step],
+        )
+        previous = ids
+    return output
 
 
 def dspark_greedy_workspace(

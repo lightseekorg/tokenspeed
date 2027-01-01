@@ -722,8 +722,9 @@ mapping them to KV slots.
 
 The gfx950 standard-cache leaves (`gluon_dsa_decode_topk_standard_gfx950`,
 `gluon_dsa_prefill_topk_standard_gfx950`) declare `{"selection", "sorted"}`
-and order a row's selection by position in one extra launch. For more
-information, see the
+and order a row's selection by position in one extra launch. Which of the keys
+tied at the cutoff the decode leaf keeps with `selection` depends on the
+batch's shape. For more information, see the
 [AMD operations documentation](../../../../../../tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/README.md).
 
 A model whose reference breaks ties as FlashInfer's deterministic top-k does
@@ -1066,8 +1067,10 @@ also support `return_lse=True`. Both return natural-log LSE `[tokens, heads]`
 and normalize empty rows to zero output / negative-infinite LSE for the shared
 DCP reduction. `topk_lens` masks excluded columns before dispatch, and supplied
 output buffers retain their identity. Decode transposes the vendor's
-`[batch, heads, query]` LSE to token-major order. This does not reinterpret
-regular BF16 KV as packed FP8 or change its Triton decode selection.
+`[batch, heads, query]` LSE to token-major order. With `return_lse=False`, both
+paths still zero empty output rows but skip LSE layout conversion and masking.
+This does not reinterpret regular BF16 KV as packed FP8 or change its Triton
+decode selection.
 
 ## Runtime backend selection
 

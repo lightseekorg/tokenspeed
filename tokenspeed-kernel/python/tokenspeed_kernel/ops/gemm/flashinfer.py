@@ -43,6 +43,7 @@ from tokenspeed_kernel.platform import (
 from tokenspeed_kernel.registry import Priority, error_fn, register_kernel
 from tokenspeed_kernel.signature import (
     ScaleFormat,
+    dense_format_signature,
     dense_tensor_format,
     format_signature,
     format_signatures,
@@ -128,6 +129,64 @@ if platform.is_hopper_plus:
             bias,
             use_pdl=pdl_enabled() if use_pdl is None else use_pdl,
         )
+
+
+@dataclass(frozen=True)
+class _FP8PrefillProjection:
+    weight: torch.Tensor
+    scale: torch.Tensor
+    linear: Callable
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        from tokenspeed_kernel.ops.quantization.triton import fp8_quantize_per_token
+
+        # FlashInfer otherwise enables PDL on supported hardware even with --disable-pdl.
+        enable_pdl = pdl_enabled()
+        codes, scales = fp8_quantize_per_token(x, enable_pdl=enable_pdl)
+        return self.linear(
+            codes,
+            self.weight,
+            scales.view(-1),
+            self.scale,
+            out_dtype=torch.bfloat16,
+            enable_pdl=enable_pdl,
+        )
+
+
+@register_kernel(
+    "gemm",
+    "prepare_fp8_prefill",
+    name="flashinfer_prepare_fp8_prefill",
+    solution="flashinfer",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(10, 0),
+        max_arch_version=ArchVersion(10, 7),
+        vendors=frozenset({"nvidia"}),
+    ),
+    signatures={
+        dense_format_signature(("x", "weight"), (torch.bfloat16, torch.bfloat16))
+    },
+)
+def flashinfer_prepare_fp8_prefill(weight: torch.Tensor) -> _FP8PrefillProjection:
+    """Build a dynamic FP8 projection with per-channel weight scales.
+
+    Args:
+        weight: A BF16 [N, K] matrix with K divisible by 128.
+
+    Returns:
+        A callable mapping BF16 [M, K] rows to BF16 [M, N] with per-token scales.
+    """
+    from flashinfer.gemm import fp8_linear
+    from tokenspeed_kernel.ops.gemm import prepare_fp8_channel_weight
+
+    if weight.shape[-1] % 128:
+        raise ValueError("FlashInfer FP8 prefill requires K divisible by 128")
+    codes, scales = prepare_fp8_channel_weight(weight)
+    # PrimsTS can load a full scale tile at the tail of a merged projection.
+    n = scales.numel()
+    if n % 1024:
+        scales = torch.nn.functional.pad(scales, (0, -n % 1024))[:n]
+    return _FP8PrefillProjection(codes, scales, fp8_linear)
 
 
 def has_flashinfer_fp8_blockscale() -> bool:

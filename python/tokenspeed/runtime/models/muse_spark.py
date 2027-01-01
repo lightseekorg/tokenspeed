@@ -88,6 +88,7 @@ from tokenspeed_kernel.ops.tuning import is_warming_up, kernel_warmup
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import resolve_kernel_override
 from torch import nn
+from typing_extensions import override
 
 from tokenspeed.runtime.configs.muse_spark_config import (
     MUSE_OWNED_ROWS_MAX_TOKENS,
@@ -470,6 +471,15 @@ def _prepare_owned_projections(
     pool.freeze()
     owned.qkv, owned.output, owned.pre_expert, owned.post_expert = (
         prepare_projection_collectives(spec, None, pool) for spec in specs
+    )
+
+
+def _residual_boundary_overridden() -> bool:
+    """Whether an override picks a kernel for the MLP boundary, with or without
+    its FP8 rows. The boundary that projects and gathers must then not run."""
+    return any(
+        resolve_kernel_override("residual", mode, None) is not None
+        for mode in ("post_norm_residual_pre_norm", "post_norm_residual_pre_norm_fp8")
     )
 
 
@@ -3515,8 +3525,7 @@ class MuseSparkDecoderLayer(nn.Module):
             and projection.replicated
             and not projection.gather_column_view
             and not _gemm_dispatch_required()
-            and resolve_kernel_override("residual", "post_norm_residual_pre_norm", None)
-            is None
+            and not _residual_boundary_overridden()
             and self.iris_state.can_gemv_all_gather_boundary(
                 mlp_input.shape[0],
                 projection.weight,
@@ -3566,7 +3575,19 @@ class MuseSparkDecoderLayer(nn.Module):
                 decode=ctx.forward_mode.is_decode(),
             )
         if project_in_boundary:
-            hidden_states, next_attention_input = (
+            write_fp8 = (
+                next_weight is not None
+                and self.iris_state.gemv_all_gather_boundary_writes_fp8(
+                    mlp_input.shape[0]
+                )
+                and _fp8_projections(ctx.forward_mode)
+                and self.mlp_boundary_writes_fp8(
+                    hidden_states.shape[0],
+                    owned_rows=False,
+                    mailbox=False,
+                )
+            )
+            hidden_states, next_attention_input, next_attention_input_fp8 = (
                 self.iris_state.gemv_all_gather_boundary(
                     mlp_output,
                     projection.weight,
@@ -3579,9 +3600,10 @@ class MuseSparkDecoderLayer(nn.Module):
                     post_norm.weight_offset,
                     next_eps,
                     next_weight_offset,
+                    write_fp8=write_fp8,
                 )
             )
-            return hidden_states, next_attention_input, None
+            return hidden_states, next_attention_input, next_attention_input_fp8
         boundary_args = (
             hidden_states,
             mlp_output,
@@ -4550,6 +4572,28 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
             pre_norm.eps,
             pre_norm.weight_offset,
         )
+        # Warm the TP4/TP8 column-sharded MLP boundary (intermediate and
+        # last-layer forms) using post_feedforward_layernorm and the next
+        # input_layernorm; post_attention_layernorm above has no weight.
+        mlp_post_norm = self.model.layers[0].post_feedforward_layernorm
+        next_input_norm = (
+            self.model.layers[1].input_layernorm if len(self.model.layers) > 1 else None
+        )
+        if mlp_post_norm.weight is not None:
+            state.warmup_moetail_boundary(
+                mlp_post_norm.weight,
+                None if next_input_norm is None else next_input_norm.weight,
+                mlp_post_norm.eps,
+                mlp_post_norm.weight_offset,
+                0.0 if next_input_norm is None else next_input_norm.eps,
+                0.0 if next_input_norm is None else next_input_norm.weight_offset,
+            )
+        # A short prefill takes a form of the one-shot routed sum that no warm
+        # forward may reach; every layer shares the routed norm's eps and center.
+        routed_norm = self.model.layers[0].mlp.post_expert_norm
+        state.warmup_routed_lamport(
+            routed_norm.weight, routed_norm.eps, routed_norm.weight_offset
+        )
         # A gathered projection takes the column gather only past what its
         # fused paths serve (rows past _GATHER_MXFP4_MAX_ROWS when the
         # owned-row layout is not taken, such as a mixed round), which startup
@@ -4929,27 +4973,46 @@ class MuseSparkForConditionalGeneration(BaseCausalLM):
                 1,
             )
 
-    def begin_weight_update(self) -> None:
+    @override
+    def weight_update_rejection(self, *, distributed: bool) -> str | None:
+        """Refuse an update that some copy of the weights could not follow.
+
+        Admission asks before it flushes a cache or starts the update.
+        """
+        del distributed
+        name = f"{type(self).__name__}: live weight updates are not supported"
         # The column-split down copy is laid out for its kernel once and keeps
-        # no checkpoint layout, so it cannot take new weights. Refuse before the
-        # first tensor is written instead of failing partway through the update.
+        # no checkpoint layout, so it cannot take new weights.
         if any(layer.mlp.down_columns is not None for layer in self.model.layers):
-            raise RuntimeError(
-                f"{type(self).__name__}: live weight updates are not supported "
-                "while the expert down projections keep a column-split copy "
-                "(MXFP4 experts at MoE TP8, EP1 on gfx950)"
+            return (
+                f"{name} while the expert down projections keep a column-split "
+                "copy (MXFP4 experts at MoE TP8, EP1 on gfx950)"
             )
         if any(
             layer.self_attn.owned_output_proj is not None for layer in self.model.layers
         ):
-            raise RuntimeError(
-                f"{type(self).__name__}: live weight updates are not supported "
-                "with --owned-attention-output all-to-all's gathered output "
-                "projections"
+            return (
+                f"{name} with --owned-attention-output all-to-all's gathered "
+                "output projections"
+            )
+        if self.model.config.decode_monokernel:
+            # Captured graphs hold the addresses of the launches' packed
+            # copies, the draft's tiled LM head among them.
+            return (
+                f"{name} with --decode-monokernel, whose launches read weights "
+                "packed once after loading"
             )
         if global_server_args_dict["dense_fp8_small_m"] != "none":
             # Its FP8 weight copies are made once, after loading.
-            raise RuntimeError("live weight updates do not support --dense-fp8-small-m")
+            return f"{name} with --dense-fp8-small-m"
+        return None
+
+    def begin_weight_update(self) -> None:
+        # Direct callers skip admission: refuse before the first tensor is
+        # written instead of failing partway through the update.
+        reason = self.weight_update_rejection(distributed=False)
+        if reason is not None:
+            raise RuntimeError(reason)
         super().begin_weight_update()
         # The ranks agreed on the old weight aliases. Return to one pull
         # until communication preparation checks the replacement banks.

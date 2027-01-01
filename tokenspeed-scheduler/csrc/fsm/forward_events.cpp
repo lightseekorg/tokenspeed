@@ -68,11 +68,13 @@ SchedulePrefillFirstChunkEvent::operator()(Submitted&& state) {
     }
     if (window.begin + window.size == token_container->PrefillSize()) {
         if (awaits_result_) {
-            return PrefillAwaitingResult{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_};
+            return PrefillAwaitingResult{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_,
+                                         state.admission.prefill.destination};
         }
         return PrefillDone{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_};
     }
-    return Prefilling{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_};
+    return Prefilling{std::move(resources), window, reserve_num_tokens_in_next_schedule_event_,
+                      state.admission.prefill};
 }
 
 std::variant<PrefillDone, PrefillAwaitingResult, Prefilling> SchedulePrefillEvent::operator()(Prefilling&& state) {
@@ -82,12 +84,12 @@ std::variant<PrefillDone, PrefillAwaitingResult, Prefilling> SchedulePrefillEven
     };
     if (window.begin + window.size == state.resources.token_container->PrefillSize()) {
         if (awaits_result_) {
-            return PrefillAwaitingResult{std::move(state.resources), window,
-                                         reserve_num_tokens_in_next_schedule_event_};
+            return PrefillAwaitingResult{std::move(state.resources), window, reserve_num_tokens_in_next_schedule_event_,
+                                         state.prefill.destination};
         }
         return PrefillDone{std::move(state.resources), window, reserve_num_tokens_in_next_schedule_event_};
     }
-    return Prefilling{std::move(state.resources), window, reserve_num_tokens_in_next_schedule_event_};
+    return Prefilling{std::move(state.resources), window, reserve_num_tokens_in_next_schedule_event_, state.prefill};
 }
 
 template <typename State>
@@ -103,19 +105,11 @@ Decoding ScheduleDecodeEvent::operator()(PrefillDone&& state) {
     return decode(std::move(state));
 }
 
-Decoding ScheduleDecodeEvent::operator()(PrefillAwaitingResult&& state) {
-    return decode(std::move(state));
-}
-
 Decoding ScheduleDecodeEvent::operator()(Decoding&& state) {
     return decode(std::move(state));
 }
 
 Finishing FinishEvent::operator()(PrefillDone&& state) {
-    return Finishing{std::move(state.resources), /*should_publish_completed_pages=*/true};
-}
-
-Finishing FinishEvent::operator()(PrefillAwaitingResult&& state) {
     return Finishing{std::move(state.resources), /*should_publish_completed_pages=*/true};
 }
 
@@ -222,7 +216,7 @@ Retracted SnapshotRetractEvent::retract(State&& state, ResumeShape shape) {
         .computed_tokens = computed_tokens,
         .token_container = resources.token_container,
         .prefix_granularity = resources.prefix_granularity,
-        .cache_progress = std::move(resources.cache_progress),
+        .cache_progress = std::move(resources.cache_progress).TakeHistory(),
         .image = std::move(image_),
         .kv_event_tails = std::move(kv_event_tails_),
         .blob_slot = std::move(blob_slot_),
@@ -236,6 +230,7 @@ Retracted SnapshotRetractEvent::retract(State&& state, ResumeShape shape) {
 Retracted SnapshotRetractEvent::operator()(Prefilling&& state) {
     const ResumePrefilling shape{
         .window = state.window,
+        .pacing = state.prefill.pacing,
         .reserve_num_tokens_in_next_schedule_event = state.ReserveNumTokensInNextScheduleEvent()};
     return retract(std::move(state), shape);
 }
@@ -258,6 +253,8 @@ Restoring ScheduleRestoreEvent::operator()(Retracted&& state) {
     _assert(state.ImageLanded(), "a restore is issued only after the image landed");
     _assert(block_tables_.size() == static_cast<std::size_t>(coordinator_->NumGroups()),
             "ScheduleRestoreEvent requires one rebuilt table per cache group");
+    state.cache_progress.generated_tokens_at_admission =
+        state.token_container->Size() - state.token_container->PrefillSize();
     return Restoring{
         .resources =
             ForwardResources{
@@ -266,7 +263,7 @@ Restoring ScheduleRestoreEvent::operator()(Retracted&& state) {
                 .req_pool_index = ReqPoolIndex{},  // the restore op holds the row until its ACK
                 .block_tables = std::move(block_tables_),
                 .copy_in_blocks = std::move(copy_in_blocks_),
-                .cache_progress = std::move(state.cache_progress),
+                .cache_progress = CacheProgress{std::move(state.cache_progress)},
                 .results_in_flight = 0,
             },
         .image = std::move(state.image),
@@ -288,7 +285,8 @@ std::variant<Prefilling, PrefillDone, Decoding> RestoreDoneEvent::operator()(Res
     return std::visit(Overloaded{
                           [&](const ResumePrefilling& shape) -> std::variant<Prefilling, PrefillDone, Decoding> {
                               return Prefilling{std::move(state.resources), shape.window,
-                                                shape.reserve_num_tokens_in_next_schedule_event};
+                                                shape.reserve_num_tokens_in_next_schedule_event,
+                                                PrefillProgress{.pacing = shape.pacing}};
                           },
                           [&](const ResumePrefillDone& shape) -> std::variant<Prefilling, PrefillDone, Decoding> {
                               PrefillDone resumed{std::move(state.resources), shape.window,

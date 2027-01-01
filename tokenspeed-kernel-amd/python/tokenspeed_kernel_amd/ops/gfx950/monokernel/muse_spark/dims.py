@@ -40,6 +40,9 @@ K_ROW = gl.constexpr(Q)
 V_ROW = gl.constexpr(K_ROW + KV)
 GATE_ROW = gl.constexpr(V_ROW + KV)
 QKVG = gl.constexpr(GATE_ROW + Q)
+PAGE = gl.constexpr(64)  # tokens a KV page
+# exp2 softmax of (q . k) / sqrt(HEAD_DIM).
+QK_SCALE = gl.constexpr(0.125 * 1.4426950408889634)
 POOLED = gl.constexpr(4096)  # the pooled (pre-expert) width
 EXPERTS = gl.constexpr(256)  # routed experts
 # The DFlash2 draft model, a rank of its TP8 group.
