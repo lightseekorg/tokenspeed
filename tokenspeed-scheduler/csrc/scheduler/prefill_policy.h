@@ -91,6 +91,10 @@ public:
     // the gate is closed and the policy must skip this candidate.
     virtual bool PrefillAllowed(const Request& request) const = 0;
     virtual std::int32_t EstimateRemaining(Request& request) = 0;
+    // Maximum tokens this holder can yield from the remaining round budget
+    // while retaining its minimum aligned chunk and replay (at most the
+    // configured prefill_chunk_yield_tokens; 0 if it fits or cannot yield).
+    virtual std::int32_t MaxYieldTokens(Request& holder) = 0;
     virtual std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) = 0;
     virtual PrefillAdmission Admit(const PrefillAllocation& allocation) = 0;
 };

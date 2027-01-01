@@ -272,18 +272,18 @@ public:
         // Skip carry construction when a new holder's uncached suffix plus
         // replay already fits the remaining token budget (YieldingChunkBudget
         // would ignore yield anyway, and junction cuts still run Fill).
-        if (holder_is_new) {
-            const std::int32_t holder_remaining =
-                admitted_any_ ? context.EstimateRemaining(holder) : last_selected_remaining_;
-            if (holder_remaining == std::numeric_limits<std::int32_t>::max() || holder_remaining <= budget.tokens) {
-                return {};
-            }
+        if (holder_is_new && !admitted_any_ &&
+            (last_selected_remaining_ == std::numeric_limits<std::int32_t>::max() ||
+             last_selected_remaining_ <= budget.tokens)) {
+            return {};
         }
+        const std::int32_t max_yield = std::min(config.prefill_chunk_yield_tokens, context.MaxYieldTokens(holder));
+        if (max_yield <= 0) return {};
         if (!holder_is_new) {
             // A resident's admission publishes completed pages and checkpoints
             // that Fill must observe afterwards, so do not populate pending_
             // ahead of it.
-            const auto candidates = CollectCandidates(context, config.prefill_chunk_yield_tokens);
+            const auto candidates = CollectCandidates(context, max_yield);
             std::vector<CarryEntry> entries;
             entries.reserve(candidates.size());
             for (const Candidate& prompt : candidates) {
@@ -291,22 +291,28 @@ public:
                                    CeilDiv(prompt.request->PrefillSize(), config.prefix_granularity)});
             }
             CarryPlan plan = BuildCarryPlan(context, budget, std::move(entries));
-            return SelectCarry(context, plan, budget, slots, page_budget, /*holder_is_new=*/false, &holder);
+            return SelectCarry(context, plan, budget, max_yield, slots, page_budget, /*holder_is_new=*/false, &holder);
         }
         Load(context);
         if (!carry_cache_ || !SameCarryBudget(carry_cache_->budget, budget)) {
+            const std::int32_t max_entry_remaining = std::min(config.prefill_chunk_yield_tokens, budget.tokens);
             std::vector<CarryEntry> entries;
             entries.reserve(pending_.size());
             for (const Candidate& prompt : pending_) {
-                if (prompt.remaining_tokens <= config.prefill_chunk_yield_tokens &&
-                    prompt.request->Is<fsm::Submitted>() && context.Eligible(*prompt.request)) {
-                    entries.push_back({prompt.request, prompt.index, prompt.remaining_tokens,
-                                       CeilDiv(prompt.request->PrefillSize(), config.prefix_granularity)});
+                if (prompt.remaining_tokens > max_entry_remaining || !prompt.request->Is<fsm::Submitted>() ||
+                    !context.Eligible(*prompt.request)) {
+                    continue;
                 }
+                const std::int32_t remaining =
+                    admitted_any_ ? context.EstimateRemaining(*prompt.request) : prompt.remaining_tokens;
+                if (remaining > max_entry_remaining) continue;
+                entries.push_back({prompt.request, prompt.index, remaining,
+                                   CeilDiv(prompt.request->PrefillSize(), config.prefix_granularity)});
             }
             carry_cache_ = BuildCarryPlan(context, budget, std::move(entries));
         }
-        return SelectCarry(context, *carry_cache_, budget, slots, page_budget, /*holder_is_new=*/true, nullptr);
+        return SelectCarry(context, *carry_cache_, budget, max_yield, slots, page_budget, /*holder_is_new=*/true,
+                           nullptr);
     }
     void Fill(PrefillSchedulingContext& context, std::size_t) {
         Load(context);  // A resident's admission has now published its progress.
@@ -391,9 +397,9 @@ private:
         return plan;
     }
     std::vector<WholePrompt> SelectCarry(PrefillSchedulingContext& context, CarryPlan& plan,
-                                         const PrefillBudget& budget, std::int64_t slots, std::int64_t page_budget,
-                                         bool holder_is_new, Request* resident_holder) const {
-        if (plan.ranked.empty()) return {};
+                                         const PrefillBudget& budget, std::int32_t max_yield, std::int64_t slots,
+                                         std::int64_t page_budget, bool holder_is_new, Request* resident_holder) const {
+        if (plan.ranked.empty() || max_yield <= 0) return {};
         const auto& config = context.Config();
         std::vector<WholePrompt> carried;
         std::int64_t tokens = 0;
@@ -402,14 +408,14 @@ private:
             if (holder_is_new && removed_[entry.index] != 0) return false;
             const auto count = static_cast<std::int64_t>(carried.size()) + 1;
             if (count + 1 > budget.batch_slots || count > slots) return false;
-            if (tokens + entry.remaining_tokens > config.prefill_chunk_yield_tokens) return false;
+            if (tokens + entry.remaining_tokens > max_yield) return false;
             if (!entry.request->Is<fsm::Submitted>() || !context.Eligible(*entry.request)) return false;
             if (config.max_kv_page_num > 0 && pages + entry.pages > page_budget) return false;
             if (!entry.whole_tokens_probed) {
                 entry.whole_tokens = context.WholePromptTokens(*entry.request, resident_holder);
                 entry.whole_tokens_probed = true;
             }
-            if (!entry.whole_tokens || tokens + *entry.whole_tokens > config.prefill_chunk_yield_tokens) return false;
+            if (!entry.whole_tokens || tokens + *entry.whole_tokens > max_yield) return false;
             tokens += *entry.whole_tokens;
             pages += entry.pages;
             carried.push_back({entry.index, entry.request, *entry.whole_tokens, entry.pages, aging_priority});
@@ -432,7 +438,7 @@ private:
             if ((holder_is_new && removed_[entry.index] != 0) || entry.request == priority_carried) continue;
             const auto count = static_cast<std::int64_t>(carried.size()) + 1;
             if (count + 1 > budget.batch_slots || count > slots) break;
-            if (tokens + entry.remaining_tokens > config.prefill_chunk_yield_tokens) break;
+            if (tokens + entry.remaining_tokens > max_yield) break;
             try_carry(entry, /*aging_priority=*/false);
         }
         return carried;

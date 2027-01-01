@@ -553,15 +553,19 @@ PARAMETERIZED_TEST_CASE(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreve
 
 class CountingWholePromptContext final : public PrefillSchedulingContext {
 public:
-    CountingWholePromptContext(PrefillSchedulingContext& inner, std::int64_t& probes)
-        : inner_{inner}, probes_{probes} {}
+    CountingWholePromptContext(PrefillSchedulingContext& inner, std::int64_t& probes, std::int64_t& estimates)
+        : inner_{inner}, probes_{probes}, estimates_{estimates} {}
 
     std::span<Request* const> Candidates() const override { return inner_.Candidates(); }
     const SchedulerConfig& Config() const override { return inner_.Config(); }
     PrefillBudget Budget() const override { return inner_.Budget(); }
     bool Eligible(const Request& request) const override { return inner_.Eligible(request); }
     bool PrefillAllowed(const Request& request) const override { return inner_.PrefillAllowed(request); }
-    std::int32_t EstimateRemaining(Request& request) override { return inner_.EstimateRemaining(request); }
+    std::int32_t EstimateRemaining(Request& request) override {
+        ++estimates_;
+        return inner_.EstimateRemaining(request);
+    }
+    std::int32_t MaxYieldTokens(Request& holder) override { return inner_.MaxYieldTokens(holder); }
     std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
         ++probes_;
         return inner_.WholePromptTokens(request, resident_holder);
@@ -571,15 +575,16 @@ public:
 private:
     PrefillSchedulingContext& inner_;
     std::int64_t& probes_;
+    std::int64_t& estimates_;
 };
 
 class CountingPrefillPolicy final : public PrefillPolicy {
 public:
-    CountingPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, std::int64_t& probes)
-        : inner_{std::move(inner)}, probes_{probes} {}
+    CountingPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, std::int64_t& probes, std::int64_t& estimates)
+        : inner_{std::move(inner)}, probes_{probes}, estimates_{estimates} {}
 
     void Schedule(PrefillSchedulingContext& context) override {
-        CountingWholePromptContext wrapped{context, probes_};
+        CountingWholePromptContext wrapped{context, probes_, estimates_};
         inner_->Schedule(wrapped);
     }
     void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
@@ -589,6 +594,7 @@ public:
 private:
     std::unique_ptr<PrefillPolicy> inner_;
     std::int64_t& probes_;
+    std::int64_t& estimates_;
 };
 
 class ShortPrefillCarryReuseTest : public SchedulerTestSuite {
@@ -606,7 +612,7 @@ protected:
         cfg.max_batch_size = batch_;
         cfg.max_resident_requests = batch_;
         cfg.max_kv_page_num = kv_pages_;
-        cfg.prefill_chunk_yield_tokens = 16;
+        cfg.prefill_chunk_yield_tokens = yield_;
         cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
         cfg.short_prefill_aging = ShortPrefillAging::kWaitTime;
         cfg.short_prefill_wait_seconds = 60;
@@ -623,12 +629,13 @@ protected:
 
     void RestartWithCounter() {
         whole_prompt_probes_ = 0;
+        estimate_probes_ = 0;
         config_ = WithHostPackingFromDevice(MakeConfig());
         scheduler_ = std::make_unique<Scheduler>(
             config_,
             std::make_unique<CountingPrefillPolicy>(
                 MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitTime),
-                whole_prompt_probes_));
+                whole_prompt_probes_, estimate_probes_));
     }
 
     void Prompt(const std::string& id, std::vector<std::int32_t> tokens) {
@@ -667,7 +674,9 @@ protected:
     std::int32_t pages_{10};
     std::int32_t batch_{64};
     std::int32_t kv_pages_{0};
+    std::int32_t yield_{16};
     std::int64_t whole_prompt_probes_{0};
+    std::int64_t estimate_probes_{0};
 };
 
 // Across 128 rejected cold overdue holders in a tight pool (3 free 4-token
@@ -746,6 +755,66 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
     CHECK(Round(/*ack=*/false) ==
           (std::vector<PrefillSlice>{{"cold_tiny", 0, 2}, {"cached_short", 36, 38}, {"old_smaller", 0, 28}}));
     CHECK(whole_prompt_probes_ == 2);
+}
+
+// After an admission evicts cached pages, rebuilding the new-holder carry plan
+// refreshes remaining work once before sorting and reuses that refreshed plan
+// across subsequent rejected holders without re-probing.
+TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
+                 "ShortPrefillCarryReuseTest.RefreshesAndReusesCarryPlanAfterEvictingAdmission") {
+    pages_ = 12;  // 11 usable: 4 pin + 3 p_cand + 4 p_holder leaf pages.
+    batch_ = 32;
+    kv_pages_ = 0;
+    yield_ = 12;
+    RestartWithCounter();
+
+    const std::vector<std::int32_t> p_cand = MakeTokens(12, 5000);
+    Prompt("p_cand", p_cand);
+    CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"p_cand", 0, 12}}));
+    CHECK(Round(/*ack=*/true).empty());
+
+    auto p_holder = p_cand;
+    const auto p_holder_tail = MakeTokens(16, 6000);
+    p_holder.insert(p_holder.end(), p_holder_tail.begin(), p_holder_tail.end());
+    Prompt("p_holder", p_holder);
+    CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"p_holder", 12, 28}}));
+    CHECK(Round(/*ack=*/true).empty());
+
+    Prompt("pin", MakeTokens(12, 400));
+    CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"pin", 0, 12}}));
+    CHECK(Round(/*ack=*/false).empty());
+
+    // evictor (overdue, 16 tokens = 5 pages) evicts all 4 leaf pages of
+    // p_holder and 1 page of p_cand (leaving 2 pages = 8 cached tokens of
+    // p_cand and 0 free pages). Each blocked_i extends p_holder by 3 tokens
+    // (remaining 3 -> 23 > 16 after eviction), pins the remaining 2 p_cand
+    // pages, and fails on capacity. On blocked_0, carry rebuilds once with
+    // refreshed remaining work (cached_cand grows 5 -> 9 > cold_a=cold_b=6, so
+    // only cold_a and cold_b are probed), and blocked_1..blocked_7 reuse that
+    // refreshed plan without re-estimating or re-probing.
+    Prompt("evictor", MakeTokens(16, 1000));
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "evictor", 60);
+    for (int i = 0; i < 8; ++i) {
+        auto tokens = p_holder;
+        const auto tail = MakeTokens(3, 10000 + 100 * i);
+        tokens.insert(tokens.end(), tail.begin(), tail.end());
+        Prompt("blocked" + std::to_string(i), std::move(tokens));
+    }
+    auto cached_cand = p_cand;
+    const auto cand_tail = MakeTokens(5, 20000);
+    cached_cand.insert(cached_cand.end(), cand_tail.begin(), cand_tail.end());
+    Prompt("cached_cand", std::move(cached_cand));
+    Prompt("cold_a", MakeTokens(6, 30000));
+    Prompt("cold_b", MakeTokens(6, 40000));
+
+    // 12 initial candidates loaded once + 10 remaining <= 12 refreshed once on
+    // blocked0 (7 remaining blocked1..7 + cached_cand + cold_a + cold_b) = 22.
+    // WholePromptTokens probes only cold_a and cold_b once (2 total, not 16).
+    whole_prompt_probes_ = 0;
+    estimate_probes_ = 0;
+    CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"evictor", 0, 16}, {"cold_a", 0, 6}}));
+    CHECK(whole_prompt_probes_ == 2);
+    CHECK(estimate_probes_ == 22);
 }
 
 }  // namespace

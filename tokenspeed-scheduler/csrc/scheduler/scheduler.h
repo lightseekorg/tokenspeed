@@ -909,6 +909,7 @@ private:
         bool Eligible(const Request& request) const override;
         bool PrefillAllowed(const Request& request) const override;
         std::int32_t EstimateRemaining(Request& request) override;
+        std::int32_t MaxYieldTokens(Request& holder) override;
         std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override;
         PrefillAdmission Admit(const PrefillAllocation& allocation) override;
 
