@@ -2919,6 +2919,30 @@ def test_bind_sampling_backend_contracts_for_sonic():
             adaptive=False, runtime_states=unallocated_states
         ).bind_sampling_backend(greedy)
 
+    # Binding FlashInfer when the fused Top-K/Top-P workspace is unavailable
+    # (CPU or small vocab) must not enable the dspark_uncut graph variant.
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    fi_cpu = FlashInferSamplingBackend(sonic_cfg)
+    assert fi_cpu.dspark_topk_topp_workspace_size(4, vocab) == 0
+    _drafter(adaptive=False).bind_sampling_backend(fi_cpu)
+    assert CUDA_GRAPH_VARIANT_DSPARK_UNCUT not in fi_cpu.cuda_graph_capture_variants(
+        width
+    )
+    fi_cpu.prepare_step(
+        [1],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1)],
+        num_tokens_per_req=width,
+    )
+    assert not fi_cpu.dspark_batch_all_uncut()
+
     local_mass_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
     local_mass_states.local_draft_mass = lambda rows, tokens: torch.ones_like(
         tokens, dtype=torch.float32
@@ -2928,6 +2952,75 @@ def test_bind_sampling_backend_contracts_for_sonic():
         _drafter(
             adaptive=False, runtime_states=local_mass_states
         ).bind_sampling_backend(sonic)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_bind_sampling_backend_enables_uncut_variant_with_fused_workspace():
+    """Verify bind_sampling_backend gates dspark_uncut on fused filter."""
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        SamplingBackendConfig,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    vocab, pool, width = 1024, 6, 5
+    device = torch.device("cuda:0")
+    states = RuntimeStates(pool, vocab, vocab, width, device=device)
+    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+
+    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
+    drafter.device = device
+    drafter.vocab_size = vocab
+    drafter.spec_num_tokens = width
+    drafter.spec_num_steps = width - 1
+    drafter.runtime_states = states
+    drafter.input_buffers = InputBuffers(4, 4 * width, pool, device=device)
+    drafter.draft_model = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
+    )
+    drafter.model = SimpleNamespace(
+        markov_embedding=SimpleNamespace(
+            embedding_dim=8, weight=SimpleNamespace(dtype=torch.bfloat16)
+        ),
+        markov_projection=SimpleNamespace(
+            num_embeddings_per_partition=vocab, tp_size=1
+        ),
+    )
+    drafter.block_size = width - 1
+    drafter.adaptive_verify = None
+    drafter.candidates = None
+    drafter.partials = None
+    drafter._sampled_workspace = None
+
+    fi_cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="softmax",
+        enable_packed_verify=False,
+        max_bs=4,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=pool,
+        vocab_size=vocab,
+        device=device,
+    )
+    fi_cuda = FlashInferSamplingBackend(fi_cfg)
+    has_fused_ws = fi_cuda.dspark_topk_topp_workspace_size(4, vocab) > 0
+    drafter.bind_sampling_backend(fi_cuda)
+    assert (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT in fi_cuda.cuda_graph_capture_variants(width)
+    ) == has_fused_ws
+    fi_cuda.prepare_step(
+        [1],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1)],
+        num_tokens_per_req=width,
+    )
+    assert fi_cuda.dspark_batch_all_uncut() == has_fused_ws
 
 
 def _sampled_v41_draft_model(monkeypatch, rejection_method: str, *, adaptive: bool):

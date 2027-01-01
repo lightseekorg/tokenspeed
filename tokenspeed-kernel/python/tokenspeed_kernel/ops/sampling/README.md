@@ -406,9 +406,10 @@ path, `dspark_markov_sample_workspace` uses 2048-token vocabulary blocks
 (`num_warps=4` with 128-bit vectorized loads on aligned BF16/FP32 logits and
 proposal tables, and reciprocal multiplication in stage 2), allocates a
 scalar boolean `any_filtered` flag populated during step-0 metadata gather
-(skipped when `track_any_filtered=False`), and enables PDL handoffs between
-stage 1, stage 2, and the following filter. Callers that own `base_logits` can
-opt into `dspark_markov_softmax_inplace`: on aligned BF16 embeddings and FP32
+(skipped by the `dspark_markov_softmax_untracked` and
+`dspark_markov_softmax_inplace_untracked` entries that uncut graph variants
+call), and enables PDL handoffs between stage 1, stage 2, and the following
+filter. Callers that own `base_logits` can opt into `dspark_markov_softmax_inplace`: on aligned BF16 embeddings and FP32
 or BF16 `base_logits` with pairwise-disjoint step slices and DeepGEMM
 available, it accumulates the bigram bias into
 `base_logits[:rows, step, :vocab_size]` in place via `cublaslt_gemm_nt` and
