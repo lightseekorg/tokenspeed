@@ -284,7 +284,16 @@ class _DenseFFN(nn.Module):
 
     deferred_top_k = None
 
-    def __init__(self, config, mapping, quant_config, layer_index, prefix, aux_stream):
+    def __init__(
+        self,
+        config,
+        mapping,
+        quant_config,
+        layer_index,
+        prefix,
+        aux_stream,
+        load_stream=None,
+    ):
         super().__init__()
         self.weight = nn.Parameter(
             torch.empty(config.hidden_size, config.hidden_size, dtype=torch.bfloat16)
@@ -848,6 +857,7 @@ def test_empty_decoder_rows_complete_hc_and_preserve_ep_participation(
         None,
         None,
         None,
+        eplb_load_stream=None,
     )
     _initialize(layer)
     layer.ffn.owns_ep_communication = owns_ep
@@ -1611,6 +1621,7 @@ def test_attention_reduction_precedes_hc_join_unless_fusible(
         None,
         None,
         None,
+        eplb_load_stream=None,
     )
     _initialize(layer)
     positions = torch.arange(3)
@@ -1725,6 +1736,7 @@ def test_shifted_mhc_consumes_reduced_rows_and_reuses_ffn_mixes(
         None,
         None,
         None,
+        eplb_load_stream=None,
     )
     _initialize(layer)
     positions = torch.arange(tokens)
@@ -2061,6 +2073,7 @@ def _packed_mhc_layer_case(rows, kept, mode, has_stream):
             None,
             torch.cuda.Stream() if has_stream else None,
             None,
+            eplb_load_stream=None,
         )
         _initialize(layer)
         residual = torch.randn(rows, 4, config.hidden_size)
@@ -2391,6 +2404,7 @@ def test_single_pass_two_layer_chain_and_comb_orientation(monkeypatch):
             None,
             None,
             None,
+            eplb_load_stream=None,
         )
         for i in (0, 1)
     ]
@@ -2485,6 +2499,7 @@ def test_cross_layer_reduction_uses_consumer_norm(
             None,
             None,
             None,
+            eplb_load_stream=None,
         )
         for i in range(2)
     ]
@@ -2651,6 +2666,7 @@ def test_cross_layer_deferred_expert_rows_and_swizzled_fp8_handoff(
             None,
             None,
             None,
+            eplb_load_stream=None,
         )
         for i in range(2)
     ]
@@ -3158,6 +3174,7 @@ def test_cuda_layer_gathers_next_engram_rows_beside_its_ffn(monkeypatch, mode):
             None,
             torch.cuda.Stream(),
             None,
+            eplb_load_stream=None,
         )
         _initialize(layer)
     engram = DeepseekV41Engram(
@@ -5147,7 +5164,7 @@ def test_moe_intermediate_alignment(
         current_platform(), vendor="nvidia", arch_version=ArchVersion(major, 0)
     )
     monkeypatch.setattr(v41, "current_platform", lambda: platform)
-    moe = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None)
+    moe = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None, None)
     assert moe.experts.intermediate_size == expected
     assert moe.experts.w13_weight.shape[1] == 2 * expected
     assert moe.shared_experts.down_proj.input_size == intermediate
@@ -6282,7 +6299,7 @@ def test_mega_moe_takes_the_shared_expert_once(monkeypatch, caplog, case):
         current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 0)
     )
     monkeypatch.setattr(v41, "current_platform", lambda: platform)
-    moe = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None)
+    moe = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None, None)
     shared = moe.shared_experts
     assert shared.gate_up_proj.weight.dtype == torch.float8_e4m3fn
     if case == "limit_differs":
@@ -6373,7 +6390,7 @@ def _native_eplb_layer(monkeypatch, mapping, n):
     config.hidden_size, config.moe_intermediate_size = 512, 256
     config.n_routed_experts, config.n_shared_experts = n, None
     with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
-        layer = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None)
+        layer = v41.DeepseekV41MoE(config, mapping, _quant(), 0, "ffn", None, None)
     local = placement.local_slot_logical_experts(0, mapping.rank)
     rng = torch.Generator().manual_seed(n)
     weights = {
@@ -6405,6 +6422,7 @@ def _native_eplb_layer(monkeypatch, mapping, n):
             low_latency=None,
             x_quantized=None,
             routing_staged=False,
+            load_fork=layer.load_stream_fork,
         )
 
     return forward, placement, tuple(weights.values())
@@ -6502,6 +6520,7 @@ class _TinyCompressorAndLayerWarmupModel(BaseCausalLM):
             None,
             None,
             None,
+            eplb_load_stream=None,
         )
         _initialize(self)
         self.monokernel = None
@@ -6734,6 +6753,7 @@ def _router_moe(
     )
     moe.use_mega_moe = True
     moe.shared_expert_fused = True
+    moe.load_stream_fork = v4.StreamFork(None)
     moe.eplb_routing = None
     moe.static_dispatch = None
     moe._static_single_replica_counts = None
@@ -8008,7 +8028,9 @@ def test_v41_fused_router_matches_the_unfused_router(monkeypatch):
     for module in (v41, v4, expert_module):
         monkeypatch.setattr(module, "get_moe_backend", lambda: MoeBackend.TRITON)
     with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
-        moe = v41.DeepseekV41MoE(config, _mapping(0, 1, 1), _quant(), 0, "ffn", None)
+        moe = v41.DeepseekV41MoE(
+            config, _mapping(0, 1, 1), _quant(), 0, "ffn", None, None
+        )
     with torch.no_grad():
         moe.gate.weight.copy_(gate_weight)
         moe.gate.e_score_correction_bias.copy_(bias)
@@ -8484,6 +8506,7 @@ def test_packed_mhc_prepares_ced_boundary_layers():
                 None,
                 None,
                 None,
+                eplb_load_stream=None,
             )
             for layer_id in (0, 1, ced_start, ced_start + 1)
         }
@@ -8636,8 +8659,25 @@ def test_v41_hc_post_pre_packed_decode_modes_and_fallback(monkeypatch):
 class _StagingDenseFFN(_DenseFFN):
     """Dense FFN test double exposing CPU MegaMoE staging buffers."""
 
-    def __init__(self, config, mapping, quant_config, layer_index, prefix, aux_stream):
-        super().__init__(config, mapping, quant_config, layer_index, prefix, aux_stream)
+    def __init__(
+        self,
+        config,
+        mapping,
+        quant_config,
+        layer_index,
+        prefix,
+        aux_stream,
+        load_stream=None,
+    ):
+        super().__init__(
+            config,
+            mapping,
+            quant_config,
+            layer_index,
+            prefix,
+            aux_stream,
+            load_stream=load_stream,
+        )
         self.owns_ep_communication = True
         self.received_staging: list[MegaMoEStagingBuffers | None] = []
 
@@ -8726,6 +8766,7 @@ def test_v41_decoder_layer_decode_elides_y_bf16_only_on_fp8_only_attn(monkeypatc
             aux_stream=None,
             hc_stream=None,
             engram_storage=None,
+            eplb_load_stream=None,
         )
         _initialize(layer)
         # Simulate prepared DeepGEMM int32 projection scales and packed weights.
@@ -8859,6 +8900,7 @@ def test_v41_elided_y_bf16_real_attention_ignores_nan_pending_x(
             aux_stream=None,
             hc_stream=None,
             engram_storage=None,
+            eplb_load_stream=None,
         )
         _initialize(layer)
     layer.attn.wq_a_wkv.quant_method.projection_weight_scales = torch.zeros(
@@ -9184,6 +9226,7 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
             aux_stream=None,
             hc_stream=None,
             engram_storage=None,
+            eplb_load_stream=None,
         )
     active_layer = bf16_layer
     bf16_layer.prepare_decode_mhc_weights()
@@ -9210,6 +9253,7 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
                 aux_stream=None,
                 hc_stream=None,
                 engram_storage=None,
+                eplb_load_stream=None,
             )
         fp8_layer.attn.wq_a_wkv.quant_method.projection_weight_scales = torch.zeros(
             1, dtype=torch.int32
@@ -9301,3 +9345,141 @@ def test_v41_prepare_decode_mhc_weights_warms_reachable_variants(monkeypatch):
         (True, attn_buf, (("packed", True),)),
         (False, ffn_buf, (("mega_moe", True),)),
     ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_v41_eplb_staged_load_overlap_eager_and_cudagraph(monkeypatch):
+    """Verify staged EPLB load recording dispatches on load_stream_fork.
+
+    Checks that open-window eager forwards and CUDA graph captures launch
+    ``kernel_record_expert_load`` on ``load_stream_fork.aux_stream`` (rather
+    than inline on the main stream), that closed-window eager forwards skip
+    launching it, and that replaying the graph respects device-side
+    ``recording_enabled`` toggles.
+    """
+    from tokenspeed_kernel.ops.moe import EplbDispatch
+
+    from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask
+    from tokenspeed.runtime.utils.cuda_stream import graph_branches_overlap
+
+    device = torch.device("cuda")
+    rows, hidden, top_k, num_phys = 8, 256, 2, 6
+    load_stream = torch.cuda.Stream(device=device)
+
+    staged_ids_src = torch.tensor(
+        [[0, 1], [2, 3], [4, 5], [0, 2], [1, 3], [4, 0], [5, 1], [2, 4]],
+        dtype=torch.int64,
+        device=device,
+    )
+    staged_weights_src = torch.full(
+        (rows, top_k), 0.5, dtype=torch.float32, device=device
+    )
+
+    def _cuda_moe_topk(_logits, _k, *_args, **kwargs):
+        out = kwargs["out"]
+        mask = kwargs.get("token_mask")
+        if mask is None:
+            out[0].copy_(staged_weights_src)
+            out[1].copy_(staged_ids_src)
+        else:
+            filler = ~mask[:, None]
+            out[0].copy_(staged_weights_src.masked_fill(filler, 0.0))
+            out[1].copy_(staged_ids_src.masked_fill(filler, -1))
+        return out
+
+    recorded_streams: list[torch.cuda.Stream] = []
+    real_record_load = v4.kernel_record_expert_load
+
+    def _observe_record_load(*args, **kwargs):
+        recorded_streams.append(torch.cuda.current_stream(device=device))
+        return real_record_load(*args, **kwargs)
+
+    monkeypatch.setattr(v41, "moe_topk", _cuda_moe_topk)
+    monkeypatch.setattr(v4, "moe_topk", _cuda_moe_topk)
+    monkeypatch.setattr(v4, "kernel_record_expert_load", _observe_record_load)
+
+    moe = _router_moe(experts=4, hidden=hidden, top_k=top_k)
+    moe.load_stream_fork = v4.StreamFork(load_stream)
+    row_mask = ExpertLoadRowMask(_mapping(0, 1, 1), local_rows=True)
+    row_mask.reserve(rows, device=device)
+    row_mask.recording_enabled = torch.ones((), dtype=torch.bool, device=device)
+    row_mask.set_recording_enabled(True)
+    physical_load = torch.zeros(num_phys, dtype=torch.int64, device=device)
+    dispatch = EplbDispatch(
+        torch.arange(4, dtype=torch.int32, device=device).unsqueeze(1).repeat(1, 2),
+        torch.ones(4, dtype=torch.int32, device=device),
+        physical_load,
+        row_mask.recording_enabled,
+        source_rank=0,
+    )
+    moe.eplb_routing = dispatch, row_mask
+
+    staging = MegaMoEStagingBuffers(
+        x=torch.empty(rows, hidden, dtype=torch.float8_e4m3fn, device=device),
+        x_sf=torch.empty(rows, hidden // 128, dtype=torch.int32, device=device),
+        shared_x_sf=torch.empty(rows, hidden // 128, dtype=torch.int32, device=device),
+        shared_block_m=64,
+        topk_weights=torch.empty(rows, top_k, dtype=torch.float32, device=device),
+        topk_idx=torch.empty(rows, top_k, dtype=torch.int64, device=device),
+    )
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device)
+
+    # Open-window eager forward dispatches load recording on load_stream.
+    moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+    assert recorded_streams == [load_stream]
+    staging.topk_idx.fill_(-1)
+    torch.cuda.synchronize(device)
+    expected_all = torch.bincount(staged_ids_src.flatten(), minlength=num_phys)
+    assert torch.equal(physical_load, expected_all)
+
+    # Closed window skips recording completely in eager mode.
+    recorded_streams.clear()
+    physical_load.zero_()
+    row_mask.set_recording_enabled(False)
+    moe.forward_mega_moe(x, None, rows, rows, None, None, staging)
+    torch.cuda.synchronize(device)
+    assert recorded_streams == []
+    assert torch.equal(physical_load, torch.zeros_like(physical_load))
+
+    # CUDA graph capture with live_token_mask dispatches on load_stream when
+    # graph branches overlap and respects device-side recording_enabled toggles.
+    live_mask = torch.tensor(
+        [True, False, True, True, False, True, False, True],
+        dtype=torch.bool,
+        device=device,
+    )
+    # Warm up the recording kernel before graph capture.
+    row_mask.set_recording_enabled(True)
+    moe.forward_mega_moe(
+        x, None, rows, rows, None, None, staging, live_token_mask=live_mask
+    )
+    torch.cuda.synchronize(device)
+    recorded_streams.clear()
+    physical_load.zero_()
+    row_mask.set_recording_enabled(False)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        capture_stream = torch.cuda.current_stream(device=device)
+        moe.forward_mega_moe(
+            x, None, rows, rows, None, None, staging, live_token_mask=live_mask
+        )
+    expected_capture_stream = (
+        load_stream if graph_branches_overlap() else capture_stream
+    )
+    assert recorded_streams == [expected_capture_stream]
+
+    # Replay with recording disabled leaves physical_load zero.
+    graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.equal(physical_load, torch.zeros_like(physical_load))
+
+    # Replay with recording enabled records live rows and joins before reuse.
+    row_mask.set_recording_enabled(True)
+    graph.replay()
+    staging.topk_idx.fill_(-1)
+    torch.cuda.synchronize(device)
+    expected_live = torch.bincount(
+        staged_ids_src[live_mask].flatten(), minlength=num_phys
+    )
+    assert torch.equal(physical_load, expected_live)
