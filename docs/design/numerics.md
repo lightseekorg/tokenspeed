@@ -844,9 +844,9 @@ rl-bitwise`. The **invariance harness** generates with returned logprobs for
 the same prompts (a) alone at bs=1, (b) packed with random co-batches, (c)
 across repeated runs, and asserts `torch.equal` on token ids and logprobs —
 base model and speculative decoding each, greedy and at `temperature=1.0`
-with fixed seeds (the T>0 case is what `sampling_stream=per-request` exists
-for). A deployment that passes may advertise the contract; one that fails it
-has a bug, not a tolerance.
+with fixed seeds. The positive-temperature case exercises DeepInfer’s
+position-keyed per-request draws. A deployment must pass these exact
+comparisons to advertise the contract.
 
 For chain MTP, compare a fixed draft configuration with itself. The same
 verify round has the same draws when its first position, logits, candidates,

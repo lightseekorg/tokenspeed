@@ -1,16 +1,14 @@
 # Adaptive DFlash framework on Ascend
 
-The Ascend adaptive-verification framework remains available for external
-integrations. The `ascend_full` DFlash sampler was removed. The separate
-[DeepInfer DSpark path](adaptive-verify.md#deepseek-v4-1-dspark) supports Ascend
-layout allocation and packed verification. The built-in adaptive DFlash launch path requires explicit
-`--sampling-backend triton`; this page describes retained framework contracts,
-not a supported built-in Ascend launch recipe.
+DeepInfer, the default sampler on Ascend, supports dense proposals for
+adaptive DFlash. The server also accepts `--sampling-backend triton` for
+adaptive DFlash. Sampler admission alone does not enable packed execution.
 
-An external integration must supply a sampler, packed-capable target model and
-attention backend, graph ownership and startup validation. Current in-tree
-Ascend attention backends declare `supports_packed_verify = False`. Registering
-a sampler alone does not establish packed execution support.
+An Ascend integration must supply a packed-capable target model and attention
+backend, graph ownership and startup validation. Current in-tree Ascend
+attention backends declare `supports_packed_verify = False`. The separate
+[DeepInfer DSpark path](adaptive-verify.md#deepseek-v4-1-dspark) supports
+Ascend layout allocation and packed verification.
 
 For an eight-token candidate window, the framework can execute fewer physical
 target rows while the draft, accepted outputs and recurrent state retain their
@@ -145,8 +143,8 @@ model-specific logic to the host through the following extension points.
   `DFlashAdaptiveVerify` pair with a host `controller` and a device `provider`.
   A plugin that already observed outcomes in a captured graph can call
   `provider.publish_feedback(controller, buffers, actual_bs)` to enqueue the
-  copy without observing twice. An external sampler can delegate construction
-  to `DFlash._create_ascend_adaptive_verify()`.
+  copy without observing twice. On Ascend, `DeepInferSamplingBackend` delegates
+  construction to `DFlash._create_ascend_adaptive_verify()`.
   `DefaultDFlashVerifyProvider.create(drafter, *, protect_first_draft)` and
   `ascend_prefix_lengths(..., *, protect_first_draft)` require the first-draft
   protection policy (`q >= 2` when budget permits) to be passed explicitly.

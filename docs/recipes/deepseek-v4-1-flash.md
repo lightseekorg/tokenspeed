@@ -583,7 +583,9 @@ settings are specific to Ascend 950:
 
 The CI jobs serve the earlier `deepseek-ai/DeepSeek-V4.1-Flash-1017`
 checkpoint: the B200 and AMD GSM8K jobs, the GB300 Slurm 1P1D GSM8K job, and
-the manual 1P1D smoke test.
+the manual 1P1D smoke test. The nightly and manual AIME26 jobs on B200 and
+AMD also use this checkpoint. They exercise sampled DSpark with DeepInfer
+at temperature 1.0 and top-p 0.95 and require a score of at least 0.80.
 
 The
 [GB300 Slurm 1P1D EvalScope configuration](https://github.com/lightseekorg/tokenspeed/blob/main/test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml)
