@@ -8,15 +8,6 @@ on:
         required: false
         default: false
         type: boolean
-      tag_name:
-        description: "Git tag to create or update. Defaults to futuretensor-v<version>."
-        required: false
-        type: string
-      prerelease:
-        description: "Mark the wheelhouse release as a prerelease."
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -130,9 +121,8 @@ jobs:
           path: dist/tokenspeed-futuretensor/*.tar.gz
           if-no-files-found: error
 
-  release:
-    name: Create wheelhouse release
-    if: ${{ !inputs.dry_run }}
+  validate:
+    name: Validate distributions
     needs: [build-wheel, build-sdist]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -166,58 +156,10 @@ jobs:
           python .github/scripts/futuretensor-release.py check \
             --package-dir tokenspeed-futuretensor --dist-dir dist
 
-      - name: Resolve release metadata
-        id: metadata
-        env:
-          TAG_NAME: ${{ inputs.tag_name }}
-        run: |
-          VERSION=$(python .github/scripts/futuretensor-release.py version \
-            --package-dir tokenspeed-futuretensor)
-          if [ -z "$TAG_NAME" ]; then
-            TAG_NAME="futuretensor-v${VERSION}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Release version: ${VERSION}"
-          echo "Release tag: ${TAG_NAME}"
-
-      - name: Create or update GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.LIGHTSEEK_BOT_TOKEN }}
-          RELEASE_REPOSITORY: lightseekorg/whl
-          TAG_NAME: ${{ steps.metadata.outputs.tag_name }}
-          VERSION: ${{ steps.metadata.outputs.version }}
-          PRERELEASE: ${{ inputs.prerelease }}
-          SOURCE_SHA: ${{ github.sha }}
-        run: |
-          prerelease_args=()
-          if [ "$PRERELEASE" = "true" ]; then
-            prerelease_args+=(--prerelease)
-          fi
-          shopt -s nullglob
-          assets=(dist/futuretensor/* dist/tokenspeed-futuretensor/*)
-          shopt -u nullglob
-          if [ "${#assets[@]}" -eq 0 ]; then
-            echo "No FutureTensor distributions found." >&2
-            exit 1
-          fi
-          notes="futuretensor ${VERSION} and tokenspeed-futuretensor ${VERSION} built from lightseekorg/tokenspeed@${SOURCE_SHA}"
-          if gh release view "$TAG_NAME" --repo "$RELEASE_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "${assets[@]}" \
-              --repo "$RELEASE_REPOSITORY" --clobber
-            gh release edit "$TAG_NAME" --repo "$RELEASE_REPOSITORY" --notes "$notes"
-          else
-            gh release create "$TAG_NAME" "${assets[@]}" \
-              --repo "$RELEASE_REPOSITORY" \
-              --title "futuretensor ${VERSION}" \
-              --notes "$notes" \
-              "${prerelease_args[@]}"
-          fi
-
   publish-pypi:
     name: Publish to PyPI
     if: ${{ !inputs.dry_run }}
-    needs: [build-wheel, build-sdist]
+    needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: pypi
