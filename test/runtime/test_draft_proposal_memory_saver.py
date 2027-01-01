@@ -50,7 +50,6 @@ def _tensors(value):
 
 def _check_on_cuda():
     from tokenspeed_kernel.ops.sampling.draft import prepare_draft_anchor
-    from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import _get_workspace
     from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.execution.drafter.dflash2 import DFlash2
@@ -60,10 +59,9 @@ def _check_on_cuda():
     from tokenspeed.runtime.execution.input_buffer import InputBuffers
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer import (
-        FlashInferSamplingBackend,
+    from tokenspeed.runtime.sampling.backends.triton import (
+        TritonSamplingBackend,
     )
-    from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
     from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
@@ -90,7 +88,7 @@ def _check_on_cuda():
         device="cuda",
     )
     with saver.named_region("runtime_states"):
-        backend = FlashInferSamplingBackend(config)
+        backend = TritonSamplingBackend(config)
         states = RuntimeStates(pool, vocab, vocab, width, "cuda")
         states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
         buffers = InputBuffers(rows, rows * width, pool, "cuda")
@@ -160,7 +158,6 @@ def _check_on_cuda():
     expected_q = states.draft_probs[1].cpu()
     retained = [
         *_tensors(sampler._sample_workspace),
-        _get_workspace(logits.device),
         sampler._round_offsets,
         sampler._gumbel_out,
         walk._walk_positions,

@@ -440,7 +440,7 @@ def bind_greedy_backend(drafter: Eagle, config: ModelExecutorConfig) -> None:
     executor.sampling_backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=drafter.input_buffers.max_bs,
             max_draft_tokens_per_req=drafter.spec_num_tokens,

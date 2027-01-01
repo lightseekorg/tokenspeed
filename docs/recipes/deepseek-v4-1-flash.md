@@ -111,8 +111,7 @@ sessions with 50,000-token first turns, at 1 to 16 concurrent requests.
 
 The command samples greedily, so requests' `temperature`, `top_p`, and `top_k`
 are ignored. To sample with them, turn on **Sampling parameters**, which
-passes `--sampling-backend flashinfer` and is 2% to 8% slower at one or two
-requests.
+passes `--sampling-backend deepinfer`. Recheck performance with sampling on.
 
 ## Serve agentic traffic on MI355X
 
@@ -203,10 +202,13 @@ versions and block widths on both roles. The first block travels with its
 [proposal distributions](../configuration/speculative-decoding.md#dense-proposals-across-pd)
 so Decode can verify it on its first step.
 
-Fixed-width sampling supports attention TP greater than one with
-`--sampling-backend` set to `flashinfer`, `flashinfer_full`, or `sonic`.
+For sampled DSpark, pass `--sampling-backend deepinfer` on every platform; it
+samples both the Markov draft and the target. Fixed-width sampling also
+accepts `flashinfer` and `sonic` on NVIDIA and supports attention TP greater
+than one.
 [Block verification](../configuration/speculative-decoding.md#block-verification-experimental)
-requires `flashinfer`.
+requires `flashinfer`. Adaptive sampled DSpark requires attention TP1 and
+`deepinfer` or `sonic`. This drafter does not support Triton sampling.
 
 ## Adaptive DSpark verification
 
@@ -246,7 +248,7 @@ Before enabling adaptive verification, configure the deployment as follows:
   sampling and head TP, and set LM-head TP equal to attention TP.
 - Use real chain acceptance with TP synchronization. Synthetic acceptance,
   speculative draft trees, and `--full-vocab-top-k` are unsupported.
-- For sampled verification, use NVIDIA SM90 or newer and attention TP1. Keep
+- For sampled verification, use attention TP1. On NVIDIA use SM90 or newer. Keep
   `--speculative-rejection-sample-method standard`, which is the default.
 
 ### Enable adaptive verification
@@ -269,14 +271,13 @@ Before enabling adaptive verification, configure the deployment as follows:
    For sampled verification, add:
 
    ```bash
-   --speculative-algorithm DSPARK --sampling-backend flashinfer \
-   --enable-dsv41-adaptive-dspark \
-   --sampling-stream per-request --disable-prefill-graph \
+   --speculative-algorithm DSPARK --sampling-backend deepinfer \
+   --enable-dsv41-adaptive-dspark --disable-prefill-graph \
    --dsv41-dspark-min-batch-size 4
    ```
 
    In a prefill/decode (PD) deployment, add the sampled options to the decode
-   worker only. The prefill worker retains its existing configuration.
+   worker only. Select the same sampling backend on the prefill worker.
 
 2. Start the server and wait for CUDA graph capture and startup profiling to
    finish. No calibration dataset is required. Extra graph captures and
@@ -308,31 +309,23 @@ the costs.
 
 #### Sampled verification behavior
 
-With adaptive FlashInfer, the draft applies the request's temperature, top-k,
-and top-p filters and records its proposal distributions in `RuntimeStates`.
-After a PD handoff, Decode uses these distributions to verify the transferred
-block on its first step. If the request needs more tokens and the distributions
-are missing, Decode aborts the request. Retraction carries the recorded
-distributions with the existing slot state.
+DeepInfer verifies dense proposals with the same integer draws used for
+fixed-width decoding. It preserves the position of each token when the
+target rows are packed. Each shortened prefix ends in a target-only bonus
+draw. Replaying a request with the same verified prefix preserves its
+random keys across changes to other requests.
 
-Both full-width and packed execution use the same verifier. It accepts a
-proposal with probability `min(1, p(token)/q(token))`, samples a rejection from
-`max(p - q, 0)`, and samples the final bonus from `p`. A zero residual mass
-fails closed to the lowest-index target argmax. Probability preparation uses the existing
-FlashInfer temperature and sequential top-k/top-p renormalization. The CuTe
-kernels consume packed probability rows without expanding them to the original
-fixed-width target tensor.
-
-Random draws use request seeds, positions, and separate Philox namespaces for
-draft, acceptance, rejection, and bonus. They don't consume the legacy
-per-round coin buffers. The stream is stable under batch reordering, but isn't
-bitwise identical to DeepInfer's TileLang RNG or the native FlashInfer stream.
-For the counter definition and floating-point sampling contract, see the
-[packed probability sampling documentation](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/sampling/README.md).
+Adaptive Sonic uses its ordinary chain rejection sampler over the packed
+target rows and recorded proposal distributions. It accepts a proposal with
+probability `min(1, p(token)/q(token))`, samples from `max(p - q, 0)` after a
+rejection, and draws the final bonus from `p`. Unfiltered requests use full
+vocabulary probabilities; filtered requests keep Sonic's top-128 candidate
+contract. After PD handoff or retraction, Decode consumes the restored proposal
+law at the request slot.
 
 #### Grammar masks and output logprobs
 
-All three adaptive verifiers (greedy, Sonic chain, and sampled FlashInfer)
+All three adaptive verifiers (DeepInfer, greedy and Sonic)
 support `--grammar-backend xgrammar` and `--enable-output-logprobs`, including
 attention DP with DP-local CUDA graphs. The grammar mask is applied before
 target argmax or probability filtering; ordinary prefill sampling applies the
@@ -366,13 +359,10 @@ MegaMoE retains expert communication across ranks, including ranks with no
 local requests. An idle rank uses the smallest configured capture bucket,
 including custom capture-size lists that omit batch size 1.
 
-Fixed-width greedy and Sonic verification can use this flag independently.
-Fixed-width FlashInfer supports DP-local graphs with
+Fixed-width DeepInfer, greedy and Sonic verification can use this flag
+independently. Fixed-width FlashInfer supports DP-local graphs with
 `--speculative-rejection-sample-method block` or benchmark-only
-`--synthetic-acceptance-length`. For the block verification rule and its
-costs, see [Block verification](../configuration/speculative-decoding.md#block-verification-experimental).
-Adaptive FlashInfer uses the existing requirements above, including
-recorded proposals and the per-request sampling stream. With adaptive DSpark
+`--synthetic-acceptance-length`. Adaptive sampling uses the requirements above. With adaptive DSpark
 enabled at attention TP1, DP-local graphs evaluate the budget policy directly
 on GPU in `finish_round` (`dsv41.select_verify_budget`) using a 3-`int32`
 pinned ring transfer and replay the captured `verify_layout` graph against live
@@ -438,7 +428,7 @@ deleted during loading.
 
 ### Verification layout
 
-A captured Triton kernel assigns per-request prefix lengths and builds packed
+A captured device operation assigns per-request prefix lengths and builds packed
 row indexes and CSR boundaries. Ties preserve request/token order. Under
 attention DP, it reads current GPU confidence by request slot and uses
 historical scores when a current row is non-finite. A device-resident live
@@ -563,7 +553,7 @@ each vocabulary shard keeps that precision through masking. The following
 settings are specific to Ascend 950:
 
 - **DSpark**: For three proposals per request, use
-  `--speculative-algorithm DSPARK --speculative-num-steps 3
+  `--sampling-backend greedy --speculative-algorithm DSPARK --speculative-num-steps 3
   --speculative-num-draft-tokens 4`. Without the widths, the trained
   checkpoint block is the default.
 - **Decode attention**: With the
@@ -593,7 +583,9 @@ settings are specific to Ascend 950:
 
 The CI jobs serve the earlier `deepseek-ai/DeepSeek-V4.1-Flash-1017`
 checkpoint: the B200 and AMD GSM8K jobs, the GB300 Slurm 1P1D GSM8K job, and
-the manual 1P1D smoke test.
+the manual 1P1D smoke test. The nightly and manual AIME26 jobs on B200 and
+AMD also use this checkpoint. They exercise sampled DSpark with DeepInfer
+at temperature 1.0 and top-p 0.95 and require a score of at least 0.80.
 
 The
 [GB300 Slurm 1P1D EvalScope configuration](https://github.com/lightseekorg/tokenspeed/blob/main/test/ci/eval/deepseek-v4.1-flash-pd-1p1d-dspark-evalscope-gsm8k-gb300-slurm.yaml)

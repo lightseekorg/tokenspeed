@@ -1,0 +1,8 @@
+DeepInfer sampling
+https://github.com/deepseek-ai/DeepInfer/tree/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/model_executor/layers/tilelang_ops
+Apache License 2.0 (see LICENSE).
+
+The CuTe DSL and Triton implementations translate the filtering, Philox,
+fixed-point sampling and interval-pairing algorithms from fused_sample.py
+and random_sampling.py for native toolchains. TokenSpeed supplies per-row
+seeds, logical positions and whole-vocabulary draft rows.
