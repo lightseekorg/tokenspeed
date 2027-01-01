@@ -463,7 +463,7 @@ def compact_segment_slots(
     attends the segment's share of the selection against its gather.
 
     Args:
-        slots: Int32 gathered slots [rows, width]; negative entries are
+        slots: Int32 CUDA gathered slots [rows, width]; negative entries are
             invalid.
         lengths: Int32 or int64 live entries per row [rows], clamped to
             [0, width].
@@ -492,45 +492,28 @@ def compact_segment_slots(
         raise ValueError(
             "segment slot lengths must be int32 or int64 [rows] on the slots' device"
         )
+    if not slots.is_cuda:
+        raise ValueError("segment compaction runs on CUDA tensors")
     rows, width = slots.shape
     out = torch.empty((rows, width), dtype=torch.int32, device=slots.device)
     counts = torch.empty((rows,), dtype=torch.int32, device=slots.device)
     if slots.numel() == 0:
         return out, counts.zero_()
-    if slots.is_cuda:
-        source = slots if slots.stride(1) == 1 else slots.contiguous()
-        _compact_segment_slots[(rows,)](
-            source,
-            lengths.contiguous(),
-            out,
-            counts,
-            source.stride(0),
-            out.stride(0),
-            width,
-            send_pages,
-            first_page,
-            segment_pages,
-            PAGE=page_size,
-            BLOCK=256,
-        )
-        return out, counts
-    wide = slots.to(torch.int64)
-    page = wide.clamp_min(0) // page_size
-    offset = page % send_pages - first_page
-    cols = torch.arange(width, device=slots.device)
-    member = (
-        (wide >= 0)
-        & (offset >= 0)
-        & (offset < segment_pages)
-        & (cols < lengths.to(torch.int64).clamp(0, width).unsqueeze(1))
+    source = slots if slots.stride(1) == 1 else slots.contiguous()
+    _compact_segment_slots[(rows,)](
+        source,
+        lengths.contiguous(),
+        out,
+        counts,
+        source.stride(0),
+        out.stride(0),
+        width,
+        send_pages,
+        first_page,
+        segment_pages,
+        PAGE=page_size,
+        BLOCK=256,
     )
-    local = ((page // send_pages) * segment_pages + offset) * page_size
-    local += wide.clamp_min(0) % page_size
-    # Stable partition onto unique destinations: each output is written once.
-    prefix = member.cumsum(1)
-    counts.copy_(prefix[:, -1])
-    destinations = torch.where(member, prefix - 1, prefix[:, -1:] + cols - prefix)
-    out.scatter_(1, destinations, torch.where(member, local, -1).to(torch.int32))
     return out, counts
 
 

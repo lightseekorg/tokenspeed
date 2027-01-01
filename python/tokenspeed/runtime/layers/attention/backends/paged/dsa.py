@@ -1858,7 +1858,8 @@ class DSABackend(PagedAttentionBackend):
         never splits one. The latent rows of a request past the workspace's
         ``min(max_model_len, DSA_KVP_HISTORY_TOKENS)`` tokens gather and
         attend in segments (:meth:`_attend_history_segments`)."""
-        if self._history_workspace is None:
+        workspace = self._history_workspace
+        if workspace is None:
             raise RuntimeError(
                 "the DSA history gather needs its workspace; "
                 "preallocate_history_gather_workspace did not run"
@@ -1866,9 +1867,7 @@ class DSABackend(PagedAttentionBackend):
         # A larger gather keeps the sharded arm rather than land in a transient buffer.
         landing = self._history_index_k_landing()
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
-        capacity = (
-            landing.numel() * landing.element_size() // (self.kernel_page_size * row_bytes)
-        )
+        capacity = landing.nbytes // (self.kernel_page_size * row_bytes)
         return all(
             histories.degree * int(owned.max()) <= capacity
             for owned in histories.counts
@@ -2086,10 +2085,9 @@ class DSABackend(PagedAttentionBackend):
         )
 
     def _history_index_k_landing(self) -> torch.Tensor:
-        """Where a group's index-K pages land: under a KVP prefill over
-        gathered histories the whole buffer the latent rows share, whose bytes
-        hold more index-K rows than the workspace's row capacity when the
-        index-K row is the narrower, else the index-K buffer."""
+        """The buffer a group's index-K pages land in: under a KVP prefill
+        over gathered histories, the latent view of the buffer the two share
+        when it is the wider, else the index-K view."""
         workspace = self._history_workspace
         if self._history_prefill and workspace.kv.nbytes > workspace.index_k.nbytes:
             return workspace.kv
@@ -2099,8 +2097,8 @@ class DSABackend(PagedAttentionBackend):
         """Pages each rank sends per latent gather of the row-sharded arm: a
         history whose owned pages exceed it gathers and attends in segments of
         that many pages a rank, which the workspace holds one at a time."""
-        degree = max(1, len(self.kvp_group))
-        return self._history_workspace.rows // self.kernel_page_size // degree
+        pages = self._history_workspace.rows // self.kernel_page_size
+        return pages // len(self.kvp_group)
 
     # ------------------------------------------------------------------
     # Query context parallelism: the gathered-history extend arm
@@ -2860,7 +2858,7 @@ class DSABackend(PagedAttentionBackend):
             query = exchange_query_rows_padded(
                 q_view[group.query], group_ranks, self.kvp_rank, counts, core_heads
             )
-            lens = None if kv_seq_lens is None else kv_seq_lens[rows]
+            kv_lens = None if kv_seq_lens is None else kv_seq_lens[rows]
             attended = None
             if segmented:
                 attended = self._attend_history_segments(
@@ -2870,7 +2868,7 @@ class DSABackend(PagedAttentionBackend):
                     group,
                     topk_slots[mine],
                     topk_lens[mine],
-                    lens,
+                    kv_lens,
                     max_seq_len,
                 )
             elif query.shape[0]:
@@ -2880,7 +2878,7 @@ class DSABackend(PagedAttentionBackend):
                     kv,
                     topk_slots[mine],
                     topk_lens[mine],
-                    lens,
+                    kv_lens,
                     max_seq_len,
                 )
             if attended is None:
