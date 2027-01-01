@@ -457,6 +457,50 @@ def gdn_chunk_prefill_supports_state_pages(
     return dense.name == indexed.name
 
 
+def warmup_gdn_prefill_checkpoints(
+    dtype: torch.dtype,
+    *,
+    device: str | torch.device,
+    max_tokens: int,
+    head_dim: int,
+    value_head_dim: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    qk_l2norm: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
+) -> None:
+    """Warm the selected scan's dense FP32 checkpoint variants on scratch.
+
+    Pass the target device, Q/K/V dtype and per-rank scan geometry from
+    ``gdn_chunk_prefill_capturable``. ``max_tokens`` bounds an eager extend,
+    which can exceed the largest captured graph. No cache state is used.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    kernel = select_kernel(
+        "attention",
+        "gdn_chunk_prefill",
+        attention_format_signature(q=probe, k=probe, v=probe),
+        traits=_chunk_prefill_traits(
+            head_dim,
+            value_head_dim,
+            num_q_heads,
+            num_v_heads,
+            False,
+            qk_l2norm,
+            True,
+            num_householder,
+            decay_lower_bound,
+        ),
+    )
+    if kernel.name == "flashinfer_gdn_chunk_prefill":
+        from tokenspeed_kernel.ops.attention.gdn import flashinfer
+
+        flashinfer.warmup_prefill_checkpoints(
+            device, num_q_heads, num_v_heads, max_tokens=max_tokens
+        )
+
+
 def gdn_chunk_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2624,4 +2668,5 @@ __all__ = [
     "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",
     "validate_replay_commit_setup",
+    "warmup_gdn_prefill_checkpoints",
 ]
