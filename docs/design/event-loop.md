@@ -558,11 +558,10 @@ Consequences:
   where it consumes them.
   Online expert rebalancing (`--enable-eplb`) adds `set_expert_recording` to gate short
   windows, `snapshot_expert_load` to read and reset physical and logical counts, and
-  `apply_expert_placement` (one chunk of layers: P2P over the EP device
-  group into a startup-reserved staging buffer, slot copies, then each
-  layer's routing tables switched in place after its slots landed, and a
-  final execution-stream synchronization so a P2P failure surfaces in the
-  op). These operations are rank-local on the handle. The rebalance may reduce the
+  `apply_expert_placement` to stage one chunk of layers over the EP group,
+  copy slots and switch each layer's routing tables in place. A final
+  execution-stream synchronization surfaces transfer failures in the op.
+  The rebalance may reduce the
   snapshot over the EP group because its steps ride the same-round gate
   described in *Subsystems in detail*, unlike the profile's dump.
   Changing this surface requires updating this contract.
@@ -1640,6 +1639,16 @@ round's forward. With `--eplb-balance-draft`, an eligible draft contributes
 separate rows and receives its own apply chunks. Manual triggers require resident
 weights on all ranks, and a forward reload preserves each model's sample across
 warmup and rollback.
+
+After loading the models and before sizing the KV cache, the runner factory
+builds each participating model's updater with its own placement.
+When the EP group agrees on direct fabric writes at startup, all ranks
+join two stream-ordered fences per participating layer, including ranks
+with no moves. The first protects live sources through the last peer write.
+The second protects staging through the last local read. This lets serial
+target and draft chunks share the mapping. The communication lifecycle
+releases and restores the mapping with NCCL. Each transfer resolves the
+current addresses again. Without a common mapping the group uses batched P2P.
 
 **Cache-op acknowledgments** (`cache_ops`). The scheduler is mirrored on
 every rank of the replica, so an acknowledgment may only advance once every

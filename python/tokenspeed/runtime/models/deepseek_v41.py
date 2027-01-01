@@ -1800,6 +1800,8 @@ class DeepseekV41Attention(nn.Module):
         self.layer_id = layer_id
         self.ced_decoder_start = ced_decoder_start
         self.mapping = mapping
+        # The window-only DSpark stack inherits QCP but runs replicated decode rows.
+        self.shards_queries = mapping.attn.has_qcp and bool(config.kv_source_layer_ids)
         self.head_dim = config.head_dim
         self.n_local_heads = config.num_attention_heads // mapping.attn.head_tp_size
         # FlashMLA decode takes 64 or 128 query heads.
@@ -1905,6 +1907,16 @@ class DeepseekV41Attention(nn.Module):
         # own method.
         self.wo_b_fp8: bool | None = None
         self.register_buffer("wo_b_scales", None, persistent=False)
+        # Only the checkpoint loaders write unpermuted codes. Sharded state
+        # and load_state_dict already supply the runtime layout.
+        self._q_needs_permutation = False
+        self._wo_a_needs_permutation = False
+        if self.wo_a_fp8 and isinstance(
+            self.wq_b.quant_method, _ReferenceFp8LinearMethod
+        ):
+            self.wq_b.weight._weight_loader = partial(
+                self._load_query_codes, self.wq_b.weight.weight_loader
+            )
         self.register_buffer("fused_q_weight", None, persistent=False)
         self.register_buffer("fused_q_scales", None, persistent=False)
         # DeepGEMM's scales for fused_q_weight; None when no kernel serves it.
@@ -2176,9 +2188,10 @@ class DeepseekV41Attention(nn.Module):
 
     def warmup_output_projections(self, max_tokens: int) -> None:
         """Compile the FP8 wo_a/wo_b kernels for every count up to max_tokens."""
+        scales = self.fused_wo_a_scales
         warmup_fp8_projections(
             self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1),
-            self.wo_a_scales,
+            self.wo_a_scales if scales is None else scales,
             self.wo_b.weight if self.wo_b_fp8 else None,
             self.wo_b_scales if self.wo_b_fp8 else None,
             max_tokens,
@@ -2265,21 +2278,23 @@ class DeepseekV41Attention(nn.Module):
         weights = fused[:, wkv_dim : wkv_dim + heads]
         return self.compressor.norm_ratio1(projected), weights
 
+    def _load_query_codes(self, loader, *args, **kwargs):
+        result = loader(*args, **kwargs)
+        self._q_needs_permutation = True
+        return result
+
+    def load_wo_a_fp8(self, weight: torch.Tensor, scale: torch.Tensor) -> None:
+        """Load this rank's FP8 codes and expanded per-32 checkpoint scales."""
+        self.wo_a.weight.copy_(weight)
+        self.wo_a_scale_inv.copy_(scale)
+        self._wo_a_needs_permutation = True
+
     @torch.no_grad()
     def prepare_fused_decode(self) -> None:
-        """Prepare, or refresh in place, the fused attention weight copies.
+        """Permute checkpoint projections once and refresh the derived scales.
 
-        Decode, prefill and mixed attention read these when supported; canonical
-        weights remain available for distributed attention and the indexer.
-
-        Refresh existing buffers in place after weight updates: captured graphs
-        retain them. On ratio-1 layers this also refreshes the fused copy of
-        compressor.wkv and indexer.weights_proj. When an FP8 indexer is present
-        and DeepGEMM int32 projection scales are available outside bitwise
-        envelopes, this packs main Q and indexer wq_b into
-        ``fused_joint_q_weight`` and shares its leading rows as
-        ``fused_q_weight``; Q's latent norm and the indexer's canonical weights
-        stay unchanged.
+        The grouped output and main Q parameters back every fused forward.
+        Joint Q also includes the indexer's rows after the main projection.
         """
         self.prepare_wkv_weights_proj()
         if (
@@ -2290,6 +2305,7 @@ class DeepseekV41Attention(nn.Module):
             or self.wq_b.weight.shape[1] % 128
             or self.mapping.attn.head_tp_size != 1
             or self.mapping.attn.kvp_size != 1
+            or self.shards_queries
             or self.n_local_heads not in (64, 128)
             or self.n_local_heads != 8 * self.n_local_groups
             or (self.head_dim, self.rotary_emb.dim) != (512, 64)
@@ -2309,16 +2325,21 @@ class DeepseekV41Attention(nn.Module):
         query_scales = prepare_mxfp8_weight_scales(query, canonical_scales)
         if query_scales is None:
             return
-        projection_scales = prepare_fp8_projection(query, canonical_scales)
-        if self.fused_q_projection_scales is None:
-            self.fused_q_projection_scales = projection_scales
-        elif (
-            projection_scales is None
-            or projection_scales.shape != self.fused_q_projection_scales.shape
-        ):
-            raise ValueError("V4.1 fused Q projection scales changed layout")
-        else:
-            self.fused_q_projection_scales.copy_(projection_scales)
+        # Scales are always derived from checkpoint order, including for
+        # runtime shards whose projection codes are already interleaved.
+        if self._q_needs_permutation:
+            self.wq_b.weight.copy_(query)
+            self._q_needs_permutation = False
+        self.fused_wo_a_weight = self.wo_a.weight.detach().view_as(output)
+        if self._wo_a_needs_permutation:
+            self.fused_wo_a_weight.copy_(output)
+            self._wo_a_needs_permutation = False
+        self.fused_wo_a_scales = _refresh(self.fused_wo_a_scales, output_scales)
+        self.fused_q_scales = _refresh(self.fused_q_scales, query_scales)
+        self.fused_q_projection_scales = _refresh(
+            self.fused_q_projection_scales,
+            prepare_fp8_projection(query, canonical_scales),
+        )
         if self.fused_q_projection_scales is not None:
             self._fused_q_fp8_plan = plan_fp8_projection(
                 mode="fp8_projection",
@@ -2327,7 +2348,6 @@ class DeepseekV41Attention(nn.Module):
                 device=query.device,
                 scale_dtype=self.fused_q_projection_scales.dtype,
             )
-        joint_w = joint_scales = None
         if (
             self.indexer is not None
             and isinstance(self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod)
@@ -2340,79 +2360,33 @@ class DeepseekV41Attention(nn.Module):
             and self.indexer.wq_b.bias is None
             and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
         ):
-            idx_w = self.indexer.wq_b.weight
-            candidate_w = torch.cat((query, idx_w), dim=0)
-            candidate_canonical = torch.cat(
-                (canonical_scales, self.indexer.wq_b.weight_scale_inv), dim=0
-            )
-            candidate_scales = prepare_fp8_projection(candidate_w, candidate_canonical)
-            if candidate_scales is not None and candidate_scales.dtype == torch.int32:
-                joint_w, joint_scales = candidate_w, candidate_scales
-        if self.fused_joint_q_weight is not None:
-            if (
-                joint_w is None
-                or joint_scales is None
-                or self.fused_joint_q_weight.shape != joint_w.shape
-                or self.fused_joint_q_weight.dtype != joint_w.dtype
-                or self.fused_joint_q_scales.shape != joint_scales.shape
-                or self.fused_joint_q_scales.dtype != joint_scales.dtype
-            ):
-                raise ValueError("V4.1 fused joint Q weights changed layout")
-            self.fused_joint_q_weight.copy_(joint_w)
-            self.fused_joint_q_scales.copy_(joint_scales)
-            self._fused_joint_q_fp8_plan = plan_fp8_projection(
-                mode="fp8_projection",
-                output_dim=joint_w.shape[0],
-                input_dim=joint_w.shape[1],
-                device=joint_w.device,
-                scale_dtype=joint_scales.dtype,
-            )
-        elif joint_w is not None and joint_scales is not None:
-            if self.fused_q_weight is not None:
-                # A graph may already hold fused_q_weight at its old address.
-                raise ValueError("V4.1 fused joint Q weights changed layout")
-            self.fused_joint_q_weight = joint_w
-            self.fused_joint_q_scales = joint_scales
-            # Share the main Q rows without duplicating ~100 MB per layer.
-            self.fused_q_weight = self.fused_joint_q_weight[: query.shape[0]]
-            self._fused_joint_q_fp8_plan = plan_fp8_projection(
-                mode="fp8_projection",
-                output_dim=joint_w.shape[0],
-                input_dim=joint_w.shape[1],
-                device=joint_w.device,
-                scale_dtype=joint_scales.dtype,
-            )
-        if self.fused_q_weight is None:
-            self.fused_q_weight, self.fused_q_scales = query, query_scales
-            self.fused_wo_a_weight, self.fused_wo_a_scales = output, output_scales
-        elif self.fused_q_scales is None:
-            # First prepare bound fused_q_weight as a view of fused_joint_q.
-            self.fused_q_scales = query_scales
-            self.fused_wo_a_weight, self.fused_wo_a_scales = output, output_scales
-        else:
-            pairs = [
-                (self.fused_q_scales, query_scales),
-                (self.fused_wo_a_weight, output),
-                (self.fused_wo_a_scales, output_scales),
-            ]
-            if self.fused_joint_q_weight is None:
-                pairs.insert(0, (self.fused_q_weight, query))
-            for destination, source in pairs:
-                if (
-                    destination.shape != source.shape
-                    or destination.dtype != source.dtype
-                ):
-                    raise ValueError("V4.1 fused decode weights changed layout")
-                destination.copy_(source)
+            idx = self.indexer.wq_b
+            joined = self.fused_joint_q_weight
+            if joined is None:
+                joined = torch.cat((self.wq_b.weight, idx.weight))
+            scales = torch.cat((canonical_scales, idx.weight_scale_inv))
+            joint_scales = prepare_fp8_projection(joined, scales)
+            if joint_scales is not None and joint_scales.dtype == torch.int32:
+                self.fused_joint_q_weight = _join_projection_rows(
+                    self.wq_b.weight, idx.weight, joined
+                )
+                self.fused_joint_q_scales = _refresh(
+                    self.fused_joint_q_scales, joint_scales
+                )
+                self._fused_joint_q_fp8_plan = plan_fp8_projection(
+                    mode="fp8_projection",
+                    output_dim=joined.shape[0],
+                    input_dim=joined.shape[1],
+                    device=joined.device,
+                    scale_dtype=joint_scales.dtype,
+                )
+        self.fused_q_weight = self.wq_b.weight.detach()
         if (
             self._fused_output_plan is None
             and not self.canonical_decode
             and self.wo_b_fp8
             and self.wo_b_scales is not None
             and self.wo_b_scales.dtype == torch.int32
-            and self.fused_wo_a_weight is not None
-            and self.fused_wo_a_scales is not None
-            and self.mapping.attn.head_tp_size == 1
             and global_server_args_dict["numerics"] not in BITWISE_ENVELOPES
         ):
             try:
@@ -2571,21 +2545,6 @@ class DeepseekV41Attention(nn.Module):
             self.indexer.wq_b.quant_method, _ReferenceFp8LinearMethod
         )
 
-    def _uses_fused_attention(self, ctx: ForwardContext) -> bool:
-        mode = ctx.forward_mode
-        return (
-            self.fused_q_weight is not None
-            and ctx.query_shard is None
-            and mode is not None
-            and (
-                (mode.is_decode() and ctx.attn_backend.supports_fused_attention)
-                or (
-                    mode.is_extend_or_mixed()
-                    and ctx.attn_backend.supports_fused_prefill
-                )
-            )
-        )
-
     def reads_bf16_hidden_states(
         self,
         rows: V41RowPlan,
@@ -2669,7 +2628,7 @@ class DeepseekV41Attention(nn.Module):
         if (
             is_breakable_capture_active()
             and self.layer_id != self.ced_decoder_start
-            and self._uses_fused_attention(ctx)
+            and self.fused_q_weight is not None
             and ctx.forward_mode.is_extend_or_mixed()
         ):
             handoff_codes, handoff_scales = allocate_fp8_output(
@@ -2872,7 +2831,6 @@ class DeepseekV41Attention(nn.Module):
             is_breakable_capture_active()
             and ctx.forward_mode.is_extend_or_mixed()
             and ctx.query_shard is None
-            and not self._uses_fused_attention(ctx)
             and self.layer_id != self.ced_decoder_start
             and hidden.is_cuda
             and hidden.dtype == torch.bfloat16
@@ -3173,11 +3131,8 @@ class DeepseekV41Attention(nn.Module):
             if rows.query_shard is not None
             else None
         )
-        # Prefill and decode slices share the prepared Q/O layouts and one
-        # output projection. A query shard keeps the canonical path: fused Q
-        # RoPE would use the backend's query positions instead of this layer's
-        # source positions.
-        fused_decode = self._uses_fused_attention(ctx)
+        # The projection layout is fixed at load time across all forward modes.
+        fused_decode = self.fused_q_weight is not None
         if source_gather is not None and (
             source_gather.plan.size != len(source_gather.group)
             or self.mapping.attn.head_tp_size != 1
@@ -3311,18 +3266,70 @@ class DeepseekV41Attention(nn.Module):
         consumer = torch.cuda.current_stream() if overlap else None
         early_index_weights: torch.Tensor | None = None
         deferred_candidates: DeferredCandidateExtraction | None = None
+        early_kv = overlap and mode.is_decode() and fused_decode and self.is_kv_source
+        start_early = early_weights_overlap or early_kv
+
+        def write_global() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            compressor_projection = joint_index_weights = None
+            if (
+                self.joint_compressor_weight is not None
+                and needs_scores
+                and partition is None
+                and rows.keep_rows is None
+                and rows.query_shard is None
+                and rows.source_shard is None
+                and source_gather is None
+                and hidden_states.shape[0] > 0
+            ):
+                compressor_projection, joint_index_weights = (
+                    self._project_joint_compressor(hidden_states)
+                )
+            fuse_wkv = (
+                self.fused_wkv_weights_proj is not None
+                and compressor_projection is None
+                and needs_scores
+                and partition is None
+                and rows.keep_rows is None
+                and rows.source_shard is None
+                and hidden_states.shape[0] > 0
+            )
+            precomputed_latent, precomputed_weights = (
+                self._project_ratio1_wkv_and_weights(hidden_states)
+                if fuse_wkv
+                else (None, early_index_weights)
+            )
+            self._write_global_kv(
+                hidden_states,
+                source_positions,
+                source_requests,
+                backend,
+                mode,
+                key_rows=source_gather,
+                precomputed_latent=precomputed_latent,
+                projected=compressor_projection,
+            )
+            return joint_index_weights, precomputed_weights
+
+        if hidden_states.is_cuda:
+            self.rotary_emb._prepare_cache(hidden_states.device)
+        if overlap:
+            for tensor in (hidden_states, positions, requests):
+                if tensor is not None:
+                    tensor.record_stream(self.stream_fork.aux_stream)
         with (
             self.stream_fork.scope(enable=overlap, overlap=True)
-            if early_weights_overlap
+            if start_early
             else contextlib.nullcontext()
         ) as early_fork:
-            if early_weights_overlap:
+            if start_early:
                 assert early_fork is not None
-                hidden_states.record_stream(self.stream_fork.aux_stream)
                 with early_fork.branch():
-                    early_index_weights, _ = self.indexer.weights_proj(
-                        hidden_states, block_scale=None, output_dtype=None
-                    )
+                    if early_weights_overlap:
+                        early_index_weights, _ = self.indexer.weights_proj(
+                            hidden_states, block_scale=None, output_dtype=None
+                        )
+                    if early_kv:
+                        joint_index_weights, precomputed_weights = write_global()
             qkv = self._project_qkv(hidden_states, hidden_fp8)
             qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
             need_normalized = (
@@ -3423,67 +3430,25 @@ class DeepseekV41Attention(nn.Module):
                 # Both reference methods read the layout _q_scale_layout agreed
                 # on with this projection, so they share one quantization of Q.
                 index_q_input, index_q_scale = q_input, q_scale
-            if hidden_states.is_cuda:
-                # Lazy shared constants are produced before the fork event, so
-                # both branches observe them even on the first eager decode.
-                self.rotary_emb._prepare_cache(hidden_states.device)
             if overlap:
-                for tensor in (hidden_states, qr, positions, requests):
-                    if tensor is not None:
-                        tensor.record_stream(self.stream_fork.aux_stream)
+                if qr is not None:
+                    qr.record_stream(self.stream_fork.aux_stream)
                 if index_q_scale is not None:
                     for tensor in (index_q_input, index_q_scale):
                         tensor.record_stream(self.stream_fork.aux_stream)
             joint_main_q = None
+            wait_for_joint_q = False
             with (
                 contextlib.nullcontext(early_fork)
-                if early_weights_overlap
+                if start_early
                 else self.stream_fork.scope(enable=overlap, overlap=True)
             ) as fork:
                 # Submit the longer compressor/index branch first. Serial
                 # eager and captured decode execute identical ops and joins.
-                index_branch = (
-                    fork.branch_after_main if early_weights_overlap else fork.branch
-                )
+                index_branch = fork.branch_after_main if start_early else fork.branch
                 with index_branch():
-                    compressor_projection = joint_index_weights = None
-                    if (
-                        self.joint_compressor_weight is not None
-                        and needs_scores
-                        and partition is None
-                        and rows.keep_rows is None
-                        and rows.query_shard is None
-                        and rows.source_shard is None
-                        and source_gather is None
-                        and hidden_states.shape[0] > 0
-                    ):
-                        compressor_projection, joint_index_weights = (
-                            self._project_joint_compressor(hidden_states)
-                        )
-                    fuse_wkv = (
-                        self.fused_wkv_weights_proj is not None
-                        and compressor_projection is None
-                        and needs_scores
-                        and partition is None
-                        and rows.keep_rows is None
-                        and rows.source_shard is None
-                        and hidden_states.shape[0] > 0
-                    )
-                    precomputed_latent, precomputed_weights = (
-                        self._project_ratio1_wkv_and_weights(hidden_states)
-                        if fuse_wkv
-                        else (None, early_index_weights)
-                    )
-                    self._write_global_kv(
-                        hidden_states,
-                        source_positions,
-                        source_requests,
-                        backend,
-                        mode,
-                        key_rows=source_gather,
-                        precomputed_latent=precomputed_latent,
-                        projected=compressor_projection,
-                    )
+                    if not early_kv:
+                        joint_index_weights, precomputed_weights = write_global()
                     if rows.keep_rows is not None:
                         # Preserve the projection batch: narrowing before QKV
                         # can change quantized GEMM arithmetic for retained
@@ -3627,14 +3592,26 @@ class DeepseekV41Attention(nn.Module):
                                 and q_scale is not None
                                 and q_scale.dtype == torch.int32
                             ):
-                                joint_out = fp8_projection(
-                                    q_input,
-                                    q_scale,
-                                    self.fused_joint_q_weight,
-                                    self.fused_joint_q_scales,
-                                    None,
-                                    plan=self._fused_joint_q_fp8_plan,
+                                kv_stream = (
+                                    self.stream_fork.aux_stream if early_kv else None
                                 )
+                                # The joint projection can run while the index stream writes KV.
+                                query_stream = (
+                                    consumer if kv_stream is not None else None
+                                )
+                                with torch.cuda.stream(query_stream):
+                                    joint_out = fp8_projection(
+                                        q_input,
+                                        q_scale,
+                                        self.fused_joint_q_weight,
+                                        self.fused_joint_q_scales,
+                                        None,
+                                        plan=self._fused_joint_q_fp8_plan,
+                                    )
+                                if kv_stream is not None:
+                                    assert query_stream is not None
+                                    joint_out.record_stream(kv_stream)
+                                    kv_stream.wait_stream(query_stream)
                                 joint_main_q, index_projection = joint_out.split(
                                     (
                                         self.fused_q_weight.shape[0],
@@ -3642,9 +3619,10 @@ class DeepseekV41Attention(nn.Module):
                                     ),
                                     dim=-1,
                                 )
-                                if overlap:
+                                if overlap and kv_stream is None:
                                     joint_main_q.record_stream(consumer)
                                     fork.record_checkpoint()
+                                    wait_for_joint_q = True
                                 weights = (
                                     joint_index_weights
                                     if joint_index_weights is not None
@@ -3724,7 +3702,7 @@ class DeepseekV41Attention(nn.Module):
                             index_q = index_weights = None
                 out_dtype = self.q_norm.weight.dtype if qr is None else qr.dtype
                 if joint_main_q is not None:
-                    if overlap:
+                    if wait_for_joint_q:
                         fork.join_checkpoint()
                     q = joint_main_q
                 elif q_input.shape[0]:
@@ -4042,9 +4020,10 @@ def _warmup_query_projections(
         projections = []
         if attn.fused_q_projection_scales is not None:
             projections.append((attn.fused_q_weight, attn.fused_q_projection_scales))
-        # The first layers have no indexer. Canonical Q also runs on DeepGEMM
-        # in distributed batches and when fused attention is unavailable.
-        layers = [attn.wq_a_wkv, attn.wq_b]
+        # Only warm canonical Q when the layer kept checkpoint order.
+        layers = [attn.wq_a_wkv]
+        if attn.fused_q_weight is None:
+            layers.append(attn.wq_b)
         if attn.indexer is not None:
             layers.append(attn.indexer.wq_b)
         for layer in layers:
@@ -4731,7 +4710,7 @@ def _v41_hc_post_pre(
 def _refresh(
     current: torch.Tensor | None, prepared: torch.Tensor | None
 ) -> torch.Tensor | None:
-    """Refresh a prepared mixer buffer, or return the first one.
+    """Refresh a prepared buffer, or return the first one.
 
     Copies ``prepared`` into ``current`` when both exist, so captured graphs
     keep reading one address; otherwise returns ``prepared``.
@@ -7732,8 +7711,7 @@ class DeepseekV41ForCausalLM(BaseCausalLM):
             weight = weight.to(device)
             if attn.wo_a_fp8:
                 # post_load_weights derives the kernel's scale layout.
-                linear.weight.copy_(weight)
-                attn.wo_a_scale_inv.copy_(scale)
+                attn.load_wo_a_fp8(weight, scale)
             else:
                 weight = weight.float().unflatten(-1, (-1, 32))
                 default_weight_loader(

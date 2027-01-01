@@ -22,6 +22,7 @@
 
 import os
 import sys
+import types
 import uuid
 
 import pytest
@@ -76,6 +77,64 @@ def test_reload_warms_buffers_created_by_serving(monkeypatch):
     monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
     # A real reload freezes the heap and changes the rank's compile monitor.
     torch.multiprocessing.spawn(_reload_serving_buffer, nprocs=1)
+
+
+def _failed_capture_leaves_every_sm(rank: int) -> None:
+    from tokenspeed_kernel.ops.gemm import gemms_beside_concurrent_work
+
+    from tokenspeed.runtime.execution.forward_reload import ForwardReloader
+
+    reloader = ForwardReloader(group=None, planner_rank=rank, is_planner=True)
+    targets: list[str | int | None] = []
+
+    def capture() -> None:
+        if not targets:
+            targets.append("failed")
+            with gemms_beside_concurrent_work():
+                raise RuntimeError("capture failed")
+        targets.append(torch._C._get_sm_carveout_experimental())
+
+    success, message = reloader.reload([], warm=lambda: None, recapture=capture)
+    assert not success and "capture failed" in message
+    # The restored code recaptures in the same process, with every SM.
+    assert targets == ["failed", None]
+
+
+def test_a_failed_capture_leaves_no_gemm_sm_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
+    torch.multiprocessing.spawn(_failed_capture_leaves_every_sm, nprocs=1)
+
+
+def _rollback_beside_the_gemm_package(rank: int, loaded: bool) -> None:
+    from tokenspeed.runtime.execution.forward_reload import ForwardReloader
+
+    # Never loaded, the package must not be imported; loaded from an older kernel package, it lacks the reset.
+    older = types.ModuleType("tokenspeed_kernel.ops.gemm")
+    older.__path__ = []
+    sys.modules["tokenspeed_kernel.ops.gemm"] = older if loaded else None
+    reloader = ForwardReloader(group=None, planner_rank=rank, is_planner=True)
+    captures: list[int] = []
+
+    def capture() -> None:
+        captures.append(len(captures))
+        if captures == [0]:
+            raise RuntimeError("capture failed")
+
+    success, message = reloader.reload([], warm=lambda: None, recapture=capture)
+    assert not success and "previous code serves on" in message, message
+    assert captures == [0, 1]
+
+
+@pytest.mark.parametrize("loaded", [False, True])
+def test_a_rollback_runs_without_the_gemm_sm_budget_reset(
+    monkeypatch: pytest.MonkeyPatch, loaded: bool
+) -> None:
+    monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")
+    torch.multiprocessing.spawn(
+        _rollback_beside_the_gemm_package, args=(loaded,), nprocs=1
+    )
 
 
 class Engine:

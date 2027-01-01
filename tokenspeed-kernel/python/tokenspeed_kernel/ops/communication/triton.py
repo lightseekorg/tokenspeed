@@ -100,9 +100,87 @@ def triton_pack_channel_shards_for_a2a(
     return workspace.view(peers * rows, shard)
 
 
+@triton.jit(do_not_specialize=["first_row", "rows", "rank"])
+def _push_head_rows_kernel(
+    source,
+    source_row_stride,
+    peers,
+    first_row,
+    rows,
+    width,
+    rank,
+    world,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLUMNS: tl.constexpr,
+):
+    # Every rank starts on a different peer, so no receiver takes all ranks' stores at once.
+    peer = (tl.program_id(1) + rank) % world
+    first = tl.program_id(0).to(tl.int64) * BLOCK_ROWS
+    row = tl.arange(0, BLOCK_ROWS)
+    source += first.to(tl.int64) * source_row_stride + peer * width
+    base = tl.load(peers + peer).to(tl.pointer_type(source.dtype.element_ty))
+    base += (first_row + first).to(tl.int64) * width
+    for start in range(0, width, BLOCK_COLUMNS):
+        column = start + tl.arange(0, BLOCK_COLUMNS)
+        mask = (first + row[:, None] < rows) & (column[None, :] < width)
+        values = tl.load(
+            source + row[:, None] * source_row_stride + column[None, :], mask=mask
+        )
+        tl.store(base + row[:, None] * width + column[None, :], values, mask=mask)
+
+
+def triton_push_head_rows(
+    attended: torch.Tensor, heads: int, peers: torch.Tensor, first_row: int, rank: int
+) -> None:
+    """Store each peer's head block of every row straight into that peer's rows.
+
+    Args:
+        attended: ``[rows, padded_heads, dim]`` rows of this rank with every
+            peer's heads in peer order (``heads`` each), padding after; unit
+            stride over heads and dim.
+        heads: Heads of one peer's block.
+        peers: int64 ``[world]`` base addresses of every peer's
+            ``[*, heads, dim]`` buffer (this rank's own included), in peer
+            order; the buffers hold ``attended``'s dtype.
+        first_row: Row of this rank's first row in every peer's buffer.
+        rank: This rank's index among ``peers``.
+    """
+    rows, padded_heads, dim = attended.shape
+    world = peers.numel()
+    # The fastest tile and warp count of a sweep over 8000 rows on 8 ranks.
+    block_rows = 8
+    if (
+        attended.stride(2) != 1
+        or attended.stride(1) != dim
+        or world * heads > padded_heads
+        or peers.dtype != torch.int64
+        or not peers.is_contiguous()
+        or not 0 <= rank < world
+        # Offsets inside a tile stay int32.
+        or (block_rows - 1) * attended.stride(0) + heads * dim > 2**31 - 1
+    ):
+        raise ValueError("Incompatible head-row push")
+    if rows == 0:
+        return
+    _push_head_rows_kernel[(triton.cdiv(rows, block_rows), world)](
+        attended,
+        attended.stride(0),
+        peers,
+        first_row,
+        rows,
+        heads * dim,
+        rank,
+        world,
+        BLOCK_ROWS=block_rows,
+        BLOCK_COLUMNS=2048,
+        num_warps=16,
+    )
+
+
 __all__ = [
     "VocabProjection",
     "triton_pack_channel_shards_for_a2a",
+    "triton_push_head_rows",
     "create_state",
     "TritonRSAGState",
     "symm_allreduce_residual_rmsnorm",
