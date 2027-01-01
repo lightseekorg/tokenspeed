@@ -476,12 +476,12 @@ def test_version_fast_forward_refuses_main_race(
 
     monkeypatch.setattr(release_module, "command", racing_command)
     monkeypatch.setattr(release_module, "merge_policy", lambda: True)
-    with pytest.raises(release_module.subprocess.CalledProcessError):
+    with pytest.raises(release_module.MainAdvanced, match="Main changed"):
         controller.fast_forward_version(controller.stage, pr)
     assert command("git", "ls-remote", "origin", "refs/heads/main").split()[0] == other
 
 
-def test_version_pr_ignores_closed_pr_from_previous_attempt(
+def test_futuretensor_version_pr_refreshes_unrelated_main_and_isolates_runs(
     release_module, version_repository, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
@@ -499,14 +499,28 @@ def test_version_pr_ignores_closed_pr_from_previous_attempt(
     controller.state.update(
         versions={package: version},
         initial_versions={package: current},
-        stages={"futuretensor-version": {"base": base}},
+        initial_dependency=str(
+            release_module.requirements("python/pyproject.toml")[package].specifier
+        ),
     )
-    branch = controller.pr_branch("futuretensor-version", version)
+    controller.phase["base"] = base
+    Path("README.md").write_text("Concurrent documentation change\n")
+    command("git", "add", ".")
+    command("git", "commit", "-s", "-m", "Unrelated change")
+    other = command("git", "rev-parse", "HEAD")
+    first = controller.pr_branch(controller.stage, version)
+    monkeypatch.setenv("GITHUB_RUN_ID", "122")
+    prior = release_module.FutureTensorRelease(
+        tmp_path / "prior.json", controller.stage
+    )
+    branch = prior.pr_branch(controller.stage, version)
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    assert first != branch
     title = controller.pr_title("futuretensor-version", version)
     prs = [
         {
             "number": 5401,
-            "state": "CLOSED",
+            "state": "OPEN",
             "headRefName": branch,
             "headRefOid": "a" * 40,
             "baseRefOid": "b" * 40,
@@ -535,9 +549,9 @@ def test_version_pr_ignores_closed_pr_from_previous_attempt(
                 {
                     "number": 5402,
                     "state": "OPEN",
-                    "headRefName": branch,
+                    "headRefName": args[args.index("--head") + 1],
                     "headRefOid": head,
-                    "baseRefOid": base,
+                    "baseRefOid": other,
                     "title": args[args.index("--title") + 1],
                     "body": body,
                 }
@@ -557,25 +571,63 @@ def test_version_pr_ignores_closed_pr_from_previous_attempt(
                 "title": pr["title"],
                 "body": pr["body"],
             }
-            # Model the fast-forward merge observed on the next poll.
-            if "mergeable" in fields and pr["state"] == "OPEN":
+            if (
+                command("git", "ls-remote", "origin", "refs/heads/main").split()[0]
+                == head
+            ):
                 values["state"] = "MERGED"
             return json.dumps({name: values[name] for name in fields})
         return command(*args, **kwargs)
 
+    checks = []
     real_run = release_module.subprocess.run
 
     def fake_run(args, *pos, **kwargs):
         if list(args)[:2] == ["pre-commit", "run"]:
+            checks.append(command("git", "rev-parse", "HEAD"))
+            if len(checks) == 1:
+                command("git", "push", "origin", f"{other}:refs/heads/main")
             return release_module.subprocess.CompletedProcess(args, 0)
         return real_run(args, *pos, **kwargs)
 
     monkeypatch.setattr(release_module, "command", fake_command)
     monkeypatch.setattr(release_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(release_module, "merge_policy", lambda: True)
     assert controller.pr("futuretensor-version") == head
+    assert checks == [base, other]
+    assert command("git", "rev-parse", f"{head}^") == other
+    assert prs[-1]["headRefName"] != first
+    assert controller.phase["attempts"] == [{"base": base}]
     assert [pr["number"] for pr in prs] == [5401, 5402]
     assert controller.state["stages"]["futuretensor-version"]["pr"] == 5402
     assert release_module.read_version(package) == version
+
+    # GitHub may still show the PR as open after a subsequent main update.
+    command("git", "commit", "--allow-empty", "-s", "-m", "Another change")
+    command("git", "push", "origin", "HEAD:refs/heads/main")
+    pauses = []
+    monkeypatch.setattr(controller, "pause", lambda: pauses.append(True))
+    controller.fast_forward_version(controller.stage, prs[-1])
+    assert pauses == [True]
+
+
+def test_futuretensor_rejects_source_changes_when_refreshing_base(
+    release_module, version_repository, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    command = release_module.command
+    command("git", "remote", "add", "origin", str(version_repository))
+    controller = release_module.FutureTensorRelease(
+        tmp_path / "state.json", "futuretensor-version"
+    )
+    base = command("git", "rev-parse", "HEAD")
+    controller.phase["base"] = base
+    Path("tokenspeed-futuretensor/new.py").write_text("# concurrent change\n")
+    command("git", "add", ".")
+    command("git", "commit", "-s", "-m", "Changed component source")
+    with pytest.raises(RuntimeError, match="source or release inputs changed"):
+        controller.refresh_base()
+    assert controller.phase == {"base": base}
 
 
 @pytest.mark.parametrize("component", ["mla", "futuretensor"])

@@ -206,6 +206,8 @@ The `component-release-state-futuretensor-*` artifacts retain the reserved
 version, PRs, pinned source, and publisher run. A rerun never dispatches the
 publisher again. Pinned release branches remain available for recovery.
 
-If `main` moves after the pipeline records a metadata PR's base, or someone
-edits the PR, resolve it manually. A rerun does not rebase or overwrite the
-recorded PR.
+If unrelated changes land on `main` during either metadata update, the
+pipeline retries up to twice on the new base. Each attempt uses a new branch
+and repeats the checks. Changes to FutureTensor source, release inputs or
+the dependency constraint stop the retry. Resolve edits to a recorded PR
+manually. A new run leaves earlier runs' PRs and branches untouched.

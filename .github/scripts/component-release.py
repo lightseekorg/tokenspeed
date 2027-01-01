@@ -281,6 +281,10 @@ def merge_policy():
     return True
 
 
+class MainAdvanced(RuntimeError):
+    """The release must validate a new main tip before retrying."""
+
+
 class ComponentRelease:
     """Release one component, then update its downstream requirement if it has one."""
 
@@ -358,15 +362,21 @@ class ComponentRelease:
         command("gh", "auth", "setup-git", "--hostname", "github.com")
 
     def checkout_main(self):
-        command("git", "fetch", "--no-tags", "origin", "main")
+        command(
+            "git",
+            "fetch",
+            "--no-tags",
+            "origin",
+            "refs/heads/main:refs/remotes/origin/main",
+        )
         command("git", "checkout", "--detach", "origin/main")
 
     def require_main(self, sha):
         remote = command("git", "ls-remote", "origin", "refs/heads/main")
-        if not remote or remote.split()[0] != sha:
-            raise RuntimeError(
-                "Main changed during release; manual intervention required"
-            )
+        if not remote:
+            raise RuntimeError("Cannot determine the main branch tip")
+        if remote.split()[0] != sha:
+            raise MainAdvanced("Main changed during release")
 
     def verify_version_diff(self, stage, base, head):
         parents = command("git", "rev-list", "--parents", "-n", "1", head).split()
@@ -395,12 +405,15 @@ class ComponentRelease:
             raise RuntimeError("Version PR source changed outside this release")
         command("git", "fetch", "--no-tags", "origin", phase["head"])
         self.verify_version_diff(stage, base, phase["head"])
-        remote = command("git", "ls-remote", "origin", "refs/heads/main").split()[0]
-        if remote == phase["head"]:
-            # A successful push may precede GitHub's asynchronous merged-state update.
-            self.pause()
-            return
-        self.require_main(base)
+        command("git", "fetch", "--no-tags", "origin", "main")
+        remote = command("git", "rev-parse", "FETCH_HEAD")
+        if remote != base:
+            # GitHub can still report OPEN after this commit and a later merge
+            # have both landed. Wait for the recorded PR instead of replacing it.
+            if command("git", "merge-base", phase["head"], remote) == phase["head"]:
+                self.pause()
+                return
+            raise MainAdvanced("Main changed during release")
         if pr["baseRefOid"] != base:
             raise RuntimeError("Version PR base changed outside this release")
         if not merge_policy():
@@ -419,20 +432,30 @@ class ComponentRelease:
                 "state,headRefOid,baseRefOid,isDraft,reviewDecision,mergeable",
             )
         )
-        if live["headRefOid"] != phase["head"] or live["baseRefOid"] != base:
+        if live["headRefOid"] != phase["head"]:
             raise RuntimeError("Version PR source changed before merging")
         if live["state"] != "OPEN" or not version_pr_ready(live):
             self.pause()
             return
+        if live["baseRefOid"] != base:
+            self.require_main(base)
+            raise RuntimeError("Version PR base changed before merging")
         # The single commit is a fast-forward; the explicit lease atomically pins main.
-        command(
-            "git",
-            "push",
-            f"--force-with-lease=refs/heads/main:{base}",
-            "origin",
-            f"{phase['head']}:refs/heads/main",
-        )
-        self.require_main(phase["head"])
+        try:
+            command(
+                "git",
+                "push",
+                f"--force-with-lease=refs/heads/main:{base}",
+                "origin",
+                f"{phase['head']}:refs/heads/main",
+            )
+        except subprocess.CalledProcessError:
+            self.require_main(base)
+            raise
+        # Another merge can land before readback. The release commit must still
+        # be on main, and the next poll must confirm this exact PR merged.
+        command("git", "fetch", "--no-tags", "origin", "main")
+        command("git", "merge-base", "--is-ancestor", phase["head"], "FETCH_HEAD")
 
     def pr(self, stage):
         phase = self.state["stages"][stage]
@@ -446,14 +469,13 @@ class ComponentRelease:
             return phase["sha"]
         self.checkout_main()
         self.gate()
+        if "pr" in phase:
+            return self.wait_for_pr(stage)
         base = self.version_base(stage)
         main_head = command("git", "rev-parse", "HEAD")
         if main_head not in (base, phase.get("head")):
-            raise RuntimeError("Version source differs from the validated main chain")
+            raise MainAdvanced("Version source differs from the validated main chain")
         self.require_main(main_head)
-        if phase.setdefault("base", base) != base:
-            raise RuntimeError("Recorded version PR base changed")
-        self.save()
         package = self.package
         version = self.state["versions"][package]
         branch = self.pr_branch(stage, version)
@@ -507,6 +529,8 @@ class ComponentRelease:
                 command("git", "diff", "--cached", "--check")
                 command("git", "diff", "--cached")
                 command("git", "commit", "-s", "-m", title)
+                # Pre-commit can take minutes. Avoid posting a stale metadata PR.
+                self.require_main(base)
                 phase["head"] = command("git", "rev-parse", "HEAD")
                 self.save()
                 # Only metadata from the confirmed public source repository is outbound.
@@ -577,6 +601,10 @@ class ComponentRelease:
             raise RuntimeError("Expected exactly one version PR")
         phase["pr"] = prs[0]["number"]
         self.save()
+        return self.wait_for_pr(stage)
+
+    def wait_for_pr(self, stage):
+        phase = self.state["stages"][stage]
         while True:
             pr = json.loads(
                 command(
@@ -940,6 +968,15 @@ class SchedulerRelease(ComponentRelease):
 class FutureTensorRelease(ComponentRelease):
     package = "futuretensor"
     distributions = FUTURETENSOR_DISTRIBUTIONS
+    refresh_paths = (
+        "tokenspeed-futuretensor",
+        ".github/scripts/component-release.py",
+        ".github/scripts/futuretensor-release.py",
+        ".github/workflows/component-release-stage.yml",
+        ".github/workflows/release-futuretensor.yml",
+        ".github/workflows/release-tokenspeed-futuretensor.yml",
+        ".pre-commit-config.yaml",
+    )
     stages = FUTURETENSOR_STAGES
     pr_files = {
         "futuretensor-version": [PROJECTS["futuretensor"]],
@@ -963,6 +1000,40 @@ class FutureTensorRelease(ComponentRelease):
                 "FutureTensor release does not satisfy the current requirement"
             )
         replace(path, r'"futuretensor>=\d+\.\d+\.\d+"', f'"futuretensor>={version}"')
+
+    def pr_branch(self, stage, version):
+        attempt = len(self.phase.get("attempts", [])) + 1
+        return f"bot/{stage}-{version}-{self.state['run_id']}-{attempt}"
+
+    def pr(self, stage):
+        while True:
+            try:
+                return super().pr(stage)
+            except MainAdvanced:
+                if len(self.phase.get("attempts", [])) >= 2:
+                    raise
+                self.refresh_base()
+
+    def refresh_base(self):
+        base = self.phase["base"]
+        self.checkout_main()
+        tip = command("git", "rev-parse", "HEAD")
+        command("git", "merge-base", "--is-ancestor", base, tip)
+        if command("git", "diff", "--name-only", base, tip, "--", *self.refresh_paths):
+            raise RuntimeError("FutureTensor source or release inputs changed on main")
+        dependency = requirements(PROJECTS["tokenspeed"])[self.package]
+        if str(dependency.specifier) != self.state["initial_dependency"]:
+            raise RuntimeError("FutureTensor dependency changed outside this release")
+        # Never rewrite an existing PR. Keep the reservation and rerun checks
+        # for the new base on a fresh branch belonging to this workflow run.
+        previous = {
+            key: self.phase.pop(key)
+            for key in ("base", "head", "pr")
+            if key in self.phase
+        }
+        self.phase.setdefault("attempts", []).append(previous)
+        self.phase["base"] = tip
+        self.save()
 
     def published_version(self):
         return str(max(Version(latest_version(name)) for name in self.distributions))
