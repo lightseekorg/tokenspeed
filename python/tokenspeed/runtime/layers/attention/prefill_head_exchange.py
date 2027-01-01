@@ -21,6 +21,7 @@
 """Operator-level QCP via query/head exchange around replicated-KV prefill attention."""
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -112,7 +113,7 @@ class HeadRowWorkspace:
 
     buffer: torch.Tensor
     peers: torch.Tensor
-    handle: object
+    handle: Any
 
 
 # Owners lend once at startup; a forward reload re-executes this module and keeps the loans.
@@ -122,7 +123,7 @@ _HEAD_ROW_WORKSPACES: dict[tuple[int, ...], HeadRowWorkspace] = globals().setdef
 
 
 def lend_head_row_workspace(
-    group: tuple[int, ...], buffer: torch.Tensor, peers: torch.Tensor, handle
+    group: tuple[int, ...], buffer: torch.Tensor, peers: torch.Tensor, handle: Any
 ) -> None:
     """Let the inverse row exchange over ``group`` push into ``buffer``.
 
