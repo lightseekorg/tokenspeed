@@ -5161,11 +5161,11 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
             out = torch.empty((rows, 2048), dtype=torch.int32, device="cuda")
             lens = torch.empty_like(starts)
 
-        def score(count):
+        def score(count, key_count):
             dsa_prefill_topk(
                 q[:count],
                 weights[:count],
-                slots,
+                slots[:key_count],
                 starts[:count],
                 ends[:count],
                 topk=2048,
@@ -5198,18 +5198,17 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
         with kernel_warmup(enabled=rows <= 257):
             with dsa_prefill_workspaces(enabled=True, scratch=scratch):
                 if rows == 257:
-                    score(127)
-                score(rows)
+                    score(127, 4096)
+                score(rows, keys)
                 pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
-                score(rows)
+                if rows == 257:
+                    score(127, 4096)
+                score(rows, keys)
                 stream = torch.cuda.current_stream()
                 owner = current_dsa_prefill_workspaces()[(q.device, stream.cuda_stream)]
-                assert (owner.padding is None) == (rows != 257 and not packed)
-                assert owner.candidate_workspace.pool is pool
-                assert (
-                    owner.plan._candidate_arena.data_ptr()
-                    == owner.candidate_workspace.pointer
-                )
+                assert (owner.storage.padding is None) == (rows != 257 and not packed)
+                assert owner.storage.pool is pool
+                assert owner.plan._candidate_arena.data_ptr() == owner.storage.pointer
                 use_prims = (
                     os.environ.get("TOKENSPEED_THROWAWAY_PRIMSTS") == "1"
                     and rows >= 1024
@@ -5233,10 +5232,12 @@ def _check_kimi_throwaway_format_on_cuda(index_format):
             before = torch.cuda.memory_allocated()
             with dsa_prefill_workspaces(enabled=True, scratch=scratch):
                 if rows == 257:
-                    score(127)
-                score(rows)
+                    score(127, 4096)
+                score(rows, keys)
                 pool.allocate(((1 << 20,), torch.int32))[0].fill_(17)
-                score(rows)
+                if rows == 257:
+                    score(127, 4096)
+                score(rows, keys)
             if rows >= 16384:
                 # With a 512 MiB logits budget the last two dense
                 # chunks overlap. Even the smaller of our two cases

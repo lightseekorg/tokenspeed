@@ -85,6 +85,7 @@ def _k31_leaf():
     backend.num_attention_heads = 96
     backend._history_prefill = True
     backend._history_rows_sharded = True
+    backend._selective_history = True
     return backend
 
 

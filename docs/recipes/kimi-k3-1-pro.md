@@ -253,12 +253,16 @@ The following constraints apply across deployment topologies:
   disaggregated deployment, set each flag only on the corresponding worker
   and use the same index-K format on both workers.
   - **Prefill** with `--enable-prefill-throwaway` uses selective top-k at
-    every KV length that needs scoring. If all rows have at most 2,048
-    candidates, prefill returns them directly. Batches with more than
+    every KV length that needs scoring on unsharded or gathered keys.
+    If all rows have at most 2,048 candidates, prefill returns them
+    directly. Batches with more than
     8,388,608 packed keys split at request boundaries. With KV parallelism,
-    prefill gathers history even for short extends and reserves gather
-    space for the full model context length. Use FP8 index Q/K with FP32
-    logits or MXFP4 index Q/K with BF16 logits. CuTeDSL is the default.
+    only the gathered-history path uses throwaway. Row-sharded prefill
+    gathers at most 48 history tokens per new token across the batch and
+    reserves up to 128K tokens. If a request would exceed the workspace
+    after page-owner padding, the batch keeps sharded KV. Use FP8 index
+    Q/K with FP32 logits or MXFP4 index Q/K with BF16 logits.
+    CuTeDSL is the default.
     Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use PrimsTS on
     [eligible tiles](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md).
   - **Decode** with `--enable-decode-throwaway` requires unsharded index

@@ -37,13 +37,20 @@ without a matching native registration.
 ## Kimi-K3.1-Pro selective prefill
 
 On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
-scorer for every batch that needs scoring. If every row has at most
-2,048 candidates, the model returns them directly. KVP gathers histories
-even for short extends and budgets space for a full request. Above
+scorer for unsharded or gathered keys. If every row has at most 2,048
+candidates, the model returns them directly. KVP keeps the distributed
+scorer when gathering would exceed the workspace after owner padding.
+Row-sharded KVP also checks the history-to-query ratio before gathering
+and caps the workspace at 128K tokens. Above
 1,048,576 packed keys, the scorer stores indices separately from the
 score prefix. A plan covers up to 8,388,608 keys. Larger batches split at
 request boundaries so that each top-k still sees the full causal history.
-Each rank reuses a plan across layers for a given tile shape. Each launch
+Within a forward, each stream caches plans by tile shape, key capacity
+and sampling bound. Sequential groups share key and candidate storage.
+Growing a buffer invalidates plans bound to its previous address.
+For aligned MXFP4 batches, the scorer packs longer causal runs first
+when this lowers the sum of the longest scan lengths across query tiles.
+It scatters the selected indices back to the original rows. Each launch
 passes the live query count. The recovery grid is bounded by the number
 of query blocks that fit in scratch at launch. This lets larger pools reuse
 the first wide-index plan compiled at startup.

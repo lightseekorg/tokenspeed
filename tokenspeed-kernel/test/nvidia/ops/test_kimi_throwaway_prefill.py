@@ -1000,6 +1000,95 @@ def test_kimi_fp8_prefill_reuses_scratch_across_packed_ranges(rows, keys):
             q.neg_()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("tile", [2368, 2432])
+def test_aligned_mixed_prefill_keeps_long_run_in_one_tile(tile):
+    from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (
+        _aligned_query_rows,
+    )
+
+    lengths = torch.cat(
+        [
+            torch.arange(n - m + 1, n + 1, dtype=torch.int32)
+            for m, n in [(2048, 16384), (1024, 524288), (4096, 32768), (1024, 65536)]
+        ]
+    )
+    order = _aligned_query_rows(lengths, "cuda", tile=tile, reverse_groups=True).cpu()
+    assert torch.equal(order.sort().values, torch.arange(len(lengths)))
+    long_rows = (order >= 2048) & (order < 3072)
+    assert long_rows[:tile].sum() == 1024
+    assert (order.view(-1, 8).diff(dim=1) == 1).all()
+    assert (
+        _aligned_query_rows(
+            torch.cat(
+                (lengths[2048:3072], lengths[7168:], lengths[3072:7168], lengths[:2048])
+            ),
+            "cuda",
+            tile=tile,
+            reverse_groups=True,
+        )
+        is None
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in {(10, 0), (10, 3)},
+    reason="requires Blackwell selective MQA",
+)
+def test_mxfp4_prefill_groups_share_storage_and_reuse_plans():
+    from tokenspeed_kernel.ops.attention.dsa import dsa_prefill_workspaces
+    from tokenspeed_kernel.ops.attention.dsa.flashinfer_throwaway import (
+        _forward_workspace,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    q = torch.full((16, 32, 64), 0x22, device=device, dtype=torch.uint8)
+    scales = torch.full((16, 32), 0x7F7F7F7F, device=device, dtype=torch.int32)
+    weights = torch.ones((16, 32), device=device, dtype=torch.bfloat16)
+    slots = torch.arange(8192, device=device)
+    pages = torch.full((128, 64 * 68), 127, dtype=torch.uint8, device=device)
+    ids = torch.empty((16, 2048), dtype=torch.int32, device=device)
+    lens = torch.empty(16, dtype=torch.int32, device=device)
+
+    def score(keys, start):
+        pages[:, :4096].fill_(0xAA)
+        pages[start // 64 : (start + 2048) // 64, :4096].fill_(0x22)
+        owner = _forward_workspace(q, keys, 2048, weights.dtype)
+        owner.select(
+            q,
+            scales,
+            weights,
+            torch.zeros_like(lens),
+            torch.full_like(lens, keys),
+            pages,
+            slots[:keys],
+            64,
+            ids,
+            lens,
+        )
+        assert (lens == 2048).all()
+        expected = torch.arange(start, start + 2048, device=device)
+        assert torch.equal(ids.sort(1).values, expected.expand_as(ids))
+        return owner
+
+    with dsa_prefill_workspaces(enabled=True):
+        large = score(8192, 6144)
+        small = score(4096, 0)
+        large_plan, small_plan = large.plan, small.plan
+        assert large_plan is not small_plan
+        assert large.k.data_ptr() == small.k.data_ptr()
+        assert large.k_scales.data_ptr() == small.k_scales.data_ptr()
+        assert (
+            large_plan._candidate_arena.data_ptr()
+            == small_plan._candidate_arena.data_ptr()
+        )
+        assert score(8192, 2048).plan is large_plan
+        assert score(4096, 2048).plan is small_plan
+    with dsa_prefill_workspaces(enabled=True):
+        assert score(4096, 0).plan is not small_plan
+
+
 @pytest.mark.parametrize("primsts", ["0", "1"])
 @pytest.mark.parametrize(
     "histories",

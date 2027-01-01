@@ -1208,7 +1208,7 @@ class DSABackend(PagedAttentionBackend):
         sizing the arena. Returns the bytes allocated so the caller can check
         them against the plan.
         """
-        if self._history_rows_sharded and not self._selective_history:
+        if self._history_rows_sharded:
             max_model_len = min(int(max_model_len), DSA_KVP_HISTORY_TOKENS)
         rows = dsa_history_gather_workspace_rows(
             max_model_len, page_size=self.kernel_page_size
@@ -1745,11 +1745,8 @@ class DSABackend(PagedAttentionBackend):
                     extend_seq_lens_cpu=extend_seq_lens_cpu,
                     extend_prefix_lens_cpu=extend_prefix_lens_cpu,
                 )
-                if (
-                    self._selective_history
-                    or not self._history_rows_sharded
-                    or self._history_fits_workspace(histories)
-                ):
+                bounded = self._history_rows_sharded or self._selective_history
+                if not bounded or self._history_fits_workspace(histories):
                     self.history_prefill = self._plan_history_prefill(histories)
         # Target mixed batches carry decode rows needing the per-token plan.
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
@@ -1833,7 +1830,7 @@ class DSABackend(PagedAttentionBackend):
         self, extend: torch.Tensor, prefix: torch.Tensor
     ) -> bool:
         """Use the same host lengths on every rank before starting collectives."""
-        if self._history_rows_sharded and not self._selective_history:
+        if self._history_rows_sharded:
             return self._row_shards_kvp_extend(
                 rows=int(extend.sum()), history_tokens=int((prefix + extend).sum())
             )
@@ -1853,7 +1850,7 @@ class DSABackend(PagedAttentionBackend):
     def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
         """Whether every request's gather of a pure KVP extend over
         ``histories`` fits the workspace, which holds
-        ``min(max_model_len, DSA_KVP_HISTORY_TOKENS)`` tokens: each gather,
+        at most ``DSA_KVP_HISTORY_TOKENS`` tokens when rows are sharded. Each gather,
         ``degree`` times its largest owner's page count as the planner sizes
         it, must fit, since the planner groups requests but never splits one."""
         workspace = self._history_workspace
