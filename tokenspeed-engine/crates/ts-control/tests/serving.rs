@@ -2132,7 +2132,7 @@ struct Setup {
     device_pages: Option<usize>,
     /// Batch prefill in windows, with pressure checks for fresh admissions.
     prefill_delay: Option<PrefillDelay>,
-    short_prefill: (i32, u64),
+    early_prefill_window: (i32, u64),
     /// PD, prefill: admit without waiting for the decode allocation.
     deferred_allocation: bool,
     /// Override periodic debug retraction when a test requires a snapshot.
@@ -2653,7 +2653,7 @@ fn run_rank<F: Frontend>(
             peer: None,
         },
     )
-    .with_short_prefill(setup.short_prefill.0, setup.short_prefill.1)?;
+    .with_early_prefill_window(setup.early_prefill_window.0, setup.early_prefill_window.1)?;
     if let Some(timeout) = setup.local_clear_drain_timeout {
         event_loop.set_local_clear_drain_timeout(timeout);
     }
@@ -4738,14 +4738,14 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
 }
 
 #[test]
-fn short_prefill_rejects_invalid_settings_on_every_rank() {
+fn early_prefill_window_rejects_invalid_settings_on_every_rank() {
     let gate = Some(PrefillDelay {
         attempt_interval: 4,
         any_interval: 8,
         single_round: true,
     });
     let dp = Layout::Dp(2);
-    for (layout, prefill_delay, short_prefill, expected) in [
+    for (layout, prefill_delay, early_prefill_window, expected) in [
         (Layout::Single, gate, (18, 0), "attention DP"),
         (dp, None, (18, 0), "ALL and ANY intervals"),
         (dp, gate, (1, 0), "threshold"),
@@ -4759,7 +4759,7 @@ fn short_prefill_rejects_invalid_settings_on_every_rank() {
             Tiers::DeviceOnly,
             Setup {
                 prefill_delay,
-                short_prefill,
+                early_prefill_window,
                 ..Setup::default()
             },
             (0..engines).map(|_| vec![vec![]]).collect(),
@@ -4770,14 +4770,14 @@ fn short_prefill_rejects_invalid_settings_on_every_rank() {
             let error = rank.outcome.unwrap_err();
             assert!(
                 error.contains(expected),
-                "{layout:?} {short_prefill:?}: {error}"
+                "{layout:?} {early_prefill_window:?}: {error}"
             );
         }
     }
 }
 
 // Drive arrivals by scheduler turn, independently of the frontend socket and wall clock.
-fn short_prefill_script(
+fn early_prefill_window_script(
     layout: Layout,
     single_round: bool,
     min_tokens: i32,
@@ -4804,7 +4804,7 @@ fn short_prefill_script(
                 any_interval: 8,
                 single_round,
             }),
-            short_prefill: (min_tokens, release_window),
+            early_prefill_window: (min_tokens, release_window),
             ..Setup::default()
         },
         scripts,
@@ -4818,12 +4818,12 @@ fn short_prefill_script(
 }
 
 #[test]
-fn short_prefill_on_an_idle_replica_preserves_the_regular_deadline() {
+fn early_prefill_window_on_an_idle_replica_preserves_the_regular_deadline() {
     for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
         for single_round in [false, true] {
             for (min_tokens, len, expected) in [(0, 17, 9), (18, 17, 5), (18, 18, 9)] {
                 assert_eq!(
-                    short_prefill_script(layout, single_round, min_tokens, 0, len, 1),
+                    early_prefill_window_script(layout, single_round, min_tokens, 0, len, 1),
                     [(expected, "short".into(), 0), (9, "long".into(), 0)]
                 );
             }
@@ -4832,12 +4832,12 @@ fn short_prefill_on_an_idle_replica_preserves_the_regular_deadline() {
 }
 
 #[test]
-fn short_prefill_window_catches_a_late_arrival_after_an_empty_vote() {
+fn early_prefill_window_catches_a_late_arrival_after_an_empty_vote() {
     for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
         for single_round in [false, true] {
             for (window, expected) in [(0, 13), (6, 11)] {
                 assert_eq!(
-                    short_prefill_script(layout, single_round, 18, window, 17, 10),
+                    early_prefill_window_script(layout, single_round, 18, window, 17, 10),
                     [(expected, "short".into(), 0)]
                 );
             }
@@ -4846,10 +4846,10 @@ fn short_prefill_window_catches_a_late_arrival_after_an_empty_vote() {
 }
 
 #[test]
-fn short_prefill_release_window_starts_after_an_empty_carried_any() {
+fn early_prefill_window_release_window_starts_after_an_empty_carried_any() {
     for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
         for single_round in [false, true] {
-            let prefixes = short_prefill_carried_deadline_script(layout, single_round, 6);
+            let prefixes = early_prefill_window_carried_deadline_script(layout, single_round, 6);
             let late_turn = prefixes
                 .iter()
                 .find_map(|(turn, request, _)| (request == "late").then_some(*turn));
@@ -4862,7 +4862,7 @@ fn short_prefill_release_window_starts_after_an_empty_carried_any() {
     }
 }
 
-fn short_prefill_carried_deadline_script(
+fn early_prefill_window_carried_deadline_script(
     layout: Layout,
     single_round: bool,
     release_window: u64,
@@ -4884,7 +4884,7 @@ fn short_prefill_carried_deadline_script(
                 any_interval: 8,
                 single_round,
             }),
-            short_prefill: (18, release_window),
+            early_prefill_window: (18, release_window),
             ..Setup::default()
         },
         scripts,
@@ -4898,7 +4898,7 @@ fn short_prefill_carried_deadline_script(
 }
 
 #[test]
-fn short_prefill_cached_prefix_recheck_admits_only_with_live_prefix() {
+fn early_prefill_window_cached_prefix_recheck_admits_only_with_live_prefix() {
     for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
         let (_, tp_size, engines) = layout.sizes();
         let mut scripts: Vec<Script> = (0..engines)
@@ -4920,7 +4920,7 @@ fn short_prefill_cached_prefix_recheck_admits_only_with_live_prefix() {
                     any_interval: 8,
                     single_round: true,
                 }),
-                short_prefill: (18, 0),
+                early_prefill_window: (18, 0),
                 ..Setup::default()
             },
             scripts,
@@ -4937,7 +4937,7 @@ fn short_prefill_cached_prefix_recheck_admits_only_with_live_prefix() {
 }
 
 #[test]
-fn short_prefill_revokes_vote_when_second_request_arrives_before_plan() {
+fn early_prefill_window_revokes_vote_when_second_request_arrives_before_plan() {
     for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
         let (_, tp_size, engines) = layout.sizes();
         let mut scripts: Vec<Script> = (0..engines)
@@ -4958,7 +4958,7 @@ fn short_prefill_revokes_vote_when_second_request_arrives_before_plan() {
                     any_interval: 8,
                     single_round: true,
                 }),
-                short_prefill: (18, 0),
+                early_prefill_window: (18, 0),
                 ..Setup::default()
             },
             scripts,

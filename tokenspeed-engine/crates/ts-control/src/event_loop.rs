@@ -753,7 +753,7 @@ pub struct PrefillDelay {
     pub single_round: bool,
 }
 
-mod short_prefill;
+mod early_prefill_window;
 
 impl PrefillDelay {
     /// Whether round `rounds` since the last prefill round is an ANY point
@@ -929,8 +929,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
-    short_policy: Option<short_prefill::Policy>,
-    short_prefill: short_prefill::Window,
+    early_prefill_policy: Option<early_prefill_window::Policy>,
+    early_prefill_window: early_prefill_window::Window,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -1034,7 +1034,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|(limit, timeout)| {
                 crate::epd_admission::Gate::new(limit, timeout, ranks.replica.index() == 0)
             });
-        let short_prefill = short_prefill::Window::new(ranks.replica.size());
+        let early_prefill_window = early_prefill_window::Window::new(ranks.replica.size());
         let replay_retirements = data_plane
             .replay_retirement_enabled()
             .then(ReplayRetirements::default);
@@ -1098,8 +1098,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
-            short_policy: None,
-            short_prefill,
+            early_prefill_policy: None,
+            early_prefill_window,
             epd_copies_pending: false,
         }
     }
@@ -1107,13 +1107,13 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// Opt in to early prefill windows on fused attention DP. A zero threshold
     /// leaves the ordinary gate unchanged. The window counts scheduling rounds
     /// after an empty ANY point.
-    pub fn with_short_prefill(
+    pub fn with_early_prefill_window(
         mut self,
         min_tokens: i32,
         release_window: u64,
     ) -> Result<Self, LoopError> {
         if min_tokens == 0 && release_window == 0 {
-            self.short_policy = None;
+            self.early_prefill_policy = None;
             return Ok(self);
         }
         let gate = self.config.prefill_delay.ok_or_else(|| {
@@ -1135,7 +1135,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 "early prefill window requires attention DP".into(),
             ));
         }
-        self.short_policy = Some(short_prefill::Policy {
+        self.early_prefill_policy = Some(early_prefill_window::Policy {
             gate,
             max_early_tokens: min_tokens - 1,
             release_window,
@@ -4817,7 +4817,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
-        let early = self.short_policy;
+        let early = self.early_prefill_policy;
         let candidate = early
             .filter(|_| {
                 wants_prefill && !has_decode_work && world.size() > self.ranks.replica.size()
@@ -4867,7 +4867,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 self.rounds_since_prefill.saturating_add(1)
             };
         if let Some(delay) = early {
-            self.short_prefill.advance(
+            self.early_prefill_window.advance(
                 delay,
                 previous_age,
                 self.rounds_since_prefill,
@@ -4974,18 +4974,20 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         if self.config.prefill_delay.is_none() {
             return self.scheduler.next_execution_plan(true, false);
         }
-        if self.prefill_allowed() || self.short_prefill.due(&self.dp_wants_prefill) {
+        if self.prefill_allowed() || self.early_prefill_window.due(&self.dp_wants_prefill) {
             let wants = self.scheduler.probe_prefill_gate().wants_prefill;
             return self.scheduler.next_execution_plan(wants, true);
         }
         // Check identity again. First-chunk admission enforces the actual
         // suffix limit even if a cached checkpoint can no longer be used.
-        if let Some(policy) = self.short_policy {
+        if let Some(policy) = self.early_prefill_policy {
             if self
-                .short_prefill
+                .early_prefill_window
                 .permits(|| policy.candidate(&self.scheduler, true))
             {
-                return self.scheduler.plan_short_prefill(policy.max_early_tokens);
+                return self
+                    .scheduler
+                    .next_early_prefill_plan(policy.max_early_tokens);
             }
         }
         self.scheduler.next_execution_plan(false, true)

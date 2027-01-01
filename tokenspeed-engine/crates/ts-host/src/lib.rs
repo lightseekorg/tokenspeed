@@ -1306,7 +1306,7 @@ fn serve(args: &Args, launcher: &LauncherFailure) -> Result<(), HostError> {
             peer,
         },
     )
-    .with_short_prefill(
+    .with_early_prefill_window(
         config.prefill_delay_min_tokens,
         config.prefill_delay_release_window,
     )?;

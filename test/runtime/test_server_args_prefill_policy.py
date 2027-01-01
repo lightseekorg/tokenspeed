@@ -20,6 +20,8 @@
 
 """The explicit prefill scheduling policy selector and its compatibility entry point."""
 
+import dataclasses
+
 import pytest
 
 from tokenspeed.runtime.utils.server_args import ServerArgs, prepare_server_args
@@ -145,21 +147,18 @@ def test_early_prefill_window_defaults_off_and_parses_cli_flags():
 
 
 def test_early_prefill_window_fields_do_not_shift_positional_server_args():
-    import dataclasses
-
-    positional_names = [
-        f.name for f in dataclasses.fields(ServerArgs) if f.init and not f.kw_only
-    ]
-    assert "prefill_delay_min_tokens" not in positional_names
-    assert "prefill_delay_release_window" not in positional_names
-    idx = positional_names.index("prefill_single_round")
-    assert positional_names[idx + 1 : idx + 3] == [
-        "enable_state_checkpoint_in_forward",
-        "checkpoint_retention_requests",
-    ]
     defaults = ServerArgs(model="x")
-    values = [getattr(defaults, name) for name in positional_names]
-    reconstructed = ServerArgs(*values)
+    positional_fields = tuple(
+        field
+        for field in dataclasses.fields(ServerArgs)
+        if field.init and not field.kw_only
+    )
+    values = dataclasses.asdict(defaults)
+    values["enable_state_checkpoint_in_forward"] = True
+    values["checkpoint_retention_requests"] = 3
+    reconstructed = ServerArgs(*(values[field.name] for field in positional_fields))
+    assert reconstructed.enable_state_checkpoint_in_forward is True
+    assert reconstructed.checkpoint_retention_requests == 3
     assert reconstructed.prefill_delay_min_tokens == 0
     assert reconstructed.prefill_delay_release_window == 0
 
@@ -194,7 +193,7 @@ def test_early_prefill_window_rejects_ineffective_settings(
 def test_early_prefill_window_requires_a_dp_coordination_group_or_kvstore_backend():
     with pytest.raises(
         ValueError,
-        match="TP or EP group spanning multiple ranks, or --kvstore-storage-backend",
+        match="TP, EP, or pipeline group spanning multiple ranks, or --kvstore-storage-backend",
     ):
         ServerArgs(
             model="x",

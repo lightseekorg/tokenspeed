@@ -121,6 +121,28 @@ TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
 }
 
 TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
+                 "PrefillGateSuite.EarlyLocalWindowRechecksAfterPrefixEviction") {
+    auto seed = MakeRequestSpec("seed", 3);
+    seed.admission_id = 20;
+    Submit(seed);
+    REQUIRE(InBatch(Batch(Plan(true)), "seed"));
+    SendForwardDone("seed", {60});
+    SendFinish("seed");
+    const auto finished = Plan(false);
+    AckWriteBacks(finished);
+
+    auto candidate = MakeRequestSpec("candidate", 4);
+    candidate.admission_id = 22;
+    Submit(candidate);
+    REQUIRE(scheduler_->SoleLocalPrefill(2, false) == 22u);
+    REQUIRE(scheduler_->CanClearCache());
+    REQUIRE(scheduler_->ClearCache());
+    CHECK(scheduler_->SoleLocalPrefill(2, true) == 0u);
+    const auto plan = scheduler_->NextEarlyPrefillPlan(2);
+    CHECK((!Batch(plan) || Batch(plan)->request_ids.empty()));
+}
+
+TEST_CASE_METHOD(scheduler_test::Prepared<PrefillGateSuite>,
                  "PrefillGateSuite.EarlyLocalWindowCannotBorrowAPeerVoteOrAChunk") {
     auto spec = MakeRequestSpec("long", 6);
     spec.admission_id = 31;

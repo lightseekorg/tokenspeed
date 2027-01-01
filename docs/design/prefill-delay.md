@@ -219,9 +219,10 @@ A successful early prefill resets the ordinary age on every rank, which can
 shift the next ALL point for other prompts. All ranks carry the previous ANY
 deadline until it passes, a normal prefill runs, or the group becomes idle;
 that deadline still requires a gathered demand vote. While a carried ANY
-deadline is pending, further early votes are paused; once it passes, the next
-closed ALL point (about `attempt_interval + 1` rounds after the previous early
-prefill) or an active release window can grant another early window. With
+deadline is pending, further early votes are paused. The pause lasts through
+the remainder of the original ANY interval, calculated from the grant's offset
+within that interval. Once it passes, the next closed ALL point or an active
+release window can grant another early window. With
 `--prefill-single-round`, an early window immediately before ANY is skipped to
 avoid consecutive prefill rounds during decode. An empty carried ANY deadline
 also starts the release window when it passes. Rejected or unused votes never

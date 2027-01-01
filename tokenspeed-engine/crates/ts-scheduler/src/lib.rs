@@ -1394,7 +1394,7 @@ impl Scheduler {
 
     /// Spend an early-window vote only if a sole Submitted prompt's full
     /// uncached suffix still fits and the first forward can finish the prompt.
-    pub fn plan_short_prefill(&mut self, max_early_tokens: i32) -> ExecutionPlan {
+    pub fn next_early_prefill_plan(&mut self, max_early_tokens: i32) -> ExecutionPlan {
         assert!(max_early_tokens > 0);
         let _span = profile::span("Scheduler::next_early_prefill_plan");
         ExecutionPlan(ffi::next_early_prefill_plan(
