@@ -558,11 +558,10 @@ Consequences:
   where it consumes them.
   Online expert rebalancing (`--enable-eplb`) adds `set_expert_recording` to gate short
   windows, `snapshot_expert_load` to read and reset physical and logical counts, and
-  `apply_expert_placement` (one chunk of layers: P2P over the EP device
-  group into a startup-reserved staging buffer, slot copies, then each
-  layer's routing tables switched in place after its slots landed, and a
-  final execution-stream synchronization so a P2P failure surfaces in the
-  op). These operations are rank-local on the handle. The rebalance may reduce the
+  `apply_expert_placement` to stage one chunk of layers over the EP group,
+  copy slots and switch each layer's routing tables in place. A final
+  execution-stream synchronization surfaces transfer failures in the op.
+  The rebalance may reduce the
   snapshot over the EP group because its steps ride the same-round gate
   described in *Subsystems in detail*, unlike the profile's dump.
   Changing this surface requires updating this contract.
@@ -758,10 +757,11 @@ Ordinary encode requests carry no ticket and produce no receipt.
 The Rust `EncodeLoop` owns the embedding index, byte budgets, LRU order and
 Host page allocation. Each readiness exchange intersects cache hits for
 items with registered destinations. A hit may reside on different tiers
-on different ranks. One local miss makes every rank charge the item
-against the tower budget. Only items with leased send slots acquire
-cached tensors. Queued items keep their pixels and are checked again
-because residency can change between batches. The forward thread
+on different ranks. If local reuse fails, all ranks try shared storage
+when configured, then charge unresolved items against the tower budget.
+Only items with leased send slots acquire cached tensors. Queued items
+keep their pixels and are checked again because residency can change
+between batches. The forward thread
 copies hits into their send slots before pinning pixels for misses.
 For batches with shared-memory misses, TP ranks check over the CPU group
 that every rank pinned its inputs before entering the tower collectives.
@@ -775,11 +775,37 @@ send-slot event, the forward thread copies cached slices that would otherwise
 keep a larger tower batch alive. Each entry retains only its own bytes.
 A cache plan loads Host hits, retains the requested tensors, then demotes
 device victims.
-All Host reads and writes run in plan order on one copy stream, so a page
+With local caching, all Host accesses run on one copy stream, so a page
 can be reassigned after its last read is queued. The forward stream waits
 on the copy stream before consuming a restored tensor. The send-slot event
 fences a tower output before Rust schedules its first store. No cache copy
 requires a host wait.
+
+For shared embeddings, TP0 queries each distinct object once per round
+of ready misses. Requests for the same object share the result and can
+cancel independently. Every rank reads complete objects into its own L2 pages.
+Concurrent requests for the same key can share an in-flight read. After
+a successful vote every rank uses the shared result, replacing any older
+local copy. The readiness exchange includes the leader clock and each rank's
+result. Storage completions cannot wake the frontend channel. After
+submitting a query or read, TP0 polls immediately. It skips frontend
+waits during the final millisecond of the earliest pending lookup,
+including while another rank finishes a read.
+A failed page or deadline sends all ranks to the tower. If the
+executor rejects a submitted operation, the loop reports the protocol
+error and stops. Reads reserve pages after batch selection to preserve
+the voted local hits.
+Only TP0 mirrors a tower fill to L2 and submits a PUT after its copy event.
+Both directions use the byte count derived from the rows, output widths
+and dtype. The last Host page stays fully reserved, but only its valid
+prefix goes to storage. Unused bytes need no clearing. A GET must return
+the exact expected size of every page.
+Each GET counts once against the L3 page budget until the last reader
+and Host-to-device copy release its pages. Cancelled reads keep their
+pages until I/O retires. Unretired I/O quarantines the affected pages
+and retains the registered arena until process exit. The affected rank
+votes against new shared lookups before TP0 queries the store. Local hits
+still take precedence.
 
 The symmetric rule holds on the data plane: **the forward thread never
 synchronizes with the device on the per-round path.** Every host
@@ -1613,6 +1639,16 @@ round's forward. With `--eplb-balance-draft`, an eligible draft contributes
 separate rows and receives its own apply chunks. Manual triggers require resident
 weights on all ranks, and a forward reload preserves each model's sample across
 warmup and rollback.
+
+After loading the models and before sizing the KV cache, the runner factory
+builds each participating model's updater with its own placement.
+When the EP group agrees on direct fabric writes at startup, all ranks
+join two stream-ordered fences per participating layer, including ranks
+with no moves. The first protects live sources through the last peer write.
+The second protects staging through the last local read. This lets serial
+target and draft chunks share the mapping. The communication lifecycle
+releases and restores the mapping with NCCL. Each transfer resolves the
+current addresses again. Without a common mapping the group uses batched P2P.
 
 **Cache-op acknowledgments** (`cache_ops`). The scheduler is mirrored on
 every rank of the replica, so an acknowledgment may only advance once every

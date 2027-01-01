@@ -848,13 +848,20 @@ impl Executor {
     /// Freeze `keys`' object names and this rank's Host ranges, in the
     /// operation's order; a key another rank owns gets no range, and its
     /// completion here stays neutral.
-    fn ranged_job(
-        &self,
-        op_id: u64,
-        kind: Kind,
-        keys: &[StorageKey],
-        host_blocks: &[i32],
-    ) -> Result<Job, ExecutorError> {
+    fn ranged_job(&self, operation: &Operation) -> Result<Job, ExecutorError> {
+        let (op_id, kind, keys, host_blocks) = match operation {
+            Operation::Get {
+                op_id,
+                keys,
+                host_blocks,
+            } => (*op_id, Kind::Get, keys, host_blocks),
+            Operation::Put {
+                op_id,
+                keys,
+                host_blocks,
+            } => (*op_id, Kind::Put, keys, host_blocks),
+            _ => return Err(ExecutorError::Invalid("expected a GET or PUT")),
+        };
         if keys.len() != host_blocks.len() {
             return Err(ExecutorError::Invalid("a Host block per key"));
         }
@@ -872,6 +879,30 @@ impl Executor {
             keys,
             ranges,
         })
+    }
+
+    /// Transfer one object. The caller supplies distinct, locally owned
+    /// Host blocks in object order and holds them until I/O retires.
+    /// Only the last block may be partially filled. Keep the Host offsets
+    /// and shorten the range before accounting for queue pressure or I/O.
+    pub fn submit_object(&self, operation: &Operation, bytes: u64) -> Result<(), ExecutorError> {
+        let mut job = self.ranged_job(operation)?;
+        let invalid = || ExecutorError::Invalid("object must reach and fit its final Host block");
+        let mut remaining = usize::try_from(bytes).map_err(|_| invalid())?;
+        for range in &mut job.ranges {
+            let range = range.as_mut().ok_or(ExecutorError::Invalid(
+                "object needs all its Host blocks on this rank",
+            ))?;
+            if remaining == 0 {
+                return Err(invalid());
+            }
+            range.size = range.size.min(remaining);
+            remaining -= range.size;
+        }
+        if remaining != 0 || job.ranges.is_empty() {
+            return Err(invalid());
+        }
+        self.shared.submit(job)
     }
 
     /// Start a plan's storage operations, in order; none waits for I/O.
@@ -893,16 +924,7 @@ impl Executor {
                         ranges: Vec::new(),
                     }
                 }
-                Operation::Get {
-                    op_id,
-                    keys,
-                    host_blocks,
-                } => self.ranged_job(*op_id, Kind::Get, keys, host_blocks)?,
-                Operation::Put {
-                    op_id,
-                    keys,
-                    host_blocks,
-                } => self.ranged_job(*op_id, Kind::Put, keys, host_blocks)?,
+                Operation::Get { .. } | Operation::Put { .. } => self.ranged_job(operation)?,
             };
             self.shared.submit(job)?;
         }
@@ -1552,6 +1574,72 @@ mod tests {
     }
 
     #[test]
+    fn object_transfers_preserve_unused_bytes_and_require_the_exact_length() {
+        // Group 0 has eight-byte blocks spaced 24 bytes apart.
+        for bytes in [1_usize, 8, 9, 15, 16] {
+            let mut harness = Harness::new(TestStore::new(), CONFIG);
+            let keys: Vec<_> = ["first", "last"]
+                .into_iter()
+                .take(bytes.div_ceil(8))
+                .map(key)
+                .collect();
+            let count = keys.len();
+            harness.pool.fill(0xAB);
+            harness.pool[..8].fill(0x11);
+            harness.pool[24..32].fill(0x22);
+            let executor = harness.executor();
+            let write = Operation::Put {
+                op_id: 1,
+                keys: keys.clone(),
+                host_blocks: [1, 2][..count].to_vec(),
+            };
+            executor.submit_object(&write, bytes as u64).unwrap();
+            assert_eq!(harness.wait(1)[0].success, vec![true; count]);
+            let read = Operation::Get {
+                op_id: 2,
+                keys,
+                host_blocks: [4, 3][..count].to_vec(),
+            };
+            executor.submit_object(&read, bytes as u64).unwrap();
+            assert_eq!(harness.wait(1)[0].success, vec![true; count]);
+            for kind in ["get", "put"] {
+                assert_eq!(row(&executor.snapshot(), kind).success_bytes, bytes as f64);
+            }
+            let mut expected = [0xAB; 32];
+            expected[24..24 + bytes.min(8)].fill(0x11);
+            expected[..bytes.saturating_sub(8)].fill(0x22);
+            assert_eq!(&harness.pool[48..80], &expected);
+
+            // A full-block reader cannot accept a shorter object.
+            executor
+                .submit(&[get(3, if count == 1 { "first" } else { "last" }, 3)])
+                .unwrap();
+            assert_eq!(harness.wait(1)[0].success, [bytes % 8 == 0]);
+        }
+    }
+
+    #[test]
+    fn object_length_must_reach_and_fit_the_last_block() {
+        let harness = Harness::new(TestStore::new(), CONFIG);
+        let write = Operation::Put {
+            op_id: 1,
+            keys: vec![key("first"), key("last")],
+            host_blocks: vec![1, 2],
+        };
+        for bytes in [0, 1, 8, 17, u64::MAX] {
+            assert!(matches!(
+                harness.executor().submit_object(&write, bytes),
+                Err(ExecutorError::Invalid(_))
+            ));
+        }
+        let sharded = Harness::start(TestStore::new(), CONFIG, layout(2, 0, 0), monotonic_clock());
+        assert!(matches!(
+            sharded.executor().submit_object(&write, 9),
+            Err(ExecutorError::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn stale_reports_cannot_reopen_a_failed_recovery() {
         let now = Arc::new(Mutex::new(1.0));
         let health = Health {
@@ -2003,18 +2091,7 @@ mod tests {
         let calls = Arc::clone(&store.calls);
         let harness = Harness::new(store, CONFIG);
         let executor = harness.executor();
-        let stale = executor
-            .ranged_job(
-                1,
-                Kind::Put,
-                &[StorageKey {
-                    group: 0,
-                    content_hash: "stale".to_owned(),
-                    page_offset: 0,
-                }],
-                &[1],
-            )
-            .unwrap();
+        let stale = executor.ranged_job(&put(1, "stale", 1)).unwrap();
         executor
             .begin_cache_generation("00000000000000000000000000000003")
             .unwrap();

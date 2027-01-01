@@ -66,14 +66,15 @@ def store_row_words(xl, words, first, K: gl.constexpr):
 @gluon.jit
 def gated_rows_loads(core, gate, norm_w, S: gl.constexpr, GATE_STRIDE: gl.constexpr):
     """Issue :func:`gated_rows_store`'s loads: the norm weight, then each
-    32-head-row chunk's attention output and gate logits."""
+    32-head-row chunk's attention output and gate logits. The head rows of a
+    partial last chunk past the step's rows load zeros."""
     # _rmsnorm_gated_kernel's layout over a head's 128 values, so each head
     # reduces in its order; a lane's 8 values are the 8 that rows_to_lds
     # gives it, so the words go to store_row_words unmoved.
     NL: gl.constexpr = gl.BlockedLayout([1, 8], [4, 16], [8, 1], [1, 0])
     HEADS: gl.constexpr = 1536 // 128
-    CHUNKS: gl.constexpr = S * HEADS // 32
-    gl.static_assert(S * HEADS % 32 == 0)
+    ROWS: gl.constexpr = S * HEADS
+    CHUNKS: gl.constexpr = (ROWS + 31) // 32
     d = gl.arange(0, 128, layout=gl.SliceLayout(0, NL))
     w = gl.load(norm_w + d)
     xs = ()
@@ -82,8 +83,18 @@ def gated_rows_loads(core, gate, norm_w, S: gl.constexpr, GATE_STRIDE: gl.conste
         head_row = i * 32 + gl.arange(0, 32, layout=gl.SliceLayout(1, NL))
         t = head_row // HEADS
         h = head_row % HEADS
-        xs += (gl.load(core + (t * 1536 + h * 128)[:, None] + d[None, :]),)
-        gs += (gl.load(gate + (t * GATE_STRIDE + h * 128)[:, None] + d[None, :]),)
+        x_at = (t * 1536 + h * 128)[:, None] + d[None, :]
+        g_at = (t * GATE_STRIDE + h * 128)[:, None] + d[None, :]
+        if (i + 1) * 32 <= ROWS:
+            xs += (gl.load(core + x_at),)
+            gs += (gl.load(gate + g_at),)
+        else:
+            # Each head row reduces in its own lanes, so the zero rows leave
+            # the step's rows' bits as they are. (d < 128 holds everywhere; it
+            # spreads the row mask over the head.)
+            ok = (head_row < ROWS)[:, None] & (d < 128)[None, :]
+            xs += (gl.load(core + x_at, mask=ok, other=0.0),)
+            gs += (gl.load(gate + g_at, mask=ok, other=0.0),)
     return w, xs, gs
 
 
@@ -92,8 +103,15 @@ def gated_rows_store(loaded, xl, S: gl.constexpr, EPS: gl.constexpr):
     """Stage ``rmsnorm_gated_sigmoid(core, gate, norm_w)``'s rows as
     ``rows_to_lds`` stages rows, bit for bit, from the raw 1536-column
     attention output and its gate logits that :func:`gated_rows_loads`
-    loaded."""
-    CHUNKS: gl.constexpr = S * (1536 // 128) // 32
+    loaded.
+
+    A partial last chunk stores its zero head rows too, past the step's rows
+    and past ``xl``'s extent, inside the LDS union ``xl`` views (the kernel
+    asserts they fit). No other view of the union is live there: the output
+    projection stage is each workgroup's first use of the union, and its
+    GEMVs read only ``xl`` and their own reduction buffer before their last
+    barrier."""
+    CHUNKS: gl.constexpr = (S * (1536 // 128) + 31) // 32
     w, xs, gs = loaded
     w = w.to(gl.float32)
     for i in gl.static_range(CHUNKS):

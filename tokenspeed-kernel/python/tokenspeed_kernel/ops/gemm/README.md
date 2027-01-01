@@ -157,8 +157,11 @@ alignment. It uses temporary split-K scratch outside the weights region.
 with one FP32 scale per output channel, as a 16-bit checkpoint quantizes at
 load. Activations stay 16-bit, so the only roundings past the weight's are
 the FP32 sums' and the output's. The `("gemm", "mv_fp8_weight")` operation
-takes up to `MV_FP8_WEIGHT_MAX_M` rows a launch, larger calls run in chunks of
-that many, and the Torch reference upcasts the weight a chunk at a time.
+dispatches chunks of up to `MV_FP8_WEIGHT_MAX_M` rows. A `wide_rows` kernel
+can take the whole call where its shape filter admits it; an explicit
+kernel override keeps the chunks. A launcher can split a call further to
+keep strided rows addressable. The Torch reference upcasts the weight a
+chunk at a time.
 
 `mv_weightless_rmsnorm_gated_sigmoid` normalizes, gates and projects one row
 through the `("gemm", "mv_weightless_rmsnorm_gated_sigmoid")` operation. A
@@ -472,6 +475,16 @@ which directly writes TMA-aligned int32 scales with initialized padding.
 GEMM consumes these packed scales without per-call copies or packing.
 The quantizer and DeepGEMM follow the global PDL setting and work in CUDA
 Graphs and on auxiliary streams. Default FP32-scale dispatch is unchanged.
+
+## Grouped BF16 projection
+
+`grouped_bf16_projection` returns contiguous `[tokens, groups, rows]` output
+so the next projection can flatten the last two dimensions without a copy.
+On gfx950 with a HIP 7.2 PyTorch build, writing a batched product into the
+transposed output can put values in the wrong rows. The PyTorch implementation
+uses a temporary contiguous batch when that view is strided, then copies
+the result into the requested layout. Single-token and single-group products
+still write directly to the output, as do other architectures and HIP builds.
 
 ## Grouped FP8 projection
 

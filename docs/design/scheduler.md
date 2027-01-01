@@ -47,6 +47,14 @@ Forward resources belong to the request's current FSM state. Admission may
 reuse a reference to those resources within one attempt; the reference must
 not cross a state transition or outlive the request.
 
+Keep data with the states that can use it. Before admission, storage, peer
+lookup and shared L2 preparation each have their own state in
+`fsm/admission_states.h`. They progress independently while a request waits.
+An unfinished local prompt carries its pacing counters from admission through
+each chunk. A mid-prefill retraction saves those counters in `ResumePrefilling`,
+including a deferred round counted after the victim was chosen. The final
+chunk drops them.
+
 ### Execution slots
 
 Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
@@ -177,7 +185,11 @@ list of the special cases with where each is handled, is the *Shared L2
 pool* entry of `event-loop.md`.
 
 - *Lookups.* A submitted prompt can enter a forward batch only when its
-  `AdmissionResources::shared_l2_lookup_state` is `kSettled`.
+  `AdmissionResources::shared_l2` has a settled result. The lookup states
+  distinguish an unanswered provisional probe, a provisional answer, an
+  outstanding final probe and a settled answer. While the final probe is
+  outstanding it keeps the provisional pins. Only the settled answer supplies
+  the KV reach and the number of full prefix pages to admission.
   During a forward, `StartProvisionalSharedL2Lookups()` probes Device
   and asks the pool about newly waiting prompts whose reusable prefix
   the Device does not cover. A provisional answer updates the waiting
@@ -195,8 +207,8 @@ pool* entry of `event-loop.md`.
   page the owner pinned under the answer's ticket; from there admission,
   junction cuts and load-back are the Host L2 code. The prompt's
   pre-admission state holds the entries
-  (`AdmissionResources::shared_l2_hit_blocks`): dropping it lets them go,
-  while a load-back the admission started holds its sources until its ACK.
+  in the lookup result. Dropping it lets them go, while a load-back the
+  admission started holds its sources until its ACK.
   Each plan drops a ticket's proxy entries from its answer's last one back,
   up to the first one a waiting prompt or a load-back still holds, and
   releases the tickets left without an entry: an entry nothing
@@ -1372,7 +1384,9 @@ produce a forward.
 <a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
-`maybeRetractForCapacity` fires when **no prefill made progress** this round
+`maybeRetractForCapacity` (`scheduler/operations/retraction.cpp`, which keeps
+retraction, restore, and readmission isolated from the ordinary forward path in
+`scheduler/operations/forward.cpp`) fires when **no prefill made progress** this round
 (`PlanBuild::NoPrefillProgress()`: nothing was admitted and no resident prefill
 advanced a chunk) and an admission failed for capacity. Decode steps do not
 count as progress — they release no capacity, so a round of pure decode leaves
@@ -1833,7 +1847,10 @@ that extends the prefix observed at lookup proceeds to Host reservation. The
 scheduler checks the current local hit and available Host capacity at reservation.
 Lookup and transfer can overlap another prompt's non-final chunk. The reader
 reserves only Host destinations for the fetch, subject to its per-rank byte
-limit. A completed fetch makes the prefix available in Host memory. When the
+limit. For versioned landings, `PeerTargetLeases`
+(`scheduler/peer_target_leases.h`) owns the active attempt mapping, destination
+Host block holds, and frozen-target state until retirement. A completed fetch
+makes the prefix available in Host memory. When the
 prefill policy selects the request, ordinary first-chunk admission rechecks
 the local Device and Host hits and grants the pages for load-back and suffix
 computation together.
@@ -1892,13 +1909,18 @@ Under `early`, a request starts in `Bootstrapping` and becomes a candidate
 with `pd::BootstrappedEvent`, once every Decode rank allocated its destination.
 Under `deferred`, a request starts in `Submitted` and can compute as soon as
 local resources allow, without any Decode announcement. Its destination has
-its own event, `pd::DestinationReadyEvent`
-(`Request::MarkDestinationReady`), which may come in any state: a prompt whose
-final result lands before it waits in `PrefillAwaitingDestination`, with its
-pages and request-pool slot, until the event moves it to `PrefillDone`, whose
-remote decode sends the KV. The policy is read where a final result makes that
-choice and where the prefill plan sets the capacity stop described in the
-following paragraph. A cancellation or a failed transfer (`pd::FailedEvent`)
+its own event, `pd::DestinationReadyEvent`. A grant can arrive during
+admission, between chunks, or in `PrefillAwaitingResult`. The final chunk's
+token-bearing result consumes the grant. Empty results from older chunks
+leave that wait intact. The waiting state rejects decode and ordinary finish.
+
+The result carries the draft candidates into `PrefillAwaitingDestination`
+when a grant is still missing, or directly into `PrefillDone` otherwise.
+These two states own the handoff. A late grant moves the waiting handoff
+to `PrefillDone`, where remote decode takes its candidates once. Duplicate
+grants after that point have no effect. The prefill plan also uses the
+allocation policy for the capacity stop described below. A cancellation or
+a failed transfer (`pd::FailedEvent`)
 ends a waiting prompt as it ends every pinned request: it parks in
 `PdTransferring` until the transfer stopped (`pd::TransferStoppedEvent`). The
 prompts waiting are bounded by the request pool's slots (`max_batch_size`) as
@@ -2219,13 +2241,19 @@ and is dropped with them. There is no queue to keep in step with the FSM: a
 request that finishes or aborts while suspended stops qualifying, and
 its `CacheBlockRef`s release what it held.
 
-**`fsm::Retracted` holds no Device pages.** It carries the request's token
-container and cache progress, the `RetractionImage` — per group an
+**`fsm::Retracted` holds no Device pages.** Only `CacheHistory` crosses
+the suspension. It contains the hash chain, publication boundaries, admission
+budget and other value metadata. The resident `CacheProgress` owns checkpoint
+blocks and their lifecycle handles. Retraction releases these before image
+placement, and restore builds fresh resident progress from the saved history.
+
+The suspended state carries the request's token container, that history
+and the `RetractionImage` — per group an
 `ImageTable` (`num_blocks`, `reclaimed_prefix_blocks`, `available_tokens`,
 and per data slot its `slot_index`, a pinned ref on the Host block that holds
 the bytes — an L2 entry with its `CacheKey`, or a snapshot-pool block with
 none) — the blob slot, the `ResumeShape` that names the state it resumes
-(`ResumePrefilling{window, reserve}`, `ResumePrefillDone{window, reserve}` or
+(`ResumePrefilling{window, pacing, reserve}`, `ResumePrefillDone{window, reserve}` or
 `ResumeDecoding{reserve}`), its `retraction_epoch` and `resumes_generation`
 stamp, and `image_stores`: a `StoreWait` on every op the image waits for —
 both legs' own ops and any earlier in-flight store carrying one of its keys.

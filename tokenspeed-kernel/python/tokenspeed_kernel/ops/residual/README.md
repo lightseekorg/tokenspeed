@@ -40,10 +40,19 @@ Shared GPU tests compare the kernels with the CPU equations.
 
 On SM107 the fused CuTe mixer covers up to 448 token rows for
 (4, 2560, 320) and 576 for (4, 2048, 256). Both use split-K 16 at 17–64
-rows and stream larger batches when the token tiles fit one resident
+rows and stream larger batches when the 64-row tiles fit one resident
 round. At width 2048, rows 65–96 keep the faster generic 16-row tile.
-Larger calls beyond each limit use GEMM/Triton. Selection uses actual
-token rows, independently of eager/graph execution or injection rows.
+
+For (4, 2560, 320) with injection, 96-row tiles beat split-K at 288 and
+320 rows in all five paired decode runs on a 212-CTA stream. Use them
+for 257–320 rows when 64-row tiles need a second round and 96-row tiles
+cover the whole range in one. The measurements used four resident workers
+and a five-tile split-K grid. Three workers cover only 288 rows, and at
+321 rows split-K needs six tiles. Without injection, 64-row tiles already
+cover 320 rows on that stream.
+
+Beyond the automatic limits, eager and graph execution both use
+GEMM/Triton with or without injection.
 Diagnostic overrides support up to 1,024 rows.
 
 Warmup prepares eligible plans and workspaces on the execution stream
@@ -81,8 +90,16 @@ can change greedy tokens. Exact-numerics execution retains the standard mixer.
 `triton_mhc_post` (`_mhc_post_hc4_triton_kernel`) widens its hidden tile to
 `min(2048, max(256, next_power_of_2(hidden_size)))` with four warps, reducing
 CTA scheduling and repeated `post`/`comb` coefficient loads while preserving
-the exact FP32 FMA accumulation order. Both `_mhc_post_hc4_triton_kernel` and
-`_mhc_pre_layer_norm_hc4_kernel` compute row base offsets in `int64` so token
+the exact FP32 FMA accumulation order. `_mhc_pre_layer_norm_hc4_kernel` and
+`triton_mhc_apply_pre_fp8_group32` (`_mhc_pre_layer_norm_fp8_group32_hc4_kernel`)
+run a single pass with four warps up to `hidden_size = 8192` (avoiding a
+second read of the four residual streams) and fall back to two tiled
+`block_d = 1024` passes for wider hidden sizes to bound register pressure.
+`triton_mhc_apply_pre_fp8_group32` emits group-32 UE8M0 scales in either
+`"canonical"` uint8 `[T, H / 32]` or `"packed"` MN-major int32 `[T, H / 128]`
+(`stride=(1, (T + 3) // 4 * 4)`) for DeepGEMM `fp8_projection`, keeping
+`scale_stride` as a runtime argument (`do_not_specialize`) so varying batch
+sizes compile once. All kernels compute row base offsets in `int64` so token
 batches spanning more than `2**31` elements never wrap.
 
 ## Engram gate
@@ -96,15 +113,29 @@ per stream while streaming keys with `evict_first`, and pass two loads the
 shared value once across all four streams (`hc=4`) and writes the gated update
 with `evict_first`.
 
+`mhc_post_normalized_dot_gate` (`triton_mhc_post_normalized_dot_gate`) fuses an
+unreduced `hc=4` mHC post-mapping with Engram's normalized dot-product gate in
+one two-pass tiled kernel (`block_d` up to 1,024 with two warps and scalar
+gate accumulators to keep vectorized loads and limit register pressure) on
+NVIDIA and AMD GPUs. Pass one forms the BF16-rounded post-mapped streams on
+the fly using the exact FP32 FMA order of `_mhc_post_hc4_triton_kernel`,
+requesting `evict_last` on the input residual and previous output to encourage
+cache reuse while streaming keys with `evict_first`; pass two reloads those
+tiles with `evict_first` to recompute the post-mapped tile, applies the shared
+value once, and writes the updated streams without materializing the
+intermediate post-mapped residual in HBM. False mask rows complete in a single
+pass writing only the post-mapped streams.
+
 A false token mask exits early without loading keys, weights, or values. An
 optional `out` buffer must either alias `residual` at the exact same address
 for an in-place update (skipping the residual copy on masked rows as well) or
-be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses the
-in-place path when finishing an unreduced `V41HCPost` produces an exclusively
-owned HC buffer. Tiling the FP32 variance and dot-product sums across
-`block_d` changes the FP32 reduction order relative to a single full-width
-reduction while preserving tight FP32/BF16 accuracy. Startup warmup
-precompiles both out-of-place and in-place specializations.
+be memory-disjoint from all inputs; `DeepseekV41Model._run_layer` uses
+`mhc_post_normalized_dot_gate` for unreduced `hc=4` CUDA `V41HCPost` inputs and
+keeps the in-place `out` path for other backends. Tiling the FP32 variance and
+dot-product sums across `block_d` changes the FP32 reduction order relative to
+a single full-width reduction while preserving tight FP32/BF16 accuracy. Startup
+warmup precompiles both out-of-place and in-place `normalized_dot_gate`
+specializations.
 
 On Ascend 950, a V4.1 layer with Engram materializes the four-stream BF16
 residual with TileKernels mHC post before the lookup and gate. After the gate,
@@ -198,6 +229,24 @@ versus 22.8&nbsp;microseconds at 1,152 rows and 465.6&nbsp;microseconds versus
 views with a non-unit hidden stride select `torch_mhc_stream_mean` on GPUs and
 NPUs, while tensors on any other device are averaged with `residual.mean(dim=1)`
 without going through kernel selection.
+
+## Column block add
+
+`column_block_add_` adds `source` into `target` in place, where `target` is a
+column block of a wider tensor (`wide[:, start : start + width]`) and `source`
+any `[rows, width]` tensor with unit column stride. PyTorch's `target += source`
+runs such a strided view through its generic elementwise kernel, one element per
+load; `triton_column_block_add` loads 16-byte vectors and computes the same FP32
+sum with one rounding to the target dtype, so the result has PyTorch's bits.
+
+Row offsets are `int64`; the row count is a runtime argument (no specialization),
+so one compile serves every batch size, while 16-aligned pointers and row strides
+keep vectorized accesses. At Kimi K3's 896-column block of 7168 on a 212-SM GPU,
+inside a CUDA graph, it takes 1.1 µs instead of 2.0 µs at 256 rows and 3.0 µs
+instead of 13.4 µs at 8192 rows. The Triton kernel serves NVIDIA and AMD GPUs;
+`torch_column_block_add` serves NPUs, and tensors off the GPU take
+`target += source` without kernel selection unless the call passes `override`
+or `solution`.
 
 ## Blackwell CuTe DSL mHC boundary
 

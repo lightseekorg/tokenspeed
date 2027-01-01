@@ -28,6 +28,7 @@ from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import select_kv_splits
 from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.tile128 import (
@@ -487,6 +488,7 @@ def _dense_launch_metadata(grid, kernel, args):
 # The split count and LSE strides follow the batch; output strides stay
 # 16-aligned. A mixed batch's decode rows read their top-k rows from its
 # first decode row on, at any offset of the forward's workspace.
+@cached_launch
 @gluon.jit(
     launch_metadata=_dense_launch_metadata,
     do_not_specialize=(

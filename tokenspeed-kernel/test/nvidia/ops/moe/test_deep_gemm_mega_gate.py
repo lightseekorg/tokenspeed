@@ -187,6 +187,142 @@ def test_bf16_mega_gate_image_bias_and_out_buffers() -> None:
     torch.testing.assert_close(got_weights, ref_weights, atol=2e-3, rtol=2e-3)
 
 
+def test_bf16_mega_gate_expert_dispatch_and_out_buffers() -> None:
+    """Verify fused in-kernel replica mapping and in-place out staging."""
+    from tokenspeed_kernel.ops.moe import ExpertDispatch
+
+    tokens, hidden, experts, top_k = 64, 512, 32, 2
+    gate_weight = torch.zeros(experts, hidden, device="cuda", dtype=torch.bfloat16)
+    gate_weight[0, 0] = 2.0
+    gate_weight[1, 1] = 1.5
+    hidden_states = torch.zeros(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    hidden_states[:, 0] = 2.0
+    hidden_states[:, 1] = 1.5
+
+    to_physical = torch.full((experts, 3), -1, device="cuda", dtype=torch.int32)
+    logical_count = torch.ones(experts, device="cuda", dtype=torch.int32)
+    for expert in range(experts):
+        to_physical[expert, 0] = expert
+    to_physical[0, :3] = torch.tensor([0, 32, 33], device="cuda", dtype=torch.int32)
+    logical_count[0] = 3
+    to_physical[1, :2] = torch.tensor([1, 34], device="cuda", dtype=torch.int32)
+    logical_count[1] = 2
+    dispatch = ExpertDispatch(to_physical, logical_count)
+
+    for ep_rank in (0, 2):
+        out_weights = torch.empty(tokens, top_k, device="cuda", dtype=torch.float32)
+        out_ids = torch.empty(tokens, top_k, device="cuda", dtype=torch.int64)
+        got_weights, got_ids = _route(
+            hidden_states,
+            gate_weight,
+            top_k,
+            1.0,
+            expert_dispatch=(dispatch, ep_rank),
+            out=(out_weights, out_ids),
+        )
+        assert got_weights is out_weights and got_ids is out_ids
+        expected = torch.empty(tokens, top_k, device="cuda", dtype=torch.int64)
+        for token_idx in range(tokens):
+            expected[token_idx, 0] = to_physical[0, (ep_rank + token_idx * 23333) % 3]
+            expected[token_idx, 1] = to_physical[1, (ep_rank + token_idx * 23333) % 2]
+        got_cw, got_ci = _canonicalize_routes(got_weights, got_ids)
+        exp_ci = torch.sort(expected, dim=-1).values
+        torch.testing.assert_close(got_ci, exp_ci, atol=0, rtol=0)
+        assert got_cw.shape == (tokens, top_k)
+
+
+def test_bf16_mega_gate_token_mask_and_cuda_graph_replay() -> None:
+    """Verify token_mask filler masking, dispatch fusion, and graph replay."""
+    from tokenspeed_kernel.ops.moe import ExpertDispatch
+
+    tokens, hidden, experts, top_k = 64, 512, 32, 4
+    hidden_states, gate_weight = _separated_inputs(tokens, hidden, experts, top_k, 19)
+    bias = torch.randn(experts, device="cuda") * 0.05
+    image_bias = torch.randn(experts, device="cuda") * 0.05
+    image_mask = (torch.arange(tokens, device="cuda") % 3) == 0
+
+    to_physical = torch.full((experts, 2), -1, device="cuda", dtype=torch.int32)
+    logical_count = torch.ones(experts, device="cuda", dtype=torch.int32)
+    for expert in range(experts):
+        to_physical[expert, 0] = expert
+    to_physical[0, :2] = torch.tensor([0, 32], device="cuda", dtype=torch.int32)
+    logical_count[0] = 2
+    dispatch = ExpertDispatch(to_physical, logical_count)
+    ep_rank = 1
+
+    ref_weights, ref_ids = _route(
+        hidden_states,
+        gate_weight,
+        top_k,
+        1.5,
+        correction_bias=bias,
+        image_bias=image_bias,
+        image_token_mask=image_mask,
+        expert_dispatch=(dispatch, ep_rank),
+    )
+
+    token_mask = torch.zeros(tokens, device="cuda", dtype=torch.bool)
+    token_mask[:37] = True
+    token_mask[50:55] = True
+    out_weights = torch.full((tokens, top_k), -9.0, device="cuda", dtype=torch.float32)
+    out_ids = torch.full((tokens, top_k), -9, device="cuda", dtype=torch.int64)
+
+    def launch() -> tuple[torch.Tensor, torch.Tensor]:
+        return _route(
+            hidden_states,
+            gate_weight,
+            top_k,
+            1.5,
+            correction_bias=bias,
+            image_bias=image_bias,
+            image_token_mask=image_mask,
+            token_mask=token_mask,
+            expert_dispatch=(dispatch, ep_rank),
+            out=(out_weights, out_ids),
+        )
+
+    # Warm eagerly before capture so DeepGEMM initializes barriers and JIT.
+    got_weights, got_ids = launch()
+    assert got_weights is out_weights and got_ids is out_ids
+    live = token_mask
+    filler = ~token_mask
+    torch.testing.assert_close(got_ids[live], ref_ids[live], atol=0, rtol=0)
+    torch.testing.assert_close(got_weights[live], ref_weights[live], atol=0, rtol=0)
+    assert (got_ids[filler] == -1).all()
+    assert (got_weights[filler] == 0.0).all()
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            launch()
+
+    for next_mask in (
+        torch.ones(tokens, device="cuda", dtype=torch.bool),
+        torch.zeros(tokens, device="cuda", dtype=torch.bool),
+        (torch.arange(tokens, device="cuda") % 2) == 0,
+    ):
+        token_mask.copy_(next_mask)
+        out_weights.fill_(-3.0)
+        out_ids.fill_(-3)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        if bool(next_mask.any()):
+            torch.testing.assert_close(
+                out_ids[next_mask], ref_ids[next_mask], atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                out_weights[next_mask], ref_weights[next_mask], atol=0, rtol=0
+            )
+        if bool((~next_mask).any()):
+            assert (out_ids[~next_mask] == -1).all()
+            assert (out_weights[~next_mask] == 0.0).all()
+
+
 def test_bf16_mega_gate_unpadded_exact_out() -> None:
     """Exact token counts write the caller's buffers and match the reference."""
     hidden, experts, top_k = 512, 64, 4
@@ -431,20 +567,23 @@ image_bias = torch.randn(experts, device="cuda")
 def route(tokens: int) -> None:
     x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
     image_mask = torch.zeros(tokens, device="cuda", dtype=torch.bool)
+    token_mask = torch.ones(tokens, device="cuda", dtype=torch.bool)
     for image in ({}, {"image_bias": image_bias, "image_token_mask": image_mask}):
-        moe_topk(
-            None,
-            top_k,
-            "sqrt_softplus",
-            "topk",
-            True,
-            2.5,
-            correction_bias=bias,
-            hidden_states=x,
-            gate_weight=weight,
-            override="deep_gemm_bf16_mega_gate",
-            **image,
-        )
+        for mask in ({}, {"token_mask": token_mask}):
+            moe_topk(
+                None,
+                top_k,
+                "sqrt_softplus",
+                "topk",
+                True,
+                2.5,
+                correction_bias=bias,
+                hidden_states=x,
+                gate_weight=weight,
+                override="deep_gemm_bf16_mega_gate",
+                **image,
+                **mask,
+            )
 
 num_sms = torch.cuda.get_device_properties(0).multi_processor_count
 for warm_tokens in mega_gate_warmup_token_counts(

@@ -23,6 +23,7 @@
 from typing import Any
 
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 
 def _expert_mm_metadata(
@@ -716,6 +717,7 @@ def _next_power_of_2(value):
 GLUON_BLOCK_SCALED_ROUTES_MM_OPTIONS = {"waves_per_eu": 2, "W_TILED": False}
 
 
+@cached_launch
 @gluon.jit(
     do_not_specialize=["route_count", "num_programs"],
     launch_metadata=_expert_mm_metadata,
@@ -1285,6 +1287,7 @@ def _decode_k_step(
     return updated
 
 
+@cached_launch
 @gluon.jit(
     do_not_specialize=["route_count", "num_programs"],
     launch_metadata=_expert_mm_metadata,

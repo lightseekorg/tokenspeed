@@ -34,7 +34,9 @@ from tokenspeed_kernel.ops.communication.triton import (
     all_gather_inner,
     create_state,
 )
+from tokenspeed_kernel.ops.gemm import MV_FP8_WEIGHT_MAX_M
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
+from tokenspeed_kernel.ops.gemm import mv_fp8_weight
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling.cute_dsl import (
     DistArgmaxState,
@@ -96,6 +98,7 @@ from tokenspeed.runtime.sampling.logits_layout import (
 )
 from tokenspeed.runtime.sampling.utils import (
     gather_token_logprobs,
+    gather_token_logprobs_torch,
     top_token_logprobs,
 )
 from tokenspeed.runtime.utils import get_colorful_logger
@@ -226,6 +229,12 @@ class VocabParallelArgmax:
         self.vocab_offset = vocab_offset
 
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
+        # One launch where the group's prepared word MAX serves the rows.
+        ids = get_global_backend().vocab_argmax(
+            logits, self.tp_group, self.vocab_offset
+        )
+        if ids is not None:
+            return ids
         keys = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
         vocab_parallel_argmax_keys(logits, vocab_offset=self.vocab_offset, out=keys)
         if not get_global_backend().try_word_max(keys, self.tp_group):
@@ -426,6 +435,13 @@ class LogitsProcessor(nn.Module):
         self.config = config
         self.skip_all_gather = skip_all_gather
         self.do_argmax = do_argmax
+        # Bind hidden rows now. Only the verifier has the completed grammar mask.
+        self.decode_argmax: (
+            Callable[
+                [torch.Tensor], Callable[[torch.Tensor | None], torch.Tensor] | None
+            ]
+            | None
+        ) = None
         self.dp_sampling_enabled = False
         self.dp_num_tokens_per_req = 1
         self.dp_sampling_min_bs = 0
@@ -597,14 +613,19 @@ class LogitsProcessor(nn.Module):
         Plain TP vocabulary sharding, without the attention-DP row exchanges or
         DP sampling, which the vocabulary-shard consumers all require.
         """
+        return not (
+            self.skip_all_gather or self.dp_lm_head_tp
+        ) and self._projects_head_columns(lm_head)
+
+    def _projects_head_columns(self, lm_head: VocabParallelEmbedding) -> bool:
+        """Whether every rank projects whole columns of one unquantized
+        vocab-parallel head, without DP sampling."""
         # Plain vocab-parallel heads only (a replicated or absent head has no
         # vocabulary shard).
         if not isinstance(lm_head, VocabParallelEmbedding):
             return False
         return not (
             self.tp_size <= 1
-            or self.skip_all_gather
-            or self.dp_lm_head_tp
             or self.dp_sampling_enabled
             # A quantized head's method; a dense head's (Inkling2's FP32
             # output) only chooses the GEMM's output precision.
@@ -614,14 +635,29 @@ class LogitsProcessor(nn.Module):
             )
         )
 
+    @property
+    def head_rows_replicated(self) -> bool:
+        """Whether every rank of the head's group projects the same rows: no
+        attention-DP head spans DP replicas, so none gathers their rows."""
+        return not self._head_spans_dp
+
     def gathers_shard_projections(self, lm_head: VocabParallelEmbedding) -> bool:
         """Whether the gathered logits are the ranks' ``_project_logits`` side by side.
 
         Equal, unpadded shards without added tokens tile the vocabulary, and
         nothing scales or caps the logits after the projection. A processor
         that caps them elsewhere than ``sampled_shard_softcap`` overrides this.
+        An attention-DP head within one attention TP group also qualifies: its
+        ranks project the same rows and gather the shards without a row exchange.
         """
-        if not self.projects_vocab_shards(lm_head):
+        if not (
+            self.projects_vocab_shards(lm_head)
+            or (
+                self.dp_lm_head_tp
+                and self.head_rows_replicated
+                and self._projects_head_columns(lm_head)
+            )
+        ):
             return False
         shard = lm_head.shard_indices
         columns = int(shard.num_org_elements)
@@ -646,8 +682,9 @@ class LogitsProcessor(nn.Module):
         ``forward`` then returns ``next_token_logits=None`` with
         ``vocab_shard`` set, and skips the whole-row vocab all-gather and the
         softcap, which the sampler's selection or its own whole-row gather
-        applies. Prompt logprobs still gather whole rows. Call once after
-        construction and before the first forward.
+        applies. A fused greedy verifier may instead receive a deferred
+        projection that also consumes its mask. Prompt logprobs still gather
+        whole rows. Call once after construction and before the first forward.
 
         Args:
             lm_head: The vocab-parallel head the processor projects through.
@@ -911,6 +948,14 @@ class LogitsProcessor(nn.Module):
         self._LOGITS_DIST_ARGMAX_STATES[key] = state
         return state
 
+    def can_fuse_decode_head(self) -> bool:
+        """Whether this target can replace dense decode logits with distributed IDs."""
+        return (
+            (self.do_argmax or self._sampled_shard_start is not None)
+            and not self.dp_lm_head_tp
+            and self._dist_argmax_eligible()
+        )
+
     def _dist_argmax_eligible(self) -> bool:
         # The kernel's cross-rank reduce is a single warp shuffle.
         return (
@@ -1052,7 +1097,7 @@ class LogitsProcessor(nn.Module):
         )
         if empty_selection and logits_metadata.input_logprob_rows is not None:
             raise ValueError("selected logits rows cannot provide input logprobs")
-        input_token_logprobs = input_top = None
+        input_token_logprobs = input_top = input_token_ids_logprobs = None
         if logits_metadata.needs_prompt_scoring(
             self.tp_group if self._head_spans_dp else None
         ):
@@ -1060,8 +1105,10 @@ class LogitsProcessor(nn.Module):
                 # The prompt exchange also supplies the sampled projection's
                 # row counts. Keep them local to this invocation.
                 logits_metadata = dataclasses.replace(logits_metadata)
-            input_token_logprobs, input_top = self.compute_input_token_logprobs(
-                hidden_states, lm_head, logits_metadata, shard
+            input_token_logprobs, input_top, input_token_ids_logprobs = (
+                self.compute_input_token_logprobs(
+                    hidden_states, lm_head, logits_metadata, shard
+                )
             )
 
         # Cache-only chunks may have no logits rows. DP heads still join
@@ -1146,19 +1193,39 @@ class LogitsProcessor(nn.Module):
         # Compute logits for the sampled tokens.
         vocab_shard = None
         next_token_ids = None
+        deferred_argmax = None
+        select = None
+        if (
+            self.decode_argmax is not None
+            and logits_metadata.forward_mode.is_decode()
+            and logits_metadata.input_logprob_rows is None
+            # DFlash2 sets decode_query_indptr together with the adaptive
+            # layout. Packed rows require the ordinary logits before masking.
+            and logits_metadata.adaptive_verify_layout is None
+            and shard is None
+            and not self.dp_lm_head_tp
+        ):
+            select = self.decode_argmax(pruned_states)
         if self._sampled_shard_start is not None:
             # The sampler selects per shard, or gathers whole rows itself
             # through the same tail as the whole-row path.
             logits_layout_plan = None
             sampled_logits = None
-            vocab_shard = self.sampled_vocab_shard(
-                self._project_logits(pruned_states, lm_head, None), lm_head
-            )
+            if select is not None:
+                deferred_argmax = select
+            else:
+                vocab_shard = self.sampled_vocab_shard(
+                    self._project_logits(pruned_states, lm_head, None), lm_head
+                )
         else:
             logits_layout_plan = self._resolve_logits_layout_plan(
                 pruned_states, logits_metadata
             )
-            if self.do_argmax and self.dp_lm_head_tp:
+            if self.do_argmax and select is not None and logits_layout_plan is None:
+                next_token_ids = select(None)
+            if next_token_ids is not None:
+                sampled_logits = None
+            elif self.do_argmax and self.dp_lm_head_tp:
                 sampled_logits, next_token_ids = self._get_dp_greedy_output(
                     pruned_states,
                     lm_head,
@@ -1211,6 +1278,10 @@ class LogitsProcessor(nn.Module):
             hidden_states=hidden_states_to_store,
             logits_layout_plan=logits_layout_plan,
             vocab_shard=vocab_shard,
+            deferred_argmax=deferred_argmax,
+            deferred_argmax_rows=(
+                pruned_states.shape[0] if deferred_argmax is not None else None
+            ),
             untransposed_vocab_size=(
                 self.config.vocab_size
                 if sampled_logits is not None and sampled_logits.ndim == 3
@@ -1219,6 +1290,7 @@ class LogitsProcessor(nn.Module):
             input_token_logprobs=input_token_logprobs,
             input_top_logprobs_val=None if input_top is None else input_top[0],
             input_top_logprobs_idx=None if input_top is None else input_top[1],
+            input_token_ids_logprobs_val=input_token_ids_logprobs,
         )
 
     def _query_shard(self, logits_metadata: LogitsMetadata) -> QueryShardPlan | None:
@@ -1255,7 +1327,11 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
         shard: QueryShardPlan | None,
-    ) -> tuple[torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        torch.Tensor | None,
+    ]:
         """Logprob of each named prompt row's next token, position-chunked.
 
         The rows (``logits_metadata.input_logprob_rows``) are pushed through the
@@ -1300,12 +1376,22 @@ class LogitsProcessor(nn.Module):
         value equals its own top-k entry bit for bit. Top-k is taken in
         torch's logprob order only (the ingress refuses it otherwise).
 
+        With the plan's token ids (the requests' ``token_ids_logprob_rows``)
+        the loop computes each chunk's fp32 log-softmax once and reads the
+        prompt logprobs, the top-k and the requested ids from that one
+        tensor, so the value at a row's own target is that row's prompt
+        logprob bit for bit. The ids are this rank's own rows', like the
+        targets, so nothing about them is exchanged. A forward without token
+        ids runs as before. Torch's logprob order only, like top-k.
+
         Returns:
             fp32 ``[plan rows]`` logprobs in row order, the whole plan's, and
             with a ``top_k`` the ``([plan rows, top_k]`` fp32 values,
             ``[plan rows, top_k]`` int64 ids``) of each row's most likely next
-            tokens, most likely first; None without one. A peer participating
-            only in the head exchanges returns two None values.
+            tokens, most likely first; None without one. With token ids,
+            their fp32 ``[ids]`` logprobs flat in row then id order; None
+            without any. A peer participating only in the head exchanges
+            returns three None values.
 
         Raises:
             ValueError: The model narrowed its logits rows (``hidden_states``
@@ -1330,7 +1416,7 @@ class LogitsProcessor(nn.Module):
             logits_metadata.lm_head_row_counts = [n for n, _, _ in headers]
             prompt_counts = [n for _, n, _ in headers]
             if not any(prompt_counts):
-                return None, None
+                return None, None, None
             chunk_tokens = min(chunk for _, n, chunk in headers if n)
             if chunk_tokens <= 0:
                 raise ValueError("input_logprob_chunk_tokens must be positive")
@@ -1393,6 +1479,18 @@ class LogitsProcessor(nn.Module):
                 "top-k prompt logprobs need --logprob-order torch, not "
                 f"{self.logprob_order}"
             )
+        token_id_out = None
+        if plan.token_ids is not None:
+            if self.logprob_order != "torch":
+                raise ValueError(
+                    "token id prompt logprobs need --logprob-order torch, not "
+                    f"{self.logprob_order}"
+                )
+            token_id_out = torch.empty(
+                plan.token_ids.shape[0],
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
         out = torch.empty(num_rows, dtype=torch.float32, device=hidden_states.device)
         top = None
         if top_k > 0:
@@ -1428,17 +1526,31 @@ class LogitsProcessor(nn.Module):
                 require_full_vocab=True,
             )
             if begin < end:
-                out[begin:end] = gather_token_logprobs(
-                    logits,
-                    plan.targets[begin:end],
-                    logprob_order=self.logprob_order,
-                )
+                logprobs = None
+                if token_id_out is None:
+                    out[begin:end] = gather_token_logprobs(
+                        logits,
+                        plan.targets[begin:end],
+                        logprob_order=self.logprob_order,
+                    )
+                else:
+                    # One fp32 log-softmax for the chunk: its prompt logprobs,
+                    # its top-k and its requested ids are read from it.
+                    logprobs = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
+                    out[begin:end] = gather_token_logprobs_torch(
+                        logits, plan.targets[begin:end], logprobs=logprobs
+                    )
+                    lo, hi = plan.token_id_offsets[begin], plan.token_id_offsets[end]
+                    token_id_out[lo:hi] = logprobs[
+                        plan.token_id_rows[lo:hi] - begin, plan.token_ids[lo:hi]
+                    ]
                 if top is not None:
                     top[0][begin:end], top[1][begin:end] = top_token_logprobs(
-                        logits, top_k
+                        logits, top_k, logprobs=logprobs
                     )
+                del logprobs
             del logits
-        return (out, top) if local_plan else (None, None)
+        return (out, top, token_id_out) if local_plan else (None, None, None)
 
     def _gather_lm_head_counts(self, *counts: int) -> list[list[int]]:
         """Exchange host-known counts without synchronizing the forward stream."""
@@ -1518,6 +1630,15 @@ class LogitsProcessor(nn.Module):
             )
         cast_hidden = hidden_states.to(lm_head.weight.dtype)
         if current_platform().is_amd:
+            fp8 = getattr(lm_head, "fp8_weight", None)
+            if (
+                fp8 is not None
+                and cast_hidden.is_cuda
+                and fp8.shape[0] == lm_head.weight.shape[0]
+                and cast_hidden.shape[0] <= MV_FP8_WEIGHT_MAX_M
+            ):
+                # A head with an E4M3 copy (a scale a row): half the bytes.
+                return mv_fp8_weight(cast_hidden, fp8, lm_head.fp8_scale)
             return kernel_mm(cast_hidden, lm_head.weight)
         if self._use_fused_lm_head:
             return _lm_head_matmul(cast_hidden, lm_head.weight)

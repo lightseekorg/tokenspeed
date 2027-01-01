@@ -262,6 +262,23 @@ checkpoint contracts are unchanged. The PDL adapter wraps the upstream
 variant table and reapplies the public API decorator, retaining logging, tensor
 dumps, trace generation and the input validation inside the API body.
 
+On SM107, dense FP32 scans that return a final state and write
+caller-supplied checkpoints use identity read and write indices when the
+state fits in one eighth of V's bytes. The comparison includes graph padding.
+This selects FlashInfer's checkpoint cursor without changing row order or
+checkpoint layout. The final state starts as a copy of the restored input
+because indexed writes skip empty rows. Startup warms both reachable variants
+on one scratch chunk, even when the largest captured graph is too small.
+
+For BF16 V and 128-wide keys the budget is 2,048 tokens per physical row.
+On SM107 (16 query heads, 48 value heads, interval 256) paired scan timings
+including index creation and the copy saved 10–14, 23–31 and 49–64 µs per
+layer at 1,024, 2,048 and 4,096 tokens per row. These are median savings
+across one and four rows, eager and graph replay, with PDL on and off.
+Including output normalization and stores in a four-row eager run, the
+1,024-token saving (5 µs) was below repeat variation (15 µs), while 2,048
+saved 24 µs. Other architectures keep dense addressing pending measurements.
+
 `flashinfer_rubin_gdn_decode_step` (`flashinfer_rubin`) calls the installed
 PR6604 T=1 kernel for BF16 input/state and K=V=128. It reads aligned projection
 and page-strided state views directly. Unaligned input views are copied to
@@ -553,9 +570,28 @@ history loop.
 The NVIDIA BF16 dot path uses a wider value tile in this case.
 
 A retained round updates the dense state when the next window would
-overflow the arena, a page moves or a request ends. On gfx950, the workgroups
-for each page are adjacent in the launch grid. Even a single active request
-can distribute its checkpoint tiles across the device.
+overflow the arena, a page moves or a request ends. `triton_gdn_retained_round`
+runs a two-stage compact work-stealing launch instead of a sparse
+`(batch, layers, splits)` grid:
+
+1. `gdn_retained_round_select_kernel` updates per-row prepared metadata (or
+   `slot_state` on `ACCEPT=True`) and compacts only rows requiring a dense
+   fold (`overflow | (source != dest)` on prepare; ended requests on commit)
+   into either caller-provided `round_scratch`/`round_count` buffers or the
+   shared Triton workspace.
+2. For single-tile FP32 prepares (`capacity <= 16`, `K <= 128`),
+   `gdn_retained_round_head_fold_kernel` distributes `(selected_row, layer,
+   value_head)` work evenly across all SMs (`num_warps=4` on NVIDIA), loads
+   normalized keys and decay weights once per value head, and streams `BV = 16`
+   state strips with `evict_first` (eliminating per-CTA serial tile loops and
+   cross-rank wave quantization skew). Other shapes, dtypes, capacities, and
+   `ACCEPT=True` commits with conv-tap writeback use
+   `gdn_retained_round_compact_tile_kernel` over the same compacted row list
+   (with a small `2 * sm_count` grid on `ACCEPT=True` so empty-exit launches
+   complete quickly). When supported, all three stages chain via Programmatic
+   Dependent Launch (PDL), and prepare callers may pass `fold_stream`,
+   `fold_ready_event`, and `fold_done_event` to overlap the dense fold with
+   independent full-attention, draft, and input preparation on the main stream.
 
 Retained verify convolution shares the pre-convolution ring update with
 KDA. GDN seeds an empty execution slot from the dense input page, then

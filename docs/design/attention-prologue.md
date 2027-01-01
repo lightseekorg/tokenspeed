@@ -437,10 +437,16 @@ packs K/V with the native E2M1x2 conversion. Both FP4 scale layouts share the
 same byte contract and padding rules.
 
 The QSA indexer keeps raw keys in BF16. Compressed keys default to BF16
-independently of the KV format. With `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1`,
-target and draft each store a single E4M3 index after normalization and RoPE.
-This experimental FlatKV option can change block selection and excludes
-bitwise numerics and monokernel decode.
+independently of the KV format. Two mutually exclusive experimental FlatKV options
+store a single E4M3 index after normalization and RoPE.
+
+* `TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX=1` applies to both target and draft.
+* `TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX=1` applies only to the target.
+  The draft index stays in BF16.
+  Without a draft, both options give the same layout.
+
+Both options can change block selection. They require BF16 projections on
+NVIDIA SM90+ and are incompatible with bitwise numerics and monokernel decode.
 
 Ascend native DSA exposes BF16 KV cache storage in the runtime.
 
@@ -479,6 +485,18 @@ The tiled Triton kernel beats the CUDA `embedding.rope` with its fused K/V
 store at every size measured (1 to 8192 tokens, 64 to 512 wide heads), so no
 CUDA GQA solution remains. Without a norm the two solutions agree byte for byte
 on a native cache, since both round once.
+
+A packed FP8 decode projection may fold the GQA prologue into its own
+launches, through its own operator:
+`("attention", "fp8_projection_prologue")` takes the FP8 rows and the packed
+`Q | K | V | gate` weight, and its prologue launch sums the GEMM's split-K
+parts itself, so the projection's own sum costs no launch. It returns the query
+and the gate and writes K/V with the bits of the FP8 projection followed by
+`gqa_prologue`. A model takes it where `fp8_projection_prologue_folds` finds a
+kernel, with the head steps, cache target and query dtype its attention layer
+states (`PagedAttention.prologue_request`), and otherwise runs the two
+operators. An override of `gqa_prologue` also selects the two operators, since
+the folded launch would bypass the kernel it names.
 
 `("attention", "mla_prologue")`: RoPE of the query and latent key parts,
 FP8 quantization of the query for an FP8 cache, and the latent write into a
@@ -698,13 +716,22 @@ pool factory with the corresponding read/write operations.
 
 ### V4.1 fused attention
 
-On supported Blackwell configurations, V4.1 decode keeps a separate prepared
-copy of the query and grouped output projection weights. The query projection
+On supported Blackwell configurations, V4.1 prepares the query and grouped
+output projection weights in FlashMLA order. The query projection
 returns the fused attention layout without applying RoPE. Selected attention
 then applies Q RoPE, the existing softmax and sink, inverse output RoPE, and
 per-32 FP8 quantization; the matching output projection consumes those codes
 and packed scales directly. The latent query norm remains before its projection.
 DSpark decode uses the same contract over its BF16 window workspace.
+
+At a global KV source with an index stream, fused decode starts the
+compressor and cache write as soon as the hidden states are ready. The
+caller stream projects QKV, normalizes the query latent and computes the
+joint main and index queries. The index stream waits for that result before
+using its slice. The caller writes the sliding window without waiting for
+the global KV write. Only a joint query produced on the index stream needs
+a checkpoint. Attention reads both caches after the streams join.
+Layers that reuse another layer's global KV have no write to move forward.
 
 The native epilogue requires eight query heads per output group. Unsupported
 head or projection geometry and distributed partial attention retain the regular
@@ -714,9 +741,13 @@ sets the FP8 layout and each caller supplies one destination row per query.
 The output projection reads the entire batch or graph bucket.
 Skipped prefill rows stay zero. Slices retain the parent stride of the packed
 scales. Operator QCP exchanges BF16 heads, and model query shards rotate Q
-at their source positions. Both use the regular path. Prepared copies are
-nonpersistent buffers, refreshed in place from the canonical checkpoint after
-weight updates so captured graphs retain their addresses.
+at their source positions. Both use the regular path. Under model QCP,
+DSpark still decodes replicated window rows and can use fused attention.
+
+Fused layers permute `wq_b.weight` and `wo_a.weight` in place when
+loading a raw checkpoint. Joint Q uses the same storage for its main and
+indexer rows. Rank-sharded state stores the runtime order directly. Rebuild
+older shards from the original checkpoint when changing projection layouts.
 
 In a breakable prefill graph, eager attention fills a bucket-sized FP8 buffer
 and clears its padding, or the entire buffer on an idle rank. The next segment

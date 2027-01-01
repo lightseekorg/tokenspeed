@@ -92,7 +92,13 @@ def _case(rank: int) -> None:
     drafter.hidden_size = _HIDDEN
     drafter.lm_head, drafter.logits_processor = head, processor
     states, slots = bind_greedy_block(
-        drafter, _BS, _WIDTH, _VOCAB, device, point_proposals=False
+        drafter,
+        _BS,
+        _WIDTH,
+        _VOCAB,
+        device,
+        point_proposals=False,
+        shares_dp_head=False,
     )
     processor.prepare_communication(head)
     hidden = torch.randn(

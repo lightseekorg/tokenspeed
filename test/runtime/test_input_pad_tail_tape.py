@@ -123,10 +123,14 @@ def test_the_scrub_costs_one_launch():
     taped_k, taped_c = _count_device_work(
         lambda: ib._pad_tape.run({Reg.TOKENS: 4, Reg.BS: 2})
     )
+    ib._pad_tape_regs.copy_(torch.tensor([2, 0, 4, 0]))
+    uploaded = _count_device_work(lambda: ib._pad_tape.run_uploaded(ib._pad_tape_regs))
     plain_k, _ = _count_device_work(lambda: _torch_scrub(_make(), 4, 2))
     assert plain_k >= 7, plain_k
     assert taped_k == 1, taped_k
     assert taped_c <= 1, taped_c
+    # A fill stages the registers with its rows, so its scrub copies nothing.
+    assert uploaded == (1, 0), uploaded
 
 
 def test_a_cpu_input_buffer_keeps_the_torch_path():

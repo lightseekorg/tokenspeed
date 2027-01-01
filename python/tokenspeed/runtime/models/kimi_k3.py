@@ -85,6 +85,7 @@ from tokenspeed_kernel.ops.communication.peer_weights import (
 )
 from tokenspeed_kernel.ops.gemm import (
     RouterLogitPartials,
+    gemms_beside_concurrent_work,
     kimi3_mla_qkv_gate_projection,
     kimi3_qkvfab_projection,
     kimi3_router_logit_partials,
@@ -4129,9 +4130,14 @@ class KimiLinearMoE(nn.Module):
                     if shared_activated is None:
                         # The TP partial stays live until RS on this same stream.
                         # Intervening routed communication uses the separate EP group.
-                        shared_output = self.shared_experts(
-                            hidden_states, down_out=shared_out
-                        )
+                        with (
+                            gemms_beside_concurrent_work()
+                            if self.moe_alltoall is not None and fork.overlaps
+                            else nullcontext()
+                        ):
+                            shared_output = self.shared_experts(
+                                hidden_states, down_out=shared_out
+                            )
                     else:
                         shared_output = kimi3_shared_down_projection(
                             shared_activated, self.shared_experts.down_proj.weight
@@ -4442,10 +4448,16 @@ class KimiLinearMoE(nn.Module):
                 )
                 fork.record_checkpoint()
                 if shared_partial is None:
-                    shared_partial = self.shared_experts(
-                        hidden_states,
-                        down_out=shared_out,
-                    )
+                    # Beside the mailbox gather and the quantize, which cannot fill the GPU themselves.
+                    with (
+                        gemms_beside_concurrent_work()
+                        if fork.overlaps and down_proj.publishes_to_mailbox(num_tokens)
+                        else nullcontext()
+                    ):
+                        shared_partial = self.shared_experts(
+                            hidden_states,
+                            down_out=shared_out,
+                        )
                 if num_tokens <= K3_SHARED_RS_MAX_TOKENS:
                     shared_shard = self.comm.shared_rs(shared_partial)
                 elif prefix_is_sharded and self.comm.row_columns_ready(num_tokens):

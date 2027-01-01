@@ -114,8 +114,8 @@ def _kv_producer_options(
         "dense_tp_size": mapping.dense.tp_size,
         "moe_tp_size": mapping.moe.tp_size,
         "moe_ep_size": mapping.moe.ep_size,
-        # Large prefill calls attend through another kernel; listed only when
-        # on, so deployments without it keep their identity.
+        # Follow the resolved QSA prefill policy, including automatic direct
+        # reads. Ordinary prefill keeps its original cache identity.
         **(
             {"enable_qsa_prefill_bf16_scratch": True}
             if args.enable_qsa_prefill_bf16_scratch
@@ -124,7 +124,7 @@ def _kv_producer_options(
     }
 
 
-def mooncake_store_library() -> str:
+def mooncake_store_library(*, option: str = "--kvstore-storage-backend") -> str:
     """The Mooncake store library the engine host loads:
     ``TOKENSPEED_MOONCAKE_STORE_LIBRARY``, else the store's C ABI the
     installed Mooncake wheel ships."""
@@ -135,9 +135,7 @@ def mooncake_store_library() -> str:
         return override
     spec = importlib.util.find_spec("mooncake")
     if spec is None or not spec.submodule_search_locations:
-        raise ImportError(
-            "Please install Mooncake to use --kvstore-storage-backend mooncake."
-        )
+        raise ImportError(f"Please install Mooncake to use {option} mooncake.")
     path = os.path.join(spec.submodule_search_locations[0], "libmooncake_store.so")
     if not os.path.exists(path):
         raise RuntimeError(

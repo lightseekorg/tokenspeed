@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     verify_chain_greedy as _verify_chain_greedy_cuda,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
+    verify_chain_greedy_finish,
     verify_chain_target_sampled,
     verify_tree,
 )
@@ -276,7 +277,7 @@ def verify_packed_chain_greedy(
 
 class GreedySamplingBackend(SamplingBackend):
     """Greedy-only backend: argmax for single-step, chain-greedy verify for
-    multi-step verification. No flashinfer / min_p / penalty machinery, no
+    multi-step verification. No min_p or penalty machinery, no
     coin buffers. Verify uses the fused CUDA kernel when available; falls
     back to the shared Triton target-token verifier on CUDA/ROCm and a
     pure-torch implementation on other devices.
@@ -286,13 +287,13 @@ class GreedySamplingBackend(SamplingBackend):
 
     Single-step reads only the grammar mask of sampling_info. verify() also
     treats every request as greedy — stochastic verification is not
-    supported. Intended as the default backend and as a fallback when
-    flashinfer is unavailable."""
+    supported. Select this backend explicitly for argmax-only serving."""
 
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     supports_tree_verify = True
     supports_packed_verify = True
+    verify_reads_slots = False
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         super().__init__(config)
@@ -446,17 +447,19 @@ class GreedySamplingBackend(SamplingBackend):
             sampling_info.apply_vocab_mask(
                 logits=logits, vocab_mask=sampling_info.vocab_mask
             )
-        bs = logits.shape[0] if shard is None else shard.logits.shape[0]
         if shard is not None:
+            bs = shard.logits.shape[0]
             tokens = self._vocab_shard_argmax(
                 shard, sampling_info.vocab_mask, self._sample_token_buf[:bs]
             )
         elif logits_output.next_token_ids is not None:
+            bs = logits_output.next_token_ids.shape[0]
             tokens = self._sample_token_buf[:bs].copy_(logits_output.next_token_ids)
         else:
+            bs = logits.shape[0]
             tokens = sampling_argmax(logits, out=self._sample_token_buf[:bs])
 
-        # TP-rank sync (rank 0 wins), mirrors FlashInferSamplingBackend.sample.
+        # TP-rank sync (rank 0 wins).
         # All-gathered logits are not bit-identical across ranks, so per-rank
         # argmax can diverge; an unsynced token id desyncs batch composition and
         # deadlocks a downstream model all-reduce.
@@ -487,6 +490,7 @@ class GreedySamplingBackend(SamplingBackend):
             raise ValueError("packed greedy verification requires plain chain sampling")
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        self.force_applied = False
         if tree is None:
             # Both laws are point masses. Once the producer and its selected
             # mass have been validated by the executor, RS accepts exactly
@@ -520,12 +524,9 @@ class GreedySamplingBackend(SamplingBackend):
         # Per-draft-position grammar bitmask. Full-width masks are request-major;
         # the executor has already gathered packed masks into target-logit order.
         # A vocabulary shard applies the mask while it selects.
-        if shard is None and sampling_info.vocab_mask is not None:
-            sampling_info.apply_vocab_mask(
-                logits=logits,
-                vocab_mask=sampling_info.vocab_mask,
-            )
-        if shard is not None:
+        if logits_output.deferred_argmax is not None:
+            target_predict = logits_output.deferred_argmax(sampling_info.vocab_mask)
+        elif shard is not None:
             assert self._vocab_shard_ids is not None
             target_predict = self._vocab_shard_argmax(
                 shard,
@@ -533,8 +534,17 @@ class GreedySamplingBackend(SamplingBackend):
                 self._vocab_shard_ids[: shard.logits.shape[0]],
             )
         elif logits_output.next_token_ids is not None:
+            if sampling_info.vocab_mask is not None:
+                raise ValueError(
+                    "precomputed greedy IDs cannot apply a vocabulary mask"
+                )
             target_predict = logits_output.next_token_ids
         else:
+            if sampling_info.vocab_mask is not None:
+                sampling_info.apply_vocab_mask(
+                    logits=logits,
+                    vocab_mask=sampling_info.vocab_mask,
+                )
             target_predict = sampling_argmax(logits)
         if query_start_loc is None:
             target_predict = target_predict.reshape(bs, num_tokens_per_req)
@@ -561,31 +571,54 @@ class GreedySamplingBackend(SamplingBackend):
         else:
             if self.config.enable_output_logprobs and num_tokens_per_req > 1:
                 predict.copy_(target_predict.reshape(-1))
-            _verify_chain_greedy(
-                predicts=predict,
-                accept_index=accept_index,
-                accept_token_num=accept_length,
-                candidates=candidates.to(torch.int32),
-                target_predict=target_predict,
-                batch_size=bs,
-                num_draft_tokens=num_tokens_per_req,
-            )
-            # Retain normal verification cost before forcing benchmark acceptance.
+            synthetic = None
             if self.config.synthetic_acceptance_length is not None:
                 row_offset = sampling_info.batch_row_offset
-                self.write_synthetic_outputs(
-                    candidates,
-                    target_predict,
-                    self._synthetic_lengths[row_offset : row_offset + bs],
+                synthetic = self._synthetic_lengths[row_offset : row_offset + bs]
+            if (
+                candidates.is_cuda
+                and _verify_chain_greedy_cuda is error_fn
+                and synthetic is None
+            ):
+                # The verify, the forced single-token rows and the bonus in one
+                # launch. Synthetic acceptance keeps the full verify below.
+                force = sampling_info.force_single_token
+                if force is not None:
+                    row_offset = sampling_info.batch_row_offset
+                    force = force[row_offset : row_offset + bs]
+                verify_chain_greedy_finish(
                     predict,
                     accept_index,
                     accept_length,
+                    candidates.to(torch.int32),
+                    target_predict,
+                    force,
                 )
+                self.force_applied = force is not None
+            else:
+                _verify_chain_greedy(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates.to(torch.int32),
+                    target_predict=target_predict,
+                    batch_size=bs,
+                    num_draft_tokens=num_tokens_per_req,
+                )
+                # Retain normal verification cost before forcing benchmark acceptance.
+                if synthetic is not None:
+                    self.write_synthetic_outputs(
+                        candidates,
+                        target_predict,
+                        synthetic,
+                        predict,
+                        accept_index,
+                        accept_length,
+                    )
 
-            accept_length += 1
+                accept_length += 1
 
-        # TP-rank sync on the full verify-output triple, mirrors
-        # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length
+        # TP-rank sync on the full verify-output triple. Per-rank argmax / accept-length
         # divergence (logits not bit-identical across ranks) desyncs batch
         # composition and deadlocks the model all-reduce.
         self.broadcast_verify_outputs()

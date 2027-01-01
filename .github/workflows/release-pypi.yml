@@ -132,10 +132,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install packaging cryptography PyYAML
+          python -m pip install packaging cryptography
           python - <<'PY'
           import runpy
-          runpy.run_path('.github/scripts/weekly-release.py')['verify_stable_engine']()
+          runpy.run_path('.github/scripts/component-release.py')['verify_stable_engine']()
           PY
 
   engine:

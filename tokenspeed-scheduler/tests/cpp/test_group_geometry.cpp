@@ -22,7 +22,7 @@
 // within one block of INT32_MAX: rounded up to whole blocks, such an extent
 // spans 2^31 tokens of capacity, one past the int32 range.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <cstdint>
 #include <limits>
@@ -40,30 +40,36 @@ constexpr std::int32_t kBlock = 1024;
 // 2^31 / 1024: the blocks that hold an extent of INT32_MAX - 1000 tokens.
 constexpr std::int32_t kBlocksToTheLimit = 2097152;
 
-TEST(GroupGeometryTest, RoundsAnExtentNearInt32MaxUpToWholeBlocks) {
+TEST_CASE("GroupGeometryTest.RoundsAnExtentNearInt32MaxUpToWholeBlocks") {
     const GroupGeometry geometry{kBlock};
-    EXPECT_EQ(geometry.BlocksNeededBeyond(0, kInt32Max), kBlocksToTheLimit);
+    CHECK(geometry.BlocksNeededBeyond(0, kInt32Max) == kBlocksToTheLimit);
     // 2^31 - 1023 tokens still reach into the last block; 2^31 - 1024 fill
     // the one before it exactly.
-    EXPECT_EQ(geometry.BlocksNeededBeyond(0, kInt32Max - kBlock + 2), kBlocksToTheLimit);
-    EXPECT_EQ(geometry.BlocksNeededBeyond(0, kInt32Max - kBlock + 1), kBlocksToTheLimit - 1);
-    EXPECT_EQ(geometry.BlocksNeededBeyond(7, kInt32Max), kBlocksToTheLimit);
+    CHECK(geometry.BlocksNeededBeyond(0, kInt32Max - kBlock + 2) == kBlocksToTheLimit);
+    CHECK(geometry.BlocksNeededBeyond(0, kInt32Max - kBlock + 1) == kBlocksToTheLimit - 1);
+    CHECK(geometry.BlocksNeededBeyond(7, kInt32Max) == kBlocksToTheLimit);
 }
 
-TEST(GroupGeometryTest, PlansADenseExtentNearInt32Max) {
+TEST_CASE("GroupGeometryTest.PlansADenseExtentNearInt32Max") {
     const GroupGeometry geometry{kBlock};
     const BlockTable table;
     const AcquirePlan plan = geometry.PlanAcquire(table, kInt32Max - 1000, /*reserve_tokens=*/0);
-    EXPECT_EQ(plan.num_blocks, kBlocksToTheLimit);
-    EXPECT_EQ(plan.table_blocks_after, kBlocksToTheLimit);
-    EXPECT_EQ(plan.available_tokens_after, 1001) << "2^31 tokens of capacity less the extent";
+    CHECK(plan.num_blocks == kBlocksToTheLimit);
+    CHECK(plan.table_blocks_after == kBlocksToTheLimit);
+    {
+        INFO("2^31 tokens of capacity less the extent");
+        CHECK(plan.available_tokens_after == 1001);
+    }
 
     const AcquirePlan reserved = geometry.PlanAcquire(table, kInt32Max - 1000, /*reserve_tokens=*/500);
-    EXPECT_EQ(reserved.num_blocks, kBlocksToTheLimit);
-    EXPECT_EQ(reserved.available_tokens_after, 1001) << "the reserve stays inside the last block";
+    CHECK(reserved.num_blocks == kBlocksToTheLimit);
+    {
+        INFO("the reserve stays inside the last block");
+        CHECK(reserved.available_tokens_after == 1001);
+    }
 }
 
-TEST(GroupGeometryTest, PlansASparseSuffixNearInt32Max) {
+TEST_CASE("GroupGeometryTest.PlansASparseSuffixNearInt32Max") {
     const GroupGeometry geometry{kBlock};
     const BlockTable table;
     const GroupDemand demand{
@@ -71,19 +77,19 @@ TEST(GroupGeometryTest, PlansASparseSuffixNearInt32Max) {
         .extent = SparseSuffix{.extent_tokens = kInt32Max - 1000, .first_block = kBlocksToTheLimit - 2},
     };
     const AcquirePlan plan = geometry.PlanAcquire(table, demand);
-    EXPECT_EQ(plan.num_blocks, 2);
-    EXPECT_EQ(plan.suffix_start, kBlocksToTheLimit - 2);
-    EXPECT_EQ(plan.table_blocks_after, kBlocksToTheLimit);
-    EXPECT_EQ(plan.available_tokens_after, 1001);
+    CHECK(plan.num_blocks == 2);
+    CHECK(plan.suffix_start == kBlocksToTheLimit - 2);
+    CHECK(plan.table_blocks_after == kBlocksToTheLimit);
+    CHECK(plan.available_tokens_after == 1001);
 }
 
-TEST(GroupGeometryTest, RefusesADenseDemandPastInt32Positions) {
+TEST_CASE("GroupGeometryTest.RefusesADenseDemandPastInt32Positions") {
     // The request token limit keeps every demand inside the range; one past
     // it is a broken invariant, not a wrapped block count.
     const GroupGeometry geometry{kBlock};
     const BlockTable table;
-    EXPECT_THROW((void)geometry.PlanAcquire(table, kInt32Max - 10, /*reserve_tokens=*/11), std::runtime_error);
-    EXPECT_THROW(
+    CHECK_THROWS_AS((void)geometry.PlanAcquire(table, kInt32Max - 10, /*reserve_tokens=*/11), std::runtime_error);
+    CHECK_THROWS_AS(
         (void)geometry.BlocksNeededFor(table, GroupDemand{.extent = DenseGrowth{kInt32Max - 10}, .reserve_tokens = 11}),
         std::runtime_error);
 }

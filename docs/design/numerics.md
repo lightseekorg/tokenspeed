@@ -114,45 +114,24 @@ numerics.mode                       --numerics {auto, rl-bitwise}
 │                                   tiers, distributed argmax). Not folded by
 │                                   the envelope; under it the only change is
 │                                   that gathers move to NCCL
-├── sampling.deterministic          sampling_stream=per-request: sampled rows
-│                                   draw from the Gumbel-max pool kernels,
-│                                   whose stream is keyed by the request's
-│                                   seed (explicit, else crc32(rid)) and the
-│                                   absolute target token position. Prefill
-│                                   adds its chunk length to the KV frontier;
-│                                   decode adds one. Neither chunk counts nor
-│                                   prefix hits enter the random key.
-│                                   flashinfer's *_sampling_from_probs
-│                                   kernels are NOT: they read one seed and
-│                                   offset for the whole batch and seed
-│                                   curand with the batch row, so a request's
-│                                   draw moves with its co-batch (T>0
-│                                   'packed' fails while 'rerun' passes).
-│                                   N=1 verify uses the same pool sampler.
-│                                   FlashInfer chain verify keys uniform
-│                                   coins by the request seed, the first
-│                                   absolute position of this verify round,
-│                                   and the draw's purpose and index. The
-│                                   final draw uses a separate coin from
-│                                   the candidate acceptance decisions.
-│                                   Greedy rows additionally take
-│                                   the canonical lowest-index argmax, in
-│                                   sampling and in speculative verify
-│                                   (exact-match chain), because EXACT logit
-│                                   ties happen in practice and the pool
-│                                   route's stochastic kernels resolve them
-│                                   in batch-shape-dependent reduction order;
-│                                   backends without the overlay are refused.
-│                                   With chain speculation the
-│                                   draft proposal is one more per-request
-│                                   stream: Gumbel-max noise keyed by the
-│                                   request's seed, the committed frontier
-│                                   after the round, and the draft step.
-│                                   Greedy rows keep the canonical argmax
-│                                   with a one-hot q.
+├── sampling.deterministic          DeepInfer keys random draws by the request
+│                                   seed and logical target position (stateless
+│                                   draws for ordinary and dense-chain verify).
+│                                   Prefill adds its chunk length to the KV
+│                                   frontier; decode adds one. Neither chunk
+│                                   counts nor prefix hits enter the key.
+│                                   Draft proposal draws use a separate seed
+│                                   domain. N=1 verify uses the ordinary draw.
+│                                   FlashInfer uses its batch stream (Philox
+│                                   keyed by batch row and per-slot CPU coins)
+│                                   and is refused by bitwise envelopes;
+│                                   --sampling-stream is an ignored compat flag.
+│                                   Greedy rows take the canonical lowest-ID
+│                                   argmax; bitwise envelopes admit deepinfer
+│                                   and greedy only.
 ├── invariance.batch                per-row-independent reductions
-│   ├── speculative softmax         FlashInfer chain verify and canonical
-│   │                               draft preserve the single-row reduction
+│   ├── speculative softmax         verification and canonical drafting use
+│   │                               per-row-independent reductions
 │   ├── no split-KV attention       decode kernels whose split count scales
 │   │                               with batch/SM occupancy are excluded by
 │   │                               the batch_invariant feature
@@ -224,7 +203,7 @@ and only the reported log-probabilities change.
 
 | Switch | Trainer form | Changes |
 | --- | --- | --- |
-| `--sampling-stream per-request` | Non-greedy rows draw from a Philox stream keyed by `(request seed, position)` only (`sampling.deterministic` in the [numerics hierarchy](#the-hierarchy)); the trainer plays back the sampled ids, so this is an invariance switch rather than an alignment one — T>0 rollouts need it | tokens at T>0 (not logprobs) |
+| `--sampling-backend deepinfer` | Non-greedy rows draw from a Philox stream keyed by `(request seed, position)` only (`sampling.deterministic` in the [numerics hierarchy](#the-hierarchy)); the trainer plays back the sampled ids, so this is an invariance switch rather than an alignment one — T>0 rollouts need it (`rl-bitwise` selects `deepinfer`, or `greedy` on AMD, and rejects `flashinfer`) | tokens at T>0 (not logprobs) |
 | `--yarn-ramp-mask-device cpu` | Compute the `deepseek_yarn` linear ramp on CPU; `rl-bitwise` pins this choice. The computed ramp is transferred to the frequency device before interpolation | forward values |
 | `--yarn-frequency-device cuda` | Compute YaRN powers, divisions and interpolation on CUDA after transferring the CPU-built ramp; `rl-bitwise` pins this choice, overriding an explicit `cpu`. CPU and CUDA arithmetic can round differently | forward values |
 | `--mla-lora-scale runtime` | The `sqrt(hidden / lora_rank)` norm scales of LongCat-style MLA stay out of the `q_a_layernorm` / `kv_a_layernorm` weights and multiply `q` after `q_b_proj` and the latent after `kv_a_layernorm` in bf16, as the trainer does; the DSA indexer reads the unscaled `q_lora` | forward values |
@@ -627,6 +606,14 @@ exact conversion) instead of materializing an fp32 copy of the `[rows, vocab]`
 tensor first; because both paths go through the one function, whatever
 rounding the kernel applies is applied to both.
 
+A request can also name its own token ids per prompt position
+(`token_ids_logprob_rows`, `torch` order only). In a forward with such ids
+each chunk of the prompt loop computes that log-softmax once and hands the
+tensor to `gather_token_logprobs_torch` and `top_token_logprobs` in place of
+their own; the prompt logprob, the top-k and the named ids are all read from
+it, so the value at a position's actual next token is its prompt logprob bit
+for bit.
+
 Under TP with a vocabulary-parallel LM head, the triton sampler's top-k
 routes keep the sampled rows as each rank's vocabulary shard
 (`SampledVocabShard`): every rank selects its shard's candidates and gathers
@@ -652,15 +639,6 @@ ties select the lowest global index. Ascend prepares this state before graph
 capture and uses HCCL for the reduction. Full-vocabulary callers retain the
 ordinary gather, dtype, and sampling arithmetic described in the preceding
 paragraphs.
-
-Outside bitwise envelopes, dense FlashInfer block and synthetic verification
-can reuse the FP32 softmax for unfiltered target rows when fused filtering is
-available and the vocabulary has at least 65,536 tokens. This skips a second
-FP32 sum and scale, so rounding can change a draw at a probability boundary
-even with a fixed seed. Greedy rows use the lowest ID with a maximal logit.
-Filtered stochastic rows retain their usual Top-K and Top-P normalization.
-Standard chain verification keeps the second normalization for residual
-sampling, as do bitwise envelopes for every verification method.
 
 Sampled DSpark drafts can record greedy and unfiltered proposals directly
 when the fused filter skips those rows. With direct recording on the CUDA
@@ -866,9 +844,9 @@ rl-bitwise`. The **invariance harness** generates with returned logprobs for
 the same prompts (a) alone at bs=1, (b) packed with random co-batches, (c)
 across repeated runs, and asserts `torch.equal` on token ids and logprobs —
 base model and speculative decoding each, greedy and at `temperature=1.0`
-with fixed seeds (the T>0 case is what `sampling_stream=per-request` exists
-for). A deployment that passes may advertise the contract; one that fails it
-has a bug, not a tolerance.
+with fixed seeds. The positive-temperature case exercises DeepInfer’s
+position-keyed per-request draws. A deployment must pass these exact
+comparisons to advertise the contract.
 
 For chain MTP, compare a fixed draft configuration with itself. The same
 verify round has the same draws when its first position, logits, candidates,

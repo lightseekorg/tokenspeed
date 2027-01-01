@@ -117,19 +117,31 @@ def _runner(
         attention_backend=(
             HybridLinearAttnBackend(
                 full_backend,
-                SimpleNamespace(commit_state_after_acceptance=commit_recurrent),
+                SimpleNamespace(
+                    commit_state_after_acceptance=commit_recurrent,
+                    arm_async_decode_prep=lambda: None,
+                    wait_pending_decode_prep=lambda: None,
+                ),
                 [1, 3],
             )
             if "recurrent" in consumers
             else full_backend
         ),
         ple_backend=(
-            SimpleNamespace(commit_verified_state=commit_ple)
+            SimpleNamespace(
+                commit_verified_state=commit_ple,
+                arm_async_decode_prep=lambda: None,
+                wait_pending_decode_prep=lambda: None,
+            )
             if "ple" in consumers
             else None
         ),
         indexer_backend=(
-            SimpleNamespace(commit_after_mtp_verify=commit_qsa)
+            SimpleNamespace(
+                commit_after_mtp_verify=commit_qsa,
+                arm_async_decode_prep=lambda: None,
+                wait_pending_decode_prep=lambda: None,
+            )
             if "qsa" in consumers
             else None
         ),
@@ -427,6 +439,56 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
     assert seen == [([1, 1], [True] * 6 + [False] * 10)]
     assert live_requests.tolist() == [1, 1]
     assert load_rows.rows(16).tolist() == [True] * 16
+
+
+@pytest.mark.parametrize(
+    "tree,use_graph,bs,padded_bs,rows,declared",
+    [
+        (True, True, 2, 4, 16, [None]),
+        (True, True, 2, 4, 8, [2]),
+        (True, True, 2, 4, 4, [1]),
+        (True, True, 1, 1, 2, [None]),
+        (True, True, 1, 1, 1, [1]),
+        (False, True, 2, 4, 8, []),
+        (True, False, 2, 4, 8, []),
+    ],
+)
+def test_a_tree_verify_replay_declares_its_rows_per_request(
+    tree, use_graph, bs, padded_bs, rows, declared
+):
+    """A replay runs none of the attention backend's Python, so the runner
+    declares a tree verify graph's rows per request
+    (``tree_verify_query_width`` of the padded batch; ``None``: the window,
+    where one request's narrower rows sit). A chain or an eager forward
+    (which the backend checks itself) declares none.
+    test_gdn_narrow_verify replays such graphs and commits their state."""
+    runner, _, _ = _runner(
+        use_graph=use_graph, has_drafter=True, consumers=(), fail_forward=False
+    )
+    widths = []
+
+    class Backend:
+        def set_verify_query_width(self, width):
+            widths.append(width)
+
+        def wait_pending_decode_prep(self):
+            pass
+
+        def commit_state_after_acceptance(
+            self, accepted, *, num_extends, accepted_path
+        ):
+            pass
+
+    runner.attn_backend = Backend()
+    runner.config.spec_draft_tree = tree
+    runner.sampling_backend = SimpleNamespace(accepted_path=lambda bs, n: None)
+    runner._padded_bs = lambda bs, ctx: padded_bs
+    runner.drafter.prepare_decode_graph_token_layout = lambda ctx, **kw: rows
+    runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, padded_bs)] = runner.graphs[
+        (CUDA_GRAPH_VARIANT_DEFAULT, 4)
+    ]
+    _run(runner, ForwardMode.DECODE, bs=bs)
+    assert widths == declared
 
 
 @pytest.mark.parametrize(
@@ -778,6 +840,12 @@ def test_state_commit_belongs_to_the_selected_graph():
         def __init__(self):
             self.pending = None
             self.published = []
+
+        def arm_async_decode_prep(self):
+            pass
+
+        def wait_pending_decode_prep(self):
+            pass
 
         def prepare_recurrent_state_acceptance(self, stopped, frontier, *, allow_defer):
             assert self.pending is None

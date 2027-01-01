@@ -12,6 +12,12 @@
 namespace futuretensor {
 
 Result<> Loader::InitDeviceBuffer() {
+  if (needs_transfers_ && config_.runtime == cuda::Runtime::kAscend) {
+    co_await aclshmem::Acquire(config_.symmetric_window, config_.rank, config_.world_size);
+    shmem_acquired_ = true;
+    device_buffer_ = config_.symmetric_window.buffer;
+    co_return OkStatus();
+  }
   if (config_.adopted_window) {
     const TransferWindow& adopted = *config_.adopted_window;
     if (adopted.communicator != config_.communicator || adopted.size != config_.device_buffer_size) {
@@ -39,8 +45,8 @@ Result<> Loader::InitDeviceBuffer() {
 }
 
 Result<> Loader::RegisterTransferWindow() {
-  if (transfer_window_ != nullptr) {
-    // Adopted windows have already completed the first RMA operation.
+  if (shmem_acquired_ || transfer_window_ != nullptr) {
+    // ACLSHMEM is already symmetric. Adopted windows have already completed the first RMA operation.
     co_return OkStatus();
   }
   const std::int64_t registering = MonotonicNanoseconds();
@@ -74,7 +80,8 @@ Result<> Loader::DestroyDeviceBuffer() {
     if (outcome_.PipelineFailed()) {
       co_return OkStatus();
     }
-    if (config_.keep_window) {
+    // An open cancelled before transfers gives an adopted window back, so no rank deregisters it alone.
+    if (config_.keep_window || (config_.adopted_window && !transfers_started_)) {
       kept_window_ = TransferWindow{.buffer = device_buffer_,
                                     .size = config_.device_buffer_size,
                                     .window = transfer_window_,

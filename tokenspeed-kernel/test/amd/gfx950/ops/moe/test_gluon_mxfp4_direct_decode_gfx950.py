@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -632,10 +633,14 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         BLOCK_K=128,
         BLOCK_M=16,
         PREFETCH_TILES=0,
+        CACHE_REPEATED=False,
         EXPERT_START=expert_start,
         NUM_EXPERTS=NUM_EXPERTS,
         MAX_ROWS=max_rows,
         PREGROUPED=False,
+        PAIR_SCALES=False,
+        PACK_MEMBERS=False,
+        SINGLE_JOB=False,
         num_warps=4,
     )
     gluon_mxfp4_moe_stage2_route_tiles_gfx950[(64,)](
@@ -662,6 +667,7 @@ def test_route_tiled_gemms_preserve_route_slots() -> None:
         PREFETCH_TILES=1,
         PERSISTENT_PROGRAMS=64,
         SINGLE_ROUND_JOBS=0,
+        PAIR_SCALES=False,
         num_warps=1,
     )
     owned = (ids.flatten() >= expert_start) & (
@@ -743,7 +749,7 @@ def test_wide_route_tiles_match_direct_reference_at_sampled_row_counts(
 
 @pytest.mark.parametrize(
     ("rows", "config"),
-    [case for case in _EP4_WIDE_CASES if case[0] in (96, 128, 137, 193, 256)],
+    [case for case in _EP4_WIDE_CASES if case[0] in (56, 97, 128, 137, 193, 256)],
 )
 def test_route_tile_size_does_not_change_bits(
     rows: int, config: _RouteTileConfig
@@ -787,7 +793,9 @@ def test_route_tile_size_does_not_change_bits(
         return actual, mapping
 
     wide, wide_mapping = launch(config)
-    narrow, narrow_mapping = launch(config._replace(block_m=16))
+    narrow, narrow_mapping = launch(
+        config._replace(block_m=16, single_job=False, cache_repeated=False)
+    )
     torch.testing.assert_close(wide_mapping, narrow_mapping, atol=0, rtol=0)
     owned = wide_mapping >= 0
     assert owned.any()
@@ -800,7 +808,7 @@ def test_route_tile_row_counts_share_their_entry_compile() -> None:
     """Every EP4 route-tile row count compiles nothing beyond its entry's.
 
     The row count is a runtime argument; only the entry's schedule (tile
-    widths, prefetch depth, waves, route capacity) is compile-time. Each
+    widths, prefetch depth, waves, route capacity and caching) is compile-time. Each
     entry's first row count warms its kernels, then every row count served by
     the 17-256 row entries launches without a new specialization.
     """
@@ -887,6 +895,19 @@ def _check_route_tiles_match_direct_reference(
 ) -> None:
     generator = torch.Generator(device="cuda").manual_seed(rows)
     _, _, _, _, w13, s13, w2, s2 = _make_runtime_weights(generator, scale=120)
+    if config.stage1.pair_scales or config.stage2.pair_scales:
+        # Distinguish the K steps that share a swizzled scale word.
+        s13.random_(118, 123, generator=generator)
+        s2.random_(118, 123, generator=generator)
+        if rows == config.route_capacity:
+            # A byte offset forces the unaligned load path on full lists.
+            scale = s2 if config.stage2.pair_scales else s13
+            storage = scale.new_empty(scale.numel() + 1)
+            view = storage[1:].as_strided(scale.shape, scale.stride())
+            if config.stage2.pair_scales:
+                s2 = view.copy_(s2)
+            else:
+                s13 = view.copy_(s13)
     packed, scales = _quantize_mxfp4_activation(
         _exact_mxfp4_activation(rows, HIDDEN, generator)
     )
@@ -1180,6 +1201,9 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
         scale=120,
     )
     w13, s13, w2, s2 = runtime[4:]
+    if ep_size == 4:
+        # Distinguish both N fragments and K steps in every gate/up scale word.
+        s13.random_(118, 123, generator=generator)
     del runtime
     module = SimpleNamespace(
         hidden_size=4096,
@@ -1286,6 +1310,7 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             296,
             *row_counts[-2:],
         )
+        row_counts = tuple(sorted((*row_counts, 55, 56)))
     for rows in row_counts:
         if rows == 53:
             warmup(plan, 128)
@@ -1386,6 +1411,57 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                 routing_staged=False,
             )
 
+        if rows == 64 and ep_size in (1, 4):
+            # Observe both real launches. Equal outputs alone cannot tell
+            # paired loads from byte loads on the same expert schedule.
+            up = gluon_mxfp4_moe_stage1_route_tiles_gfx950
+            down = gluon_mxfp4_moe_stage2_route_tiles_gfx950
+            storage = s2.new_empty(s2.numel() + 1)
+            offset = storage[1:].as_strided(s2.shape, s2.stride()).copy_(s2)
+            for panel, paired in ((s2, True), (offset, False)):
+                with patch.object(module.w2_precision_config, "b_mx_scale", panel):
+                    warmup(plan, 128)
+                    destination.fill_(torch.nan)
+                    with (
+                        assert_no_triton_compile(*kernels),
+                        patch.object(up, "run", wraps=up.run) as gate,
+                        patch.object(down, "run", wraps=down.run) as proj,
+                    ):
+                        output, _, mapping = run_actual(plan, destination, scales)
+                    assert output.data_ptr() == destination.data_ptr()
+                    if paired:
+                        assert torch.isfinite(output).all()
+                        baseline = output.clone(), mapping.clone()
+                    else:
+                        assert torch.equal(
+                            output.view(torch.int16), baseline[0].view(torch.int16)
+                        )
+                        assert torch.equal(mapping, baseline[1])
+                    assert gate.call_count == proj.call_count == 1
+                    assert gate.call_args.kwargs["PAIR_SCALES"] is True
+                    assert gate.call_args.kwargs["SINGLE_JOB"] is (ep_size == 4)
+                    assert proj.call_args.kwargs["PAIR_SCALES"] is paired
+
+            if ep_size == 4:
+                storage = s13.new_empty(s13.numel() + 1)
+                unaligned = storage[1:].as_strided(s13.shape, s13.stride()).copy_(s13)
+                with patch.object(module.w13_precision_config, "b_mx_scale", unaligned):
+                    warmup(plan, 128)
+                    destination.fill_(torch.nan)
+                    with (
+                        assert_no_triton_compile(*kernels),
+                        patch.object(up, "run", wraps=up.run) as gate,
+                    ):
+                        output, _, mapping = run_actual(plan, destination, scales)
+                    assert output.data_ptr() == destination.data_ptr()
+                    assert gate.call_count == 1
+                    assert not gate.call_args.kwargs["SINGLE_JOB"]
+                    assert not gate.call_args.kwargs["PAIR_SCALES"]
+                    assert torch.equal(
+                        output.view(torch.int16), baseline[0].view(torch.int16)
+                    )
+                    assert torch.equal(mapping, baseline[1])
+
         run_reference()
         if ep_size == 4 and rows == 192:
             # The route tiles read bytes. The wide gather needs aligned words
@@ -1455,7 +1531,22 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             new_packed, new_scales = _quantize_mxfp4_activation(hidden)
             packed.copy_(new_packed)
             scales.copy_(new_scales)
-            if phase == 0 and rows == 191 and ep_size > 1:
+            if phase == 0 and ep_size == 4 and rows in (64, 128):
+                # 33 or 1 hits per expert leave exactly 31 padding slots each.
+                # Every program up to the final gate/up tile has live work.
+                heavy = (rows * 8 - local_experts) // 32
+                counts = [33] * heavy + [1] * (local_experts - heavy)
+                routes = [
+                    e + expert_start
+                    for e, count in enumerate(counts)
+                    for _ in range(count)
+                ]
+                ids.copy_(
+                    torch.tensor(routes, device="cuda", dtype=torch.int32)
+                    .view(8, rows)
+                    .T
+                )
+            elif phase == 0 and rows == 191 and ep_size > 1:
                 # Maximizes B32 padding while keeping each token's top8 distinct.
                 remaining = (
                     [161] * 9 + [89 - local_experts] + [1] * (local_experts - 10)
@@ -1493,6 +1584,25 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     == _max_padded_route_capacity(rows * 8, local_experts, 32)
                     == (3488 if local_experts == 64 else 2496)
                 )
+            elif phase == 0 and (ep_size, rows) in ((1, 65), (4, 56), (4, 65)):
+                config = _select_route_tile_config(
+                    rows,
+                    hidden_dim=4096,
+                    inter_dim=intermediate_size,
+                    num_local_experts=local_experts,
+                    num_experts=256,
+                    top_k=8,
+                )
+                assert config is not None and config.pack_members
+                # One 16-slot run straddles a group boundary at hit 17 or 33.
+                # Hit 33 starts the final group alone.
+                ids.copy_(torch.arange(128, 136, device="cuda").expand(rows, 8))
+                ids[1:34:2, 0] = expert_start
+                ids[2:34:2, 7] = expert_start
+            elif phase == 0 and ep_size == 4 and rows == 194:
+                # The only local group is full and has no neighbors.
+                ids.copy_(torch.arange(128, 136, device="cuda").expand(rows, 8))
+                ids[:32, 0] = expert_start
             elif phase == 0:
                 ids.copy_(
                     torch.arange(expert_start, expert_start + 8, device="cuda").expand(

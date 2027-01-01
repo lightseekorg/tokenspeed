@@ -61,6 +61,9 @@ from tokenspeed.runtime.execution.memory_delta import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import ForwardLogprobs
+from tokenspeed.runtime.layers.attention.backends.base import (
+    tree_verify_query_width,
+)
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     BatchBlockTables,
 )
@@ -366,6 +369,7 @@ def live_graph_outputs(outputs: tuple, bs: int, max_tokens_per_req: int) -> tupl
                 forward_logprobs.input_token_logprobs,
                 forward_logprobs.input_top_logprobs_val,
                 forward_logprobs.input_top_logprobs_idx,
+                forward_logprobs.input_token_ids_logprobs,
                 forward_logprobs.output_top_logprobs_val,
                 forward_logprobs.output_top_logprobs_idx,
             )
@@ -788,19 +792,47 @@ class ForwardStepRunner:
         # The tables name no arena; only the graphs and their pool go.
         global_graph_memory_pool = None
 
-    def _cuda_graph_capture_plans(self, bs: int) -> tuple[DecodeGraphCapturePlan, ...]:
-        sampler_variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
-        if self.sampling_backend is not None:
-            sampler_variants = tuple(
-                dict.fromkeys(
-                    (
-                        CUDA_GRAPH_VARIANT_DEFAULT,
-                        *self.sampling_backend.cuda_graph_capture_variants(
-                            self.max_tokens_per_req
-                        ),
-                    )
+    def sampler_capture_variants(self) -> tuple[str, ...]:
+        """Declared decode sampling variants for capture and eager warmup."""
+        if self.sampling_backend is None:
+            return (CUDA_GRAPH_VARIANT_DEFAULT,)
+        return tuple(
+            dict.fromkeys(
+                (
+                    CUDA_GRAPH_VARIANT_DEFAULT,
+                    *self.sampling_backend.cuda_graph_capture_variants(
+                        self.max_tokens_per_req
+                    ),
                 )
             )
+        )
+
+    def warmup_eager_sampling_variants(self, logits: torch.Tensor | None) -> None:
+        """Warm non-default decode sampling variants when CUDA graphs are disabled.
+
+        When CUDA graphs are enabled, ``capture()`` already warms every declared
+        variant without duplicate compilation.
+        """
+        if not self.disable or self.sampling_backend is None:
+            return
+        draft_probs = (
+            self.runtime_states.draft_probs if self.runtime_states is not None else None
+        )
+        draft_q = (
+            self.runtime_states.future_draft_q
+            if self.runtime_states is not None
+            else None
+        )
+        self.sampling_backend.warmup_verify_sampling(
+            logits,
+            num_tokens_per_req=self.max_tokens_per_req,
+            draft_probs=draft_probs,
+            draft_q=draft_q,
+            variants=self.sampler_capture_variants(),
+        )
+
+    def _cuda_graph_capture_plans(self, bs: int) -> tuple[DecodeGraphCapturePlan, ...]:
+        sampler_variants = self.sampler_capture_variants()
         drafter = self.drafter
         full_query_tokens = bs * self.max_tokens_per_req
         query_capacities = (
@@ -1498,6 +1530,7 @@ class ForwardStepRunner:
             _refresh_draft()
             verify_layout = resolve_verify_layout()
 
+        self.attn_backend.arm_async_decode_prep()
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1881,6 +1914,18 @@ class ForwardStepRunner:
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )
             packed = query_tokens != padded_bs * self.max_tokens_per_req
+            if self.config.spec_draft_tree and verify_layout is None and bs > 0:
+                # A tree verify's commit reads the verify at the rows per
+                # request declared since its metadata refresh
+                # (set_verify_query_width; one row is the root verify). A
+                # replay runs none of the backend's Python, so these rows are
+                # its only host-side signal of the graph's width (an eager
+                # forward checks its own against the same rule).
+                self.attn_backend.set_verify_query_width(
+                    tree_verify_query_width(
+                        padded_bs, query_tokens // padded_bs, self.max_tokens_per_req
+                    )
+                )
             if self._expert_load_rows is not None:
                 if packed:
                     self._expert_load_rows.validate_packed()
@@ -1922,6 +1967,7 @@ class ForwardStepRunner:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:
+                self.attn_backend.wait_pending_decode_prep()
                 if captured.state_commit is not None:
                     captured.state_commit.prepare_replay()
                 with (
@@ -1955,6 +2001,7 @@ class ForwardStepRunner:
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
+            self.attn_backend.wait_pending_decode_prep()
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a

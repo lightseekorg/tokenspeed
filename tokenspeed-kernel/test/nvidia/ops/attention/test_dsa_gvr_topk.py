@@ -318,6 +318,57 @@ def test_prefill_selects_the_top_of_each_range(dtype, topk) -> None:
     _prefill_check(logits, row_starts, row_ends, out)
 
 
+@pytest.mark.parametrize("deterministic", [False, True], ids=["ordinary", "det"])
+def test_prefill_rows_of_at_most_k_keys_take_the_identity(deterministic) -> None:
+    # Short rows return their window beside longer rows of the same launch.
+    topk = 2048
+    starts = [0, 3, 17, 1001, 0, 5]
+    lengths = [0, 1, topk - 1, topk, topk + 1, 40_000]
+    logits, row_starts, row_ends = _prefill_case(
+        starts, lengths, torch.float32, seed=29
+    )
+    out = torch.full((len(starts), topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+    gvr_topk.gvr_prefill_topk(
+        logits,
+        row_starts,
+        row_ends,
+        max_row_keys=WIDTH,
+        out=out,
+        deterministic=deterministic,
+    )
+    _prefill_check(logits, row_starts, row_ends, out)
+    if deterministic:
+        for row in (4, 5):
+            assert torch.equal(out[row], out[row].sort().values), row
+
+
+@pytest.mark.parametrize(
+    "dtype,deterministic",
+    [(torch.float32, False), (torch.float32, True), (torch.bfloat16, False)],
+)
+@pytest.mark.parametrize("rows", [8, 64])
+@pytest.mark.parametrize("envelope", [WIDTH, 16384], ids=["tier0", "tier1"])
+def test_prefill_rows_near_the_sample_capacity_select_exactly(
+    dtype, deterministic, rows, envelope
+) -> None:
+    # Around the small-dense bounds (2K, 4K keys) and the 16K capacity, both plans.
+    topk = 2048
+    lengths = [2 * topk + 1, 4 * topk - 1, 4 * topk, 4 * topk + 1, 16384, 16385]
+    lengths = [min(n, envelope) for n in lengths + [topk, 3 * topk]] * (rows // 8)
+    starts = [(31 * row) % 97 for row in range(rows)]
+    logits, row_starts, row_ends = _prefill_case(starts, lengths, dtype, seed=rows)
+    out = torch.full((rows, topk), 0x5A5A5A5A, dtype=torch.int32, device="cuda")
+    gvr_topk.gvr_prefill_topk(
+        logits,
+        row_starts,
+        row_ends,
+        max_row_keys=envelope,
+        out=out,
+        deterministic=deterministic,
+    )
+    _prefill_check(logits, row_starts, row_ends, out)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_prefill_warmup_compiles_every_plan(dtype, pdl_mode) -> None:
     logits, row_starts, row_ends = _prefill_case([0, 0], [2100, 3000], dtype, seed=3)

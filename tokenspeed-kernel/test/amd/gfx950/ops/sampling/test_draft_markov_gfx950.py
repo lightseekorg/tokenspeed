@@ -37,6 +37,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 from tokenspeed_kernel_amd.ops.gfx950.sampling.draft_markov import (  # noqa: E402
+    _config,
     gluon_draft_markov_shard_keys_gfx950,
 )
 
@@ -54,6 +55,18 @@ def test_markov_step_selects_the_gluon_kernel_for_bf16():
     assert _select(torch.bfloat16, 512) == "gluon_draft_markov_shard_keys_gfx950"
     assert _select(torch.float32, 512) == "triton_draft_markov_shard_keys"
     assert _select(torch.bfloat16, 48) == "triton_draft_markov_shard_keys"
+
+
+def test_markov_step_tiles_are_powers_of_two_dividing_a_waves_rank():
+    """Every supported rank (a multiple of 32) gets a ``BLOCK_K`` that
+    ``gl.arange`` takes and that splits each wave's share of the rank."""
+    for rank in range(32, 544, 32):
+        for rows in (1, 8, 33, 64):
+            _, block_k, num_warps = _config(rows, rank)
+            assert block_k & (block_k - 1) == 0, (rows, rank, block_k)
+            assert (rank // num_warps) % block_k == 0, (rows, rank, block_k)
+    assert _config(8, 96) == (16, 32, 1)
+    assert _config(64, 512) == (64, 64, 4)
 
 
 def test_markov_step_compiles_once_per_row_bucket():

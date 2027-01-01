@@ -229,10 +229,14 @@ def test_bootstrap_limit_is_refreshed_for_next_step(al, allowed_lengths, capture
 @pytest.mark.parametrize("al", [None, 1.0, 2.6, 4.0])
 @pytest.mark.parametrize("natural_length", [1, 4])
 def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
+    from tokenspeed_kernel.registry import error_fn
+
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.greedy import (
         GreedySamplingBackend,
         _verify_chain_greedy,
+        _verify_chain_greedy_cuda,
+        verify_chain_greedy_finish,
     )
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
@@ -292,21 +296,34 @@ def test_greedy_verify_and_cuda_graph_replay(al, natural_length):
             ) + [-1] * (4 - length)
 
     prepare()
-    with patch(
-        "tokenspeed.runtime.sampling.backends.greedy._verify_chain_greedy",
-        wraps=_verify_chain_greedy,
-    ) as normal_verify:
-        write_outputs = backend.write_synthetic_outputs
-
-        def override(*args, **kwargs):
-            # The full-width kernel must run before its outputs are replaced.
-            normal_verify.assert_called_once()
-            return write_outputs(*args, **kwargs)
-
-        with patch.object(backend, "write_synthetic_outputs", side_effect=override):
+    if _verify_chain_greedy_cuda is error_fn and al is None:
+        # Without the CUDA verify kernel and without forced acceptance, one
+        # launch runs the full-width verify and counts the bonus.
+        with patch(
+            "tokenspeed.runtime.sampling.backends.greedy.verify_chain_greedy_finish",
+            wraps=verify_chain_greedy_finish,
+        ) as finish:
             check(*verify())
-        normal_verify.assert_called_once()
-        assert normal_verify.call_args.kwargs["candidates"].shape == candidates.shape
+        finish.assert_called_once()
+        assert finish.call_args.args[3].shape == candidates.shape
+    else:
+        with patch(
+            "tokenspeed.runtime.sampling.backends.greedy._verify_chain_greedy",
+            wraps=_verify_chain_greedy,
+        ) as normal_verify:
+            write_outputs = backend.write_synthetic_outputs
+
+            def override(*args, **kwargs):
+                # The full-width kernel must run before its outputs are replaced.
+                normal_verify.assert_called_once()
+                return write_outputs(*args, **kwargs)
+
+            with patch.object(backend, "write_synthetic_outputs", side_effect=override):
+                check(*verify())
+            normal_verify.assert_called_once()
+            assert (
+                normal_verify.call_args.kwargs["candidates"].shape == candidates.shape
+            )
 
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

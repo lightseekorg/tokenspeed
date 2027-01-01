@@ -109,7 +109,7 @@ def _backend(world_size: int, vocab: int, device):
     return TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_output_logprobs=True,
             max_bs=BS,
@@ -270,7 +270,7 @@ def _check_sonic_warmup(rank, world_size, device, group):
     tp = dict(tp_rank=rank, tp_size=world_size, tp_group=group)
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         enable_packed_verify=False,
         max_bs=BS,
