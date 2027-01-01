@@ -117,8 +117,12 @@ def test_the_automatic_router_of_a_bf16_request_writes_fp32_buffers():
     )
 
 
-@pytest.mark.parametrize("experts, topk, fused", [(896, 16, True), (1100, 16, False), (896, 20, False)])
-def test_the_minimax_router_writes_buffers_only_at_its_fused_shapes(experts, topk, fused):
+@pytest.mark.parametrize(
+    "experts, topk, fused", [(896, 16, True), (1100, 16, False), (896, 20, False)]
+)
+def test_the_minimax_router_writes_buffers_only_at_its_fused_shapes(
+    experts, topk, fused
+):
     # A name override reaches the MiniMax router at any shape; past its fused shapes it takes the reference path.
     logits = torch.randn(64, experts, device="cuda")
     bias = torch.randn(experts, device="cuda")

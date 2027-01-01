@@ -1577,16 +1577,16 @@ def sigmoid_bias_topk_writes_output_buffers(
 from tokenspeed_kernel.ops.moe._triton.bf16 import (  # noqa: E402
     _check_route_tensors as _check_bf16_route_tensors,
 )
-from tokenspeed_kernel.ops.moe._triton.minimax_topk import (  # noqa: E402
-    MINIMAX_SIGMOID_BIAS_TOPK,
-    minimax_topk_fuses,
-)
 from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (  # noqa: E402
     kimi3_sigmoid_bias_topk_sorted,
     kimi3_sorted_routing_accepts,
     kimi3_sorted_routing_fuses_shared_down,
     kimi3_sorted_routing_scratch,
     kimi3_sorted_routing_supported,
+)
+from tokenspeed_kernel.ops.moe._triton.minimax_topk import (  # noqa: E402
+    MINIMAX_SIGMOID_BIAS_TOPK,
+    minimax_topk_fuses,
 )
 from tokenspeed_kernel.ops.moe._triton.sigmoid_topk_routing import (  # noqa: E402
     MAX_TOKENS as FUSED_ROUTING_MAX_TOKENS,
