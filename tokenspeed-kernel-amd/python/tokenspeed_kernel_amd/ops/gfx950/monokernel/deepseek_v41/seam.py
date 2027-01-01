@@ -71,7 +71,7 @@ attention starts from its input:
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._extern import arithmetic_fence, shared_store_i32_masked
+from tokenspeed_kernel_amd._extern import shared_store_i32_masked
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import dims
@@ -976,11 +976,10 @@ def load_fn(fn_ptr, task, H: gl.constexpr):
 
 @gluon.jit
 def _collapse(outs, pre):
-    """y = bf16(sum_s pre[s] res'[s]) (mhc_apply_pre's accumulation)."""
-    acc = gl.zeros(outs[0].shape, gl.float32, outs[0].type.layout)
-    for s in gl.static_range(HC):
-        # mhc_apply_pre rounds each product before it adds it.
-        acc += arithmetic_fence(pre[s] * outs[s])
+    """y = bf16(sum_s pre[s] res'[s]) (normalized mhc_apply_pre's FMA order)."""
+    acc = pre[0] * outs[0]
+    for s in gl.static_range(1, HC):
+        acc = gl.fma(pre[s], outs[s], acc)
     return acc.to(gl.bfloat16).to(gl.float32)
 
 
