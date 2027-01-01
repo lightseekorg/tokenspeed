@@ -96,9 +96,6 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
 )
-from tokenspeed.runtime.sampling.backends.triton_full import (  # noqa: E402
-    TritonFullSamplingBackend,
-)
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
@@ -122,7 +119,7 @@ POOL = 8
 def _config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=BS,
         max_draft_tokens_per_req=N,
@@ -342,14 +339,6 @@ def test_other_routes_gather_whole_rows(monkeypatch) -> None:
     )
     assert gathered == [(BS, SHARD)]
     assert bool(((sampled >= 0) & (sampled < VOCAB)).all())
-
-
-@requires_cuda
-def test_full_backend_keeps_whole_rows_under_tp() -> None:
-    # Its sample() and verify() read next_token_logits; shard selection would
-    # leave the processor's whole rows unset.
-    assert TritonSamplingBackend(_config()).vocab_shard_top_k() is not None
-    assert TritonFullSamplingBackend(_config()).vocab_shard_top_k() is None
 
 
 def _kernel_test_utils():

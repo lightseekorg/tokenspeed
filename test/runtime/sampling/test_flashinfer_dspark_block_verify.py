@@ -56,6 +56,7 @@ register_cuda_ci(
 
 from tokenspeed_kernel.ops.sampling import cuda as cuda_sampling  # noqa: E402
 from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available  # noqa: E402
+from tokenspeed_kernel.ops.sampling.flashinfer import softmax  # noqa: E402
 from tokenspeed_kernel.ops.sampling.triton import (  # noqa: E402
     block_verify,
     common,
@@ -231,8 +232,6 @@ def _chi2_deviate(counts: torch.Tensor, probs: torch.Tensor, total: int) -> floa
         ("block", "auto", 32768, False),
         ("synthetic", "auto", 65535, False),
         ("standard", "auto", 65536, False),
-        ("block", "rl-bitwise", 65536, False),
-        ("synthetic", "rl-bitwise", 65536, False),
     ],
 )
 @torch.inference_mode()
@@ -273,7 +272,7 @@ def test_verify_target_law_on_filter_changes(
         elif mode == "greedy":
             ks.fill_(1)
         graph.replay()
-        plain = backend._verify_softmax(logits, temperature=temps)
+        plain = softmax(logits, temperature=temps)
         expected = backend._filter_target_probs(logits, plain, ks, ps)
         if use_fast_path and backend._uses_fused_filter(logits):
             uncut = (ks == _TOP_K_DISABLED) & (ps == 1)
@@ -305,13 +304,13 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(
         rejection_method="block",
         synthetic_acceptance_length=None,
     )
-    _admit(
-        backend,
-        [
-            SamplingParams(temperature=temperature, top_k=-1, top_p=1.0)
-            for _ in range(rows)
-        ],
-    )
+    params = [
+        SamplingParams(temperature=temperature, top_k=-1, top_p=1.0)
+        for _ in range(rows)
+    ]
+    _admit(backend, params)
+    admission_ids = list(range(1, rows + 1))
+    pool_indices = list(range(1, rows + 1))
     slots = torch.arange(1, rows + 1, dtype=torch.int64, device="cuda")
     target = _supported_logits(WIDTH, 1.0)
     laws = torch.softmax(target / temperature, dim=-1)
@@ -339,6 +338,7 @@ def test_block_verified_markov_drafts_follow_the_target_joint_law(
     for step in range(ITERS):
         start_pos.fill_(step * WIDTH)
         frontier.fill_(step * WIDTH)
+        backend.prepare_step(admission_ids, pool_indices, params, WIDTH)
         sample_dspark_block_sampled(
             base_logits,
             candidates[:, 0],

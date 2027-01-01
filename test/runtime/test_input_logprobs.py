@@ -307,6 +307,25 @@ def test_sampled_top_logprobs_are_the_prefill_rows_log_softmax_top_k():
     assert torch.equal(bundle.output_top_logprobs_idx, expected.indices)
 
 
+def test_sampled_top_logprobs_preserve_empty_support_and_healthy_peer():
+    from tokenspeed.runtime.execution.model_executor import _set_sampled_top_logprobs
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+
+    logits = torch.tensor([[-torch.inf] * 4, [1.0, 3.0, -0.25, -torch.inf]])
+    tokens = torch.tensor([2, 1], dtype=torch.int32)
+    out = LogitsProcessorOutput(
+        next_token_logits=logits,
+        next_token_logprobs=torch.tensor([-torch.inf, 0.0]),
+    )
+    _set_sampled_top_logprobs(out, out, tokens, 3)
+    assert out.next_token_logprobs[0].item() == -torch.inf
+    assert torch.isneginf(out.sampled_top_logprobs_val[0]).all()
+    expected = logits[1].log_softmax(dim=-1).topk(3)
+    assert torch.equal(out.sampled_top_logprobs_val[1], expected.values)
+    assert torch.equal(out.sampled_top_logprobs_idx[1], expected.indices)
+    assert out.next_token_logprobs[1] == expected.values[0]
+
+
 def _client_check_top(token, value, top):
     """A client's check of one sampled token against its top-five, keyed by token."""
     return len(top) == 5 and token in top and value == top[token] == max(top.values())

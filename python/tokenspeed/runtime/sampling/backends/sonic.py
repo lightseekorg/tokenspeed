@@ -212,6 +212,7 @@ class SonicSamplingBackend(SamplingBackend):
     reduction's minimum)."""
 
     _HAS_POOL_STATE = True
+    _USES_OFFSET_POOL = True
     _SUPPORTS_DP_VERIFY = False
     supports_packed_verify = True
     supports_tree_verify = False

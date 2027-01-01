@@ -235,9 +235,9 @@ def pack_draft_head(
 
 
 @gluon.jit
-def _lmh_tiles(w, nb0, last, kit0, NW: gl.constexpr):
-    """:func:`bf16.load_weight_tiles` of one lmh K round (16 k-iterations,
-    no K split), where N wave ``v`` reads block ``nb0 + min(v, last)``."""
+def _lmh_tiles(w, nb0, last, kit0, NW: gl.constexpr, KS: gl.constexpr):
+    """:func:`bf16.load_weight_tiles` of one lmh K round (``KS`` values, no K
+    split), where N wave ``v`` reads block ``nb0 + min(v, last)``."""
     bl: gl.constexpr = bf16.b_layout(1, NW)
     s = gl.arange(0, 1, gl.SliceLayout(1, gl.SliceLayout(2, bl)))
     k = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(2, bl)))
@@ -250,23 +250,23 @@ def _lmh_tiles(w, nb0, last, kit0, NW: gl.constexpr):
     rel = ((block - nb0)[None, None, :] * KI + (kit0 + s)[:, None, None]) * 512 + lane
     base = w + nb0.to(gl.int64) * (KI * 512)
     tiles = ()
-    for i in gl.static_range(LMH_KS // 32):
+    for i in gl.static_range(KS // 32):
         tiles += (cdna4.buffer_load(base, rel + i * 512, cache=".cg"),)
     return tiles
 
 
 @gluon.jit
-def _x_round(x, words, kr, R: gl.constexpr):
-    """Store K round ``kr`` (512 values) of the BF16 rows ``x [R, 8192]``
+def _x_round(x, words, kr, R: gl.constexpr, KS: gl.constexpr):
+    """Store K round ``kr`` (``KS`` values) of the BF16 rows ``x [R, 8192]``
     into ``words`` and return them as :func:`bf16.gemv`'s LDS rows."""
     RP: gl.constexpr = triton.next_power_of_2(R)
-    KP: gl.constexpr = LMH_KS // 32
+    KP: gl.constexpr = KS // 32
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     p = gl.arange(0, RP * KP * 16, lanes)
     row = gl.minimum(p // (KP * 16), R - 1)
     at = p % (KP * 16)
     words_ptr = x.to(gl.pointer_type(gl.int32), bitcast=True)
-    got = gl.load(words_ptr + row * (HIDDEN // 2) + kr * (LMH_KS // 2) + at)
+    got = gl.load(words_ptr + row * (HIDDEN // 2) + kr * (KS // 2) + at)
     # The previous round's MFMAs have read the buffer.
     gl.barrier()
     words.store(gl.reshape(got, [RP, KP, 16]))
@@ -304,12 +304,12 @@ def lmh_stage(mb, task, x, w, scale):
     words = gl.allocate_shared_memory(
         gl.int32, [RP, KP, 16], mx._padded_rows([RP, KP, 16], KP * 16, 8)
     )
-    tiles = _lmh_tiles(w, nb0, last, 0, NW)
+    tiles = _lmh_tiles(w, nb0, last, 0, NW, LMH_KS)
     acc = bf16.gemv_template(1, NW, RP)
     for kr in gl.static_range(HIDDEN // LMH_KS):
         if kr + 1 < HIDDEN // LMH_KS:
-            nxt = _lmh_tiles(w, nb0, last, (kr + 1) * (LMH_KS // 32), NW)
-        xs = _x_round(x, words, kr, R)
+            nxt = _lmh_tiles(w, nb0, last, (kr + 1) * KP, NW, LMH_KS)
+        xs = _x_round(x, words, kr, R, LMH_KS)
         acc += bf16.gemv(xs, tiles, FIRST=0, ROWS=R)
         if kr + 1 < HIDDEN // LMH_KS:
             tiles = nxt

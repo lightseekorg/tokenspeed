@@ -81,42 +81,18 @@ def _cpu_constructor(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "stream, method, synthetic_length",
+    "sampled, stream, method, synthetic_length",
     [
-        ("batch", "standard", None),
-        ("per-request", "block", None),
-        ("per-request", "synthetic", None),
-        ("per-request", "standard", 2.0),
-    ],
-)
-def test_sampled_adaptive_dspark_rejects_unsupported_modes(
-    monkeypatch, stream, method, synthetic_length
-):
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", True)
-    monkeypatch.setitem(
-        global_server_args_dict, "speculative_rejection_sample_method", method
-    )
-    with pytest.raises(ValueError, match="sampled adaptive DSpark requires"):
-        fi.FlashInferSamplingBackend(
-            _config(sampled=True, stream=stream, synthetic_length=synthetic_length)
-        )
-
-
-@pytest.mark.parametrize(
-    "adaptive, sampled, stream, method, synthetic_length",
-    [
-        (True, True, "per-request", "standard", None),
-        (False, True, "batch", "block", None),
-        (False, True, "batch", "synthetic", 2.0),
-        (True, False, "batch", "block", None),
+        (True, "batch", "standard", None),
+        (True, "per-request", "standard", None),
+        (True, "batch", "block", None),
+        (True, "batch", "synthetic", 2.0),
+        (False, "batch", "block", None),
     ],
 )
 def test_flashinfer_preserves_supported_construction_modes(
-    monkeypatch, adaptive, sampled, stream, method, synthetic_length
+    monkeypatch, sampled, stream, method, synthetic_length
 ):
-    monkeypatch.setitem(
-        global_server_args_dict, "enable_dsv41_adaptive_dspark", adaptive
-    )
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", method
     )
@@ -125,21 +101,12 @@ def test_flashinfer_preserves_supported_construction_modes(
     )
 
 
-def test_flashinfer_requires_adaptive_dspark_configuration(monkeypatch):
-    monkeypatch.delitem(global_server_args_dict, "enable_dsv41_adaptive_dspark")
-    with pytest.raises(KeyError, match="enable_dsv41_adaptive_dspark"):
-        fi.FlashInferSamplingBackend(
-            _config(sampled=True, stream="per-request", synthetic_length=None)
-        )
-
-
 def test_flashinfer_packed_rs_rejects_missing_proposal_law(monkeypatch):
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )
     backend = fi.FlashInferSamplingBackend(
-        _config(sampled=True, stream="per-request", synthetic_length=None)
+        _config(sampled=True, stream="batch", synthetic_length=None)
     )
     with pytest.raises(ValueError, match="requires recorded proposal distributions"):
         backend.verify(
@@ -194,13 +161,12 @@ def test_flashinfer_packed_filter_admission(monkeypatch, method, expected):
 def test_packed_and_native_target_laws_share_request_filters(monkeypatch, vocab):
     from dataclasses import replace
 
-    monkeypatch.setitem(global_server_args_dict, "enable_dsv41_adaptive_dspark", False)
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
     )
     backend = fi.FlashInferSamplingBackend(
         replace(
-            _config(sampled=False, stream="per-request", synthetic_length=None),
+            _config(sampled=False, stream="batch", synthetic_length=None),
             device="cuda",
             vocab_size=vocab,
             max_bs=4,
@@ -216,8 +182,11 @@ def test_packed_and_native_target_laws_share_request_filters(monkeypatch, vocab)
     row_slots = torch.tensor([2, 0, 2, 1], device="cuda")
     logits = torch.randn(4, vocab, device="cuda")
     logits[1].fill_(0)  # Greedy ties must retain canonical lowest-id argmax.
-    packed, _ = backend._verify_row_probabilities(logits, row_slots)
-    native = backend._dspark_probabilities(logits, row_slots)
+    packed = backend._verify_row_probabilities(logits, row_slots)
+    temperatures = backend._temperature_pool.index_select(0, row_slots)
+    top_ks = backend._top_k_pool.index_select(0, row_slots)
+    top_ps = backend._top_p_pool.index_select(0, row_slots)
+    native = backend._verify_probabilities(logits, temperatures, top_ks, top_ps)
     torch.testing.assert_close(packed, native, rtol=0, atol=0)
     torch.testing.assert_close(packed.sum(1), torch.ones(4, device="cuda"))
     assert packed[1, 0] == 1 and torch.count_nonzero(packed[1]) == 1

@@ -20,8 +20,7 @@
 
 """Cumulative target probability through real multi-token chain verification.
 
-Controlled batch-stream coins cover every kept width. Per-request verify
-uses the production position-keyed draws, including during graph replay.
+Per-request verify uses position-keyed draws, including during graph replay.
 """
 
 import sys
@@ -38,7 +37,7 @@ register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
-    reason="FlashInfer chain verification requires an NVIDIA CUDA GPU",
+    reason="requires an NVIDIA CUDA GPU",
 )
 
 VOCAB = 32768
@@ -48,20 +47,18 @@ BATCH_ROWS = 6
 POOL = 8
 
 
-@pytest.fixture(params=["flashinfer", "flashinfer_full"])
+@pytest.fixture(params=["flashinfer", "deepinfer"])
 def backend_pair(request):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
-    )
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
     )
 
     backend_type = (
         FlashInferSamplingBackend
         if request.param == "flashinfer"
-        else FlashInferFullSamplingBackend
+        else DeepInferSamplingBackend
     )
 
     def create(*, stream, logprob_order, recorded_proposals):
@@ -84,7 +81,7 @@ def backend_pair(request):
     return create
 
 
-def _prepare_verify(backend, forced_lengths):
+def _prepare_verify(backend):
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     params = [
@@ -97,19 +94,6 @@ def _prepare_verify(backend, forced_lengths):
         params,
         num_tokens_per_req=WIDTH,
     )
-    if forced_lengths is None:
-        return
-
-    # Every proposed token has target probability 0.25. For a one-hot
-    # proposal q, both verifier rules accept coin=0.1 and reject coin=0.9.
-    # These are ordinary tensor inputs, updated outside capture as in serving.
-    columns = torch.arange(WIDTH, device="cuda")
-    coins = torch.where(columns < forced_lengths[:, None] - 1, 0.1, 0.9)
-    backend._coins_buf.fill_(0.9)
-    backend._coins_buf[:LIVE_ROWS].copy_(coins)
-    # The replacement is the last supported token in vocabulary order, whose
-    # target C differs from its residual C after the proposal is rejected.
-    backend._final_coins_buf.fill_(0.97)
 
 
 def _set_target_and_proposals(logits, candidates, recorded, *, step):
@@ -179,11 +163,7 @@ def _reference_target_mass(logits, tokens):
 @pytest.mark.parametrize("recorded_proposals", [True], ids=["one_hot_q"])
 @pytest.mark.parametrize(
     "stream,logprob_order,numerics",
-    [
-        ("batch", "torch", "auto"),
-        ("per-request", "torch", "auto"),
-        ("per-request", "blockwise", "rl-bitwise"),
-    ],
+    [("per-request", "torch", "auto"), ("per-request", "blockwise", "rl-bitwise")],
 )
 @pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "cuda_graph"])
 def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
@@ -214,12 +194,9 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
             valid_cache_lengths=frontier,
             draft_probs=recorded,
         )
-        forced_lengths = (
-            torch.arange(1, WIDTH + 1, device="cuda") if stream == "batch" else None
-        )
         _set_target_and_proposals(logits, candidates, recorded, step=0)
-        _prepare_verify(baseline, forced_lengths)
-        _prepare_verify(diagnostic, forced_lengths)
+        _prepare_verify(baseline)
+        _prepare_verify(diagnostic)
         if use_graph:
             stream_obj = torch.cuda.Stream()
             stream_obj.wait_stream(torch.cuda.current_stream())
@@ -232,16 +209,12 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
                 captured = _draw(diagnostic, logits, info, candidates)
 
         for step in range(3):
-            if forced_lengths is not None:
-                forced_lengths = forced_lengths.roll(1)
             frontier[1 : LIVE_ROWS + 1].fill_(2048 + step)
-            bonus_ids = _set_target_and_proposals(
-                logits, candidates, recorded, step=step + 1
-            )
+            _set_target_and_proposals(logits, candidates, recorded, step=step + 1)
             original_logits = logits.clone()
             original_recorded = None if recorded is None else recorded.clone()
-            _prepare_verify(baseline, forced_lengths)
-            _prepare_verify(diagnostic, forced_lengths)
+            _prepare_verify(baseline)
+            _prepare_verify(diagnostic)
             expected = _draw(baseline, logits, info, candidates)
             if use_graph:
                 graph.replay()
@@ -251,8 +224,6 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
 
             assert torch.equal(actual[1][:LIVE_ROWS], expected[1][:LIVE_ROWS])
             kept_lengths = actual[1][:LIVE_ROWS].long()
-            if forced_lengths is not None:
-                assert torch.equal(kept_lengths, forced_lengths)
             positions = torch.arange(WIDTH, device="cuda")
             valid = positions < kept_lengths[:, None]
             # Suffix values and padding requests have no emitted token and are
@@ -273,13 +244,6 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
                 tokens[:, :-1][accepted[:, :-1]],
                 candidates[:LIVE_ROWS, 1:][accepted[:, :-1]],
             )
-            last = kept_lengths - 1
-            if forced_lengths is not None:
-                emitted_bonus = tokens.gather(1, last[:, None]).squeeze(-1)
-                assert torch.equal(
-                    emitted_bonus,
-                    bonus_ids[:LIVE_ROWS].gather(1, last[:, None]).squeeze(-1).int(),
-                )
             path = actual[4][:LIVE_ROWS]
             flat_rows = torch.arange(LIVE_ROWS * WIDTH, device="cuda").view(
                 LIVE_ROWS, WIDTH
@@ -304,20 +268,6 @@ def test_cumulative_mass_scores_accepted_and_replacement_tokens_against_target(
             torch.testing.assert_close(
                 actual_lps[valid].double(), target_lp, rtol=3e-6, atol=3e-7
             )
-            if forced_lengths is not None:
-                # Rejected-row replacements have target C=.95, versus residual
-                # C=(.45+.25)/.75 after the one-hot proposal is removed.
-                rejected_rows = kept_lengths < WIDTH
-                replacement_c = cumulative.gather(1, last[:, None]).squeeze(-1)
-                torch.testing.assert_close(
-                    replacement_c[rejected_rows],
-                    torch.full_like(replacement_c[rejected_rows], 0.95),
-                    rtol=3e-6,
-                    atol=3e-7,
-                )
-                assert (
-                    torch.abs(replacement_c[rejected_rows] - (0.70 / 0.75)) > 0.01
-                ).all()
             assert torch.equal(logits, original_logits)
             if recorded is not None:
                 assert torch.equal(recorded, original_recorded)

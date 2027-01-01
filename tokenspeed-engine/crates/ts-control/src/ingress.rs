@@ -956,6 +956,28 @@ mod tests {
     }
 
     #[test]
+    fn nonfinite_temperatures_are_refused_before_batching() {
+        for limit in [Some(sampling::TOP_K_FUSED_MAX), None] {
+            let limits = IngressLimits {
+                top_k_exclusive_max: limit,
+                ..limits()
+            };
+            for temperature in [f64::NAN, 1.0, f64::INFINITY, 0.0, f64::NEG_INFINITY] {
+                let params = SamplingParams {
+                    temperature,
+                    ..Default::default()
+                };
+                let result = admit(request("r", vec![1], params), &limits).unwrap();
+                if temperature.is_finite() {
+                    assert!(matches!(result, Admitted::Run(_)));
+                } else {
+                    assert!(refused_message(result).contains("temperature must be finite"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn finite_top_k_admission_uses_the_selected_sampler_bound() {
         let backend_normalizes = IngressLimits {
             top_k_exclusive_max: None,

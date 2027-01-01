@@ -499,14 +499,17 @@ class safe_open:  # pylint: disable=invalid-name
     @on_loader_device
     def _open(self):
         """Start loading. A rank that fails says so in each collective, so that all ranks leave it and fail."""
+        handed_over = None
         try:
             error = _failure_of(self._connect)
             if self._process_group is not None:
                 # The kept window leaves the cache only once every rank's control channel and reader are ready.
-                self._adopted_window = self._claim_kept_window(error)
+                handed_over = self._adopted_window = self._claim_kept_window(error)
             elif error is not None:
                 raise error
             self._raise_if_any_rank_failed(_failure_of(self._create_native_loader), "Fail to init distributed loader")
+            # Every rank's native loader now owns the window.
+            handed_over = None
             if self._transport is None:
                 return
             try:
@@ -516,13 +519,20 @@ class safe_open:  # pylint: disable=invalid-name
                 # Window registration is collective even if transport startup fails.
                 self._native_loader.start_transfers()
         except BaseException as open_error:
+            returned = handed_over if self._native_loader is None else None
             try:
                 if self._native_loader is not None:
                     self._native_loader.cancel_open()
+                    if handed_over is not None:
+                        # A cancelled open gives the adopted window back.
+                        returned = self._native_loader.take_kept_window()
             except BaseException as error:  # pylint: disable=broad-exception-caught
                 open_error.add_note(f"Fail to cancel the native loader: {error}")
             finally:
                 self._native_loader = None
+                if returned is not None:
+                    # No rank's loader took the window for good, so every rank caches it again.
+                    _kept_transfer_windows[self._communicator_address] = returned
                 if self._transport is not None:
                     try:
                         self._transport.close()

@@ -1,0 +1,66 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-deepseek-v4.1-flash-dspark-aime26
+type: eval
+workflow_stage: model-test
+# Answers are sampled stochastically; retry once on a low score or infra flake.
+retries: 1
+triggers:
+  - manual
+  - nightly
+# The model modules this task serves; pull requests changing only other models skip it.
+model_sources:
+  - python/tokenspeed/runtime/models/deepseek_v41.py
+  - python/tokenspeed/runtime/models/deepseek_v41_engram.py
+  - python/tokenspeed/runtime/models/deepseek_v41_moe.py
+  - python/tokenspeed/runtime/models/deepseek_v41_vision.py
+runner:
+  labels:
+    - b200-4gpu
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps.sh
+server:
+  command: >-
+    ts serve
+    --model deepseek-ai/DeepSeek-V4.1-Flash-1017
+    --speculative-algorithm DSPARK
+    --sampling-backend deepinfer
+    --reasoning-parser deepseek_v41
+    --tensor-parallel-size 4
+    --enable-expert-parallel
+    --moe-backend mega_moe
+    --dtype bfloat16
+    --max-model-len 1048576
+    --max-total-tokens 1048576
+    --max-num-seqs 32
+    --chunked-prefill-size 8192
+    --disable-kvstore
+    --trust-remote-code
+    --max-cudagraph-capture-size 32
+    --request-timeout-secs 7200
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1800
+    interval: 10
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.11.1'
+  # AIME26 has 30 problems; batch size 32 admits the full set in one wave.
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --model deepseek-ai/DeepSeek-V4.1-Flash-1017
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets aime26
+    --dataset-hub huggingface
+    --dataset-args '{"aime26":{"dataset_id":"math-ai/aime26"}}'
+    --eval-batch-size 32
+    --stream
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"seed":42,"max_tokens":65536,"timeout":7200}'
+report:
+  github_step_summary: true
+score_threshold: 0.80

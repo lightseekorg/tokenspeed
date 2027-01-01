@@ -328,6 +328,7 @@ def create_model_executor(
         sampling_backend = create_sampling_backend(
             server_args,
             hf_config=model_runner.model_config.hf_text_config,
+            eos_token_ids=model_runner.model_config.hf_eos_token_id,
             max_bs=max_bs,
             max_draft_tokens_per_req=config.output_length,
             device=config.device,

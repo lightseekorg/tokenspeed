@@ -182,7 +182,7 @@ def test_backend_verification_and_nan_guard_keep_request_ownership(
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=3,
             max_draft_tokens_per_req=4,
@@ -265,7 +265,7 @@ def test_packed_greedy_logprobs_match_fullwidth_and_follow_grammar_csr(device):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_output_logprobs=True,
             max_bs=3,
@@ -373,7 +373,7 @@ def test_packed_verification_rejects_synthetic_acceptance(device, length):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=length,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=1,
             max_draft_tokens_per_req=4,
