@@ -74,6 +74,7 @@ from tokenspeed_kernel.platform import (
     pdl_enabled,
     prepare_cuda_toolkit_env,
 )
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
@@ -1149,14 +1150,17 @@ if _HAS_DEEP_GEMM:
             scores_out=scores_out,
         )
 
-    # DeepGEMM's sm100_mqa_logits takes query rows in blocks of 4 (its BLOCK_Q), one block per CTA.
-    _RAGGED_BLOCK_Q = 4
+    def _ragged_rows(heads: int) -> int:
+        """Rows of one request from which the ragged leaf serves a call.
 
-    def _ragged_rows() -> int:
-        """Rows of one request from which the ragged leaf serves a call: one
-        block per SM, below which the ragged kernel leaves SMs idle while the
-        paged one spreads every row's keys over all of them."""
-        return _RAGGED_BLOCK_Q * platform.sm_count
+        DeepGEMM's unscheduled ``sm100_mqa_logits`` walks query blocks of
+        ``128 / heads`` rows (one UMMA tile of rows times heads), each over its
+        rows' whole key span, a block at a time per CTA on its grid of
+        ``get_num_sms()`` CTAs. With fewer rows than one block per CTA some
+        SMs idle, while the paged kernel spreads every row's keys over all of
+        them.
+        """
+        return 128 // heads * deep_gemm.get_num_sms()
 
     def _deep_gemm_dsa_index_candidates_ragged(
         q_fp8: torch.Tensor,
@@ -1188,9 +1192,9 @@ if _HAS_DEEP_GEMM:
             )
         else:
             page_table, positions, lengths = pages.pages, pages.positions, pages.lengths
-        # The last row lists every page the earlier rows do (compact_index_pages), so its table serves them all.
-        slots = page_table[-1:].t() * page_size + torch.arange(
-            page_size, dtype=torch.int32, device=q_fp8.device
+        # Each row lists a prefix of the request's pages (compact_index_pages), so their column-wise maximum lists them all.
+        slots = page_table.amax(dim=0).long().unsqueeze(-1) * page_size + torch.arange(
+            page_size, device=q_fp8.device
         )
         row_bytes = index_k_cache.shape[-1]
         codes, scale_words = gather_index_k_workspace(
@@ -1211,7 +1215,7 @@ if _HAS_DEEP_GEMM:
             max_seqlen_k=page_table.shape[1] * page_size,
         )
         return _select_dcp_index_candidates(
-            _widen_logits_rows(logits),
+            logits,
             positions,
             lengths,
             causal_lens,
@@ -1251,15 +1255,17 @@ if _HAS_DEEP_GEMM:
             softmax_scale,
             weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
         )
-        # One request's prefill rows, a block per SM or more, score over its keys once (sm100's kernels, checked bitwise).
-        if (
+        # sm100's UE8M0 scale words; one request, as a query block spans keys from its rows' smallest start.
+        one_request = (
             _MX_SCORING
             and query_group_size == 1
             and schedule is None
             and local_page_table.shape[0] == 1
-            and q.shape[0] >= _ragged_rows()
+        )
+        if one_request and (
+            q.shape[0] >= _ragged_rows(q_fp8.shape[1]) or is_warming_up()
         ):
-            return _deep_gemm_dsa_index_candidates_ragged(
+            candidates = _deep_gemm_dsa_index_candidates_ragged(
                 q_fp8,
                 weights,
                 index_k_cache,
@@ -1273,6 +1279,9 @@ if _HAS_DEEP_GEMM:
                 pages=pages,
                 scores_out=scores_out,
             )
+            # The startup prefill is short: it only compiles the ragged kernels for the long ones.
+            if q.shape[0] >= _ragged_rows(q_fp8.shape[1]):
+                return candidates
         q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[2])
         return _deep_gemm_dsa_index_candidates_impl(
             (q_fp8, _query_scales(q_fp8)),

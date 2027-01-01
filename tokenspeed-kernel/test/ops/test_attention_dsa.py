@@ -1188,9 +1188,16 @@ def test_deep_gemm_index_candidates_graph_and_empty_rows(device, heads):
 
 
 @pytest.mark.parametrize("tokens", [256, 8192])
-def test_deep_gemm_index_candidates_empty_shard_large_batch(device, tokens):
-    from tokenspeed_kernel.ops.attention.dsa import dsa_index_candidates
+@pytest.mark.parametrize("paged", [False, True])
+def test_deep_gemm_index_candidates_empty_shard_large_batch(
+    device, tokens, paged, monkeypatch
+):
+    from tokenspeed_kernel.ops.attention.dsa import deep_gemm, dsa_index_candidates
     from tokenspeed_kernel.platform import current_platform
+
+    # Many rows of one request take the ragged leaf on sm100; pin the paged one too.
+    if paged and deep_gemm._HAS_DEEP_GEMM:
+        monkeypatch.setattr(deep_gemm, "_ragged_rows", lambda heads: 1 << 30)
 
     if not current_platform().is_hopper_plus:
         pytest.skip("DeepGEMM requires Hopper or newer")

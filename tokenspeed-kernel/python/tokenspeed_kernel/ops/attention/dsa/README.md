@@ -289,8 +289,18 @@ index queries with any row stride (a projection's column view) and declares
 into a caller's `scores_out` rows, -inf for invalid candidates, and the
 positions into their own contiguous matrix. Its local top-k uses a
 length-aware selector with the original compact lengths, so selection
-excludes the unused logits tail. DeepGEMM uses a minimum scoring length of
-one on both Hopper and Blackwell to handle empty shards on Hopper. Layers
+excludes the unused logits tail. DeepGEMM's paged kernel uses a minimum
+scoring length of one on both Hopper and Blackwell to handle empty shards on
+Hopper. On sm100, a call of one request with at least one query block per
+CTA (`128 / heads` rows times `get_num_sms()`, 848 rows at 32 heads on 212
+SMs) gathers that request's owned Index-K rows once, in its compact pages'
+column order, into a transient workspace and scores every row over it with
+the ragged `fp8_fp4_mqa_logits`, whose logits equal the paged kernel's bit for
+bit; fewer rows would leave SMs idle in the ragged kernel. Calls of several
+requests stay paged: the ragged kernel spans each query block's keys from its
+rows' smallest start, so rows of two requests in one block would score over
+the wrong keys. Warm-up runs the ragged leaf once so serving compiles nothing.
+Layers
 sharing the same compact pages reuse these lengths after the first access.
 Top-k selection still sees the original zero lengths. Selectors are tried
 in this order:
