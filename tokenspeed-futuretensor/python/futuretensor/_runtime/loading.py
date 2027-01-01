@@ -216,7 +216,7 @@ class safe_open:  # pylint: disable=invalid-name
             selections and GPU indices. Its NCCL communicator (2.29 or newer, with symmetric windows and host
             RMA) is borrowed until close; a failed load aborts it and so invalidates the group. On Ascend NPUs
             the group is torch_npu's HCCL group and the ranks share reads through ACLSHMEM, which needs the
-            cann-shmem package: the first such load initializes it for the process, with a heap that fits the
+            cann-shmem package. The first transfer load initializes it for the process, with a heap that fits the
             device buffer. Set ``FUTURETENSOR_SHMEM_HEAP_BYTES`` for later loads that need a larger one.
         staging_buffer_size: Bytes of pinned host staging, a multiple of the page size.
         device_buffer_size: Bytes of device buffer: a multiple of 16 that fits the largest tensor twice.
@@ -240,7 +240,8 @@ class safe_open:  # pylint: disable=invalid-name
         keep_transfer_window: After a load that did not fail, leaves the device buffer and its registered window
             allocated for the next safe_open on the same process group and device, which adopts them if its
             tensors fit and so skips the collective registration. The same on every rank. A load without it
-            releases what it adopted; that has to happen before the process group is destroyed.
+            releases what it adopted; that has to happen before the process group is destroyed. NPU transfers
+            always reuse the process-wide symmetric buffer, independent of this setting.
 
     The attributes ``backend``, ``chunk_size``, ``io_depth``, ``staging_buffer_size`` and ``device_buffer_size``
     hold the settings in effect, ``selected_tensor_size`` the total bytes this rank selected.
@@ -500,7 +501,9 @@ class safe_open:  # pylint: disable=invalid-name
         handed_over = None
         try:
             error = _failure_of(self._connect)
-            if self._process_group is not None:
+            if self._process_group is not None and self._device.type == "npu":
+                self._raise_if_any_rank_failed(error, "Fail to init distributed loader")
+            elif self._process_group is not None:
                 # The kept window leaves the cache only once every rank's control channel and reader are ready.
                 handed_over = self._adopted_window = self._claim_kept_window(error)
             elif error is not None:
@@ -569,10 +572,16 @@ class safe_open:  # pylint: disable=invalid-name
         return None
 
     def _create_native_loader(self):
-        communicator = 0 if self._transport is None else self._transport.communicator
-        # On NPU the native loader shares reads through ACLSHMEM, which every rank has to have initialized.
-        npu_shmem.ensure_initialized(self._process_group, self._device, self._rank, self._world_size,
-                                     self.device_buffer_size)
+        shmem = None
+        if self._device.type == "npu":
+            runtime = _C.Runtime.ASCEND
+            communicator = 0
+            if self._plan.needs_transfers:
+                shmem = npu_shmem.ensure_initialized(self._process_group, self._device, self._rank, self._world_size,
+                                                     self.device_buffer_size)
+        else:
+            runtime = _C.Runtime.HIP if torch.version.hip else _C.Runtime.CUDA
+            communicator = 0 if self._transport is None else self._transport.communicator
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
@@ -584,8 +593,11 @@ class safe_open:  # pylint: disable=invalid-name
                                         self.chunk_size,
                                         self.io_depth,
                                         self.backend.value,
+                                        runtime=runtime,
+                                        shmem=shmem,
                                         adopted_window=self._adopted_window,
-                                        keep_window=self._keep_transfer_window and self._world_size > 1,
+                                        keep_window=self._keep_transfer_window and
+                                        self._communicator_address is not None,
                                         mooncake_reader=self._reader)
         self._adopted_window = self._reader = None
 

@@ -12,9 +12,11 @@
 namespace futuretensor {
 
 Result<> Loader::InitDeviceBuffer() {
-  if (needs_transfers_ && nccl::GetApi().acquire_host_rma_state != nullptr) {
-    co_await nccl::Check(nccl::GetApi().acquire_host_rma_state(), "acquireHostRmaState");
-    host_rma_load_acquired_ = true;
+  if (needs_transfers_ && config_.runtime == cuda::Runtime::kAscend) {
+    co_await aclshmem::Acquire(config_.symmetric_window, config_.rank, config_.world_size);
+    shmem_acquired_ = true;
+    device_buffer_ = config_.symmetric_window.buffer;
+    co_return OkStatus();
   }
   if (config_.adopted_window) {
     const TransferWindow& adopted = *config_.adopted_window;
@@ -29,8 +31,7 @@ Result<> Loader::InitDeviceBuffer() {
     device_buffer_from_nccl_ = true;
     co_return OkStatus();
   }
-  // A window can only be registered over memory the collective backend allocated. All ranks compute
-  // needs_transfers_ from the same target lists, so they make this symmetric allocation together or not at all.
+  // A window can only be registered over memory NCCL allocated.
   if (needs_transfers_) {
     device_buffer_from_nccl_ = true;
     co_await nccl::Check(nccl::GetApi().mem_alloc(&device_buffer_, config_.device_buffer_size), "ncclMemAlloc");
@@ -44,8 +45,8 @@ Result<> Loader::InitDeviceBuffer() {
 }
 
 Result<> Loader::RegisterTransferWindow() {
-  if (transfer_window_ != nullptr) {
-    // Adopted windows have already completed the first RMA operation.
+  if (shmem_acquired_ || transfer_window_ != nullptr) {
+    // ACLSHMEM is already symmetric. Adopted windows have already completed the first RMA operation.
     co_return OkStatus();
   }
   const std::int64_t registering = MonotonicNanoseconds();
@@ -72,13 +73,6 @@ Result<> Loader::RegisterTransferWindow() {
 
 Result<> Loader::DestroyDeviceBuffer() {
   if (device_buffer_ == nullptr) {
-    co_return OkStatus();
-  }
-  if (device_buffer_from_nccl_ && outcome_.PipelineFailed() && config_.world_size > 1 &&
-      !nccl::GetApi().abort_revokes_inflight_puts) {
-    // ACLSHMEM has no abort that revokes in-flight remote puts; another rank may still write into a symmetric
-    // buffer. Keep it alive for the process lifetime rather than freeing memory a peer can still touch. A local
-    // device allocation is never a transfer target, so it is freed below.
     co_return OkStatus();
   }
   if (transfer_window_ != nullptr) {

@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 
 import contextlib
+from dataclasses import dataclass
 import socket
 import sys
 import types
@@ -90,6 +91,12 @@ def npu_fixture(monkeypatch):
     return torch.device("npu:0")
 
 
+@dataclass
+class Buffer:
+    addr: int
+    length: int
+
+
 @pytest.fixture(name="shmem")
 def shmem_fixture(monkeypatch):
     """The calls made to a fake shmem package, in a process that has not initialized ACLSHMEM."""
@@ -99,6 +106,9 @@ def shmem_fixture(monkeypatch):
     package.set_conf_store_tls = lambda enable, tls_info: calls.append(("set_conf_store_tls", enable, tls_info)) or 0
     core.get_unique_id = lambda: calls.append(("get_unique_id",)) or b"unique-id"
     core.init = lambda **arguments: calls.append(("init", arguments))
+    core.calloc = lambda count, size: Buffer(128, count * size)
+    core.buffer = lambda size: Buffer(256, size)
+    monkeypatch.setattr(npu_shmem, "_failed", False)
     monkeypatch.setitem(sys.modules, "shmem", package)
     monkeypatch.setitem(sys.modules, "shmem.core", core)
     monkeypatch.setattr(npu_shmem, "_heap", None)
@@ -114,11 +124,14 @@ def test_every_rank_initializes_once_with_the_unique_id_of_rank_zero(monkeypatch
     rank_zero = Exchange(monkeypatch, rank=0)
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
     assert shmem == [("set_conf_store_tls", False, ""), ("get_unique_id",), initialize(0)]
-    assert npu_shmem._heap == (0, 2, 66 * MIB, npu_shmem._domain_id(b"unique-id"))
+    heap = npu_shmem._heap
+    assert heap.domain == npu_shmem._domain_id(b"unique-id")
+    assert heap.signals.length == 2 * npu_shmem.SIGNAL_WORD_BYTES
+    assert heap.buffer.length >= 64 * MIB
 
     # A later load that fits the heap only agrees with the other rank that it does.
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 32 * MIB)
-    assert len(shmem) == 3 and len(rank_zero.sent) == 3
+    assert npu_shmem._heap is heap and len(shmem) == 3
 
     # The other rank of the first load.
     del shmem[:]
@@ -130,7 +143,7 @@ def test_every_rank_initializes_once_with_the_unique_id_of_rank_zero(monkeypatch
 
 @pytest.mark.parametrize("world_size, override, heap_bytes", [
     (2, None, 66 * MIB),
-    (MIB, None, 72 * MIB),
+    (MIB, None, 68 * MIB),
     (2, str(96 * MIB), 96 * MIB),
 ],
                          ids=["margin", "a signal word per rank", "override"])
@@ -153,11 +166,11 @@ def test_ranks_initialized_in_different_domains_cannot_share_a_load(monkeypatch,
     rank_zero = Exchange(monkeypatch, rank=0)
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
     npu_shmem.ensure_initialized(GROUP, npu, 0, 2, 64 * MIB)
-    first_state, later_state = rank_zero.sent[0], rank_zero.sent[2]
+    first_state, _, *steps, later_state = rank_zero.sent
 
     # Rank 1 of another group, whose rank 0 generated another unique ID, has the same heap size.
     monkeypatch.setattr(npu_shmem, "_heap", None)
-    Exchange(monkeypatch, rank=1, peer_records=[first_state, b"other--id", later_state])
+    Exchange(monkeypatch, rank=1, peer_records=[first_state, b"other--id", *steps, later_state])
     npu_shmem.ensure_initialized(GROUP, npu, 1, 2, 64 * MIB)
     with pytest.raises(RuntimeError, match="ACLSHMEM is initialized in different domains across ranks"):
         npu_shmem.ensure_initialized(GROUP, npu, 1, 2, 64 * MIB)
@@ -184,16 +197,48 @@ def test_missing_shmem_package_fails_the_load_on_every_rank(monkeypatch, npu, sh
     assert "init" not in [call[0] for call in shmem] and npu_shmem._heap is None
 
 
-def test_native_loader_is_created_once_aclshmem_is_initialized(machine, weights, monkeypatch, npu, shmem):
+def test_failed_signal_allocation_stops_peers_before_buffer_allocation(monkeypatch, npu, shmem):
+    # Rank 1 fails after the calloc barrier. Rank 0 must never enter the following buffer barrier.
+    core = sys.modules["shmem.core"]
+    with monkeypatch.context() as failing:
+        peer = Exchange(failing, rank=1)
+        failing.setattr(core, "calloc", mock.Mock(side_effect=RuntimeError("calloc failed")))
+        with pytest.raises(RuntimeError, match="calloc failed"):
+            npu_shmem.ensure_initialized(GROUP, npu, 1, 2, MIB)
+
+    monkeypatch.setattr(npu_shmem, "_failed", False)
+    Exchange(monkeypatch, rank=0, peer_records=peer.sent)
+    monkeypatch.setattr(core, "buffer", lambda _: pytest.fail("unmatched allocation"))
+    with pytest.raises(RuntimeError, match="on another rank"):
+        npu_shmem.ensure_initialized(GROUP, npu, 0, 2, MIB)
+    assert npu_shmem._heap is None
+
+
+def test_reuse_on_a_different_local_device_fails_collectively(monkeypatch, npu, shmem):
+    rank_zero = Exchange(monkeypatch, rank=0)
+    npu_shmem.ensure_initialized(GROUP, npu, 0, 2, MIB)
+    with pytest.raises(RuntimeError, match="already initialized on npu:0"):
+        npu_shmem.ensure_initialized(GROUP, torch.device("npu:1"), 0, 2, MIB)
+    monkeypatch.setattr(npu_shmem, "_heap", None)
+    Exchange(monkeypatch, rank=1, peer_records=rank_zero.sent)
+    npu_shmem.ensure_initialized(GROUP, npu, 1, 2, MIB)
+    with pytest.raises(RuntimeError, match="on another rank"):
+        npu_shmem.ensure_initialized(GROUP, npu, 1, 2, MIB)
+
+
+def test_only_shared_entries_need_symmetric_memory(machine, weights, monkeypatch, npu, shmem):
     loader = machine.prepare(weights)
     loader._process_group, loader._world_size, loader._device = GROUP, 2, npu
     Exchange(monkeypatch, rank=0)
-    native = mock.create_autospec(loader_module._C.Loader,
-                                  side_effect=lambda *_, **__: shmem.append(("native loader",)))
+    native = mock.create_autospec(loader_module._C.Loader, return_value=None)
     monkeypatch.setattr(loader_module._C, "Loader", native)
+    loader._plan = loader_module._C.LoadPlan(loader._index, bytes([1, 0]), 2)
     loader._create_native_loader()
-    assert [call[0] for call in shmem] == ["set_conf_store_tls", "get_unique_id", "init", "native loader"]
-    assert shmem[2][1]["mem_size"] == npu_shmem.required_heap_bytes(loader.device_buffer_size, 2)
+    assert npu_shmem._heap is None and native.call_args.kwargs["shmem"] is None
+    loader._plan = loader_module._C.LoadPlan(loader._index, bytes([1, 1]), 2)
+    loader._create_native_loader()
+    assert native.call_args.kwargs["shmem"] == (256, 128)
+    assert npu_shmem._heap.buffer.length >= loader.device_buffer_size
 
 
 def test_npu_devices_are_driven_by_torch_npu(monkeypatch, npu):
@@ -218,14 +263,12 @@ def test_control_channel_borrows_an_hccl_group(monkeypatch, npu):
     monkeypatch.setattr(control_link.dist, "get_world_size", lambda group: 2)
     channel = control_link.ControlChannel(group, npu)
     try:
-        # The native loader takes zero for no communicator, and a kept window is found again under this address.
-        assert channel.communicator != 0
-        assert channel.communicator == control_link.communicator_address(group, npu)
+        assert channel.communicator is None
         channel.abort()
         assert len(group.backend.abort_reasons) == 1
         # A backend without an abort warns as well as raises: the native loader keeps only the first failure of a
         # load. It retains the ACLSHMEM device buffers after any failed multi-rank load, whatever the abort did.
-        channel.nccl_backend = object()
+        channel.backend = object()
         with (pytest.warns(RuntimeWarning, match="object has neither abort_hccl_comm nor abort"),
               pytest.raises(RuntimeError, match="object has neither abort_hccl_comm nor abort")):
             channel.abort()

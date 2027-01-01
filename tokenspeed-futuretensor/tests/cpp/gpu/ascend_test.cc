@@ -3,8 +3,6 @@
 
 #include "futuretensor/gpu/ascend.h"
 
-#include <string>
-
 #include "base/test_macros.h"
 #include "futuretensor/base/status.h"
 #include "futuretensor/gpu/cuda.h"
@@ -43,15 +41,13 @@ CATCH_TEST_CASE("AscendTest.ReportsAnEventAsNotReadyUntilItIsRecordedComplete") 
   CATCH_CHECK(ascend::EventQueryError(kAclEventRecordedComplete) == cuda::kSuccess);
 }
 
-// Nothing links or loads a device runtime into this test binary, so the binding finds none of the three.
-CATCH_TEST_CASE("AscendTest.NamesEveryRuntimeItLooksForWhenNoneIsLoaded") {
-  const Result<> initialized = cuda::Init();
-  CATCH_REQUIRE_FALSE(initialized.ok());
-  CATCH_CHECK(initialized.status().code() == StatusCode::kUnavailable);
-  const std::string message{initialized.status().message()};
-  CATCH_CHECK(message.contains("AscendCL"));
-  CATCH_CHECK(message.contains("CUDA"));
-  CATCH_CHECK(message.contains("HIP"));
+CATCH_TEST_CASE("AscendTest.AMissingRuntimeDoesNotBindAnotherBackend") {
+  const Result<> ascend = cuda::Init(cuda::Runtime::kAscend);
+  CATCH_REQUIRE_FALSE(ascend.ok());
+  CATCH_CHECK(ascend.status().message() == "AscendCL runtime is not loaded");
+  const Result<> gpu = cuda::Init(cuda::Runtime::kCuda);
+  CATCH_REQUIRE_FALSE(gpu.ok());
+  CATCH_CHECK(gpu.status().message() == "CUDA runtime is not loaded");
 }
 
 }  // namespace futuretensor::test

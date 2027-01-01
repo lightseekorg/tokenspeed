@@ -48,7 +48,9 @@ struct Api {
   const char* (*get_error_string)(Error error) = nullptr;
 };
 
-Result<> Init();
+enum class Runtime { kCuda, kHip, kAscend };
+
+Result<> Init(Runtime runtime);
 
 const Api& GetApi();
 

@@ -68,9 +68,7 @@ void test::FakeGpu::Resume() {
 
 namespace cuda {
 
-Result<> Init() { return OkStatus(); }
-
-bool IsNpu() { return false; }
+Result<> Init(Runtime) { return OkStatus(); }
 
 const Api& GetApi() {
   static const Api api{

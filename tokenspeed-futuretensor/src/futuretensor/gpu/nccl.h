@@ -44,16 +44,6 @@ struct Api {
   Error (*wait_signal)(int descriptor_count, WaitSignalDescriptor* descriptors, Communicator communicator,
                        cuda::StreamHandle stream) = nullptr;
 
-  // Whether aborting the communicator revokes remote writes already issued through a registered window.
-  // NCCL and RCCL do; ACLSHMEM has no communicator abort, so peers may still write into the window.
-  bool abort_revokes_inflight_puts{true};
-  // Invalidates process-lifetime host RMA state after a failed or aborted load; null when there is no such state.
-  void (*poison_host_rma)() = nullptr;
-  // Acquires the process-lifetime host RMA state for one transfer load and releases it on close. The ACLSHMEM
-  // adapter allows only one active multi-rank NPU load with transfers per process; null when no such state exists.
-  Error (*acquire_host_rma_state)() = nullptr;
-  void (*release_host_rma_state)() = nullptr;
-
   bool HasHostRma() const {
     return mem_alloc != nullptr && mem_free != nullptr && window_register != nullptr && window_deregister != nullptr &&
            put_signal != nullptr && signal != nullptr && wait_signal != nullptr;

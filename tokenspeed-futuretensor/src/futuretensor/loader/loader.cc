@@ -33,12 +33,12 @@ Result<std::unique_ptr<Loader>> Loader::Create(LoaderConfig config) {
 
 Result<> Loader::Open() {
   stats_.created_ns = MonotonicNanoseconds();
-  co_await cuda::Init();
-  if (config_.world_size > 1 && (config_.communicator == nullptr || !nccl::Init().ok())) {
-    co_return InvalidArgument("Distributed loading requires NCCL or RCCL and a valid communicator");
-  }
-  if (config_.world_size > 1 && !nccl::GetApi().HasHostRma()) {
-    co_return Unavailable("Distributed loading requires NCCL or RCCL 2.29 or newer (host RMA API)");
+  co_await cuda::Init(config_.runtime);
+  if (config_.world_size > 1 && config_.runtime != cuda::Runtime::kAscend) {
+    co_await nccl::Init();
+    if (config_.communicator == nullptr || !nccl::GetApi().HasHostRma()) {
+      co_return Unavailable("Distributed loading requires a valid NCCL or RCCL communicator with host RMA");
+    }
   }
   io_context_.read_requests.resize(config_.io_depth);
   std::ranges::transform(config_.filenames, std::back_inserter(io_context_.files),
@@ -103,6 +103,12 @@ Result<> Loader::UseFileMappings() {
 
 // Failed releases retain ownership for a later Close retry.
 Result<> Loader::DestroyBuffers() {
+  if (shmem_acquired_) {
+    // All workers have joined. The process owns the allocation even when a load fails.
+    device_buffer_ = nullptr;
+    shmem_acquired_ = false;
+    aclshmem::Release(outcome_.PipelineFailed());
+  }
   if (!reads_drained_ || !staging_drained_) {
     // Closing the ring need not finish accepted reads. Keep staging alive if either side may still use it.
     io_context_.staging_buffer.Abandon();
@@ -207,16 +213,6 @@ bool Loader::AwaitEveryRank() {
   return config_.world_size == 1 || coordinator_ended_.WaitForNotificationWithTimeout(kNextPatience);
 }
 
-void Loader::ReleaseHostRmaState() {
-  if (!host_rma_load_acquired_) {
-    return;
-  }
-  host_rma_load_acquired_ = false;
-  if (nccl::GetApi().release_host_rma_state != nullptr) {
-    nccl::GetApi().release_host_rma_state();
-  }
-}
-
 Result<> Loader::Close() {
   RequestClose();
   if (!closed_) {
@@ -229,24 +225,18 @@ Result<> Loader::Close() {
     JoinWorkers();
     const std::int64_t joined = MonotonicNanoseconds();
     stats_.join_ns = joined - closing;
-    // A successful abort removes the NCCL registration. ACLSHMEM has no communicator abort, so peers may
-    // still write into the window and the buffer must stay alive.
-    if (communicator_aborted_ && nccl::GetApi().abort_revokes_inflight_puts) {
+    // A successful NCCL or RCCL abort removes the registration.
+    if (communicator_aborted_) {
       transfer_window_ = nullptr;
     }
-    if (outcome_.PipelineFailed() && config_.world_size > 1 && nccl::GetApi().poison_host_rma != nullptr) {
-      nccl::GetApi().poison_host_rma();
-    }
-    const Status released_buffers = DestroyBuffers();
-    ReleaseHostRmaState();
-    if (!released_buffers.ok()) {
+    if (Status released = DestroyBuffers(); !released.ok()) {
       // Report cleanup failures even during cancellation.
       const Status failure = outcome_.CheckError();
       if (failure.ok() || failure.code() == StatusCode::kCancelled) {
-        co_return released_buffers;
+        co_return released;
       }
       co_return Status{failure.code(),
-                       fmt::format("{} (Fail to release buffers: {})", failure.message(), released_buffers.message())};
+                       fmt::format("{} (Fail to release buffers: {})", failure.message(), released.message())};
     }
     stats_.destroy_buffers_ns = MonotonicNanoseconds() - joined;
     if (io_backend_) {

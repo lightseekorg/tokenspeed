@@ -88,6 +88,7 @@ add_library(futuretensor_core STATIC
     src/futuretensor/fiber/pollable_fd.cc
     src/futuretensor/fiber/reactor.cc
 
+    src/futuretensor/gpu/aclshmem.cc
     src/futuretensor/gpu/ascend.cc
     src/futuretensor/gpu/cuda.cc
     src/futuretensor/gpu/dynamic_library.cc

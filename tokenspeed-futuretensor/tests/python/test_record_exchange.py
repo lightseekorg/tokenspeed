@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 
 from futuretensor._runtime import budget_plan as resources
+from futuretensor._runtime import hccl
 
 from support import rank_of_group
 from support import run_ranks
@@ -22,8 +23,7 @@ def record_of(rank, length):
 
 def summed(records):
     """What ReduceOp.SUM leaves on every rank, and how many ranks are nonzero in the busiest word."""
-    contributions = torch.stack(
-        [resources.place_record(record, rank, len(records)) for rank, record in enumerate(records)])
+    contributions = torch.stack([hccl.place_record(record, rank, len(records)) for rank, record in enumerate(records)])
     return contributions.sum(dim=0, dtype=torch.int32), int((contributions != 0).sum(dim=0).max())
 
 
@@ -32,7 +32,7 @@ def summed(records):
 def test_sum_of_contributions_holds_every_record(world_size, length):
     records = [record_of(rank, length) for rank in range(world_size)]
     total, ranks_per_word = summed(records)
-    assert resources.split_records(total, length, world_size) == records
+    assert hccl.split_records(total, length, world_size) == records
     # No two ranks add into one word, so no sum can overflow.
     assert ranks_per_word == 1
 
@@ -42,7 +42,7 @@ def test_sum_of_contributions_holds_every_record(world_size, length):
 def test_extreme_bytes_survive_the_sum(fill, length):
     records = [bytes([fill]) * length] * 8
     total, ranks_per_word = summed(records)
-    assert resources.split_records(total, length, 8) == records
+    assert hccl.split_records(total, length, 8) == records
     assert ranks_per_word <= 1
 
 
@@ -55,15 +55,15 @@ def collect():
         world = dist.group.WORLD
         for length in LENGTHS:
             expected = [record_of(other, length) for other in range(3)]
-            assert resources.collect_records(expected[rank], world, device) == expected
+            assert hccl.collect_records(expected[rank], world, device) == expected
 
         # A group numbers its ranks from zero, whatever their ranks in the world are.
         pair, alone = dist.new_group(ranks=[0, 2]), dist.new_group(ranks=[1])
         record = record_of(rank, 5)
         if rank == 1:
-            assert resources.collect_records(record, alone, device) == [record]
+            assert hccl.collect_records(record, alone, device) == [record]
         else:
-            assert resources.collect_records(record, pair, device) == [record_of(0, 5), record_of(2, 5)]
+            assert hccl.collect_records(record, pair, device) == [record_of(0, 5), record_of(2, 5)]
 
 
 def test_failed_rank_fails_every_rank_after_the_exchange():
@@ -71,8 +71,9 @@ def test_failed_rank_fails_every_rank_after_the_exchange():
 
 
 def settle_with_failure():
-    with (rank_of_group("gloo") as
-          (rank, device), mock.patch.object(torch.cuda, "mem_get_info", return_value=(64 << 20, 64 << 20))):
+    with (rank_of_group("gloo") as (rank, device), mock.patch.object(resources, "collect_records",
+                                                                     hccl.collect_records),
+          mock.patch.object(torch.cuda, "mem_get_info", return_value=(64 << 20, 64 << 20))):
         world = dist.group.WORLD
         budget = resources.settle_resources(world, device=device, memory_fraction=0.5)
         assert (budget.allow_gpu, budget.local_ranks) == (32 << 20, 3)
@@ -84,4 +85,4 @@ def settle_with_failure():
             resources.settle_resources(world, device=device, memory_fraction=0.5, local_error=failure)
 
         # Every rank made the same collectives, failed or not: the next exchange still pairs up.
-        assert resources.collect_records(bytes([rank]), world, device) == [b"\0", b"\1", b"\2"]
+        assert hccl.collect_records(bytes([rank]), world, device) == [b"\0", b"\1", b"\2"]

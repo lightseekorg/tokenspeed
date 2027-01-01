@@ -87,9 +87,9 @@ def compare_settings(backend):
 
         alone = dist.new_group(ranks=[1], backend=backend)
         if rank == 1:
-            with mock.patch.object(dist, "all_reduce") as reduce:
+            with mock.patch.object(dist, "all_gather_into_tensor") as gather:
                 with_settings(alone, device)._check_open_params_match_across_ranks(b"")
-            assert not reduce.called
+            assert not gather.called
 
 
 def test_header_one_rank_cannot_use_fails_the_open_on_every_rank():
@@ -160,10 +160,9 @@ def settle():
             assert (reduces.call_count, gathers.call_count) == (0, 0)
 
         report = resources.RankReport((resources.Scope(1, 16, 2 << 30),), 256 << 20, 0.5)
-        with (mock.patch.object(resources, "inspect_rank", return_value=report), counted("all_reduce") as
-              reduces, counted("all_gather_into_tensor") as gathers):
+        with (mock.patch.object(resources, "inspect_rank", return_value=report), counted("all_reduce") as reduces):
             loader = prepare(backend=None if rank == 0 else Backend.MMAP, tensor_filter=["weight"])
-        assert (reduces.call_count, gathers.call_count) == (4, 0)
+        assert reduces.call_count == 2
         assert (loader.backend, loader.io_depth, loader.device_buffer_size) == (Backend.MMAP, 4, 128 << 20)
         settled = (loader.chunk_size, loader.io_depth, loader.staging_buffer_size, loader.device_buffer_size,
                    loader._plan.targeted_sizes(), loader._remaining_tensors)
@@ -178,16 +177,16 @@ def settle():
               reduces, counted("all_gather_into_tensor") as gathers):
             # Each rank can use half its share of the 300 MiB limit.
             loader = prepare(backend=Backend.MMAP, chunk_size=32 << 20)
-        assert (reduces.call_count, gathers.call_count) == (4, 0)
+        assert (reduces.call_count, gathers.call_count) == (2, 2)
         assert (loader.io_depth, loader.staging_buffer_size, loader.device_buffer_size) == (3, 75 << 20, 32 << 20)
 
         # Rank 1's child caps CPUs at six, while the shared parent caps memory at 150 MiB per rank.
         if rank == 1:
             report = replace(report, scopes=scopes + (resources.Scope(6, cpus=6), resources.Scope(7, memory=200 << 20)))
-        with (mock.patch.object(resources, "inspect_rank", return_value=report), counted("all_reduce") as
-              reduces, counted("all_gather_into_tensor") as gathers):
+        with (mock.patch.object(resources, "inspect_rank", return_value=report), counted("all_gather_into_tensor") as
+              gathers):
             budget = resources.settle_resources(world, device=device, memory_fraction=0.5)
-        assert (reduces.call_count, gathers.call_count) == (2, 0)
+        assert gathers.call_count == 1
         assert budget == resources.ResourceBudget(allow_cpus=6, allow_host=75 << 20, allow_gpu=32 << 20, local_ranks=2)
 
         with (mock.patch.object(resources,

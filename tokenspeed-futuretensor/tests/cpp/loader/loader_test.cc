@@ -34,6 +34,7 @@ namespace {
 
 LoaderConfig Config(Files& files) {
   return {.filenames = {files.WriteBytes("weights", "_data")},
+          .runtime = cuda::Runtime::kCuda,
           .staging_buffer_size = PageSize(),
           .device_buffer_size = 3 * kTensorAlignment,
           .aligned_maximum_tensor_size = kTensorAlignment,

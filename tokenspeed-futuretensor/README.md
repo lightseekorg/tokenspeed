@@ -48,6 +48,11 @@ Use the same files on all ranks and set `device` to each rank's local GPU.
 Each rank can pass a different list of glob patterns in `tensor_filter`.
 The iterator yields tensors as they become ready, so their order can vary.
 
+FutureTensor selects one device runtime per process using the requested
+device and the PyTorch build. CUDA uses NCCL and ROCm uses RCCL. These
+libraries share a native API, so the loader resolves the symbols from the
+selected library when both are loaded.
+
 ### Ascend NPU
 
 On Ascend 910B/A2 hardware, import `torch_npu` and pass an NPU device:
@@ -63,24 +68,25 @@ with safe_open("model.safetensors", device="npu:0") as weights:
         print(name, tensor.shape, tensor.dtype)
 ```
 
-Multi-rank loads share reads on NPUs as they do on GPUs: pass an initialized
-`torch.distributed` process group on every rank. The transfers between ranks
-use the host RMA of the CANN SHMEM library (ACLSHMEM, `libshmem.so`); HCCL
-symmetric-window APIs are not used. Install the `cann-shmem` package
-(`pip install cann-shmem`) into the same Python environment as `torch_npu`.
+Pass an initialized HCCL process group on every rank. HCCL exchanges
+metadata using all-reduce. When each tensor has at most one target rank,
+each rank reads its own data into a local buffer and skips ACLSHMEM.
 
-The ranks initialize ACLSHMEM together, once per process, and the loader
-allocates its symmetric transfer buffer and signal words from the ACLSHMEM
-heap. By default the heap holds the negotiated device buffer size plus the
-signal words and a margin, rounded up to ACLSHMEM's 2 MiB heap alignment. Set
-`FUTURETENSOR_SHMEM_HEAP_BYTES` to the same value on every rank for a larger
-heap; a smaller value has no effect. A later load in the same process that
-needs more than the initialized heap reports an error. Only one multi-rank
-NPU load with transfers may be active per process; a second overlapping load
-fails with an explicit error. After a failed or aborted multi-rank NPU load,
-ACLSHMEM signal state can no longer be trusted; later FutureTensor multi-rank
-NPU loads in that process report an error, so restart the process before
-retrying.
+For shared reads, install `cann-shmem` (tested with 1.9.1) alongside
+`torch_npu`. The first shared load initializes ACLSHMEM on each rank's
+selected device. The ranks allocate signal words and one symmetric transfer
+buffer together before opening the native loaders. They reuse both for the
+life of the process, regardless of `keep_transfer_window`. Later shared
+loads must use the same local device, rank mapping and ACLSHMEM domain.
+
+The heap holds the negotiated device buffer plus signal words and a margin,
+rounded up to 2 MiB. To allow larger transfers later, set
+`FUTURETENSOR_SHMEM_HEAP_BYTES` to the same larger value on every rank
+before the first shared load. A smaller value has no effect. Loads that
+exceed the initialized heap or overlap another transfer load fail explicitly.
+After a failed or aborted NPU transfer, restart the process before sharing
+reads again because remote writes may still be in flight. A load with only
+local reads leaves the transfer state untouched.
 
 ## Weight loading benchmark
 
@@ -102,7 +108,7 @@ for the test setup and when preloading pays off across restarts.
 | Python | 3.11 or later. |
 | Linux | Linux only. Kernel 5.6 or later for `URING` (io_uring read); Linux 6.5 or later for page-cache detection (`cachestat`). `MMAP` works on older kernels. |
 | NCCL / RCCL | NCCL 2.29 or later, or RCCL 2.29 or later, with host RMA and symmetric windows for multi-rank loading on GPUs. Single-rank loads and CPU-only preload do not require NCCL or RCCL. |
-| Ascend NPU | CANN with a matching `torch_npu`. Multi-rank loading also needs the `cann-shmem` package (`libshmem.so`) in the same Python environment and a process group whose collectives run on every rank; ACLSHMEM provides the host RMA. |
+| Ascend NPU | CANN with a matching `torch_npu`. Multi-rank loading uses HCCL. Shared reads also need `cann-shmem` (`libshmem.so`) for host RMA. |
 | Hardware | NVIDIA GPUs with CUDA, AMD GPUs with ROCm/HIP, and Ascend NPUs on Ascend 910B/A2. Mooncake RDMA needs RDMA-capable NICs; active InfiniBand ports are selected automatically. |
 | Backends | `URING` reads local SSD/NVMe and NFS files with direct I/O via io_uring. `MMAP` reads memory files (tmpfs/ramfs) and page-cached files, and is the fallback when io_uring is unavailable. `MOONCAKE` reads preloaded weights from Mooncake Store over RDMA, with TCP also supported. |
 
