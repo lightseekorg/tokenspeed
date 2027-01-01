@@ -29,28 +29,6 @@ status `400`; the error message states how many other `stop_token_ids` the
 request can pass. With `ignore_eos`, the request has no stop token IDs, including
 its own `stop_token_ids`. Stop strings don't count toward the limit.
 
-## NPU top-p sampling
-
-The HF model config boolean `npu_sampling_top_p_top_k_cap` is `false` by
-default. Enable NPU sampling candidate truncation at startup with:
-
-```bash
---hf-overrides '{"npu_sampling_top_p_top_k_cap": true}'
-```
-
-On `ascend_full`, a request with `top_p < 1` and omitted `top_k` (or
-`top_k=-1`) then uses an effective `top_k=4096`: select the top 4096
-candidates, normalize their probabilities, then apply top-p filtering.
-This limits the candidate set and can change the distribution compared
-with whole-vocabulary top-p sampling. Set the field to `false` for
-whole-vocabulary top-p; the override affects the loaded configuration,
-without editing the checkpoint's `config.json`.
-
-The option does not affect GPU sampling backends, `top_p=1`, greedy
-requests, or explicit finite top-k values. Existing `ascend_full` behavior
-still caps explicit finite top-k above 4096 at 4096. The same per-request
-policy applies in eager execution, graph replay, and chain verification.
-
 ## Logprobs
 
 The following table lists the server parameters that control logprob collection and memory use:

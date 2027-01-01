@@ -235,7 +235,7 @@ HANDED_ON_HEAD_BASE = 128
 # CTAs 0 .. 63 also when the launch reads a handed-on projection: there
 # HANDED_ON_FULL_CODE's CTAs run attn tasks. One request's attn_wide tasks run
 # on CTAs 0 .. 127 after the gate and head tasks, from attention.WIDE_KEYS
-# cached keys.
+# cached keys (attention.LONG_SPLIT_KEYS with an FP8 cache).
 PAIRED_HEAD_BASE = 64
 
 
@@ -735,7 +735,8 @@ def gluon_muse_spark_layer_gfx950(
     if attention.has_paired_splits(PLAN, SPLITS):
         # Two splits an attn task (_paired_splits): one task a CTA, in one
         # round. attn_stage divides the splits of two requests by length.
-        task, half, active = attention.attn_task(PLAN, length)
+        FP8: gl.constexpr = attention.is_fp8(k_cache.dtype.element_ty)
+        task, half, active = attention.attn_task(PLAN, length, FP8)
         if active:
             attention.attn_stage(
                 mb,

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import torch
 from tokenspeed_kernel.ops.attention._signature import (
     attention_format_signature,
-    mxfp8_attention_format_signature,
+    blockscaled_attention_signature_and_scales,
 )
 from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
@@ -85,16 +85,9 @@ def _blockscaled_signature_and_scales(
         return signature, dict(
             q_scale=None, k_scale=None, v_scale=None, fp8_kv_scales=fp8_kv_scales
         )
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return blockscaled_attention_signature_and_scales(
+        q, k_cache, v_cache, q_scale, k_scale, v_scale
+    )
 
 
 LSE_LN = math.log2(math.e)

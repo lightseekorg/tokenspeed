@@ -21,6 +21,7 @@
 """Sampling parameters for text generation."""
 
 import copy
+import math
 import zlib
 from typing import Any
 
@@ -127,6 +128,8 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             self.top_k = _TOP_K_DISABLED
 
     def verify(self, vocab_size: int) -> None:
+        if not math.isfinite(self.temperature):
+            raise ValueError(f"temperature must be finite, got {self.temperature}.")
         if self.temperature < 0.0:
             raise ValueError(
                 f"temperature must be non-negative, got {self.temperature}."

@@ -139,10 +139,23 @@ class _Shards:
 FULL_MODEL = _Shards(tuple(range(WORLD)))
 
 
-def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards, cache_end):
+def _reference(
+    sh,
+    length,
+    full,
+    kernel_pooled,
+    kernel_hp,
+    dev,
+    shards,
+    cache_end,
+    *,
+    kv_dtype,
+    long_splits,
+):
     """Each row's pooled row, FP32 residual ``h''`` and next BF16 attention
     input (``[rows, ...]``) of one request. ``cache_end``: the length the
-    KV cache was made for (:func:`inputs.layer_rank_weights`).
+    KV cache was made for (:func:`inputs.layer_rank_weights`). ``kv_dtype``:
+    the cache's dtype. ``long_splits``: as :func:`ref.attention_z` takes it.
 
     MXFP4 quantization is discontinuous: a pooled value one BF16 step from
     the reference's can quantize one E2M1 step away and move every expert
@@ -161,12 +174,13 @@ def _reference(sh, length, full, kernel_pooled, kernel_hp, dev, shards, cache_en
         qkvg = (sh["a_in"].float() @ w["w_qkvg"].float().T).to(torch.bfloat16)
         z, _, _, _, _, _ = ref.attention_z(
             qkvg,
-            w["k_cache"],
-            w["v_cache"],
+            w["k_cache"].to(kv_dtype),
+            w["v_cache"].to(kv_dtype),
             sh["table"],
             length,
             window,
             cs[length - 1 : end],
+            long_splits=long_splits,
         )
         b = b + (z.float() @ w["w_o"].float().T).to(torch.bfloat16).float()
     # The attention boundary: h' = alpha1 h + beta1 norm(b), then the
@@ -298,11 +312,17 @@ def _layer_tensors(
 
 
 def _worker(
-    rank: int, init_method: str, length: int, full: bool, rows: int, requests: int
+    rank: int,
+    init_method: str,
+    length: int,
+    full: bool,
+    rows: int,
+    requests: int,
+    kv_dtype: torch.dtype,
 ) -> None:
-    """``requests`` requests (1 or 2) of ``rows`` rows each in one launch.
-    Request ``b`` is at length ``length + 100 b``: request 0 is
-    layer_shared's, request 1 has inputs and pages of its own (as in
+    """``requests`` requests (1 or 2) of ``rows`` rows each in one launch on a
+    ``kv_dtype`` cache. Request ``b`` is at length ``length + 100 b``: request
+    0 is layer_shared's, request 1 has inputs and pages of its own (as in
     _two_requests_worker)."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -353,7 +373,7 @@ def _worker(
         w = inputs.layer_rank_weights(rank, cache_end)
         weights = _pack(rank, dev, sh, ends[0], full, FULL_MODEL)
         own = slice(rank * OWNED, (rank + 1) * OWNED)
-        k_cache, v_cache = w["k_cache"].to(dev), w["v_cache"].to(dev)
+        k_cache, v_cache = (w[k].to(kv_dtype).to(dev) for k in ("k_cache", "v_cache"))
         h_in = torch.cat([s["h"][:, own] for s in shs]).contiguous().to(dev)
         a_in = torch.cat([s["a_in"] for s in shs]).to(dev)
         width = max(len(s["table"]) for s in shs)
@@ -457,6 +477,8 @@ def _worker(
                 dev,
                 FULL_MODEL,
                 cache_end,
+                kv_dtype=kv_dtype,
+                long_splits=full and rows == 8 and requests == 1,
             )
             for b, (s, m) in enumerate(zip(shs, lengths))
         ]
@@ -663,7 +685,10 @@ def test_layer_matches_the_regular_path_math(full, rows):
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _worker, args=(init_method, 3000, full, rows, 1), nprocs=WORLD, join=True
+            _worker,
+            args=(init_method, 3000, full, rows, 1, torch.bfloat16),
+            nprocs=WORLD,
+            join=True,
         )
 
 
@@ -680,28 +705,46 @@ def test_two_requests_of_8_rows_in_a_full_launch_match_the_regular_path_math(
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _worker, args=(init_method, length, True, 8, 2), nprocs=WORLD, join=True
+            _worker,
+            args=(init_method, length, True, 8, 2, torch.bfloat16),
+            nprocs=WORLD,
+            join=True,
         )
 
 
 # 8191 keys give an attn task of a full launch of one request of 8 rows one
 # chunk of keys (64 a key group), 9000 two. At 3000
 # (test_layer_matches_the_regular_path_math) a task's keys fit in key group
-# 0, and group 1 holds only the last task's launch tokens. Past WIDE_KEYS the
-# attn_wide tasks run too, on the CTAs of the launch's qkvg and gate tasks.
-@pytest.mark.parametrize("length", [8191, 9000, int(attention.WIDE_KEYS) + 1])
+# 0, and group 1 holds only the last task's launch tokens. Past LONG_KEYS an
+# FP8 cache's keys take FP8 products. Past WIDE_KEYS, and with an FP8 cache past
+# LONG_SPLIT_KEYS, the attn_wide tasks run too, on the CTAs of the launch's qkvg
+# and gate tasks.
+@pytest.mark.parametrize(
+    "length, kv_dtype",
+    [
+        (8191, torch.bfloat16),
+        (9000, torch.bfloat16),
+        (int(attention.WIDE_KEYS) + 1, torch.bfloat16),
+        (int(attention.LONG_KEYS) + 1, torch.float8_e4m3fn),
+        (int(attention.LONG_SPLIT_KEYS) + 1, torch.float8_e4m3fn),
+    ],
+)
 def test_a_request_of_8_rows_in_a_full_launch_matches_the_regular_path_math(
-    length,
+    length, kv_dtype
 ):
     """Such a launch keeps FULL_SPLITS splits, two an attn task (one a key
-    group, each over its half of every chunk), so its sums run in another
-    order than those of a launch of fewer rows. Its rows are checked against
-    the regular path's math, as those of every other launch are."""
+    group, each over its half of every chunk) or one a CTA, so its sums run
+    in another order than those of a launch of fewer rows. Its rows are
+    checked against the regular path's math, as those of every other launch
+    are."""
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(
-            _worker, args=(init_method, length, True, 8, 1), nprocs=WORLD, join=True
+            _worker,
+            args=(init_method, length, True, 8, 1, kv_dtype),
+            nprocs=WORLD,
+            join=True,
         )
 
 
@@ -971,7 +1014,16 @@ def _zero_shard_worker(
         for r, part in zip(present, slices):
             kernel_hp[:, r * OWNED : (r + 1) * OWNED] = part
         pooled, hp, gated1, h2, a, gated = _reference(
-            sh, length, full, kernel_pooled, kernel_hp, dev, shards, end
+            sh,
+            length,
+            full,
+            kernel_pooled,
+            kernel_hp,
+            dev,
+            shards,
+            end,
+            kv_dtype=torch.bfloat16,
+            long_splits=full and rows == 8,
         )
         # The model is what the stand-ins claim: the absent ranks' columns of
         # the reference's results are zero, and so are the kernel's.

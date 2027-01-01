@@ -1,34 +1,24 @@
-# Adaptive DFlash verification on Ascend
+# Adaptive DFlash framework on Ascend
 
-Opt in with `--enable-adaptive-verify` on a DFLASH decode worker using
-`ascend_full`, chain candidates, owner-local sampling and ACLGraph. For
-the eight-token candidate window, the target may execute fewer physical
-rows. The draft, accepted outputs and recurrent state keep their original
-coordinates. Every DP participant must use the same graph ladder.
+DeepInfer, the default sampler on Ascend, supports dense proposals for
+adaptive DFlash. The server also accepts `--sampling-backend triton` for
+adaptive DFlash. Sampler admission alone does not enable packed execution.
 
-With `--enable-output-logprobs`, the sampler requires native verification.
-DFlash disables adaptive verification at binding, before checking packed
-capabilities or constructing a provider or transport. Only native graphs
-are captured, even with packed diagnostics enabled. No budget exchange,
-online feedback or packed startup profiling runs in this configuration.
+An Ascend integration must supply a packed-capable target model and attention
+backend, graph ownership and startup validation. Current in-tree Ascend
+attention backends declare `supports_packed_verify = False`. The separate
+[DeepInfer DSpark path](adaptive-verify.md#deepseek-v4-1-dspark) supports
+Ascend layout allocation and packed verification.
 
-Packed verification on Ascend requires a target model
-and target attention backend (in-tree or registered through
-`tokenspeed.runtime.plugins`) that declare `supports_packed_verify = True`.
-Current in-tree Ascend attention backends keep `supports_packed_verify = False`
-and fail fast in `DFlash.bind_target_verify_backend` until a packed-capable target
-attention backend is selected.
-
-The built-in `ascend_full` sampler handles fixed-width chain rejection and
-packed verification with dense proposals. Both paths count the first anchor
-from Prefill once on Decode and use the same random draw selection.
-The packed path reads FP32
-`draft_probs[slot, step]` with the original request slots and the shared
-`DRAFT_REJECT_THRESHOLD`. Greedy draws require one-hot rows. Producers record
-the sampled IDs at the write slots before publishing the draft window.
-The final prefill chunk transfers anchor, candidate IDs and full proposal
-rows to Decode. Calibration reads these same distributions. A confidence
-summary alone cannot establish the proposal law.
+For an eight-token candidate window, the framework can execute fewer physical
+target rows while the draft, accepted outputs and recurrent state retain their
+original coordinates. Every DP participant must use the same graph ladder.
+Packed verification reads complete FP32 proposal distributions with matching
+sampled IDs at the original request slots. The final prefill chunk transfers
+the anchor, candidate IDs and proposal rows to Decode before calibration or
+verification can consume them. A confidence summary cannot replace the
+proposal law. The integration must also preserve penalty accounting across
+handoff and retraction and define its random-stream contract.
 
 | Global graph batch per rank | Physical target capacities |
 | --- | --- |
@@ -153,8 +143,8 @@ model-specific logic to the host through the following extension points.
   `DFlashAdaptiveVerify` pair with a host `controller` and a device `provider`.
   A plugin that already observed outcomes in a captured graph can call
   `provider.publish_feedback(controller, buffers, actual_bs)` to enqueue the
-  copy without observing twice. The Ascend sampler delegates construction to
-  `DFlash._create_ascend_adaptive_verify()`.
+  copy without observing twice. On Ascend, `DeepInferSamplingBackend` delegates
+  construction to `DFlash._create_ascend_adaptive_verify()`.
   `DefaultDFlashVerifyProvider.create(drafter, *, protect_first_draft)` and
   `ascend_prefix_lengths(..., *, protect_first_draft)` require the first-draft
   protection policy (`q >= 2` when budget permits) to be passed explicitly.

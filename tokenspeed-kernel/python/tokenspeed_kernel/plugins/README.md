@@ -218,7 +218,13 @@ for info in list_plugins():
   The warning reports the request, candidate sources and registration-order
   winner. When binding imports new declarations, the diagnostic uses the
   final ranking. Cache hits stay silent.
-  `explain_selection()` also shows each candidate's declaring module.
+- `explain_selection()` shows each match's declaring module and the first
+  failed trait check for candidates rejected at that stage, such as
+  `k=7 (k_align: {4})`. A non-integer dimension reports `k=4.0 (expected
+  integer)` before checking alignment. A failed joint predicate identifies
+  the filter as a whole.
+  `missing features` refers to the platform. `missing operator features`
+  lists requested features the kernel must declare even under an override.
 - A plugin whose `register()` raises does not crash discovery; discovery
   emits a `UserWarning` and other plugins continue loading.
 

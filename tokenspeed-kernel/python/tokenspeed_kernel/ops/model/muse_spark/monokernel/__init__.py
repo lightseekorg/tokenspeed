@@ -51,10 +51,13 @@ __all__ = [
     "muse_spark_draft_layer_decode",
     "muse_spark_layer_decode",
     "muse_spark_stuck_record",
+    "muse_spark_target_head_decode",
+    "muse_spark_target_head_scratch_pairs",
     "prepare_muse_spark_draft_context",
     "prepare_muse_spark_draft_head",
     "prepare_muse_spark_draft_layer",
     "prepare_muse_spark_layer",
+    "prepare_muse_spark_target_head",
 ]
 
 
@@ -574,6 +577,103 @@ def muse_spark_draft_layer_decode(
         layer_index=layer_index,
         compile_only=compile_only,
         chained=chained,
+    )
+
+
+def prepare_muse_spark_target_head(
+    *,
+    draft_head: FusedDecodeLayer,
+    max_rows: int,
+    scale: float,
+    softcap: float,
+    solution: str | None = None,
+) -> FusedDecodeLayer | None:
+    """The greedy target LM head over the draft head's packed vocabulary shard.
+
+    Args:
+        draft_head: From :func:`prepare_muse_spark_draft_head`. The target head
+            borrows its ``lm_head`` tensor.
+        max_rows: Token rows of one launch (``8`` or ``16``).
+        scale: Target output multiplier before softcapping.
+        softcap: Positive target logit cap.
+        solution: Optional registered solution (such as ``"gluon"``) to force.
+
+    Returns:
+        The target head, or None when no monokernel serves ``max_rows``.
+    """
+    return _prepare(
+        "muse_spark_target_head",
+        max_rows,
+        solution,
+        draft_weights=draft_head.weights,
+        scale=scale,
+        softcap=softcap,
+    )
+
+
+def muse_spark_target_head_scratch_pairs(
+    *, max_rows: int, solution: str | None = None
+) -> int | None:
+    """The int64 mailbox pairs that :func:`prepare_muse_spark_target_head`
+    needs for ``max_rows``, without packing weights.
+
+    Args:
+        max_rows: Token rows of one launch (``8`` or ``16``).
+        solution: Optional registered solution (such as ``"gluon"``) to force.
+
+    Returns:
+        The pairs, or None when no monokernel serves ``max_rows``.
+    """
+    try:
+        scratch = _select("muse_spark_target_head_scratch", max_rows, solution)
+    except NoKernelFoundError:
+        if solution is not None:
+            raise
+        return None
+    return scratch(max_rows=max_rows)
+
+
+def muse_spark_target_head_decode(
+    head: FusedDecodeLayer,
+    *,
+    x: torch.Tensor,
+    out_ids: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    compile_only: bool,
+    vocab_mask: torch.Tensor | None = None,
+) -> None:
+    """Greedy target LM-head projection + 8-rank Iris argmax in one launch.
+
+    Args:
+        head: From :func:`prepare_muse_spark_target_head`.
+        x: Contiguous BF16 ``[rows, 8192]`` final-norm hidden states
+            (``rows`` in ``{8, 16}``).
+        out_ids: Contiguous int64 ``[rows]`` output tensor of global greedy
+            token ids in ``0 .. 202047`` (ties broken toward lower id; ``0``
+            when all tokens are masked; ``-1`` when all unmasked tokens are
+            NaN).
+        scratch: int64 mailbox scratch of at least ``head.scratch_pairs`` on
+            the Iris symmetric heap.
+        step: int32 ``[1]`` (or scalar) counter that changes per launch
+            (CUDA graph safe).
+        peer_bases: int64 ``[8]`` Iris heap bases of the TP8 group's ranks.
+        compile_only: Only compile the launch for these operands.
+        vocab_mask: Optional int32 ``[>= rows, >= ceil(202048 / 32)]`` xgrammar
+            bitmask with unit column stride (bit ``t % 32`` of word ``t // 32``
+            set when global token ``t`` is allowed). Disallowed logits become
+            ``-inf`` before the NaN skip.
+    """
+    head.decode(
+        weights=head.weights,
+        x=x,
+        out_ids=out_ids,
+        scratch=scratch,
+        step=step,
+        peer_bases=peer_bases,
+        compile_only=compile_only,
+        vocab_mask=vocab_mask,
     )
 
 

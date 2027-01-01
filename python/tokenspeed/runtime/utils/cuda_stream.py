@@ -103,7 +103,7 @@ class StreamFork:
     @property
     def overlaps(self) -> bool:
         """Whether branches of the current scope run beside the main stream."""
-        return self._active and self._overlap
+        return self._active and self._overlap and self.aux_stream != self._current
 
     def join(self):
         """Order the main stream after the latest branch without closing the scope.

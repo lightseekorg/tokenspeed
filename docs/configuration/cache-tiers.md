@@ -264,12 +264,15 @@ configuration is
   its temporary reservations. The `Host Huffman L2` startup log reports
   `tail_slots_per_parent`, the number of slots per overflow parent.
 - `chunk_blocks` optionally sets the maximum KV blocks processed together on
-  the GPU, up to the Device group's block count. By default the raw buffer
-  in each direction fits 32 MiB or one larger block, capped by that count.
-  Larger chunks reduce launches but increase GPU memory use. For example,
-  with 3.25 MiB blocks, setting `"chunk_blocks":64` instead of the default 9
-  adds about 715 MiB across both directions, including slots and tails.
-  This does not reduce the tails reserved for the whole write.
+  the GPU, up to the Device group's block count. By default each raw buffer
+  fits 32 MiB or one larger block, capped by that count. Larger chunks reduce
+  launches but increase GPU memory use. With 3.25 MiB blocks, raising
+  `"chunk_blocks"` from 9 to 64 adds about 358 MiB for reads, including slots
+  and tails. Online calibration or staged writes require the same amount
+  again for writes. A saved codebook with direct writes needs only the read
+  buffers. The `Host Huffman writer` startup log reports the selected writer
+  and whether staged buffers were allocated. The whole write still reserves
+  its tails up front.
 - Choose exactly one codebook source. `online` learns from the first
   `target_pages` codec pages on each start. All pages written during calibration and
   background table construction use raw storage and retain their tails.

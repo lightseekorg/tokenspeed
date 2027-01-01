@@ -227,7 +227,7 @@ def _mask_rows(case: str, raw: torch.Tensor) -> torch.Tensor | None:
 def _backend(device: str, **overrides) -> GreedySamplingBackend:
     fields = dict(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=BS,
         max_draft_tokens_per_req=N,

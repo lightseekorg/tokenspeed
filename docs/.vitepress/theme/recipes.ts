@@ -986,7 +986,7 @@ const dsv41FlashAgg: Variant = {
     "--prefill-decode-interval 192",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--sampling-backend flashinfer",
+    "--sampling-backend deepinfer",
     "--stream-interval 20",
     "--max-concurrent-requests 2",
     "--disable-worker-overload-protection",
@@ -1088,7 +1088,7 @@ const dsv41FlashVeraRubin: Variant = {
       label: "Sampling parameters",
       help: "Samples with each request's temperature, top_p, and top_k instead of greedily.",
       default: "off",
-      on: { set: ["--sampling-backend flashinfer"] }
+      on: { set: ["--sampling-backend deepinfer"] }
     }
   ],
   verify: readiness
@@ -1150,7 +1150,7 @@ const dsv41FlashPd: Variant = {
     "--kvstore-write-policy write_back",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--sampling-backend flashinfer",
+    "--sampling-backend deepinfer",
     "--stream-interval 20",
     ...pdEngine("prefill")
   ],
@@ -2737,7 +2737,7 @@ export const recipes: Recipe[] = [
           "--kv-cache-dtype bfloat16",
           "--attention-backend mha",
           "--moe-backend gluon",
-          "--sampling-backend triton_full",
+          "--sampling-backend deepinfer",
           "--grammar-backend xgrammar",
           "--disable-tf32",
           "--layer-boundary-norm unfused",

@@ -28,7 +28,9 @@ the projection) must leave nothing persistent in ordinary Torch allocator
 segments (``segment_pool_id == (0, 0)``). ``torch_memory_saver`` has no ROCm
 build, so a private memory pool stands in for its ``weights`` region and the
 check asserts the placement a release relies on, over repeated eager and
-graph runs with the table's address and contents unchanged.
+graph runs with the table's address and contents unchanged. The zero rows
+that every NextN draft hands its decoder as the first residual are a buffer of
+the same region.
 """
 
 import subprocess
@@ -41,7 +43,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ci_system.ci_register import register_cuda_ci  # noqa: E402
 
-register_cuda_ci(est_time=30, suite="runtime-1gpu")
+register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
 
 def _ordinary_bytes() -> int:
@@ -135,7 +137,46 @@ def _check_front_placement() -> None:
         torch.testing.assert_close(replayed.cpu(), expected, rtol=0, atol=0)
 
 
-def test_glm53_flash_draft_table_stays_in_the_weights_region() -> None:
+def _check_zero_residual_placement() -> None:
+    """One rank of a TP4 draft, built as the loader builds it."""
+    from test.runtime.distributed.test_nextn_input_projection import (
+        HIDDEN,
+        _draft_model,
+    )
+
+    from tokenspeed.runtime.distributed.mapping import Mapping
+    from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    mapping = Mapping(rank=0, world_size=4)
+    global_server_args_dict.update(
+        mapping=mapping,
+        attention_backend="dsa",
+        ep_num_redundant_experts=0,
+        tp_batch_invariant="none",
+        numerics="auto",
+    )
+    weights_pool = torch.cuda.MemPool()
+    models = []
+    with torch.cuda.use_mem_pool(weights_pool):
+        with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
+            for kind in HIDDEN:
+                models.append(_draft_model(kind, mapping))
+    zeros = [model.zero_residual for model in models]
+    assert _pools(zeros) == {weights_pool.id}
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    assert _ordinary_bytes() == 0, _ordinary_bytes()
+    rows = global_server_args_dict["comm_fusion_max_num_tokens"]
+    for zero, hidden_size in zip(zeros, HIDDEN.values()):
+        assert zero.shape == (rows, hidden_size) and zero.dtype == torch.bfloat16
+        assert not zero.any()
+
+
+@pytest.mark.parametrize(
+    "check", ["_check_front_placement", "_check_zero_residual_placement"]
+)
+def test_nextn_draft_buffers_stay_in_the_weights_region(check: str) -> None:
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
     # A fresh process, so no earlier test's allocations are counted.
@@ -144,7 +185,7 @@ def test_glm53_flash_draft_table_stays_in_the_weights_region() -> None:
             sys.executable,
             "-c",
             "from test.runtime.test_glm53_flash_draft_front_memory import "
-            "_check_front_placement; _check_front_placement()",
+            f"{check}; {check}()",
         ],
         cwd=Path(__file__).resolve().parents[2],
         check=True,

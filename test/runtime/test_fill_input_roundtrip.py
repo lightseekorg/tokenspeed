@@ -40,6 +40,7 @@ from tokenspeed_engine.scheduler import (
     Scheduler,
     SchedulerConfig,
 )
+from tokenspeed_kernel.ops.metadata import Reg
 from tokenspeed_kernel.ops.metadata.admission import (
     _bind_stop_rows,
     _prefill_input_rows,
@@ -92,19 +93,12 @@ def buffers(request, monkeypatch):
             req_pool_indices,
             valid_cache_lengths,
             uniform_input_length,
-            *,
-            state_write_req_pool_indices_out=None,
-            input_lengths_out=None,
         ):
             starts = valid_cache_lengths[req_pool_indices]
             positions_ptr.copy_(
                 (starts[:, None] + torch.arange(uniform_input_length)).flatten()
             )
             seq_lens_out_ptr.copy_(starts + uniform_input_length)
-            if state_write_req_pool_indices_out is not None:
-                state_write_req_pool_indices_out.copy_(req_pool_indices)
-            if input_lengths_out is not None:
-                input_lengths_out.fill_(uniform_input_length)
 
         monkeypatch.setattr(InputBuffers, "_bulk_pinned", bulk)
         monkeypatch.setattr(input_buffer, "compute_position_triton", positions)
@@ -429,11 +423,15 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     op = scheduler.next_execution_plan().forward[0]
     assert op.num_extends() == 0 and len(op.request_ids) == 2
     ib.state_write_req_pool_indices_buf.fill_(-1)
+    ib.input_lengths_buf.fill_(-1)
     _fill(ib, runtime, op)
 
     rows = ib.state_write_req_pool_indices_buf.tolist()
     assert rows[:2] == list(op.request_pool_indices)
     assert rows[2:] == [PAD_POOL] * (MAX_BS - 2)
+    assert ib.input_lengths_buf.tolist() == list(op.input_lengths) + [0] * (
+        MAX_TOKENS - 2
+    )
     assert ib.execution_slots_buf.tolist() == list(op.execution_slots) + [pad] * (
         MAX_BS - 2
     )
@@ -446,3 +444,39 @@ def test_state_writes_take_the_batch_rows_then_the_sink_row(buffers):
     assert ib.execution_slots_buf.tolist() == [pad] * MAX_BS
     assert ib.req_pool_indices_buf.tolist() == [0] * MAX_BS
     assert ib.fresh_execution_slots().numel() == 0
+
+
+@pytest.mark.parametrize("max_bs", [1, 2, 3, 8])
+def test_batch_rows_start_on_16_bytes_and_keep_apart(monkeypatch, max_bs):
+    """The startup warmup compiles the kernels for 16-byte aligned pointers."""
+    monkeypatch.setattr(
+        InputBuffers,
+        "_bulk_pinned",
+        lambda self, *specs: [torch.full((n,), -9, dtype=dtype) for n, dtype in specs],
+    )
+    ib = InputBuffers(
+        max_bs=max_bs,
+        max_num_tokens=MAX_TOKENS,
+        state_write_padding_pool_index=PAD_POOL,
+        device="cpu",
+        reads_state_checkpoints=False,
+    )
+    for name in (
+        "req_pool_indices_buf",
+        "state_write_req_pool_indices_buf",
+        "_pad_tape_regs",
+        "input_lengths_buf",
+    ):
+        assert getattr(ib, name).data_ptr() % 16 == 0, name
+
+    rows = list(range(1, max_bs + 1))
+    slots = [10 + row for row in rows]
+    lengths = [20 + row for row in rows]
+    ib._stage_batch_rows(slots, slots, rows, lengths, sum(lengths))
+    assert ib.fresh_execution_slots().tolist() == slots
+    assert ib.execution_slots_buf.tolist() == slots
+    assert ib.req_pool_indices_buf.tolist() == rows
+    assert ib.state_write_req_pool_indices_buf.tolist() == rows
+    assert ib._pad_tape_regs[Reg.BS] == max_bs
+    assert ib._pad_tape_regs[Reg.TOKENS] == sum(lengths)
+    assert ib.input_lengths_buf[:max_bs].tolist() == lengths
