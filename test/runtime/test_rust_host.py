@@ -1813,15 +1813,22 @@ def test_a_decode_round_collects_only_on_an_engine_without_prefills(
     assert collections == ([] if prefills else [2])
 
 
-@pytest.mark.parametrize("peer_prefills, collects", [(1, True), (0, False)])
-def test_a_paused_rank_collects_with_its_peers(
-    executor, monkeypatch, peer_prefills, collects
-):
-    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 1)
+def test_a_paused_rank_collects_with_its_peers(executor, monkeypatch):
+    """A paused rank counts its peers' decode rounds: at an interval of two, a
+    decode makes the prefill that follows it the round of the collection."""
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 2)
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    decode = ([0, 6], [0, 2], [0, 0], [])
+    prefill = ([0, 6], [0, 2], [0, 1], [])
     with _full_collections() as collections:
-        plane.idle_forward(([0, 6], [0, 2], [0, peer_prefills], []))
-    assert collections == ([2] if collects else [])
+        plane.idle_forward(decode)
+        assert collections == []
+        plane.idle_forward(prefill)
+        assert collections == [2]
+        # Due again after the second decode, but no peer prefills.
+        plane.idle_forward(decode)
+        plane.idle_forward(decode)
+        assert collections == [2]
 
 
 def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):
