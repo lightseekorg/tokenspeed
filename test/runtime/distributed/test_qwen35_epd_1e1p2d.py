@@ -34,9 +34,10 @@ The smoke requests disable thinking explicitly so their 32-token budget tests
 the vision result instead of reasoning length; the OCRBench eval remains native-think.
 
 The TP1 encoder uses small device and Host caches and a process-local memory
-store. Replay after L1 eviction exercises L2. Replay after both local tiers
-evict an image exercises L3. Each test checks the encoder's counters and the
-greedy answers. The separate OCRBench eval keeps its default cache settings.
+store. Replay after L1 eviction exercises L2. The L3 test first checks that
+greedy answers repeat locally. After eviction from both tiers, it verifies
+the L3 hit count and compares the answers with the original ones.
+The separate OCRBench eval keeps its default cache settings.
 
 Usage:
     pytest test/runtime/distributed/test_qwen35_epd_1e1p2d.py -v -s
@@ -116,6 +117,10 @@ def _image_data_uri(text: str, *, bg: str, fg: str = "black") -> str:
         small = Image.new("RGB", (w // 8, h // 8), bg)
         ImageDraw.Draw(small).text((4, 6), text, fill=fg)
         img = small.resize((w, h), Image.NEAREST)
+    return _png_data_uri(img)
+
+
+def _png_data_uri(img: Image.Image) -> str:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -318,9 +323,40 @@ def test_quality(epd_server):
     assert not failures, "Quality check failures:\n" + "\n".join(failures)
 
 
+# Fixed 5x7 glyphs keep cache inputs independent of the runner's installed fonts.
+_DIGITS = {
+    "0": ".###. #...# #...# #...# #...# #...# .###.",
+    "1": "..#.. .##.. ..#.. ..#.. ..#.. ..#.. #####",
+    "2": ".###. #...# ....# ...#. ..#.. .#... #####",
+    "3": "####. ....# ....# .###. ....# ....# ####.",
+    "4": "...#. ..##. .#.#. #..#. ##### ...#. ...#.",
+    "5": "##### #.... #.... ####. ....# ....# ####.",
+    "6": ".###. #.... #.... ####. #...# #...# .###.",
+    "7": "##### ....# ...#. ..#.. .#... .#... .#...",
+    "8": ".###. #...# #...# .###. #...# #...# .###.",
+    "9": ".###. #...# #...# .#### ....# ....# .###.",
+}
+
+
+def _number_image(number: str) -> str:
+    img = Image.new("RGB", (512, 256), "white")
+    draw = ImageDraw.Draw(img)
+    scale = 24
+    left = (img.width - (6 * len(number) - 1) * scale) // 2
+    top = (img.height - 7 * scale) // 2
+    for digit in number:
+        for row, pixels in enumerate(_DIGITS[digit].split()):
+            for col, pixel in enumerate(pixels):
+                if pixel == "#":
+                    x, y = left + col * scale, top + row * scale
+                    draw.rectangle((x, y, x + scale - 1, y + scale - 1), fill="black")
+        left += 6 * scale
+    return _png_data_uri(img)
+
+
 def _read_number(number: str) -> str:
     prompt = "What number is written in this image? Reply with digits only."
-    data = _chat(LB_PORT, _image_data_uri(number, bg="white"), prompt)
+    data = _chat(LB_PORT, _number_image(number), prompt)
     return data["choices"][0]["message"]["content"].strip()
 
 
@@ -344,25 +380,42 @@ def test_l2_embedding_reuse(epd_server):
 
 
 def test_l3_embedding_reuse(epd_server):
-    """Cold encode, eviction from both local tiers, L3 restore, then local replay."""
+    """Check local replay before eviction and after restoring both images from L3."""
     assert epd_server.poll() is None, "EPD server exited unexpectedly"
     counters = _settled_counters(ENCODE_METRICS_PORT)
     numbers = ("26", "93")
     cold = [_read_number(n) for n in numbers]
-    assert all(cold) and len(set(cold)) == len(numbers), cold
+    counters = _check_cache_delta(counters, CacheCounters(2, 0, 0))
+    assert all(cold) and len(set(cold)) == len(
+        numbers
+    ), f"Expected distinct nonempty cold answers for {numbers}, got {cold}"
+
+    # Reverse the order to exercise the other round-robin decode worker for
+    # each image while the embeddings are still local.
+    local = [_read_number(n) for n in reversed(numbers)]
+    counters = _check_cache_delta(counters, CacheCounters(2, 2, 0))
+    assert local == cold[::-1], (
+        f"Local replay of {numbers[::-1]} before eviction returned {local}, "
+        f"expected {cold[::-1]}"
+    )
 
     # L1 holds at most five of these images and L2 has twelve pages. More
     # distinct cold fills than both capacities combined evict both targets
-    # and let their asynchronous PUTs complete before the first replay.
+    # and let their asynchronous PUTs complete before the L3 lookup.
     fills = L1_CACHE_MB * 4 // 3 + L2_CACHE_MB // 2 + 1
     for i in range(fills):
         _read_number(str(100 + i))
-    counters = _check_cache_delta(counters, CacheCounters(len(numbers) + fills, 0, 0))
+    counters = _check_cache_delta(counters, CacheCounters(fills, 0, 0))
 
     restored = [_read_number(n) for n in numbers]
-    counters = _check_cache_delta(
-        counters, CacheCounters(len(numbers), len(numbers), len(numbers))
-    )
-    assert restored == cold
-    assert _read_number(numbers[-1]) == cold[-1]
+    counters = _check_cache_delta(counters, CacheCounters(2, 2, 2))
+    assert (
+        restored == cold
+    ), f"L3 restore of {numbers} returned {restored}, expected {cold}"
+
+    replay = _read_number(numbers[-1])
     _check_cache_delta(counters, CacheCounters(1, 1, 0))
+    assert replay == cold[-1], (
+        f"Local replay of {numbers[-1]} after L3 restore returned {replay!r}, "
+        f"expected {cold[-1]!r}"
+    )
