@@ -208,6 +208,48 @@ def _sigmoid_bias_config(**overrides) -> TopKConfig:
     )
 
 
+@pytest.mark.parametrize(
+    "overrides, kernel_writes, expected",
+    [({}, True, True), ({}, False, False), ({"num_expert_group": 2}, True, False)],
+)
+def test_routes_write_output_buffers_only_where_their_kernel_does(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict, kernel_writes: bool, expected: bool
+) -> None:
+    asked: list[dict] = []
+
+    def writes(logits, bias, top_k, **kwargs):
+        asked.append(kwargs)
+        return kernel_writes
+
+    monkeypatch.setattr(topk_module, "sigmoid_bias_topk_writes_output_buffers", writes)
+    topk = TopK(top_k=2, router_bias_space="score")
+    topk.topk_config = _sigmoid_bias_config(
+        topk_weights_dtype=torch.bfloat16, **overrides
+    )
+    assert (
+        topk.writes_output_buffers(
+            torch.empty((3, 8)),
+            num_token_non_padded=None,
+            expert_location_dispatch_info=None,
+        )
+        is expected
+    )
+    # Only the sigmoid-bias route asks its kernel, for the request's precision.
+    sigmoid = topk.topk_config.uses_sigmoid_bias_topk
+    assert [kwargs["weights_dtype"] for kwargs in asked] == (
+        [torch.bfloat16] if sigmoid else []
+    )
+
+
+def test_the_torch_sigmoid_bias_router_writes_no_output_buffers() -> None:
+    topk = TopK(top_k=2, router_bias_space="score")
+    topk.topk_config = _sigmoid_bias_config(topk_weights_dtype=torch.bfloat16)
+    route = dict(num_token_non_padded=None, expert_location_dispatch_info=None)
+    # CPU logits take the torch router, which declares no buffers; empty ones return them as they are.
+    assert not topk.writes_output_buffers(torch.zeros((3, 8)), **route)
+    assert topk.writes_output_buffers(torch.zeros((0, 8)), **route)
+
+
 def test_sigmoid_bias_route_hands_logit_partials_to_the_kernel_package(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

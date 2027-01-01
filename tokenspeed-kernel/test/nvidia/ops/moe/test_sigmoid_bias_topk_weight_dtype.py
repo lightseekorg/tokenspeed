@@ -30,7 +30,7 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops import moe
-from tokenspeed_kernel.ops.moe import moe_topk
+from tokenspeed_kernel.ops.moe import moe_topk, sigmoid_bias_topk_writes_output_buffers
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -93,4 +93,24 @@ def test_fp32_storage_of_a_bf16_request_rounds_to_its_bf16_store(
     assert torch.equal(
         weights_fp32.to(torch.bfloat16).view(torch.int16),
         weights_bf16.view(torch.int16),
+    )
+
+
+def test_the_automatic_router_of_a_bf16_request_writes_fp32_buffers():
+    route = dict(
+        bias_space="score",
+        routed_scaling_factor=1.0,
+        normalize_topk_weights=True,
+        logical_to_physical_map=None,
+        weights_dtype=torch.bfloat16,
+        ids_dtype=torch.int32,
+        bounded=False,
+    )
+    logits = torch.randn(64, EXPERTS, device="cuda")
+    bias = torch.randn(EXPERTS, device="cuda")
+    assert sigmoid_bias_topk_writes_output_buffers(logits, bias, TOP_K, **route)
+    # Past 1024 experts the torch router serves, and it writes no buffers.
+    wide = torch.randn(64, 1100, device="cuda")
+    assert not sigmoid_bias_topk_writes_output_buffers(
+        wide, torch.randn(1100, device="cuda"), TOP_K, **route
     )

@@ -389,8 +389,11 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
             torch.testing.assert_close(local_hidden, latent[rank, :rows])
             received = latent.reshape(-1, width)
         torch.testing.assert_close(local_ids, ids[rank, :rows])
-        # The weights travel in FP32, which the sentinel protocol takes.
+        # The weights travel in FP32, which the sentinel protocol takes: the router's FP32 storage itself.
+        assert local_weights.dtype == torch.float32
         assert torch.equal(local_weights, weights[rank, :rows].float())
+        if rows:
+            assert local_weights is stored[0]
         return received, ids.reshape(-1, 2), weights.reshape(-1, 2).float()
 
     def combine(partial):
@@ -411,9 +414,19 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
         torch.testing.assert_close(shared, hidden * 3)
         return residual + torch.cat((value, value), dim=-1) + shared
 
-    topk = mock.Mock(
-        return_value=StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
-    )
+    stored = []
+
+    def route(*args, out, **kwargs):
+        # As the router: supplied buffers receive the routes, else weights_dtype tensors return.
+        if out is None:
+            return StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
+        out[0].copy_(weights[rank, :rows])
+        out[1].copy_(ids[rank, :rows])
+        stored.append(out[0])
+        return StandardTopKOutput(out[0], out[1], None)
+
+    topk = mock.Mock(side_effect=route)
+    topk.writes_output_buffers = mock.Mock(return_value=True)
     topk.topk_config = SimpleNamespace(
         topk_weights_dtype=weights_dtype, topk_indices_dtype=torch.int32
     )
@@ -555,8 +568,13 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
 @pytest.mark.parametrize("counts", [(1, 1), (0, 1), (1, 3)])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("use_alltoall", [False, True])
+@pytest.mark.parametrize("writes_buffers", [False, True])
 def test_attn_dp_dispatches_the_experts_quantized_input(
-    monkeypatch, counts: tuple[int, int], rank: int, use_alltoall: bool
+    monkeypatch,
+    counts: tuple[int, int],
+    rank: int,
+    use_alltoall: bool,
+    writes_buffers: bool,
 ) -> None:
     """The all-to-all moves the experts' own quantized pair, which reaches
     the experts as received; the all-gather fallback still moves BF16 rows."""
@@ -588,13 +606,19 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         [0.50390625 + 2**-10, 0.75 + 2**-9, 0.75390625 + 2**-9, 0.99609375 - 2**-11]
     )
     sent = torch.zeros(2, capacity, 2)
+    # A router that writes no buffers hands over BF16 weights, which the layer casts for the exchange.
+    buffered = use_alltoall and writes_buffers
     for owner, count in enumerate(counts):
         latent[owner, :count] = owner + 1
         data[owner, :count] = owner + 3
         scales[owner, :count] = owner + 7
         ids[owner, :count] = torch.tensor([1, 0], dtype=torch.int32)
         weights[owner, :count] = stored[2 * owner : 2 * owner + 2]
-        sent[owner, :count] = precise[2 * owner : 2 * owner + 2]
+        sent[owner, :count] = (
+            precise[2 * owner : 2 * owner + 2]
+            if buffered
+            else stored[2 * owner : 2 * owner + 2].float()
+        )
     hidden = torch.cat((latent[rank, :rows], latent[rank, :rows]), dim=-1)
     prefix = hidden + 10
     received_pair = (data.reshape(-1, width), scales.reshape(-1, 1))
@@ -609,10 +633,10 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         assert max_tokens == capacity
         torch.testing.assert_close(local_hidden[0], data[rank, :rows])
         torch.testing.assert_close(local_hidden[1], scales[rank, :rows])
-        # The top-k's FP32 storage reaches the transport without a cast.
+        # The top-k's FP32 storage reaches the transport without a cast; BF16 routes are cast.
         assert local_weights.dtype == torch.float32
         assert torch.equal(local_weights, sent[rank, :rows])
-        if rows:
+        if rows and buffered:
             assert local_weights is stored_weights
         return received_pair, ids.reshape(-1, 2), sent.reshape(-1, 2)
 
@@ -653,8 +677,8 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
 
     def route(*args, out, **kwargs):
         nonlocal stored_weights
-        # The all-to-all hands the BF16 request FP32 storage; other transports none.
-        assert (out is not None) == use_alltoall
+        # The all-to-all hands FP32 storage to a router that writes buffers; other cases none.
+        assert (out is not None) == buffered
         if out is None:
             return StandardTopKOutput(weights[rank, :rows], ids[rank, :rows], None)
         assert out[0].dtype == torch.float32 and out[0].shape == (rows, 2)
@@ -664,6 +688,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         return StandardTopKOutput(out[0], out[1], None)
 
     topk = mock.Mock(side_effect=route)
+    topk.writes_output_buffers = mock.Mock(return_value=writes_buffers)
     topk.topk_config = SimpleNamespace(
         topk_weights_dtype=torch.bfloat16, topk_indices_dtype=torch.int32
     )

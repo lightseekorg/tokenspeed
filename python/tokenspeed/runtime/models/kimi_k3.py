@@ -3980,20 +3980,6 @@ class KimiLinearMoE(nn.Module):
         if self.execution_plan.use_mega_moe:
             _, _, ids, weights = self.experts.input_buffers(num_tokens, max_tokens)
             routing_out = (weights, ids)
-        elif self.moe_alltoall is not None:
-            # The all-to-all sends FP32 weights: the top-k stores its BF16 request in FP32, so no cast precedes dispatch.
-            routing_out = (
-                torch.empty(
-                    (num_tokens, self.top_k),
-                    dtype=torch.float32,
-                    device=hidden_states.device,
-                ),
-                torch.empty(
-                    (num_tokens, self.top_k),
-                    dtype=self.topk.topk_config.topk_indices_dtype,
-                    device=hidden_states.device,
-                ),
-            )
 
         shared_communication = None
         if self.shared_experts.shared_parallel is not None:
@@ -4076,6 +4062,28 @@ class KimiLinearMoE(nn.Module):
                     router_logits, routed_input = route_inputs
                 else:
                     router_logits = self.gate(local_hidden)
+                if (
+                    routing_out is None
+                    and self.moe_alltoall is not None
+                    and self.topk.writes_output_buffers(
+                        router_logits,
+                        num_token_non_padded=None,
+                        expert_location_dispatch_info=self.expert_dispatch_info,
+                    )
+                ):
+                    # The all-to-all sends FP32 weights: the top-k stores its BF16 request in FP32, so no cast precedes dispatch.
+                    routing_out = (
+                        torch.empty(
+                            (num_tokens, self.top_k),
+                            dtype=torch.float32,
+                            device=hidden_states.device,
+                        ),
+                        torch.empty(
+                            (num_tokens, self.top_k),
+                            dtype=self.topk.topk_config.topk_indices_dtype,
+                            device=hidden_states.device,
+                        ),
+                    )
                 topk = self.topk(
                     local_hidden,
                     router_logits,
@@ -4165,9 +4173,9 @@ class KimiLinearMoE(nn.Module):
             if self.execution_plan.owns_ep_communication:
                 pass
             elif self.moe_alltoall is not None:
-                # The top-k's FP32 weights take the sentinel protocol; the experts get them rounded once after it.
+                # FP32 weights take the sentinel protocol: the top-k's FP32 storage as it is, other routes' weights cast.
                 routed_input, topk_ids, received_weights = self.moe_alltoall.dispatch(
-                    routed_input, topk_ids, topk_weights, max_tokens
+                    routed_input, topk_ids, topk_weights.float(), max_tokens
                 )
                 topk_weights = received_weights.to(
                     self.topk.topk_config.topk_weights_dtype

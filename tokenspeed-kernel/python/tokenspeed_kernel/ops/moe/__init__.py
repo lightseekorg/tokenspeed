@@ -78,6 +78,7 @@ __all__ = [
     "moe_process_weights",
     "moe_warmup",
     "moe_topk",
+    "sigmoid_bias_topk_writes_output_buffers",
     "sigmoid_bias_topk_takes_logit_partials",
     "softmax_bias_topk",
     "plan_softmax_bias_topk",
@@ -1259,8 +1260,9 @@ def _moe_sigmoid_bias_topk(
             static expert-location dispatch to the selected ids (fused into
             the specialized decode kernel; a gather elsewhere).
         weights_dtype: Dtype for allocated route weights (expert selection
-            always runs in FP32), and the precision that selects the kernel.
-            Supplied output buffers select their own storage precision.
+            always runs in FP32), and the precision that selects the kernel
+            automatically. Supplied output buffers select their own storage
+            precision, and the kernel when ``override`` or ``solution`` pins it.
         override: Optional exact registered kernel name.
         solution: Optional implementation solution.
         out: Optional contiguous weight and expert-ID output buffers. FP32
@@ -1337,11 +1339,98 @@ def _moe_sigmoid_bias_topk(
             torch.empty((0, topk), dtype=weights_dtype, device=router_logits.device),
             torch.empty((0, topk), dtype=torch.int32, device=router_logits.device),
         )
+    choice = _choose_sigmoid_bias_topk(
+        router_logits,
+        correction_bias,
+        topk,
+        partials=partials is not None,
+        bias_space=bias_space,
+        routed_scaling_factor=routed_scaling_factor,
+        normalize_topk_weights=normalize_topk_weights,
+        logical_to_physical_map=logical_to_physical_map,
+        weights_dtype=weights_dtype,
+        storage_dtype=weights_dtype if out is None else out[0].dtype,
+        ids_dtype=torch.int32 if out is None else out[1].dtype,
+        override=override,
+        solution=solution,
+        bounded=num_token_non_padded is not None,
+    )
+    if out is not None and not choice.takes_buffers:
+        raise ValueError(f"{choice.kernel.name} does not accept routing output buffers")
     if (
-        override is None
-        and solution is None
-        and not _gluon_eligible(router_logits, correction_bias, topk)
+        num_token_non_padded is not None
+        and logical_to_physical_map is not None
+        and not choice.mapped
     ):
+        raise ValueError("bounded routes need a kernel that maps expert ids itself")
+    kwargs = dict(
+        router_logits=router_logits if partials is None else partials,
+        correction_bias=correction_bias,
+        topk=topk,
+        routed_scaling_factor=routed_scaling_factor,
+        normalize_topk_weights=normalize_topk_weights,
+        weights_dtype=weights_dtype,
+    )
+    if choice.mapped:
+        kwargs["logical_to_physical_map"] = logical_to_physical_map
+    if choice.bounded:
+        kwargs["num_token_non_padded"] = num_token_non_padded
+    if choice.spec is not None and "logit_bias_space" in choice.spec.features:
+        kwargs["bias_space"] = bias_space
+    if choice.takes_buffers:
+        topk_weights, topk_ids = choice.kernel(**kwargs, out=out)
+    else:
+        topk_weights, topk_ids = choice.kernel(**kwargs)
+    if choice.mapped:
+        return topk_weights, topk_ids
+    if num_token_non_padded is not None and not choice.bounded:
+        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+        padded = (rows >= num_token_non_padded).unsqueeze(1)
+        topk_ids.masked_fill_(padded, -1)
+        topk_weights.masked_fill_(padded, 0)
+    if logical_to_physical_map is not None:
+        topk_ids = logical_to_physical_map[topk_ids.long()].to(torch.int32)
+        if out is not None:
+            out[1].copy_(topk_ids)
+            topk_ids = out[1]
+    return topk_weights, topk_ids
+
+
+@dataclass(frozen=True)
+class _SigmoidBiasTopkChoice:
+    """The sigmoid-bias top-k kernel a call selects, and what it applies itself."""
+
+    kernel: Any
+    spec: Any
+    # It maps expert ids through the placement.
+    mapped: bool
+    # It gives the padded rows past ``num_token_non_padded`` no expert.
+    bounded: bool
+    # It writes caller output buffers.
+    takes_buffers: bool
+
+
+def _choose_sigmoid_bias_topk(
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    *,
+    partials: bool,
+    bias_space: Literal["logit", "score"],
+    routed_scaling_factor: float,
+    normalize_topk_weights: bool,
+    logical_to_physical_map: torch.Tensor | None,
+    weights_dtype: torch.dtype,
+    storage_dtype: torch.dtype,
+    ids_dtype: torch.dtype,
+    override: str | None,
+    solution: str | None,
+    bounded: bool,
+) -> _SigmoidBiasTopkChoice:
+    """Select the kernel :func:`_moe_sigmoid_bias_topk` runs for validated inputs."""
+    tokens, experts = router_logits.shape
+    explicit = override is not None or solution is not None
+    if not explicit and not _gluon_eligible(router_logits, correction_bias, topk):
         solution = "torch"
 
     signature = format_signature(router_logits=dense_tensor_format(router_logits.dtype))
@@ -1354,20 +1443,26 @@ def _moe_sigmoid_bias_topk(
         and correction_bias.is_contiguous(),
         "normalize_topk_weights": normalize_topk_weights,
         "routed_scaling_factor": routed_scaling_factor,
-        # The request selects the kernel: FP32 storage of a BF16 request takes the BF16 request's kernel.
-        "weights_dtype": weights_dtype,
-        "ids_dtype": out[1].dtype if out is not None else torch.int32,
+        # Automatic routing selects by the request, so FP32 storage of a BF16 request keeps its kernel; explicit picks by storage.
+        "weights_dtype": storage_dtype if explicit else weights_dtype,
+        "ids_dtype": ids_dtype,
     }
-    bound: dict[str, Any] = {}
     feature_set: set[str] = set()
-    if num_token_non_padded is not None:
-        bound["num_token_non_padded"] = num_token_non_padded
+    if bounded:
         feature_set.add("num_token_non_padded")
     if bias_space == "logit":
         feature_set.add("logit_bias_space")
-    if partials is not None:
+    if partials:
         feature_set.add("logit_partials")
     features = frozenset(feature_set) if feature_set else None
+
+    def choice(kernel: Any, *, mapped: bool, bounded: bool) -> _SigmoidBiasTopkChoice:
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+        takes_buffers = spec is not None and True in spec.traits.get(
+            "supports_output_buffers", frozenset({False})
+        )
+        return _SigmoidBiasTopkChoice(kernel, spec, mapped, bounded, takes_buffers)
+
     if logical_to_physical_map is not None and (
         (override is not None and override.endswith("_mapped"))
         or (
@@ -1388,31 +1483,7 @@ def _moe_sigmoid_bias_topk(
         except NoKernelFoundError:
             mapped_kernel = None
         if mapped_kernel is not None:
-            spec = KernelRegistry.get().get_by_name(mapped_kernel.name)
-            supports_output_buffers = spec is not None and True in spec.traits.get(
-                "supports_output_buffers", frozenset({False})
-            )
-            if out is not None and not supports_output_buffers:
-                raise ValueError(
-                    f"{mapped_kernel.name} does not accept routing output buffers"
-                )
-            kwargs = dict(
-                router_logits=router_logits,
-                correction_bias=correction_bias,
-                topk=topk,
-                routed_scaling_factor=routed_scaling_factor,
-                normalize_topk_weights=normalize_topk_weights,
-                logical_to_physical_map=logical_to_physical_map,
-                weights_dtype=weights_dtype,
-                **bound,
-            )
-            if spec is not None and "logit_bias_space" in spec.features:
-                kwargs["bias_space"] = bias_space
-            if supports_output_buffers:
-                topk_weights, topk_ids = mapped_kernel(**kwargs, out=out)
-            else:
-                topk_weights, topk_ids = mapped_kernel(**kwargs)
-            return topk_weights, topk_ids
+            return choice(mapped_kernel, mapped=True, bounded=bounded)
 
     try:
         kernel = select_kernel(
@@ -1424,57 +1495,76 @@ def _moe_sigmoid_bias_topk(
             override=override,
             solution=solution,
         )
-        bounded = num_token_non_padded is not None
+        return choice(kernel, mapped=False, bounded=bounded)
     except NoKernelFoundError:
-        if num_token_non_padded is None:
+        if not bounded:
             raise
-        # No kernel applies the row bound here (AMD's Gluon routes): take the
-        # route an unpadded call takes and mask the padded rows after it.
-        unbounded_features = feature_set - {"num_token_non_padded"}
-        kernel = select_kernel(
-            "moe",
-            "sigmoid_bias_topk",
-            signature,
-            features=frozenset(unbounded_features) if unbounded_features else None,
-            traits=traits,
-            override=override,
-            solution=solution,
-        )
-        bounded = False
-    spec = KernelRegistry.get().get_by_name(kernel.name)
-    supports_output_buffers = spec is not None and True in spec.traits.get(
-        "supports_output_buffers", frozenset({False})
+    # No kernel applies the row bound here (AMD's Gluon routes): take the
+    # route an unpadded call takes and mask the padded rows after it.
+    unbounded_features = feature_set - {"num_token_non_padded"}
+    kernel = select_kernel(
+        "moe",
+        "sigmoid_bias_topk",
+        signature,
+        features=frozenset(unbounded_features) if unbounded_features else None,
+        traits=traits,
+        override=override,
+        solution=solution,
     )
-    if out is not None and not supports_output_buffers:
-        raise ValueError(f"{kernel.name} does not accept routing output buffers")
-    if num_token_non_padded is not None and logical_to_physical_map is not None:
-        raise ValueError("bounded routes need a kernel that maps expert ids itself")
-    kwargs = dict(
-        router_logits=router_logits if partials is None else partials,
-        correction_bias=correction_bias,
-        topk=topk,
+    return choice(kernel, mapped=False, bounded=False)
+
+
+def sigmoid_bias_topk_writes_output_buffers(
+    router_logits: torch.Tensor | RouterLogitPartials,
+    correction_bias: torch.Tensor,
+    topk: int,
+    *,
+    bias_space: Literal["logit", "score"],
+    routed_scaling_factor: float,
+    normalize_topk_weights: bool,
+    logical_to_physical_map: torch.Tensor | None,
+    weights_dtype: torch.dtype,
+    ids_dtype: torch.dtype,
+    bounded: bool,
+) -> bool:
+    """Whether automatic biased sigmoid routing of these inputs writes caller buffers.
+
+    :func:`moe_topk` writes its ``out`` buffers where the kernel it selects
+    declares ``supports_output_buffers``, and returns them as they are for
+    empty inputs; other kernels refuse buffers. Host-only: one selection.
+
+    Args:
+        router_logits: The logits, or their ``RouterLogitPartials``.
+        correction_bias: Expert-selection bias ``[experts]``.
+        topk: Experts selected per token.
+        bias_space: As :func:`_moe_sigmoid_bias_topk`.
+        routed_scaling_factor: Scale applied after optional normalization.
+        normalize_topk_weights: Whether the selected scores are normalized.
+        logical_to_physical_map: The static expert placement, or None.
+        weights_dtype: The requested weight precision.
+        ids_dtype: The buffers' expert-ID dtype.
+        bounded: Whether the call bounds its rows (``num_token_non_padded``).
+    """
+    partials = isinstance(router_logits, RouterLogitPartials)
+    logits = router_logits.partials[0] if partials else router_logits
+    if logits.shape[0] == 0:
+        return True
+    return _choose_sigmoid_bias_topk(
+        logits,
+        correction_bias,
+        topk,
+        partials=partials,
+        bias_space=bias_space,
         routed_scaling_factor=routed_scaling_factor,
         normalize_topk_weights=normalize_topk_weights,
+        logical_to_physical_map=logical_to_physical_map,
         weights_dtype=weights_dtype,
-        **(bound if bounded else {}),
-    )
-    if spec is not None and "logit_bias_space" in spec.features:
-        kwargs["bias_space"] = bias_space
-    if supports_output_buffers:
-        topk_weights, topk_ids = kernel(**kwargs, out=out)
-    else:
-        topk_weights, topk_ids = kernel(**kwargs)
-    if num_token_non_padded is not None and not bounded:
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        padded = (rows >= num_token_non_padded).unsqueeze(1)
-        topk_ids.masked_fill_(padded, -1)
-        topk_weights.masked_fill_(padded, 0)
-    if logical_to_physical_map is not None:
-        topk_ids = logical_to_physical_map[topk_ids.long()].to(torch.int32)
-        if out is not None:
-            out[1].copy_(topk_ids)
-            topk_ids = out[1]
-    return topk_weights, topk_ids
+        storage_dtype=weights_dtype,
+        ids_dtype=ids_dtype,
+        override=None,
+        solution=None,
+        bounded=bounded,
+    ).takes_buffers
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1638,9 +1728,10 @@ def moe_topk(
         logical_to_physical_map: Optional expert-id map for sigmoid routing.
         topk_indices_dtype: Integer dtype for returned expert ids.
         topk_weights_dtype: Floating-point precision of the routing weights,
-            which selects the sigmoid-bias kernel; supplied buffers may store
-            it in FP32. Sqrt-softplus scoring, normalization and scaling use
-            FP32; CUDA and Triton can write BF16 directly after scaling.
+            which selects the sigmoid-bias kernel automatically; supplied
+            buffers may store it in FP32. Sqrt-softplus scoring, normalization
+            and scaling use FP32; CUDA and Triton can write BF16 directly after
+            scaling.
         override: Optional exact registered kernel name.
         solution: Optional registered solution name.
         hidden_states: Optional activations shaped [tokens, hidden].
@@ -1648,9 +1739,10 @@ def moe_topk(
         out: Optional (weights, ids) output buffers for biased sigmoid
             routing over logits or fused sqrt-softplus routing. IDs must use
             topk_indices_dtype. Weights use the supplied buffer's precision;
-            FP32 storage of a BF16 sigmoid request keeps the BF16 request's
-            kernel and its FP32 values. Omission allocates the outputs in the
-            selected kernel.
+            FP32 storage of a BF16 sigmoid request keeps its FP32 values, and
+            the BF16 request's kernel unless ``override`` or ``solution`` pins
+            one, which then matches the storage. Omission allocates the
+            outputs in the selected kernel.
         random_routing: Optional (valid rows, EP rank) for fused random routing.
             Active rows receive distinct random expert IDs and raw random weights.
             Other rows receive no experts. The rank selects the random stream.
