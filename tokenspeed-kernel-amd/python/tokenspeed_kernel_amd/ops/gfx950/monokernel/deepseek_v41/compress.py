@@ -42,10 +42,14 @@ caches, as the selection reads the index keys in the same launch.
 
 from __future__ import annotations
 
-from tokenspeed_kernel_amd._extern import arithmetic_fence
+from tokenspeed_kernel_amd._extern import arithmetic_fence, release_wait_vmem
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import entry, front
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
+    entry,
+    front,
+    moe_input,
+)
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.index import (
     load_cv,
     store_wt,
@@ -65,7 +69,19 @@ GLB_DATA = gl.constexpr(256)  # bytes of a global row's E2M1 values
 GLB_SCALES = gl.constexpr(32)  # its E4M3 group scales (16 values a group)
 IDX_DATA = gl.constexpr(64)
 IDX_SCALES = gl.constexpr(4)
-MAX_TASKS = 32
+# K splits of the projection: a cpj task one (its steps' weights load at
+# once), its partial to proj's split plane; cwr and ctl sum the planes.
+KSPLIT = gl.constexpr(5)
+# cwr tasks a row up to 12 rows: each pools, norms and packs 64 latent
+# channels and sums their part of the index key (past 12 rows one task a
+# row: the slices' CTAs delayed the scores).
+SLICES = gl.constexpr(8)
+MAX_TASKS = 256
+
+
+def slices(rows: int) -> int:
+    """cwr tasks a row."""
+    return int(SLICES) if rows <= 12 else 1
 
 
 def width(ratio: int) -> int:
@@ -76,7 +92,9 @@ def width(ratio: int) -> int:
 def regions() -> tuple[tuple[str, int], ...]:
     return (
         ("cpf", MAX_TASKS),  # a flag a cpj task (row 0's)
-        ("cwf", 1),  # a flag a row's cwr task
+        ("cwf", 1),  # a flag a row's cwr slice 0
+        ("css", int(SLICES)),  # a row's slices' sums of squares
+        ("ckp", int(SLICES) * int(KD)),  # a row's slices' index key partials
     )
 
 
@@ -88,12 +106,20 @@ def stages(
     out = (
         Stage(
             "cpj",
-            width(ratio) // int(COLUMNS),
+            width(ratio) // int(COLUMNS) * int(KSPLIT),
             at["cpj"],
             reads=("exf",) if entry else (),
             writes=("cpf",),
         ),
-        Stage("cwr", rows, at["cwr"], reads=("cpf",), writes=("cwf",)),
+        # A row's slices read each other's css / ckp (never across rounds:
+        # SLICES divides the grid).
+        Stage(
+            "cwr",
+            rows * slices(rows),
+            at["cwr"],
+            reads=("cpf",),
+            writes=("cwf", "css", "ckp"),
+        ),
     )
     if ratio == 2:
         out += (Stage("ctl", rows, at["ctl"], reads=("cwf",)),)
@@ -147,14 +173,21 @@ def _split_layout(num_warps):
 
 @gluon.jit
 def cpj_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.constexpr):
-    """Task ``task`` of cpj: columns ``32 task ..`` of the projection."""
+    """Task ``task`` of cpj: K split ``task % KSPLIT`` of columns ``32 (task
+    // KSPLIT) ..`` of the projection, to split plane ``task % KSPLIT`` of
+    ``proj``."""
     mb.stamp(STAGE, trace.START)
     R: gl.constexpr = schedule.rows(mb.plan)
     NW: gl.constexpr = gl.num_warps()
+    STEPS: gl.constexpr = H // KSPLIT // (SPLITS * KS)
+    gl.static_assert(H == KSPLIT * STEPS * SPLITS * KS)
     m3: gl.constexpr = _split_layout(NW)
     dot_a: gl.constexpr = gl.DotOperandLayout(0, m3, 8)
     dot_b: gl.constexpr = gl.DotOperandLayout(1, m3, 8)
     N: gl.constexpr = 2 * D if ops.RATIO == 2 else D
+    ks = task % KSPLIT
+    cb = task // KSPLIT
+    k0 = ks * (H // KSPLIT)
     bs = gl.arange(0, SPLITS, gl.SliceLayout(1, gl.SliceLayout(2, dot_b)))[
         :, None, None
     ]
@@ -167,7 +200,11 @@ def cpj_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.con
     ]
     am = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, dot_a)))[None, :, None]
     ak = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))[None, None, :]
-    wrow = ops.w + (task * COLUMNS).to(gl.int64) * H
+    wrow = ops.w + (cb * COLUMNS).to(gl.int64) * H
+    # The split's weights load before the wait on the input.
+    bs_ = ()
+    for i in gl.static_range(STEPS):
+        bs_ += (cdna4.buffer_load(wrow, bn * H + k0 + i * SPLITS * KS + bs * KS + bk),)
     flat3: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
     p_smem = gl.allocate_shared_memory(gl.float32, [SPLITS, 16, COLUMNS], flat3)
     pl: gl.constexpr = gl.BlockedLayout([1, 1, 4], [16, 4, 1], [1, NW, 1], [2, 1, 0])
@@ -176,20 +213,24 @@ def cpj_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.con
         # The launch's entry writes the input (``entry.py``'s exa).
         entry.wait_input(mb, 0, H // entry.XA_COLUMNS)
     CACHE: gl.constexpr = ".cv" if ENTRY else ""
+    xs, xstride = moe_input.x_rows(mb, ops.x, H)
+    # With the input the last join's unnormalized y2 w (fold_plan) each
+    # partial takes the row's rsqrt (the projection is linear).
+    RSX: gl.constexpr = schedule.reads(mb.plan, STAGE, "rsx")
+    RSXR: gl.constexpr = "rsxp" if schedule.token_parallel(mb.plan) else "rsx"
     mb.stamp(STAGE, trace.READY)
     for t in gl.static_range((R + 15) // 16):
         rows = t * 16 + am
         acc = gl.zeros([SPLITS, 16, COLUMNS], gl.float32, m3)
-        for k0 in range(0, H, SPLITS * KS):
-            b = cdna4.buffer_load(wrow, bn * H + k0 + bs * KS + bk)
+        for i in gl.static_range(STEPS):
             a = cdna4.buffer_load(
-                ops.x,
-                rows * H + k0 + as_ * KS + ak,
+                xs,
+                rows * xstride + k0 + i * SPLITS * KS + as_ * KS + ak,
                 mask=(rows < R) & (ak < KS) & (as_ < SPLITS),
                 other=0.0,
                 cache=CACHE,
             )
-            acc = cdna4.mfma(a, b, acc)
+            acc = cdna4.mfma(a, bs_[i], acc)
         if t > 0:
             gl.barrier()
         p_smem.store(acc)
@@ -199,13 +240,26 @@ def cpj_stage(mb, task, ops, H: gl.constexpr, ENTRY: gl.constexpr, STAGE: gl.con
         s0, s2 = gl.split(even)
         s1, s3 = gl.split(odd)
         out = gl.convert_layout(((s0 + s1) + s2) + s3, ol)
-        if ops.RATIO == 1:
-            out = out.to(gl.bfloat16).to(gl.float32)
         orow = t * 16 + gl.arange(0, 16, gl.SliceLayout(1, ol))[:, None]
-        ocol = task * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, ol))[None, :]
-        store_wt(ops.proj, orow * N + ocol, out, mask=orow < R)
+        ocol = cb * COLUMNS + gl.arange(0, COLUMNS, gl.SliceLayout(0, ol))[None, :]
+        if RSX:
+            out = out * mb.poll(RSXR, mb.row_offset(gl.minimum(orow, R - 1))).to(
+                gl.float32, bitcast=True
+            )
+        store_wt(ops.proj, (ks * R + orow) * N + ocol, out, mask=orow < R)
     mb.raise_flag("cpf", task)
     mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _proj(ops, R: gl.constexpr, N: gl.constexpr, row, ch, mask=True):
+    """Row ``row``'s projection at columns ``ch``: the sum of its K split
+    planes (cpj's partials) in split order."""
+    mask = (ch >= 0) & mask
+    out = load_cv(ops.proj + row * N, ch, mask=mask, other=0.0)
+    for k in gl.static_range(1, KSPLIT):
+        out += load_cv(ops.proj + (k * R + row) * N, ch, mask=mask, other=0.0)
+    return out
 
 
 @gluon.jit
@@ -256,29 +310,33 @@ def _e2m1(x):
 
 
 @gluon.jit
-def _pack_global(ops, x, slot):
+def _pack_global(ops, x, slot, g0=0):
     """Pack a global cache row.
 
     ``_pack_kernel``'s ``global`` row: 16-value groups, E4M3 scales of the
-    floored amax over 6, E2M1 values.
+    floored amax over 6, E2M1 values. ``x`` holds the row's groups from
+    ``g0``.
     """
     NW: gl.constexpr = gl.num_warps()
-    gl_: gl.constexpr = gl.BlockedLayout([1, 16], [64, 1], [NW, 1], [1, 0])
-    g = gl.convert_layout(gl.reshape(x, [D // 16, 16]), gl_)
-    amax = gl.max(gl.abs(g), axis=1)
+    NG: gl.constexpr = x.shape[0] // 16
+    # A value pair a lane (a group's 8 pairs on 8 lanes): a lane divides
+    # and encodes two values, not a group's 16.
+    pl: gl.constexpr = gl.BlockedLayout([1, 1, 2], [8, 8, 1], [NW, 1, 1], [2, 1, 0])
+    g = gl.convert_layout(gl.reshape(x, [NG, 8, 2]), pl)
+    amax = gl.max(gl.max(gl.abs(g), axis=2), axis=1)
     scale = gl.div_rn(gl.maximum(amax, 6 * 2.0**-9), 6.0).to(gl.float8e4nv)
     sbyte = scale.to(gl.uint8, bitcast=True)
-    y = gl.div_rn(g, scale.to(gl.float32)[:, None])
-    pl: gl.constexpr = gl.BlockedLayout([1, 8, 2], [64, 1, 1], [NW, 1, 1], [2, 1, 0])
-    lo, hi = gl.split(gl.convert_layout(gl.reshape(y, [D // 16, 8, 2]), pl))
+    y = gl.div_rn(g, scale.to(gl.float32)[:, None, None])
+    lo, hi = gl.split(y)
     packed = (_e2m1(lo) | (_e2m1(hi) << 4)).to(gl.uint8)
     live = slot >= 0
     base = ops.glb + (gl.maximum(slot, 0) // PAGE) * ops.glb_page
     row = gl.maximum(slot, 0) % PAGE
-    pg = gl.arange(0, D // 16, gl.SliceLayout(1, gl.SliceLayout(2, pl)))[:, None]
+    gs: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, pl))
+    pg = g0 + gl.arange(0, NG, gs)[:, None]
     pj = gl.arange(0, 8, gl.SliceLayout(0, gl.SliceLayout(2, pl)))[None, :]
     store_wt(base + row * GLB_DATA, pg * 8 + pj, packed, mask=live)
-    sg = gl.arange(0, D // 16, gl.SliceLayout(1, gl_))
+    sg = g0 + gl.arange(0, NG, gs)
     store_wt(base + PAGE * GLB_DATA + row * GLB_SCALES, sg, sbyte, mask=live)
 
 
@@ -290,55 +348,70 @@ def _pack_index(ops, x, slot):
     the floored amax times the rounded 1 / 6, E2M1 values.
     """
     NW: gl.constexpr = gl.num_warps()
-    gl_: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [NW, 1], [1, 0])
-    g = gl.convert_layout(gl.reshape(x, [KD // 32, 32]), gl_)
-    raw = gl.maximum(gl.max(gl.abs(g), axis=1), 6 * 2.0**-126) * (1.0 / 6.0)
+    # A value pair a lane (a group's 16 pairs on 16 lanes): a lane divides
+    # and encodes two values, not a group's 32.
+    pl: gl.constexpr = gl.BlockedLayout([1, 1, 2], [4, 16, 1], [NW, 1, 1], [2, 1, 0])
+    g = gl.convert_layout(gl.reshape(x, [KD // 32, 16, 2]), pl)
+    amax = gl.max(gl.max(gl.abs(g), axis=2), axis=1)
+    raw = gl.maximum(amax, 6 * 2.0**-126) * (1.0 / 6.0)
     bits = raw.to(gl.int32, bitcast=True)
     exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(gl.int32)
     scale = (exponent << 23).to(gl.float32, bitcast=True)
-    y = gl.div_rn(g, scale[:, None])
-    pl: gl.constexpr = gl.BlockedLayout([1, 16, 2], [64, 1, 1], [NW, 1, 1], [2, 1, 0])
-    lo, hi = gl.split(gl.convert_layout(gl.reshape(y, [KD // 32, 16, 2]), pl))
+    y = gl.div_rn(g, scale[:, None, None])
+    lo, hi = gl.split(y)
     packed = (_e2m1(lo) | (_e2m1(hi) << 4)).to(gl.uint8)
     live = slot >= 0
     base = ops.idx + (gl.maximum(slot, 0) // PAGE) * ops.idx_page
     row = gl.maximum(slot, 0) % PAGE
-    pg = gl.arange(0, KD // 32, gl.SliceLayout(1, gl.SliceLayout(2, pl)))[:, None]
+    gs: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, pl))
+    pg = gl.arange(0, KD // 32, gs)[:, None]
     pj = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, pl)))[None, :]
     store_wt(base + row * IDX_DATA, pg * 16 + pj, packed, mask=live)
-    sg = gl.arange(0, KD // 32, gl.SliceLayout(1, gl_))
+    sg = gl.arange(0, KD // 32, gs)
     store_wt(
         base + PAGE * IDX_DATA + row * IDX_SCALES, sg, exponent.to(gl.uint8), mask=live
     )
 
 
 @gluon.jit
-def cwr_stage(mb, row, ops, fops, STAGE: gl.constexpr):
-    """Write a row's compressed global row and index key.
+def cwr_stage(mb, task, ops, fops, STAGE: gl.constexpr):
+    """Run task ``task`` of cwr: a row (:func:`_cwr_row`) or a slice of one
+    (:func:`_cwr_slice`), as :func:`slices` gives."""
+    if schedule.stage_tasks(mb.plan, "cwr") == schedule.rows(mb.plan):
+        _cwr_row(mb, task, ops, fops, STAGE)
+    else:
+        _cwr_slice(mb, task, ops, fops, STAGE)
 
-    Row ``row`` of cwr: its latent, global row and index key, written at
-    its global slot.
-    """
+
+@gluon.jit
+def _cwr_row(mb, row, ops, fops, STAGE: gl.constexpr):
+    """Row ``row`` of a cwr of one task a row (:func:`cwr_stage`): its
+    latent, global row and index key, written at its global slot."""
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
     N: gl.constexpr = 2 * D if ops.RATIO == 2 else D
-    T: gl.constexpr = N // COLUMNS
-    lanes: gl.constexpr = mailbox.lane_layout(NW)
-    mb.poll_flags("cpf", gl.minimum(gl.arange(0, 64 * NW, lanes), T - 1))
-    gl.barrier()
-    mb.stamp(STAGE, trace.READY)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    T: gl.constexpr = N // COLUMNS * KSPLIT
+    # What does not wait for cpj loads before the poll: the norms, the index
+    # key's projection, the pair plan, the tail and the slot.
     cl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     ch = gl.arange(0, D, cl)
     w = gl.load(ops.norm + ch).to(gl.float32)
+    kl: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])
+    ko = gl.arange(0, KD, gl.SliceLayout(1, kl))
+    kj = gl.arange(0, KD, gl.SliceLayout(0, kl))
+    wks = ()
+    for j0 in gl.static_range(0, D, KD):
+        wks += (gl.load(ops.wk + ko[:, None] * D + j0 + kj[None, :]),)
+    kc: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    kw = gl.load(ops.k_norm + gl.arange(0, KD, kc)).to(gl.float32)
     if ops.RATIO == 2:
         live = gl.load(ops.active + row) != 0
         prev = gl.load(ops.previous + row)
         slot = gl.load(ops.read_slots + row)
-        in_cur = live & (prev >= 0) & (prev < schedule.rows(mb.plan))
+        in_cur = live & (prev >= 0) & (prev < R)
         in_tail = live & (prev < 0) & (slot >= 2) & (slot < ops.tail_pages * 2)
         pr = gl.maximum(prev, 0)
-        old_c = load_cv(ops.proj + pr * N, ch, mask=in_cur, other=0.0)
-        old_s = load_cv(ops.proj + pr * N + D, ch, mask=in_cur, other=0.0)
         toff = (
             gl.maximum(slot, 0) // 2 * ops.tail_page
             + gl.maximum(slot, 0) % 2 * ops.tail_row
@@ -346,10 +419,23 @@ def cwr_stage(mb, row, ops, fops, STAGE: gl.constexpr):
         )
         tail_c = gl.load(ops.tail + toff, mask=in_tail, other=0.0)
         tail_s = gl.load(ops.tail + toff + ops.tail_kind, mask=in_tail, other=0.0)
+        position = gl.load(ops.pair_positions + row)
+        request = gl.load(ops.pair_requests + row)
+    else:
+        position = gl.load(ops.positions + row)
+        request = gl.load(ops.requests + row)
+    slot = _slot(ops, position.to(gl.int64), request.to(gl.int64))
+    lanes: gl.constexpr = mailbox.lane_layout(NW)
+    mb.poll_flags("cpf", gl.minimum(gl.arange(0, 64 * NW, lanes), T - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    if ops.RATIO == 2:
+        old_c = _proj(ops, R, N, pr, ch, in_cur)
+        old_s = _proj(ops, R, N, pr, D + ch, in_cur)
         old_c = gl.where(in_cur, old_c, tail_c)
         old_s = gl.where(in_cur, old_s, tail_s)
-        cur = load_cv(ops.proj + row * N, ch, mask=live, other=0.0)
-        sc = load_cv(ops.proj + row * N + D, ch, mask=live, other=0.0)
+        cur = _proj(ops, R, N, row, ch, live)
+        sc = _proj(ops, R, N, row, D + ch, live)
         m = gl.maximum(old_s, sc)
         oe = gl.exp(old_s - m)
         ne = gl.exp(sc - m)
@@ -359,35 +445,126 @@ def cwr_stage(mb, row, ops, fops, STAGE: gl.constexpr):
         )
         pooled = gl.where(live, pooled, 0.0).to(gl.bfloat16).to(gl.float32)
         latent = _rms(pooled, w, ops.EPS, D).to(gl.bfloat16).to(gl.float32)
-        position = gl.load(ops.pair_positions + row)
-        request = gl.load(ops.pair_requests + row)
     else:
-        x = load_cv(ops.proj + row * N, ch)
+        x = _proj(ops, R, N, row, ch).to(gl.bfloat16).to(gl.float32)
         latent = _rms(x, w, ops.EPS, D).to(gl.bfloat16).to(gl.float32)
-        position = gl.load(ops.positions + row)
-        request = gl.load(ops.requests + row)
-    slot = _slot(ops, position.to(gl.int64), request.to(gl.int64))
     cs = fops.cos_sin + gl.maximum(position, 0) * 64
     _pack_global(ops, _rope(latent, cs, D - 64), slot)
+    mb.stamp(STAGE, trace.COMPUTED)
     # The index key: wk, its norm and RoPE.
-    kl: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])
-    ko = gl.arange(0, KD, gl.SliceLayout(1, kl))
-    kj = gl.arange(0, KD, gl.SliceLayout(0, kl))
     acc = gl.zeros([KD], gl.float32, gl.SliceLayout(1, kl))
     lsm: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     l_smem = gl.allocate_shared_memory(gl.float32, [D], lsm)
     l_smem.store(latent)
     gl.barrier()
-    for j0 in gl.static_range(0, D, KD):
-        wk = gl.load(ops.wk + ko[:, None] * D + j0 + kj[None, :]).to(gl.float32)
-        lj = l_smem.slice(j0, KD).load(gl.SliceLayout(0, kl))
-        acc += gl.sum(wk * lj[None, :], axis=1)
-    kc: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    for i in gl.static_range(D // KD):
+        lj = l_smem.slice(i * KD, KD).load(gl.SliceLayout(0, kl))
+        acc += gl.sum(wks[i].to(gl.float32) * lj[None, :], axis=1)
     key = gl.convert_layout(acc, kc).to(gl.bfloat16).to(gl.float32)
-    kw = gl.load(ops.k_norm + gl.arange(0, KD, kc)).to(gl.float32)
     key = _rms(key, kw, ops.K_EPS, KD).to(gl.bfloat16).to(gl.float32)
     _pack_index(ops, _rope(key, cs, KD - 64), slot)
     mb.raise_flag("cwf", mb.row_offset(row))
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def _cwr_slice(mb, task, ops, fops, STAGE: gl.constexpr):
+    """Write a slice of a row's compressed global row and index key.
+
+    Task ``task`` of cwr: latent channels ``64 p ..`` (slice ``p = task %
+    SLICES``) of row ``task // SLICES``, pooled, normed with the row's sum
+    of squares (the slices' partials in "css") and packed to the row's
+    global slot, and their part of the index key to "ckp". Slice 0 sums the
+    parts in slice order, writes the index key and raises the row's flag
+    (each slice's global values land before its part).
+    """
+    mb.stamp(STAGE, trace.START)
+    NW: gl.constexpr = gl.num_warps()
+    N: gl.constexpr = 2 * D if ops.RATIO == 2 else D
+    R: gl.constexpr = schedule.rows(mb.plan)
+    T: gl.constexpr = N // COLUMNS * KSPLIT
+    SC: gl.constexpr = D // SLICES
+    row = task // SLICES
+    p = task % SLICES
+    mbr = mb.row(row)
+    # What does not wait for cpj loads before the poll: the norms, the index
+    # key's projection, the pair plan, the tail and the slot.
+    cl: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    ch = p * SC + gl.arange(0, SC, cl)
+    w = gl.load(ops.norm + ch).to(gl.float32)
+    kl: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])
+    ko = gl.arange(0, KD, gl.SliceLayout(1, kl))
+    kj = gl.arange(0, SC, gl.SliceLayout(0, kl))
+    wks = gl.load(ops.wk + ko[:, None] * D + p * SC + kj[None, :])
+    kc: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    kw = gl.load(ops.k_norm + gl.arange(0, KD, kc)).to(gl.float32)
+    if ops.RATIO == 2:
+        live = gl.load(ops.active + row) != 0
+        prev = gl.load(ops.previous + row)
+        slot = gl.load(ops.read_slots + row)
+        in_cur = live & (prev >= 0) & (prev < R)
+        in_tail = live & (prev < 0) & (slot >= 2) & (slot < ops.tail_pages * 2)
+        pr = gl.maximum(prev, 0)
+        toff = (
+            gl.maximum(slot, 0) // 2 * ops.tail_page
+            + gl.maximum(slot, 0) % 2 * ops.tail_row
+            + ch
+        )
+        tail_c = gl.load(ops.tail + toff, mask=in_tail, other=0.0)
+        tail_s = gl.load(ops.tail + toff + ops.tail_kind, mask=in_tail, other=0.0)
+        position = gl.load(ops.pair_positions + row)
+        request = gl.load(ops.pair_requests + row)
+    else:
+        position = gl.load(ops.positions + row)
+        request = gl.load(ops.requests + row)
+    slot = _slot(ops, position.to(gl.int64), request.to(gl.int64))
+    lanes: gl.constexpr = mailbox.lane_layout(NW)
+    mb.poll_flags("cpf", gl.minimum(gl.arange(0, 64 * NW, lanes), T - 1))
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    if ops.RATIO == 2:
+        old_c = _proj(ops, R, N, pr, ch, in_cur)
+        old_s = _proj(ops, R, N, pr, D + ch, in_cur)
+        old_c = gl.where(in_cur, old_c, tail_c)
+        old_s = gl.where(in_cur, old_s, tail_s)
+        cur = _proj(ops, R, N, row, ch, live)
+        sc = _proj(ops, R, N, row, D + ch, live)
+        m = gl.maximum(old_s, sc)
+        oe = gl.exp(old_s - m)
+        ne = gl.exp(sc - m)
+        den = oe + ne
+        pooled = arithmetic_fence(old_c * gl.div_rn(oe, den)) + arithmetic_fence(
+            cur * gl.div_rn(ne, den)
+        )
+        x = gl.where(live, pooled, 0.0).to(gl.bfloat16).to(gl.float32)
+    else:
+        x = _proj(ops, R, N, row, ch).to(gl.bfloat16).to(gl.float32)
+    # _rms over the row: the slices' sums of squares.
+    one = gl.arange(0, 1, cl)
+    mbr.put("css", p + one, gl.zeros([1], gl.float32, cl) + gl.sum(x * x, axis=0))
+    ss = mbr.poll("css", gl.arange(0, SLICES, cl)).to(gl.float32, bitcast=True)
+    x = x * gl.rsqrt(gl.sum(ss, axis=0) / D + ops.EPS)
+    latent = (x * w).to(gl.bfloat16).to(gl.float32)
+    cs = fops.cos_sin + gl.maximum(position, 0) * 64
+    # The RoPE dims (D - 64 ..) are the last slice's.
+    roped = gl.where(p == SLICES - 1, _rope(latent, cs, 0), latent)
+    _pack_global(ops, roped, slot, p * (SC // 16))
+    mb.stamp(STAGE, trace.COMPUTED)
+    # The slice's part of the index key (wk's columns of its channels).
+    lj = gl.convert_layout(latent, gl.SliceLayout(0, kl))
+    part = gl.convert_layout(gl.sum(wks.to(gl.float32) * lj[None, :], axis=1), kc)
+    release_wait_vmem()
+    mbr.put("ckp", p * KD + gl.arange(0, KD, kc), part)
+    if p == 0:
+        pl: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [1, NW], [1, 0])
+        pi = gl.arange(0, SLICES, gl.SliceLayout(1, pl))[:, None] * KD
+        pk = gl.arange(0, KD, gl.SliceLayout(0, pl))[None, :]
+        parts = mbr.poll("ckp", pi + pk).to(gl.float32, bitcast=True)
+        acc = gl.sum(parts, axis=0)
+        key = gl.convert_layout(acc, kc).to(gl.bfloat16).to(gl.float32)
+        key = _rms(key, kw, ops.K_EPS, KD).to(gl.bfloat16).to(gl.float32)
+        _pack_index(ops, _rope(key, cs, KD - 64), slot)
+        mb.raise_flag("cwf", mb.row_offset(row))
     mb.stamp(STAGE, trace.END)
 
 
@@ -407,8 +584,9 @@ def ctl_stage(mb, row, ops, STAGE: gl.constexpr):
         + gl.maximum(slot, 0) % 2 * ops.tail_row
         + ch
     )
-    content = load_cv(ops.proj + row * (2 * D), ch)
-    scores = load_cv(ops.proj + row * (2 * D) + D, ch)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    content = _proj(ops, R, 2 * D, row, ch)
+    scores = _proj(ops, R, 2 * D, row, D + ch)
     gl.store(base, content, mask=live)
     gl.store(base + ops.tail_kind, scores, mask=live)
     mb.stamp(STAGE, trace.END)

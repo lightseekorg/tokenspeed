@@ -261,6 +261,8 @@ DRAFT_MONOKERNEL_TARGETS = {
     "DFlash2DraftModel": ("MuseSparkForConditionalGeneration",),
     "GlmLoopForConditionalGenerationNextN": ("GlmLoopForConditionalGeneration",),
     "GlmMoeDsaForCausalLMNextN": ("GlmMoeDsaForCausalLM",),
+    # The same-checkpoint DSpark draft of a DeepSeek V4.1 target.
+    "DeepseekV41ForCausalLMDSpark": ("DeepseekV41ForCausalLM",),
     # The MTP draft of a Qwen3.8 target (hf_transformers_utils renames the
     # draft's architecture to it).
     "Qwen4ExpForCausalLMNextN": (

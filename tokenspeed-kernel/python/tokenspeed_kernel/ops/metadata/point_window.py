@@ -33,7 +33,13 @@ from tokenspeed_kernel.signature import (
 
 
 @triton.jit(
-    do_not_specialize=["batch", "src_stride", "dst_stride", "sample_stride"],
+    do_not_specialize=[
+        "batch",
+        "src_stride",
+        "dst_stride",
+        "sample_stride",
+        "vocab_size",
+    ],
     do_not_specialize_on_alignment=["slots", "window"],
 )
 def _publish_point_window_kernel(
@@ -46,8 +52,10 @@ def _publish_point_window_kernel(
     src_stride,
     dst_stride,
     sample_stride,
+    vocab_size,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    BOUND_ANCHOR: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots + row).to(tl.int64)
@@ -58,7 +66,10 @@ def _publish_point_window_kernel(
     col = tl.arange(0, BLOCK)
     ids = tl.load(window + row * src_stride + col, mask=col < WIDTH, other=0)
     live = write & (col < WIDTH)
-    tl.store(future + slot * dst_stride + col, ids, mask=live)
+    anchor = ids
+    if BOUND_ANCHOR:
+        anchor = tl.where(col == 0, tl.minimum(tl.maximum(ids, 0), vocab_size - 1), ids)
+    tl.store(future + slot * dst_stride + col, anchor, mask=live)
     tl.store(
         samples + slot * sample_stride + tl.maximum(col - 1, 0),
         ids,
@@ -76,7 +87,7 @@ def _publish_point_window_kernel(
     signatures=format_signatures("slots", "dense", {torch.int32, torch.int64}),
     priority=Priority.PORTABLE,
 )
-def triton_publish_point_window(slots, window, future, samples, ready):
+def triton_publish_point_window(slots, window, future, samples, ready, vocab_size):
     batch, width = window.shape
     _publish_point_window_kernel[(batch,)](
         slots,
@@ -88,8 +99,10 @@ def triton_publish_point_window(slots, window, future, samples, ready):
         window.stride(0),
         future.stride(0),
         samples.stride(0),
+        0 if vocab_size is None else vocab_size,
         WIDTH=width,
         BLOCK=triton.next_power_of_2(width),
+        BOUND_ANCHOR=vocab_size is not None,
         num_warps=1,
     )
 
@@ -100,6 +113,7 @@ def publish_point_window(
     future: torch.Tensor,
     samples: torch.Tensor,
     ready: torch.Tensor,
+    vocab_size: int | None = None,
 ) -> None:
     """Publish deterministic proposals on the caller's stream in place.
 
@@ -111,6 +125,8 @@ def publish_point_window(
         samples: Independent int32 record of each slot's proposals, excluding
             its anchor. Invalid proposal ids must remain visible at handoff.
         ready: Boolean readiness flags for the same pool.
+        vocab_size: When given, the published anchor is bounded to
+            ``[0, vocab_size)``. The proposals stay unbounded.
 
     Returns:
         None. Consumers wait for the stream that wrote all three tables.
@@ -142,6 +158,8 @@ def publish_point_window(
     if not slots.is_cuda:
         samples[slots] = window[:, 1:]
         future[slots] = window
+        if vocab_size is not None:
+            future[slots, 0] = window[:, 0].clamp(0, vocab_size - 1)
         ready.index_fill_(0, slots.long(), True)
         return
     kernel = select_kernel(
@@ -149,4 +167,4 @@ def publish_point_window(
         "publish_point_window",
         format_signature(slots=dense_tensor_format(slots.dtype)),
     )
-    kernel(slots.contiguous(), window, future, samples, ready)
+    kernel(slots.contiguous(), window, future, samples, ready, vocab_size)
