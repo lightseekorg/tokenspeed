@@ -3421,6 +3421,41 @@ TEST_CASE_METHOD(scheduler_test::Prepared<BoundedReplayMixedSuite>,
     CHECK(op->request_ids.size() == 1u + 6u);
 }
 
+class TightReplayMixedSuite : public BoundedReplayMixedSuite {
+protected:
+    std::int32_t MaxScheduledTokens() const override { return 2 * kReplayWindow; }
+    std::int32_t MaxBatchSize() const override { return 2; }
+};
+
+TEST_CASE_METHOD(scheduler_test::Prepared<TightReplayMixedSuite>,
+                 "TightReplayMixedSuite.DecodesUseTheReserveWhenPrefillCannotGetASlot") {
+    // The entire budget is reserved. While a slot is free, prefill still wins.
+    for (const auto& id : {"a", "b"}) {
+        Submit(MakeRequestSpec(id, 1));
+        const auto plan = PlanOnce();
+        const auto* batch = FindForwardBatch(plan);
+        REQUIRE(batch != nullptr);
+        CHECK(batch->NumExtends() == 1);
+        REQUIRE(batch->request_ids == std::vector<std::string>{id});
+        SendForwardDone(id, {42});
+    }
+
+    // Both slots now belong to decoders. Only they can free one for c.
+    Submit(MakeRequestSpec("c", 1));
+    const auto decode = PlanOnce();
+    const auto* batch = FindForwardBatch(decode);
+    REQUIRE(batch != nullptr);
+    CHECK(batch->NumExtends() == 0);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"a", "b"});
+    for (const auto& id : {"a", "b"}) {
+        SendForwardDone(id, {43});
+        SendFinish(id);
+    }
+    const auto resumed = PlanOnce();
+    REQUIRE(FindForwardBatch(resumed) != nullptr);
+    CHECK(FindForwardBatch(resumed)->request_ids == std::vector<std::string>{"c"});
+}
+
 // PD: a replayable group travels like any sliding window -- the prefill role
 // replays locally on its own hits and transfers the retained tail; the decode
 // role lands that tail and never re-feeds anything.
