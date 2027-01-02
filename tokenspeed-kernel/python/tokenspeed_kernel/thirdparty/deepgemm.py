@@ -296,11 +296,25 @@ def cublaslt_gemm_nt_add_inplace(
     Args:
         a: ``[m, k]`` row-major BF16 left operand.
         b: ``[n, k]`` row-major BF16 right operand.
-        out: ``[m, n]`` FP32 accumulator updated in place (``out += a @ b.T``).
+        out: ``[m, n]`` FP32 or BF16 accumulator updated in place
+            (``out += a @ b.T``).
 
     Returns:
         ``out``, updated in place.
     """
+    if a.ndim != 2 or b.ndim != 2 or out.ndim != 2:
+        raise ValueError("cublaslt_gemm_nt_add_inplace requires 2D tensors")
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
+        raise ValueError(
+            "cublaslt_gemm_nt_add_inplace requires BF16 operands a and b; "
+            f"got {a.dtype} and {b.dtype}"
+        )
+    if out.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(
+            "cublaslt_gemm_nt_add_inplace requires FP32 or BF16 out; "
+            f"got {out.dtype}"
+        )
+
     import deep_gemm
 
     _cublaslt_stream_workspace().launch(

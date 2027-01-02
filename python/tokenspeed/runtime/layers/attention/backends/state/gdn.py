@@ -39,9 +39,11 @@ from tokenspeed_kernel.ops.attention.gdn import (
     gdn_retained_replay_supported,
     gdn_tree_verify_needs_node_states,
     gdn_verify_fuses_output_norm,
+    warmup_gdn_prefill_checkpoints,
 )
 from tokenspeed_kernel.ops.attention.gdn.triton import pack_gdn_projection
 from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
+from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
@@ -137,6 +139,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "flashinfer_paged": partial(GdnFlashInferHistory, paged=True),
         }[linear_attn.gdn_verify_backend]
         self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
+        self._async_decode_prep_armed: bool = False
         self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
             config.max_resident_requests
@@ -232,6 +235,22 @@ class GdnAttnBackend(CapacityPrefillBackend):
             solution=None,
         )
 
+    def warmup_prefill_kernels(self) -> None:
+        super().warmup_prefill_kernels()
+        # Dummy extends carry no checkpoint positions. Small prefill graphs
+        # can miss variants used by longer eager extends, too.
+        if self._state_checkpoint_interval is None or self._prefill_uses_state_pages:
+            return
+        assert self._ssm_state_dtype is not None
+        if self._prefill_state_dtype(self._ssm_state_dtype) != torch.float32:
+            return
+        warmup_gdn_prefill_checkpoints(
+            self.dtype,
+            device=self.device,
+            max_tokens=get_autotune_max_num_tokens(),
+            **self._scan_geometry,
+        )
+
     def _resolve_verify_traits(self, verify_tokens: int) -> VerifyKernelTraits:
         """The ``gdn_decode_mtp`` kernel traits of a ``verify_tokens``-node
         verify against the bound pool's state layout."""
@@ -301,6 +320,23 @@ class GdnAttnBackend(CapacityPrefillBackend):
             and self._history_capacity is None
             and not self._defer_recurrent_state
         )
+
+    def packed_tree_verify_supported(self) -> bool:
+        """The shared base reads each request's leading nodes request-major
+        (``_tree_parents``, ``_verify_ancestors``, ``_verify_node_states``)
+        and commits the payload at their width (``set_verify_query_width``);
+        tested on GDN only (the Mamba2 kernels need NVIDIA). A ReplaySSM
+        workspace holds node states for its window's verify alone, so a width
+        that needs them where the window verifies chunked (below the chunked
+        minimum: none of EAGLE-Harness's 8 nodes and up) is refused
+        (``_verify_node_states``)."""
+        return True
+
+    def root_verify_decode_supported(self) -> bool:
+        """A one-row verify runs the shared base's plain decode step
+        (``_decodes_root_verify``), and its commit is a no-op; tested on GDN
+        only (the Mamba2 kernels need NVIDIA)."""
+        return True
 
     def _admits_capacity_prefill(self) -> bool:
         return self._prefill_capturable
@@ -501,6 +537,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         super().reset_execution_workspace(execution_slots, stream=stream)
         if self._retained_history is not None:
             with stream_scope(stream):
+                self._retained_history.wait_pending_fold()
                 self._retained_history.slot_state.index_fill_(0, execution_slots, 0)
 
     def fold_deferred_state(
@@ -590,6 +627,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
             for_graph_replay=for_graph_replay,
             **kwargs,
         )
+        async_fold = self._async_decode_prep_armed
+        self._async_decode_prep_armed = False
         history = self._retained_history
         if history is None:
             return
@@ -603,7 +642,16 @@ class GdnAttnBackend(CapacityPrefillBackend):
             self.state_in_tables[bs - 1],
             self.state_out_tables[bs - 1],
             actual_bs=actual_bs,
+            async_fold=async_fold,
         )
+
+    def arm_async_decode_prep(self) -> None:
+        self._async_decode_prep_armed = True
+
+    def wait_pending_decode_prep(self) -> None:
+        self._async_decode_prep_armed = False
+        if self._retained_history is not None:
+            self._retained_history.wait_pending_fold()
 
     def _prepare_prefill_state_inputs(
         self,

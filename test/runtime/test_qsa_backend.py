@@ -1165,7 +1165,7 @@ def _check_qsa_dual_graph_runner(monkeypatch, *, enable_memory_saver: bool) -> N
         sampler = TritonSamplingBackend(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                sampling_stream="batch",
+                sampling_stream="per-request",
                 logprob_order="torch",
                 max_bs=96,
                 max_draft_tokens_per_req=4,

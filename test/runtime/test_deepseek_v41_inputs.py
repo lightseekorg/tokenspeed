@@ -781,6 +781,69 @@ def test_context_only_bootstrap_resets_single_step_mask(buffers):
         assert ib.force_single_token_verify_buf[:2].tolist() == forced
 
 
+def test_validate_local_drafts_preserves_local_anchor_in_mixed_decode(buffers):
+    ib, _ = buffers
+    runtime = _spec_runtime(ib, 3)
+    runtime.init_draft_probs(spec_num_tokens=3, reject_threshold=2.0)
+    runtime.validate_local_drafts = True
+    runtime.valid_cache_lengths.fill_(3)
+    records = {
+        "explicit": _state([10, 11, 12], [11]),
+        "local_ok": _state([20, 21, 22], [12]),
+        "local_bad": _state([30, 31, 32], [13]),
+    }
+    slots = torch.tensor([1, 2, 4], device=ib.device)
+    windows = torch.tensor(
+        [[11, 21, 22], [12, 23, 24], [13, 25, 26]],
+        dtype=torch.int32,
+        device=ib.device,
+    )
+    runtime.draft_probs[slots, :-1] = 1.0 / VOCAB_SIZE
+    runtime.record_draft_samples(slots, windows[:, 1:], step=0)
+    runtime.publish_draft_window(slots, windows, proposed=True)
+    # Corrupt one local row's recorded probability mass.
+    runtime.draft_probs[4, 1, 26] = 0.0
+    op = _op(records, list(records), [1, 2, 4], [3, 3, 3], [], [], [11, -1, -1])
+    ids = ib.fill_input_buffers(op, runtime, 9)
+    bad = ib.load_round_inputs(
+        op, runtime, 9, ids, ngram_inputs=_ngram_inputs(op, records, 3)
+    )
+    assert bad.tolist() == [False, False, True]
+    assert not ib.force_single_token_verify_buf[:3].any()
+    assert runtime.future_input_map[slots, 0].tolist() == [11, 12, 13]
+    assert ib.input_ids_buf[:9].tolist() == [11, 21, 22, 12, 23, 24, 13, 25, 26]
+    # Without context_only_prefill, an untouched local row does not bootstrap.
+    runtime.reset_states(
+        slots[1:2], torch.tensor([3], dtype=torch.int32, device=ib.device)
+    )
+    runtime.future_input_map[2] = windows[1]
+    runtime.draft_probs[slots[:1], :-1] = 1.0 / VOCAB_SIZE
+    runtime.record_draft_samples(slots[:1], windows[:1, 1:], step=0)
+    runtime.publish_draft_window(slots[:1], windows[:1], proposed=True)
+    op2 = _op(
+        {"explicit": records["explicit"], "local_ok": records["local_ok"]},
+        ["explicit", "local_ok"],
+        [1, 2],
+        [3, 3],
+        [],
+        [],
+        [11, -1],
+    )
+    ids2 = ib.fill_input_buffers(op2, runtime, 6)
+    bad2 = ib.load_round_inputs(
+        op2,
+        runtime,
+        6,
+        ids2,
+        ngram_inputs=_ngram_inputs(
+            op2, {"explicit": records["explicit"], "local_ok": records["local_ok"]}, 3
+        ),
+    )
+    assert bad2.tolist() == [False, True]
+    assert not ib.force_single_token_verify_buf[:2].any()
+    assert runtime.future_input_map[2, 0].item() == 12
+
+
 @pytest.mark.parametrize(
     "width,accepted", [(n, a) for n in (1, 2, 4, 8) for a in range(1, n + 1)]
 )
@@ -1117,7 +1180,7 @@ def test_executor_input_capacity_covers_decode_capture(
             runner,
             None,
             SimpleNamespace(arena=SimpleNamespace(runtime_contract=None)),
-            None,
+            SimpleNamespace(request_ends_buf=torch.zeros(4, dtype=torch.int32)),
             None,
             None,
             None,
@@ -1243,6 +1306,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         assert "engram_hash_ids" not in vars(ctx)
         assert "engram_token_mask" not in vars(ctx)
         events.append("forward")
+        return SimpleNamespace(next_token_logits=None)
 
     class Model(nn.Module):
         def forward(self, ctx, input_ids, positions, **kwargs):
@@ -1264,6 +1328,7 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
         context_len=context_len,
         physical_context_len=context_len,
         pp_size=1,
+        pp_rank=0,
         world_size=1,
         world_group=(),
         global_rank=0,
@@ -1299,10 +1364,12 @@ def test_autotune_passes_engram_views_and_resets_dummy_inputs(
     executor.token_to_kv_pool = pg.token_to_kv_pool
     executor.draft_token_to_kv_pool = None
     executor.sampling_backend = SimpleNamespace(
-        warmup_sampling_offsets=lambda valid_cache_lengths: None
+        warmup_sampling_offsets=lambda valid_cache_lengths: None,
+        warmup_prefill_sampling=lambda logits: None,
     )
     executor.prefill_graph = pg
     executor.forward_step = SimpleNamespace(
+        disable=False,
         capture_query_sizes=lambda: (),
         max_decode_bs=2,
         warmup_decode_path=lambda **kwargs: events.append(("decode", kwargs)),

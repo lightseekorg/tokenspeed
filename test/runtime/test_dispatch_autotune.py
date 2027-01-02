@@ -82,6 +82,9 @@ from tokenspeed.runtime.layers.dense import unquant as unquant_module  # noqa: E
 from tokenspeed.runtime.layers.dense.unquant import (  # noqa: E402
     UnquantizedLinearMethod,
 )
+from tokenspeed.runtime.layers.logits_processor_output import (  # noqa: E402
+    LogitsProcessorOutput,
+)
 from tokenspeed.runtime.utils import env as env_module  # noqa: E402
 from tokenspeed.runtime.utils import server_args as server_args_module  # noqa: E402
 from tokenspeed.runtime.utils.server_args import ServerArgs  # noqa: E402
@@ -308,6 +311,13 @@ class _ForwardStepDouble:
         return ()
 
 
+class _SamplingBackendDouble:
+    """Default no-op prefill sampling warmup for CPU autotune doubles."""
+
+    def warmup_prefill_sampling(self, logits):
+        del logits
+
+
 class _AutotuneExecutor:
     """The ModelExecutor state autotune() reads, without the GPU boot."""
 
@@ -316,6 +326,7 @@ class _AutotuneExecutor:
         *,
         config,
         forward,
+        token_to_kv_pool,
         input_buffers,
         prefill_graph,
         forward_step,
@@ -325,6 +336,7 @@ class _AutotuneExecutor:
     ):
         self.config = config
         self.model_runner = _ModelRunnerDouble(forward)
+        self.token_to_kv_pool = token_to_kv_pool
         self.input_buffers = input_buffers
         self.prefill_graph = prefill_graph
         self.forward_step = forward_step
@@ -338,11 +350,15 @@ class _AutotuneExecutor:
         # The stub gathers whole sampled rows, so autotune() runs no
         # vocab-shard warmup.
         self._samples_from_vocab_shard = False
+        self._sampled_logits_dtype = None
         self.full_vocab_topk = None
+        self.sampling_backend = _SamplingBackendDouble()
 
     # autotune() and warm_kernels() both run the real traversal.
     _warm_kernels = ModelExecutor._warm_kernels
     _warm_extend = ModelExecutor._warm_extend
+    _warm_prompt_rounds = ModelExecutor._warm_prompt_rounds
+    _forward_dummy_extend = ModelExecutor._forward_dummy_extend
 
     def _model_input_kwargs(self, num_tokens, bs, rows):
         return self._model_input_kwargs_hook(num_tokens, bs, rows)
@@ -357,15 +373,24 @@ class _AutotuneExecutor:
 
 
 class _DrafterDouble:
-    """Records the startup's extend warmup (``BaseDrafter.warmup_extend``); a
-    real drafter needs a draft model and its runner."""
+    """Records the startup's extend warmup (``BaseDrafter.warmup_extend``) and
+    its rounds after dummy prompts; a real drafter needs a draft model and its
+    runner."""
 
-    def __init__(self, events):
+    def __init__(self, events, *, warms_prompt_rounds=False):
         self._events = events
+        self.warms_prompt_rounds = warms_prompt_rounds
 
     def warmup_extend(self, num_tokens):
         assert tuning_module.is_warming_up()
         self._events.append(("draft_extend", num_tokens))
+
+    def run(self, *, base_ctx, logits_output, output_tokens, accept_lengths):
+        assert tuning_module.is_warming_up()
+        assert not tuning_module.is_autotuning()
+        assert output_tokens.shape == accept_lengths.shape == (base_ctx.bs,)
+        rows = logits_output.hidden_states.flatten().tolist()
+        self._events.append(("draft_after_prompts", base_ctx.bs, rows))
 
 
 class _ProcessGroupManagerDouble:
@@ -424,6 +449,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
         metadata.append(torch.zeros(1))
         if failure:
             raise RuntimeError("profiling failed")
+        return LogitsProcessorOutput(next_token_logits=None)
 
     def decode(*, batch_sizes, graph_phase):
         expected_bs = (
@@ -451,6 +477,7 @@ def test_startup_uses_native_buckets_without_reading_capture_sizes(
             prefill_only=prefill_only,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -543,11 +570,17 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         assert tuning_module.is_warming_up()
         assert not tuning_module.is_autotuning()
         events.append(("target", kwargs["input_ids"].numel()))
+        return LogitsProcessorOutput(next_token_logits=None)
 
     def draft(*, batch_sizes, graph_phase):
         assert tuning_module.is_warming_up()
         assert not tuning_module.is_autotuning()
         events.append("draft")
+
+    class ExtraExtends:
+        def extra_extend_warmup_rows(self, max_rows, kv_dtype):
+            assert (max_rows, kv_dtype) == (16, torch.float8_e4m3fn)
+            return (12, 6)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(
@@ -559,6 +592,7 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
             prefill_graph_max_tokens=prefill_graph_max_tokens,
         ),
         forward=forward,
+        token_to_kv_pool=torch.empty(0, dtype=torch.float8_e4m3fn),
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -589,17 +623,89 @@ def test_rewarm_after_a_rebind_compiles_but_tunes_nothing(
         "save_autotune_cache",
         lambda *args: events.append("save"),
     )
+    executor.model_runner.model = ExtraExtends()
     ModelExecutor.warm_kernels(executor)
     assert events == [
         "scrub",
         ("target", 16),
         ("draft_extend", 16),
+        ("target", 12),
+        ("draft_extend", 12),
+        ("target", 6),
+        ("draft_extend", 6),
         ("draft_experts", 16),
         *([] if prefill_graph_max_tokens else _eager_extend_events(16, True)),
         "draft",
         ("runtime_kernels",),
     ]
     assert not tuning_module.is_warming_up()
+
+
+def test_startup_drafts_after_prompts_at_and_above_every_graph_size(monkeypatch):
+    """A drafter whose rounds after a prompt run steps of their own gets one
+    such round for each request count of the decode graphs and for one request
+    more, up to the requests the cache holds, over one target forward. None of
+    them tunes: fewer requests than ranks can leave a peer without rows."""
+    events = []
+
+    def forward(**kwargs):
+        rows = kwargs["input_ids"].numel()
+        events.append(("target", rows))
+        return LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=torch.arange(rows)[:, None]
+        )
+
+    def dummy_prompts(num_tokens, bs, draft_attn_backend):
+        assert (num_tokens, draft_attn_backend) == (bs, "draft backend")
+        events.append(("prompts", bs))
+        return _DummyBatch(bs=bs, query_shard=None)
+
+    prefill_graph = _PrefillGraphDouble(
+        make_dummy_batch=lambda n, bs: _DummyBatch(bs=bs, query_shard=None)
+    )
+    prefill_graph.make_dummy_draft_batch = dummy_prompts
+    prefill_graph.max_dummy_requests = lambda: 6
+    forward_step = _ForwardStepDouble(
+        warmup_decode_path=lambda **_: events.append("decode"), max_decode_bs=8
+    )
+    forward_step.capture_bs = [1, 4, 8]
+    input_buffers = _InputBuffersDouble(
+        input_ids_buf=torch.ones(32),
+        positions_buf=torch.arange(32),
+        max_bs=8,
+        max_num_tokens=32,
+        on_fill_dummy=lambda **_: None,
+    )
+    # A served batch marks the row that takes the sampled token.
+    input_buffers.shifted_prefill_ids_buf = torch.full((32,), -1)
+    executor = _AutotuneExecutor(
+        config=_AutotuneConfig(
+            chunked_prefill_size=16,
+            attention_tp_size=8,
+            autotune_cache_key=None,
+            disable_autotune=False,
+            prefill_only=False,
+            prefill_graph_max_tokens=64,
+        ),
+        forward=forward,
+        token_to_kv_pool=None,
+        input_buffers=input_buffers,
+        prefill_graph=prefill_graph,
+        forward_step=forward_step,
+        drafter=_DrafterDouble(events, warms_prompt_rounds=True),
+        model_input_kwargs=lambda n, bs, rows: {},
+        events=events,
+    )
+    executor.draft_attn_backend = "draft backend"
+    ModelExecutor.autotune(executor, keep_loaded_tactics=True)
+    expected = ["decode"]
+    for bs in (6, 5, 4, 2, 1):
+        expected.append(("prompts", bs))
+        if bs == 6:
+            expected.append(("target", bs))
+        expected.append(("draft_after_prompts", bs, list(range(bs))))
+    assert events[events.index("decode") :] == [*expected, ("runtime_kernels",)]
+    assert input_buffers.shifted_prefill_ids_buf[:7].tolist() == [1] * 6 + [-1]
 
 
 def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
@@ -619,6 +725,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
 
     def forward(**kwargs):
         seen.update(kwargs)
+        return LogitsProcessorOutput(next_token_logits=None)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(
@@ -630,6 +737,7 @@ def test_a_query_sharding_engine_tunes_on_the_shards_rows(monkeypatch):
             query_shard_size=4,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.arange(32),
             positions_buf=torch.arange(32) * 10,
@@ -728,6 +836,7 @@ def test_decode_only_attention_tunes_on_a_decode_step(
             prefill_graph_max_tokens=64,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -806,6 +915,7 @@ def test_pipeline_parallelism_does_not_run_unsupported_dummy_forward(
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(pp_size=2, disable_autotune=disabled),
         forward=unexpected_forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(32),
             positions_buf=torch.arange(32),
@@ -2375,10 +2485,12 @@ def test_startup_warmup_runs_on_the_serving_stream_only_on_npu(monkeypatch, is_n
 
     def forward(**kwargs):
         log.append(("forward", device_module.current.name))
+        return LogitsProcessorOutput(next_token_logits=None)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(chunked_prefill_size=16, prefill_only=True),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.arange(32),
             positions_buf=torch.arange(32),
@@ -2436,6 +2548,7 @@ def test_extend_warmup_scores_full_vocab_before_serving(
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(prefill_only=prefill_only, disable_autotune=True),
         forward=lambda **kwargs: LogitsProcessorOutput(next_token_logits=logits),
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(4, dtype=torch.int64),
             positions_buf=torch.arange(4),
@@ -2540,6 +2653,7 @@ def test_startup_compiles_every_row_class_of_the_experts(disable_prefill_graph):
     def forward(**kwargs):
         forwards.append(kwargs["input_ids"].numel())
         run(forwards[-1])
+        return LogitsProcessorOutput(next_token_logits=None)
 
     executor = _AutotuneExecutor(
         config=_AutotuneConfig(
@@ -2551,6 +2665,7 @@ def test_startup_compiles_every_row_class_of_the_experts(disable_prefill_graph):
             prefill_graph_max_tokens=64,
         ),
         forward=forward,
+        token_to_kv_pool=None,
         input_buffers=_InputBuffersDouble(
             input_ids_buf=torch.ones(chunk, dtype=torch.int64),
             positions_buf=torch.arange(chunk),

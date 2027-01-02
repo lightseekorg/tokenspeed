@@ -1,0 +1,113 @@
+name: NVIDIA Kernel Benchmark
+
+# Manual only. The sm100 regression limits still need calibration against
+# NVIDIA run-to-run noise, so no pull request or push starts this workflow and
+# nothing publishes a pull request comment. A run measures the selected commit
+# on both sides; K8s Dispatch compares a pull request or commit with its base
+# and also reaches the GB200 runners.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nvidia-kernel-benchmark-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    # Run in the official repository or a repository whose full name matches
+    # TOKENSPEED_CI_REPOSITORY.
+    if: |
+      github.repository == 'lightseekorg/tokenspeed' ||
+      github.repository == vars.TOKENSPEED_CI_REPOSITORY
+    runs-on: ubuntu-latest
+    env:
+      PIP_BREAK_SYSTEM_PACKAGES: 1
+    outputs:
+      install_tokenspeed_mla_from_source: ${{ steps.plan.outputs.install_tokenspeed_mla_from_source }}
+      kernel_benchmark_matrix: ${{ steps.plan.outputs.kernel_benchmark_matrix }}
+      kernel_benchmark_has_tasks: ${{ steps.plan.outputs.kernel_benchmark_has_tasks }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install plan dependency
+        # pypi.org occasionally returns "Content-Type: Unknown" for the simple
+        # index, which strict pip>=22 refuses to parse. Retry a few times.
+        run: |
+          for i in 1 2 3 4 5; do
+            python3 -m pip install pyyaml && exit 0
+            echo "pyyaml install attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Plan tasks
+        id: plan
+        env:
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,b300,${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
+          TOKENSPEED_B200_RUNNER_LABEL: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
+        run: >-
+          python3 test/ci_system/plan.py --runner-group nvidia-x86 --stages kernel-benchmark
+          --selector path-filter --model-multi-node exclude
+
+  kernel-benchmark:
+    name: kernel-benchmark / ${{ matrix.name }} (${{ matrix.runner }})
+    needs: plan
+    if: needs.plan.outputs.kernel_benchmark_has_tasks == 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.kernel_benchmark_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.optional }}
+    steps:
+      - name: Checkout CI actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      - name: Run task
+        uses: ./.github/actions/run-arc
+        with:
+          name: ${{ matrix.name }}
+          config: ${{ matrix.config }}
+          runner: ${{ matrix.runner }}
+          type: ${{ matrix.type }}
+          workflow-stage: ${{ matrix.workflow_stage }}
+          install-tokenspeed-mla-from-source: ${{ needs.plan.outputs.install_tokenspeed_mla_from_source }}
+          b200-runner-label: ${{ vars.TOKENSPEED_B200_RUNNER_LABEL || 'b200v2' }}
+          comparison-base-ref: ${{ github.sha }}
+          comparison-candidate-ref: ${{ github.sha }}
+
+  # A stage that has tasks must succeed; a stage without tasks may only be
+  # skipped.
+  finish:
+    if: |
+      always() &&
+      (github.repository == 'lightseekorg/tokenspeed' ||
+        github.repository == vars.TOKENSPEED_CI_REPOSITORY)
+    needs: [plan, kernel-benchmark]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Finish
+        env:
+          PLAN: ${{ needs.plan.result }}
+          KERNEL_BENCHMARK: ${{ needs.plan.outputs.kernel_benchmark_has_tasks }}:${{ needs.kernel-benchmark.result }}
+        run: |
+          if [[ "$PLAN" != success && "$PLAN" != skipped ]]; then
+            echo "plan did not finish successfully: result=$PLAN"
+            exit 1
+          fi
+          for stage in KERNEL_BENCHMARK; do
+            expected=${!stage%%:*}
+            result=${!stage#*:}
+            if [[ "$result" != success && ( "$expected" = true || "$result" != skipped ) ]]; then
+              echo "$stage did not finish successfully: has_tasks=$expected result=$result"
+              exit 1
+            fi
+          done
+          echo "NVIDIA Kernel Benchmark finished."

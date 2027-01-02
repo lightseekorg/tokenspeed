@@ -196,7 +196,11 @@ def test_dflash_fused_context_scatter_uses_each_layers_page_stride(graph):
         assert torch.all(backing[layer][:, -(layer + 1) * 256 :] == -3)
 
 
-def test_context_write_uses_draft_router_before_proposal_publication():
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_context_write_uses_draft_router_before_proposal_publication(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("The fused decode preparation needs a GPU")
+
     from dataclasses import dataclass
 
     from tokenspeed.runtime.execution.context import ForwardContext
@@ -228,7 +232,7 @@ def test_context_write_uses_draft_router_before_proposal_publication():
             attn_tp_size=1,
         )
         config = AttnConfig(
-            device="cpu",
+            device=device,
             dtype=torch.bfloat16,
             kv_cache_dtype=torch.bfloat16,
             kv_cache_quant_method="none",
@@ -244,10 +248,10 @@ def test_context_write_uses_draft_router_before_proposal_publication():
             lambda gid, grain: leaf,
             is_draft=draft,
             spec_num_tokens=4,
-            device="cpu",
+            device=device,
             consumed_group_ids=None,
         )
-        result.set_cache_pool(make_mha_pool_for_groups((group,), device="cpu"))
+        result.set_cache_pool(make_mha_pool_for_groups((group,), device=device))
         result.init_cuda_graph_state(1)
         return result
 
@@ -261,8 +265,8 @@ def test_context_write_uses_draft_router_before_proposal_publication():
     class States:
         valid_cache_lengths: torch.Tensor
 
-    class CPUContextWriter(DFlash):
-        """Replace the unavailable GPU projection/scatter with a CPU write.
+    class ContextWriter(DFlash):
+        """Replace the model layers with a direct write of the supplied rows.
 
         DFlash's prefix bookkeeping and both routers remain the real classes.
         """
@@ -273,22 +277,39 @@ def test_context_write_uses_draft_router_before_proposal_publication():
                 spec_num_tokens=4,
                 attn_backend=backend,
                 input_buffers=Inputs(
-                    torch.arange(256, 260), torch.tensor([1]), torch.tensor([0])
+                    torch.arange(256, 260, device=device),
+                    torch.tensor([1], device=device),
+                    torch.tensor([0], device=device),
                 ),
-                runtime_states=States(torch.tensor([256], dtype=torch.int32)),
+                runtime_states=States(
+                    torch.tensor([256], dtype=torch.int32, device=device)
+                ),
             )
-            self.draft_seq_lens_buf = torch.zeros(1, dtype=torch.int32)
-            self.context_starts_buf = torch.zeros(1, dtype=torch.int64)
-            self.context_locs_buf = torch.zeros(4, dtype=torch.int64)
-            self.cache = torch.zeros(2048, 4)
+            self.device = torch.device(device)
+            self.draft_query_width = self.spec_num_tokens
+            self.draft_seq_lens_buf = torch.zeros(1, dtype=torch.int32, device=device)
+            self.context_starts_buf = torch.zeros(1, dtype=torch.int64, device=device)
+            self.context_locs_buf = torch.zeros(4, dtype=torch.int64, device=device)
+            self.cache = torch.zeros(2048, 4, device=device)
+            self.target_model = torch.nn.Identity()
+            self._context_written = False
+            self.draft_block_end_lens_buf = torch.zeros_like(self.draft_seq_lens_buf)
+            self.block_ids_buf = torch.zeros((1, 4), dtype=torch.int32, device=device)
+            self.block_positions_buf = torch.zeros(
+                (1, 4), dtype=torch.int64, device=device
+            )
+
+        def _draft_native(self, current_tokens, *, prepared, fused_metadata, base_ctx):
+            # Stop at the first draft embedding lookup.
+            return current_tokens
 
         def _write_native_cache(self, hidden, positions, locations, *, decode_only):
             self.cache.index_copy_(0, locations.long(), hidden)
 
     target = router("full_attention", draft=False)
     draft = router("draft_swa", draft=True)
-    requests = torch.tensor([0], dtype=torch.int32)
-    lengths = torch.tensor([260], dtype=torch.int32)
+    requests = torch.tensor([0], dtype=torch.int32, device=device)
+    lengths = torch.tensor([260], dtype=torch.int32, device=device)
     for backend, group_id, pages in (
         (target, "full_attention", [[1, 2, 3, 4]]),
         (draft, "draft_swa", [[7, 8, 9, 10]]),
@@ -299,13 +320,15 @@ def test_context_write_uses_draft_router_before_proposal_publication():
             requests,
             lengths,
             forward_mode=ForwardMode.DECODE,
-            block_tables={group_id: torch.tensor(pages, dtype=torch.int32)},
+            block_tables={
+                group_id: torch.tensor(pages, dtype=torch.int32, device=device)
+            },
         )
     target_slots = target.decode_window_locations().clone()
     context_slots = draft.decode_window_locations().clone()
     assert target_slots.tolist() == [384, 385, 386, 387]
     assert context_slots.tolist() == [1152, 1153, 1154, 1155]
-    drafter = CPUContextWriter(draft)
+    drafter = ContextWriter(draft)
     ctx = ForwardContext(
         attn_backend=target,
         token_to_kv_pool=None,
@@ -315,12 +338,16 @@ def test_context_write_uses_draft_router_before_proposal_publication():
         forward_mode=ForwardMode.DECODE,
         output_layout=ForwardOutputLayout(0, 0, 1, 4),
     )
-    target_hidden = torch.arange(16, dtype=torch.float32).view(4, 4) + 1
-    drafter._update_native_cache_from_target(
-        ctx,
-        LogitsProcessorOutput(next_token_logits=None, hidden_states=target_hidden),
-        torch.tensor([2], dtype=torch.int32),
-    )
+    target_hidden = torch.arange(16, dtype=torch.float32, device=device).view(4, 4) + 1
+    logits = LogitsProcessorOutput(next_token_logits=None, hidden_states=target_hidden)
+    accepted = torch.tensor([2], dtype=torch.int32, device=device)
+    if device == "cuda":
+        output = torch.tensor([51, 79, 83, 0], dtype=torch.int32, device=device)
+        assert drafter.run(ctx, logits, output, accepted).tolist() == [79]
+        assert drafter.block_positions_buf.tolist() == [[258, 259, 260, 261]]
+        assert drafter.draft_block_end_lens_buf.tolist() == [262]
+    else:
+        drafter._update_native_cache_from_target(ctx, logits, accepted)
     torch.testing.assert_close(drafter.cache[context_slots.long()], target_hidden)
     assert torch.count_nonzero(drafter.cache[target_slots.long()]) == 0
     assert drafter.draft_seq_lens_buf.tolist() == [258]

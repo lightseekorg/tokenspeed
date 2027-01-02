@@ -64,10 +64,6 @@ from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
 )
-from tokenspeed.runtime.moe.expert_location_updater import (
-    ExpertLocationUpdater,
-    build_expert_location_updater,
-)
 from tokenspeed.runtime.multimodal.embedder import warmup_multimodal_encoders
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict_update
@@ -80,6 +76,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.moe.expert_location_updater import ExpertLocationUpdater
     from tokenspeed.runtime.multimodal.inputs import MultimodalForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -234,21 +231,11 @@ class ModelRunner:
             self.expert_placement = build_expert_placement(
                 server_args, model_config, draft=self.is_draft_worker
             )
+        # The factory wires EPLB after loading both models, before KV profiling.
         self.expert_location_updater: ExpertLocationUpdater | None = None
         set_global_expert_location_metadata(self.expert_placement)
         try:
             self.load_model()
-            if (
-                server_args.enable_eplb
-                and self.expert_placement is not None
-                and not (
-                    self.is_draft_worker and server_args.eplb_balance_draft is False
-                )
-            ):
-                with self.memory_saver_adapter.named_region("runtime_states"):
-                    self.expert_location_updater = build_expert_location_updater(
-                        self.model, model_config, server_args
-                    )
         finally:
             if self.is_draft_worker:
                 set_global_expert_location_metadata(target_placement)
@@ -712,6 +699,7 @@ class ModelRunner:
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
+        row_shard_names: set[str] = set()
         try:
             device_module = torch.get_device_module(self.device)
             remappable_peer = (
@@ -792,13 +780,18 @@ class ModelRunner:
                     # Pin Hub loads to their snapshot. Remote shards keep their URI.
                     model_path = folder
                 weights = loader.get_checkpoint_weights(
-                    model_path, None, self.model, self.model_config.mapping
+                    model_path,
+                    None,
+                    self.model,
+                    self.model_config.mapping,
+                    on_row_write=row_shard_names.add,
                 )
 
             def _counted():
                 nonlocal consumed
                 assert weights is not None
                 for name, tensor in weights:
+                    row_shard_names.discard(name)
                     consumed += 1
                     yield name, tensor
 
@@ -851,10 +844,11 @@ class ModelRunner:
             device_module.synchronize(self.gpu_id)
         except Exception as e:  # noqa: BLE001 - surface to the control plane
             logger.exception("update_weights_from_disk failed")
-            if consumed == 0:
+            reached = consumed + len(row_shard_names)
+            if reached == 0:
                 return False, str(e)
             return False, (
-                f"{e} (after {consumed} checkpoint tensors had reached the "
+                f"{e} (after {reached} checkpoint tensors had reached the "
                 "model, so its weights may now mix the old and new "
                 "checkpoints: reload a complete checkpoint or restart the "
                 "engine)"

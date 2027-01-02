@@ -318,6 +318,8 @@ def reserve_and_rebind(
     graph_reserve_bytes = probe_cudagraph_memory(
         executor, server_args, gpu_id, startup_resident_bytes=startup_resident_bytes
     )
+    # A zero bucket ceiling or an unsupported backend also disables capture.
+    prefill_graphs = not executor.prefill_graph.disable
     device = torch.get_device_module(server_args.device)
     device.synchronize(gpu_id)
     executor.release_graphs()
@@ -325,6 +327,7 @@ def reserve_and_rebind(
     device.empty_cache()
     attention = build_components(
         graph_reserve_bytes=graph_reserve_bytes,
+        prefill_graphs=prefill_graphs,
         probe_batch_rows=None,
         profiled_cache_bytes=profiled_cache_bytes,
         reuse_target_backend=executor.attn_backend,

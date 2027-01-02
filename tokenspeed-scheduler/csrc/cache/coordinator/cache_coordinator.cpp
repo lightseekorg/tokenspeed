@@ -74,6 +74,7 @@ CacheCoordinator::CacheCoordinator(std::vector<CacheGroup> groups, std::int32_t 
              disk_pool,
              snapshot_pool,
              write_back_evictions,
+             checkpoint_retention_requests > 0,
              checkpoint_retention_leaf_distance,
              use_pinned_entry_bound},
       stream_device_cache_to_host_{stream_device_cache_to_host && host_pool != nullptr},
@@ -749,9 +750,9 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
                 if (const std::optional<CacheKey> key = store_.Groups()[i].Index().KeyOf(pool, block)) {
                     if (BoundaryTree::Node* node = store_.Boundaries().Find(key->content_hash)) {
                         if (first_state_group) {
-                            out.resumed_checkpoint_last_use = node->latest_state_access_epoch;
+                            out.resumed_checkpoint_last_use = node->LatestStateAccessEpoch();
                         }
-                        node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+                        store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
                     }
                 }
             }
@@ -814,7 +815,7 @@ CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& p
             }
             out.state_at_prompt_end[i] = std::move(match.blocks.front());
             if (BoundaryTree::Node* node = store_.Boundaries().Find(probe.state_at_prompt_end->hash)) {
-                node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+                store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
             }
         }
     }
@@ -1247,7 +1248,7 @@ void CacheCoordinator::cacheBlocksForGroup(std::size_t group_index, std::span<Ca
             if (blocks[j]) {
                 BoundaryTree::Node* node = store_.Boundaries().Find(keys[j].content_hash);
                 _assert(node != nullptr, "a published State checkpoint has a boundary");
-                node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+                store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
             }
         }
     }
@@ -1482,7 +1483,7 @@ std::int32_t CacheCoordinator::DemoteEntries(std::span<const CacheKey> keys) {
 
 std::uint64_t CacheCoordinator::LatestStateAccessEpoch(const ContentHash& hash) const {
     const BoundaryTree::Node* node = store_.Boundaries().Find(hash);
-    return node == nullptr ? 0 : node->latest_state_access_epoch;
+    return node == nullptr ? 0 : node->LatestStateAccessEpoch();
 }
 
 void CacheCoordinator::recordCheckpoints(const CompletedPages& completed, std::uint64_t access_epoch) {
@@ -1714,7 +1715,7 @@ void CacheCoordinator::RefreshRetainedCheckpoint(std::span<CacheBlockRef> blocks
         if (GroupIsState(key->group_id)) {
             BoundaryTree::Node* node = store_.Boundaries().Find(key->content_hash);
             _assert(node != nullptr, "a cached checkpoint has a boundary-tree node");
-            node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+            store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
         }
     }
 }
@@ -1937,7 +1938,7 @@ void CacheCoordinator::CacheDeviceBlock(CacheBlockRef& block_ref, const CacheKey
     if (GroupIsState(key.group_id)) {
         BoundaryTree::Node* node = store_.Boundaries().Find(key.content_hash);
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
-        node->latest_state_access_epoch = std::max(node->latest_state_access_epoch, access_epoch);
+        store_.Boundaries().RaiseLatestStateAccessEpoch(*node, access_epoch);
     }
     if (!store_.MutationSink()) {
         return;

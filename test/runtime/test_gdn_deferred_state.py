@@ -964,7 +964,7 @@ def test_runtime_release_retires_replay_on_the_execution_stream():
             # The scheduler's full-attention fixture does not supply model KV.
             assert set(copies) == {"full"}
 
-        def zero_cache_pages(self, pages):
+        def zero_cache_pages(self, pages, *, stream):
             assert set(pages) == {"full"}
 
         def execute_forward_op(self, *_args, **_kwargs):

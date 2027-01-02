@@ -615,7 +615,12 @@ def _check_row_junction_survives_release() -> None:
             ),
         )
         owned_expected = _owned_rows_run(owned, owned_inputs)
-    tables = (junction.flag_peers, junction.column_peers, junction.ready_peers)
+    tables = (
+        junction.flag_peers,
+        junction.column_peers,
+        junction.ready_peers,
+        junction.gathered_peers,
+    )
     pointers = [table.data_ptr() for table in tables]
     contents = [table.cpu() for table in tables]
     for cycle in range(3):

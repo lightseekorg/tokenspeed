@@ -45,7 +45,8 @@ struct StartPrefetchEvent : InvalidTransitionHandler<StartPrefetchEvent> {
 private:
     template <typename State>
     Prefetching start(State&& state) {
-        state.admission.storage_prepared = true;
+        // A peer prefetch may be extending an existing local Ready hold.
+        if (!state.admission.storage.Prepared()) state.admission.storage.Finish();
         return Prefetching{std::forward<State>(state), std::move(lease_), deadline_us_,
                            std::move(hashes_),         max_tokens_,       std::move(tail_)};
     }
@@ -66,8 +67,8 @@ struct FinishPrefetchEvent : InvalidTransitionHandler<FinishPrefetchEvent> {
 
     Prefetching::Continuation operator()(Prefetching&& state) {
         if (ready_deadline_us_) {
-            state.Admission().storage_hold =
-                StorageReadyHold{.lease = std::move(state.lease), .deadline_us = *ready_deadline_us_};
+            state.Admission().storage.Hold(
+                StorageReadyHold{.lease = std::move(state.lease), .deadline_us = *ready_deadline_us_});
         }
         return std::move(state.continuation);
     }

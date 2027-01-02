@@ -413,6 +413,7 @@ def petit():
                         3,
                         "model.layers.3.ffn",
                         torch.cuda.Stream(),
+                        load_stream=None,
                     )
             finally:
                 torch.set_default_dtype(default_dtype)

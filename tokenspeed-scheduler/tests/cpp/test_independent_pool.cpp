@@ -18,7 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "parameterized_test.h"
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <array>
@@ -102,14 +103,14 @@ SchedulerConfig MixedConfig(std::int32_t l1_mapped_host_blocks, Role role = Role
 void ExpectHistoryPages(const ForwardBatch& batch, std::int32_t usable_pages) {
     const auto tables = batch.BlockTables();
     const auto& pages = tables.at("full_attention").front();
-    ASSERT_FALSE(pages.empty());
+    REQUIRE_FALSE(pages.empty());
     for (std::int32_t page : pages) {
-        EXPECT_GE(page, 1);
-        EXPECT_LE(page, usable_pages);
+        CHECK(page >= 1);
+        CHECK(page <= usable_pages);
     }
 }
 
-TEST(IndependentPoolTest, EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSharedParents) {
+TEST_CASE("IndependentPoolTest.EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSharedParents") {
     Scheduler scheduler{MixedConfig(/*l1_mapped_host_blocks=*/10)};
     auto& cache = SchedulerTestAccess::Coordinator(scheduler);
     auto& device = SchedulerTestAccess::Pool(scheduler);
@@ -120,12 +121,12 @@ TEST(IndependentPoolTest, EvictionWatermarkReclaimsMappedBlocksIndependentlyOfSh
     }
     cache.ConfigureEvictionWatermark(std::vector<std::int64_t>(cache.NumGroups(), 1), 0.8, 1.0);
     cache.ReclaimDeviceCapacity();
-    EXPECT_EQ(device.NumFreeSlots(kHostGroup), 2);
-    EXPECT_EQ(device.NumEmptyLcmBlocks(), 32);
-    EXPECT_EQ(cache.DeviceEvictions().watermark.blocks, 2u);
+    CHECK(device.NumFreeSlots(kHostGroup) == 2);
+    CHECK(device.NumEmptyLcmBlocks() == 32);
+    CHECK(cache.DeviceEvictions().watermark.blocks == 2u);
 }
 
-TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
+TEST_CASE("IndependentPoolTest.SharedWatermarkBackoffDoesNotDelayMappedReclamation") {
     BlockPool pool{2, {1, 2, 1}};
     const std::array specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .block_granularity = 2, .l1_mapped_host_blocks = 4},
@@ -134,7 +135,7 @@ TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
     auto cache = MakeCoordinator(specs, 2, pool, false, nullptr, nullptr, nullptr, false, false, 0);
     // Two unpinned slots would fund group 2's parent if both were in the same parent.
     auto shared = pool.AcquireBlocks(1, 4);
-    ASSERT_EQ(shared.size(), 4u);
+    REQUIRE(shared.size() == 4u);
     for (int i = 0; i < 4; ++i) {
         cache.CacheDeviceBlock(shared[i], {.group_id = 1, .content_hash = ContentHash{std::to_string(i)}}, 0,
                                CacheBoundaryKind::kChunk, i + 1);
@@ -145,7 +146,7 @@ TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
     // independent pool must recover its one missing block on every call.
     int publication = 0;
     for (int round = 1; round <= 7; ++round) {
-        SCOPED_TRACE(round);
+        INFO(round);
         if (round == 4) shared.clear();
         while (pool.NumFreeSlots(kHostGroup) > 0) {
             auto block = pool.AcquireBlock(kHostGroup);
@@ -154,62 +155,65 @@ TEST(IndependentPoolTest, SharedWatermarkBackoffDoesNotDelayMappedReclamation) {
             cache.CacheDeviceBlock(block, key, 0, CacheBoundaryKind::kChunk, round);
         }
         cache.ReclaimDeviceCapacity();
-        EXPECT_EQ(pool.NumFreeSlots(kHostGroup), 1);
-        EXPECT_EQ(pool.NumEmptyLcmBlocks(), round == 7 ? 1 : 0);
+        CHECK(pool.NumFreeSlots(kHostGroup) == 1);
+        CHECK(pool.NumEmptyLcmBlocks() == (round == 7 ? 1 : 0));
     }
 }
 
-TEST(IndependentPoolTest, LocationIndexUsesOnlyItsL1MappedHostParent) {
+TEST_CASE("IndependentPoolTest.LocationIndexUsesOnlyItsL1MappedHostParent") {
     constexpr std::int32_t kSharedParents = 1 << 16;
     constexpr std::int32_t kL1MappedHostBlocks = 1 << 16;
     BlockPool pool{kSharedParents, {1}};
     pool.RegisterL1MappedHostGroup(kHostGroup, kL1MappedHostBlocks);
     const BlockPool::LocationParentRange parents = pool.LocationParents(kHostGroup);
-    EXPECT_EQ(parents.first, kSharedParents + 1);
-    EXPECT_EQ(parents.count, 1);
+    CHECK(parents.first == kSharedParents + 1);
+    CHECK(parents.count == 1);
     SegmentedLocationIndex<int> index{pool.LocationSlotCount(kHostGroup), parents.count, 0, parents.first};
     const CacheBlockLocation first{kSharedParents + 1, 0};
     const CacheBlockLocation last{kSharedParents + 1, kL1MappedHostBlocks - 1};
     index.Set(first, 11);
     index.Set(last, 17);
-    EXPECT_EQ(index.DirectoryCount(), 1u);
-    EXPECT_EQ(index.Find(first), 11);
-    EXPECT_EQ(index.Find(last), 17);
-    EXPECT_EQ(index.Find({1, 0}), 0);
-    EXPECT_EQ(index.Find({kSharedParents, 0}), 0);
-    EXPECT_EQ(index.Find({kSharedParents + 2, 0}), 0);
-    EXPECT_THROW(index.Set({1, 0}, 23), std::runtime_error);
-    EXPECT_THROW(index.Set({kSharedParents, 0}, 23), std::runtime_error);
+    CHECK(index.DirectoryCount() == 1u);
+    CHECK(index.Find(first) == 11);
+    CHECK(index.Find(last) == 17);
+    CHECK(index.Find({1, 0}) == 0);
+    CHECK(index.Find({kSharedParents, 0}) == 0);
+    CHECK(index.Find({kSharedParents + 2, 0}) == 0);
+    CHECK_THROWS_AS(index.Set({1, 0}, 23), std::runtime_error);
+    CHECK_THROWS_AS(index.Set({kSharedParents, 0}, 23), std::runtime_error);
 }
 
-TEST(IndependentPoolTest, HostCapacityDoesNotChangeGpuParentsOrPageIds) {
+TEST_CASE("IndependentPoolTest.HostCapacityDoesNotChangeGpuParentsOrPageIds") {
     for (std::int64_t gib : {48, 128}) {
         const auto usable = static_cast<std::int32_t>((gib << 30) / kLiteHistoryBytesPerPage - 1);
         const auto config = MixedConfig(usable);
         const CapacityModel capacity{config};
         std::vector<std::int64_t> demand(config.cache_groups.size(), 0);
         demand[kHostGroup] = usable;
-        EXPECT_EQ(capacity.LcmBlocksNeededFor(demand), 0);
+        CHECK(capacity.LcmBlocksNeededFor(demand) == 0);
         demand[kIndexGroup] = 8;
-        EXPECT_EQ(capacity.LcmBlocksNeededFor(demand), 2);
+        CHECK(capacity.LcmBlocksNeededFor(demand) == 2);
 
         Scheduler scheduler{config};
         BlockPool& pool = SchedulerTestAccess::Pool(scheduler);
         const auto pages = pool.AcquireBlocks(kHostGroup, 4);
-        ASSERT_EQ(pages.size(), 4u);
+        REQUIRE(pages.size() == 4u);
         for (std::size_t i = 0; i < pages.size(); ++i) {
-            EXPECT_EQ(pool.ResolveCacheBlockId(kHostGroup, pages[i]->Location()), i + 1);
+            CHECK(pool.ResolveCacheBlockId(kHostGroup, pages[i]->Location()) == static_cast<std::int32_t>(i + 1));
         }
-        EXPECT_EQ(scheduler.TotalLcmBlocks(), 32);
-        EXPECT_EQ(scheduler.EmptyLcmBlocks(), 32);
-        EXPECT_EQ(scheduler.CacheGroupAvailablePages("dsa_index_k"), 128);
-        EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), usable - 4);
+        CHECK(scheduler.TotalLcmBlocks() == 32);
+        CHECK(scheduler.EmptyLcmBlocks() == 32);
+        CHECK(scheduler.CacheGroupAvailablePages("dsa_index_k") == 128);
+        CHECK(scheduler.CacheGroupAvailablePages("full_attention") == usable - 4);
     }
 }
 
-class IndependentDecodeAdmissionTest : public ::testing::TestWithParam<bool> {};
+class IndependentDecodeAdmissionTest : public scheduler_test::Fixture, public scheduler_test::Parameter<bool> {};
 
-TEST_P(IndependentDecodeAdmissionTest, EitherPoolCanBlockPdLanding) {
+const auto kIndependentDecodeAdmissionTestCases =
+    scheduler_test::NumberedCases<IndependentDecodeAdmissionTest::ParamType>(std::array{false, true});
+
+PARAMETERIZED_TEST_CASE(IndependentDecodeAdmissionTest, EitherPoolCanBlockPdLanding, "Pressure") {
     auto config = MixedConfig(12, Role::kD);
     config.disable_prefix_cache = true;
     Scheduler scheduler{config};
@@ -217,29 +221,27 @@ TEST_P(IndependentDecodeAdmissionTest, EitherPoolCanBlockPdLanding) {
     const bool exhaust_host = GetParam();
     const auto group = exhaust_host ? kHostGroup : kIndexGroup;
     auto held = pool.AcquireBlocks(group, pool.NumAvailableSlots(group));
-    ASSERT_FALSE(held.empty());
-    EXPECT_EQ(scheduler.EmptyLcmBlocks(), exhaust_host ? 32 : 0);
-    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), exhaust_host ? 0 : 12);
+    REQUIRE_FALSE(held.empty());
+    CHECK(scheduler.EmptyLcmBlocks() == (exhaust_host ? 32 : 0));
+    CHECK(scheduler.CacheGroupAvailablePages("full_attention") == (exhaust_host ? 0 : 12));
 
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests({RequestSpec{.request_id = "pd", .tokens = {1, 2, 3, 4}, .max_new_tokens = 2}});
     scheduler.Advance(ExecutionEvent{}.With(pd::BootstrappedEvent{"pd"}));
-    EXPECT_FALSE(scheduler.NextExecutionPlan(options).remote_prefill.has_value());
-    EXPECT_EQ(scheduler.WaitingSize(), 1u);
+    CHECK_FALSE(scheduler.NextExecutionPlan(options).remote_prefill.has_value());
+    CHECK(scheduler.WaitingSize() == 1u);
 
     held.clear();
     const auto landing = scheduler.NextExecutionPlan(options);
-    ASSERT_TRUE(landing.remote_prefill.has_value());
-    EXPECT_EQ(landing.remote_prefill->request_ids, std::vector<std::string>{"pd"});
+    REQUIRE(landing.remote_prefill.has_value());
+    CHECK(landing.remote_prefill->request_ids == std::vector<std::string>{"pd"});
     ExpectHistoryPages(*landing.remote_prefill, 12);
-    EXPECT_EQ(landing.remote_prefill->BlockTables().size(), 10u);
+    CHECK(landing.remote_prefill->BlockTables().size() == 10u);
     scheduler.Advance(ExecutionEvent{}.With(pd::RemotePrefillDoneEvent{"pd", 42}));
     scheduler.Advance(ExecutionEvent{}.With(forward::Finish{.request_id = "pd"}));
-    EXPECT_EQ(scheduler.CacheGroupAvailablePages("full_attention"), 12);
-    EXPECT_EQ(scheduler.EmptyLcmBlocks(), 32);
+    CHECK(scheduler.CacheGroupAvailablePages("full_attention") == 12);
+    CHECK(scheduler.EmptyLcmBlocks() == 32);
 }
-
-INSTANTIATE_TEST_SUITE_P(Pressure, IndependentDecodeAdmissionTest, ::testing::Bool());
 
 class IndependentPoolLifecycleTest : public SchedulerTestSuite {
 protected:
@@ -256,11 +258,12 @@ protected:
     }
 };
 
-TEST_F(IndependentPoolLifecycleTest, ReusesPrefixAndEvictsIndependentPagesUnderPressure) {
+TEST_CASE_METHOD(scheduler_test::Prepared<IndependentPoolLifecycleTest>,
+                 "IndependentPoolLifecycleTest.ReusesPrefixAndEvictsIndependentPagesUnderPressure") {
     SubmitPrompt("first", 4, 1);
     const auto first_plan = PlanOnce();
     const auto* first = FindForwardBatch(first_plan);
-    ASSERT_EQ(first->request_ids, std::vector<std::string>{"first"});
+    REQUIRE(first->request_ids == std::vector<std::string>{"first"});
     ExpectHistoryPages(*first, 9);
     const auto first_pages = first->BlockTables().at("full_attention").front();
     SendForwardDone("first", {42});
@@ -269,33 +272,33 @@ TEST_F(IndependentPoolLifecycleTest, ReusesPrefixAndEvictsIndependentPagesUnderP
     SubmitPrompt("hit", 5, 1);
     const auto hit_plan = PlanOnce();
     const auto* hit = FindForwardBatch(hit_plan);
-    ASSERT_EQ(hit->request_ids, std::vector<std::string>{"hit"});
-    ASSERT_GT(hit->extend_prefix_lens.front(), 0);
-    EXPECT_EQ(hit->BlockTables().at("full_attention").front().front(), first_pages.front());
+    REQUIRE(hit->request_ids == std::vector<std::string>{"hit"});
+    REQUIRE(hit->extend_prefix_lens.front() > 0);
+    CHECK(hit->BlockTables().at("full_attention").front().front() == first_pages.front());
     SendForwardDone("hit", {43});
     SendFinish("hit");
 
     auto& index = SchedulerTestAccess::Coordinator(*scheduler_).GroupPrefixIndex(kHostGroup);
     const auto& pool = SchedulerTestAccess::Pool(*scheduler_);
     const auto old_entries = index.NumEntries(pool);
-    ASSERT_GT(old_entries, 0u);
+    REQUIRE(old_entries > 0);
     const auto free = scheduler_->CacheGroupAvailablePages("full_attention");
-    ASSERT_LT(free, 5);
-    ASSERT_GT(scheduler_->EmptyLcmBlocks(), 10);
+    REQUIRE(free < 5);
+    REQUIRE(scheduler_->EmptyLcmBlocks() > 10);
 
     SubmitPrompt("cold", 5, 101);
     const auto cold_plan = PlanOnce();
     const auto* cold = FindForwardBatch(cold_plan);
-    ASSERT_EQ(cold->request_ids, std::vector<std::string>{"cold"});
-    EXPECT_EQ(cold->extend_prefix_lens, std::vector<std::int32_t>{0});
+    REQUIRE(cold->request_ids == std::vector<std::string>{"cold"});
+    CHECK(cold->extend_prefix_lens == std::vector<std::int32_t>{0});
     ExpectHistoryPages(*cold, 9);
-    EXPECT_LT(index.NumEntries(pool), old_entries);
+    CHECK(index.NumEntries(pool) < old_entries);
     SendForwardDone("cold", {44});
     SendFinish("cold");
-    EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
-    EXPECT_TRUE(scheduler_->ClearCache());
-    EXPECT_EQ(scheduler_->CacheGroupAvailablePages("full_attention"), 9);
-    EXPECT_EQ(scheduler_->EmptyLcmBlocks(), 32);
+    CHECK(scheduler_->ActiveLcmBlocks() == 0);
+    CHECK(scheduler_->ClearCache());
+    CHECK(scheduler_->CacheGroupAvailablePages("full_attention") == 9);
+    CHECK(scheduler_->EmptyLcmBlocks() == 32);
 }
 
 class IndependentPoolRetractionTest : public IndependentPoolLifecycleTest {
@@ -308,60 +311,60 @@ protected:
     }
 };
 
-TEST_F(IndependentPoolRetractionTest, SnapshotsAndRestoresPagesAlongsideGpuState) {
+TEST_CASE_METHOD(scheduler_test::Prepared<IndependentPoolRetractionTest>,
+                 "IndependentPoolRetractionTest.SnapshotsAndRestoresPagesAlongsideGpuState") {
     SubmitPrompt("r", 3, 1);
     bool stored = false;
     bool restored = false;
     bool decoded = false;
     for (int i = 0; i < 12 && !decoded; ++i) {
         const auto plan = PlanOnce();
-        ASSERT_TRUE(plan.aborts.empty());
+        REQUIRE(plan.aborts.empty());
         if (const auto* store = FindSnapshotStore(plan)) {
-            ASSERT_FALSE(store->group_ids.empty());
-            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kHostGroup) != store->group_ids.front().end());
-            EXPECT_TRUE(std::ranges::find(store->group_ids.front(), kFirstStateGroup) !=
-                        store->group_ids.front().end());
-            EXPECT_EQ(scheduler_->ActiveLcmBlocks(), 0);
+            REQUIRE_FALSE(store->group_ids.empty());
+            CHECK(std::ranges::find(store->group_ids.front(), kHostGroup) != store->group_ids.front().end());
+            CHECK(std::ranges::find(store->group_ids.front(), kFirstStateGroup) != store->group_ids.front().end());
+            CHECK(scheduler_->ActiveLcmBlocks() == 0);
             stored = true;
         }
         if (const auto* restore = FindRestore(plan)) {
-            ASSERT_TRUE(stored);
-            ASSERT_FALSE(restore->group_ids.empty());
+            REQUIRE(stored);
+            REQUIRE_FALSE(restore->group_ids.empty());
             bool history_restored = false;
             for (std::size_t j = 0; j < restore->group_ids.front().size(); ++j) {
                 if (restore->group_ids.front()[j] == kHostGroup) {
-                    EXPECT_GE(restore->dst_pages.front()[j], 1);
-                    EXPECT_LE(restore->dst_pages.front()[j], 9);
+                    CHECK(restore->dst_pages.front()[j] >= 1);
+                    CHECK(restore->dst_pages.front()[j] <= 9);
                     history_restored = true;
                 }
             }
-            EXPECT_TRUE(history_restored);
+            CHECK(history_restored);
             restored = true;
         }
         AckImageStores(plan);
         AckRestores(plan);
         if (const auto* batch = FindForwardBatch(plan); !batch->request_ids.empty()) {
-            EXPECT_EQ(batch->request_ids, std::vector<std::string>{"r"});
+            CHECK(batch->request_ids == std::vector<std::string>{"r"});
             ExpectHistoryPages(*batch, 9);
             SendForwardDone("r", {42 + i});
             decoded = restored && batch->NumExtends() == 0;
         }
     }
-    ASSERT_TRUE(decoded);
+    REQUIRE(decoded);
     SendFinish("r");
-    EXPECT_TRUE(scheduler_->ClearCache());
-    EXPECT_EQ(scheduler_->CacheGroupAvailablePages("full_attention"), 9);
+    CHECK(scheduler_->ClearCache());
+    CHECK(scheduler_->CacheGroupAvailablePages("full_attention") == 9);
 }
 
-TEST(IndependentPoolTest, RejectsMissingLivePageAndShardedOrNonFullGroups) {
+TEST_CASE("IndependentPoolTest.RejectsMissingLivePageAndShardedOrNonFullGroups") {
     auto config = MixedConfig(0);
-    EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{config}, std::invalid_argument);
     config = MixedConfig(9);
     config.cache_groups.front().shard_count = 2;
-    EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{config}, std::invalid_argument);
     config.cache_groups.front().shard_count = 1;
     config.cache_groups.front().attn_kind = AttnKind::kSlidingWindow;
-    EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{config}, std::invalid_argument);
 }
 
 using IndependentVictimMember = std::tuple<std::uint32_t, std::int32_t, std::int32_t, bool, bool>;
@@ -469,7 +472,7 @@ std::vector<std::pair<std::uint32_t, CacheBlockLocation>> BruteForceAllGroupsEvi
     return flat;
 }
 
-TEST(IndependentPoolTest, ShadowShortfallSeparatesSharedAndL1MappedHostPools) {
+TEST_CASE("IndependentPoolTest.ShadowShortfallSeparatesSharedAndL1MappedHostPools") {
     Scheduler scheduler{MixedConfig(/*l1_mapped_host_blocks=*/12)};
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
     const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
@@ -477,25 +480,25 @@ TEST(IndependentPoolTest, ShadowShortfallSeparatesSharedAndL1MappedHostPools) {
 
     auto host_held = pool.AcquireBlocks(kHostGroup, 10);
     auto gpu_held = pool.AcquireBlocks(kIndexGroup, 128);  // all 32 shared LCM parents
-    ASSERT_EQ(host_held.size(), 10u);
-    ASSERT_EQ(gpu_held.size(), 128u);
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 2);
+    REQUIRE(host_held.size() == 10u);
+    REQUIRE(gpu_held.size() == 128u);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
+    REQUIRE(pool.NumAvailableSlots(kHostGroup) == 2);
 
     auto demands = MakeZeroDemands(store);
     demands[kHostGroup].any_bucket_blocks = 5;   // needs 3 more Host blocks
     demands[kIndexGroup].any_bucket_blocks = 8;  // needs 2 shared LCM parents
 
     ShadowOccupancy shadow{pool, store.Groups()};
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 3);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 2);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 5);
+    CHECK(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]) == 3);
+    CHECK(shadow.SharedParentShortfall(demands) == 2);
+    CHECK(shadow.ParentShortfall(demands) == 5);
 
     // Removing a Host block reduces only the L1 mapped host shortfall.
     shadow.Remove(kHostGroup, host_held[0]->Location());
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 2);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 2);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 4);
+    CHECK(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]) == 2);
+    CHECK(shadow.SharedParentShortfall(demands) == 2);
+    CHECK(shadow.ParentShortfall(demands) == 4);
 
     // Removing 4 GPU pages in one parent empties it and reduces only the shared shortfall.
     const std::int32_t first_parent = gpu_held[0]->Location().lcm_block_id;
@@ -506,22 +509,22 @@ TEST(IndependentPoolTest, ShadowShortfallSeparatesSharedAndL1MappedHostPools) {
             shadow.Remove(kIndexGroup, block->Location());
         }
     }
-    ASSERT_EQ(emptied.size(), 4u);
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 2);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 1);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 3);
+    REQUIRE(emptied.size() == 4u);
+    CHECK(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]) == 2);
+    CHECK(shadow.SharedParentShortfall(demands) == 1);
+    CHECK(shadow.ParentShortfall(demands) == 3);
 
     // Restoring both restores the exact initial shortfalls.
     shadow.Restore(kHostGroup, host_held[0]->Location());
     for (const CacheBlockLocation loc : emptied) {
         shadow.Restore(kIndexGroup, loc);
     }
-    EXPECT_EQ(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]), 3);
-    EXPECT_EQ(shadow.SharedParentShortfall(demands), 2);
-    EXPECT_EQ(shadow.ParentShortfall(demands), 5);
+    CHECK(shadow.L1MappedHostGroupShortfall(kHostGroup, demands[kHostGroup]) == 3);
+    CHECK(shadow.SharedParentShortfall(demands) == 2);
+    CHECK(shadow.ParentShortfall(demands) == 5);
 }
 
-TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesParentFit) {
+TEST_CASE("IndependentPoolTest.SharedShortfallSkipsLargeIdleIndependentPoolAndUsesParentFit") {
     constexpr std::int32_t kTotalHostPages = 16384;
     constexpr std::int32_t kCachedHostPages = 12000;  // exceeds PreScanUntil's kMaxRetainedEntries = 8192
     Scheduler scheduler{MixedConfig(kTotalHostPages)};
@@ -532,7 +535,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
     // Populate 12,000 old Host pages in independent Group 0, leaving 4,384 free pages.
     {
         auto host_blocks = pool.AcquireBlocks(kHostGroup, kCachedHostPages);
-        ASSERT_EQ(host_blocks.size(), static_cast<std::size_t>(kCachedHostPages));
+        REQUIRE(host_blocks.size() == static_cast<std::size_t>(kCachedHostPages));
         for (std::int32_t i = 0; i < kCachedHostPages; ++i) {
             coordinator.GroupPrefixIndex(kHostGroup)
                 .Register(pool, host_blocks[static_cast<std::size_t>(i)],
@@ -545,7 +548,7 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
     // Fill all 32 shared GPU LCM parents with newer cached dsa_index_k blocks.
     {
         auto gpu_blocks = pool.AcquireBlocks(kIndexGroup, 128);
-        ASSERT_EQ(gpu_blocks.size(), 128u);
+        REQUIRE(gpu_blocks.size() == 128u);
         for (std::int32_t i = 0; i < 128; ++i) {
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
@@ -554,8 +557,8 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
                           CacheBoundaryKind::kChunk, nullptr, nullptr);
         }
     }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), kTotalHostPages - kCachedHostPages);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
+    REQUIRE(pool.NumAvailableSlots(kHostGroup) == kTotalHostPages - kCachedHostPages);
 
     // Demand fits easily on Host (independent_shortfall == 0) but needs 2 shared GPU parents.
     auto block_demands = MakeZeroDemands(store);
@@ -567,13 +570,19 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
     const ParentFitOutcome outcome =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
                               /*expand_state_siblings=*/false);
-    ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
-    EXPECT_LE(outcome.eviction.block_candidates, 16u) << "idle Host independent pool must not be scanned";
-    EXPECT_EQ(outcome.eviction.group_scans, 1u);
-    ASSERT_EQ(outcome.eviction.entries.size(), 8u);
+    REQUIRE(outcome.status == ParentFitStatus::kFit);
+    {
+        INFO("idle Host independent pool must not be scanned");
+        CHECK(outcome.eviction.block_candidates <= 16u);
+    }
+    CHECK(outcome.eviction.group_scans == 1u);
+    REQUIRE(outcome.eviction.entries.size() == 8u);
     for (const ParentFitEviction::Entry& entry : outcome.eviction.entries) {
-        EXPECT_NE(entry.trigger.group_id, kHostGroup) << "no Host independent page may be evicted";
-        EXPECT_EQ(entry.trigger.group_id, kIndexGroup);
+        {
+            INFO("no Host independent page may be evicted");
+            CHECK(entry.trigger.group_id != kHostGroup);
+        }
+        CHECK(entry.trigger.group_id == kIndexGroup);
     }
 
     // Verify AdmissionPlanner takes the parent-fit fast path, matches the walk,
@@ -601,24 +610,24 @@ TEST(IndependentPoolTest, SharedShortfallSkipsLargeIdleIndependentPoolAndUsesPar
                           std::nullopt, {}, {}, nullptr);
     const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
     const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
-    ASSERT_NE(shortcut, nullptr);
-    ASSERT_NE(walk, nullptr);
-    EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
-    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
+    REQUIRE(shortcut != nullptr);
+    REQUIRE(walk != nullptr);
+    CHECK(CountingIndependentPlanner::shortcuts == 1u);
+    CHECK(IndependentVictimsOf(*shortcut) == IndependentVictimsOf(*walk));
     for (const VictimSet& set : shortcut->eviction.victims) {
         for (const VictimSet::Member& member : set.members) {
-            EXPECT_NE(member.group_id, kHostGroup);
+            CHECK(member.group_id != kHostGroup);
         }
     }
 
     const AdmissionOutcome admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
                                                         RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admitted));
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool), static_cast<std::size_t>(kCachedHostPages));
-    EXPECT_LT(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool), 128u);
+    REQUIRE(std::holds_alternative<AdmissionResult>(admitted));
+    CHECK(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool) == static_cast<std::size_t>(kCachedHostPages));
+    CHECK(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool) < 128);
 }
 
-TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParentFit) {
+TEST_CASE("IndependentPoolTest.IndependentShortfallSkipsIdleSharedGroupsAndUsesParentFit") {
     constexpr std::int32_t kTotalHostPages = 64;
     Scheduler scheduler{MixedConfig(kTotalHostPages)};
     CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
@@ -655,7 +664,7 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
     std::vector<CacheBlockLocation> host_locations;
     {
         auto host_blocks = pool.AcquireBlocks(kHostGroup, kTotalHostPages);
-        ASSERT_EQ(host_blocks.size(), static_cast<std::size_t>(kTotalHostPages));
+        REQUIRE(host_blocks.size() == static_cast<std::size_t>(kTotalHostPages));
         for (std::int32_t i = 0; i < kTotalHostPages; ++i) {
             host_locations.push_back(host_blocks[static_cast<std::size_t>(i)]->Location());
             coordinator.GroupPrefixIndex(kHostGroup)
@@ -665,8 +674,8 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
                           nullptr);
         }
     }
-    ASSERT_GT(pool.NumEmptyLcmBlocks(), 20);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
+    REQUIRE(pool.NumEmptyLcmBlocks() > 20);
+    REQUIRE(pool.NumAvailableSlots(kHostGroup) == 0);
 
     // Demand needs 4 Host pages (independent_shortfall == 4) and 1 shared parent (shared_shortfall == 0).
     auto block_demands = MakeZeroDemands(store);
@@ -678,13 +687,19 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
     const ParentFitOutcome outcome =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, {}, empty_locations,
                               /*expand_state_siblings=*/false);
-    ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
-    EXPECT_EQ(outcome.eviction.group_scans, 1u) << "only independent Group 0 should be scanned";
-    EXPECT_EQ(outcome.eviction.block_candidates, 4u) << "only the 4 oldest Group 0 entries should be scanned";
-    ASSERT_EQ(outcome.eviction.entries.size(), 4u);
+    REQUIRE(outcome.status == ParentFitStatus::kFit);
+    {
+        INFO("only independent Group 0 should be scanned");
+        CHECK(outcome.eviction.group_scans == 1u);
+    }
+    {
+        INFO("only the 4 oldest Group 0 entries should be scanned");
+        CHECK(outcome.eviction.block_candidates == 4u);
+    }
+    REQUIRE(outcome.eviction.entries.size() == 4u);
     for (std::size_t i = 0; i < 4; ++i) {
-        EXPECT_EQ(outcome.eviction.entries[i].trigger.group_id, kHostGroup);
-        EXPECT_EQ(outcome.eviction.entries[i].trigger.location, host_locations[i]);
+        CHECK(outcome.eviction.entries[i].trigger.group_id == kHostGroup);
+        CHECK(outcome.eviction.entries[i].trigger.location == host_locations[i]);
     }
 
     // Shared-group request reclaims (e.g. a cached draft_swa or State reclaim)
@@ -707,18 +722,18 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
                                                                                  snap.location, snap.metadata));
             }
         });
-        ASSERT_EQ(shared_reclaims.size(), 2u);
+        REQUIRE(shared_reclaims.size() == 2u);
         CacheEvictionCandidates::Sort(shared_reclaims);
         const ParentFitOutcome with_reclaims =
             PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_locations, shared_reclaims,
                                   shared_reclaim_locs, /*expand_state_siblings=*/false);
-        ASSERT_EQ(with_reclaims.status, ParentFitStatus::kFit);
-        EXPECT_EQ(with_reclaims.eviction.group_scans, 1u);
-        EXPECT_EQ(with_reclaims.eviction.block_candidates, 4u);
-        ASSERT_EQ(with_reclaims.eviction.entries.size(), 4u);
+        REQUIRE(with_reclaims.status == ParentFitStatus::kFit);
+        CHECK(with_reclaims.eviction.group_scans == 1u);
+        CHECK(with_reclaims.eviction.block_candidates == 4u);
+        REQUIRE(with_reclaims.eviction.entries.size() == 4u);
         for (std::size_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(with_reclaims.eviction.entries[i].trigger.group_id, kHostGroup);
-            EXPECT_EQ(with_reclaims.eviction.entries[i].trigger.location, host_locations[i]);
+            CHECK(with_reclaims.eviction.entries[i].trigger.group_id == kHostGroup);
+            CHECK(with_reclaims.eviction.entries[i].trigger.location == host_locations[i]);
         }
         AdmissionCandidateConstraints reclaim_constraints{&arena};
         reclaim_constraints.request_reclaim_candidates = shared_reclaims;
@@ -727,10 +742,10 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
         }
         const auto brute =
             BruteForceAllGroupsEviction(store, pool, block_demands, CheckpointAging{}, reclaim_constraints);
-        ASSERT_EQ(brute.size(), 4u);
+        REQUIRE(brute.size() == 4u);
         for (std::size_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(brute[i].first, kHostGroup);
-            EXPECT_EQ(brute[i].second, host_locations[i]);
+            CHECK(brute[i].first == kHostGroup);
+            CHECK(brute[i].second == host_locations[i]);
         }
     }
 
@@ -758,27 +773,27 @@ TEST(IndependentPoolTest, IndependentShortfallSkipsIdleSharedGroupsAndUsesParent
                           std::nullopt, {}, {}, nullptr);
     const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
     const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
-    ASSERT_NE(shortcut, nullptr);
-    ASSERT_NE(walk, nullptr);
-    EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
-    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
-    ASSERT_EQ(shortcut->eviction.victims.size(), 4u);
+    REQUIRE(shortcut != nullptr);
+    REQUIRE(walk != nullptr);
+    CHECK(CountingIndependentPlanner::shortcuts == 1u);
+    CHECK(IndependentVictimsOf(*shortcut) == IndependentVictimsOf(*walk));
+    REQUIRE(shortcut->eviction.victims.size() == 4u);
     for (const VictimSet& set : shortcut->eviction.victims) {
         for (const VictimSet::Member& member : set.members) {
-            EXPECT_EQ(member.group_id, kHostGroup);
+            CHECK(member.group_id == kHostGroup);
         }
     }
 
     const AdmissionOutcome admitted = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
                                                         RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
-    ASSERT_TRUE(std::holds_alternative<AdmissionResult>(admitted));
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool), 16u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kSwaGroup).NumEntries(pool), 8u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kFirstStateGroup).NumEntries(pool), 2u);
-    EXPECT_EQ(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool), static_cast<std::size_t>(kTotalHostPages - 4));
+    REQUIRE(std::holds_alternative<AdmissionResult>(admitted));
+    CHECK(coordinator.GroupPrefixIndex(kIndexGroup).NumEntries(pool) == 16u);
+    CHECK(coordinator.GroupPrefixIndex(kSwaGroup).NumEntries(pool) == 8u);
+    CHECK(coordinator.GroupPrefixIndex(kFirstStateGroup).NumEntries(pool) == 2u);
+    CHECK(coordinator.GroupPrefixIndex(kHostGroup).NumEntries(pool) == static_cast<std::size_t>(kTotalHostPages - 4));
 }
 
-TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWalk) {
+TEST_CASE("IndependentPoolTest.JointShortfallStopsPreScanAtGroupShortfallAndMatchesWalk") {
     constexpr std::int32_t kTotalHostPages = 12000;
     constexpr std::int32_t kCachedHostPages = 11998;  // 2 free pages left
     Scheduler scheduler{MixedConfig(kTotalHostPages)};
@@ -791,7 +806,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     host_locations.reserve(kCachedHostPages);
     {
         auto host_blocks = pool.AcquireBlocks(kHostGroup, kCachedHostPages);
-        ASSERT_EQ(host_blocks.size(), static_cast<std::size_t>(kCachedHostPages));
+        REQUIRE(host_blocks.size() == static_cast<std::size_t>(kCachedHostPages));
         for (std::int32_t i = 0; i < kCachedHostPages; ++i) {
             host_locations.push_back(host_blocks[static_cast<std::size_t>(i)]->Location());
             coordinator.GroupPrefixIndex(kHostGroup)
@@ -804,7 +819,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     // Fill all 32 shared GPU LCM parents with newer dsa_index_k entries (epochs 50000..50127).
     {
         auto gpu_blocks = pool.AcquireBlocks(kIndexGroup, 128);
-        ASSERT_EQ(gpu_blocks.size(), 128u);
+        REQUIRE(gpu_blocks.size() == 128u);
         for (std::int32_t i = 0; i < 128; ++i) {
             coordinator.GroupPrefixIndex(kIndexGroup)
                 .Register(pool, gpu_blocks[static_cast<std::size_t>(i)],
@@ -813,8 +828,8 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
                           nullptr);
         }
     }
-    ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-    ASSERT_EQ(pool.NumAvailableSlots(kHostGroup), 2);
+    REQUIRE(pool.NumEmptyLcmBlocks() == 0);
+    REQUIRE(pool.NumAvailableSlots(kHostGroup) == 2);
 
     // Demand needs 5 Host pages (independent_shortfall == 3) and 8 GPU blocks (shared_shortfall == 2 parents).
     auto block_demands = MakeZeroDemands(store);
@@ -828,8 +843,8 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
         ShadowOccupancy maximum{pool, store.Groups()};
         std::int64_t host_short = maximum.L1MappedHostGroupShortfall(kHostGroup, block_demands[kHostGroup]);
         std::int64_t shared_short = maximum.SharedParentShortfall(block_demands);
-        ASSERT_EQ(host_short, 3);
-        ASSERT_EQ(shared_short, 2);
+        REQUIRE(host_short == 3);
+        REQUIRE(shared_short == 2);
         std::size_t host_entries_scanned = 0;
         const bool ok = candidates.PreScanUntil(
             [&](std::uint32_t group_id, std::span<const PrefixCacheIndex::EvictionCandidate> entries) {
@@ -857,17 +872,20 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             [&](std::uint32_t group_id) {
                 return pool.IsL1MappedHostGroup(group_id) ? host_short > 0 : shared_short > 0;
             });
-        EXPECT_TRUE(ok);
-        EXPECT_EQ(host_entries_scanned, 3u) << "PreScanUntil must leave Group 0 immediately once its shortfall hits 0";
+        CHECK(ok);
+        {
+            INFO("PreScanUntil must leave Group 0 immediately once its shortfall hits 0");
+            CHECK(host_entries_scanned == 3u);
+        }
 
         // Replaying candidates after an early kNextGroup preserves exact epoch order past the 3 retained snapshots.
         std::pmr::monotonic_buffer_resource replay_arena;
         const CacheEvictionCandidates::LocationSet empty{&replay_arena};
         for (std::size_t i = 0; i < 6; ++i) {
             const auto next = candidates.Next({}, empty, empty, [](CacheBlockLocation) { return false; });
-            ASSERT_TRUE(next.has_value());
-            EXPECT_EQ(next->group_id, kHostGroup);
-            EXPECT_EQ(next->location, host_locations[i]);
+            REQUIRE(next.has_value());
+            CHECK(next->group_id == kHostGroup);
+            CHECK(next->location == host_locations[i]);
         }
     }
 
@@ -878,9 +896,11 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     const ParentFitOutcome outcome =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty_constraints.protected_locations, {},
                               empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false);
-    ASSERT_EQ(outcome.status, ParentFitStatus::kFit);
-    EXPECT_LE(outcome.eviction.block_candidates, 24u)
-        << "PlanParentFitEviction must stop scanning Group 0 once its shortfall is covered";
+    REQUIRE(outcome.status == ParentFitStatus::kFit);
+    {
+        INFO("PlanParentFitEviction must stop scanning Group 0 once its shortfall is covered");
+        CHECK(outcome.eviction.block_candidates <= 24u);
+    }
 
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> parent_fit_victims;
     {
@@ -899,7 +919,7 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     }
     const auto brute_force =
         BruteForceAllGroupsEviction(store, pool, block_demands, CheckpointAging{}, empty_constraints);
-    EXPECT_EQ(parent_fit_victims, brute_force);
+    CHECK(parent_fit_victims == brute_force);
 
     // 3) Full AdmissionPlanner shortcut vs WalkIndependentPlanner parity on joint shortfall.
     std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
@@ -925,10 +945,10 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
                           std::nullopt, {}, {}, nullptr);
     const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
     const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
-    ASSERT_NE(shortcut, nullptr);
-    ASSERT_NE(walk, nullptr);
-    EXPECT_EQ(CountingIndependentPlanner::shortcuts, 1u);
-    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
+    REQUIRE(shortcut != nullptr);
+    REQUIRE(walk != nullptr);
+    CHECK(CountingIndependentPlanner::shortcuts == 1u);
+    CHECK(IndependentVictimsOf(*shortcut) == IndependentVictimsOf(*walk));
 
     std::size_t host_victims = 0;
     std::size_t shared_victims = 0;
@@ -941,8 +961,8 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
             }
         }
     }
-    EXPECT_EQ(host_victims, 3u);
-    EXPECT_GT(shared_victims, 0u);
+    CHECK(host_victims == 3u);
+    CHECK(shared_victims > 0u);
 
     // 4) Impossible admission when GPU is fully protected returns kImpossible cleanly.
     CacheEvictionCandidates::LocationSet all_gpu_protected{&arena};
@@ -952,10 +972,10 @@ TEST(IndependentPoolTest, JointShortfallStopsPreScanAtGroupShortfallAndMatchesWa
     const ParentFitOutcome impossible =
         PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, all_gpu_protected, {},
                               empty_constraints.request_reclaim_locations, /*expand_state_siblings=*/false);
-    EXPECT_EQ(impossible.status, ParentFitStatus::kImpossible);
+    CHECK(impossible.status == ParentFitStatus::kImpossible);
 }
 
-TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingAndReclaims) {
+TEST_CASE("IndependentPoolTest.RandomizedMixedPoolParentFitMatchesWalkWithStateAgingAndReclaims") {
     constexpr std::int32_t kPage = 2;
     for (const std::int32_t gpu_shards : {1, 2}) {
         SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/26);
@@ -1026,10 +1046,10 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
                     plan.template operator()<WalkIndependentPlanner>(copy_in_point);
                 const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
                 const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
-                EXPECT_EQ(shortcut != nullptr, walk != nullptr);
+                CHECK((shortcut != nullptr) == (walk != nullptr));
                 if (shortcut != nullptr && walk != nullptr) {
-                    EXPECT_EQ(IndependentVictimsOf(*shortcut), IndependentVictimsOf(*walk));
-                    EXPECT_EQ(IndependentCopyInsOf(*shortcut), IndependentCopyInsOf(*walk));
+                    CHECK(IndependentVictimsOf(*shortcut) == IndependentVictimsOf(*walk));
+                    CHECK(IndependentCopyInsOf(*shortcut) == IndependentCopyInsOf(*walk));
                     if (!copy_in_point) {
                         bool has_host = false;
                         bool has_shared = false;
@@ -1060,7 +1080,7 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
                 first_chunk ? RequestProgress{} : RequestProgress{.num_computed_tokens = req.computed}, {},
                 std::nullopt, first_chunk ? std::nullopt : std::optional<std::uint64_t>{req.access_epoch}, {}, {});
             const auto* result = std::get_if<AdmissionResult>(&outcome);
-            EXPECT_EQ(result != nullptr, fits);
+            CHECK((result != nullptr) == fits);
             if (result == nullptr) {
                 return false;
             }
@@ -1095,6 +1115,7 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
         };
 
         for (int step = 0; step < 3000; ++step) {
+            CAPTURE(gpu_shards, step);
             const std::uint32_t action = random() % 10;
             if (action < 4 && active.size() < 4) {
                 Req req;
@@ -1154,36 +1175,33 @@ TEST(IndependentPoolTest, RandomizedMixedPoolParentFitMatchesWalkWithStateAgingA
                     CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, g, location);
                 }
             }
-            if (HasFailure()) {
-                FAIL() << "shards=" << gpu_shards << " step=" << step;
-            }
         }
         for (Req& req : active) {
             req.tables.clear();
         }
-        EXPECT_GT(CountingIndependentPlanner::shortcuts, 100u);
-        EXPECT_GT(shared_only_evictions, 10u);
-        EXPECT_GT(independent_only_evictions, 10u);
-        EXPECT_GT(joint_evictions, 10u);
+        CHECK(CountingIndependentPlanner::shortcuts > 100u);
+        CHECK(shared_only_evictions > 10u);
+        CHECK(independent_only_evictions > 10u);
+        CHECK(joint_evictions > 10u);
     }
 }
 
-TEST(IndependentPoolTest, SegmentedLocationIndexRejectsInvalidBounds) {
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/0, /*parents=*/1, 0, /*first_parent=*/1}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/-1, /*parents=*/1, 0, /*first_parent=*/1}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/-1, 0, /*first_parent=*/1}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/1, 0, /*first_parent=*/0}),
-                 std::runtime_error);
-    EXPECT_THROW((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/1, 0, /*first_parent=*/-2}),
-                 std::runtime_error);
+TEST_CASE("IndependentPoolTest.SegmentedLocationIndexRejectsInvalidBounds") {
+    CHECK_THROWS_AS((SegmentedLocationIndex<int>{/*packing=*/0, /*parents=*/1, 0, /*first_parent=*/1}),
+                    std::runtime_error);
+    CHECK_THROWS_AS((SegmentedLocationIndex<int>{/*packing=*/-1, /*parents=*/1, 0, /*first_parent=*/1}),
+                    std::runtime_error);
+    CHECK_THROWS_AS((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/-1, 0, /*first_parent=*/1}),
+                    std::runtime_error);
+    CHECK_THROWS_AS((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/1, 0, /*first_parent=*/0}),
+                    std::runtime_error);
+    CHECK_THROWS_AS((SegmentedLocationIndex<int>{/*packing=*/1, /*parents=*/1, 0, /*first_parent=*/-2}),
+                    std::runtime_error);
     SegmentedLocationIndex<int> empty_index{/*packing=*/4, /*parents=*/0, 0, /*first_parent=*/1};
-    EXPECT_EQ(empty_index.Find({1, 0}), 0);
+    CHECK(empty_index.Find({1, 0}) == 0);
 }
 
-TEST(IndependentPoolTest, BlockPoolDeDisguiseWideBitmapAndCrossPoolGuards) {
+TEST_CASE("IndependentPoolTest.BlockPoolDeDisguiseWideBitmapAndCrossPoolGuards") {
     constexpr std::int32_t kSharedParents = 4;
     constexpr std::int32_t kL1MappedHostBlocks = 130;  // spans > 2 inline 64-bit bitmap words
     constexpr std::uint32_t kSharedGroup = 1;
@@ -1191,65 +1209,65 @@ TEST(IndependentPoolTest, BlockPoolDeDisguiseWideBitmapAndCrossPoolGuards) {
     pool.RegisterL1MappedHostGroup(kHostGroup, kL1MappedHostBlocks);
     pool.RegisterGroup(kSharedGroup, 4, 1);
 
-    EXPECT_EQ(pool.NumLcmBlocks(), kSharedParents);
-    EXPECT_TRUE(pool.HasL1MappedHostGroups());
-    EXPECT_TRUE(pool.IsL1MappedHostGroup(kHostGroup));
-    EXPECT_FALSE(pool.IsL1MappedHostGroup(kSharedGroup));
-    EXPECT_EQ(pool.L1MappedHostBlockCount(kHostGroup), kL1MappedHostBlocks);
+    CHECK(pool.NumLcmBlocks() == kSharedParents);
+    CHECK(pool.HasL1MappedHostGroups());
+    CHECK(pool.IsL1MappedHostGroup(kHostGroup));
+    CHECK_FALSE(pool.IsL1MappedHostGroup(kSharedGroup));
+    CHECK(pool.L1MappedHostBlockCount(kHostGroup) == kL1MappedHostBlocks);
 
     const BlockPool::LocationParentRange host_range = pool.LocationParents(kHostGroup);
     const BlockPool::LocationParentRange shared_range = pool.LocationParents(kSharedGroup);
-    EXPECT_EQ(host_range.first, kSharedParents + 1);
-    EXPECT_EQ(host_range.count, 1);
-    EXPECT_EQ(shared_range.first, 1);
-    EXPECT_EQ(shared_range.count, kSharedParents);
-    EXPECT_TRUE(pool.IsL1MappedHostParent(host_range.first));
-    EXPECT_FALSE(pool.IsL1MappedHostParent(1));
+    CHECK(host_range.first == kSharedParents + 1);
+    CHECK(host_range.count == 1);
+    CHECK(shared_range.first == 1);
+    CHECK(shared_range.count == kSharedParents);
+    CHECK(pool.IsL1MappedHostParent(host_range.first));
+    CHECK_FALSE(pool.IsL1MappedHostParent(1));
 
     // Cross-pool guards must fail loudly.
-    EXPECT_THROW(pool.Packing(kHostGroup), std::runtime_error);
-    EXPECT_THROW(pool.MinimumParentOccupancy(kHostGroup), std::runtime_error);
-    EXPECT_THROW(pool.OccupiedLocations(host_range.first), std::runtime_error);
-    EXPECT_THROW(pool.RegisterGroup(kHostGroup, 1, 1), std::runtime_error);
-    EXPECT_THROW(pool.ResolveCacheBlockId(kSharedGroup, {host_range.first, 0}), std::runtime_error);
-    EXPECT_THROW(pool.ResolveCacheBlockId(kHostGroup, {1, 0}), std::runtime_error);
-    EXPECT_THROW(pool.AcquireBlockAt(kHostGroup, {host_range.first, 0}), std::runtime_error);
+    CHECK_THROWS_AS(pool.Packing(kHostGroup), std::runtime_error);
+    CHECK_THROWS_AS(pool.MinimumParentOccupancy(kHostGroup), std::runtime_error);
+    CHECK_THROWS_AS(pool.OccupiedLocations(host_range.first), std::runtime_error);
+    CHECK_THROWS_AS(pool.RegisterGroup(kHostGroup, 1, 1), std::runtime_error);
+    CHECK_THROWS_AS(pool.ResolveCacheBlockId(kSharedGroup, {host_range.first, 0}), std::runtime_error);
+    CHECK_THROWS_AS(pool.ResolveCacheBlockId(kHostGroup, {1, 0}), std::runtime_error);
+    CHECK_THROWS_AS(pool.AcquireBlockAt(kHostGroup, {host_range.first, 0}), std::runtime_error);
 
     // Wide bitmap acquire / release / recycle across 64-slot word boundaries.
     auto all_blocks = pool.AcquireBlocks(kHostGroup, kL1MappedHostBlocks);
-    ASSERT_EQ(all_blocks.size(), static_cast<std::size_t>(kL1MappedHostBlocks));
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
-    EXPECT_EQ(pool.NumOccupiedSlots(), kL1MappedHostBlocks);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), kSharedParents);
+    REQUIRE(all_blocks.size() == static_cast<std::size_t>(kL1MappedHostBlocks));
+    CHECK(pool.NumAvailableSlots(kHostGroup) == 0);
+    CHECK(pool.NumOccupiedSlots() == kL1MappedHostBlocks);
+    CHECK(pool.NumEmptyLcmBlocks() == kSharedParents);
     for (std::int32_t s = 0; s < kL1MappedHostBlocks; ++s) {
         const CacheBlockLocation loc{host_range.first, s};
-        EXPECT_TRUE(pool.IsOccupied(loc));
-        EXPECT_EQ(pool.ResolveCacheBlockId(kHostGroup, loc), s + 1);
+        CHECK(pool.IsOccupied(loc));
+        CHECK(pool.ResolveCacheBlockId(kHostGroup, loc) == s + 1);
     }
     for (const std::int32_t released_slot : {0, 63, 64, 129}) {
         all_blocks[static_cast<std::size_t>(released_slot)].reset();
-        EXPECT_FALSE(pool.IsOccupied({host_range.first, released_slot}));
+        CHECK_FALSE(pool.IsOccupied({host_range.first, released_slot}));
     }
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), 4);
-    EXPECT_EQ(pool.NumOccupiedSlots(), kL1MappedHostBlocks - 4);
+    CHECK(pool.NumAvailableSlots(kHostGroup) == 4);
+    CHECK(pool.NumOccupiedSlots() == kL1MappedHostBlocks - 4);
     auto reacquired = pool.AcquireBlocks(kHostGroup, 4);
-    ASSERT_EQ(reacquired.size(), 4u);
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), 0);
-    EXPECT_EQ(pool.NumOccupiedSlots(), kL1MappedHostBlocks);
+    REQUIRE(reacquired.size() == 4u);
+    CHECK(pool.NumAvailableSlots(kHostGroup) == 0);
+    CHECK(pool.NumOccupiedSlots() == kL1MappedHostBlocks);
     for (const std::int32_t released_slot : {0, 63, 64, 129}) {
-        EXPECT_TRUE(pool.IsOccupied({host_range.first, released_slot}));
+        CHECK(pool.IsOccupied({host_range.first, released_slot}));
     }
     reacquired.clear();
     all_blocks.clear();
-    EXPECT_EQ(pool.NumOccupiedSlots(), 0);
-    EXPECT_EQ(pool.NumAvailableSlots(kHostGroup), kL1MappedHostBlocks);
+    CHECK(pool.NumOccupiedSlots() == 0);
+    CHECK(pool.NumAvailableSlots(kHostGroup) == kL1MappedHostBlocks);
 }
 
-TEST(IndependentPoolTest, RejectsGdsEvictionAndHostL2CacheWithL1MappedHostPool) {
+TEST_CASE("IndependentPoolTest.RejectsGdsEvictionAndHostL2CacheWithL1MappedHostPool") {
     {
         auto config = MixedConfig(12);
         config.prefix_cache_evict_policy = "gds";
-        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+        CHECK_THROWS_AS(Scheduler{config}, std::invalid_argument);
     }
     {
         auto config = MixedConfig(12);
@@ -1257,7 +1275,7 @@ TEST(IndependentPoolTest, RejectsGdsEvictionAndHostL2CacheWithL1MappedHostPool) 
         config.host_allocator.total_pages = 33;
         config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
         config = WithHostPackingFromDevice(config);
-        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+        CHECK_THROWS_AS(Scheduler{config}, std::invalid_argument);
     }
     {
         auto config = MixedConfig(12);
@@ -1266,18 +1284,18 @@ TEST(IndependentPoolTest, RejectsGdsEvictionAndHostL2CacheWithL1MappedHostPool) 
         config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
         config.evict_host_tail_checkpoints_first = true;
         config = WithHostPackingFromDevice(config);
-        EXPECT_THROW(Scheduler{config}, std::invalid_argument);
+        CHECK_THROWS_AS(Scheduler{config}, std::invalid_argument);
     }
     {
         Scheduler scheduler{MixedConfig(12)};
         CacheCoordinator& coordinator = SchedulerTestAccess::Coordinator(scheduler);
         PrefixCacheEvictionConfig gds;
         gds.policy = PrefixCacheEvictionConfig::Policy::kGds;
-        EXPECT_THROW(coordinator.ConfigureEviction(std::move(gds)), std::invalid_argument);
+        CHECK_THROWS_AS(coordinator.ConfigureEviction(std::move(gds)), std::invalid_argument);
     }
 }
 
-TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDeduplicatesPrefix) {
+TEST_CASE("IndependentPoolTest.PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDeduplicatesPrefix") {
     constexpr std::int32_t kHostBlocks = 10;
     SchedulerConfig config = MixedConfig(kHostBlocks);
     config.device_allocator.total_pages = 65;  // 64 shared LCM parents (low shared utilization)
@@ -1293,11 +1311,11 @@ TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDedu
     // First, publish a 6-block prefix so two live requests can share it.
     const std::vector<std::int32_t> shared_prefix = MakeAlignedTokens(6, /*granularity=*/2, /*start=*/1);
     scheduler.SubmitRequests({RequestSpec{.request_id = "seed", .tokens = shared_prefix, .max_new_tokens = 1}});
-    ASSERT_FALSE(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.empty());
+    REQUIRE_FALSE(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.empty());
     scheduler.Advance(ExecutionEvent{}
                           .With(forward::ExtendResult{.request_id = "seed", .tokens = {1001}})
                           .With(forward::Finish{.request_id = "seed"}));
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 0);
+    CHECK(coordinator.ActiveL1MappedHostBlocks(kHostGroup) == 0);
 
     // Admit two requests sharing the 6-block prefix + 1 unique block each = 8 distinct blocks (8/10 = 0.8 <= 0.9).
     // Without deduplication this would look like 14 > 9 blocks and falsely close the gate.
@@ -1307,39 +1325,39 @@ TEST(IndependentPoolTest, PrefillWatermarkEnforcesL1MappedHostActiveRatioAndDedu
     req_b_tokens.push_back(3001);
     scheduler.SubmitRequests({RequestSpec{.request_id = "a", .tokens = req_a_tokens},
                               RequestSpec{.request_id = "b", .tokens = req_b_tokens}});
-    ASSERT_EQ(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.size(), 2u);
+    REQUIRE(FindForwardBatch(scheduler.NextExecutionPlan(no_watermark))->request_ids.size() == 2u);
     scheduler.Advance(ExecutionEvent{}
                           .With(forward::ExtendResult{.request_id = "a", .tokens = {2002}})
                           .With(forward::ExtendResult{.request_id = "b", .tokens = {3002}}));
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 8);
+    CHECK(coordinator.ActiveL1MappedHostBlocks(kHostGroup) == 8);
 
     // Waiting request sees prefill gate OPEN at 0.80 active ratio.
     scheduler.SubmitRequests(
         {RequestSpec{.request_id = "waiter", .tokens = MakeAlignedTokens(1, /*granularity=*/2, /*start=*/9000)}});
-    EXPECT_TRUE(scheduler.ProbePrefillGate().wants_prefill);
+    CHECK(scheduler.ProbePrefillGate().wants_prefill);
 
     // Advance a and b with decode steps that allocate 2 more distinct Host blocks -> 10/10 = 1.0 > 0.9 watermark,
     // while shared LCM usage stays tiny (< 0.4).
     const Scheduler::PlanOptions decode_only{.allow_prefill = false, .apply_prefill_watermark = false};
     for (int step = 0; step < 2; ++step) {
         const auto plan = scheduler.NextExecutionPlan(decode_only);
-        ASSERT_FALSE(FindForwardBatch(plan)->request_ids.empty());
+        REQUIRE_FALSE(FindForwardBatch(plan)->request_ids.empty());
         scheduler.Advance(ExecutionEvent{}
                               .With(forward::ExtendResult{.request_id = "a", .tokens = {2010 + step}})
                               .With(forward::ExtendResult{.request_id = "b", .tokens = {3010 + step}}));
     }
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 10);
-    EXPECT_LT(static_cast<float>(scheduler.ActiveLcmBlocks()) / static_cast<float>(scheduler.TotalLcmBlocks()), 0.5F);
-    EXPECT_FALSE(scheduler.ProbePrefillGate().wants_prefill);
+    CHECK(coordinator.ActiveL1MappedHostBlocks(kHostGroup) == 10);
+    CHECK(static_cast<float>(scheduler.ActiveLcmBlocks()) / static_cast<float>(scheduler.TotalLcmBlocks()) < 0.5F);
+    CHECK_FALSE(scheduler.ProbePrefillGate().wants_prefill);
 
     // Finishing both requests drops active blocks to 0 and reopens the gate.
     scheduler.Advance(
         ExecutionEvent{}.With(forward::Finish{.request_id = "a"}).With(forward::Finish{.request_id = "b"}));
-    EXPECT_EQ(coordinator.ActiveL1MappedHostBlocks(kHostGroup), 0);
-    EXPECT_TRUE(scheduler.ProbePrefillGate().wants_prefill);
+    CHECK(coordinator.ActiveL1MappedHostBlocks(kHostGroup) == 0);
+    CHECK(scheduler.ProbePrefillGate().wants_prefill);
 }
 
-TEST(IndependentPoolTest, VictimRankingFollowsBottleneckPool) {
+TEST_CASE("IndependentPoolTest.VictimRankingFollowsBottleneckPool") {
     const auto make_two_group_config = [](std::int32_t host_blocks, std::int32_t shared_parents) {
         SchedulerConfig config;
         config.role = Role::kFused;
@@ -1380,8 +1398,8 @@ TEST(IndependentPoolTest, VictimRankingFollowsBottleneckPool) {
             scheduler.SubmitRequests({spec});
             const auto plan = scheduler.NextExecutionPlan(prefill_options);
             const auto* batch = FindForwardBatch(plan);
-            EXPECT_NE(batch, nullptr);
-            EXPECT_TRUE(std::ranges::find(batch->request_ids, spec.request_id) != batch->request_ids.end());
+            CHECK(batch != nullptr);
+            CHECK(std::ranges::find(batch->request_ids, spec.request_id) != batch->request_ids.end());
             scheduler.Advance(
                 ExecutionEvent{}.With(forward::ExtendResult{.request_id = spec.request_id, .tokens = {9}}));
         };
@@ -1402,7 +1420,7 @@ TEST(IndependentPoolTest, VictimRankingFollowsBottleneckPool) {
         {
             const auto decode_plan = scheduler.NextExecutionPlan(decode_options);
             const auto* batch = FindForwardBatch(decode_plan);
-            EXPECT_NE(batch, nullptr);
+            CHECK(batch != nullptr);
             ExecutionEvent ev;
             for (const std::string& rid : batch->request_ids) {
                 ev.With(forward::ExtendResult{.request_id = rid, .tokens = {10}});
@@ -1428,20 +1446,20 @@ TEST(IndependentPoolTest, VictimRankingFollowsBottleneckPool) {
                 }
             }
         }
-        EXPECT_NE(store, nullptr);
+        CHECK(store != nullptr);
         return store != nullptr ? store->request_ids.front() : std::string{};
     };
 
-    EXPECT_EQ(run_scenario(/*l1_mapped_host_short_only=*/true), "host_heavy");
-    EXPECT_EQ(run_scenario(/*l1_mapped_host_short_only=*/false), "gpu_heavy");
+    CHECK(run_scenario(/*l1_mapped_host_short_only=*/true) == "host_heavy");
+    CHECK(run_scenario(/*l1_mapped_host_short_only=*/false) == "gpu_heavy");
 }
 
-TEST(IndependentPoolTest, NoProgressAbortDetailIncludesL1MappedHostPoolSummary) {
+TEST_CASE("IndependentPoolTest.NoProgressAbortDetailIncludesL1MappedHostPoolSummary") {
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/6);
     Scheduler scheduler{config};
     // Pin 4 of the 6 L1 mapped host blocks externally so a valid 3-block prompt cannot be admitted alone.
     auto pinned = SchedulerTestAccess::Pool(scheduler).AcquireBlocks(kHostGroup, 4);
-    ASSERT_EQ(pinned.size(), 4u);
+    REQUIRE(pinned.size() == 4u);
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
         {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
@@ -1453,13 +1471,16 @@ TEST(IndependentPoolTest, NoProgressAbortDetailIncludesL1MappedHostPoolSummary) 
             break;
         }
     }
-    ASSERT_TRUE(abort.has_value());
-    EXPECT_EQ(abort->request_id, "blocked");
-    EXPECT_EQ(abort->reason, AbortReason::kNoProgress);
-    EXPECT_NE(abort->detail.find("l1_mapped_host full_attention=2/6"), std::string::npos) << abort->detail;
+    REQUIRE(abort.has_value());
+    CHECK(abort->request_id == "blocked");
+    CHECK(abort->reason == AbortReason::kNoProgress);
+    {
+        INFO(abort->detail);
+        CHECK(abort->detail.find("l1_mapped_host full_attention=2/6") != std::string::npos);
+    }
 }
 
-TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
+TEST_CASE("IndependentPoolTest.EffectiveOccupancyReflectsL1MappedHostBottleneck") {
     // 100 shared GPU LCM parents, 10 L1 mapped host blocks -> 8 Host blocks = 80% while GPU is lightly used.
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
     config.device_allocator.total_pages = 101;
@@ -1470,8 +1491,8 @@ TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
         }
     }
     Scheduler scheduler{config};
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.EffectiveEmptyLcmBlocks(), 100);
+    CHECK(scheduler.EffectiveActiveLcmBlocks() == 0);
+    CHECK(scheduler.EffectiveEmptyLcmBlocks() == 100);
 
     // Admit one 14-token prompt (7 blocks of 2 tokens => 7/10 = 70% of L1 mapped host pool).
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
@@ -1479,37 +1500,37 @@ TEST(IndependentPoolTest, EffectiveOccupancyReflectsL1MappedHostBottleneck) {
         {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
     const auto plan = scheduler.NextExecutionPlan(options);
     const auto* batch = FindForwardBatch(plan);
-    ASSERT_NE(batch, nullptr);
-    ASSERT_EQ(batch->request_ids, std::vector<std::string>{"r1"});
+    REQUIRE(batch != nullptr);
+    REQUIRE(batch->request_ids == std::vector<std::string>{"r1"});
 
     // Shared GPU active blocks are small (<< 80), while L1 mapped host holds 7 prompt + 1 decode reserve = 8/10 (80%).
-    EXPECT_LT(scheduler.ActiveLcmBlocks(), 20);
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 80);
-    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 80);
+    CHECK(scheduler.ActiveLcmBlocks() < 20);
+    CHECK(scheduler.EffectiveActiveLcmBlocks() == 80);
+    CHECK(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks() == 80);
 
     // Finish the request so blocks stay published in prefix cache (0 active, 70% resident).
     scheduler.Advance(ExecutionEvent{}
                           .With(forward::ExtendResult{.request_id = "r1", .tokens = {99}})
                           .With(forward::Finish{.request_id = "r1"}));
     (void)scheduler.NextExecutionPlan(options);
-    EXPECT_EQ(scheduler.ActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 70);
+    CHECK(scheduler.ActiveLcmBlocks() == 0);
+    CHECK(scheduler.EffectiveActiveLcmBlocks() == 0);
+    CHECK(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks() == 70);
 
     // Clear cache -> both effective gauges return to completely empty.
-    ASSERT_TRUE(scheduler.ClearCache());
-    EXPECT_EQ(scheduler.EffectiveActiveLcmBlocks(), 0);
-    EXPECT_EQ(scheduler.EffectiveEmptyLcmBlocks(), 100);
+    REQUIRE(scheduler.ClearCache());
+    CHECK(scheduler.EffectiveActiveLcmBlocks() == 0);
+    CHECK(scheduler.EffectiveEmptyLcmBlocks() == 100);
 }
 
-TEST(IndependentPoolTest, RejectsPeerConfigWithL1MappedHostPoolOnDecodeRole) {
+TEST_CASE("IndependentPoolTest.RejectsPeerConfigWithL1MappedHostPoolOnDecodeRole") {
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/16);
     config.role = Role::kD;
     config.peer_config = PeerConfig{};
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
 }
 
-TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1MappedHostGroup) {
+TEST_CASE("IndependentPoolTest.CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1MappedHostGroup") {
     const std::array<CacheGroupSpec, 2> specs = {{
         CacheGroupSpec{
             .attn_kind = AttnKind::kFull,
@@ -1525,7 +1546,7 @@ TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1
     }};
     BlockPool device_pool{8, std::vector<std::int32_t>{1, 2}};
     BlockPool host_pool{8, std::vector<std::int32_t>{1, 2}};
-    EXPECT_THROW(
+    CHECK_THROWS_AS(
         (void)MakeCoordinator(specs, /*prefix_granularity=*/2, device_pool, /*enable_l3_storage=*/false, &host_pool,
                               /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                               /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0),
@@ -1538,10 +1559,10 @@ TEST(IndependentPoolTest, CacheStoreRejectsHostTierAndTailCheckpointPolicyWithL1
                         /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     PrefixCacheEvictionConfig tail_first = PrefixCacheEvictionConfig::Lru();
     tail_first.evict_host_tail_checkpoints_first = true;
-    EXPECT_THROW(coordinator.ConfigureEviction(tail_first), std::invalid_argument);
+    CHECK_THROWS_AS(coordinator.ConfigureEviction(tail_first), std::invalid_argument);
 }
 
-TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHostBottleneck) {
+TEST_CASE("IndependentPoolTest.EffectiveAvailableAndAdmissionCurveReflectL1MappedHostBottleneck") {
     // 100 shared GPU LCM parents, 10 L1 mapped host blocks -> L1 Host is the bottleneck.
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
     config.device_allocator.total_pages = 101;
@@ -1552,26 +1573,26 @@ TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHost
         }
     }
     Scheduler scheduler{config};
-    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 100);
+    CHECK(scheduler.EffectiveAvailableLcmBlocks() == 100);
 
     const std::vector<std::int64_t> curve = scheduler.AdmissionCapacityCurve(/*token_step=*/2);
-    ASSERT_FALSE(curve.empty());
+    REQUIRE_FALSE(curve.empty());
     for (std::size_t i = 0; i < curve.size(); ++i) {
-        EXPECT_LE(curve[i], scheduler.TotalLcmBlocks());
+        CHECK(curve[i] <= scheduler.TotalLcmBlocks());
         if (i > 0) {
-            EXPECT_GE(curve[i], curve[i - 1]);
+            CHECK(curve[i] >= curve[i - 1]);
         }
     }
     // At the max single-request extent, L1 demand saturates the projected curve near TotalLcmBlocks().
-    EXPECT_GE(curve.back(), 80);
+    CHECK(curve.back() >= 80);
 
     // Admit one 14-token prompt (7 prompt + 1 decode reserve = 8/10 pinned L1 blocks -> 20% available).
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
         {RequestSpec{.request_id = "r1", .tokens = MakeAlignedTokens(7, /*granularity=*/2, /*start=*/1)}});
-    ASSERT_NE(FindForwardBatch(scheduler.NextExecutionPlan(options)), nullptr);
-    EXPECT_GT(scheduler.AvailableLcmBlocks(), 80);
-    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 20);
+    REQUIRE(FindForwardBatch(scheduler.NextExecutionPlan(options)) != nullptr);
+    CHECK(scheduler.AvailableLcmBlocks() > 80);
+    CHECK(scheduler.EffectiveAvailableLcmBlocks() == 20);
 
     // Finish the request: its 7 published L1 blocks remain resident in prefix cache,
     // but are unpinned and evictable, so EffectiveAvailableLcmBlocks() returns to 100.
@@ -1579,23 +1600,23 @@ TEST(IndependentPoolTest, EffectiveAvailableAndAdmissionCurveReflectL1MappedHost
                           .With(forward::ExtendResult{.request_id = "r1", .tokens = {99}})
                           .With(forward::Finish{.request_id = "r1"}));
     (void)scheduler.NextExecutionPlan(options);
-    EXPECT_EQ(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks(), 70);
-    EXPECT_EQ(scheduler.EffectiveAvailableLcmBlocks(), 100);
+    CHECK(scheduler.TotalLcmBlocks() - scheduler.EffectiveEmptyLcmBlocks() == 70);
+    CHECK(scheduler.EffectiveAvailableLcmBlocks() == 100);
 }
 
-TEST(IndependentPoolTest, LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnlyShortfall) {
+TEST_CASE("IndependentPoolTest.LoneRequestRecoverySkipsGpuCompactionOnL1MappedHostOnlyShortfall") {
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/6);
     Scheduler scheduler{config};
     auto pinned = SchedulerTestAccess::Pool(scheduler).AcquireBlocks(kHostGroup, 4);
-    ASSERT_EQ(pinned.size(), 4u);
+    REQUIRE(pinned.size() == 4u);
     const Scheduler::PlanOptions options{.allow_prefill = true, .apply_prefill_watermark = false};
     scheduler.SubmitRequests(
         {RequestSpec{.request_id = "blocked", .tokens = MakeAlignedTokens(2, /*granularity=*/2, /*start=*/1)}});
     (void)scheduler.NextExecutionPlan(options);
-    EXPECT_EQ(scheduler.GetHostCacheStats().lone_compactions, 0u);
+    CHECK(scheduler.GetHostCacheStats().lone_compactions == 0u);
 }
 
-TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstParent) {
+TEST_CASE("IndependentPoolTest.SegmentedLocationIndexForEachParentSliceHonorsFirstParent") {
     constexpr std::int32_t kFirstParent = 17;
     constexpr std::int32_t kPacking = 64;
     SegmentedLocationIndex<std::int32_t> index{kPacking, /*parents=*/1, /*empty=*/-1, kFirstParent};
@@ -1612,16 +1633,16 @@ TEST(IndependentPoolTest, SegmentedLocationIndexForEachParentSliceHonorsFirstPar
         return true;
     };
 
-    EXPECT_TRUE(index.ForEachParentSlice(1, collect));
-    EXPECT_TRUE(visited.empty());
-    EXPECT_TRUE(index.ForEachParentSlice(kFirstParent + 1, collect));
-    EXPECT_TRUE(visited.empty());
+    CHECK(index.ForEachParentSlice(1, collect));
+    CHECK(visited.empty());
+    CHECK(index.ForEachParentSlice(kFirstParent + 1, collect));
+    CHECK(visited.empty());
 
-    EXPECT_TRUE(index.ForEachParentSlice(kFirstParent, collect));
-    EXPECT_EQ(visited, (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
+    CHECK(index.ForEachParentSlice(kFirstParent, collect));
+    CHECK(visited == (std::vector<std::pair<std::int32_t, std::int32_t>>{{3, 303}, {41, 410}}));
 }
 
-TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
+TEST_CASE("IndependentPoolTest.SharedTiersTrackPinnedEntriesAndHostBoundaryPins") {
     BlockPool device(2, {1});
     BlockPool host(2, {1});
     BlockPool disk(2, {1});
@@ -1631,7 +1652,8 @@ TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
                                            .has_prefix_closed_groups = true,
                                            .has_host_tier = true,
                                            .has_disk_tier = true,
-                                           .queue_dead_candidates = true},
+                                           .queue_dead_candidates = true,
+                                           .checkpoint_retention_enabled = false},
                       /*checkpoints=*/nullptr);
     PrefixCacheIndex index(0);
     index.TrackBoundaries(tree, device, &host, &disk, /*state=*/false, /*closed=*/true);
@@ -1641,22 +1663,22 @@ TEST(IndependentPoolTest, SharedTiersTrackPinnedEntriesAndHostBoundaryPins) {
         index.Register(*pool, block, key, /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
                        /*newly_cached=*/nullptr, /*session=*/nullptr);
         const auto* node = tree.Find(key.content_hash);
-        ASSERT_NE(node, nullptr);
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+        REQUIRE(node != nullptr);
+        CHECK(index.NumPinnedEntries(*pool) == 1);
+        CHECK(node->PinnedHostEntries() == (pool == &host ? 1 : 0));
 
         CacheBlockRef hit = index.Find(*pool, key);
-        ASSERT_TRUE(hit);
+        REQUIRE(hit);
         block.reset();
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 1);
-        EXPECT_EQ(node->PinnedHostEntries(), pool == &host ? 1 : 0);
+        CHECK(index.NumPinnedEntries(*pool) == 1);
+        CHECK(node->PinnedHostEntries() == (pool == &host ? 1 : 0));
         hit.reset();
-        EXPECT_EQ(node->PinnedHostEntries(), 0);
-        EXPECT_EQ(index.NumPinnedEntries(*pool), 0);
+        CHECK(node->PinnedHostEntries() == 0);
+        CHECK(index.NumPinnedEntries(*pool) == 0);
     }
 }
 
-TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecycle) {
+TEST_CASE("IndependentPoolTest.PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecycle") {
     BlockPool pool{/*num_lcm_blocks=*/4, {1}};
     pool.RegisterL1MappedHostGroup(kHostGroup, /*usable_blocks=*/8);
     {
@@ -1666,69 +1688,69 @@ TEST(IndependentPoolTest, PrefixCacheIndexTracksPinnedEntryCountAcrossPinLifecyc
         };
         const auto pinned = [&] { return index.NumPinnedEntries(pool); };
 
-        EXPECT_EQ(pinned(), 0);
+        CHECK(pinned() == 0);
 
         // Registering keeps the entry pinned until the caller's ref drops.
         CacheBlockRef a = pool.AcquireBlock(kHostGroup);
-        ASSERT_TRUE(a);
+        REQUIRE(a);
         index.Register(pool, a, make_key("a"), /*access_epoch=*/1, /*logical_block_index=*/0, CacheBoundaryKind::kChunk,
                        /*newly_cached=*/nullptr, /*session=*/nullptr);
-        EXPECT_EQ(pinned(), 1);
+        CHECK(pinned() == 1);
 
         // Deduplicating an already-pinned entry does not double count.
         CacheBlockRef a_dup = pool.AcquireBlock(kHostGroup);
-        ASSERT_TRUE(a_dup);
+        REQUIRE(a_dup);
         index.Register(pool, a_dup, make_key("a"), /*access_epoch=*/2, /*logical_block_index=*/0,
                        CacheBoundaryKind::kChunk,
                        /*newly_cached=*/nullptr, /*session=*/nullptr);
-        EXPECT_EQ(pinned(), 1);
+        CHECK(pinned() == 1);
 
         a.reset();
-        EXPECT_EQ(pinned(), 1);
+        CHECK(pinned() == 1);
         a_dup.reset();
-        EXPECT_EQ(pinned(), 0);
+        CHECK(pinned() == 0);
 
         // Find() pins an unpinned entry and decrements once released.
         {
             CacheBlockRef found = index.Find(pool, make_key("a"));
-            ASSERT_TRUE(found);
-            EXPECT_EQ(pinned(), 1);
+            REQUIRE(found);
+            CHECK(pinned() == 1);
             CacheBlockRef found2 = index.Find(pool, make_key("a"));
-            ASSERT_TRUE(found2);
-            EXPECT_EQ(pinned(), 1);
+            REQUIRE(found2);
+            CHECK(pinned() == 1);
         }
-        EXPECT_EQ(pinned(), 0);
+        CHECK(pinned() == 0);
 
         // Relocate preserves pinned accounting across the block swap.
         CacheBlockRef b = pool.AcquireBlock(kHostGroup);
-        ASSERT_TRUE(b);
+        REQUIRE(b);
         const CacheBlockLocation old_loc = b->Location();
         index.Register(pool, b, make_key("b"), /*access_epoch=*/3, /*logical_block_index=*/1, CacheBoundaryKind::kChunk,
                        /*newly_cached=*/nullptr, /*session=*/nullptr);
-        EXPECT_EQ(pinned(), 1);
+        CHECK(pinned() == 1);
         {
             CacheBlockRef moved = pool.AcquireBlock(kHostGroup);
-            ASSERT_TRUE(moved);
+            REQUIRE(moved);
             index.Relocate(pool, old_loc, moved);
-            EXPECT_EQ(pinned(), 1);
+            CHECK(pinned() == 1);
             b.reset();
-            EXPECT_EQ(pinned(), 1);
+            CHECK(pinned() == 1);
         }
-        EXPECT_EQ(pinned(), 0);
+        CHECK(pinned() == 0);
 
         // Invalidate while pinned cleanly decrements the counter without underflow on later release.
         CacheBlockRef held = index.Find(pool, make_key("b"));
-        ASSERT_TRUE(held);
-        EXPECT_EQ(pinned(), 1);
-        EXPECT_TRUE(index.Invalidate(pool, make_key("b")));
-        EXPECT_EQ(index.NumPinnedEntries(pool), 0);
+        REQUIRE(held);
+        CHECK(pinned() == 1);
+        CHECK(index.Invalidate(pool, make_key("b")));
+        CHECK(index.NumPinnedEntries(pool) == 0);
         held.reset();
-        EXPECT_EQ(pinned(), 0);
+        CHECK(pinned() == 0);
         index.Invalidate(pool);
     }
 }
 
-TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfalls) {
+TEST_CASE("IndependentPoolTest.AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfalls") {
     SchedulerConfig config = MixedConfig(/*l1_mapped_host_blocks=*/10);
     config.max_batch_size = 1;
     config.max_resident_requests = 1;
@@ -1753,35 +1775,35 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
     {
         std::vector<CacheBlockRef> shared_pins =
             pool.AcquireBlocks(kIndexGroup, pool.NumEmptyLcmBlocks() * pool.Packing(kIndexGroup));
-        ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-        ASSERT_EQ(pool.NumFreeSlots(kHostGroup), 10);
+        REQUIRE(pool.NumEmptyLcmBlocks() == 0);
+        REQUIRE(pool.NumFreeSlots(kHostGroup) == 10);
 
         std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
         const auto demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
         const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
                                                            RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
         const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
-        ASSERT_NE(shortfall, nullptr);
-        EXPECT_TRUE(shortfall->shared);
-        EXPECT_FALSE(shortfall->l1_mapped_host);
-        EXPECT_FALSE(shortfall->L1MappedHostOnly());
+        REQUIRE(shortfall != nullptr);
+        CHECK(shortfall->shared);
+        CHECK_FALSE(shortfall->l1_mapped_host);
+        CHECK_FALSE(shortfall->L1MappedHostOnly());
     }
 
     // 2) L1-mapped-Host-only shortfall: Host pool exhausted, shared GPU parents free.
     {
         std::vector<CacheBlockRef> host_pins = pool.AcquireBlocks(kHostGroup, 10);
-        ASSERT_EQ(pool.NumFreeSlots(kHostGroup), 0);
-        ASSERT_GT(pool.NumEmptyLcmBlocks(), 0);
+        REQUIRE(pool.NumFreeSlots(kHostGroup) == 0);
+        REQUIRE(pool.NumEmptyLcmBlocks() > 0);
 
         std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
         const auto demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
         const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
                                                            RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
         const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
-        ASSERT_NE(shortfall, nullptr);
-        EXPECT_FALSE(shortfall->shared);
-        EXPECT_TRUE(shortfall->l1_mapped_host);
-        EXPECT_TRUE(shortfall->L1MappedHostOnly());
+        REQUIRE(shortfall != nullptr);
+        CHECK_FALSE(shortfall->shared);
+        CHECK(shortfall->l1_mapped_host);
+        CHECK(shortfall->L1MappedHostOnly());
     }
 
     // 3) Mixed shortfall: both shared GPU parents and L1-mapped Host blocks exhausted.
@@ -1789,18 +1811,18 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
         std::vector<CacheBlockRef> shared_pins =
             pool.AcquireBlocks(kIndexGroup, pool.NumEmptyLcmBlocks() * pool.Packing(kIndexGroup));
         std::vector<CacheBlockRef> host_pins = pool.AcquireBlocks(kHostGroup, 10);
-        ASSERT_EQ(pool.NumEmptyLcmBlocks(), 0);
-        ASSERT_EQ(pool.NumFreeSlots(kHostGroup), 0);
+        REQUIRE(pool.NumEmptyLcmBlocks() == 0);
+        REQUIRE(pool.NumFreeSlots(kHostGroup) == 0);
 
         std::vector<BlockTable> tables(static_cast<std::size_t>(coordinator.NumGroups()));
         const auto demands = make_demands(tables, /*tokens=*/4, StateStep::Kind::kRotate);
         const AdmissionOutcome outcome = coordinator.Admit(coordinator.Prober().ProbePrefix({}), demands,
                                                            RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
         const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
-        ASSERT_NE(shortfall, nullptr);
-        EXPECT_TRUE(shortfall->shared);
-        EXPECT_TRUE(shortfall->l1_mapped_host);
-        EXPECT_FALSE(shortfall->L1MappedHostOnly());
+        REQUIRE(shortfall != nullptr);
+        CHECK(shortfall->shared);
+        CHECK(shortfall->l1_mapped_host);
+        CHECK_FALSE(shortfall->L1MappedHostOnly());
     }
 
     // 4) After a failed growth reports a shared shortfall, a subsequent zero-growth
@@ -1811,7 +1833,7 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
         const AdmissionOutcome first = coordinator.Admit(coordinator.Prober().ProbePrefix({}), initial_demands,
                                                          RequestProgress{}, {}, std::nullopt, std::nullopt, {}, {});
         const auto* admitted = std::get_if<AdmissionResult>(&first);
-        ASSERT_NE(admitted, nullptr);
+        REQUIRE(admitted != nullptr);
 
         std::vector<CacheBlockRef> shared_pins =
             pool.AcquireBlocks(kIndexGroup, pool.NumEmptyLcmBlocks() * pool.Packing(kIndexGroup));
@@ -1820,8 +1842,8 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
             coordinator.Admit(coordinator.Prober().ProbePrefix({}), growth_demands, RequestProgress{}, {}, std::nullopt,
                               admitted->access_epoch, {}, {});
         const auto* failed_shortfall = std::get_if<AdmissionShortfall>(&failed_growth);
-        ASSERT_NE(failed_shortfall, nullptr);
-        EXPECT_EQ(*failed_shortfall, (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
+        REQUIRE(failed_shortfall != nullptr);
+        CHECK(*failed_shortfall == (AdmissionShortfall{.shared = true, .l1_mapped_host = false}));
 
         const std::vector<std::int32_t> tokens = MakeAlignedTokens(/*num_pages=*/2, /*granularity=*/2, /*start=*/1);
         const std::vector<std::string> hashes = scheduler.PrefixHashesForTokens(tokens);
@@ -1837,9 +1859,9 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
         const AdmissionOutcome published =
             coordinator.Admit(coordinator.Prober().ProbePrefix({}), publish_only, publish_progress, {}, std::nullopt,
                               admitted->access_epoch, {}, {});
-        ASSERT_TRUE(std::holds_alternative<AdmissionResult>(published));
-        EXPECT_TRUE(coordinator.GroupPrefixIndex(kHostGroup)
-                        .Contains(pool, CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{hashes.front()}}));
+        REQUIRE(std::holds_alternative<AdmissionResult>(published));
+        CHECK(coordinator.GroupPrefixIndex(kHostGroup)
+                  .Contains(pool, CacheKey{.group_id = kHostGroup, .content_hash = ContentHash{hashes.front()}}));
         coordinator.Free(tables);
     }
 
@@ -1853,11 +1875,11 @@ TEST(IndependentPoolTest, AdmissionOutcomeReportsSharedMappedMixedAndZeroShortfa
         });
         const ExecutionPlan plan = scheduler.NextExecutionPlan(options);
         const ForwardBatch* batch = FindForwardBatch(plan);
-        ASSERT_NE(batch, nullptr);
-        EXPECT_EQ(batch->request_ids, (std::vector<std::string>{"resident"}));
-        EXPECT_TRUE(plan.aborts.empty());
-        EXPECT_EQ(plan.Operations().size(), 1u);
-        EXPECT_EQ(scheduler.WaitingSize(), 1u);
+        REQUIRE(batch != nullptr);
+        CHECK(batch->request_ids == (std::vector<std::string>{"resident"}));
+        CHECK(plan.aborts.empty());
+        CHECK(plan.Operations().size() == 1u);
+        CHECK(scheduler.WaitingSize() == 1u);
     }
 }
 

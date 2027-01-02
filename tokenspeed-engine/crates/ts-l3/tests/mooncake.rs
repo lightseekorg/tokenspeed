@@ -269,6 +269,10 @@ impl Client {
             | Operation::Cancel { op_id } => *op_id,
         };
         self.executor().submit(&[operation]).unwrap();
+        self.wait(op_id)
+    }
+
+    fn wait(&self, op_id: u64) -> StorageCompletion {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             let completions = self.executor().poll().completions;
@@ -414,6 +418,43 @@ fn objects_outlive_their_writer() {
     assert!(reader.executor().delete_namespace());
     drop(reader);
     drop(owner);
+}
+
+#[test]
+fn short_final_block_does_not_transfer_padding() {
+    let _serial = serial();
+    let Some(library) = library() else {
+        return;
+    };
+    let master = master(&library);
+    let mut client = Client::start(
+        &library,
+        &setup(&master, 64 << 20),
+        layout(1, 0),
+        &unique("short-tail"),
+    );
+    // Two 64-byte blocks with only 17 useful bytes in the last one.
+    client.pool[..81].fill(0x31);
+    client.pool[81..128].fill(0xAB);
+    client.pool[128..256].fill(0xCD);
+    let keys = vec![key("image", 0), key("image", 1)];
+    let put = Operation::Put {
+        op_id: 1,
+        keys: keys.clone(),
+        host_blocks: vec![1, 2],
+    };
+    client.executor().submit_object(&put, 81).unwrap();
+    assert_eq!(client.wait(1).success, [true, true]);
+    let get = Operation::Get {
+        op_id: 2,
+        keys,
+        host_blocks: vec![3, 4],
+    };
+    client.executor().submit_object(&get, 81).unwrap();
+    assert_eq!(client.wait(2).success, [true, true]);
+    assert_eq!(&client.pool[128..209], &[0x31; 81]);
+    assert_eq!(&client.pool[209..256], &[0xCD; 47]);
+    assert!(client.executor().delete_namespace());
 }
 
 #[test]

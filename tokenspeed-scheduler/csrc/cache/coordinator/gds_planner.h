@@ -23,11 +23,11 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
-#include <vector>
 
 #include "cache/coordinator/admission_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/planned_eviction.h"
+#include "cache/core/cache_types.h"
 
 namespace tokenspeed {
 
@@ -39,5 +39,11 @@ std::optional<PlannedEviction> PlanGdsEviction(const CacheStore& store, GdsRankW
                                                const AdmissionCandidateConstraints& constraints,
                                                std::span<const BlockPlacementDemand> demands,
                                                CacheEvictionPlan& capacity, std::pmr::memory_resource* resource);
+
+// Compaction cannot choose an arbitrary logical victim to clear a fixed slot.
+// Only a duplicate or an orphan may be removed at that destination.
+std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
+                                                    const AdmissionCandidateConstraints& constraints,
+                                                    const CacheKey& key, std::pmr::memory_resource* resource);
 
 }  // namespace tokenspeed

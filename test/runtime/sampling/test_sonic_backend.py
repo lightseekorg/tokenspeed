@@ -110,7 +110,7 @@ def _backend_cls():
 def _make_config(vocab: int = VOCAB, max_n: int = MAX_N) -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=MAX_BS,
         max_draft_tokens_per_req=max_n,

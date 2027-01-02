@@ -204,6 +204,7 @@ def _supported(batch: int, window: int) -> bool:
         (1, 8, 4, 8),
         (1, 8, 8, 1),
         (1, 5, 3, 4),
+        (1, 6, 4, 4),
         # Two and three requests: the launch verifies with fewer value splits
         # than the split verify's plan. At twelve rows and more the tiles of
         # the CTAs that host no verify task load whole activation lines.
@@ -275,8 +276,8 @@ def test_padded_projection_is_refused():
 
 def test_no_recompile_across_steps():
     workspace = _workspace()
-    # One request of eight tokens, two of four and two of eight.
-    shapes = ((1, 8), (2, 4), (2, 8))
+    # One request of six or eight tokens, two of four, six or eight.
+    shapes = ((1, 6), (1, 8), (2, 4), (2, 6), (2, 8))
     cases = {
         shape: [
             _inputs(*shape, start, blocks, seed=start + blocks)

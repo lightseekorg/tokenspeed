@@ -63,3 +63,35 @@ def test_gate_reference_and_replay(rows):
         eager = normalized_dot_gate(*args, eps)
         capture.replay()
         torch.testing.assert_close(out.cpu(), eager.cpu(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an NPU")
+def test_gate_triton_npu_chunked_grid_above_65535():
+    """Verify NPU Triton chunking when tokens * hc exceeds 65,535 programs."""
+    # Non-128-multiple hidden width selects the portable Triton kernel rather
+    # than the TileKernels path, and 16,400 * 4 = 65,600 crosses the 65,535 cap.
+    rows, channels, hidden, eps = 16400, 4, 96, 1e-20
+    generator = torch.Generator().manual_seed(7)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=generator, dtype=torch.bfloat16)
+
+    h = rand(rows, channels, hidden)
+    kv = rand(rows, (channels + 1) * hidden)
+    qw, kw = rand(channels, hidden), rand(channels, hidden)
+    mask = torch.arange(rows) % 5 != 0
+    args = [x.npu() for x in (h, kv, qw, kw, mask)]
+    got = normalized_dot_gate(*args, eps).cpu()
+    key, value = kv.float().split([channels * hidden, hidden], dim=-1)
+    key = key.reshape_as(h)
+    x = h.float()
+    rstd = torch.rsqrt(x.square().mean(-1) + eps) * torch.rsqrt(
+        key.square().mean(-1) + eps
+    )
+    dot = (x * (qw.float() * kw.float()) * key).sum(-1) * rstd * hidden**-0.5
+    gate = torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot).sigmoid()
+    expected = (
+        x + gate.masked_fill(~mask[:, None], 0)[:, :, None] * value[:, None]
+    ).bfloat16()
+    torch.testing.assert_close(got, expected, atol=0.008, rtol=0.008)
+    torch.testing.assert_close(got[~mask], h[~mask], atol=0, rtol=0)

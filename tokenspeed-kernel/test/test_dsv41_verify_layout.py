@@ -357,7 +357,7 @@ def test_unsupported_layout_rejected(case):
 
 def test_cpu_layout_rejected():
     scores = torch.zeros(4, 5)
-    with pytest.raises(ValueError, match="GPU"):
+    with pytest.raises(ValueError, match="CUDA, ROCm or Ascend device"):
         verify_layout(
             scores,
             query_capacity=12,

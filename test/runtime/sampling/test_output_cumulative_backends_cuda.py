@@ -46,28 +46,22 @@ VOCAB = 32768
 POOL = 8
 
 
-@pytest.fixture(
-    params=["flashinfer", "flashinfer_full", "triton", "triton_full", "greedy"]
-)
+@pytest.fixture(params=["flashinfer", "deepinfer", "triton", "greedy"])
 def backend_pair(request):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
     )
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
     from tokenspeed.runtime.sampling.backends.triton import TritonSamplingBackend
-    from tokenspeed.runtime.sampling.backends.triton_full import (
-        TritonFullSamplingBackend,
-    )
 
+    if request.param == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires an NVIDIA CUDA GPU")
     implementations = {
         "flashinfer": FlashInferSamplingBackend,
-        "flashinfer_full": FlashInferFullSamplingBackend,
+        "deepinfer": DeepInferSamplingBackend,
         "triton": TritonSamplingBackend,
-        "triton_full": TritonFullSamplingBackend,
         "greedy": GreedySamplingBackend,
     }
     implementation = implementations[request.param]
@@ -180,7 +174,7 @@ def test_shared_metadata_preserves_tokens_and_logprobs(
     try:
         backend_name, create = backend_pair
         baseline, diagnostic = create(logprob_order=logprob_order)
-        with_bias = backend_name in {"flashinfer_full", "triton_full"}
+        with_bias = backend_name in {"deepinfer"}
         generator = torch.Generator(device="cuda").manual_seed(104)
         logits = torch.randn(4, VOCAB, generator=generator, device="cuda")
         frontier = torch.zeros(POOL + 1, dtype=torch.int32, device="cuda")

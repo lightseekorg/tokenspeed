@@ -18,9 +18,13 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""CuTe DSL launchers for sparse KV residency, with cached dynamic-row executors."""
+"""CuTe DSL launchers for KV cache transfers with cached dynamic-row executors."""
+
+from typing import NamedTuple
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
+from tokenspeed_kernel.ops.kvcache.huffman import STREAM_BYTES, _check, _check_host_rows
 from tokenspeed_kernel.platform import ArchVersion, CapabilityRequirement
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -65,6 +69,136 @@ def _launch(key, factory, args, device):
             compiled = cute.compile(factory(), *args, stream)
             _COMPILED[cache_key] = compiled
         compiled(*args, stream)
+
+
+# Space per warp for consecutive output words. A long window splits in
+# half, so even eight streams of 11-bit codes plus alignment always fit.
+_WINDOW_WORDS = 1824
+
+
+class _HuffmanLayout(NamedTuple):
+    width: int
+    streams: int
+    channels: int
+    entries: int
+    relative_words: int
+    start_words: int
+    warps: int
+    window_words: int
+
+
+def _huffman_layout(
+    layers, tokens, channels, codebooks, shared_bytes
+) -> _HuffmanLayout | None:
+    width, remainder = divmod(tokens * channels, STREAM_BYTES)
+    streams = 2 * layers * width
+    # Each scan covers 32 complete streams. The inner loop reuses the
+    # channel assignments across consecutive tiles of 16 symbols.
+    if remainder or not streams or streams % 32 or streams > 65535:
+        return None
+    period, remainder = divmod(channels, width)
+    if remainder or not period or 16 % period:
+        return None
+
+    # The two scans each need an end marker. Pad the first array so that
+    # the second still starts on a 16-byte boundary.
+    entries = 256 * codebooks
+    relative_words = streams + 1
+    padded_relative_words = (relative_words + 3) // 4 * 4
+    start_words = streams // 32 + 1
+    window_space = shared_bytes // 4 - entries - padded_relative_words - start_words
+    warps = min(32, streams // 16, window_space // _WINDOW_WORDS)
+    if warps < 1:
+        return None
+    return _HuffmanLayout(
+        width=width,
+        streams=streams,
+        channels=channels,
+        entries=entries,
+        relative_words=relative_words,
+        start_words=start_words,
+        warps=warps,
+        window_words=_WINDOW_WORDS,
+    )
+
+
+@register_kernel(
+    "kvcache",
+    "plan_huffman_write",
+    name="cute_dsl_plan_huffman_write",
+    solution="cute_dsl",
+    capability=CapabilityRequirement(
+        min_arch_version=ArchVersion(9, 0), vendors=frozenset({"nvidia"})
+    ),
+    signatures=format_signatures("pages", "dense", {torch.uint8}),
+    availability=lambda: has_optional_package("cutlass", "cuda", "cuda.bindings"),
+    priority=Priority.PERFORMANT,
+)
+def cute_dsl_plan_huffman_write(
+    arena, fields, groups, enc, host_slots, host_tails, *, tokens_per_page
+):
+    """Bind pool geometry once. Resolve pointers and the write stream at each launch."""
+    device = arena.device
+    _, layers, channels = groups.shape
+    _, pack, parts, words = host_slots.shape
+    codebooks = len(enc)
+    layout = _huffman_layout(
+        layers,
+        tokens_per_page,
+        channels,
+        codebooks,
+        torch.cuda.get_device_properties(device).shared_memory_per_block_optin,
+    )
+    # Distinct Host destinations bound the grid even for the largest batch.
+    if layout is None or host_slots.shape[0] * pack * parts >= 2**31:
+        return None
+
+    import cutlass
+    from tokenspeed_kernel.ops.kvcache._cute_dsl.huffman import HuffmanWrite
+
+    _check(arena, torch.uint8, (arena.numel(),), device)
+    _check(fields, torch.int64, (2, layers, 2), device)
+    _check(groups, torch.uint8, (2, layers, channels), device)
+    _check(enc, torch.int32, (codebooks, 256), device)
+    _check_host_rows(host_slots, host_tails)
+    if (
+        device.type != "cuda"
+        or host_tails.ndim != 2
+        or not 1 <= codebooks <= 256
+        or words < 1 + layout.streams
+        or host_tails.shape[1] != layout.streams * STREAM_BYTES - 4 * (words - 1)
+    ):
+        raise ValueError("inconsistent Huffman page layout")
+
+    def write(pairs, tail_ids):
+        pages = len(pairs) * parts
+        _check(pairs, torch.int64, (len(pairs), 2), device)
+        _check(tail_ids, torch.int32, (pages,), device)
+        if not pages:
+            return
+        ptrs = (
+            _ptr(arena, cutlass.Uint8),
+            _ptr(fields, cutlass.Int64),
+            _ptr(groups, cutlass.Uint8),
+            _ptr(enc, cutlass.Int32),
+            _ptr(pairs, cutlass.Int64),
+            _ptr(tail_ids, cutlass.Int32),
+            _ptr(host_slots, cutlass.Uint32),
+            _ptr(host_tails, cutlass.Uint8),
+        )
+        _launch(
+            ("huffman_write", layout, pack, parts, words),
+            lambda: HuffmanWrite(layout, pack=pack, parts=parts, words=words),
+            (
+                ptrs,
+                cutlass.Int32(pages),
+                cutlass.Int64(host_slots.stride(0)),
+                cutlass.Int64(host_tails.stride(0)),
+            ),
+            device,
+        )
+
+    return write
 
 
 @register_kernel(

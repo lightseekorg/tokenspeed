@@ -34,10 +34,12 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <utility>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/core/fixed_slot_resource.h"
 #include "cache/core/prefetch.h"
@@ -49,6 +51,8 @@
 #include "utils.h"
 
 namespace tokenspeed {
+
+struct CacheCoordinatorTestAccess;
 
 // The tree of published prefix boundaries, shared by every tier: one node per
 // content hash some tier indexes or an eviction write-back is bringing to the
@@ -96,6 +100,8 @@ public:
         // Queue the nodes that may have died for the coordinator's collection
         // (write_back_evictions).
         bool queue_dead_candidates;
+        // Maintain per-bucket aged Host State orders (checkpoint_retention_requests > 0).
+        bool checkpoint_retention_enabled;
     };
 
     // What an index entry stands for in its node: its tier and the kind of its
@@ -185,6 +191,84 @@ public:
     };
     using DeviceOrder = std::pmr::map<DeviceRank, DeviceSegment>;
 
+    // Host State checkpoints partitioned by exact Host-segment victim bucket
+    // (demoted, Disk-clean, tail, aligned) so `HostCache::planHostSegments`
+    // pulls only the lowest-ranked Host checkpoints instead of scanning every
+    // Host State entry. Keeping the demoted sub-buckets separate lets a
+    // runtime toggle of checkpoint demotion map each bucket to one fixed
+    // VictimClass without reindexing.
+    enum class HostStateBucket : std::uint8_t {
+        kDemotedClean = 0,
+        kDemotedTail = 1,
+        kDemotedAligned = 2,
+        kClean = 3,
+        kTail = 4,
+        kAligned = 5,
+    };
+    static constexpr std::size_t kNumHostStateBuckets = 6;
+
+    struct HostStateKey {
+        std::uint64_t state_epoch{0};
+        std::int32_t boundary_tokens{0};
+        std::int32_t first_lcm_block_id{0};
+        std::int32_t first_slot_index{0};
+
+        auto operator<=>(const HostStateKey&) const noexcept = default;
+    };
+
+    // Cutoff-independent aged rank inside one HostStateBucket: deeper distance
+    // first (`-aged_distance`), then older State epoch and location tie-breaks.
+    struct AgedHostStateKey {
+        std::int32_t neg_aged_distance{0};
+        std::uint64_t state_epoch{0};
+        std::int32_t boundary_tokens{0};
+        std::int32_t first_lcm_block_id{0};
+        std::int32_t first_slot_index{0};
+
+        auto operator<=>(const AgedHostStateKey&) const noexcept = default;
+    };
+
+    struct HostStateMember {
+        const CacheBlockRef* block{nullptr};
+        const std::uint64_t* epoch{nullptr};
+        const bool* demoted{nullptr};
+        std::uint32_t group_id{0};
+        bool on_disk{false};
+    };
+
+    using HostStateOrder = std::pmr::map<HostStateKey, Node*>;
+    using AgedHostStateOrder = std::pmr::map<AgedHostStateKey, Node*>;
+
+    struct HostStateState {
+        HostStateState(Node& owner, std::pmr::memory_resource* resource) noexcept : node{&owner}, members{resource} {}
+        HostStateState(const HostStateState&) = delete;
+        HostStateState& operator=(const HostStateState&) = delete;
+
+        Node* node{nullptr};
+        std::pmr::vector<HostStateMember> members;
+        HostStateBucket bucket{HostStateBucket::kAligned};
+        HostStateOrder::iterator position{};
+        std::int32_t aged_distance{0};
+        AgedHostStateOrder::iterator aged_position{};
+        // Wrapped in std::optional so suspending/clearing uses move-construction
+        // and destruction (std::pmr::polymorphic_allocator is non-assignable,
+        // which disables node_type::operator= on libc++).
+        std::optional<HostStateOrder::node_type> suspended_node;
+        std::optional<AgedHostStateOrder::node_type> suspended_aged_node;
+        const CacheBlockRef* suspended_pin_block{nullptr};
+        Node* prev_dead_host_state{nullptr};
+        Node* next_dead_host_state{nullptr};
+        Node* prev_host_device_ckpt{nullptr};
+        Node* next_host_device_ckpt{nullptr};
+        std::uint64_t indexed_tail_epoch{0};
+        Node* prev_host_tail_in_epoch{nullptr};
+        Node* next_host_tail_in_epoch{nullptr};
+        std::pmr::list<HostStateState>::iterator storage_it{};
+        // Declared last so destruction cancels any unique-owner observation
+        // before the order handles or member pointers go away.
+        CacheBlockUniqueObserver pin_observer;
+    };
+
     struct Node {
         Node(const ContentHash& hash, BoundaryTree& tree)
             : hash{hash},
@@ -272,6 +356,34 @@ public:
             return device_segment_->second.members;
         }
 
+        std::span<const HostStateMember> HostStateMembers() const noexcept {
+            return host_state_ == nullptr ? std::span<const HostStateMember>{}
+                                          : std::span<const HostStateMember>{host_state_->members};
+        }
+        std::uint64_t LatestStateAccessEpoch() const noexcept { return latest_state_access_epoch_; }
+        const Node* NextDeadHostState() const noexcept {
+            return host_state_ == nullptr ? nullptr : host_state_->next_dead_host_state;
+        }
+        const Node* NextHostDeviceCheckpoint() const noexcept {
+            return host_state_ == nullptr ? nullptr : host_state_->next_host_device_ckpt;
+        }
+        const Node* NextHostTailInEpoch() const noexcept {
+            return host_state_ == nullptr ? nullptr : host_state_->next_host_tail_in_epoch;
+        }
+        bool IsHostStateSuspended() const noexcept {
+            return host_state_ != nullptr && host_state_->suspended_node.has_value();
+        }
+
+        void AttachHostStateMember(HostStateMember member) { tree_->attachHostStateMember(*this, member); }
+        void DetachHostStateMember(const CacheBlockRef& block) noexcept { tree_->detachHostStateMember(*this, block); }
+        void OnHostStateBlockWillChange(const CacheBlockRef& block) noexcept {
+            tree_->onHostStateBlockWillChange(*this, block);
+        }
+        void OnHostStateMemberChange() noexcept { tree_->onHostStateMemberChange(*this); }
+        void SetHostStateMemberOnDisk(std::uint32_t group_id, bool on_disk) noexcept {
+            tree_->setHostStateMemberOnDisk(*this, group_id, on_disk);
+        }
+
         // A ranked index entry owns its membership. It borrows the entry's
         // block and epoch until that entry detaches, before its hold is dropped.
         void AttachDeviceMember(DeviceMember member) {
@@ -337,10 +449,6 @@ public:
         // through its hash gives it its boundary (LinkPublication).
         std::int32_t boundary_tokens{0};
         std::int32_t tail_tokens{0};
-        // One request owns each access epoch. Checkpoints acquired or
-        // published by that request follow the same token history. Keep the
-        // latest State access while either tier still holds this boundary.
-        std::uint64_t latest_state_access_epoch{0};
         // By CacheTier: how many boundaries in the subtree, this node
         // included, have a checkpoint on that tier (a boundary counts once,
         // however many State groups hold one there).
@@ -362,10 +470,19 @@ public:
         // copying one again is a recopy.
         std::uint64_t written_back_group_bits{0};
         RouteSummary routes;
+        // Checkpointless Host leaf list pointers
+        // (OnHost && children_on_host == 0 && checkpoint_boundaries_in_subtree[kHost] == 0).
+        Node* prev_checkpointless_host_leaf{nullptr};
+        Node* next_checkpointless_host_leaf{nullptr};
+        // Device checkpoint list pointers (state_entries_[kDevice] > 0, when
+        // Host State ranking is active).
+        Node* prev_device_checkpoint{nullptr};
+        Node* next_device_checkpoint{nullptr};
 
     private:
         friend class BoundaryTree;
         friend class Hold;
+        friend struct CacheCoordinatorTestAccess;
 
         void rekeyDeviceSegment() noexcept {
             const auto& members = device_segment_->second.members;
@@ -392,6 +509,10 @@ public:
         }
 
         DeviceOrder::iterator device_segment_;
+        // One request owns each access epoch. Checkpoints acquired or
+        // published by that request follow the same token history. Keep the
+        // latest State access while either tier still holds this boundary.
+        std::uint64_t latest_state_access_epoch_{0};
 
         // What holds the node, written only through its holds: index entries
         // by tier, and those of State and of prefix-closed groups among them;
@@ -408,6 +529,7 @@ public:
         std::int32_t publications_{0};
         bool locally_dead_or_gap_{false};
         BoundaryTree* tree_;
+        HostStateState* host_state_{nullptr};
     };
 
     void EnableDeviceSegmentRanking() {
@@ -507,7 +629,122 @@ public:
 
     // `checkpoints` (null: none) receives every change of a State
     // checkpoint's residency; it must outlive every hold.
-    BoundaryTree(Config config, CheckpointTree* checkpoints) : config_{config}, checkpoints_{checkpoints} {}
+    BoundaryTree(Config config, CheckpointTree* checkpoints) : config_{config}, checkpoints_{checkpoints} {
+        if (config_.has_host_tier && config_.num_state_groups > 0) {
+            enableHostStateRanking();
+        }
+    }
+    // `checkpoints_` (if non-null) must outlive `BoundaryTree` (enforced by
+    // member declaration order in `CacheStore`).
+    ~BoundaryTree() {
+        if (checkpoints_ != nullptr) {
+            checkpoints_->SetHostAgedDistanceObserver(nullptr, nullptr);
+        }
+    }
+
+    bool RanksHostStateSegments() const noexcept { return host_state_ranking_.has_value(); }
+    bool TracksAgedHostState() const noexcept {
+        return host_state_ranking_.has_value() && config_.checkpoint_retention_enabled;
+    }
+    const HostStateOrder& RankedHostStateBucket(HostStateBucket bucket) const noexcept {
+        if (host_state_ranking_) {
+            return host_state_ranking_->buckets[static_cast<std::size_t>(bucket)];
+        }
+        static const HostStateOrder empty;
+        return empty;
+    }
+    const AgedHostStateOrder& RankedAgedHostStateBucket(HostStateBucket bucket) const noexcept {
+        if (host_state_ranking_) {
+            return host_state_ranking_->aged_buckets[static_cast<std::size_t>(bucket)];
+        }
+        static const AgedHostStateOrder empty;
+        return empty;
+    }
+    const Node* FirstCheckpointlessHostLeaf() const noexcept { return first_checkpointless_host_leaf_; }
+    const Node* FirstDeadHostState() const noexcept {
+        return host_state_ranking_ ? host_state_ranking_->first_dead_host_state : nullptr;
+    }
+    const Node* FirstHostDeviceCheckpoint() const noexcept {
+        return host_state_ranking_ ? host_state_ranking_->first_host_device_ckpt : nullptr;
+    }
+    const std::unordered_set<std::uint64_t>& ActiveSupersededTailEpochs() const noexcept {
+        if (host_state_ranking_) {
+            return host_state_ranking_->active_superseded_epochs;
+        }
+        static const std::unordered_set<std::uint64_t> empty;
+        return empty;
+    }
+    const Node* FirstHostTailAtStateEpoch(std::uint64_t epoch) const noexcept {
+        if (!host_state_ranking_ || epoch == 0) {
+            return nullptr;
+        }
+        const auto it = host_state_ranking_->host_tails_by_epoch.find(epoch);
+        return it == host_state_ranking_->host_tails_by_epoch.end() ? nullptr : it->second;
+    }
+    std::span<const Node* const> DeviceCheckpointsAtStateEpoch(std::uint64_t epoch) const noexcept {
+        if (!host_state_ranking_ || epoch == 0) {
+            return {};
+        }
+        const auto it = host_state_ranking_->device_ckpts_by_epoch.find(epoch);
+        return it == host_state_ranking_->device_ckpts_by_epoch.end() ? std::span<const Node* const>{}
+                                                                      : std::span<const Node* const>{it->second};
+    }
+
+    // Monotonically raises `node`'s latest State access epoch and keeps
+    // superseded-tail epoch indexing in sync.
+    void RaiseLatestStateAccessEpoch(Node& node, std::uint64_t epoch) {
+        if (epoch <= node.latest_state_access_epoch_) {
+            return;
+        }
+        const std::uint64_t old_epoch = node.latest_state_access_epoch_;
+        node.latest_state_access_epoch_ = epoch;
+        if (!host_state_ranking_) {
+            return;
+        }
+        if (node.state_entries_[kDevice] > 0 && host_state_ranking_->device_ckpts_seeded) {
+            if (old_epoch != 0) {
+                removeDeviceCheckpointFromEpoch(node, old_epoch);
+            }
+            addDeviceCheckpointToEpoch(node, epoch);
+        }
+        if (node.host_state_ != nullptr && node.tail_tokens > 0) {
+            syncHostTailEpoch(node);
+        }
+    }
+
+    // Lazily suspends a pinned Host State boundary out of its ordered bucket
+    // (and aged bucket, if aged) until `pin_block` returns to unique ownership
+    // (re-inserted without allocating by the unique-owner callback).
+    void SuspendHostStateSegment(Node& node, const CacheBlockRef& pin_block) noexcept {
+        if (!host_state_ranking_ || node.host_state_ == nullptr || pin_block.unique()) {
+            return;
+        }
+        HostStateState& state = *node.host_state_;
+        if (state.suspended_node.has_value()) {
+            return;
+        }
+        auto& ranking = *host_state_ranking_;
+        const auto idx = static_cast<std::size_t>(state.bucket);
+        auto& order = ranking.buckets[idx];
+        auto& hint = ranking.hints[idx];
+        if (hint == state.position) {
+            hint = (state.position == std::prev(order.end())) ? order.end() : std::next(state.position);
+        }
+        state.suspended_node.emplace(order.extract(state.position));
+        state.position = order.end();
+        if (state.aged_distance > 0) {
+            auto& aged_order = ranking.aged_buckets[idx];
+            auto& aged_hint = ranking.aged_hints[idx];
+            if (aged_hint == state.aged_position) {
+                aged_hint = (state.aged_position == std::prev(aged_order.end())) ? aged_order.end()
+                                                                                 : std::next(state.aged_position);
+            }
+            state.suspended_aged_node.emplace(aged_order.extract(state.aged_position));
+            state.aged_position = aged_order.end();
+        }
+        state.suspended_pin_block = &pin_block;
+        state.pin_observer.Observe(pin_block, resumeHostState, &state);
+    }
 
     void SetGdsEnabled(bool enabled) {
         _assert(!invalidating_disk_entries_, "cannot toggle GDS tracking during bulk Disk invalidation");
@@ -516,9 +753,13 @@ public:
         }
         gds_enabled_ = enabled;
         if (gds_enabled_) {
+            disableHostStateRanking();
             rebuildGdsSubtreeState();
         } else {
             clearGdsSubtreeState();
+            if (config_.has_host_tier && config_.num_state_groups > 0) {
+                enableHostStateRanking();
+            }
         }
     }
     bool GdsEnabled() const noexcept { return gds_enabled_; }
@@ -726,10 +967,16 @@ public:
         std::optional<TailTable::Tail> dropped = tails_.Add(prior, tail_tokens, hash);
         if (Node* added = Find(hash)) {
             refreshDeadFlag(*added);
+            if (added->host_state_ != nullptr) {
+                syncDeadHostState(*added);
+            }
         }
         if (dropped) {
             if (Node* evicted = Find(dropped->hash)) {
                 refreshDeadFlag(*evicted);
+                if (evicted->host_state_ != nullptr) {
+                    syncDeadHostState(*evicted);
+                }
             }
         }
         return dropped;
@@ -794,8 +1041,21 @@ public:
     void ClearAfterCacheClear() {
         _assert(nodes_.empty(), "a cleared cache leaves no boundary node behind");
         _assert(locally_dead_or_gap_nodes_ == 0, "a cleared cache leaves no dead/gap boundary count");
+        _assert(first_checkpointless_host_leaf_ == nullptr && last_checkpointless_host_leaf_ == nullptr,
+                "a cleared cache leaves no checkpointless host leaf behind");
+        _assert(first_device_checkpoint_ == nullptr && last_device_checkpoint_ == nullptr,
+                "a cleared cache leaves no device checkpoint behind");
         _assert(first_disk_orphan_ == nullptr && last_disk_orphan_ == nullptr,
                 "a cleared cache leaves no disk orphan behind");
+        if (host_state_ranking_) {
+            _assert(host_state_ranking_->states.empty() && host_state_ranking_->first_dead_host_state == nullptr &&
+                        host_state_ranking_->first_host_device_ckpt == nullptr &&
+                        host_state_ranking_->host_tails_by_epoch.empty() &&
+                        host_state_ranking_->device_ckpts_by_epoch.empty() &&
+                        host_state_ranking_->active_superseded_epochs.empty(),
+                    "a cleared cache leaves no Host State ranking state behind");
+            host_state_ranking_->device_ckpts_seeded = false;
+        }
         tails_.Clear();
         dead_candidates_.clear();
         if (!route_changes_.subtrees.empty()) route_changes_.subtrees.clear();
@@ -861,6 +1121,7 @@ private:
             moves_checkpoint ? CheckpointResidency(node) : CheckpointTree::Residency{};
         const std::array<bool, kNumCacheTiers> had_checkpoint{node.HasCheckpoint(kDevice), node.HasCheckpoint(kHost),
                                                               node.HasCheckpoint(kDisk)};
+        const bool had_device_state = node.state_entries_[kDevice] > 0;
         const bool track_gds = gds_enabled_ && !invalidating_disk_entries_;
         const bool old_has_any = track_gds && node.HasAnyCkptInSubtree();
         const bool old_has_lower = track_gds && node.HasLowerCkptInSubtree();
@@ -905,6 +1166,10 @@ private:
                 countCheckpointBoundary(node, tier, had_checkpoint[tier] ? -1 : 1);
                 checkpoint_flipped = true;
             }
+        }
+        const bool has_device_state = node.state_entries_[kDevice] > 0;
+        if (host_state_ranking_ && has_device_state != had_device_state) {
+            onDeviceCheckpointPresenceChanged(node, has_device_state);
         }
         if (track_gds) {
             updateDiskOrphanList(node, was_disk_orphan);
@@ -1024,6 +1289,9 @@ private:
                 node.boundary_tokens = boundary_tokens;
                 node.tail_tokens = tail_tokens;
                 refreshDeadFlag(node);
+                if (node.host_state_ != nullptr) {
+                    refreshHostStateNode(node);
+                }
                 if (track_routes_) route_changes_.subtrees.insert(node.hash);
                 if (auto* sink = PrefixMutations()) {
                     sink->Emit(PrefixMutationEvent{
@@ -1072,6 +1340,9 @@ private:
                     for (const std::size_t tier : kTiers) {
                         ancestor->checkpoint_boundaries_in_subtree[tier] += node.checkpoint_boundaries_in_subtree[tier];
                     }
+                    if (node.checkpoint_boundaries_in_subtree[kHost] > 0) {
+                        syncCheckpointlessHostLeaf(*ancestor);
+                    }
                     refreshDeadFlag(*ancestor);
                     if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
                         lower_tier_entries_observer_(ancestor->hash);
@@ -1099,6 +1370,9 @@ private:
             last_root_ = &node;
         }
         refreshDeadFlag(node);
+        if (node.host_state_ != nullptr) {
+            refreshHostStateNode(node);
+        }
         if (auto* sink = PrefixMutations()) {
             sink->Emit(PrefixMutationEvent{
                 .kind = PrefixMutationKind::kBoundaryLink,
@@ -1119,7 +1393,43 @@ private:
         }
         const bool notify =
             config_.num_state_groups > 0 && config_.has_disk_tier && static_cast<bool>(lower_tier_entries_observer_);
-        for (Node* ancestor = &node; ancestor != nullptr; ancestor = ancestor->parent) {
+        // Avoid per-ancestor checkpointless-leaf checks on the deep Device walk
+        // and once no checkpointless Host leaves remain on a kHost addition.
+        Node* ancestor = &node;
+        if (tier == kHost) {
+            if (delta > 0) {
+                for (; ancestor != nullptr && first_checkpointless_host_leaf_ != nullptr; ancestor = ancestor->parent) {
+                    const bool was_maybe_disk_only = notify && ancestor->MaybeStateDiskOnly();
+                    ancestor->checkpoint_boundaries_in_subtree[kHost] += delta;
+                    FatalCheck(ancestor->checkpoint_boundaries_in_subtree[kHost] >= 0,
+                               "a subtree holds a negative number of checkpoint boundaries");
+                    if (ancestor->prev_checkpointless_host_leaf != nullptr ||
+                        first_checkpointless_host_leaf_ == ancestor) {
+                        syncCheckpointlessHostLeaf(*ancestor);
+                    }
+                    refreshDeadFlag(*ancestor);
+                    if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
+                        lower_tier_entries_observer_(ancestor->hash);
+                    }
+                }
+            } else if (first_host_leaf_ != nullptr) {
+                for (; ancestor != nullptr; ancestor = ancestor->parent) {
+                    const bool was_maybe_disk_only = notify && ancestor->MaybeStateDiskOnly();
+                    ancestor->checkpoint_boundaries_in_subtree[kHost] += delta;
+                    FatalCheck(ancestor->checkpoint_boundaries_in_subtree[kHost] >= 0,
+                               "a subtree holds a negative number of checkpoint boundaries");
+                    if (ancestor->checkpoint_boundaries_in_subtree[kHost] == 0) {
+                        syncCheckpointlessHostLeaf(*ancestor);
+                    }
+                    refreshDeadFlag(*ancestor);
+                    if (notify && ancestor->MaybeStateDiskOnly() != was_maybe_disk_only) {
+                        lower_tier_entries_observer_(ancestor->hash);
+                    }
+                }
+                return;
+            }
+        }
+        for (; ancestor != nullptr; ancestor = ancestor->parent) {
             const bool was_maybe_disk_only = notify && ancestor->MaybeStateDiskOnly();
             ancestor->checkpoint_boundaries_in_subtree[tier] += delta;
             FatalCheck(ancestor->checkpoint_boundaries_in_subtree[tier] >= 0,
@@ -1155,12 +1465,524 @@ private:
             node.prev_host_leaf = last_host_leaf_;
             (last_host_leaf_ != nullptr ? last_host_leaf_->next_host_leaf : first_host_leaf_) = &node;
             last_host_leaf_ = &node;
+            syncCheckpointlessHostLeaf(node);
             return;
         }
         (node.prev_host_leaf != nullptr ? node.prev_host_leaf->next_host_leaf : first_host_leaf_) = node.next_host_leaf;
         (node.next_host_leaf != nullptr ? node.next_host_leaf->prev_host_leaf : last_host_leaf_) = node.prev_host_leaf;
         node.prev_host_leaf = nullptr;
         node.next_host_leaf = nullptr;
+        syncCheckpointlessHostLeaf(node);
+    }
+
+    void syncCheckpointlessHostLeaf(Node& node) noexcept {
+        const bool was_in = node.prev_checkpointless_host_leaf != nullptr || first_checkpointless_host_leaf_ == &node;
+        const bool now_in = isHostLeaf(node) && node.checkpoint_boundaries_in_subtree[kHost] == 0;
+        if (now_in == was_in) {
+            return;
+        }
+        if (now_in) {
+            node.prev_checkpointless_host_leaf = last_checkpointless_host_leaf_;
+            (last_checkpointless_host_leaf_ != nullptr ? last_checkpointless_host_leaf_->next_checkpointless_host_leaf
+                                                       : first_checkpointless_host_leaf_) = &node;
+            last_checkpointless_host_leaf_ = &node;
+            return;
+        }
+        (node.prev_checkpointless_host_leaf != nullptr
+             ? node.prev_checkpointless_host_leaf->next_checkpointless_host_leaf
+             : first_checkpointless_host_leaf_) = node.next_checkpointless_host_leaf;
+        (node.next_checkpointless_host_leaf != nullptr
+             ? node.next_checkpointless_host_leaf->prev_checkpointless_host_leaf
+             : last_checkpointless_host_leaf_) = node.prev_checkpointless_host_leaf;
+        node.prev_checkpointless_host_leaf = nullptr;
+        node.next_checkpointless_host_leaf = nullptr;
+    }
+
+    static std::pair<HostStateBucket, HostStateKey> computeHostStateRank(const HostStateState& state) noexcept {
+        FatalCheck(!state.members.empty(), "a ranked Host State boundary has at least one member");
+        std::uint64_t state_epoch = 0;
+        bool all_demoted = true;
+        bool all_on_disk = true;
+        for (const HostStateMember& member : state.members) {
+            state_epoch = std::max(state_epoch, *member.epoch);
+            all_demoted = all_demoted && *member.demoted;
+            all_on_disk = all_on_disk && member.on_disk;
+        }
+        const bool is_tail = state.node->tail_tokens > 0;
+        HostStateBucket bucket = HostStateBucket::kAligned;
+        if (all_demoted) {
+            bucket = all_on_disk ? HostStateBucket::kDemotedClean
+                                 : (is_tail ? HostStateBucket::kDemotedTail : HostStateBucket::kDemotedAligned);
+        } else if (all_on_disk) {
+            bucket = HostStateBucket::kClean;
+        } else if (is_tail) {
+            bucket = HostStateBucket::kTail;
+        }
+        const CacheBlockLocation first_loc = (*state.members.front().block)->Location();
+        return {bucket, HostStateKey{.state_epoch = state_epoch,
+                                     .boundary_tokens = state.node->boundary_tokens,
+                                     .first_lcm_block_id = first_loc.lcm_block_id,
+                                     .first_slot_index = first_loc.slot_index}};
+    }
+
+    static AgedHostStateKey makeAgedHostStateKey(std::int32_t aged_distance, const HostStateKey& key) noexcept {
+        return AgedHostStateKey{.neg_aged_distance = -aged_distance,
+                                .state_epoch = key.state_epoch,
+                                .boundary_tokens = key.boundary_tokens,
+                                .first_lcm_block_id = key.first_lcm_block_id,
+                                .first_slot_index = key.first_slot_index};
+    }
+
+    static void onCheckpointHostAgedDistance(void* context, const ContentHash& hash, std::int32_t distance) noexcept {
+        static_cast<BoundaryTree*>(context)->onHostAgedDistanceChanged(hash, distance);
+    }
+
+    void enableHostStateRanking() {
+        if (host_state_ranking_) {
+            return;
+        }
+        host_state_ranking_.emplace();
+        if (checkpoints_ != nullptr && config_.checkpoint_retention_enabled) {
+            checkpoints_->SetHostAgedDistanceObserver(onCheckpointHostAgedDistance, this);
+        }
+        for (Node& node : node_storage_) {
+            if (node.state_entries_[kDevice] > 0) {
+                node.prev_device_checkpoint = last_device_checkpoint_;
+                (last_device_checkpoint_ != nullptr ? last_device_checkpoint_->next_device_checkpoint
+                                                    : first_device_checkpoint_) = &node;
+                last_device_checkpoint_ = &node;
+            }
+        }
+    }
+
+    void disableHostStateRanking() noexcept {
+        if (!host_state_ranking_) {
+            return;
+        }
+        FatalCheck(host_state_ranking_->states.empty(),
+                   "disable Host State ranking before publishing Host checkpoints");
+        if (checkpoints_ != nullptr) {
+            checkpoints_->SetHostAgedDistanceObserver(nullptr, nullptr);
+        }
+        for (Node* cur = first_device_checkpoint_; cur != nullptr;) {
+            Node* next = cur->next_device_checkpoint;
+            cur->prev_device_checkpoint = nullptr;
+            cur->next_device_checkpoint = nullptr;
+            cur = next;
+        }
+        first_device_checkpoint_ = nullptr;
+        last_device_checkpoint_ = nullptr;
+        host_state_ranking_.reset();
+    }
+
+    static void resumeHostState(void* context) noexcept {
+        auto& state = *static_cast<HostStateState*>(context);
+        state.suspended_pin_block = nullptr;
+        if (!state.suspended_node.has_value()) {
+            return;
+        }
+        auto& ranking = *state.node->tree_->host_state_ranking_;
+        const auto idx = static_cast<std::size_t>(state.bucket);
+        auto& order = ranking.buckets[idx];
+        auto& hint = ranking.hints[idx];
+        hint = order.insert(hint, std::move(*state.suspended_node));
+        state.suspended_node.reset();
+        FatalCheck(hint->second == state.node, "a resumed Host State boundary keeps its unique rank");
+        state.position = hint;
+        if (state.suspended_aged_node.has_value()) {
+            auto& aged_order = ranking.aged_buckets[idx];
+            auto& aged_hint = ranking.aged_hints[idx];
+            aged_hint = aged_order.insert(aged_hint, std::move(*state.suspended_aged_node));
+            state.suspended_aged_node.reset();
+            FatalCheck(aged_hint->second == state.node, "a resumed aged Host State boundary keeps its unique rank");
+            state.aged_position = aged_hint;
+        }
+    }
+
+    void eraseHostStateOrderNode(HostStateState& state) noexcept {
+        auto& ranking = *host_state_ranking_;
+        const auto idx = static_cast<std::size_t>(state.bucket);
+        auto& order = ranking.buckets[idx];
+        auto& hint = ranking.hints[idx];
+        if (hint == state.position) {
+            hint = (state.position == std::prev(order.end())) ? order.end() : std::next(state.position);
+        }
+        order.erase(state.position);
+        state.position = order.end();
+    }
+
+    void eraseAgedHostStateOrderNode(HostStateState& state) noexcept {
+        auto& ranking = *host_state_ranking_;
+        const auto idx = static_cast<std::size_t>(state.bucket);
+        auto& aged_order = ranking.aged_buckets[idx];
+        auto& aged_hint = ranking.aged_hints[idx];
+        if (aged_hint == state.aged_position) {
+            aged_hint = (state.aged_position == std::prev(aged_order.end())) ? aged_order.end()
+                                                                             : std::next(state.aged_position);
+        }
+        aged_order.erase(state.aged_position);
+        state.aged_position = aged_order.end();
+    }
+
+    void rekeyHostState(HostStateState& state) noexcept {
+        const auto [new_bucket, new_key] = computeHostStateRank(state);
+        if (state.suspended_node.has_value()) {
+            state.bucket = new_bucket;
+            state.suspended_node->key() = new_key;
+            if (state.suspended_aged_node.has_value()) {
+                state.suspended_aged_node->key() = makeAgedHostStateKey(state.aged_distance, new_key);
+            }
+            return;
+        }
+        if (new_bucket == state.bucket && new_key == state.position->first) {
+            return;
+        }
+        auto& ranking = *host_state_ranking_;
+        const auto old_idx = static_cast<std::size_t>(state.bucket);
+        auto& old_order = ranking.buckets[old_idx];
+        auto& old_hint = ranking.hints[old_idx];
+        if (old_hint == state.position) {
+            old_hint = (state.position == std::prev(old_order.end())) ? old_order.end() : std::next(state.position);
+        }
+        auto handle = old_order.extract(state.position);
+        handle.key() = new_key;
+        const auto new_idx = static_cast<std::size_t>(new_bucket);
+        auto& new_order = ranking.buckets[new_idx];
+        auto& new_hint = ranking.hints[new_idx];
+        new_hint = new_order.insert(new_hint, std::move(handle));
+        FatalCheck(new_hint->second == state.node, "a Host State boundary has a unique eviction rank");
+        if (state.aged_distance > 0) {
+            auto& old_aged = ranking.aged_buckets[old_idx];
+            auto& old_aged_hint = ranking.aged_hints[old_idx];
+            if (old_aged_hint == state.aged_position) {
+                old_aged_hint = (state.aged_position == std::prev(old_aged.end())) ? old_aged.end()
+                                                                                   : std::next(state.aged_position);
+            }
+            auto aged_handle = old_aged.extract(state.aged_position);
+            aged_handle.key() = makeAgedHostStateKey(state.aged_distance, new_key);
+            auto& new_aged = ranking.aged_buckets[new_idx];
+            auto& new_aged_hint = ranking.aged_hints[new_idx];
+            new_aged_hint = new_aged.insert(new_aged_hint, std::move(aged_handle));
+            FatalCheck(new_aged_hint->second == state.node, "an aged Host State boundary has a unique eviction rank");
+            state.aged_position = new_aged_hint;
+        }
+        state.bucket = new_bucket;
+        state.position = new_hint;
+    }
+
+    void onHostAgedDistanceChanged(const ContentHash& hash, std::int32_t new_distance) noexcept {
+        if (!host_state_ranking_) {
+            return;
+        }
+        Node* node = Find(hash);
+        if (node == nullptr || node->host_state_ == nullptr) {
+            return;
+        }
+        HostStateState& state = *node->host_state_;
+        if (state.aged_distance == new_distance) {
+            return;
+        }
+        auto& ranking = *host_state_ranking_;
+        const auto idx = static_cast<std::size_t>(state.bucket);
+        auto& aged_order = ranking.aged_buckets[idx];
+        auto& aged_hint = ranking.aged_hints[idx];
+        if (state.suspended_node.has_value()) {
+            const HostStateKey& key = state.suspended_node->key();
+            if (new_distance == 0) {
+                state.suspended_aged_node.reset();
+            } else if (state.suspended_aged_node.has_value()) {
+                state.suspended_aged_node->key().neg_aged_distance = -new_distance;
+            } else {
+                const auto pos = aged_order.emplace_hint(aged_hint, makeAgedHostStateKey(new_distance, key), node);
+                FatalCheck(pos->second == node, "an aged Host State boundary has a unique eviction rank");
+                state.suspended_aged_node.emplace(aged_order.extract(pos));
+            }
+            state.aged_distance = new_distance;
+            return;
+        }
+        const HostStateKey& key = state.position->first;
+        if (state.aged_distance == 0) {
+            const auto pos = aged_order.emplace_hint(aged_hint, makeAgedHostStateKey(new_distance, key), node);
+            FatalCheck(pos->second == node, "an aged Host State boundary has a unique eviction rank");
+            aged_hint = pos;
+            state.aged_position = pos;
+        } else if (new_distance == 0) {
+            eraseAgedHostStateOrderNode(state);
+        } else {
+            if (aged_hint == state.aged_position) {
+                aged_hint = (state.aged_position == std::prev(aged_order.end())) ? aged_order.end()
+                                                                                 : std::next(state.aged_position);
+            }
+            auto handle = aged_order.extract(state.aged_position);
+            handle.key().neg_aged_distance = -new_distance;
+            aged_hint = aged_order.insert(aged_hint, std::move(handle));
+            FatalCheck(aged_hint->second == node, "an aged Host State boundary has a unique eviction rank");
+            state.aged_position = aged_hint;
+        }
+        state.aged_distance = new_distance;
+    }
+
+    void syncDeadHostState(Node& node) noexcept {
+        auto& ranking = *host_state_ranking_;
+        HostStateState& state = *node.host_state_;
+        const bool was_in = state.prev_dead_host_state != nullptr || ranking.first_dead_host_state == &node;
+        const bool now_in =
+            !state.members.empty() && ((node.tail_tokens > 0 && !tails_.Contains(node.hash)) ||
+                                       state.members.size() < static_cast<std::size_t>(config_.num_state_groups));
+        if (now_in == was_in) {
+            return;
+        }
+        if (now_in) {
+            state.prev_dead_host_state = ranking.last_dead_host_state;
+            (ranking.last_dead_host_state != nullptr ? ranking.last_dead_host_state->host_state_->next_dead_host_state
+                                                     : ranking.first_dead_host_state) = &node;
+            ranking.last_dead_host_state = &node;
+            return;
+        }
+        (state.prev_dead_host_state != nullptr ? state.prev_dead_host_state->host_state_->next_dead_host_state
+                                               : ranking.first_dead_host_state) = state.next_dead_host_state;
+        (state.next_dead_host_state != nullptr ? state.next_dead_host_state->host_state_->prev_dead_host_state
+                                               : ranking.last_dead_host_state) = state.prev_dead_host_state;
+        state.prev_dead_host_state = nullptr;
+        state.next_dead_host_state = nullptr;
+    }
+
+    void syncHostDeviceCheckpoint(Node& node) noexcept {
+        auto& ranking = *host_state_ranking_;
+        HostStateState& state = *node.host_state_;
+        const bool was_in = state.prev_host_device_ckpt != nullptr || ranking.first_host_device_ckpt == &node;
+        const bool now_in = !state.members.empty() && node.state_entries_[kDevice] > 0;
+        if (now_in == was_in) {
+            return;
+        }
+        if (now_in) {
+            state.prev_host_device_ckpt = ranking.last_host_device_ckpt;
+            (ranking.last_host_device_ckpt != nullptr
+                 ? ranking.last_host_device_ckpt->host_state_->next_host_device_ckpt
+                 : ranking.first_host_device_ckpt) = &node;
+            ranking.last_host_device_ckpt = &node;
+            return;
+        }
+        (state.prev_host_device_ckpt != nullptr ? state.prev_host_device_ckpt->host_state_->next_host_device_ckpt
+                                                : ranking.first_host_device_ckpt) = state.next_host_device_ckpt;
+        (state.next_host_device_ckpt != nullptr ? state.next_host_device_ckpt->host_state_->prev_host_device_ckpt
+                                                : ranking.last_host_device_ckpt) = state.prev_host_device_ckpt;
+        state.prev_host_device_ckpt = nullptr;
+        state.next_host_device_ckpt = nullptr;
+    }
+
+    void addDeviceCheckpointToEpoch(const Node& node, std::uint64_t epoch) {
+        auto& ranking = *host_state_ranking_;
+        auto& vec = ranking.device_ckpts_by_epoch[epoch];
+        vec.push_back(&node);
+        if (ranking.host_tails_by_epoch.contains(epoch)) {
+            ranking.active_superseded_epochs.insert(epoch);
+        }
+    }
+
+    void removeDeviceCheckpointFromEpoch(const Node& node, std::uint64_t epoch) noexcept {
+        auto& ranking = *host_state_ranking_;
+        const auto it = ranking.device_ckpts_by_epoch.find(epoch);
+        FatalCheck(it != ranking.device_ckpts_by_epoch.end(), "a seeded Device checkpoint has an epoch bucket");
+        auto& vec = it->second;
+        const auto pos = std::ranges::find(vec, &node);
+        FatalCheck(pos != vec.end(), "a seeded Device checkpoint is registered in its epoch bucket");
+        *pos = vec.back();
+        vec.pop_back();
+        if (vec.empty()) {
+            ranking.device_ckpts_by_epoch.erase(it);
+            ranking.active_superseded_epochs.erase(epoch);
+        }
+    }
+
+    void syncHostTailEpoch(Node& node) {
+        auto& ranking = *host_state_ranking_;
+        HostStateState& state = *node.host_state_;
+        const std::uint64_t wanted =
+            (!state.members.empty() && node.tail_tokens > 0) ? node.latest_state_access_epoch_ : 0;
+        const std::uint64_t current = state.indexed_tail_epoch;
+        if (wanted == current) {
+            return;
+        }
+        if (current != 0) {
+            const auto it = ranking.host_tails_by_epoch.find(current);
+            FatalCheck(it != ranking.host_tails_by_epoch.end(), "an indexed Host tail has an epoch bucket");
+            if (state.prev_host_tail_in_epoch != nullptr) {
+                state.prev_host_tail_in_epoch->host_state_->next_host_tail_in_epoch = state.next_host_tail_in_epoch;
+            } else {
+                it->second = state.next_host_tail_in_epoch;
+            }
+            if (state.next_host_tail_in_epoch != nullptr) {
+                state.next_host_tail_in_epoch->host_state_->prev_host_tail_in_epoch = state.prev_host_tail_in_epoch;
+            }
+            state.prev_host_tail_in_epoch = nullptr;
+            state.next_host_tail_in_epoch = nullptr;
+            state.indexed_tail_epoch = 0;
+            if (it->second == nullptr) {
+                ranking.host_tails_by_epoch.erase(it);
+                ranking.active_superseded_epochs.erase(current);
+            }
+        }
+        if (wanted != 0) {
+            Node*& head = ranking.host_tails_by_epoch[wanted];
+            state.prev_host_tail_in_epoch = nullptr;
+            state.next_host_tail_in_epoch = head;
+            if (head != nullptr) {
+                head->host_state_->prev_host_tail_in_epoch = &node;
+            }
+            head = &node;
+            state.indexed_tail_epoch = wanted;
+            if (!ranking.device_ckpts_seeded) {
+                ranking.device_ckpts_seeded = true;
+                for (const Node* dev = first_device_checkpoint_; dev != nullptr; dev = dev->next_device_checkpoint) {
+                    if (dev->latest_state_access_epoch_ != 0) {
+                        addDeviceCheckpointToEpoch(*dev, dev->latest_state_access_epoch_);
+                    }
+                }
+            } else if (ranking.device_ckpts_by_epoch.contains(wanted)) {
+                ranking.active_superseded_epochs.insert(wanted);
+            }
+        }
+    }
+
+    void onDeviceCheckpointPresenceChanged(Node& node, bool present) noexcept {
+        if (present) {
+            node.prev_device_checkpoint = last_device_checkpoint_;
+            (last_device_checkpoint_ != nullptr ? last_device_checkpoint_->next_device_checkpoint
+                                                : first_device_checkpoint_) = &node;
+            last_device_checkpoint_ = &node;
+        } else {
+            (node.prev_device_checkpoint != nullptr ? node.prev_device_checkpoint->next_device_checkpoint
+                                                    : first_device_checkpoint_) = node.next_device_checkpoint;
+            (node.next_device_checkpoint != nullptr ? node.next_device_checkpoint->prev_device_checkpoint
+                                                    : last_device_checkpoint_) = node.prev_device_checkpoint;
+            node.prev_device_checkpoint = nullptr;
+            node.next_device_checkpoint = nullptr;
+        }
+        if (node.host_state_ != nullptr) {
+            syncHostDeviceCheckpoint(node);
+        }
+        if (host_state_ranking_->device_ckpts_seeded && node.latest_state_access_epoch_ != 0) {
+            if (present) {
+                addDeviceCheckpointToEpoch(node, node.latest_state_access_epoch_);
+            } else {
+                removeDeviceCheckpointFromEpoch(node, node.latest_state_access_epoch_);
+            }
+        }
+    }
+
+    void refreshHostStateNode(Node& node) {
+        syncDeadHostState(node);
+        syncHostTailEpoch(node);
+        rekeyHostState(*node.host_state_);
+    }
+
+    void attachHostStateMember(Node& node, HostStateMember member) {
+        auto& ranking = *host_state_ranking_;
+        if (node.host_state_ == nullptr) {
+            const auto storage_it = ranking.states.emplace(ranking.states.end(), node, &ranking.memory);
+            HostStateState& state = *storage_it;
+            state.storage_it = storage_it;
+            state.members.reserve(static_cast<std::size_t>(config_.num_state_groups));
+            state.members.push_back(member);
+            const auto [bucket, key] = computeHostStateRank(state);
+            const auto idx = static_cast<std::size_t>(bucket);
+            auto& order = ranking.buckets[idx];
+            auto& hint = ranking.hints[idx];
+            const auto pos = order.emplace_hint(hint, key, &node);
+            FatalCheck(pos->second == &node, "a Host State boundary has a unique eviction rank");
+            hint = pos;
+            state.bucket = bucket;
+            state.position = pos;
+            const std::int32_t aged_distance = (checkpoints_ != nullptr && config_.checkpoint_retention_enabled)
+                                                   ? checkpoints_->AgedDistance(node.hash, CacheTier::kHost)
+                                                   : 0;
+            if (aged_distance > 0) {
+                auto& aged_order = ranking.aged_buckets[idx];
+                auto& aged_hint = ranking.aged_hints[idx];
+                const auto aged_pos =
+                    aged_order.emplace_hint(aged_hint, makeAgedHostStateKey(aged_distance, key), &node);
+                FatalCheck(aged_pos->second == &node, "an aged Host State boundary has a unique eviction rank");
+                aged_hint = aged_pos;
+                state.aged_distance = aged_distance;
+                state.aged_position = aged_pos;
+            }
+            node.host_state_ = &state;
+            syncDeadHostState(node);
+            syncHostDeviceCheckpoint(node);
+            syncHostTailEpoch(node);
+            return;
+        }
+        HostStateState& state = *node.host_state_;
+        auto& members = state.members;
+        members.insert(std::ranges::lower_bound(members, member.group_id, {}, &HostStateMember::group_id), member);
+        syncDeadHostState(node);
+        rekeyHostState(state);
+    }
+
+    void detachHostStateMember(Node& node, const CacheBlockRef& block) noexcept {
+        FatalCheck(host_state_ranking_.has_value() && node.host_state_ != nullptr,
+                   "a registered Host State block has active Host State ranking");
+        auto& ranking = *host_state_ranking_;
+        HostStateState& state = *node.host_state_;
+        auto& members = state.members;
+        const auto it = std::ranges::find(members, &block, &HostStateMember::block);
+        FatalCheck(it != members.end(), "a registered Host State block has a boundary member");
+        if (members.size() == 1) {
+            state.pin_observer.Reset();
+            state.suspended_pin_block = nullptr;
+            if (!state.suspended_node.has_value()) {
+                eraseHostStateOrderNode(state);
+                if (state.aged_distance > 0) {
+                    eraseAgedHostStateOrderNode(state);
+                }
+            } else {
+                state.suspended_node.reset();
+                state.suspended_aged_node.reset();
+            }
+            state.aged_distance = 0;
+            members.clear();
+            syncDeadHostState(node);
+            syncHostDeviceCheckpoint(node);
+            syncHostTailEpoch(node);
+            const auto storage_it = state.storage_it;
+            node.host_state_ = nullptr;
+            ranking.states.erase(storage_it);
+            return;
+        }
+        if (state.suspended_pin_block == &block) {
+            state.pin_observer.Reset();
+            resumeHostState(&state);
+        }
+        members.erase(it);
+        syncDeadHostState(node);
+        rekeyHostState(state);
+    }
+
+    void onHostStateBlockWillChange(Node& node, const CacheBlockRef& block) noexcept {
+        FatalCheck(node.host_state_ != nullptr, "a registered Host State member has boundary Host State state");
+        HostStateState& state = *node.host_state_;
+        if (state.suspended_pin_block == &block) {
+            state.pin_observer.Reset();
+            resumeHostState(&state);
+        }
+    }
+
+    void onHostStateMemberChange(Node& node) noexcept {
+        FatalCheck(node.host_state_ != nullptr, "a registered Host State member has boundary Host State state");
+        rekeyHostState(*node.host_state_);
+    }
+
+    void setHostStateMemberOnDisk(Node& node, std::uint32_t group_id, bool on_disk) noexcept {
+        FatalCheck(node.host_state_ != nullptr, "a registered Host State member has boundary Host State state");
+        HostStateState& state = *node.host_state_;
+        const auto it = std::ranges::find(state.members, group_id, &HostStateMember::group_id);
+        FatalCheck(it != state.members.end(), "a Disk-paired Host State block has a boundary member");
+        if (it->on_disk == on_disk) {
+            return;
+        }
+        it->on_disk = on_disk;
+        rekeyHostState(state);
     }
 
     void updateDiskOrphanList(Node& node, bool was_disk_orphan) noexcept {
@@ -1316,10 +2138,14 @@ private:
     // Takes a childless node nothing holds out of the tree, with its tail hint.
     void erase(Node& node) noexcept {
         FatalCheck(unheld(node) && node.first_child == nullptr && node.closed_pairs_ == 0 &&
-                       node.disk_host_pairs_ == 0 && node.pinned_host_entries_ == 0 &&
+                       node.disk_host_pairs_ == 0 && node.pinned_host_entries_ == 0 && node.host_state_ == nullptr &&
                        !node.HasCheckpointBoundaryInSubtree() && node.children_with_any_ckpt == 0 &&
                        node.children_with_lower_ckpt == 0 && node.children_with_host_ckpt == 0 &&
-                       node.children_with_dev_ckpt == 0 && node.prev_disk_orphan == nullptr &&
+                       node.children_with_dev_ckpt == 0 && node.prev_checkpointless_host_leaf == nullptr &&
+                       node.next_checkpointless_host_leaf == nullptr && first_checkpointless_host_leaf_ != &node &&
+                       last_checkpointless_host_leaf_ != &node && node.prev_device_checkpoint == nullptr &&
+                       node.next_device_checkpoint == nullptr && first_device_checkpoint_ != &node &&
+                       last_device_checkpoint_ != &node && node.prev_disk_orphan == nullptr &&
                        node.next_disk_orphan == nullptr && first_disk_orphan_ != &node && last_disk_orphan_ != &node,
                    "only a childless node nothing holds leaves the tree");
         if (node.locally_dead_or_gap_) {
@@ -1389,7 +2215,39 @@ private:
         // A hit refreshes consecutive boundaries in the same access epoch.
         DeviceOrder::iterator hint{order.end()};
     };
+    struct HostStateRanking {
+        HostStateRanking() {
+            for (std::size_t i = 0; i < kNumHostStateBuckets; ++i) {
+                hints[i] = buckets[i].end();
+                aged_hints[i] = aged_buckets[i].end();
+            }
+        }
+
+        std::pmr::unsynchronized_pool_resource memory;
+        std::array<HostStateOrder, kNumHostStateBuckets> buckets{
+            HostStateOrder{&memory}, HostStateOrder{&memory}, HostStateOrder{&memory},
+            HostStateOrder{&memory}, HostStateOrder{&memory}, HostStateOrder{&memory},
+        };
+        std::array<HostStateOrder::iterator, kNumHostStateBuckets> hints{};
+        std::array<AgedHostStateOrder, kNumHostStateBuckets> aged_buckets{
+            AgedHostStateOrder{&memory}, AgedHostStateOrder{&memory}, AgedHostStateOrder{&memory},
+            AgedHostStateOrder{&memory}, AgedHostStateOrder{&memory}, AgedHostStateOrder{&memory},
+        };
+        std::array<AgedHostStateOrder::iterator, kNumHostStateBuckets> aged_hints{};
+        Node* first_dead_host_state{nullptr};
+        Node* last_dead_host_state{nullptr};
+        Node* first_host_device_ckpt{nullptr};
+        Node* last_host_device_ckpt{nullptr};
+        std::unordered_map<std::uint64_t, Node*> host_tails_by_epoch;
+        std::unordered_map<std::uint64_t, std::vector<const Node*>> device_ckpts_by_epoch;
+        std::unordered_set<std::uint64_t> active_superseded_epochs;
+        bool device_ckpts_seeded{false};
+        // Declared last so every HostStateState (and its pin_observer) is
+        // destroyed before `buckets`, `aged_buckets`, and `memory`.
+        std::pmr::list<HostStateState> states{&memory};
+    };
     std::optional<DeviceRanking> device_ranking_;
+    std::optional<HostStateRanking> host_state_ranking_;
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     DiskGdsObserver disk_gds_observer_;
@@ -1415,6 +2273,10 @@ private:
     Node* last_root_{nullptr};
     Node* first_host_leaf_{nullptr};
     Node* last_host_leaf_{nullptr};
+    Node* first_checkpointless_host_leaf_{nullptr};
+    Node* last_checkpointless_host_leaf_{nullptr};
+    Node* first_device_checkpoint_{nullptr};
+    Node* last_device_checkpoint_{nullptr};
     Node* first_disk_orphan_{nullptr};
     Node* last_disk_orphan_{nullptr};
     // How many nodes have HasHostKvDuplicate.

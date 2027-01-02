@@ -18,7 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "death_test.h"
+#include "scheduler_test.h"
 #include <spdlog/sinks/stdout_sinks.h>
 
 #include <cstddef>
@@ -35,70 +36,72 @@ namespace {
 // The checks fail out of line; a failure must still name the caller's
 // location, not the helper's.
 
-TEST(ChecksTest, AFailedAssertThrowsWithTheCallersLocation) {
+TEST_CASE("ChecksTest.AFailedAssertThrowsWithTheCallersLocation") {
     const auto line = __LINE__ + 2;
     try {
         _assert(false, "the table is too short");
-        FAIL() << "a failed check throws";
+        FAIL("a failed check throws");
     } catch (const std::runtime_error& error) {
         const std::string what = error.what();
         const std::string prefix =
             std::string("the table is too short at ") + __FILE__ + ":" + std::to_string(line) + " in ";
-        EXPECT_EQ(what.rfind(prefix, 0), 0U) << what;
-        EXPECT_NE(what.find("TestBody"), std::string::npos) << what;
+        INFO(what);
+        CHECK(what == prefix + SourceLocation::current().function_name());
     }
 }
 
-TEST(ChecksDeathTest, AFailedFatalCheckAbortsWithTheCallersLocation) {
-    EXPECT_DEATH(
-        {
-            // The default logger writes to stdout; the death test reads stderr.
-            spdlog::set_default_logger(spdlog::stderr_logger_mt("fatal-check-test"));
-            FatalCheck(false, "the pool is corrupt");
-        },
-        "Fatal check failed: the pool is corrupt at .*test_utils\\.cpp:[0-9]+ in .*TestBody");
+void TriggerFatalCheck() {
+    // The default logger writes to stdout. The death test reads stderr.
+    spdlog::set_default_logger(spdlog::stderr_logger_mt("fatal-check-test"));
+    FatalCheck(false, "the pool is corrupt");
 }
 
-TEST(CeilDivTest, StaysExactUpToInt32Max) {
+TEST_CASE("ChecksDeathTest.AFailedFatalCheckAbortsWithTheCallersLocation") {
+    scheduler_test::CheckDeath(
+        TriggerFatalCheck,
+        "Fatal check failed: the pool is corrupt at .*test_utils\\.cpp:[0-9]+ in .*TriggerFatalCheck");
+}
+
+TEST_CASE("CeilDivTest.StaysExactUpToInt32Max") {
     constexpr std::int32_t kInt32Max = std::numeric_limits<std::int32_t>::max();
-    EXPECT_EQ(CeilDiv(0, 64), 0);
-    EXPECT_EQ(CeilDiv(1, 64), 1);
-    EXPECT_EQ(CeilDiv(64, 64), 1);
-    EXPECT_EQ(CeilDiv(65, 64), 2);
-    EXPECT_EQ(CeilDiv(kInt32Max, 1024), 2097152);
-    EXPECT_EQ(CeilDiv(kInt32Max - 1022, 1024), 2097152);
-    EXPECT_EQ(CeilDiv(kInt32Max - 1023, 1024), 2097151);
-    EXPECT_EQ(CeilDiv(kInt32Max, kInt32Max), 1);
-    EXPECT_EQ(CeilDiv(kInt32Max, 1), kInt32Max);
+    CHECK(CeilDiv(0, 64) == 0);
+    CHECK(CeilDiv(1, 64) == 1);
+    CHECK(CeilDiv(64, 64) == 1);
+    CHECK(CeilDiv(65, 64) == 2);
+    CHECK(CeilDiv(kInt32Max, 1024) == 2097152);
+    CHECK(CeilDiv(kInt32Max - 1022, 1024) == 2097152);
+    CHECK(CeilDiv(kInt32Max - 1023, 1024) == 2097151);
+    CHECK(CeilDiv(kInt32Max, kInt32Max) == 1);
+    CHECK(CeilDiv(kInt32Max, 1) == kInt32Max);
 }
 
-TEST(CeilDivTest, StaysExactUpToInt64MaxAndSizeMax) {
+TEST_CASE("CeilDivTest.StaysExactUpToInt64MaxAndSizeMax") {
     constexpr std::int64_t kInt64Max = std::numeric_limits<std::int64_t>::max();
-    EXPECT_EQ(CeilDiv(std::int64_t{0}, std::int64_t{64}), 0);
-    EXPECT_EQ(CeilDiv(std::int64_t{1}, std::int64_t{64}), 1);
-    EXPECT_EQ(CeilDiv(std::int64_t{64}, std::int64_t{64}), 1);
-    EXPECT_EQ(CeilDiv(std::int64_t{65}, std::int64_t{64}), 2);
-    EXPECT_EQ(CeilDiv(kInt64Max, kInt64Max), 1);
-    EXPECT_EQ(CeilDiv(kInt64Max, std::int64_t{1}), kInt64Max);
-    EXPECT_EQ(CeilDiv(kInt64Max, std::int64_t{2}), (kInt64Max / 2) + 1);
+    CHECK(CeilDiv(std::int64_t{0}, std::int64_t{64}) == 0);
+    CHECK(CeilDiv(std::int64_t{1}, std::int64_t{64}) == 1);
+    CHECK(CeilDiv(std::int64_t{64}, std::int64_t{64}) == 1);
+    CHECK(CeilDiv(std::int64_t{65}, std::int64_t{64}) == 2);
+    CHECK(CeilDiv(kInt64Max, kInt64Max) == 1);
+    CHECK(CeilDiv(kInt64Max, std::int64_t{1}) == kInt64Max);
+    CHECK(CeilDiv(kInt64Max, std::int64_t{2}) == (kInt64Max / 2) + 1);
 
     constexpr std::size_t kSizeMax = std::numeric_limits<std::size_t>::max();
-    EXPECT_EQ(CeilDiv(std::size_t{0}, std::size_t{16}), std::size_t{0});
-    EXPECT_EQ(CeilDiv(std::size_t{1}, std::size_t{16}), std::size_t{1});
-    EXPECT_EQ(CeilDiv(std::size_t{16}, std::size_t{16}), std::size_t{1});
-    EXPECT_EQ(CeilDiv(std::size_t{17}, std::size_t{16}), std::size_t{2});
-    EXPECT_EQ(CeilDiv(kSizeMax, kSizeMax), std::size_t{1});
-    EXPECT_EQ(CeilDiv(kSizeMax, std::size_t{1}), kSizeMax);
-    EXPECT_EQ(CeilDiv(kSizeMax, std::size_t{16}), (kSizeMax / 16) + 1);
+    CHECK(CeilDiv(std::size_t{0}, std::size_t{16}) == std::size_t{0});
+    CHECK(CeilDiv(std::size_t{1}, std::size_t{16}) == std::size_t{1});
+    CHECK(CeilDiv(std::size_t{16}, std::size_t{16}) == std::size_t{1});
+    CHECK(CeilDiv(std::size_t{17}, std::size_t{16}) == std::size_t{2});
+    CHECK(CeilDiv(kSizeMax, kSizeMax) == std::size_t{1});
+    CHECK(CeilDiv(kSizeMax, std::size_t{1}) == kSizeMax);
+    CHECK(CeilDiv(kSizeMax, std::size_t{16}) == (kSizeMax / 16) + 1);
 }
 
-TEST(CheckedInt32Test, NarrowsInRangeAndThrowsPastIt) {
-    EXPECT_EQ(CheckedInt32(std::int64_t{std::numeric_limits<std::int32_t>::max()}),
-              std::numeric_limits<std::int32_t>::max());
-    EXPECT_EQ(CheckedInt32(std::int64_t{std::numeric_limits<std::int32_t>::min()}),
-              std::numeric_limits<std::int32_t>::min());
-    EXPECT_THROW((void)CheckedInt32(std::int64_t{1} << 31), std::runtime_error);
-    EXPECT_THROW((void)CheckedInt32(-(std::int64_t{1} << 31) - 1), std::runtime_error);
+TEST_CASE("CheckedInt32Test.NarrowsInRangeAndThrowsPastIt") {
+    CHECK(CheckedInt32(std::int64_t{std::numeric_limits<std::int32_t>::max()}) ==
+          std::numeric_limits<std::int32_t>::max());
+    CHECK(CheckedInt32(std::int64_t{std::numeric_limits<std::int32_t>::min()}) ==
+          std::numeric_limits<std::int32_t>::min());
+    CHECK_THROWS_AS((void)CheckedInt32(std::int64_t{1} << 31), std::runtime_error);
+    CHECK_THROWS_AS((void)CheckedInt32(-(std::int64_t{1} << 31) - 1), std::runtime_error);
 }
 
 }  // namespace

@@ -1092,6 +1092,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     norm_weight: _torch.Tensor,
     norm_eps: float,
     *,
+    store_y_bf16: bool = True,
     y_fp8_out: _torch.Tensor | None = None,
     y_routed_sf_out: _torch.Tensor | None = None,
     y_shared_sf_out: _torch.Tensor | None = None,
@@ -1100,7 +1101,7 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
 ) -> (
     tuple[
         _torch.Tensor,
-        _torch.Tensor,
+        _torch.Tensor | None,
         _torch.Tensor,
         _torch.Tensor,
         _torch.Tensor,
@@ -1109,33 +1110,55 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
     ]
     | None
 ):
-    """Shifted mHC post/pre-norm join that also quantizes the input to FP8.
+    """Run shifted mHC post/pre-norm join and quantize input to FP8.
 
-    Takes the same arguments and has the same contract as
-    ``try_mhc_shifted_post_pre_norm``. Returns the five outputs of
-    ``try_mhc_shifted_post_pre_norm`` followed by the input's E4M3 codes ``[T,H]`` and int32 packed group-32 UE8M0 scales ``[T,H/128]``,
-    strided ``(1, T padded to 4)`` as ``fp8_projection`` reads them; or None
-    for unsupported inputs. H must also be a multiple of 128 (always true
-    given the multiple of 1024). With the prepared weight the scales are
-    uint8 ``[T,H/32]``, as ``mhc_apply_pre_quantize_fp8`` writes them, and the
-    MegaMoE and routed destinations are not supported (None is returned).
+    Takes the same positional arguments and contract as
+    ``try_mhc_shifted_post_pre_norm``, plus explicit control over whether the
+    BF16 normalized input is materialized.
 
-    The four keyword arguments, given together, are MegaMoE symmetric-buffer
-    destinations (``MegaMoEStagingBuffers``): the codes ``y_fp8_out``, the
-    routed experts' scales ``y_routed_sf_out`` (row-major), and the fused
-    shared expert's scales ``y_shared_sf_out``, MN-major for MegaMoE's
-    ``shared_sf_block_m``. The codes and routed scales are then returned in
-    place of the allocated ones; None is returned when the installed DeepGEMM
-    cannot write them.
-    Ascend accepts codes and routed scales through its two-view routed_out.
+    Args:
+        x: BF16 sublayer output ``[T, H]``, already reduced across ranks.
+        residual: BF16 residual before that sublayer ``[T, 4, H]``.
+        pre: FP32 previous pre-mix ``[T, 4]`` for collapsing the new residual.
+        post: FP32 sublayer output mix ``[T, 4]``.
+        comb: FP32 residual mix ``[T, 4, 4]``, input then output HC axes.
+        weight: FP32 next mixing projection ``[24, 4 * H]``, or its prepared
+            BF16 terms from ``prepare_mhc_shifted_weight``.
+        scale: FP32 next pre/post/combine scales ``[3]``.
+        base: FP32 next mixing biases ``[24]``.
+        rms_eps: Epsilon for next coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: BF16 input RMSNorm weight ``[H]``.
+        norm_eps: Input RMSNorm epsilon.
+        store_y_bf16: Whether to allocate and store the BF16 normalized input
+            (defaults to True for backwards compatibility; runtime and backend
+            callers pass it explicitly). When False, selects only kernels
+            supporting BF16 output elision and returns None in the second tuple
+            slot.
+        y_fp8_out: Optional MegaMoE E4M3 codes destination ``[T, H]``.
+        y_routed_sf_out: Optional MegaMoE row-major routed scales destination.
+        y_shared_sf_out: Optional MegaMoE MN-major shared scales destination.
+        shared_sf_block_m: Optional MegaMoE ``BLOCK_M`` tile height. Must be
+            supplied together with the three MegaMoE tensor destinations.
+        routed_out: Optional Ascend two-view routed codes/scales destination.
+
+    Returns:
+        7-tuple ``(new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf)``
+        where ``y`` is None when ``store_y_bf16=False``, ``y_fp8`` is E4M3
+        ``[T, H]``, and ``y_sf`` is int32 packed group-32 UE8M0 scales
+        ``[T, H // 128]`` strided ``(1, T padded to 4)`` (or uint8
+        ``[T, H // 32]`` for prepared BF16 weights, or the caller's MegaMoE
+        codes and routed scales); or None for unsupported inputs.
     """
     from tokenspeed_kernel.ops.residual.deep_gemm import (
         mega_mhc_direct_staging_eligible,
         mega_mhc_eligible,
+        mega_mhc_optional_y_bf16_eligible,
     )
 
     if weight.dtype == _torch.bfloat16:
-        if any(
+        if not store_y_bf16 or any(
             target is not None
             for target in (
                 routed_out,
@@ -1203,16 +1226,19 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
             raise ValueError(
                 "Invalid MegaMoE FP8 destinations for the shifted mHC join"
             )
+    if not store_y_bf16 and not mega_mhc_optional_y_bf16_eligible():
+        return None
+    features = {"canonical_mhc_boundary"}
+    if routed_out is not None:
+        features.add("routed_fp8_output")
+    if not store_y_bf16:
+        features.add("optional_y_bf16")
     try:
         kernel = select_kernel(
             "residual",
             "mhc_shifted_post_pre_norm_quantize_fp8",
             format_signature(residual=dense_tensor_format(residual.dtype)),
-            features=(
-                frozenset({"canonical_mhc_boundary", "routed_fp8_output"})
-                if routed_out is not None
-                else frozenset({"canonical_mhc_boundary"})
-            ),
+            features=frozenset(features),
             traits=None,
             override=None,
             solution=None,
@@ -1244,9 +1270,53 @@ def try_mhc_shifted_post_pre_norm_quantize_fp8(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
+        store_y_bf16=store_y_bf16,
         **direct_kwargs,
         **({"routed_out": routed_out} if routed_out is not None else {}),
     )
+
+
+def mhc_shifted_supports_elided_y_bf16(
+    residual: _torch.Tensor,
+    weight: _torch.Tensor,
+) -> bool:
+    """Return whether the shifted FP8 mHC join can elide BF16 ``y`` output.
+
+    Queries the installed DeepGEMM build (``mega_mhc_optional_y_bf16_eligible``)
+    and the kernel registry for a ``canonical_mhc_boundary`` kernel that
+    advertises ``optional_y_bf16``. Prepared BF16 weights do not support
+    elision.
+
+    Args:
+        residual: Residual streams tensor whose dtype selects the kernel.
+        weight: Mixing projection weight (FP32 or prepared BF16).
+
+    Returns:
+        True when the installed DeepGEMM build and registry allow
+        ``try_mhc_shifted_post_pre_norm_quantize_fp8`` to serve
+        ``store_y_bf16=False`` on the current platform for these inputs.
+    """
+    if weight.dtype == _torch.bfloat16:
+        return False
+    from tokenspeed_kernel.ops.residual.deep_gemm import (
+        mega_mhc_optional_y_bf16_eligible,
+    )
+
+    if not mega_mhc_optional_y_bf16_eligible():
+        return False
+    try:
+        select_kernel(
+            "residual",
+            "mhc_shifted_post_pre_norm_quantize_fp8",
+            format_signature(residual=dense_tensor_format(residual.dtype)),
+            features=frozenset({"canonical_mhc_boundary", "optional_y_bf16"}),
+            traits=None,
+            override=None,
+            solution=None,
+        )
+    except NoKernelFoundError:
+        return False
+    return True
 
 
 def mhc_apply_pre(
@@ -1755,6 +1825,7 @@ def mhc_fused_hc(
 # isort: off
 import tokenspeed_kernel.ops.residual.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_boundary  # noqa: E402,F401
+import tokenspeed_kernel.ops.residual._triton.column_block_add  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.gated_boundary_fp8  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual._triton.wide_residual  # noqa: E402,F401
@@ -1764,6 +1835,9 @@ import tokenspeed_kernel.ops.residual.deep_gemm  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.residual.triton  # noqa: E402,F401
+from tokenspeed_kernel.ops.residual.column_block_add import (  # noqa: E402
+    column_block_add_,
+)
 from tokenspeed_kernel.ops.residual.cute_fused import (  # noqa: E402
     set_gated_residual_workspace_region,
 )
@@ -1792,6 +1866,7 @@ __all__ = [
     "attn_res_fwd",
     "attn_res_fwd_available",
     "boundary_gathers_mailbox",
+    "column_block_add_",
     "gated_blend_rmsnorm",
     "gated_residual_combine",
     "gated_residual_finalize_combine_norm",
@@ -1805,6 +1880,7 @@ __all__ = [
     "mhc_post",
     "mhc_post_normalized_dot_gate",
     "mhc_pre",
+    "mhc_shifted_supports_elided_y_bf16",
     "mhc_stream_mean",
     "pad_gated_residual_projection_weight",
     "post_norm_residual_pre_norm",
