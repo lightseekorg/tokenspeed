@@ -1183,22 +1183,27 @@ if current_platform().is_amd:
             raise ValueError("gfx950 owned-page top-k supports at most 2048 candidates")
         select_width = next(width for width in (512, 1024, 2048) if width >= topk)
         if (
-            scores_out is not None
+            (scores_out is not None or topk == 2048)
             and not ascending
             and select_width == topk
             and row_bounded_candidates_supported(scores, topk)
         ):
-            # The selection gathers its candidates' positions and scores in
-            # the same launch.
-            return gluon_dsa_row_bounded_candidates_gfx950(
+            # The selection gathers positions and scores in one launch.
+            # Prefill normally leaves the scores allocation to the gather.
+            warming = is_warming_up()
+            result = gluon_dsa_row_bounded_candidates_gfx950(
                 scores,
                 lengths,
                 positions,
                 page_size=page_size,
                 topk=topk,
                 scores_out=scores_out,
-                warm_variants=is_warming_up(),
+                warm_variants=warming,
             )
+            if scores_out is not None or not warming:
+                return result
+            # A prefill warmup uses rows wider than the top-k. Also warm
+            # the separate gather and selection needed for narrower rows.
         # Owned rows are a fraction of the table-wide scores buffer.
         offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
             scores,

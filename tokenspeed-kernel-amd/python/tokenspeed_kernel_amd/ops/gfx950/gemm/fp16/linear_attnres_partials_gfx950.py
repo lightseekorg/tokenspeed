@@ -76,8 +76,13 @@ def _half_offsets(start):
 
 
 @gluon.jit
-def _half_sum(values):
-    return gl.sum(gl.sum(gl.sum(values, axis=2), axis=1), axis=0)
+def _wave_sum(values):
+    return gl.sum(gl.sum(values, axis=2), axis=1)
+
+
+@gluon.jit
+def _add_partials(s0, s1, a0, a1, b0, b1, t0, t1, c0, c1, d0, d1):
+    return s0 + t0, s1 + t1, a0 + c0, a1 + c1, b0 + d0, b1 + d1
 
 
 @gluon.jit
@@ -114,15 +119,37 @@ def _dual_partial_triton_order(
     s_a = gl.full((), 0.0, gl.float32)
     m_b = gl.full((), -float("inf"), gl.float32)
     s_b = gl.full((), 0.0, gl.float32)
+    # Both callers guarantee 1..11 blocks of <= 16 rows of 7168 BF16s.
+    # Issue the next block's loads before reducing this block. Buffer masks
+    # suppress the final prefetch without a branch around the load.
+    base = blocks_ptr + token * token_stride
+    pending0 = gl.amd.cdna4.buffer_load(base, col0, mask=mask0)
+    pending1 = gl.amd.cdna4.buffer_load(base, col1, mask=mask1)
     b = 0
     while b < num_blocks:
-        base = blocks_ptr + b * block_stride + token * token_stride
-        v0 = gl.load(base + col0, mask=mask0, other=0.0).to(gl.float32)
-        v1 = gl.load(base + col1, mask=mask1, other=0.0).to(gl.float32)
-        sq = _half_sum(v0 * v0) + _half_sum(v1 * v1)
-        rsig = gl.rsqrt(sq / _INPUT_SIZE + eps)
-        dot_a = _half_sum(v0 * wa0) + _half_sum(v1 * wa1)
-        logit_a = dot_a * rsig
+        v0 = pending0.to(gl.float32)
+        v1 = pending1.to(gl.float32)
+        next_block = base + (b + 1) * block_stride
+        more = b + 1 < num_blocks
+        pending0 = gl.amd.cdna4.buffer_load(next_block, col0, mask=mask0 & more)
+        pending1 = gl.amd.cdna4.buffer_load(next_block, col1, mask=mask1 & more)
+
+        # Share the cross-wave barriers. Keep the lane reductions and the
+        # final addition of the two halves in the original summation order.
+        sq0, sq1, a0, a1, b0, b1 = gl.reduce(
+            (
+                _wave_sum(v0 * v0),
+                _wave_sum(v1 * v1),
+                _wave_sum(v0 * wa0),
+                _wave_sum(v1 * wa1),
+                _wave_sum(v0 * wb0),
+                _wave_sum(v1 * wb1),
+            ),
+            axis=0,
+            combine_fn=_add_partials,
+        )
+        rsig = gl.rsqrt((sq0 + sq1) / _INPUT_SIZE + eps)
+        logit_a = (a0 + a1) * rsig
         m_an = gl.maximum(m_a, logit_a)
         corr_a = gl.exp(m_a - m_an)
         wgt_a = gl.exp(logit_a - m_an)
@@ -130,8 +157,7 @@ def _dual_partial_triton_order(
         acc_a1 = acc_a1 * corr_a + wgt_a * v1
         s_a = s_a * corr_a + wgt_a
         m_a = m_an
-        dot_b = _half_sum(v0 * wb0) + _half_sum(v1 * wb1)
-        logit_b = dot_b * rsig
+        logit_b = (b0 + b1) * rsig
         m_bn = gl.maximum(m_b, logit_b)
         corr_b = gl.exp(m_b - m_bn)
         wgt_b = gl.exp(logit_b - m_bn)
@@ -151,7 +177,27 @@ def _dual_partial_triton_order(
     gl.store(sum_b_ptr + token, s_b)
 
 
-@gluon.jit(do_not_specialize=("num_blocks", "num_tokens"))
+def _gemv_launch_metadata(grid, kernel, args):
+    """Projection and residual data, counted once per tensor for Proton."""
+    m, n, k = args["num_tokens"], args["output_size"], _INPUT_SIZE.value
+    blocks = args["num_blocks"]
+    # BF16 weights, inputs, projection, block bank and two score vectors.
+    bf16 = n * k + m * (k + n) + blocks * m * k + 2 * k
+    # Two FP32 accumulators, each with its running maximum and sum.
+    fp32 = 2 * m * (k + 2)
+    # Three dot products and two weighted updates per block, excluding
+    # scalar work such as normalizing the two logits.
+    return {
+        "name": f"{kernel.name} (rows={m}, blocks={blocks})",
+        "bytes": 2 * bf16 + 4 * fp32,
+        "flops": 2 * m * n * k + 12 * blocks * m * k,
+    }
+
+
+@gluon.jit(
+    launch_metadata=_gemv_launch_metadata,
+    do_not_specialize=("num_blocks", "num_tokens"),
+)
 def gluon_linear_attnres_partials_gemv_gfx950(
     hidden_ptr,
     weight_ptr,

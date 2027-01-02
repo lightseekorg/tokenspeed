@@ -132,6 +132,21 @@ faster. The gathered MoE tail's finishers likewise mix the next layer's
 attention input over its snapshots and store the residual into the snapshot a
 block-write layer owes, so that layer skips its own mix.
 
+For the TP8 K3 decode two-shot, a wave sums the expert slots for
+four routed shards together. Sixteen lanes per shard read eight BF16
+elements each. After summing slots in order and rounding once, the
+wave redistributes the results into the usual 32-bit mailbox words.
+Peer polling, rank order and shared-expert reduce-scatter stay the same.
+
+The K3 decode MoE gather projects a rank's output columns in 16-row
+tiles. A group of senders reuses one set of projection weights across
+up to three tiles. The gather distributes whole tiles evenly and puts
+shorter runs first. With 150 rows the runs have 2, 2, 3 and 3 tiles.
+The first two groups can publish their rows and free compute units for
+the attention mix while the last two groups finish projecting. After
+the RMS sum of squares, a sender prefetches the next tile's latent
+while it scales and projects the current one.
+
 A row-sharded Kimi K3 prefill MoE tail that projects its gathered AttnRes mix
 by the next layer's column-sharded weight (the KDA input projection) gathers
 the mix on a side stream by pulling (`iris_k3_pull_gather_rows`): the mix lands
@@ -369,6 +384,20 @@ token owners. Token owners normalize Q and K only and apply rotary
 embeddings to them where configured. Q rounds through BF16 before the
 FP8 cast. The packet borrows the return region until the exchange's exit
 wait. Each head owner receives FP8 Q/K/V and writes K and V to its cache.
+
+For TP4 decode post-expert tails (`moetail.py`), each rank projects only its
+2,048-column shard of the replicated `[8192, 4096]` `post_expert_proj` weight
+(16 MiB vs 64 MiB) and gathers columns through the existing one-shot
+Lamport mailbox (`lamport_capacity = 327,680`, room for 160 rows, so no
+extra heap) fused with `post_norm_residual_pre_norm`: 1-8 rows use
+the fused column GEMV, 9-32 rows use the bitwise column-shard decode GEMM, and
+33-152 rows run `launch_gluon_mm_a16w16_skinny_parts_gfx950` (`SPLIT_K=8`) into
+`iris_parts_lamport_allgather_muse_moetail` (64-row sender blocks, <= 256 CTAs),
+which can also write the next attention input's FP8 rows (`WRITE_FP8=True`,
+bit-exact with `fp8_row_codes`). Short prompt chunks of these row counts take
+the same path.
+At 33-152 rows (more were slower) the column-shard `SPLIT_K=8` GEMM changes summation order
+relative to the replicated full-width projection.
 
 ## Heap configuration
 

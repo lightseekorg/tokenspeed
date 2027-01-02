@@ -604,6 +604,11 @@ class AutoBackend(CommBackend):
     def try_word_max(self, words: torch.Tensor, group: Group) -> bool:
         return self._iris.try_word_max(words, group)
 
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        return self._iris.vocab_argmax(logits, group, vocab_offset)
+
     def prepare_word_max(self, group: Group, max_rows: int) -> bool:
         if not self.can_prepare_all_reduce_buffers(group, torch.bfloat16):
             return False

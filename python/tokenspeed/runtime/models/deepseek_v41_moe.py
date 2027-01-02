@@ -305,6 +305,7 @@ class DeepseekV4MoE(nn.Module):
         layer_index: int,
         prefix: str,
         aux_stream: object | None = None,
+        load_stream: torch.cuda.Stream | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -322,6 +323,7 @@ class DeepseekV4MoE(nn.Module):
         self.use_gluon_petit = moe_backend.is_gluon_petit()
         self.owns_ep_communication = self.use_mega_moe or self.use_gluon_petit
         self.stream_fork = StreamFork(aux_stream)
+        self.load_stream_fork = StreamFork(load_stream)
         placement = get_global_expert_location_metadata()
         self.eplb_routing: tuple[EplbDispatch, ExpertLoadRowMask] | None = None
         self.static_dispatch: ExpertLocationDispatchInfo | None = None
@@ -658,6 +660,7 @@ class DeepseekV4MoE(nn.Module):
         low_latency: bool | None,
         x_quantized: tuple[torch.Tensor, ...] | None,
         routing_staged: bool,
+        load_fork: StreamFork,
         out: torch.Tensor | None = None,
         out_addend: Callable[[torch.Tensor | None], torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -665,7 +668,10 @@ class DeepseekV4MoE(nn.Module):
 
         See ``forward_mega_moe`` for the ``x_quantized`` and ``routing_staged``
         staging contract, and ``MoELayer.forward`` for ``out`` and
-        ``out_addend``.
+        ``out_addend``. Staged EPLB expert-load recording runs inside
+        ``load_fork.branch()`` (inline when ``load_fork``'s scope is inactive,
+        or on ``load_fork.aux_stream`` overlapping the routed experts and
+        joining on scope exit).
         """
         routing_prepared = None
         if self.eplb_routing is not None:
@@ -679,14 +685,21 @@ class DeepseekV4MoE(nn.Module):
                     hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
                 )
                 if capturing or not row_mask.is_recording_window_closed:
-                    kernel_record_expert_load(
-                        topk_output.topk_ids,
-                        row_mask.rows(topk_output.topk_ids.shape[0]),
-                        dispatch.physical_load,
-                        recording_enabled=dispatch.recording_enabled,
-                        override=None,
-                        solution=None,
-                    )
+                    live_rows = row_mask.rows(topk_output.topk_ids.shape[0])
+                    with load_fork.branch():
+                        if load_fork.overlaps:
+                            aux = load_fork.aux_stream
+                            assert aux is not None
+                            topk_output.topk_ids.record_stream(aux)
+                            live_rows.record_stream(aux)
+                        kernel_record_expert_load(
+                            topk_output.topk_ids,
+                            live_rows,
+                            dispatch.physical_load,
+                            recording_enabled=dispatch.recording_enabled,
+                            override=None,
+                            solution=None,
+                        )
             else:
                 routing_prepared = dispatch, row_mask.rows(
                     topk_output.topk_ids.shape[0]
@@ -897,18 +910,34 @@ class DeepseekV4MoE(nn.Module):
             else None
         )
         if self.shared_expert_fused:
-            # The routed output already includes the shared expert.
-            with nvtx_range("moe_mega_experts"):
-                return self._forward_routed_experts(
-                    hidden_states,
-                    topk_output,
-                    num_global_tokens,
-                    max_num_tokens_per_gpu,
-                    do_finalize=True,
-                    low_latency=low_latency,
-                    x_quantized=x_quantized if staging is None else staging.x_quantized,
-                    routing_staged=routing_staged,
-                )
+            # The routed output already includes the shared expert. Overlap
+            # staged EPLB load recording on load_stream_fork (independent of
+            # aux_stream's cross-layer decode index work) with MegaMoE and join
+            # on scope exit before returning so the next layer cannot overwrite
+            # staging.routing_out.
+            use_load_fork = (
+                routing_staged
+                and self.eplb_routing is not None
+                and hidden_states.is_cuda
+                and self.load_stream_fork.aux_stream is not None
+                and self.load_stream_fork.aux_stream.device == hidden_states.device
+                and (capturing or not self.eplb_routing[1].is_recording_window_closed)
+            )
+            with self.load_stream_fork.scope(enable=use_load_fork) as fork:
+                with nvtx_range("moe_mega_experts"):
+                    return self._forward_routed_experts(
+                        hidden_states,
+                        topk_output,
+                        num_global_tokens,
+                        max_num_tokens_per_gpu,
+                        do_finalize=True,
+                        low_latency=low_latency,
+                        x_quantized=(
+                            x_quantized if staging is None else staging.x_quantized
+                        ),
+                        routing_staged=routing_staged,
+                        load_fork=fork,
+                    )
         shared = None
         with self.stream_fork.scope(enable=get_is_capture_mode()) as fork:
             with nvtx_range("moe_mega_experts"):
@@ -921,6 +950,7 @@ class DeepseekV4MoE(nn.Module):
                     low_latency=low_latency,
                     x_quantized=x_quantized,
                     routing_staged=routing_staged,
+                    load_fork=self.load_stream_fork,
                 )
             with fork.branch():
                 shared = self._forward_shared_experts(
@@ -1054,6 +1084,7 @@ class DeepseekV4MoE(nn.Module):
                         low_latency=None,
                         x_quantized=None,
                         routing_staged=False,
+                        load_fork=self.load_stream_fork,
                         out=out,
                         out_addend=shared_addend,
                     )
@@ -1068,6 +1099,7 @@ class DeepseekV4MoE(nn.Module):
                     low_latency=None,
                     x_quantized=None,
                     routing_staged=False,
+                    load_fork=self.load_stream_fork,
                 )
             if not early_fork:
                 with fork.branch():

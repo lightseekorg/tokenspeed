@@ -187,6 +187,20 @@ def test_gemv_tokens_match_unfused_projection_and_partials_bitwise(
     _assert_bitwise(out, scratch, *_unfused(hidden, weight, blocks, scores))
 
 
+@pytest.mark.parametrize("tokens", [6, 8])
+def test_mla_partials_stop_at_last_live_block(tokens: int) -> None:
+    """The one-block lookahead must ignore residuals beyond the live prefix."""
+    hidden, weight, blocks, scores = _inputs(tokens, 3808, 11, seed=28)
+    scratch = _scratch(tokens)
+    out = torch.empty(tokens, 3808, device="cuda", dtype=torch.bfloat16)
+    _run(hidden, weight, blocks, scores, scratch, out)
+    for count in (10, 7, 2, 1):
+        blocks[count:].fill_(float("nan"))
+        with assert_no_triton_compile(gluon_linear_attnres_partials_gemv_gfx950):
+            _run(hidden, weight, blocks[:count], scores, scratch, out)
+        _assert_bitwise(out, scratch, *_unfused(hidden, weight, blocks[:count], scores))
+
+
 def test_gemv_tokens_share_one_compile_and_replay_in_a_graph() -> None:
     """Token and block counts are runtime arguments of one kernel."""
     hidden, weight, blocks, scores = _inputs(16, 6288, 8, seed=31)

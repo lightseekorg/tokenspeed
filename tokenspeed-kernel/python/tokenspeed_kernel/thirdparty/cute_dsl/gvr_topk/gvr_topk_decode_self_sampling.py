@@ -3699,8 +3699,7 @@ class GvrMainKernel:
         # >> cr_shift.  The sampling-ladder scalars are then re-derived from
         # this row's n by the EXACT route_dynamic() host formulas (the scalar
         # launch args are dead in this mode).
-        # Short decode rows write the result directly. Prefill retains
-        # its zero-work pass and emits the window in the epilogue.
+        # Short rows write the result directly; split rows exit together.
         # Each value below is a pure function of `row`, so all R split CTAs of a
         # row (and all threads) compute identical scalars — grid-uniform per
         # row by construction.
@@ -3766,7 +3765,7 @@ class GvrMainKernel:
                     nv = npad
             n_row = nv
             if nv <= k:
-                if cutlass.const_expr(not self.prefill):
+                if cutlass.const_expr(not self.prefill or not self.split):
                     # All parts see the same length. Exit together before
                     # touching the split-row counters.
                     if part == Int32(0):
@@ -4181,7 +4180,7 @@ class GvrMainKernel:
                             gate = cutlass.Int32(1)
                         if sd_en != cutlass.Int32(0):
                             if n <= scap_c:
-                                if n > (k << cutlass.Int32(1)):
+                                if n > (k << sd_en):
                                     gate = cutlass.Int32(1)
                         if n4w < cutlass.Int32(4):
                             gate = cutlass.Int32(0)
@@ -4297,14 +4296,14 @@ class GvrMainKernel:
                                 aim = k
                             n4w = n >> cutlass.Int32(2)
                             # pair-sample gate: (n > SCAP or small_dense) and n4 >= 4;
-                            # small_dense = k > 1024 and not big and n <= SCAP and n > 2k
-                            # (k/big folded into the launch-constant sd_en flag).
+                            # small_dense = n <= SCAP and n > k << sd_en (sd_en 0: closed;
+                            # the launcher folds k, the tier and the dtype into sd_en).
                             gate = cutlass.Int32(0)
                             if n > scap_c:
                                 gate = cutlass.Int32(1)
                             if sd_en != cutlass.Int32(0):
                                 if n <= scap_c:
-                                    if n > (k << cutlass.Int32(1)):
+                                    if n > (k << sd_en):
                                         gate = cutlass.Int32(1)
                             if n4w < cutlass.Int32(4):
                                 gate = cutlass.Int32(0)

@@ -680,16 +680,27 @@ def _dense_scores(
         index_metadata,
         tile_begin,
     )
+    input_alignment = deep_select_alignment()[0]
+    alignment = input_alignment // torch.bfloat16.itemsize
+    aligned_capacity = (capacity + alignment - 1) // alignment * alignment
+    # Align max_seqlen_k to DeepSelect's row-stride requirement whenever the
+    # packed key buffer covers it so _prepared_picks borrows logits zero-copy
+    # instead of copying them through _prepare_dense.
+    mqa_max_seqlen_k = (
+        aligned_capacity if aligned_capacity <= keys[0].shape[0] else capacity
+    )
     logits = api.fp8_fp4_mqa_logits(
         q=(queries[0].contiguous().view(torch.int8), queries[1].contiguous()),
         kv=(keys[0].view(torch.int8), keys[1]),
         weights=weights,
         cu_seq_len_k_start=starts,
         cu_seq_len_k_end=packed_ends,
-        max_seqlen_k=capacity,
+        max_seqlen_k=mqa_max_seqlen_k,
         logits_dtype=torch.bfloat16,
         schedule_meta=schedule,
     )
+    if logits.shape[1] != capacity:
+        logits = logits[:, :capacity]
     # DeepSelect reads only [0, end); mask holes there without copying logits.
     masked = mask_invalid_pages(
         logits, visible, history_pages, offsets, pages, 64, invalid_flag

@@ -339,3 +339,33 @@ def test_packed_mask_requires_matching_moe_row_order(local_rows, layout):
         with pytest.raises(ValueError, match="packed expert-load rows require"):
             runner.mark_packed_expert_rows(packed)
         assert rows.rows(16).all()
+
+
+def test_dirty_tracking_preserves_mask_across_full_padded_and_packed_steps():
+    """Dirty-range tracking keeps mask exact across full and padded steps."""
+    mapping = Mapping(rank=0, world_size=1)
+    rows = ExpertLoadRowMask(mapping, local_rows=True)
+    rows.reserve(8, "cpu")
+
+    # Full-capacity mark on a clean mask stays all-True; clear is a no-op.
+    rows.mark_local(capacity=6, live=6)
+    assert rows.rows(8).all()
+    rows.clear()
+    assert rows.rows(8).all()
+
+    # Padded mark sets filler to False, then a smaller padded mark must still
+    # restore previously-False entries inside its live prefix.
+    rows.mark_local(capacity=6, live=2)
+    assert rows.rows(6).tolist() == [True, True, False, False, False, False]
+    rows.mark_local(capacity=6, live=4)
+    assert rows.rows(6).tolist() == [True, True, True, True, False, False]
+
+    # A full mark after a padded mark restores the dirty prefix to all-True.
+    rows.mark_local(capacity=6, live=6)
+    assert rows.rows(8).all()
+
+    # Direct kernel writes reported via mark_dirty are restored by clear().
+    rows.rows(5)[2:5].fill_(False)
+    rows.mark_dirty(5)
+    rows.clear()
+    assert rows.rows(8).all()

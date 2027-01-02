@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.metadata.synthetic_lengths import draw_synthetic_lengths
 from tokenspeed_kernel.ops.sampling import (
     DeferredTargetProbs,
     sample_synthetic_targets,
@@ -229,12 +230,14 @@ class SamplingBackend(ABC):
     supports_packed_verify: bool = False
     supports_packed_verify_filters: bool = False
     supports_packed_verify_output_logprobs: bool = True
+    verify_reads_slots: bool = True
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
     # Backends that can consume zero-copy 3-D untransposed decode logits
     # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
     supports_untransposed_logits: bool = False
+    force_applied: bool = False
     # Adaptive V4.1 DSpark policy attributes read from the resolved backend class.
     dspark_adaptive_min_gain: float = 0.02
     dspark_uses_latest_confidence: bool = False
@@ -279,6 +282,7 @@ class SamplingBackend(ABC):
         self._synthetic_floor: int = 0
         self._synthetic_frac: float = 0.0
         self._synthetic_is_integer: bool = True
+        self._synthetic_limited: bool = False
         if config.synthetic_acceptance_length is not None:
             if not self._SUPPORTS_SYNTHETIC_ACCEPTANCE:
                 raise ValueError(
@@ -307,6 +311,12 @@ class SamplingBackend(ABC):
             if not self._synthetic_is_integer:
                 self._synthetic_coins = torch.empty(
                     (config.max_bs,), device=config.device
+                )
+                # On CUDA one launch draws a step's lengths
+                # (draw_synthetic_lengths), keyed by the seed and this counter.
+                self._synthetic_seed = config.random_seed
+                self._synthetic_step = torch.zeros(
+                    (1,), dtype=torch.int32, device=config.device
                 )
 
         # The admission whose sampling state was prepared in each slot.
@@ -856,6 +866,9 @@ class SamplingBackend(ABC):
         synthetic_state = (
             synthetic_generator.get_state() if synthetic_generator is not None else None
         )
+        synthetic_step = (
+            None if self._synthetic_is_integer else self._synthetic_step.clone()
+        )
         try:
             self._prepare_synthetic_acceptance()
             if self._prefill_state is not None:
@@ -868,14 +881,28 @@ class SamplingBackend(ABC):
         finally:
             if synthetic_state is not None:
                 synthetic_generator.set_state(synthetic_state)
+            if synthetic_step is not None:
+                self._synthetic_step.copy_(synthetic_step)
 
     def _prepare_synthetic_acceptance(self) -> None:
         if self._synthetic_lengths is None:
             return
         if self._synthetic_is_integer:
-            self._synthetic_lengths.fill_(self._synthetic_floor)
+            if self._synthetic_limited:
+                self._synthetic_lengths.fill_(self._synthetic_floor)
+                self._synthetic_limited = False
             return
         # Refill outside capture, like the rejection sampler's coin buffers.
+        if self._synthetic_lengths.is_cuda:
+            # One launch, keyed by a device step counter: no host state.
+            draw_synthetic_lengths(
+                self._synthetic_lengths,
+                self._synthetic_step,
+                self._synthetic_seed,
+                self._synthetic_frac,
+                self._synthetic_floor,
+            )
+            return
         # A private device generator avoids host copies and global RNG state.
         self._synthetic_coins.uniform_(generator=self._synthetic_generator)
         torch.lt(
@@ -897,6 +924,7 @@ class SamplingBackend(ABC):
         self._synthetic_lengths[
             row_offset : row_offset + force_single_token.numel()
         ].masked_fill_(force_single_token, 1)
+        self._synthetic_limited = True
 
     @staticmethod
     def sample_synthetic_targets(

@@ -85,7 +85,7 @@ def _build_drafter(rank, world_size, device, group, backend, *, memory_saver: bo
         forward_backbone=lambda *args, **kwargs: base,
         # The backbone supplies the precomputed local head scores. The
         # Markov projection still multiplies the actual predecessor embedding.
-        local_base_logits=lambda hidden, weight: (
+        local_base_logits=lambda hidden, weight, fp8=None: (
             hidden if hidden.ndim == 3 else hidden.float() @ weight.float().T
         ),
     )

@@ -716,13 +716,22 @@ pool factory with the corresponding read/write operations.
 
 ### V4.1 fused attention
 
-On supported Blackwell configurations, V4.1 decode keeps a separate prepared
-copy of the query and grouped output projection weights. The query projection
+On supported Blackwell configurations, V4.1 prepares the query and grouped
+output projection weights in FlashMLA order. The query projection
 returns the fused attention layout without applying RoPE. Selected attention
 then applies Q RoPE, the existing softmax and sink, inverse output RoPE, and
 per-32 FP8 quantization; the matching output projection consumes those codes
 and packed scales directly. The latent query norm remains before its projection.
 DSpark decode uses the same contract over its BF16 window workspace.
+
+At a global KV source with an index stream, fused decode starts the
+compressor and cache write as soon as the hidden states are ready. The
+caller stream projects QKV, normalizes the query latent and computes the
+joint main and index queries. The index stream waits for that result before
+using its slice. The caller writes the sliding window without waiting for
+the global KV write. Only a joint query produced on the index stream needs
+a checkpoint. Attention reads both caches after the streams join.
+Layers that reuse another layer's global KV have no write to move forward.
 
 The native epilogue requires eight query heads per output group. Unsupported
 head or projection geometry and distributed partial attention retain the regular
@@ -732,9 +741,13 @@ sets the FP8 layout and each caller supplies one destination row per query.
 The output projection reads the entire batch or graph bucket.
 Skipped prefill rows stay zero. Slices retain the parent stride of the packed
 scales. Operator QCP exchanges BF16 heads, and model query shards rotate Q
-at their source positions. Both use the regular path. Prepared copies are
-nonpersistent buffers, refreshed in place from the canonical checkpoint after
-weight updates so captured graphs retain their addresses.
+at their source positions. Both use the regular path. Under model QCP,
+DSpark still decodes replicated window rows and can use fused attention.
+
+Fused layers permute `wq_b.weight` and `wo_a.weight` in place when
+loading a raw checkpoint. Joint Q uses the same storage for its main and
+indexer rows. Rank-sharded state stores the runtime order directly. Rebuild
+older shards from the original checkpoint when changing projection layouts.
 
 In a breakable prefill graph, eager attention fills a bucket-sized FP8 buffer
 and clears its padding, or the entire buffer on an idle rank. The next segment

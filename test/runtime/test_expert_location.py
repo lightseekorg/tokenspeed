@@ -93,6 +93,33 @@ def test_placement_queries_follow_the_physical_map():
         )
 
 
+def test_static_map_keeps_draw_order_across_nonadjacent_ranks_and_layers():
+    # Ranks 0 and 2 share a node. Their local choices still consume remote draws.
+    nodes = (0, 1, 0, 3, 1, 4)
+    rows = torch.tensor(
+        [[0, 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 2], [0, 1, 2, 3, 4, 5, 6, 7, 3, 4, 6, 6]]
+    )
+    placement = ExpertLocationMetadata.from_physical_to_logical_map(
+        rows, 8, ep_size=6, ep_rank=0, ep_rank_nodes=nodes
+    )
+    static = placement.rank_dispatch_map()
+    assert static.tolist() == [[0, 9, 10, 4, 5, 6, 7, 8], [0, 1, 2, 8, 4, 5, 10, 7]]
+    prepared = placement.prepare_layers((1, 0), rows)
+    assert torch.equal(prepared.rank_dispatch, static)
+    other = compute_logical_to_rank_dispatch_physical_map(
+        prepared.replicas, 12, nodes, ep_rank=3, seed=73
+    )
+    assert other.tolist() == [[1, 9, 11, 4, 5, 6, 7, 8], [0, 1, 2, 8, 4, 5, 6, 7]]
+
+
+def test_static_map_keeps_seeded_draws_with_gaps_in_the_replica_table():
+    slots = torch.tensor([[[-1, 4, -1], [0, 7, -1], [1, -1, 6], [3, 5, 2]]])
+    selected = compute_logical_to_rank_dispatch_physical_map(
+        slots, 8, (0, 1, 2, 3), ep_rank=1, seed=37
+    )
+    assert selected.tolist() == [[4, 0, 1, 3]]
+
+
 def test_static_map_is_built_on_demand_and_prefers_the_local_replica():
     for ep_rank in (0, 1):
         placement = _placement(ep_rank)
@@ -155,13 +182,13 @@ def test_static_map_follows_the_ranks_actual_nodes():
     # Rank 0 has no copy of expert 2; node mate rank 1 holds slots 2-3.
     assert int(maps[0][0, 2]) == 3
     # MoE-TP-only: a single EP rank on a multi-node job is fine.
-    single = compute_logical_to_rank_dispatch_physical_map(
-        torch.tensor([[[0], [1]]]),
-        num_physical_experts=2,
-        ep_rank_nodes=(1,),
-        ep_rank=0,
-    )
+    slots = torch.tensor([[[0], [1]]])
+    single = compute_logical_to_rank_dispatch_physical_map(slots, 2, (1,), ep_rank=0)
     assert single.tolist() == [[0, 1]]
+    with pytest.raises(IndexError):
+        compute_logical_to_rank_dispatch_physical_map(slots, 1, (1,), ep_rank=0)
+    with pytest.raises(ValueError, match="at least one physical slot"):
+        compute_logical_to_rank_dispatch_physical_map(slots - 1, 2, (1,), ep_rank=0)
     with pytest.raises(ValueError, match="do not divide"):
         compute_logical_to_rank_dispatch_physical_map(
             logical_to_all,
@@ -536,11 +563,16 @@ def test_replica_table_has_the_fixed_width_r_plus_one():
         [2, -1, -1],
         [3, -1, -1],
     ]
-    # Trivial placement (R = 0): one column.
+    # With no redundancy, even strided rows invert to a single column.
+    rows = torch.tensor([[2, 1], [0, 3], [3, 0], [1, 2]], dtype=torch.int32).t()
     trivial = ExpertLocationMetadata.from_physical_to_logical_map(
-        torch.tensor([[0, 1, 2, 3]]), 4, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
+        rows, 4, ep_size=2, ep_rank=0, ep_rank_nodes=(0, 0)
     )
-    assert trivial.logical_to_all_physical_map.shape == (1, 4, 1)
+    assert trivial.logical_to_all_physical_map.shape == (2, 4, 1)
+    prepared = trivial.prepare_layers((1, 0), rows)
+    assert prepared.replicas.squeeze(-1).tolist() == [[1, 3, 0, 2], [2, 0, 3, 1]]
+    with pytest.raises(ValueError, match=r"physical_to_logical_map\[1, 2\] = -1"):
+        trivial.prepare_layers((0, 1), torch.tensor([[0, 1, 2, 3], [1, 2, -1, 4]]))
     # The width never follows the placement: a table wider than R + 1 is
     # accepted only when its extra columns are empty.
     with pytest.raises(ValueError, match="more than"):

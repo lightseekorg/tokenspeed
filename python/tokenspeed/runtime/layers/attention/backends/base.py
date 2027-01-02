@@ -140,6 +140,23 @@ class DecodeKVView:
     max_seqlen_k: int
 
 
+@dataclass(frozen=True)
+class DraftStepTargets:
+    """Where one captured DFLASH block step's lengths and cache slots go.
+
+    ``dflash_prepare_decode`` writes them in its own launch. Each request's
+    block-end length is clamped to ``[min_seq_len, max_context_len]``.
+    """
+
+    decode_seq_lens: torch.Tensor  # int32, one length per block position
+    request_lens: torch.Tensor | None  # int32, one length per request
+    min_seq_len: int
+    max_context_len: int
+    decode_locs: torch.Tensor  # int64, one cache slot per block position
+    page_table: torch.Tensor  # int32 [requests, pages], batch-ordered
+    page_size: int
+
+
 @dataclass
 class SparseTopKShare:
     """The sparse indexer's selection shared across one forward's layers.
@@ -994,6 +1011,15 @@ class AttentionBackend(CachePoolBinding, ABC):
 
     def update_draft_forward_metadata(self, frontier: torch.Tensor) -> None:
         """Vanilla MTP re-anchors the draft requests to the committed frontier."""
+
+    def draft_single_group_step_targets(
+        self, draft_query_width: int
+    ) -> DraftStepTargets | None:
+        """Fused draft length and write-location targets, if supported.
+
+        Composite backends retain their normal block metadata updates.
+        """
+        return None
 
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """DFLASH: broadcast block-end lengths to each request's materialized

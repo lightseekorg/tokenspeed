@@ -526,6 +526,9 @@ class DFlash2DraftModel(DFlashDraftModel):
         # set when enable_draft_monokernels packs them after loading. None
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
+        # Zeros that no layer writes, for a first layer that only reads its
+        # residual input (_first_layer_keeps_residual).
+        self._const_zero_residual: torch.Tensor | None = None
 
     def _build_candidate_selector(
         self, dtype: torch.dtype, prefix: str
@@ -563,6 +566,24 @@ class DFlash2DraftModel(DFlashDraftModel):
         for conv in convs:
             conv.block_size = block_size
         self.block_size = block_size
+
+    def _first_layer_keeps_residual(self, rows: int, ctx: ForwardContext) -> bool:
+        """Whether the first layer only reads its residual input: its
+        monokernel does, the regular layer adds in place."""
+        return (
+            self.monokernel_state is not None
+            and self.layers[0].launch_chain(rows, ctx) is not None
+        )
+
+    def _first_residual(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        if self._const_zero_residual is not None and self._first_layer_keeps_residual(
+            rows, ctx
+        ):
+            return self._const_zero_residual[:rows]
+        return super()._first_residual(hidden_states, ctx)
 
     def run_decoder(
         self,

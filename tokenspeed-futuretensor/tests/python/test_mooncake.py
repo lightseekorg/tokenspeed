@@ -63,11 +63,11 @@ def test_rdma_reader_prefers_gpu_local_ports_without_restricting_preload(tmp_pat
     gpu.mkdir(parents=True)
     (gpu / "numa_node").write_text("1", encoding="ascii")
     properties = types.SimpleNamespace(pci_domain_id=171, pci_bus_id=205, pci_device_id=1)
-    monkeypatch.setattr(mooncake.torch.cuda, "get_device_properties", lambda _: properties)
-    assert mooncake._rdma_devices(0) == "nic1,nic2"
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: properties)
+    assert mooncake._rdma_devices("cuda:0") == "nic1,nic2"
     assert mooncake._rdma_devices() == "nic0,nic1,nic2"
     (gpu / "numa_node").unlink()
-    assert mooncake._rdma_devices(0) == "nic0,nic1,nic2"
+    assert mooncake._rdma_devices("cuda:0") == "nic0,nic1,nic2"
 
 
 def test_read_checkpoint_without_disk_fallback(tmp_path, monkeypatch):

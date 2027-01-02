@@ -317,6 +317,10 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
   column `n` is element `(s * 256 + m) * N + n`. Split `s` covers
   `K[s * K / SPLIT_K : (s + 1) * K / SPLIT_K]`; rows at and past M are not
   written. `_SKINNY_CONFIGS[(N, K)]` gives `SPLIT_K`.
+  `launch_gluon_mm_a16w16_skinny_parts_gfx950` runs only that first launch and
+  returns `(partials, split_k)` so a fused consumer (such as TP4 `moetail`)
+  can sum the partials in split order without a separate reduce launch. Its
+  shapes are in `_SKINNY_PARTS_CONFIGS`; `gemm.mm` does not take them.
 
 #### Algorithm
 
@@ -2618,14 +2622,32 @@ each row's top-k over the scores of the pages its KVP rank owns, compacted
 from column 0, and returns them as `gather_index_candidates` would from the
 selection's offsets: logical positions (the page's logical index times the
 page size, plus the column within the page) and their scores, `-1` and
-`-inf` where empty. `_select_compact_candidates` takes it when it is asked
-for the scores of an exact top-k of a power-of-two width below the row
-width, in selection order. The one-workgroup radix selection
-(`_dsa_oneblock_manual_radix_topk_kernel` with `CANDIDATE_PAGE`) writes its
-offsets as usual, then, at each of its exits, rereads them and rewrites
-them in place as positions beside their scores, which saves the separate
-gather launch. The order within a row and the choice among scores tied at
-the cutoff are the radix selection's.
+`-inf` where empty. For rows wider than the selected power-of-two top-k,
+`_select_compact_candidates` uses this fused gather when given a scores
+buffer or when selecting 2048 candidates, including MXFP4 prefill. With
+no scores buffer it writes interleaved int32 positions and FP32 scores
+directly into the records used for exchange. Rows requiring ascending
+offsets keep their separate ordered selection.
+
+`_dsa_oneblock_manual_radix_topk_kernel` assigns one workgroup per row.
+For top-2048 candidates in aligned rows of whole four-score vectors, it
+first tries two scans of the live scores. A 4096-bin histogram counts
+ordered FP32 key prefixes. Each sign gets 2048 bins spanning 16 exponents around
+unit magnitude, with the first and last 64 bins reserved for the tails.
+Spreading tail scores across those bins limits contention on zeros. Each
+interior bin identifies one exact 16-bit prefix. Two counters per bin
+spread LDS updates while keeping room for two workgroups per CU.
+
+If the cutoff bin is interior and holds at most 2048 scores, the second
+scan packs each guaranteed winner and each cutoff-bin entry into LDS as
+an FP32 score and an int32 column. Two 8-bit radix passes on the latter
+entries resolve the exact cutoff. The kernel maps the winners to logical
+pages and writes positions and scores directly, without rereading any
+output offsets or logits. A crowded or tail bin takes the full radix
+selection and in-place gather. It also handles unaligned rows and row
+widths not divisible by four. Rows with at most 2048 live keys skip
+selection at this top-k. Selection order and the choice among scores tied
+at the cutoff remain unspecified.
 
 ### gfx950 KVP decode top-k gather-merge
 
@@ -5695,8 +5717,13 @@ stay as they are.
 
 #### Algorithm
 
-Workgroups `[0, rows)` compute one row's two AttnRes partials each, with the
-partials launch's device function. The others each project one tile of the
+Workgroups `[0, rows)` compute one row's two AttnRes partials each. The
+device function shared with the MLA projection prefetches one residual
+block ahead. It reduces the squared norm and both score dots together
+across waves, keeping the two halves of each sum separate until the final
+addition to match the standalone partials bit for bit.
+
+The other workgroups each project one tile of the
 columns the verify reads (q, k, v, then f_a, beta and padding), with the
 decode GEMV's MFMA chain and K order, store it past the caches and raise its
 flag. The verify tasks, one per (request, head, value split), run on the first
@@ -5719,7 +5746,10 @@ The operation mixes the current BF16 residual with up to 11 stored block
 snapshots and applies the following RMSNorm. Startup prepares both the
 prefill and small-batch launch configurations without performing additional
 residual updates. This covers eager tails even when graph capture fuses the
-corresponding layer into a collective.
+corresponding layer into a collective. Each normalized snapshot append
+also prepares subsequent reads of the new block count, with and without
+an attention delta. A short final prompt chunk can use both forms even
+when the full prefill fuses the intermediate layers.
 
 ### gfx1250 Kimi K3 AttnRes
 

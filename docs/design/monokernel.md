@@ -38,9 +38,17 @@ tensors.
 A model's boundary layers may keep the regular code in every forward, when
 their hand-over to the embedding or the LM head differs from the other
 layers'. The model's kernel README names them and why.
+Such a layer may still launch the part before its experts when the regular
+expert code takes that launch's complete output. Muse Spark does this in both
+boundary layers, in steps of one request: both front launches run or neither,
+so the launches' mailbox copies keep alternating from step to step.
+In such a step the launch before the last layer hands over to the front as to
+any other launch (the owned residual columns and, past one row, the QKV
+projection), and the front returns the layer's complete output up to the
+experts. In every other step the boundary layers run only regular code.
 Every other layer follows the same all-or-none rule. The first launch after a
 boundary layer takes that layer's complete output, and the last launch before
-one returns the regular layer's boundary, so no pending state crosses
+a regular layer returns the regular layer's boundary, so no pending state crosses
 between a launch and a regular layer. A draft model that takes the switch
 (see the following **One switch** rule) is a backbone of its own and follows
 the same rule as the target: its layers, and its other launches (a context
@@ -152,10 +160,11 @@ when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
-Spark target, the MTP drafts of Qwen3.8, GLM Loop and GLM-5.3 targets) and follows the
-same rule: when a piece of it cannot be packed, startup fails and names each
-piece and why. Every other draft keeps the regular path. The model's layer loop is the
-same with and without the switch.
+Spark target, the DSpark draft of a DeepSeek V4.1 target, the MTP drafts of
+Qwen3.8, GLM Loop and GLM-5.3 targets) and follows the same rule: when a
+piece of it cannot be packed, startup fails and names each piece and why.
+Every other draft keeps the regular path. The model's layer loop is the same
+with and without the switch.
 
 The Muse Spark greedy target head can use the BF16 shard already tiled
 for DFlash2. The sampler must need only IDs. The target's scale, rounding
@@ -205,6 +214,13 @@ have the bits of a pair. A plan can declare which regions hold plain words
 (`Plan.words`); a kernel that uses a region in the other format then does not
 compile. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
+
+A captured block draft can combine its length broadcast and KV slot
+lookup with input preparation. The attention leaf must expose every
+length buffer that this replaces. MHA writes the clamped block end
+once per position and once per request, and the draft launches read the
+contiguous request view. Both views must stay current on every replay.
+Other backends keep their own updates unless they opt in.
 
 The GLM-5.4 launches use a second scheme, which needs no host counter. Each
 scratch buffer has one step counter per CTA. A CTA reads its counter at the

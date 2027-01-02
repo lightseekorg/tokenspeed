@@ -60,6 +60,7 @@ on:
           - test/ci/eval/qwen3.8-flash-next-mxfp4-evalscope-gsm8k-amd.yaml
           - test/ci/eval/qwen3.8-flash-next-nvfp4-deferred-gdn-evalscope-gsm8k.yaml
           - test/ci/perf/kernel-benchmark-amd-gfx950.yaml
+          - test/ci/perf/kernel-benchmark-nvidia-sm100.yaml
           - test/ci/perf/kimi-k2.5-nvfp4-evalscope-agentic.yaml
           - test/ci/perf/kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-agentic-mi35x.yaml
           - test/ci/perf/muse-spark-mxfp4-monokernel-gsm8k-single-request-mi35x.yaml
@@ -261,7 +262,7 @@ jobs:
           INCLUDE_MMLU: ${{ inputs.include_mmlu }}
           TRIGGER: ${{ inputs.trigger }}
           TOKENSPEED_B200_RUNNER_LABEL: b200v2
-          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,gb300
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,gb300,${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
         run: |
           python3 - <<'PY'
           import json

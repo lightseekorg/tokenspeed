@@ -75,6 +75,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     rmsnorm_quantize_fp8_group32_swa_scatter,
     rope_pad_query,
     rope_quantize_fp8_grouped,
+    snapshot_swa_prefix,
     swa_rope_scatter,
     verify_layout,
 )
@@ -88,6 +89,7 @@ from tokenspeed_kernel.ops.attention.dsv41.triton import (
     clean_logits,
     index_k_layernorm_scatter_and_pack_query,
     mask_invalid_pages,
+    prepare_scores,
 )
 from tokenspeed_kernel.ops.embedding import FusedMLASetKVBufferArg
 from tokenspeed_kernel.ops.embedding.triton import mla_rope_set_kv_buffer_args
@@ -686,6 +688,39 @@ def _case_dsv41_cache_gather_swa():
 
     def run(cache):
         return (cache_gather(cache, slots, "swa", None),)
+
+    return real, run
+
+
+def _case_dsv41_snapshot_swa_prefix():
+    torch.manual_seed(128)
+    real = torch.randint(0, 256, (4, 64, 528), dtype=torch.uint8, device=DEVICE)
+    slots = torch.tensor([0, 17, 64, 129, -1, 255], dtype=torch.int64, device=DEVICE)
+    workspace = torch.empty((len(slots), 512), dtype=torch.bfloat16, device=DEVICE)
+    descriptor = torch.tensor(
+        [slots.data_ptr(), workspace.data_ptr(), len(slots), len(slots), 0, 0],
+        dtype=torch.int64,
+        device=DEVICE,
+    )
+
+    def run(cache):
+        _ = slots
+        snapshot_swa_prefix(cache, descriptor, "swa")
+        return (workspace.clone(),)
+
+    return real, run
+
+
+def _case_dsv41_prepare_dense():
+    torch.manual_seed(129)
+    rows, width = 8, 4160
+    real = torch.randn((rows, width), dtype=torch.bfloat16, device=DEVICE)
+    lengths = torch.tensor(
+        [0, 17, 512, 2048, 2049, 3000, 4159, 4160], dtype=torch.int32, device=DEVICE
+    )
+
+    def run(logits):
+        return prepare_scores(logits, lengths, 1, 512, False)
 
     return real, run
 
@@ -1693,6 +1728,8 @@ _CASES = {
     "dsv41_mask_invalid_pages": _case_dsv41_mask_invalid_pages,
     "dsv41_cache_gather_global": _case_dsv41_cache_gather_global,
     "dsv41_cache_gather_swa": _case_dsv41_cache_gather_swa,
+    "dsv41_snapshot_swa_prefix": _case_dsv41_snapshot_swa_prefix,
+    "dsv41_prepare_dense": _case_dsv41_prepare_dense,
     "dsv41_block_maxima": _case_dsv41_block_maxima,
     "dsv41_verify_layout": _case_dsv41_verify_layout,
     "dsa_mark_forced_initial_local_logits": _case_dsa_mark_forced_initial_local_logits,
