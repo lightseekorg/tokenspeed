@@ -700,11 +700,25 @@ digest, and from no other. A Decode engine reads from nobody, but others can
 read from it.
 
 The digest is a snapshot of the engine's start, and a live weight update does
-not register a new one. After an update, equal digests no longer promise a
-match, and different digests no longer rule one out. A request that names a
-holder without a match computes the prefix itself. A router that pairs engines
-by digest finds an updated engine's new peers only after that engine restarts
-and registers again.
+not register a new one. Runtime matching after an update depends on
+`--enable-memory-saver`:
+
+* Without `--enable-memory-saver`, an update that does not change
+  `weight_version` (including `flush_cache=False` updates, the default for
+  `update_weights_from_distributed`, and `flush_cache=True` updates that repeat
+  the current `weight_version`) leaves the startup identity active, so engines
+  with equal startup digests still match and transfer KV across different
+  weights rather than falling back to local compute. A flushed update that
+  changes `weight_version` invalidates and disables peer admission on that
+  engine until it restarts: peer reads to or from that engine fall back to
+  computing the prefix locally, and it never matches new peers before
+  restarting.
+* With `--enable-memory-saver`, resuming KV memory after a live weight reload
+  installs a new live identity without restarting. Equal startup digests then
+  no longer promise a match, and only in this mode do different startup
+  digests stop ruling one out. A request naming a holder without a live match
+  computes the prefix itself, and a router pairing by digest finds an updated
+  engine's new peers only after that engine restarts and registers again.
 
 ### Peer prefix sharing configuration
 

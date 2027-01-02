@@ -217,10 +217,17 @@ wire_struct! {
         /// gives this engine: `host:port`, or `host:port/r` for
         /// attention-DP rank `r > 0`.
         pub peer_prefix_endpoint: Option<String> = None,
-        /// The hex digest of the cache identity the engine started with.
-        /// Until a live weight update, which registers no new digest, a
-        /// prefill or fused engine reads only from an engine whose digest
-        /// equals its own.
+        /// The hex digest of the cache identity the engine started with
+        /// (never re-registered on live weight updates). While both engines
+        /// serve their startup weights, a prefill or fused engine reads only
+        /// from an engine whose digest equals its own. Without
+        /// `--enable-memory-saver`, a live weight update that keeps
+        /// `weight_version` (`flush_cache=false`, or `flush_cache=true` with
+        /// the same version) leaves the startup identity active so equal
+        /// startup digests still match across changed weights, while a flushed
+        /// update that changes `weight_version` disables peer admission until
+        /// restart. Only `--enable-memory-saver` installs a new live identity
+        /// without restarting.
         pub peer_prefix_identity: Option<String> = None,
     }
 }

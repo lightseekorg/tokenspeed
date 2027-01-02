@@ -203,8 +203,16 @@ class WireEngineCoreReadyResponse(msgspec.Struct):
     image_shm_claim: bool = False
     # With peer prefix sharing (``--peer-prefix-port``): the name a request's
     # ``peer_holder`` gives this engine, and the hex digest of the cache
-    # identity it started with. Until a live weight update, a prefill or fused
-    # engine reads only from an engine whose digest equals its own.
+    # identity it started with (never re-registered on live weight updates).
+    # While both engines serve their startup weights, a prefill or fused
+    # engine reads only from an engine whose digest equals its own. Without
+    # ``--enable-memory-saver``, a live weight update that keeps
+    # ``weight_version`` (``flush_cache=False``, or ``flush_cache=True`` with
+    # the same version) leaves the startup identity active so equal startup
+    # digests still match across changed weights, while a flushed update that
+    # changes ``weight_version`` disables peer admission until restart. Only
+    # ``--enable-memory-saver`` installs a new live identity without
+    # restarting.
     peer_prefix_endpoint: str | None = None
     peer_prefix_identity: str | None = None
 
