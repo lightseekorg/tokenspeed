@@ -468,6 +468,260 @@ def scatter_slot_block_table_runs(
 
 @triton.jit(
     do_not_specialize=[
+        "num_runs_0",
+        "num_runs_1",
+        "slot_stride_0",
+        "slot_cols_0",
+        "slot_stride_1",
+        "slot_cols_1",
+    ],
+    do_not_specialize_on_alignment=[
+        "slot_table_0_ptr",
+        "run_slots_0_ptr",
+        "run_starts_0_ptr",
+        "run_counts_0_ptr",
+        "run_offsets_0_ptr",
+        "values_0_ptr",
+        "slot_table_1_ptr",
+        "run_slots_1_ptr",
+        "run_starts_1_ptr",
+        "run_counts_1_ptr",
+        "run_offsets_1_ptr",
+        "values_1_ptr",
+    ],
+)
+def _scatter_slot_block_table_runs_pair_kernel(
+    slot_table_0_ptr,
+    run_slots_0_ptr,
+    run_starts_0_ptr,
+    run_counts_0_ptr,
+    run_offsets_0_ptr,
+    values_0_ptr,
+    num_runs_0,
+    slot_stride_0,
+    slot_cols_0,
+    slot_table_1_ptr,
+    run_slots_1_ptr,
+    run_starts_1_ptr,
+    run_counts_1_ptr,
+    run_offsets_1_ptr,
+    values_1_ptr,
+    num_runs_1,
+    slot_stride_1,
+    slot_cols_1,
+    block_size: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid < num_runs_0:
+        run = pid.to(tl.int64)
+        slot = tl.load(run_slots_0_ptr + run).to(tl.int64)
+        start = tl.load(run_starts_0_ptr + run).to(tl.int64)
+        count = tl.load(run_counts_0_ptr + run)
+        off = tl.load(run_offsets_0_ptr + run).to(tl.int64)
+        dst_base = slot_table_0_ptr + slot * slot_stride_0.to(tl.int64) + start
+        src_base = values_0_ptr + off
+        for i in range(0, count, block_size):
+            col = i + tl.arange(0, block_size)
+            mask = (col < count) & ((start + col.to(tl.int64)) < slot_cols_0)
+            val = tl.load(src_base + col.to(tl.int64), mask, other=-1)
+            tl.store(dst_base + col.to(tl.int64), val, mask)
+    else:
+        run = (pid - num_runs_0).to(tl.int64)
+        if run >= num_runs_1:
+            return
+        slot = tl.load(run_slots_1_ptr + run).to(tl.int64)
+        start = tl.load(run_starts_1_ptr + run).to(tl.int64)
+        count = tl.load(run_counts_1_ptr + run)
+        off = tl.load(run_offsets_1_ptr + run).to(tl.int64)
+        dst_base = slot_table_1_ptr + slot * slot_stride_1.to(tl.int64) + start
+        src_base = values_1_ptr + off
+        for i in range(0, count, block_size):
+            col = i + tl.arange(0, block_size)
+            mask = (col < count) & ((start + col.to(tl.int64)) < slot_cols_1)
+            val = tl.load(src_base + col.to(tl.int64), mask, other=-1)
+            tl.store(dst_base + col.to(tl.int64), val, mask)
+
+
+def _check_slot_scatter_inputs(
+    slot_table: torch.Tensor,
+    run_slots: torch.Tensor,
+    run_starts: torch.Tensor,
+    run_counts: torch.Tensor,
+    run_offsets: torch.Tensor,
+    values: torch.Tensor,
+) -> int:
+    """Validate slot-table scatter inputs and return the run count.
+
+    Args:
+        slot_table: ``[num_slots, slot_cols]`` int32 persistent slot table.
+        run_slots: ``[num_runs]`` int32 destination slot index per run.
+        run_starts: ``[num_runs]`` int32 starting column per run.
+        run_counts: ``[num_runs]`` int32 number of entries per run.
+        run_offsets: ``[num_runs]`` int32 starting offset into ``values``.
+        values: Packed 1-D int32 page IDs referenced by the runs.
+
+    Returns:
+        Number of delta runs in ``run_slots``.
+    """
+    if (
+        slot_table.dtype != torch.int32
+        or run_slots.dtype != torch.int32
+        or run_starts.dtype != torch.int32
+        or run_counts.dtype != torch.int32
+        or run_offsets.dtype != torch.int32
+        or values.dtype != torch.int32
+    ):
+        raise ValueError("slot block table scatter inputs must be int32")
+    if slot_table.ndim != 2 or slot_table.stride(1) != 1:
+        raise ValueError("slot_table must be 2-D with contiguous columns")
+    num_runs = int(run_slots.shape[0])
+    if (
+        run_slots.ndim != 1
+        or run_starts.shape != (num_runs,)
+        or run_counts.shape != (num_runs,)
+        or run_offsets.shape != (num_runs,)
+        or values.ndim != 1
+    ):
+        raise ValueError("slot block table scatter metadata shapes disagree")
+    if not (
+        run_slots.is_contiguous()
+        and run_starts.is_contiguous()
+        and run_counts.is_contiguous()
+        and run_offsets.is_contiguous()
+        and values.is_contiguous()
+    ):
+        raise ValueError("slot block table scatter vectors must be contiguous")
+    return num_runs
+
+
+def scatter_slot_block_table_runs_pair(
+    slot_table_0: torch.Tensor,
+    run_slots_0: torch.Tensor,
+    run_starts_0: torch.Tensor,
+    run_counts_0: torch.Tensor,
+    run_offsets_0: torch.Tensor,
+    values_0: torch.Tensor,
+    slot_table_1: torch.Tensor,
+    run_slots_1: torch.Tensor,
+    run_starts_1: torch.Tensor,
+    run_counts_1: torch.Tensor,
+    run_offsets_1: torch.Tensor,
+    values_1: torch.Tensor,
+) -> None:
+    """Apply per-slot page-table delta runs into two slot tables in one launch.
+
+    Args:
+        slot_table_0: First ``[num_slots, slot_cols]`` int32 slot table.
+        run_slots_0: ``[num_runs_0]`` int32 destination slot index per run.
+        run_starts_0: ``[num_runs_0]`` int32 starting column per run.
+        run_counts_0: ``[num_runs_0]`` int32 number of entries per run.
+        run_offsets_0: ``[num_runs_0]`` int32 starting offset into ``values_0``.
+        values_0: Packed 1-D int32 page IDs referenced by table 0 runs.
+        slot_table_1: Second ``[num_slots, slot_cols]`` int32 slot table.
+        run_slots_1: ``[num_runs_1]`` int32 destination slot index per run.
+        run_starts_1: ``[num_runs_1]`` int32 starting column per run.
+        run_counts_1: ``[num_runs_1]`` int32 number of entries per run.
+        run_offsets_1: ``[num_runs_1]`` int32 starting offset into ``values_1``.
+        values_1: Packed 1-D int32 page IDs referenced by table 1 runs.
+    """
+    num_runs_0 = _check_slot_scatter_inputs(
+        slot_table_0,
+        run_slots_0,
+        run_starts_0,
+        run_counts_0,
+        run_offsets_0,
+        values_0,
+    )
+    num_runs_1 = _check_slot_scatter_inputs(
+        slot_table_1,
+        run_slots_1,
+        run_starts_1,
+        run_counts_1,
+        run_offsets_1,
+        values_1,
+    )
+    if num_runs_0 == 0 and num_runs_1 == 0:
+        return
+    if num_runs_1 == 0:
+        scatter_slot_block_table_runs(
+            slot_table_0,
+            run_slots_0,
+            run_starts_0,
+            run_counts_0,
+            run_offsets_0,
+            values_0,
+        )
+        return
+    if num_runs_0 == 0:
+        scatter_slot_block_table_runs(
+            slot_table_1,
+            run_slots_1,
+            run_starts_1,
+            run_counts_1,
+            run_offsets_1,
+            values_1,
+        )
+        return
+    same_cuda = slot_table_0.is_cuda and all(
+        t.device == slot_table_0.device
+        for t in (
+            run_slots_0,
+            run_starts_0,
+            run_counts_0,
+            run_offsets_0,
+            values_0,
+            slot_table_1,
+            run_slots_1,
+            run_starts_1,
+            run_counts_1,
+            run_offsets_1,
+            values_1,
+        )
+    )
+    if not same_cuda:
+        scatter_slot_block_table_runs(
+            slot_table_0,
+            run_slots_0,
+            run_starts_0,
+            run_counts_0,
+            run_offsets_0,
+            values_0,
+        )
+        scatter_slot_block_table_runs(
+            slot_table_1,
+            run_slots_1,
+            run_starts_1,
+            run_counts_1,
+            run_offsets_1,
+            values_1,
+        )
+        return
+    _scatter_slot_block_table_runs_pair_kernel[(num_runs_0 + num_runs_1,)](
+        slot_table_0,
+        run_slots_0,
+        run_starts_0,
+        run_counts_0,
+        run_offsets_0,
+        values_0,
+        num_runs_0,
+        slot_table_0.stride(0),
+        slot_table_0.shape[1],
+        slot_table_1,
+        run_slots_1,
+        run_starts_1,
+        run_counts_1,
+        run_offsets_1,
+        values_1,
+        num_runs_1,
+        slot_table_1.stride(0),
+        slot_table_1.shape[1],
+        block_size=256,
+        num_warps=4,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
         "live_rows",
         "source_cols",
         "slot_stride",
@@ -867,4 +1121,303 @@ def update_windowed_page_tables(
     rows = max(update[2].shape[0] for update in updates)
     _update_windowed_page_tables_kernel[(rows, 2)](
         *args, live_rows, block_size=_WINDOWED_BLOCK
+    )
+
+
+def _check_slot_page_table_gather(
+    slot_table: torch.Tensor,
+    row_slots: torch.Tensor,
+    row_pages: torch.Tensor,
+    out: torch.Tensor,
+    live_rows: int,
+    source_cols: int,
+) -> None:
+    """Validate shapes, dtypes, and strides for slot-table gather."""
+    if (
+        out.dtype != torch.int32
+        or slot_table.dtype != torch.int32
+        or row_slots.dtype != torch.int32
+        or row_pages.dtype != torch.int32
+    ):
+        raise ValueError("page tables must be int32")
+    if (
+        slot_table.ndim != 2
+        or out.ndim != 2
+        or slot_table.stride(1) != 1
+        or out.stride(1) != 1
+        or row_slots.ndim != 1
+        or row_pages.ndim != 1
+        or not row_slots.is_contiguous()
+        or not row_pages.is_contiguous()
+    ):
+        raise ValueError("page table columns and slot vectors must be contiguous")
+    if (
+        not 0 <= live_rows <= min(row_slots.shape[0], row_pages.shape[0], out.shape[0])
+        or source_cols < 0
+        or source_cols > min(slot_table.shape[1], out.shape[1])
+    ):
+        raise ValueError("slot page table gather exceeds capacity")
+
+
+@triton.jit(
+    do_not_specialize=[
+        "live_rows",
+        "w0_width",
+        "w0_stride",
+        "fc0_stride",
+        "wo0_cols",
+        "wo0_stride",
+        "sp0_stride",
+        "w1_width",
+        "w1_stride",
+        "fc1_stride",
+        "wo1_cols",
+        "wo1_stride",
+        "sp1_stride",
+        "s0_src_cols",
+        "s0_slot_stride",
+        "s0_out_cols",
+        "s0_out_stride",
+        "s1_src_cols",
+        "s1_slot_stride",
+        "s1_out_cols",
+        "s1_out_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "w0_ptr",
+        "fc0_ptr",
+        "wo0_ptr",
+        "sp0_ptr",
+        "w1_ptr",
+        "fc1_ptr",
+        "wo1_ptr",
+        "sp1_ptr",
+        "st0_ptr",
+        "rs0_ptr",
+        "rp0_ptr",
+        "so0_ptr",
+        "st1_ptr",
+        "rs1_ptr",
+        "rp1_ptr",
+        "so1_ptr",
+    ],
+)
+def _refresh_decode_page_tables_2w2s_kernel(
+    w0_ptr,
+    fc0_ptr,
+    wo0_ptr,
+    sp0_ptr,
+    w0_width,
+    w0_stride,
+    fc0_stride,
+    wo0_cols,
+    wo0_stride,
+    sp0_stride,
+    w1_ptr,
+    fc1_ptr,
+    wo1_ptr,
+    sp1_ptr,
+    w1_width,
+    w1_stride,
+    fc1_stride,
+    wo1_cols,
+    wo1_stride,
+    sp1_stride,
+    st0_ptr,
+    rs0_ptr,
+    rp0_ptr,
+    so0_ptr,
+    s0_src_cols,
+    s0_slot_stride,
+    s0_out_cols,
+    s0_out_stride,
+    st1_ptr,
+    rs1_ptr,
+    rp1_ptr,
+    so1_ptr,
+    s1_src_cols,
+    s1_slot_stride,
+    s1_out_cols,
+    s1_out_stride,
+    live_rows,
+    win_block: tl.constexpr,
+    copy_block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    grp = tl.program_id(2)
+
+    if grp < 2:
+        if tile != 0:
+            return
+        if grp == 0:
+            _update_windowed_part(
+                w0_ptr,
+                fc0_ptr,
+                wo0_ptr,
+                sp0_ptr,
+                row,
+                live_rows,
+                w0_width,
+                w0_stride,
+                fc0_stride,
+                wo0_cols,
+                wo0_stride,
+                sp0_stride,
+                win_block,
+            )
+        else:
+            _update_windowed_part(
+                w1_ptr,
+                fc1_ptr,
+                wo1_ptr,
+                sp1_ptr,
+                row,
+                live_rows,
+                w1_width,
+                w1_stride,
+                fc1_stride,
+                wo1_cols,
+                wo1_stride,
+                sp1_stride,
+                win_block,
+            )
+        return
+
+    if grp == 2:
+        slot_table_ptr = st0_ptr
+        row_slots_ptr = rs0_ptr
+        row_pages_ptr = rp0_ptr
+        out_ptr = so0_ptr
+        source_cols = s0_src_cols
+        slot_stride = s0_slot_stride
+        out_cols = s0_out_cols
+        out_stride = s0_out_stride
+    else:
+        slot_table_ptr = st1_ptr
+        row_slots_ptr = rs1_ptr
+        row_pages_ptr = rp1_ptr
+        out_ptr = so1_ptr
+        source_cols = s1_src_cols
+        slot_stride = s1_slot_stride
+        out_cols = s1_out_cols
+        out_stride = s1_out_stride
+
+    if out_cols <= 0:
+        return
+    row_i64 = row.to(tl.int64)
+    live = row < live_rows
+    slot = tl.load(row_slots_ptr + row_i64, live, other=0).to(tl.int64)
+    pages = tl.load(row_pages_ptr + row_i64, live, other=0)
+    src = slot_table_ptr + slot * slot_stride.to(tl.int64)
+    out = out_ptr + row_i64 * out_stride.to(tl.int64)
+    for block in range(tile, tl.cdiv(out_cols, copy_block), tl.num_programs(1)):
+        col = block.to(tl.int64) * copy_block + tl.arange(0, copy_block)
+        in_live_pages = live & (col < pages)
+        in_src_pad = live & (col >= pages) & (col < source_cols)
+        value = tl.load(src + col, in_live_pages, other=0)
+        value = tl.where(in_src_pad, -1, value)
+        tl.store(out + col, value, col < out_cols)
+
+
+def refresh_decode_page_tables_2w2s(
+    w0: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    w1: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    s0: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int],
+    s1: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int],
+    live_rows: int,
+) -> None:
+    """Refresh two windowed and two slot-gathered page tables in one launch.
+
+    Args:
+        w0: ``(windows, first_cols, out, prev_spans)`` for windowed group 0.
+        w1: ``(windows, first_cols, out, prev_spans)`` for windowed group 1.
+        s0: ``(slot_table, row_slots, row_pages, out, source_cols)`` for slot
+            group 0.
+        s1: ``(slot_table, row_slots, row_pages, out, source_cols)`` for slot
+            group 1.
+        live_rows: Active live batch rows ``<= out.shape[0]``.
+    """
+    win0, fc0, wo0, sp0 = w0
+    win1, fc1, wo1, sp1 = w1
+    st0, rs0, rp0, so0, sc0 = s0
+    st1, rs1, rp1, so1, sc1 = s1
+    _check_windowed_page_table(win0, fc0, wo0, sp0, live_rows)
+    _check_windowed_page_table(win1, fc1, wo1, sp1, live_rows)
+    _check_slot_page_table_gather(st0, rs0, rp0, so0, live_rows, sc0)
+    _check_slot_page_table_gather(st1, rs1, rp1, so1, live_rows, sc1)
+    bs = wo0.shape[0]
+    if wo1.shape[0] != bs or so0.shape[0] != bs or so1.shape[0] != bs:
+        raise ValueError("2w2s page tables must share the same batch row count")
+    if bs == 0:
+        return
+    same_cuda = wo0.is_cuda and all(
+        t.device == wo0.device
+        for t in (
+            win0,
+            fc0,
+            sp0,
+            win1,
+            fc1,
+            wo1,
+            sp1,
+            st0,
+            rs0,
+            rp0,
+            so0,
+            st1,
+            rs1,
+            rp1,
+            so1,
+        )
+    )
+    if not same_cuda:
+        update_windowed_page_table(win0, fc0, wo0, sp0, live_rows)
+        update_windowed_page_table(win1, fc1, wo1, sp1, live_rows)
+        gather_slot_page_table(st0, rs0, rp0, so0, live_rows, sc0)
+        gather_slot_page_table(st1, rs1, rp1, so1, live_rows, sc1)
+        return
+    max_cols = max(so0.shape[1], so1.shape[1], 1)
+    blocks = triton.cdiv(max_cols, _COPY_BLOCK)
+    programs = min(blocks, max(1, triton.cdiv(_COPY_PROGRAMS, bs)))
+    _refresh_decode_page_tables_2w2s_kernel[(bs, programs, 4)](
+        win0 if win0.numel() else sp0,
+        fc0 if fc0.numel() else sp0.reshape(-1),
+        wo0 if wo0.numel() else sp0,
+        sp0,
+        win0.shape[1],
+        win0.stride(0),
+        fc0.stride(0),
+        wo0.shape[1],
+        wo0.stride(0),
+        sp0.stride(0),
+        win1 if win1.numel() else sp1,
+        fc1 if fc1.numel() else sp1.reshape(-1),
+        wo1 if wo1.numel() else sp1,
+        sp1,
+        win1.shape[1],
+        win1.stride(0),
+        fc1.stride(0),
+        wo1.shape[1],
+        wo1.stride(0),
+        sp1.stride(0),
+        st0 if st0.numel() else sp0,
+        rs0 if rs0.numel() else sp0.reshape(-1),
+        rp0 if rp0.numel() else sp0.reshape(-1),
+        so0 if so0.numel() else sp0,
+        sc0,
+        st0.stride(0),
+        so0.shape[1],
+        so0.stride(0),
+        st1 if st1.numel() else sp1,
+        rs1 if rs1.numel() else sp1.reshape(-1),
+        rp1 if rp1.numel() else sp1.reshape(-1),
+        so1 if so1.numel() else sp1,
+        sc1,
+        st1.stride(0),
+        so1.shape[1],
+        so1.stride(0),
+        live_rows,
+        win_block=_WINDOWED_BLOCK,
+        copy_block=_COPY_BLOCK,
     )

@@ -833,6 +833,7 @@ class SamplingBackend(ABC):
         pool_rows = len(self._last_admission_per_slot)
         step_admission_ids = tuple(admission_ids)
         membership_changed = step_admission_ids != self._last_step_admission_ids
+        flipped: list[tuple[int, SamplingParams]] = []
         for admission_id, pool_idx, sp in zip(
             admission_ids, request_pool_indices, sampling_params_list
         ):
@@ -840,9 +841,11 @@ class SamplingBackend(ABC):
                 0 <= pool_idx < pool_rows
             ), f"pool_idx {pool_idx} out of range [0, {pool_rows}) for admission_id={admission_id}"
             if self._last_admission_per_slot[pool_idx] != admission_id:
-                self._reset_slot(pool_idx, sp)
+                flipped.append((pool_idx, sp))
                 self._last_admission_per_slot[pool_idx] = admission_id
                 membership_changed = True
+        if flipped:
+            self._reset_slots(flipped)
         if membership_changed:
             self._batch_composition_epoch += 1
         self._last_step_admission_ids = step_admission_ids
@@ -924,6 +927,10 @@ class SamplingBackend(ABC):
         self._synthetic_lengths[
             row_offset : row_offset + force_single_token.numel()
         ].masked_fill_(force_single_token, 1)
+        self._synthetic_limited = True
+
+    def mark_synthetic_acceptance_limited(self) -> None:
+        """Record that ``_synthetic_lengths`` was clamped inline by handoff."""
         self._synthetic_limited = True
 
     @staticmethod
@@ -1008,6 +1015,19 @@ class SamplingBackend(ABC):
         request_pool_indices=None is the capture path; otherwise the CPU
         list from forward_op.request_pool_indices.
         Default: no-op."""
+
+    def _reset_slots(self, flipped: list[tuple[int, SamplingParams]]) -> None:
+        """Reset all newly-assigned slots for this step.
+
+        Backends with pool-indexed scalar tables may override to fuse all
+        flipped slots into a single upload and device scatter.
+
+        Args:
+            flipped: ``(pool_idx, sampling_params)`` pairs whose slot owner
+                changed on this step.
+        """
+        for pool_idx, sp in flipped:
+            self._reset_slot(pool_idx, sp)
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         """Scatter all per-slot persistent state for a newly-assigned slot.

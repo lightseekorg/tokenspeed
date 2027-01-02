@@ -27,6 +27,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tokenspeed_kernel.ops.attention.mla import (
+    refresh_decode_page_tables_2w2s,
+    scatter_slot_block_table_runs_pair,
+)
 from tokenspeed_kernel.ops.attention.mla._triton import page_table
 from utils import assert_no_triton_compile
 
@@ -209,6 +213,132 @@ def _run_slot_scatter_and_gather_sequence(device: str) -> None:
 def test_cpu_slot_scatter_and_gather_parity():
     """CPU slot-table scatter and gather match dense reference semantics."""
     _run_slot_scatter_and_gather_sequence("cpu")
+
+
+def _run_pair_scatter_parity(device: str) -> None:
+    """Verify paired slot scatter matches two single-table scatters."""
+    t0_ref = torch.full((16, 32), -1, dtype=torch.int32, device=device)
+    t1_ref = torch.full((16, 48), -1, dtype=torch.int32, device=device)
+    t0_pair = t0_ref.clone()
+    t1_pair = t1_ref.clone()
+
+    rs0 = torch.tensor([2, 9], dtype=torch.int32, device=device)
+    st0 = torch.tensor([0, 10], dtype=torch.int32, device=device)
+    rc0 = torch.tensor([5, 7], dtype=torch.int32, device=device)
+    ro0 = torch.tensor([0, 5], dtype=torch.int32, device=device)
+    v0 = torch.arange(100, 112, dtype=torch.int32, device=device)
+
+    rs1 = torch.tensor([1, 2, 15], dtype=torch.int32, device=device)
+    st1 = torch.tensor([4, 20, 40], dtype=torch.int32, device=device)
+    rc1 = torch.tensor([3, 12, 8], dtype=torch.int32, device=device)
+    ro1 = torch.tensor([0, 3, 15], dtype=torch.int32, device=device)
+    v1 = torch.arange(200, 223, dtype=torch.int32, device=device)
+
+    page_table.scatter_slot_block_table_runs(t0_ref, rs0, st0, rc0, ro0, v0)
+    page_table.scatter_slot_block_table_runs(t1_ref, rs1, st1, rc1, ro1, v1)
+    scatter_slot_block_table_runs_pair(
+        t0_pair, rs0, st0, rc0, ro0, v0, t1_pair, rs1, st1, rc1, ro1, v1
+    )
+    assert torch.equal(t0_pair, t0_ref)
+    assert torch.equal(t1_pair, t1_ref)
+
+    # One-empty and both-empty degenerate paths.
+    empty = torch.empty((0,), dtype=torch.int32, device=device)
+    t0_one = torch.full((16, 32), -1, dtype=torch.int32, device=device)
+    t1_one = torch.full((16, 48), -1, dtype=torch.int32, device=device)
+    scatter_slot_block_table_runs_pair(
+        t0_one, rs0, st0, rc0, ro0, v0, t1_one, empty, empty, empty, empty, empty
+    )
+    assert torch.equal(t0_one, t0_ref)
+    assert (t1_one == -1).all()
+    scatter_slot_block_table_runs_pair(
+        t0_one, empty, empty, empty, empty, empty, t1_one, rs1, st1, rc1, ro1, v1
+    )
+    assert torch.equal(t1_one, t1_ref)
+
+
+def _run_refresh_2w2s_sequence(device: str) -> None:
+    """Verify 2w2s refresh matches 2x windowed + 2x slot gather across steps."""
+    torch.manual_seed(11)
+    max_bs, w0_cols, w1_cols, s0_cols, s1_cols = 8, 256, 384, 64, 96
+    num_slots = 16
+    st0 = torch.randint(1, 500, (num_slots, s0_cols), dtype=torch.int32, device=device)
+    st1 = torch.randint(
+        501, 1000, (num_slots, s1_cols), dtype=torch.int32, device=device
+    )
+
+    wo0_ref = torch.zeros((max_bs, w0_cols), dtype=torch.int32, device=device)
+    wo1_ref = torch.zeros((max_bs, w1_cols), dtype=torch.int32, device=device)
+    sp0_ref = torch.zeros((max_bs, 2), dtype=torch.int32, device=device)
+    sp1_ref = torch.zeros((max_bs, 2), dtype=torch.int32, device=device)
+    so0_ref = torch.full((max_bs, s0_cols), _STALE, dtype=torch.int32, device=device)
+    so1_ref = torch.full((max_bs, s1_cols), _STALE, dtype=torch.int32, device=device)
+
+    wo0_f, wo1_f = wo0_ref.clone(), wo1_ref.clone()
+    sp0_f, sp1_f = sp0_ref.clone(), sp1_ref.clone()
+    so0_f, so1_f = so0_ref.clone(), so1_ref.clone()
+
+    # Cover bs=0, initial write, overlapping slide, disjoint jump, shrink,
+    # zero-width window, zero copy_cols, idle live_rows=0, and regrow.
+    steps = [
+        (0, 0, 0, 0, 0, 0, 0, 0),
+        (6, 5, 4, 6, 12, 20, 16, 24),
+        (6, 5, 4, 140, 18, 10, 20, 24),
+        (4, 2, 0, 3, 4, 8, 18, 12),
+        (4, 0, 2, 2, 0, 0, 0, 0),
+        (8, 8, 5, 4, 30, 40, 32, 48),
+        (8, 0, 1, 1, 0, 0, 32, 48),
+    ]
+    for bs, live, ww0, ww1, sc0, sc1, cc0, cc1 in steps:
+        src_rows = max(live, 1)
+        win0 = torch.randint(1, 200, (src_rows, ww0), dtype=torch.int32, device=device)
+        win1 = torch.randint(
+            201, 400, (src_rows, ww1), dtype=torch.int32, device=device
+        )
+        fc0 = torch.randint(
+            0, max(w0_cols - ww0, 1), (src_rows,), dtype=torch.int32, device=device
+        )
+        fc1 = torch.randint(
+            0, max(w1_cols - ww1, 1), (src_rows,), dtype=torch.int32, device=device
+        )
+        rs = torch.arange(1, 1 + src_rows, dtype=torch.int32, device=device) % num_slots
+        rp0 = torch.randint(
+            0, max(sc0, 1), (src_rows,), dtype=torch.int32, device=device
+        )
+        rp1 = torch.randint(
+            0, max(sc1, 1), (src_rows,), dtype=torch.int32, device=device
+        )
+
+        page_table.update_windowed_page_table(
+            win0, fc0, wo0_ref[:bs], sp0_ref[:bs], live
+        )
+        page_table.update_windowed_page_table(
+            win1, fc1, wo1_ref[:bs], sp1_ref[:bs], live
+        )
+        page_table.gather_slot_page_table(st0, rs, rp0, so0_ref[:bs, :cc0], live, sc0)
+        page_table.gather_slot_page_table(st1, rs, rp1, so1_ref[:bs, :cc1], live, sc1)
+
+        refresh_decode_page_tables_2w2s(
+            (win0, fc0, wo0_f[:bs], sp0_f[:bs]),
+            (win1, fc1, wo1_f[:bs], sp1_f[:bs]),
+            (st0, rs, rp0, so0_f[:bs, :cc0], sc0),
+            (st1, rs, rp1, so1_f[:bs, :cc1], sc1),
+            live,
+        )
+        if device == "cuda":
+            torch.cuda.synchronize()
+        assert torch.equal(wo0_f[:bs], wo0_ref[:bs])
+        assert torch.equal(wo1_f[:bs], wo1_ref[:bs])
+        assert torch.equal(sp0_f[:bs], sp0_ref[:bs])
+        assert torch.equal(sp1_f[:bs], sp1_ref[:bs])
+        assert torch.equal(so0_f[:bs, :cc0], so0_ref[:bs, :cc0])
+        assert torch.equal(so1_f[:bs, :cc1], so1_ref[:bs, :cc1])
+
+
+def test_cpu_pair_scatter_and_2w2s_refresh_parity():
+    """CPU paired scatter and 2w2s refresh match separate operations."""
+    _run_pair_scatter_parity("cpu")
+    _run_refresh_2w2s_sequence("cpu")
 
 
 if not torch.cuda.is_available():
@@ -599,3 +729,191 @@ class TestSlotTableValidation:
             page_table.gather_slot_page_table(slot_table, slots, pages, out, 3, 4)
         with pytest.raises(ValueError, match="capacity"):
             page_table.gather_slot_page_table(slot_table, slots, pages, out, 1, 9)
+
+
+def test_cuda_pair_scatter_and_2w2s_refresh_parity():
+    """CUDA paired scatter and 2w2s refresh match separate operations."""
+    _run_pair_scatter_parity("cuda")
+    _run_refresh_2w2s_sequence("cuda")
+
+
+def test_cuda_pair_scatter_and_2w2s_no_recompile_and_unaligned_views():
+    """Paired scatter and 2w2s refresh reuse one binary across shapes."""
+    st0 = torch.zeros((16, 4096), dtype=torch.int32, device="cuda")
+    st1 = torch.zeros((16, 4096), dtype=torch.int32, device="cuda")
+    z1 = torch.zeros((1,), dtype=torch.int32, device="cuda")
+    o1 = torch.ones((1,), dtype=torch.int32, device="cuda")
+    scatter_slot_block_table_runs_pair(st0, z1, z1, o1, z1, z1, st1, z1, z1, o1, z1, z1)
+    w_zero = torch.zeros((1, 2), dtype=torch.int32, device="cuda")
+    out_w0 = torch.zeros((1, 16), dtype=torch.int32, device="cuda")
+    out_w1 = torch.zeros((1, 16), dtype=torch.int32, device="cuda")
+    sp0 = torch.zeros((1, 2), dtype=torch.int32, device="cuda")
+    sp1 = torch.zeros((1, 2), dtype=torch.int32, device="cuda")
+    so0 = torch.zeros((1, 16), dtype=torch.int32, device="cuda")
+    so1 = torch.zeros((1, 16), dtype=torch.int32, device="cuda")
+    refresh_decode_page_tables_2w2s(
+        (w_zero, z1, out_w0, sp0),
+        (w_zero, z1, out_w1, sp1),
+        (st0, z1, o1, so0, 2),
+        (st1, z1, o1, so1, 2),
+        1,
+    )
+    torch.cuda.synchronize()
+
+    upload = torch.randint(1, 1000, (16384,), dtype=torch.int32, device="cuda")
+    with assert_no_triton_compile(
+        page_table._scatter_slot_block_table_runs_pair_kernel,
+        page_table._refresh_decode_page_tables_2w2s_kernel,
+    ):
+        for bs, live, ww0, ww1, sc0, sc1, off in (
+            (1, 1, 1, 2, 4, 8, 1),
+            (3, 2, 0, 5, 17, 13, 3),
+            (16, 16, 4, 129, 64, 128, 5),
+            (37, 0, 2, 3, 0, 0, 7),
+        ):
+            nr0, nr1 = max(1, bs // 2), max(1, bs // 3)
+            rs0 = torch.arange(nr0, dtype=torch.int32, device="cuda") % 16
+            rs1 = torch.arange(nr1, dtype=torch.int32, device="cuda") % 16
+            scatter_slot_block_table_runs_pair(
+                st0[:, : max(sc0, 16)],
+                rs0,
+                torch.zeros((nr0,), dtype=torch.int32, device="cuda"),
+                torch.full((nr0,), 4, dtype=torch.int32, device="cuda"),
+                torch.arange(nr0, dtype=torch.int32, device="cuda") * 4,
+                upload[off : off + nr0 * 4],
+                st1[:, : max(sc1, 16)],
+                rs1,
+                torch.zeros((nr1,), dtype=torch.int32, device="cuda"),
+                torch.full((nr1,), 3, dtype=torch.int32, device="cuda"),
+                torch.arange(nr1, dtype=torch.int32, device="cuda") * 3,
+                upload[off + 512 : off + 512 + nr1 * 3],
+            )
+            w0_v = upload[off : off + bs * ww0].view(bs, ww0)
+            w1_v = upload[off + 2048 : off + 2048 + bs * ww1].view(bs, ww1)
+            fc = upload[off + 4096 : off + 4096 + bs] % 64
+            ow0 = torch.zeros((bs, 256), dtype=torch.int32, device="cuda")
+            ow1 = torch.zeros((bs, 512), dtype=torch.int32, device="cuda")
+            p0 = torch.zeros((bs, 2), dtype=torch.int32, device="cuda")
+            p1 = torch.zeros((bs, 2), dtype=torch.int32, device="cuda")
+            r_slots = torch.arange(bs, dtype=torch.int32, device="cuda") % 16
+            r_pages = torch.full((bs,), 4, dtype=torch.int32, device="cuda")
+            d0 = torch.zeros((bs, max(sc0, 1)), dtype=torch.int32, device="cuda")
+            d1 = torch.zeros((bs, max(sc1, 1)), dtype=torch.int32, device="cuda")
+            refresh_decode_page_tables_2w2s(
+                (w0_v, fc, ow0, p0),
+                (w1_v, fc, ow1, p1),
+                (st0, r_slots, r_pages, d0, sc0),
+                (st1, r_slots, r_pages, d1, sc1),
+                live,
+            )
+        torch.cuda.synchronize()
+
+
+def test_cuda_pair_scatter_and_2w2s_int64_offset_above_int32():
+    """Verify paired scatter and 2w2s refresh use int64 offsets past 2^31."""
+    # 132000 * 16384 = 2,162,688,000 > 2^31 int32 elements (~8.65 GB).
+    num_slots, cols = 132000, 16384
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < num_slots * cols * 4 + (2 << 30):
+        pytest.skip("Insufficient free GPU memory for >2^31 2w2s test")
+    far_slot = num_slots - 1
+    assert far_slot * cols >= (1 << 31)
+
+    big_table = torch.zeros((num_slots, cols), dtype=torch.int32, device="cuda")
+    small_table = torch.zeros((4, 32), dtype=torch.int32, device="cuda")
+    scatter_slot_block_table_runs_pair(
+        big_table,
+        torch.tensor([far_slot], dtype=torch.int32, device="cuda"),
+        torch.tensor([cols - 4], dtype=torch.int32, device="cuda"),
+        torch.tensor([4], dtype=torch.int32, device="cuda"),
+        torch.tensor([0], dtype=torch.int32, device="cuda"),
+        torch.tensor([111, 112, 113, 114], dtype=torch.int32, device="cuda"),
+        small_table,
+        torch.tensor([2], dtype=torch.int32, device="cuda"),
+        torch.tensor([4], dtype=torch.int32, device="cuda"),
+        torch.tensor([3], dtype=torch.int32, device="cuda"),
+        torch.tensor([0], dtype=torch.int32, device="cuda"),
+        torch.tensor([201, 202, 203], dtype=torch.int32, device="cuda"),
+    )
+    assert big_table[far_slot, cols - 4 :].tolist() == [111, 112, 113, 114]
+    assert small_table[2, 4:7].tolist() == [201, 202, 203]
+
+    # Exercise int64 slot offset in 2w2s slot gather and far-row windowed table.
+    win0 = torch.tensor([[7, 8], [9, 10]], dtype=torch.int32, device="cuda")
+    fc0 = torch.tensor([0, 4], dtype=torch.int32, device="cuda")
+    wo0 = torch.zeros((2, 16), dtype=torch.int32, device="cuda")
+    wo1 = torch.zeros((2, 16), dtype=torch.int32, device="cuda")
+    sp0 = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    sp1 = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    so0 = torch.zeros((2, cols), dtype=torch.int32, device="cuda")
+    so1 = torch.zeros((2, 32), dtype=torch.int32, device="cuda")
+    refresh_decode_page_tables_2w2s(
+        (win0, fc0, wo0, sp0),
+        (win0, fc0, wo1, sp1),
+        (
+            big_table,
+            torch.tensor([far_slot, 0], dtype=torch.int32, device="cuda"),
+            torch.tensor([cols, 0], dtype=torch.int32, device="cuda"),
+            so0,
+            cols,
+        ),
+        (
+            small_table,
+            torch.tensor([2, 0], dtype=torch.int32, device="cuda"),
+            torch.tensor([7, 0], dtype=torch.int32, device="cuda"),
+            so1,
+            8,
+        ),
+        1,
+    )
+    torch.cuda.synchronize()
+    assert so0[0, cols - 4 :].tolist() == [111, 112, 113, 114]
+    assert not so0[1].any()
+    assert so1[0, 4:8].tolist() == [201, 202, 203, -1]
+    assert wo0[0, :2].tolist() == [7, 8]
+    del big_table
+
+    # Also test windowed far-row offset > 2^31 int32 elements.
+    w_rows, w_cols = 4100, 524288
+    free_bytes2, _ = torch.cuda.mem_get_info()
+    if free_bytes2 < w_rows * w_cols * 4 + (2 << 30):
+        pytest.skip("Insufficient free GPU memory for >2^31 windowed 2w2s test")
+    big_wo = torch.zeros((w_rows, w_cols), dtype=torch.int32, device="cuda")
+    big_sp = torch.zeros((w_rows, 2), dtype=torch.int32, device="cuda")
+    big_win = torch.zeros((w_rows, 4), dtype=torch.int32, device="cuda")
+    big_win[-1] = torch.tensor([31, 32, 33, 34], dtype=torch.int32, device="cuda")
+    big_fc = torch.zeros((w_rows,), dtype=torch.int32, device="cuda")
+    big_fc[-1] = w_cols - 4
+    small_wo = torch.zeros((w_rows, 8), dtype=torch.int32, device="cuda")
+    small_sp = torch.zeros((w_rows, 2), dtype=torch.int32, device="cuda")
+    r_zero = torch.zeros((w_rows,), dtype=torch.int32, device="cuda")
+    s_out = torch.zeros((w_rows, 4), dtype=torch.int32, device="cuda")
+    refresh_decode_page_tables_2w2s(
+        (big_win, big_fc, big_wo, big_sp),
+        (big_win, r_zero, small_wo, small_sp),
+        (small_table, r_zero, r_zero, s_out, 4),
+        (small_table, r_zero, r_zero, s_out.clone(), 4),
+        w_rows,
+    )
+    torch.cuda.synchronize()
+    assert big_wo[-1, w_cols - 4 :].tolist() == [31, 32, 33, 34]
+    assert big_sp[-1].tolist() == [w_cols - 4, w_cols]
+    del big_wo
+
+
+def test_cuda_2w2s_validation_raises():
+    """Verify mismatched batch rows raise ValueError in 2w2s refresh."""
+    win = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    fc = torch.zeros((2,), dtype=torch.int32, device="cuda")
+    wo = torch.zeros((2, 8), dtype=torch.int32, device="cuda")
+    sp = torch.zeros((2, 2), dtype=torch.int32, device="cuda")
+    st = torch.zeros((4, 8), dtype=torch.int32, device="cuda")
+    so_bad = torch.zeros((3, 8), dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="same batch row count"):
+        refresh_decode_page_tables_2w2s(
+            (win, fc, wo, sp),
+            (win, fc, wo, sp),
+            (st, fc, fc, so_bad, 4),
+            (st, fc, fc, wo, 4),
+            1,
+        )

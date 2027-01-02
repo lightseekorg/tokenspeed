@@ -34,6 +34,14 @@ from tokenspeed_kernel.ops.metadata.block_table_rows import (
     expand_block_table_rows,
     uses_compact_block_table_upload,
 )
+from tokenspeed_kernel.ops.metadata.decode_handoff import (
+    DecodeHandoffIsolation,
+    bind_sampling_scalar_slots,
+    clear_verify_masks,
+    prepare_decode_handoff_chain,
+    prepare_decode_handoff_nonchain,
+    write_remote_spec_candidates,
+)
 from tokenspeed_kernel.ops.metadata.draft_chain import advance_draft_chain_step
 from tokenspeed_kernel.ops.metadata.drafted_rows import commit_drafted_rows
 from tokenspeed_kernel.ops.metadata.k_row_lengths import (
@@ -64,6 +72,7 @@ __all__ = [
     "prefill_input_rows",
     "stages_packed_prefill_inputs",
     "uses_packed_prefill_metadata",
+    "DecodeHandoffIsolation",
     "PrefillAdmission",
     "PrefillTokenIds",
     "PrepTape",
@@ -73,14 +82,19 @@ __all__ = [
     "advance_draft_chain_step",
     "publish_point_window",
     "apply_stop_conditions",
+    "bind_sampling_scalar_slots",
     "broadcast_block_lengths",
     "causal_window_slots",
+    "clear_verify_masks",
     "commit_drafted_rows",
     "expand_block_table_rows",
     "uses_compact_block_table_upload",
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_last_accepted_rows",
+    "prepare_decode_handoff_chain",
+    "prepare_decode_handoff_nonchain",
+    "write_remote_spec_candidates",
 ]
 
 

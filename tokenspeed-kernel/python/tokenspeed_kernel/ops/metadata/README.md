@@ -155,3 +155,26 @@ are unique. Repeated trailing graph padding writes only the sink slot.
 The writes complete together at the existing stream boundary. The bit
 does not synchronize other streams. Invalid token IDs stay intact so a
 handoff can detect them. Dense proposals keep their own draw records.
+
+## Decode handoff and slot binding
+
+`prepare_decode_handoff_chain` and `prepare_decode_handoff_nonchain` fold the
+decode-step PD admission handoff into a single Triton launch on CUDA: candidate
+proposal validation (dense `draft_probs`, point proposals, or sparse
+`DraftTreeQ`), draw-record consumption, explicit anchor writes, readiness
+clears, optional dirty-mask zeroing, and (when TP=1 passes
+`DecodeHandoffIsolation`) in-place `invalid_drafts`, `force_single`, and
+synthetic-acceptance updates.
+
+`clear_verify_masks` zeroes both verify mask buffers in one launch on the step
+following a handoff. `write_remote_spec_candidates` updates a remote landing's
+candidate window, draw record, and readiness bit in one launch, and
+`bind_sampling_scalar_slots` packs newly admitted slots' temperature, top-k,
+top-p, and seed scalars into one pinned host-to-device transfer and one Triton
+scatter launch. All runtime counts, offsets, and strides are non-specialized
+arguments with int64 address math.
+
+In `ops/attention/mla`, `scatter_slot_block_table_runs_pair` fuses two
+append-only slot block-table run scatters into one launch, and
+`refresh_decode_page_tables_2w2s` refreshes two compact windowed page tables
+and two slot-gathered page tables in one launch.

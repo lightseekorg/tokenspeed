@@ -1032,33 +1032,58 @@ class DeepseekV41AttentionBackend(AttentionBackend):
 
         uploaded = staged.to(self.device, non_blocking=is_cuda) if is_cuda else staged
         row_slots_dev = uploaded[:bs]
+        from tokenspeed_kernel.ops.attention.mla import (
+            scatter_slot_block_table_runs_pair,
+        )
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             scatter_slot_block_table_runs,
         )
 
-        result: dict[str, SlotBlockTable] = {}
-        for gid, columns, pages_off, meta_off, nr, val_off in slices:
-            slot_table = self._slot_block_tables[gid]
-            row_pages_dev = uploaded[pages_off : pages_off + bs]
-            if nr > 0:
+        non_empty = [s for s in slices if s[4] > 0]
+        if len(non_empty) == 2:
+            gid0, _, _, meta0, nr0, val0 = non_empty[0]
+            gid1, _, _, meta1, nr1, val1 = non_empty[1]
+            scatter_slot_block_table_runs_pair(
+                self._slot_block_tables[gid0],
+                uploaded[meta0 : meta0 + nr0],
+                uploaded[meta0 + nr0 : meta0 + 2 * nr0],
+                uploaded[meta0 + 2 * nr0 : meta0 + 3 * nr0],
+                uploaded[meta0 + 3 * nr0 : meta0 + 4 * nr0],
+                uploaded[val0:],
+                self._slot_block_tables[gid1],
+                uploaded[meta1 : meta1 + nr1],
+                uploaded[meta1 + nr1 : meta1 + 2 * nr1],
+                uploaded[meta1 + 2 * nr1 : meta1 + 3 * nr1],
+                uploaded[meta1 + 3 * nr1 : meta1 + 4 * nr1],
+                uploaded[val1:],
+            )
+        else:
+            for gid, _, _, meta_off, nr, val_off in non_empty:
                 scatter_slot_block_table_runs(
-                    slot_table,
+                    self._slot_block_tables[gid],
                     uploaded[meta_off : meta_off + nr],
                     uploaded[meta_off + nr : meta_off + 2 * nr],
                     uploaded[meta_off + 2 * nr : meta_off + 3 * nr],
                     uploaded[meta_off + 3 * nr : meta_off + 4 * nr],
                     uploaded[val_off:],
                 )
+
+        result: dict[str, SlotBlockTable] = {}
+        for gid, columns, pages_off, _meta_off, _nr, _val_off in slices:
             result[gid] = SlotBlockTable(
-                slot_table=slot_table,
+                slot_table=self._slot_block_tables[gid],
                 row_slots=row_slots_dev,
-                row_pages=row_pages_dev,
+                row_pages=uploaded[pages_off : pages_off + bs],
                 columns=columns,
             )
         return result
 
     def warmup_decode_kernels(self) -> None:
         """Precompile decode kernels only live requests invoke."""
+        from tokenspeed_kernel.ops.attention.mla import (
+            refresh_decode_page_tables_2w2s,
+            scatter_slot_block_table_runs_pair,
+        )
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
             gather_slot_page_table,
             scatter_slot_block_table_runs,
@@ -1093,10 +1118,117 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             scratch_idx,
             scratch_vals,
         )
+        scatter_slot_block_table_runs_pair(
+            scratch_slot,
+            scratch_idx,
+            scratch_idx,
+            scratch_cnt,
+            scratch_idx,
+            scratch_vals,
+            scratch_slot,
+            scratch_idx,
+            scratch_idx,
+            scratch_cnt,
+            scratch_idx,
+            scratch_vals,
+        )
         gather_slot_page_table(
             scratch_slot, scratch_idx, scratch_cnt, scratch_slot_out, 1, 2
         )
+        if scratch_slot.is_cuda:
+            refresh_decode_page_tables_2w2s(
+                scratch[0],
+                scratch[1],
+                (scratch_slot, scratch_idx, scratch_cnt, scratch_slot_out, 2),
+                (scratch_slot, scratch_idx, scratch_cnt, scratch_slot_out, 2),
+                1,
+            )
         super().warmup_decode_kernels()
+
+    def _refresh_decode_block_tables_2w2s(
+        self,
+        meta: V41Metadata,
+        compact_windows: Mapping[str, CompactWindowTable],
+        slot_tables: Mapping[str, SlotBlockTable],
+        bs: int,
+        actual_bs: int,
+    ) -> None:
+        """Refresh two compact windowed and two slot page tables in one launch.
+
+        Args:
+            meta: Decode metadata owning the four persistent block tables.
+            compact_windows: Mapping of the two windowed group tables.
+            slot_tables: Mapping of the two slot-indexed group tables.
+            bs: Padded batch row count.
+            actual_bs: Live batch row count.
+        """
+        from tokenspeed_kernel.ops.attention.mla import refresh_decode_page_tables_2w2s
+        from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+            update_windowed_page_table,
+        )
+
+        w_args = []
+        s_args = []
+        for gid, dest in meta.block_tables.items():
+            if gid in compact_windows:
+                cw = compact_windows[gid]
+                if cw.columns > dest.shape[1]:
+                    raise ValueError(
+                        f"V4.1 {gid} table exceeds initialized context capacity"
+                    )
+                prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
+                prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
+                if prev_cols > 0 and prev_rows > 0:
+                    self._decode_buffers.block_tables[gid][
+                        :prev_rows, :prev_cols
+                    ].zero_()
+                    self._block_table_dirty_cols[gid] = 0
+                    self._block_table_dirty_rows[gid] = 0
+                    self._windowed_dirty_spans[gid].zero_()
+                w_args.append(
+                    (
+                        cw.windows,
+                        cw.first_cols,
+                        dest,
+                        self._windowed_dirty_spans[gid][:bs],
+                    )
+                )
+                self._windowed_dirty[gid] = True
+            else:
+                st = slot_tables[gid]
+                src_cols = st.columns
+                if src_cols > dest.shape[1]:
+                    raise ValueError(
+                        f"V4.1 {gid} table exceeds initialized context capacity"
+                    )
+                if self._windowed_dirty.get(gid, False):
+                    full_dest = self._decode_buffers.block_tables[gid]
+                    spans = self._windowed_dirty_spans[gid]
+                    update_windowed_page_table(
+                        full_dest[:0, :0], spans[:0, 0], full_dest, spans, 0
+                    )
+                    self._windowed_dirty[gid] = False
+                prev_cols = self._block_table_dirty_cols.get(gid, dest.shape[1])
+                prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
+                copy_cols = min(dest.shape[1], max(prev_cols, src_cols))
+                s_args.append(
+                    (
+                        st.slot_table,
+                        st.row_slots,
+                        st.row_pages,
+                        dest[:, :copy_cols],
+                        src_cols,
+                    )
+                )
+                if bs >= prev_rows:
+                    self._block_table_dirty_cols[gid] = src_cols if actual_bs > 0 else 0
+                    self._block_table_dirty_rows[gid] = actual_bs
+                else:
+                    self._block_table_dirty_cols[gid] = copy_cols
+                    self._block_table_dirty_rows[gid] = max(prev_rows, actual_bs)
+        refresh_decode_page_tables_2w2s(
+            w_args[0], w_args[1], s_args[0], s_args[1], actual_bs
+        )
 
     def _decode_view(self, bs: int, num_tokens: int | None = None) -> V41Metadata:
         if self._decode_buffers is None or not 0 <= bs <= self._max_decode_bs:
@@ -1253,7 +1385,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         # The groups' tables in one launch (four a launch).
         copies = []
         windowed = []
-        for gid, dest in meta.block_tables.items():
+        if (
+            len(meta.block_tables) == 4
+            and len(compact_windows) == 2
+            and len(slot_tables) == 2
+            and all(
+                (gid in compact_windows or gid in slot_tables) and dest.is_cuda
+                for gid, dest in meta.block_tables.items()
+            )
+        ):
+            self._refresh_decode_block_tables_2w2s(
+                meta, compact_windows, slot_tables, bs, actual_bs
+            )
+            block_table_items = ()
+        else:
+            block_table_items = meta.block_tables.items()
+
+        for gid, dest in block_table_items:
             if gid in compact_windows:
                 cw = compact_windows[gid]
                 if cw.columns > dest.shape[1]:

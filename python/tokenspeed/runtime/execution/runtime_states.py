@@ -34,6 +34,7 @@ from tokenspeed_kernel.ops.metadata import (
     fuses_admission_rows,
     publish_point_window,
     reset_request_rows,
+    write_remote_spec_candidates,
 )
 
 from tokenspeed.runtime.execution.cache_loc_kernel import mask_stopped_state_tables
@@ -610,6 +611,23 @@ class RuntimeStates:
                 torch.tensor([padding_index], dtype=torch.int64, device=self.device),
                 torch.zeros((1, 1, 1), dtype=torch.int32, device=self.device),
             )
+        if torch.device(self.device).type == "cuda":
+            warm_ids = torch.zeros(
+                (self.future_input_map.shape[1],),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            write_remote_spec_candidates(
+                padding_index,
+                warm_ids,
+                self.future_input_map,
+                self.spec_candidates_ready,
+                self.draft_sample_ids,
+                write_samples=self.draft_sample_ids is not None,
+            )
+            self.spec_candidates_ready[padding_index].fill_(False)
+            if self.draft_sample_ids is not None:
+                self.draft_sample_ids[padding_index].fill_(-1)
         if not fuses_admission_rows(self.device):
             return
         rows, lengths = torch.tensor(
@@ -938,8 +956,11 @@ class RuntimeStates:
                 self.future_draft_q.load_chain(
                     req_pool_idx, staged.to(self.device, non_blocking=True), ids[1:]
                 )
-            self.draft_sample_ids[req_pool_idx].copy_(ids[1:])
-        self.future_input_map[req_pool_idx, :width] = ids
-        # fill_, not `[req_pool_idx] = True`: assigning a Python scalar stages
-        # it through a pageable host tensor, a host sync on the forward thread.
-        self.spec_candidates_ready[req_pool_idx].fill_(True)
+        write_remote_spec_candidates(
+            req_pool_idx,
+            ids,
+            self.future_input_map,
+            self.spec_candidates_ready,
+            self.draft_sample_ids,
+            write_samples=draft_probs is not None,
+        )

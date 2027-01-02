@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.gemm.hipblaslt import (
     load_hipblaslt_tuned_solutions,
 )
 from tokenspeed_kernel.ops.metadata import (
+    DecodeHandoffIsolation,
     advance_accepted_frontier,
     expand_block_table_rows,
     fuses_admission_rows,
@@ -1835,6 +1836,20 @@ class ModelExecutor:
             self.runtime_states.valid_cache_lengths,
             future_input_map=self.runtime_states.future_input_map,
         )
+        if not self.config.prefill_only and isinstance(
+            self.sampling_backend, SamplingBackend
+        ):
+            tp_group = self.sampling_backend.config.tp_group
+            ib.warmup_decode_handoff(
+                self.runtime_states,
+                isolate_inline=tp_group is None or len(tp_group) <= 1,
+                synthetic_lengths=(
+                    self.sampling_backend._synthetic_lengths
+                    if self.sampling_backend.config.synthetic_acceptance_length
+                    is not None
+                    else None
+                ),
+            )
         expand_block_table_rows(
             torch.tensor([[0, 1, 0, 1, 0]], dtype=torch.int32, device=device),
             torch.zeros((1,), dtype=torch.int32, device=device),
@@ -3689,6 +3704,37 @@ class ModelExecutor:
                 self.complete_pending_drafting()
                 if self.config.enable_adaptive_verify and self.drafter is not None:
                     self.drafter.reset_verify_step_inputs(self.input_buffers)
+                has_decode_handoff = num_extends < bs and (
+                    decode_input_ids is not None
+                    or self.runtime_states.context_only_prefill
+                    or self.runtime_states.validate_local_drafts
+                )
+                synth_lengths = (
+                    self.sampling_backend._synthetic_lengths
+                    if (
+                        self.sampling_backend.config.synthetic_acceptance_length
+                        is not None
+                        and decode_input_ids is not None
+                    )
+                    else None
+                )
+                group = (
+                    self.sampling_backend.config.tp_group
+                    if has_decode_handoff
+                    else None
+                )
+                inline_isolation = has_decode_handoff and (
+                    group is None or len(group) <= 1
+                )
+                handoff_isolation = (
+                    DecodeHandoffIsolation(
+                        invalid_drafts=self.input_buffers.invalid_drafts_buf,
+                        force_single=self.input_buffers.force_single_token_verify_buf,
+                        synthetic_lengths=synth_lengths,
+                    )
+                    if inline_isolation
+                    else None
+                )
                 invalid_drafts = self.input_buffers.load_round_inputs(
                     forward_op,
                     self.runtime_states,
@@ -3696,26 +3742,32 @@ class ModelExecutor:
                     decode_input_ids,
                     ngram_inputs=ngram_inputs,
                     raw_ids=raw_ids,
+                    isolation=handoff_isolation,
                 )
-                if invalid_drafts is not None:
-                    group = self.sampling_backend.config.tp_group
-                    if group is not None and len(group) > 1:
-                        from tokenspeed.runtime.distributed.comm_ops import all_reduce
+                if inline_isolation:
+                    if synth_lengths is not None:
+                        self.sampling_backend.mark_synthetic_acceptance_limited()
+                else:
+                    if invalid_drafts is not None:
+                        tp_group = self.sampling_backend.config.tp_group
+                        if tp_group is not None and len(tp_group) > 1:
+                            from tokenspeed.runtime.distributed.comm_ops import (
+                                all_reduce,
+                            )
 
-                        invalid_drafts = all_reduce(invalid_drafts.int(), group) != 0
-                    self.input_buffers.isolate_invalid_drafts(
-                        invalid_drafts, num_extends
-                    )
-                if (
-                    self.sampling_backend.config.synthetic_acceptance_length is not None
-                    and decode_input_ids is not None
-                ):
-                    self.sampling_backend.limit_synthetic_acceptance(
-                        self.input_buffers.force_single_token_verify_buf[
-                            num_extends:bs
-                        ],
-                        num_extends,
-                    )
+                            invalid_drafts = (
+                                all_reduce(invalid_drafts.int(), tp_group) != 0
+                            )
+                        self.input_buffers.isolate_invalid_drafts(
+                            invalid_drafts, num_extends
+                        )
+                    if synth_lengths is not None:
+                        self.sampling_backend.limit_synthetic_acceptance(
+                            self.input_buffers.force_single_token_verify_buf[
+                                num_extends:bs
+                            ],
+                            num_extends,
+                        )
                 if self.tree_spec is not None and num_extends == 0 and bs > 0:
                     self.tree_spec.load_step(
                         bs,
