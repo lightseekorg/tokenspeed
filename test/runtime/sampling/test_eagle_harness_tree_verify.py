@@ -65,7 +65,7 @@ def _backend(bs: int, n: int, vocab: int) -> FlashInferSamplingBackend:
             max_req_pool_size=bs + 1,
             vocab_size=vocab,
             device="cuda",
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
         )

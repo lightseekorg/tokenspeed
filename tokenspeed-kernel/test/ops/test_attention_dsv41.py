@@ -34,9 +34,11 @@ from tokenspeed_kernel.numerics.torch.attention.dsv41 import (
     torch_dsv41_compressor_pairs,
 )
 from tokenspeed_kernel.ops.attention import dsv41
+from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm as native
 from tokenspeed_kernel.ops.attention.dsv41 import triton as implementation
 from tokenspeed_kernel.ops.quantization import rmsnorm_quantize_fp8_group32
-from utils import assert_no_triton_compile
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from utils import assert_no_triton_compile, assert_warmup_covers
 
 _LAYOUTS = {
     "global": (512, 16, 256, 288),
@@ -103,6 +105,7 @@ def test_public_argument_defaults():
             if (name, parameter.name) in {
                 ("decode_rows", "cache_addresses"),
                 ("decode_window", "rope_positions"),
+                ("dspark_block", "reads"),
                 ("dspark_block", "rope_positions"),
                 ("index_logit_rows", "budget_bytes"),
                 ("index_topk", "index_metadata"),
@@ -3818,3 +3821,379 @@ def test_dspark_block_writes_prepared_rope_positions_without_recompile(device):
             block,
             rope_positions=torch.empty(2 * block, dtype=torch.int64, device=device),
         )
+
+
+class _DenseScoresFakeApi:
+    """Minimal fake DeepGEMM API returning exact-width BF16 score tensors."""
+
+    def get_num_sms(self) -> int:
+        """Return a fixed SM count for dense schedule metadata."""
+        return 4
+
+    def fp8_fp4_mqa_logits(self, **kwargs: object) -> torch.Tensor:
+        """Allocate contiguous BF16 logits matching ``max_seqlen_k``."""
+        queries = kwargs["q"]
+        assert isinstance(queries, tuple)
+        rows = queries[0].shape[0]
+        width = kwargs["max_seqlen_k"]
+        assert isinstance(width, int)
+        return torch.arange(rows * width, dtype=torch.bfloat16).reshape(rows, width)
+
+
+def test_dense_scores_aligns_stride_within_packed_keys(monkeypatch):
+    """Verify _dense_scores pads row stride when packed keys cover alignment."""
+    rows, capacity, pages = 3, 320, 12
+    api = _DenseScoresFakeApi()
+    lengths = torch.tensor([64, 200, 320], dtype=torch.int32)
+    offsets = torch.zeros(rows, dtype=torch.int32)
+    history_pages = torch.arange(pages, dtype=torch.int32)
+    flag_zero = torch.zeros((), dtype=torch.int32)
+    queries = (
+        torch.zeros(rows, 32, 64, dtype=torch.uint8),
+        torch.zeros(rows, 32, dtype=torch.int32),
+    )
+    weights = torch.zeros(rows, 32, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(native, "_api", lambda q: api)
+    monkeypatch.setattr(
+        native,
+        "_dense_geometry",
+        lambda _api, lens, cap, offs, *_args: (
+            lens.clamp(0, cap).to(torch.int32),
+            offs,
+            offs + lens.clamp(0, cap).to(torch.int32),
+            None,
+        ),
+    )
+    monkeypatch.setattr(native, "mask_invalid_pages", lambda values, *_args: values)
+    monkeypatch.setattr(native, "deep_select_alignment", lambda: (1024, 32))
+
+    # Multi-history packed keys (640 >= 512) allow aligned row stride 512.
+    packed_keys = (
+        torch.zeros(2 * capacity, 64, dtype=torch.uint8),
+        torch.zeros(2 * capacity, dtype=torch.int32),
+    )
+    scores, ends = native._dense_scores(
+        queries,
+        packed_keys,
+        weights,
+        lengths,
+        pages,
+        capacity,
+        offsets,
+        history_pages,
+        None,
+        0,
+        flag_zero,
+    )
+    assert scores.shape == (rows, capacity)
+    assert scores.stride() == (512, 1)
+    assert scores.untyped_storage().nbytes() >= rows * 512 * 2
+    assert ends.tolist() == [64, 200, 320]
+
+    # Single history narrower than alignment keeps max_seqlen_k within keys.
+    single_keys = (
+        torch.zeros(capacity, 64, dtype=torch.uint8),
+        torch.zeros(capacity, dtype=torch.int32),
+    )
+    narrow_scores, _ = native._dense_scores(
+        queries,
+        single_keys,
+        weights,
+        lengths,
+        pages,
+        capacity,
+        offsets,
+        history_pages[:5],
+        None,
+        0,
+        flag_zero,
+    )
+    assert narrow_scores.shape == (rows, capacity)
+    assert narrow_scores.stride() == (capacity, 1)
+
+
+def test_prepare_dense_vectorized_and_native_borrow(device):
+    """Verify _prepare_dense copy, native borrow, warmup, and no recompiles."""
+    for dtype in (torch.bfloat16, torch.float32):
+        alignment = 512 if dtype == torch.bfloat16 else 256
+        # Not a multiple of either alignment, so both dtypes need padding.
+        width = 4416
+        rows = 7
+        torch.manual_seed(73 + rows)
+        base = torch.randn((rows, width + 512), dtype=dtype, device=device)
+        base[1, 3] = float("nan")
+        base[2, 100] = -float("inf")
+        lengths = torch.tensor(
+            [-5, 0, 1, 2048, 2049, width - 3, width + 99],
+            dtype=torch.int32,
+            device=device,
+        )
+        cols = torch.arange(
+            (width + alignment - 1) // alignment * alignment, device=device
+        )
+
+        # Unaligned logical width forces _prepare_dense for both modes.
+        logits = base[:, :width].contiguous()
+        full_scores, full_ends = implementation.prepare_scores(
+            logits, lengths, 1, alignment, False
+        )
+        native_scores, native_ends = implementation.prepare_native_dense_scores(
+            logits, lengths, alignment
+        )
+        expected_ends = lengths.clamp(0, width)
+        torch.testing.assert_close(full_ends, expected_ends, rtol=0, atol=0)
+        torch.testing.assert_close(native_ends, expected_ends, rtol=0, atol=0)
+        assert native_scores.data_ptr() != logits.data_ptr()
+
+        for row, end in enumerate(expected_ends.tolist()):
+            expected_row = torch.full(
+                (full_scores.shape[1],), -float("inf"), dtype=dtype, device=device
+            )
+            if end:
+                expected_row[:end] = logits[row, :end]
+            torch.testing.assert_close(
+                full_scores[row], expected_row, rtol=0, atol=0, equal_nan=True
+            )
+            stop = (end + alignment - 1) // alignment * alignment
+            if stop:
+                torch.testing.assert_close(
+                    native_scores[row, :stop],
+                    expected_row[:stop],
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                )
+
+        # Padded-stride slice with full trailing storage is borrowed zero-copy.
+        aligned_width = (width + alignment - 1) // alignment * alignment
+        padded_backing = torch.randn((rows, aligned_width), dtype=dtype, device=device)
+        if padded_backing.data_ptr() % (alignment * padded_backing.element_size()) == 0:
+            padded_view = padded_backing[:, :width]
+            borrowed, borrowed_ends = implementation.prepare_native_dense_scores(
+                padded_view, lengths, alignment
+            )
+            assert borrowed.data_ptr() == padded_view.data_ptr()
+            torch.testing.assert_close(borrowed_ends, expected_ends, rtol=0, atol=0)
+
+            # Truncating the last row's trailing storage must refuse borrowing.
+            # clone() ends the storage itself; slicing alone keeps the old one.
+            flat = padded_backing.reshape(-1)
+            short_end = (rows - 1) * aligned_width + width
+            truncated = (
+                flat[:short_end].clone().as_strided((rows, width), (aligned_width, 1))
+            )
+            copied, copied_ends = implementation.prepare_native_dense_scores(
+                truncated, lengths, alignment
+            )
+            assert copied.data_ptr() != truncated.data_ptr()
+            torch.testing.assert_close(copied_ends, expected_ends, rtol=0, atol=0)
+
+        # Non-contiguous column stride and unaligned base pointer match ref.
+        strided = base[:, ::2][:, : 1024 + 37]
+        unaligned = base[:, 1 : 1 + 1024 + 37]
+        for view in (strided, unaligned):
+            view_ends_ref = lengths.clamp(0, view.shape[1])
+            got_full, got_ends = implementation.prepare_scores(
+                view, lengths, 1, alignment, False
+            )
+            torch.testing.assert_close(got_ends, view_ends_ref, rtol=0, atol=0)
+            for row, end in enumerate(view_ends_ref.tolist()):
+                ref = torch.full(
+                    (got_full.shape[1],), -float("inf"), dtype=dtype, device=device
+                )
+                if end:
+                    ref[:end] = view[row, :end]
+                torch.testing.assert_close(
+                    got_full[row], ref, rtol=0, atol=0, equal_nan=True
+                )
+        assert cols.numel() == full_scores.shape[1]
+
+    # Verify warmup covers contiguous, strided, aligned_16b, and full_width
+    # specializations and runtime shape/stride/alignment changes do not trigger
+    # recompilation.
+    def _run_case(case):
+        n_rows, n_cols, align, offset, col_step, len_pad = case
+        buf = torch.randn(
+            (n_rows, n_cols * col_step + offset),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        x = buf[:, offset::col_step][:, :n_cols]
+        lens = torch.randint(
+            0, n_cols + 1, (n_rows + len_pad,), dtype=torch.int32, device=device
+        )[len_pad:]
+        scores_native, ends_native = implementation.prepare_native_dense_scores(
+            x, lens, align
+        )
+        scores_full, ends_full = implementation.prepare_scores(x, lens, 1, align, False)
+        torch.testing.assert_close(ends_native, ends_full, rtol=0, atol=0)
+        for row, end in enumerate(ends_full.tolist()):
+            if end:
+                torch.testing.assert_close(
+                    scores_native[row, :end], x[row, :end], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    scores_full[row, :end], x[row, :end], rtol=0, atol=0
+                )
+
+    def _warm():
+        with kernel_warmup(enabled=True):
+            implementation.prepare_native_dense_scores(
+                torch.randn((4, 2048 + 64), dtype=torch.bfloat16, device=device),
+                torch.tensor([0, 17, 2048, 2112], dtype=torch.int32, device=device),
+                512,
+            )
+
+    assert_warmup_covers(
+        (implementation._prepare_dense,),
+        warm=_warm,
+        run=_run_case,
+        sweep=(
+            (1, 37, 64, 0, 1, 0),
+            (5, 2112, 512, 0, 1, 1),
+            (17, 65536 + 64, 512, 0, 1, 3),
+            (3, 4160, 256, 1, 1, 2),
+            (4, 2112, 512, 0, 2, 1),
+        ),
+    )
+
+
+def test_prepare_dense_rows_past_int32(device):
+    """Verify _prepare_dense indexes rows past 2**31 elements without wrap."""
+    stride, guard, width, alignment = 2**30, 2**31, 1024, 512
+    needed = guard + 2 * stride + width
+    if torch.cuda.mem_get_info()[0] < needed * 2 + (256 << 20):
+        pytest.skip("requires 9 GiB of free device memory")
+    storage = torch.empty(needed, dtype=torch.bfloat16, device=device)
+    storage[:width].fill_(100.0)
+    logits = storage[guard:].as_strided((3, width), (stride, 1))
+    logits.fill_(-3.0)
+    logits[2, 7] = 4.5
+    lengths = torch.tensor([0, 64, width], dtype=torch.int32, device=device)
+    scores, ends = implementation.prepare_scores(logits, lengths, 1, alignment, False)
+    assert ends.tolist() == [0, 64, width]
+    assert torch.isneginf(scores[0]).all()
+    assert float(scores[2, 7].item()) == 4.5
+    assert float(scores[2, 0].item()) == -3.0
+
+
+def test_snapshot_swa_prefix_vectorized_persistent_and_alignment(device):
+    """Verify vectorized _snapshot_swa_prefix handles wrap, OOB, and align."""
+    torch.manual_seed(404)
+    pages = 36
+    initial = _make_cache(
+        torch.randn(pages * 64, 512, dtype=torch.bfloat16, device=device), "swa"
+    )
+    descriptor_buf = torch.zeros(8, dtype=torch.int64, device=device)
+    descriptor = descriptor_buf[:6]
+
+    # Exercise persistent loop wrap-around past 512 * 4 = 2048 rows, plus
+    # negative and out-of-range slots and an untouched trailing sentinel row.
+    prefix_rows = 2053
+    prefix = torch.arange(prefix_rows, dtype=torch.int64, device=device)
+    prefix[0] = -1
+    prefix[13] = pages * 64 + 7
+    workspace = torch.full(
+        (prefix_rows + 1, 512), -7, dtype=torch.bfloat16, device=device
+    )
+    descriptor.copy_(
+        descriptor.new_tensor(
+            [
+                prefix.data_ptr(),
+                workspace.data_ptr(),
+                prefix_rows,
+                len(workspace),
+                0,
+                0,
+            ]
+        )
+    )
+    dsv41.snapshot_swa_prefix(initial, descriptor, "swa")
+    expected = dsv41.cache_gather(initial, prefix, "swa", None)
+    torch.testing.assert_close(workspace[:-1], expected, rtol=0, atol=0)
+    assert torch.all(workspace[-1] == -7)
+
+    # Misaligned BF16 output ((data_ptr & 3) == 2) takes the BF16 store path.
+    misaligned_rows = 17
+    flat_ws = torch.full(
+        (misaligned_rows * 512 + 2,), -5, dtype=torch.bfloat16, device=device
+    )
+    misaligned_ws = flat_ws[1 : 1 + misaligned_rows * 512].view(misaligned_rows, 512)
+    assert misaligned_ws.data_ptr() % 4 == 2
+    sub_prefix = prefix[:misaligned_rows]
+    descriptor.copy_(
+        descriptor.new_tensor(
+            [
+                sub_prefix.data_ptr(),
+                misaligned_ws.data_ptr(),
+                misaligned_rows,
+                misaligned_rows,
+                0,
+                0,
+            ]
+        )
+    )
+    dsv41.snapshot_swa_prefix(initial, descriptor, "swa")
+    torch.testing.assert_close(
+        misaligned_ws, expected[:misaligned_rows], rtol=0, atol=0
+    )
+
+    # Varying page counts, 16B-aligned page strides, and descriptor alignment
+    # must not trigger Triton recompilation.
+    strided_cache = torch.empty_strided(
+        (8, 64, 528), (64 * 528 + 16, 528, 1), dtype=torch.uint8, device=device
+    )
+    strided_cache.copy_(initial[:8])
+    unaligned_desc = descriptor_buf[1:7]
+    small_prefix = torch.arange(11, dtype=torch.int64, device=device)
+    small_ws = torch.empty((11, 512), dtype=torch.bfloat16, device=device)
+    unaligned_desc.copy_(
+        unaligned_desc.new_tensor(
+            [small_prefix.data_ptr(), small_ws.data_ptr(), 11, 11, 0, 0]
+        )
+    )
+    with assert_no_triton_compile(implementation._snapshot_swa_prefix):
+        dsv41.snapshot_swa_prefix(strided_cache, unaligned_desc, "swa")
+        # Zero-count snapshot with null pointers exits without dereferencing.
+        unaligned_desc.zero_()
+        dsv41.snapshot_swa_prefix(initial[:4], unaligned_desc, "swa")
+    torch.testing.assert_close(
+        small_ws,
+        dsv41.cache_gather(strided_cache, small_prefix, "swa", None),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_snapshot_swa_prefix_pages_past_int32(device):
+    """Verify _snapshot_swa_prefix indexes pages past 2**31 bytes cleanly."""
+    page_bytes = 64 * 528
+    pages = (2**31) // page_bytes + 4
+    needed = pages * page_bytes
+    if torch.cuda.mem_get_info()[0] < needed + (256 << 20):
+        pytest.skip("requires 2.5 GiB of free device memory")
+    cache = torch.zeros((pages, 64, 528), dtype=torch.uint8, device=device)
+    torch.manual_seed(405)
+    far_values = torch.randn((128, 512), dtype=torch.bfloat16, device=device)
+    far_page = pages - 2
+    far_slots = torch.arange(
+        far_page * 64, far_page * 64 + 128, dtype=torch.int64, device=device
+    )
+    dsv41.cache_scatter(far_values, cache, far_slots, "swa")
+    workspace = torch.empty((len(far_slots), 512), dtype=torch.bfloat16, device=device)
+    descriptor = torch.tensor(
+        [
+            far_slots.data_ptr(),
+            workspace.data_ptr(),
+            len(far_slots),
+            len(far_slots),
+            0,
+            0,
+        ],
+        dtype=torch.int64,
+        device=device,
+    )
+    dsv41.snapshot_swa_prefix(cache, descriptor, "swa")
+    expected = dsv41.cache_gather(cache, far_slots, "swa", None)
+    torch.testing.assert_close(workspace, expected, rtol=0, atol=0)

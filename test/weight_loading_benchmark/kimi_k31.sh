@@ -53,6 +53,7 @@ esac
 
 exec python3 -m test.weight_loading_benchmark.benchmark \
   --model "${MODEL:?}" --output "${RESULTS:?}/$ranks" --rounds 3 \
+  --timeout "${TIMEOUT_SECONDS:-1200}" \
   --nnodes "$nodes" --node-rank "${SLURM_PROCID:?}" --nprocs-per-node 4 \
   --rendezvous "${HEAD:?}:29500" --formats safetensors futuretensor mooncake \
   -- --dist-init-addr "$HEAD:29551" --language-model-only --attention-backend dsa \

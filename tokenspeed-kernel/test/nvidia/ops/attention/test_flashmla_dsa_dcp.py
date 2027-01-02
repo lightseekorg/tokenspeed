@@ -107,9 +107,16 @@ def test_flashmla_dsa_dcp_partials(phase, q_len, degree):
     plain = attention(topk_slots=slots, **tensor_kwargs)
     torch.testing.assert_close(plain, reference)
     supplied_out = torch.empty_like(reference)
-    returned_out, _ = attention(topk_slots=slots, out=supplied_out, **kwargs)
-    assert returned_out is supplied_out
-    torch.testing.assert_close(returned_out, reference)
+    for return_lse in (False, True):
+        supplied_out.fill_(float("nan"))
+        result = attention(
+            topk_slots=slots, out=supplied_out, **dict(kwargs, return_lse=return_lse)
+        )
+        returned_out = result[0] if return_lse else result
+        assert returned_out is supplied_out
+        torch.testing.assert_close(returned_out, reference)
+        if return_lse:
+            torch.testing.assert_close(result[1], ref_lse, atol=2e-3, rtol=2e-3)
 
     outputs, lses = [], []
     for rank in range(degree):
@@ -148,8 +155,12 @@ def test_flashmla_dsa_dcp_partials(phase, q_len, degree):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         graph_out, graph_lse = attention(topk_slots=slots, **kwargs)
+        graph_plain = attention(topk_slots=slots, out=supplied_out, **tensor_kwargs)
     slots.fill_(-1)
+    supplied_out.fill_(float("nan"))
     graph.replay()
+    assert graph_plain is supplied_out
+    assert not graph_plain.any()
     assert not graph_out.any()
     assert torch.isneginf(graph_lse).all()
 

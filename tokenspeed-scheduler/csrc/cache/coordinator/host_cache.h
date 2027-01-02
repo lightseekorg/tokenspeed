@@ -42,6 +42,7 @@
 #include "cache/coordinator/admission_history.h"
 #include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/host_segment_rows.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_index.h"
@@ -138,10 +139,7 @@ public:
     // One segment of an AcquireHostSegments batch, or one boundary of a
     // retraction image's (NumHostBoundariesThatFit): rows [first_row,
     // past_end_row) of its group_ids and buckets.
-    struct HostSegmentRows {
-        std::size_t first_row{0};
-        std::size_t past_end_row{0};
-    };
+    using HostSegmentRows = tokenspeed::HostSegmentRows;
     // Host blocks for segments that must arrive whole, each block in the
     // bucket of the Device block it mirrors. The segments cover the rows in
     // order, the one to keep first. It plans, then evicts, then allocates:
@@ -270,8 +268,15 @@ private:
             CacheBlockLocation location;
             CacheEvictor::HostEvictionCounts CacheEvictor::HostEvictionStats::*reason{nullptr};
         };
+        struct DiscoveredHostStatePin {
+            BoundaryTree::Node* node{nullptr};
+            const CacheBlockRef* block{nullptr};
+        };
         std::size_t num_placed{0};
         std::vector<Victim> victims;
+        // Borrowed pointers into live BoundaryTree nodes and PrefixCacheIndex
+        // entries; execute this plan before any cache mutation.
+        std::vector<DiscoveredHostStatePin> discovered_host_state_pins;
         std::shared_ptr<const TieredGdsPlan> tiered;
     };
     // The plan AcquireHostSegments carries out and planHostBoundaries'

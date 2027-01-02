@@ -37,6 +37,7 @@ from tokenspeed_kernel_amd._extern import (  # noqa: E402
     wait_vmem,
     wave_all_equal,
     wave_ballot_i64,
+    wave_index,
     wave_mbcnt,
     wave_popcount_i64,
     wave_uniform_i32,
@@ -66,10 +67,11 @@ def test_sched_group_accepts_class_names():
 
 
 @gluon.jit
-def _multi_library_probe(a, b, first_lane, all_equal, fenced):
+def _multi_library_probe(a, b, first_lane, wave_of, all_equal, fenced):
     # Element i belongs to lane i % 64 of wave i // 64.
     offset = gl.arange(0, 256, layout=gl.BlockedLayout([1], [64], [4], [0]))
     gl.store(first_lane + offset, wave_uniform_i32(offset))
+    gl.store(wave_of + offset, offset * 0 + wave_index())
     x = gl.load(a + offset)
     equal = wave_all_equal(x, gl.load(b + offset))
     gl.store(all_equal + offset, equal)
@@ -84,10 +86,18 @@ def test_one_kernel_links_several_libraries():
     b[64 + 17] += 1
     b[192 + 63] = float("nan")
     first_lane = torch.empty(256, dtype=torch.int32, device="cuda")
+    wave_of = torch.empty_like(first_lane)
     all_equal = torch.empty_like(first_lane)
     fenced = torch.empty_like(a)
     compiled = _multi_library_probe[(1,)](
-        a, b, first_lane, all_equal, fenced, num_warps=4, **extern_compile_options()
+        a,
+        b,
+        first_lane,
+        wave_of,
+        all_equal,
+        fenced,
+        num_warps=4,
+        **extern_compile_options(),
     )
     llir = compiled.asm["llir"]
     assert "@llvm.amdgcn.readfirstlane" in llir
@@ -96,6 +106,7 @@ def test_one_kernel_links_several_libraries():
     assert "@llvm.amdgcn.s.waitcnt(i32 3952)" in llir
     wave = torch.arange(256, device="cuda") // 64
     torch.testing.assert_close(first_lane, (wave * 64).to(torch.int32))
+    torch.testing.assert_close(wave_of, wave.to(torch.int32))
     expected = torch.tensor([1, 0, 1, 0], dtype=torch.int32, device="cuda")
     torch.testing.assert_close(all_equal, expected[wave])
     torch.testing.assert_close(fenced, a * 2.0, atol=0, rtol=0)

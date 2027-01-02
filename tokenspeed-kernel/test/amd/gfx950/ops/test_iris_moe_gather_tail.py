@@ -54,7 +54,9 @@ def _require_iris():
         (None, False, 1),
         (None, True, 1),
         (None, "bank", 1),
+        (None, False, 2),
         (None, False, 3),
+        (None, "bank", 3),
     ),
 )
 def test_moe_gather_tail_codegen(block_m, mix, run, tmp_path):
@@ -417,6 +419,21 @@ def _check_gather_tail(
             mixed.float(), banked(out, num_blocks).float(), atol=1e-3, rtol=2**-6
         )
 
+    # Short sender runs must publish every row exactly once. Compare every
+    # row with the same inputs in a full grid, including the last partial
+    # tile and the transition from two short groups to one at 161 rows.
+    routed, shared = reduce(192, 600)
+    prefix = torch.randn((192, _HIDDEN), generator=generator, device=device).to(
+        torch.bfloat16
+    )
+    full = gathered(routed, shared, prefix, attention_bank(192, 4, -1))
+    for rows in (65, 80, 97, 112, 145, 150, 160, 161, 176):
+        outputs = gathered(
+            routed[:rows], shared[:rows], prefix[:rows], attention_bank(rows, 4, -1)
+        )
+        for result, reference in zip(outputs, full, strict=True):
+            assert torch.equal(result, reference[:rows])
+
     # Wider batches and misaligned rows take the ordinary tail.
     routed = torch.zeros((193, _LATENT), dtype=torch.bfloat16, device=device)
     shared = torch.zeros((193, _HIDDEN), dtype=torch.bfloat16, device=device)
@@ -432,7 +449,7 @@ def _check_gather_tail(
     dist.barrier(group=group, device_ids=[rank])
 
     # Captured layers alternate reduce and gather, one rank late, without recompiling.
-    layer_rows = (4, 3, 8, 16, 32, 64, 192, 13, 128, 80, 2, 8, 24, 144, 144, 48)
+    layer_rows = (4, 3, 8, 16, 32, 64, 192, 13, 128, 80, 2, 8, 24, 150, 168, 48)
     # Layers that also mix the next attention input, from the block partial
     # or the whole history.
     mixing = (False,) * 11 + (True, True, "bank", False, "bank")

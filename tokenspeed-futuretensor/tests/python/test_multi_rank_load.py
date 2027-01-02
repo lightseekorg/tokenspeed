@@ -16,6 +16,7 @@ import torch.distributed as dist
 
 from futuretensor import Backend
 from futuretensor import safe_open
+from futuretensor._runtime import control_link
 from futuretensor._runtime import loading as loader_module
 from futuretensor._runtime.control_link import ControlChannel
 
@@ -145,8 +146,8 @@ def load(scenario, group, side, device, path, tensors):
             with loader:
                 transport, native_loader = loader._transport, loader._native_loader
                 assert len(transport.endpoints) == ranks
-                assert transport.nccl_backend is group._get_backend(device)
-                assert transport.communicator == transport.nccl_backend._comm_ptr()
+                assert transport.backend is group._get_backend(device)
+                assert transport.communicator == transport.backend._comm_ptr()
                 if scenario == "failure":
                     inject_failure(rank, side, native_loader)
                 taken = set()
@@ -252,4 +253,114 @@ def load_three_times():
             with safe_open(path, device, process_group=dist.group.WORLD, keep_transfer_window=keep) as loader:
                 assert all(torch.equal(tensor.cpu(), tensors[name]) for name, tensor in loader.tensors())
             loads.append((loader.load_stats()["register_window_ns"] > 0, len(loader_module._kept_transfer_windows)))
+        print("registered, kept:", loads, flush=True)
+
+
+@gpus(2)
+def test_deferred_loaders_reuse_or_replace_the_window_kept_when_they_open():
+    output = run_ranks(load_around_deferred_opens, timeout=240)
+    expected = ("[(True, 1), 1, (False, 1), (False, 1), (False, 1), (False, 1), 'unbound', 1, 'unbuilt', 1, "
+                "(False, 1), (True, 1), (True, 1, True), (True, 1), 'unreleased', 0, (True, 1), (True, 1, True), "
+                "'disagree', (False, 0)]")
+    assert output.count(f"registered, kept: {expected}") == 2, output
+
+
+class WatchedWindow:
+    """A kept window that records its release, and then fails it if asked to."""
+
+    def __init__(self, window, fail):
+        self.window, self.size, self.fail, self.released = window, window.size, fail, False
+
+    def release(self):
+        self.window.release()
+        self.released = True
+        if self.fail:
+            raise RuntimeError("injected release failure")
+
+
+def load_around_deferred_opens():
+    torch.set_num_threads(1)
+    with rank_of_group("nccl", timeout=None) as (rank, device), tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "shared.safetensors")
+        tensors = {f"t{index}": torch.full((1 << 18,), index, dtype=torch.int32) for index in range(8)}
+        save_file(tensors, path)
+        windows = loader_module._kept_transfer_windows
+        other_size = 4 << 20
+
+        def prepare(**arguments):
+            return safe_open(path, device, process_group=dist.group.WORLD, **arguments)
+
+        def load(loader):
+            with loader:
+                assert all(torch.equal(tensor.cpu(), tensors[name]) for name, tensor in loader.tensors())
+            return loader.load_stats()["register_window_ns"] > 0, len(windows)
+
+        def watch(fail=False):
+            (address, kept), = windows.items()
+            windows[address] = WatchedWindow(kept, fail)
+            return windows[address]
+
+        def refused(loader, outcome):
+            try:
+                with loader:
+                    pass
+            except RuntimeError:
+                loads.append(outcome)
+
+        loads = [load(prepare(keep_transfer_window=True))]
+        metadata_only = prepare(load_now=False)
+        assert sorted(metadata_only.keys()) == sorted(tensors)
+        del metadata_only
+        loads.append(len(windows))
+        # A load in between adopts the window and keeps it again, first of shared tensors, then of disjoint ones.
+        for selection in (None, [f"t{index}" for index in range(rank, 8, 2)]):
+            deferred = prepare(load_now=False, keep_transfer_window=True)
+            loads.append(load(prepare(tensor_filter=selection, keep_transfer_window=True)))
+            loads.append(load(deferred))
+        # A control listener that cannot bind on one rank fails the open on all and leaves the window cached.
+        deferred = prepare(load_now=False)
+        with mock.patch.object(control_link, "_listen", side_effect=OSError("injected")) if rank else nullcontext():
+            refused(deferred, "unbound")
+        loads.append(len(windows))
+        # A native loader that cannot open on one rank fails the open on all, and each rank caches the window again.
+        deferred = prepare(load_now=False)
+        if rank == 1:
+            os.truncate(path, 0)
+        refused(deferred, "unbuilt")
+        save_file(tensors, path)
+        loads.append(len(windows))
+        loads.append(load(prepare(keep_transfer_window=True)))
+        # A load in between keeps a window of another size, which the deferred open releases before registering.
+        deferred = prepare(load_now=False, keep_transfer_window=True)
+        assert deferred.device_buffer_size != other_size
+        loads.append(load(prepare(keep_transfer_window=True, device_buffer_size=other_size)))
+        replaced = watch()
+        loads.append((*load(deferred), replaced.released))
+        # A release that fails on one rank fails the open on all.
+        deferred = prepare(load_now=False, keep_transfer_window=True)
+        loads.append(load(prepare(keep_transfer_window=True, device_buffer_size=other_size)))
+        watch(fail=rank == 1)
+        refused(deferred, "unreleased")
+        loads.append(len(windows))
+        # A close that keeps its window releases one cached while it loaded.
+        loads.append(load(prepare(keep_transfer_window=True)))
+        (address, kept), = windows.items()
+        del windows[address]
+        keeping = prepare(load_now=False, keep_transfer_window=True)
+        with keeping:
+            windows[address] = cached = WatchedWindow(kept, False)
+            assert all(torch.equal(tensor.cpu(), tensors[name]) for name, tensor in keeping.tensors())
+        loads.append((keeping.load_stats()["register_window_ns"] > 0, len(windows), cached.released))
+        # Ranks that no longer agree on the kept window refuse the open instead of registering apart.
+        deferred = prepare(load_now=False)
+        (address, kept), = windows.items()
+        if rank == 1:
+            del windows[address]
+        try:
+            with deferred:
+                pass
+        except ValueError as error:
+            loads.append("disagree" if "differ across ranks" in str(error) else str(error))
+        windows[address] = kept
+        loads.append(load(prepare()))
         print("registered, kept:", loads, flush=True)

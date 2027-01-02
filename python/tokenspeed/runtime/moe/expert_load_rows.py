@@ -67,6 +67,31 @@ class ExpertLoadRowMask:
         self.mask: torch.Tensor | None = None
         # Optional device scalar shared by every captured layer of this bank.
         self.recording_enabled: torch.Tensor | None = None
+        # Host mirror of ``recording_enabled`` updated by
+        # ``set_recording_enabled`` so uncaptured forwards can skip load
+        # recording outside the active window without a device sync.
+        self._recording_window_closed: bool = False
+        # Exclusive upper bound of indices in ``mask`` that may be False.
+        # Every index >= ``_dirty_end`` is guaranteed True; 0 means all-True.
+        self._dirty_end: int = 0
+
+    @property
+    def is_recording_window_closed(self) -> bool:
+        """Whether the windowed recording gate was explicitly closed on host."""
+        return self._recording_window_closed
+
+    def set_recording_enabled(self, enabled: bool) -> None:
+        """Toggle the windowed recording gate on device and mirror it on host.
+
+        Args:
+            enabled: Whether forwards should count routed physical experts into
+                the load counters.
+        """
+        if self.recording_enabled is None:
+            raise RuntimeError("expert load recording window is not enabled")
+        flag = bool(enabled)
+        self.recording_enabled.fill_(flag)
+        self._recording_window_closed = not flag
 
     @property
     def max_rows(self) -> int:
@@ -87,6 +112,7 @@ class ExpertLoadRowMask:
         if max_rows <= 0:
             raise ValueError("max_rows must be positive")
         self.mask = torch.ones(max_rows, dtype=torch.bool, device=device)
+        self._dirty_end = 0
 
     def rows(self, num_rows: int) -> torch.Tensor:
         """The ``[num_rows]`` view the router reads for a forward of that many rows."""
@@ -116,18 +142,31 @@ class ExpertLoadRowMask:
                 "attention TP and MoE TP-EP sizes"
             )
 
+    def mark_dirty(self, num_rows: int) -> None:
+        """Record that a kernel may have written False into ``[:num_rows]``."""
+        if num_rows > self._dirty_end:
+            self._dirty_end = num_rows
+
     def mark_packed(self, live_rows: torch.Tensor) -> None:
         """Publish device live rows when attention and MoE row order agree."""
         self.validate_packed()
-        self.rows(live_rows.numel()).copy_(live_rows)
+        n = live_rows.numel()
+        self.rows(n).copy_(live_rows)
+        self.mark_dirty(n)
 
     def mark_local(self, capacity: int, live: int) -> None:
         """Mark the live prefix of a rank-local batch before graph replay."""
         if not 0 <= live <= capacity:
             raise ValueError(f"{live} live expert-load rows exceed capacity {capacity}")
         rows = self.rows(capacity)
-        rows[:live].fill_(True)
+        if live == capacity:
+            if self._dirty_end > 0:
+                self.clear()
+            return
+        if self._dirty_end > 0:
+            rows[:live].fill_(True)
         rows[live:].fill_(False)
+        self.mark_dirty(capacity)
 
     @contextmanager
     def local_replay(self, capacity: int, live: int):
@@ -165,7 +204,8 @@ class ExpertLoadRowMask:
         total = sum(rows for rows, _ in segments)
         mask = self.rows(total)
         if all(live == rows for rows, live in segments):
-            mask.fill_(True)
+            if self._dirty_end > 0:
+                self.clear()
             return
         host = torch.zeros(total, dtype=torch.bool, pin_memory=mask.is_cuda)
         start = 0
@@ -175,12 +215,16 @@ class ExpertLoadRowMask:
         # A fresh pinned staging per call: a reused one would race the next
         # forward's host writes against this copy (see InputBuffers._bulk_pinned).
         mask.copy_(host, non_blocking=True)
+        self.mark_dirty(total)
 
     def clear(self) -> None:
         """Every row counts again: called right after a padded replay."""
         if self.mask is None:
             raise RuntimeError("the expert load row mask has not been reserved")
-        self.mask.fill_(True)
+        if self._dirty_end == 0:
+            return
+        self.mask[: self._dirty_end].fill_(True)
+        self._dirty_end = 0
 
 
 class LayerExpertLoad:
@@ -203,11 +247,15 @@ class LayerExpertLoad:
         ``-1`` marks zero-expert and masked routes; filler rows are not
         routes either. A single fused kernel update honors both the live-row
         mask and optional ``recording_enabled`` gate while staying
-        graph-capturable.
+        graph-capturable. Uncaptured forwards skip the launch entirely when the
+        windowed gate was closed through ``set_recording_enabled(False)``.
 
         Args:
             topk_ids: ``[rows, top_k]`` physical ids of this layer's routing.
         """
+        capturing = topk_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+        if not capturing and self.rows.is_recording_window_closed:
+            return
         record_expert_load(
             topk_ids,
             self.rows.rows(topk_ids.shape[0]),

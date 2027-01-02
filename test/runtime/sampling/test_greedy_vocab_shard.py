@@ -227,7 +227,7 @@ def _mask_rows(case: str, raw: torch.Tensor) -> torch.Tensor | None:
 def _backend(device: str, **overrides) -> GreedySamplingBackend:
     fields = dict(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=BS,
         max_draft_tokens_per_req=N,
@@ -456,7 +456,29 @@ def test_verify_on_shards_meets_the_cuda_verifier_contract(
         _check_cuda_chain_inputs(**bound)
         calls.append(bound["target_predict"].clone())
 
+    def finisher(
+        predicts,
+        accept_index,
+        accept_length,
+        candidates,
+        target_predict,
+        force_single=None,
+    ):
+        # Without the CUDA kernel (AMD) one launch verifies and finishes; it
+        # takes the same inputs.
+        _check_cuda_chain_inputs(
+            predicts=predicts,
+            accept_index=accept_index,
+            accept_token_num=accept_length,
+            candidates=candidates,
+            target_predict=target_predict,
+            batch_size=BS,
+            num_draft_tokens=width,
+        )
+        calls.append(target_predict.clone())
+
     monkeypatch.setattr(greedy_module, "_verify_chain_greedy", verifier)
+    monkeypatch.setattr(greedy_module, "verify_chain_greedy_finish", finisher)
     candidates = torch.zeros((BS, width), dtype=torch.int32, device=device)
     packed = window == "packed"
     starts = torch.arange(BS + 1, dtype=torch.int32, device=device) * width

@@ -18,7 +18,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Build request-local six-query QSA unions and pack BF16 queries in one CTA per group."""
+"""Build request-local six-query QSA unions and pack BF16 queries in one CTA per group.
+
+The bitmap gives each complete block a deterministic rank. The first lane
+to mark a rank writes its physical slots while all readers contribute bits.
+A warp appends incomplete blocks in first-reader order after the ranked slots.
+"""
 
 from collections.abc import Sequence
 from functools import cache
@@ -134,40 +139,47 @@ def _tails(
     page_size,
     page_shift,
 ):
-    count = full_count * 4
-    for row in range(nrows):
-        visible = _visible_tokens(positions, Int64(first) + row)
-        block = Int32(visible >> 2)
-        tail = Int32(visible & 3) if visible > 0 else Int32(0)
-        physical = Int32(-1)
-        if tail > 0:
-            physical = _physical_block(pages, owner, block, page_size, page_shift)
-        header[11 + row] = tail if physical >= 0 else Int32(0)
-        start = Int32(0)
-        if physical >= 0:
-            if (bits[block >> 5] & (Uint32(1) << (block & 31))) != Uint32(0):
-                start = _rank(bits, prefix, block) * 4
-            else:
-                previous = Int32(-1)
-                for other in range(row):
-                    other_visible = _visible_tokens(positions, Int64(first) + other)
-                    if (header[11 + other] > 0) & ((other_visible >> 2) == block):
-                        previous = other
-                if previous >= 0:
-                    start = header[5 + previous]
-                else:
-                    # Keep first occurrence order, extending to the largest visible tail.
-                    max_tail = tail
-                    for other in range(row + 1, nrows):
-                        other_visible = _visible_tokens(positions, Int64(first) + other)
-                        if (other_visible >> 2) == block:
-                            max_tail = max(max_tail, Int32(other_visible & 3))
-                    start = count
-                    for token in range(max_tail):
-                        group_slots[count + token] = physical + token
-                    count += max_tail
-        header[5 + row] = start
-    return count
+    # The first warp handles one tail per lane. A block selected by another
+    # query uses its full rank. Otherwise the first reader emits the longest
+    # visible tail and every query keeps its own reader count.
+    tid, _, _ = cute.arch.thread_idx()
+    visible = _visible_tokens(positions, Int64(first) + min(tid, nrows - 1))
+    block = Int32(visible >> 2)
+    tail = Int32(visible & 3) if (tid < nrows) & (visible > 0) else Int32(0)
+    physical = Int32(-1)
+    if tail > 0:
+        physical = _physical_block(pages, owner, block, page_size, page_shift)
+    if physical < 0:
+        tail = Int32(0)
+
+    leader = tid
+    length = tail
+    for other in cutlass.range_constexpr(_GROUP):
+        other_block = cute.arch.shuffle_sync(block, other)
+        other_tail = cute.arch.shuffle_sync(tail, other)
+        if (other_block == block) & (other_tail > 0):
+            leader = min(leader, Int32(other))
+            length = max(length, other_tail)
+
+    full_rank = Int32(-1)
+    if tail > 0:
+        if (bits[block >> 5] & (Uint32(1) << (block & 31))) != Uint32(0):
+            full_rank = _rank(bits, prefix, block)
+    extra = length if (tid == leader) & (tail > 0) & (full_rank < 0) else Int32(0)
+    # The whole warp participates, but only the first _GROUP lanes add slots.
+    total = extra
+    for shift in cutlass.range_constexpr((_GROUP - 1).bit_length()):
+        previous = cute.arch.shuffle_sync_up(total, 1 << shift)
+        if tid >= (1 << shift):
+            total += previous
+    start = full_count * 4 + cute.arch.shuffle_sync(total - extra, leader)
+    if full_rank >= 0:
+        start = full_rank * 4
+    if tid < nrows:
+        header[5 + tid], header[11 + tid] = start, tail
+        for token in range(extra):
+            group_slots[start + token] = physical + token
+    return full_count * 4 + cute.arch.shuffle_sync(total, _GROUP - 1)
 
 
 @cute.jit
@@ -262,19 +274,23 @@ def _qsa_build_byte_union_kernel(
     group_slots = cute.make_tensor(slot_ptr, cute.make_layout(extent))
     group_words = cute.make_tensor(word_ptr, cute.make_layout(extent // 4))
     if owner >= 0:
-        for item in range(tid, topk * nrows, _THREADS):
-            row = first + item // topk
-            block = blocks[Int64(row), Int64(item % topk)]
+        # Visit one row at a time to share its visibility bound across columns.
+        for member in range(nrows):
+            row = first + member
             visible = _visible_tokens(positions, Int64(row))
-            if (block >= 0) & (Int64(block) < (visible >> 2)):
-                physical = _physical_block(pages, owner, block, page_size, page_shift)
-                if physical >= 0:
-                    cute.arch.atomic_or(
-                        bits.iterator + (block >> 5),
-                        Uint32(1) << (block & 31),
-                        sem="relaxed",
-                        scope="cta",
+            for col in range(tid, topk, _THREADS):
+                block = blocks[Int64(row), Int64(col)]
+                if (block >= 0) & (Int64(block) < (visible >> 2)):
+                    physical = _physical_block(
+                        pages, owner, block, page_size, page_shift
                     )
+                    if physical >= 0:
+                        cute.arch.atomic_or(
+                            bits.iterator + (block >> 5),
+                            Uint32(1) << (block & 31),
+                            sem="relaxed",
+                            scope="cta",
+                        )
         cute.arch.sync_threads()
 
         warp_sums = cute.make_tensor(sm + 17, cute.make_layout(_THREADS // 32))
@@ -283,19 +299,7 @@ def _qsa_build_byte_union_kernel(
         full_count = total_out[0]
         for index in range(tid, full_count, _THREADS):
             membership[index] = Uint32(0)
-        for word in range(tid, bitmap_words, _THREADS):
-            output_block = prefix[word]
-            live = Uint32(bits[word])
-            while live != Uint32(0):
-                low = live & (Uint32(0) - live)
-                block = word * 32 + Int32(cute.arch.popc(low - Uint32(1)))
-                slot = _physical_block(pages, owner, block, page_size, page_shift)
-                store_words(
-                    slot_ptr + 4 * output_block, (slot, slot + 1, slot + 2, slot + 3)
-                )
-                output_block += 1
-                live = Uint32(live & (live - Uint32(1)))
-        if tid == 0:
+        if tid < 32:
             num_slots = _tails(
                 positions,
                 pages,
@@ -310,33 +314,44 @@ def _qsa_build_byte_union_kernel(
                 page_size,
                 page_shift,
             )
-            header[4] = num_slots
-            store_words(
-                meta.iterator + Int64(group) * 4,
-                (first, nrows, num_slots, (num_slots + 127) // 128),
-            )
+            if tid == 0:
+                header[4] = num_slots
+                store_words(
+                    meta.iterator + Int64(group) * 4,
+                    (first, nrows, num_slots, (num_slots + 127) // 128),
+                )
         cute.arch.sync_threads()
         num_slots = header[4]
         tiles = (num_slots + 127) // 128
-        for item in range(tid, topk * nrows, _THREADS):
-            member = item // topk
+        for member in range(nrows):
             row = first + member
-            block = blocks[Int64(row), Int64(item % topk)]
             visible = _visible_tokens(positions, Int64(row))
-            if (
-                (block >= 0)
-                & (Int64(block) < (visible >> 2))
-                & ((block >> 5) < bitmap_words)
-            ):
-                selected_word = bits[block >> 5]
-                if (selected_word & (Uint32(1) << (block & 31))) != Uint32(0):
-                    i = _rank(bits, prefix, block)
-                    cute.arch.atomic_or(
-                        membership.iterator + i,
-                        Uint32(1) << member,
-                        sem="relaxed",
-                        scope="cta",
-                    )
+            for col in range(tid, topk, _THREADS):
+                block = blocks[Int64(row), Int64(col)]
+                if (
+                    (block >= 0)
+                    & (Int64(block) < (visible >> 2))
+                    & ((block >> 5) < bitmap_words)
+                ):
+                    selected_word = bits[block >> 5]
+                    if (selected_word & (Uint32(1) << (block & 31))) != Uint32(0):
+                        rank = _rank(bits, prefix, block)
+                        previous = cute.arch.atomic_or(
+                            membership.iterator + rank,
+                            Uint32(1) << member,
+                            sem="relaxed",
+                            scope="cta",
+                        )
+                        # The first query claiming this rank writes all four physical
+                        # slots. Other queries only contribute their membership bits.
+                        if previous == Uint32(0):
+                            slot = _physical_block(
+                                pages, owner, block, page_size, page_shift
+                            )
+                            store_words(
+                                slot_ptr + 4 * rank,
+                                (slot, slot + 1, slot + 2, slot + 3),
+                            )
         for col in range(num_slots + tid, tiles * 128, _THREADS):
             group_slots[col] = Int32(0)
         cute.arch.sync_threads()

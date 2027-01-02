@@ -18,7 +18,7 @@ import math
 from typing import NamedTuple, Optional
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.compile_monitor import is_serving
 from tokenspeed_kernel.ops._triton_ptx import rcp_approx_ftz_f32
 from tokenspeed_kernel.ops.quantization._triton_fp8_rows import fp8_row_codes
@@ -1995,6 +1995,7 @@ register_triton_warmup(
 )
 
 
+@cached_launch
 @triton.jit
 def _silu_and_mul_fp8_group32_ue8m0(
     X,

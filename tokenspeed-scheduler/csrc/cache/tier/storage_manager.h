@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <optional>
@@ -27,11 +29,16 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_metadata.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
 #include "cache/tier/storage.h"
 #include "cache/tier/storage_lease.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
+struct PromptPrefix;
 
 // Owns Host references, never request scheduling or SDK calls. All methods run
 // on the scheduler thread. Runtime workers receive only immutable descriptors.
@@ -115,7 +122,7 @@ private:
         bool detached{false};
         bool quarantined{false};
         bool retained_after_clear{false};
-        CacheCoordinator::RecoveryMetadata recovery_metadata;
+        RecoveryMetadata recovery_metadata;
 
         // Every admitted L3 operation has keys. Even an all-failed completion
         // supplies one result per key; no results means the operation is pending.

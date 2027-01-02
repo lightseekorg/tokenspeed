@@ -165,14 +165,33 @@ def replay(manifest: Path, root: Path, report: Path, coordinator: str) -> int:
         if len(archives) != 1 or len(shlex.split(archives[0])) != 1:
             raise ValueError("retained script has no unique source snapshot")
         source = Path(shlex.split(archives[0])[0]).resolve()
-        if source.parent != root / "snapshots" or not re.fullmatch(
-            r"[0-9a-f]{40}\.tar", source.name
-        ):
+        if source.parent != root / "snapshots":
             raise ValueError("invalid retained snapshot path")
+        commit, base_revision = slurm.parse_snapshot_name(source.name)
         with tarfile.open(source) as archive:
-            if archive.pax_headers.get("comment") != source.stem:
+            if archive.pax_headers.get("comment") != commit:
                 raise ValueError("snapshot does not match its original commit")
-        prepared.append((task, script, source.stem))
+            if base_revision is not None:
+                try:
+                    bundle_member = archive.getmember(".slurm/repository.bundle")
+                    revision_member = archive.getmember(".slurm/base-revision")
+                except KeyError as exc:
+                    raise ValueError(
+                        "comparison snapshot is missing repository metadata"
+                    ) from exc
+                if not bundle_member.isreg() or not revision_member.isreg():
+                    raise ValueError(
+                        "comparison snapshot repository metadata must be regular files"
+                    )
+                revision_stream = archive.extractfile(revision_member)
+                if (
+                    revision_stream is None
+                    or revision_stream.read().decode("utf-8").strip() != base_revision
+                ):
+                    raise ValueError(
+                        "comparison snapshot does not match its base revision"
+                    )
+        prepared.append((task, script, commit))
     if len({commit for _, _, commit in prepared}) > 1:
         raise ValueError("source cases do not share one commit")
 

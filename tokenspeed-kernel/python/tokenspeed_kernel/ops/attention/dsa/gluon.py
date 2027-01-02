@@ -83,9 +83,6 @@ if current_platform().is_amd:
         launch_gluon_dsa_decode_topk_fp8_rows_gfx950 as _dsa_decode_topk_fp8_rows_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
-        launch_gluon_dsa_decode_topk_standard_gfx950 as _dsa_decode_topk_standard_impl,
-    )
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
         launch_gluon_dsa_prefill_topk_bf16_gfx950 as _dsa_prefill_topk_bf16_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
@@ -102,6 +99,9 @@ if current_platform().is_amd:
     )
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.union_prefill import (
         launch_gluon_dsa_prefill_union_gfx950 as _dsa_prefill_union_impl,
+    )
+    from tokenspeed_kernel_amd.ops.gfx950.monokernel.glm5.index_topk import (
+        launch_dsa_decode_topk_gfx950 as _dsa_decode_topk_standard_impl,
     )
     from tokenspeed_kernel_amd.ops.gfx1250.attention.dsa.attention import (
         launch_gluon_dsa_decode_gfx1250 as _dsa_decode_gfx1250_impl,
@@ -164,7 +164,9 @@ if current_platform().is_amd:
     def gluon_dsa_decode_topk_standard_gfx950(
         *args, logits_dtype: torch.dtype, **kwargs
     ):
-        return _dsa_decode_topk_standard_impl(*args, **kwargs)
+        return _dsa_decode_topk_standard_impl(
+            *args, warm_variants=is_warming_up(), **kwargs
+        )
 
     @register_kernel(
         "attention",
@@ -1172,12 +1174,36 @@ if current_platform().is_amd:
             gather_index_candidates,
         )
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsa.sparse_mla import (
+            gluon_dsa_row_bounded_candidates_gfx950,
             gluon_dsa_row_bounded_logical_topk_gfx950,
+            row_bounded_candidates_supported,
         )
 
         if not 0 < topk <= 2048:
             raise ValueError("gfx950 owned-page top-k supports at most 2048 candidates")
         select_width = next(width for width in (512, 1024, 2048) if width >= topk)
+        if (
+            (scores_out is not None or topk == 2048)
+            and not ascending
+            and select_width == topk
+            and row_bounded_candidates_supported(scores, topk)
+        ):
+            # The selection gathers positions and scores in one launch.
+            # Prefill normally leaves the scores allocation to the gather.
+            warming = is_warming_up()
+            result = gluon_dsa_row_bounded_candidates_gfx950(
+                scores,
+                lengths,
+                positions,
+                page_size=page_size,
+                topk=topk,
+                scores_out=scores_out,
+                warm_variants=warming,
+            )
+            if scores_out is not None or not warming:
+                return result
+            # A prefill warmup uses rows wider than the top-k. Also warm
+            # the separate gather and selection needed for narrower rows.
         # Owned rows are a fraction of the table-wide scores buffer.
         offsets, _ = gluon_dsa_row_bounded_logical_topk_gfx950(
             scores,

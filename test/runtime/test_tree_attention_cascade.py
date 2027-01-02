@@ -437,3 +437,48 @@ def test_tree_verify_refuses_a_sliding_window_layer(cls):
     )
     with pytest.raises(NotImplementedError, match="sliding-window"):
         backend.forward_decode(q, None, None, layer, None, pool, bs)
+
+
+@pytest.mark.parametrize("rows", [1, 2])
+@pytest.mark.parametrize("cls", [TRTLLMMHAAttnBackend, *MLA_LEAVES])
+def test_tree_verify_refuses_rows_the_leaf_does_not_declare(cls, rows):
+    """These leaves declare neither a one-row verify (each request's root
+    alone) nor a batch's narrower rows (``root_verify_decode_supported``,
+    ``packed_tree_verify_supported``), so the forward refuses both rather
+    than attend the window keys past the rows."""
+    gen = torch.Generator().manual_seed(rows)
+    nodes, seq_lens = 4, [40, 50]
+    if cls is TRTLLMMHAAttnBackend:
+        backend = _backend(nodes, max_bs=8, is_draft=False, kv_dtype=torch.bfloat16)
+        table, q, _, pool, _ = _problem(
+            seq_lens, rows, nodes, backend.max_num_pages, gen, torch.bfloat16
+        )
+        layer = _layer()
+    else:
+        backend = _mla_backend(cls, nodes, 8, False, torch.bfloat16)
+        table, q, _, pool, _ = _mla_problem(
+            seq_lens,
+            rows,
+            nodes,
+            backend.max_num_pages,
+            gen,
+            torch.bfloat16,
+            torch.bfloat16,
+        )
+        layer = _mla_layer()
+    assert not backend.root_verify_decode_supported()
+    assert not backend.packed_tree_verify_supported()
+    backend.bind_tree_verify(
+        TreeVerifyInputs(
+            torch.zeros(8 * nodes, dtype=torch.int64, device="cuda"),
+            nodes,
+            torch.zeros(8, nodes, dtype=torch.int32),
+        )
+    )
+    bs = len(seq_lens)
+    backend.refresh_decode_metadata(
+        bs, bs, torch.tensor(seq_lens, dtype=torch.int32, device="cuda"), table
+    )
+    error = "one-row tree verify" if rows == 1 else "packed_tree_verify_supported"
+    with pytest.raises(ValueError, match=error):
+        backend.forward_decode(q, None, None, layer, None, pool, bs)

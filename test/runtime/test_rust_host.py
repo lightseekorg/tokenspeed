@@ -27,6 +27,8 @@ and scheduler, with a CPU stand-in for the model executor.
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import os
 import signal
 import stat
@@ -39,6 +41,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -63,7 +66,7 @@ from tokenspeed_engine.scheduler import (  # noqa: E402
 )
 
 from tokenspeed.runtime.engine import rank_setup  # noqa: E402
-from tokenspeed.runtime.engine import zmq_wire  # noqa: E402
+from tokenspeed.runtime.engine import rust_host, zmq_wire  # noqa: E402
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     MsgpackEncoder,
     TokenizedGenerateReqInput,
@@ -1040,29 +1043,25 @@ def test_a_failed_host_spawn_reaps_and_cleans_its_live_gauges(tmp_path, monkeypa
 @pytest.mark.parametrize(
     "algorithm, backend, adaptive, adaptive_dspark, draft_arch, expected",
     [
+        (None, "deepinfer", False, False, None, False),
+        ("DUMMY", "deepinfer", False, False, None, False),
+        ("DFLASH", "deepinfer", False, False, None, True),
+        ("EAGLE3", "deepinfer", False, False, None, True),
+        ("MTP", "deepinfer", False, False, None, True),
         ("DFLASH", "triton", True, False, None, False),
-        ("DFLASH", "ascend_full", True, False, None, False),
         ("DFLASH", "flashinfer", False, False, None, False),
         ("DFLASH", "flashinfer", True, False, None, True),
-        ("DFLASH", "flashinfer_full", True, False, None, False),
         ("DFLASH", "sonic", True, False, None, False),
+        ("DSPARK", "deepinfer", False, False, "DSparkDraftModel", True),
+        ("DSPARK", "deepinfer", False, False, "DeepseekV41ForCausalLMDSpark", True),
+        ("DSPARK", "deepinfer", True, True, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "greedy", True, True, "DeepseekV41ForCausalLMDSpark", False),
-        ("DSPARK", "flashinfer", True, True, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "sonic", True, True, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "greedy", False, False, "DeepseekV41ForCausalLMDSpark", False),
         ("DSPARK", "flashinfer", False, False, "DeepseekV41ForCausalLMDSpark", True),
-        (
-            "DSPARK",
-            "flashinfer_full",
-            False,
-            False,
-            "DeepseekV41ForCausalLMDSpark",
-            True,
-        ),
         ("DSPARK", "sonic", False, False, "DeepseekV41ForCausalLMDSpark", True),
         ("DSPARK", "triton", False, False, "DeepseekV41ForCausalLMDSpark", False),
         ("DSPARK", "flashinfer", False, False, "DSparkDraftModel", False),
-        ("DSPARK", "flashinfer_full", False, False, "DSparkDraftModel", False),
         ("DSPARK", "sonic", False, False, "DSparkDraftModel", False),
         ("DSPARK", "flashinfer", False, False, None, False),
     ],
@@ -1135,7 +1134,7 @@ def test_request_length_limits_fails_closed_when_draft_pos_hash_limit_unavailabl
         request_length_limits(**args)
 
 
-@pytest.mark.parametrize("backend", ["flashinfer", "flashinfer_full", "sonic"])
+@pytest.mark.parametrize("backend", ["sonic"])
 def test_bootstrap_rejects_v41_dspark_at_or_above_draft_pos_hash_limit(
     monkeypatch, backend
 ):
@@ -1338,6 +1337,8 @@ class _CpuExecutor:
 
     def __init__(self, *, output_token_cumulative_probs: torch.Tensor | None) -> None:
         self.device = "cpu"
+        self.default_stream = "default-stream"
+        self.execution_stream = "execution-stream"
         self.output_token_cumulative_probs: torch.Tensor | None = (
             output_token_cumulative_probs
         )
@@ -1393,6 +1394,8 @@ class _CpuExecutor:
             return torch.tensor(values), torch.tensor(ids)
 
         input_top = alternatives(positions, plan.top_k) if plan and plan.top_k else None
+        # Each token id the plan names scores -id/100.
+        token_ids = np.frombuffer(plan.token_ids, dtype="<i4") if plan else []
         output_top = (
             alternatives(list(range(100, 100 + rows)), sampled_top_k)
             if sampled_top_k
@@ -1410,6 +1413,11 @@ class _CpuExecutor:
             input_logprob_plan=plan,
             input_top_logprobs_val=input_top[0] if input_top else None,
             input_top_logprobs_idx=input_top[1] if input_top else None,
+            input_token_ids_logprobs=(
+                torch.tensor([-int(i) / 100 for i in token_ids])
+                if len(token_ids)
+                else None
+            ),
             output_top_logprobs_val=output_top[0] if output_top else None,
             output_top_logprobs_idx=output_top[1] if output_top else None,
         )
@@ -1421,7 +1429,7 @@ class _CpuExecutor:
         # No drafter: no round is ever pending, only the call recorded.
         self.settles += 1
 
-    def zero_cache_pages(self, pages) -> None:
+    def zero_cache_pages(self, pages, *, stream) -> None:
         pass
 
     def copy_cache_pages(self, copies) -> None:
@@ -1456,9 +1464,14 @@ def _resolved(rid: str, **fields) -> SamplingParams:
 
 
 def _data_plane(
-    handle: DeviceHandle, *, defer_recurrent_state=False, epd_publisher=None
+    handle: DeviceHandle,
+    *,
+    defer_recurrent_state=False,
+    epd_publisher=None,
+    prefills=True,
 ) -> HostDataPlane:
-    """A text-only, aggregated rank's data plane over ``handle``."""
+    """A text-only rank's data plane over ``handle``, of an aggregated engine
+    unless ``prefills`` is off."""
     server_args = ServerArgs(model="x")
     server_args.mapping.rank = 0
     return HostDataPlane(
@@ -1479,6 +1492,7 @@ def _data_plane(
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=defer_recurrent_state,
+        prefills=prefills,
     )
 
 
@@ -1629,8 +1643,14 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
     plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
     plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
 
+    token_ids = np.array([7, 300, 7], dtype="<i4").tobytes()
     pending = plane.execute(
-        _plan_with_one_request("r1"), None, None, None, (([0], [2], [0], 2), 1), None
+        _plan_with_one_request("r1"),
+        None,
+        None,
+        None,
+        (([0], [2], [0], 2, [1, 2], token_ids), 1),
+        None,
     )
 
     *_, logprobs, returned_cumulative_probs, request_ends, draft_bootstrap = (
@@ -1643,11 +1663,17 @@ def test_the_data_plane_hands_the_logprob_plan_to_the_forward(cumulative_probs):
         assert returned_cumulative_probs.tolist() == pytest.approx(cumulative_probs)
     ((plan, sampled_top_k),) = executor.logprob_plans
     assert plan == InputLogprobPlan(
-        row_starts=(0,), counts=(2,), position_starts=(0,), top_k=2
+        row_starts=(0,),
+        counts=(2,),
+        position_starts=(0,),
+        top_k=2,
+        token_id_counts=(1, 2),
+        token_ids=token_ids,
     )
     assert sampled_top_k == 1
-    input_logprobs, input_top, output_top, full_vocab_topk = logprobs
+    input_logprobs, input_top, output_top, full_vocab_topk, input_token_ids = logprobs
     assert full_vocab_topk is None
+    assert input_token_ids.tolist() == pytest.approx([-0.07, -3.0, -0.07])
     assert input_logprobs.tolist() == pytest.approx([0.0, -0.1])
     assert input_top[1].tolist() == [[0, 1], [1, 2]]
     assert tuple(column.tolist() for column in output_top) == ([[-10.0]], [[100]])
@@ -1710,6 +1736,99 @@ def test_an_idle_data_parallel_rank_runs_an_idle_forward(executor):
     assert metadata.need_idle_forward
     assert metadata.global_num_decodes == [0, 2]
     assert metadata.all_decode_or_idle
+
+
+@contextlib.contextmanager
+def _full_collections():
+    """The generations collected in the block, by the hooks only: the automatic
+    collector is off."""
+    collections: list[int] = []
+
+    def record(phase: str, info: dict) -> None:
+        if phase == "stop":
+            collections.append(info["generation"])
+
+    gc.disable()
+    gc.callbacks.append(record)
+    try:
+        yield collections
+    finally:
+        gc.callbacks.remove(record)
+        gc.enable()
+
+
+@pytest.mark.parametrize(
+    "dp, collects",
+    [
+        (None, True),
+        (([3, 0], [1, 0], [1, 0], [], False), True),
+        # Idle ranks: another rank prefills, or all others only decode.
+        (([0, 6], [0, 2], [0, 1], [], True), True),
+        (([0, 6], [0, 2], [0, 0], [], True), False),
+    ],
+)
+def test_every_rank_collects_in_the_round_where_any_rank_prefills(
+    executor, monkeypatch, dp, collects
+):
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 1)
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    plan = _plan_with_one_request("r1")
+    with _full_collections() as collections:
+        plane.execute(plan, dp, None, None, (None, 0), None)
+    assert collections == ([2] if collects else [])
+
+
+@pytest.mark.parametrize("prefills", [True, False])
+def test_a_decode_round_collects_only_on_an_engine_without_prefills(
+    executor, monkeypatch, prefills
+):
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 2)
+    plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        prefills=prefills,
+    )
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    scheduler = _scheduler(max_batch_size=4)
+    spec = RequestSpec()
+    spec.request_id = "r1"
+    spec.tokens = [1, 2, 3]
+    spec.max_new_tokens = 8
+    scheduler.submit_requests([spec])
+    with _full_collections() as collections:
+        # The prefill comes before a collection is due; the decode is due.
+        plane.execute(
+            scheduler.next_execution_plan(), None, None, None, (None, 0), None
+        )
+        result = ForwardEvent.ExtendResult()
+        result.request_id = "r1"
+        result.tokens = [100]
+        events = ExecutionEvent()
+        events.add_event(result)
+        scheduler.advance(events)
+        plan = scheduler.next_execution_plan()
+        assert plan.forward[0].num_extends() == 0
+        assert list(plan.forward[0].request_ids) == ["r1"]
+        plane.execute(plan, None, None, None, (None, 0), None)
+    assert collections == ([] if prefills else [2])
+
+
+def test_a_paused_rank_collects_with_its_peers(executor, monkeypatch):
+    """A paused rank counts its peers' decode rounds: at an interval of two, a
+    decode makes the prefill that follows it the round of the collection."""
+    monkeypatch.setattr(rust_host, "FULL_COLLECTION_INTERVAL", 2)
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    decode = ([0, 6], [0, 2], [0, 0], [])
+    prefill = ([0, 6], [0, 2], [0, 1], [])
+    with _full_collections() as collections:
+        plane.idle_forward(decode)
+        assert collections == []
+        plane.idle_forward(prefill)
+        assert collections == [2]
+        # Due again after the second decode, but no peer prefills.
+        plane.idle_forward(decode)
+        plane.idle_forward(decode)
+        assert collections == [2]
 
 
 def test_frozen_rank_joins_prompt_scoring_for_an_active_peer(executor):

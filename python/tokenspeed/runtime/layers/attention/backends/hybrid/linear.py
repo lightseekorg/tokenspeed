@@ -317,8 +317,18 @@ class HybridLinearAttnBackend(AttentionBackend):
         )
 
     def refresh_decode_metadata(self, *args, **kwargs) -> None:
-        self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
+        # Prepare linear attention first so async GDN retained-state folding on
+        # its side stream overlaps with full-attention and draft metadata prep.
         self.linear_attn_backend.refresh_decode_metadata(*args, **kwargs)
+        self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
+
+    def arm_async_decode_prep(self) -> None:
+        self.linear_attn_backend.arm_async_decode_prep()
+        self.full_attn_backend.arm_async_decode_prep()
+
+    def wait_pending_decode_prep(self) -> None:
+        self.linear_attn_backend.wait_pending_decode_prep()
+        self.full_attn_backend.wait_pending_decode_prep()
 
     def supports_narrowed_draft_decode(self, forward_mode: ForwardMode) -> bool:
         return self.full_attn_backend.supports_narrowed_draft_decode(forward_mode)

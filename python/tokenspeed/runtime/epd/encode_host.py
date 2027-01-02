@@ -48,7 +48,7 @@ import os
 import threading
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -87,6 +87,9 @@ from tokenspeed.runtime.utils.network import (
     split_host_port,
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
+
+if TYPE_CHECKING:
+    from tokenspeed.runtime.cache.l3.embedding import EmbeddingL3
 
 logger = logging.getLogger(__name__)
 
@@ -264,6 +267,7 @@ class EncodeSettings:
         cache_device_bytes: Device bytes available to the embedding cache.
         cache_host_pages: Whole pages in this rank's Host buffer.
         cache_page_bytes: Size of each Host page in bytes.
+        storage: Optional shared embedding store and its Host arena.
     """
 
     rank: int
@@ -296,6 +300,7 @@ class EncodeSettings:
     metrics_relay_endpoint: str | None
     metrics_model_name: str
     metrics_app_key: str
+    storage: EmbeddingL3 | None = None
 
     @property
     def attn_tp_rank(self) -> int:
@@ -320,11 +325,14 @@ class EncodeDataPlane:
         device: Any,
         tp_cpu_group,
         metrics_options: dict | None = None,
+        storage: EmbeddingL3 | None = None,
     ) -> None:
         self._metrics_options = metrics_options
-        self._metric_observers = []
+        self._metric_observers: list[Any] = []
         self._model = model
         self._cache = cache
+        self._storage = storage
+        self._cache_copies: list[tuple[int, Any]] = []
         self._ring = ring
         self._device = torch.device(device)
         # The attention-TP group the shared-memory pixels are opened over;
@@ -338,7 +346,9 @@ class EncodeDataPlane:
         # thread.
         self._copies: list[tuple[Any | None, list[tuple]]] = []
         self._lock = threading.Lock()
-        self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._gc_hooks = GcHooks(
+            full_collection_interval=FULL_COLLECTION_INTERVAL, wait_for_prefill=True
+        )
 
     def _observe(self, phase: str, items: list) -> None:
         active = []
@@ -424,14 +434,43 @@ class EncodeDataPlane:
             self._observe("admit", [item])
             self._items[admission] = (item, handle is not None)
 
-    def apply_cache(self, loads, hits, fill, evictions, discard) -> None:
+    def apply_cache(self, loads, hits, fill, evictions, discard, transfer=None) -> None:
         """Apply one ordered cache plan from the encode loop."""
+        if transfer is not None:
+            if self._storage is None:
+                raise RuntimeError("encoder storage transfer without an L3 backend")
+            fence, mirror, restored = transfer
+            for key, rows in restored:
+                self._cache.require_host().restore(
+                    key, rows, self._storage.widths, self._storage.dtype
+                )
         for admission, value in self._cache.apply(
             loads, hits, fill, evictions, discard
         ):
             item, _ = self._items[admission]
             item.feature = None
             item.encoded, item.encoded_deepstack = value
+        if transfer is not None:
+            if mirror is not None:
+                self._cache.publish(*mirror)
+            event = self._cache.require_host().record_event()
+            with self._lock:
+                self._cache_copies.append((fence, event))
+
+    def completed_copies(self) -> list[int]:
+        """Only release pages once the copy stream has finished with them."""
+        done = []
+        with self._lock:
+            for fence, event in self._cache_copies:
+                if event is not None and not event.query():
+                    break
+                done.append(fence)
+            del self._cache_copies[: len(done)]
+        return done
+
+    def drain_cache(self) -> None:
+        if self._storage is not None:
+            self._cache.require_host().synchronize()
 
     def release(self, admissions: list[int]) -> None:
         """Forget admitted requests that will not be encoded."""
@@ -490,7 +529,8 @@ class EncodeDataPlane:
                 failure = self._run_tower(misses)
             self._publish(misses, from_cache=False, failure=failure)
         self._observe("encoded", [])
-        self._gc_hooks.note_round(forwarded=True)
+        # Every batch is part of a prompt's prefill; no decode runs here.
+        self._gc_hooks.note_round(forwarded=True, prefilled=True)
 
     def _run_tower(
         self, misses: list[tuple[int, int, MultimodalDataItem]]
@@ -509,7 +549,7 @@ class EncodeDataPlane:
         return None
 
     def _publish(self, entries, *, from_cache: bool, failure: str | None) -> None:
-        outcomes = []
+        outcomes: list[tuple[int, str | tuple]] = []
         for admission, slot, item in entries:
             if failure is not None:
                 outcomes.append((admission, failure))
@@ -581,6 +621,13 @@ class EncodeBootstrap:
         metrics_relay_endpoint: str | None,
     ) -> None:
         from tokenspeed_engine import _host
+
+        if server_args.encoder_storage_backend and not getattr(
+            _host, "epd_embedding_l3_v1", False
+        ):
+            raise RuntimeError(
+                "Encoder L3 requires a newer tokenspeed-engine. Upgrade or rebuild the engine."
+            )
 
         # Older hosts expect hit decisions from admit even with caching disabled.
         if not getattr(_host, "epd_embedding_cache_v1", False):
@@ -675,6 +722,18 @@ class EncodeBootstrap:
             if len(tp_ranks) > 1
             else None
         )
+        storage = None
+        if server_args.encoder_storage_backend:
+            from tokenspeed.runtime.cache.l3.embedding import embedding_l3
+            from tokenspeed.runtime.execution.device import EncoderModelFacts
+
+            storage = embedding_l3(
+                server_args,
+                model_config,
+                cache=cache,
+                output=EncoderModelFacts.from_model(model, device=device),
+                tp_group=tp_cpu_group,
+            )
         self._world_cpu_group = pg_manager.get_process_group(
             "gloo", mapping.world_group
         )
@@ -728,6 +787,7 @@ class EncodeBootstrap:
             max_batch_items=server_args.max_num_seqs,
             cache_device_bytes=cache.device_bytes,
             cache_host_pages=host_pages,
+            storage=storage,
             metrics_enabled=server_args.enable_metrics,
             metrics_prometheus_dir=(
                 os.environ["PROMETHEUS_MULTIPROC_DIR"]
@@ -755,6 +815,7 @@ class EncodeBootstrap:
         self.data_plane = EncodeDataPlane(
             model=model,
             cache=cache,
+            storage=storage,
             ring=ring,
             device=device,
             tp_cpu_group=tp_cpu_group,

@@ -4,13 +4,17 @@ on:
   pull_request:
     paths:
       - "tokenspeed-futuretensor/**"
+  push:
+    branches: [main]
+    paths:
+      - "tokenspeed-futuretensor/**"
 
 permissions:
   contents: read
 
 concurrency:
-  group: futuretensor-benchmarks-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: futuretensor-benchmarks-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compare:
@@ -19,14 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: base
           sparse-checkout: tokenspeed-futuretensor
           persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: head
           sparse-checkout: tokenspeed-futuretensor
           persist-credentials: false
@@ -41,7 +45,7 @@ jobs:
             cmake --build "build-$rev" --parallel 2 --target futuretensor_benchmarks futuretensor_read_plan_simulation
           done
 
-      - name: Compare PR base and head on the same runner
+      - name: Compare both revisions on the same runner
         run: |
           {
             echo "Base $(git -C base rev-parse HEAD) vs head $(git -C head rev-parse HEAD)"

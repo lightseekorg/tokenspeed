@@ -2097,14 +2097,23 @@ private:
 
 }  // namespace
 
+void GdsEvictionCommitDeleter::operator()(GdsEvictionCommit* commit) const noexcept {
+    delete commit;
+}
+
+std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter> MakeGdsEvictionCommit(GdsEvictionCommit commit) {
+    // Allocate via make_unique so clang-analyzer does not misreport a leak on custom-deleter unique_ptr.
+    return std::unique_ptr<GdsEvictionCommit, GdsEvictionCommitDeleter>{
+        std::make_unique<GdsEvictionCommit>(std::move(commit)).release()};
+}
+
 PlannedEviction TieredVictims(std::shared_ptr<const TieredGdsPlan> plan, std::pmr::memory_resource* resource) {
     PlannedEviction result;
     auto& set = result.victims.emplace_back(resource);
     set.exact_removal = true;
     for (const auto& member : plan->device_removals)
         set.members.push_back({member.group, member.location, false, member.request_reclaim});
-    result.gds = std::make_unique<GdsEvictionCommit>();
-    result.gds->tiered = std::move(plan);
+    result.gds = MakeGdsEvictionCommit(GdsEvictionCommit{.tiered = std::move(plan)});
     return result;
 }
 
@@ -2118,60 +2127,6 @@ std::optional<PlannedEviction> PlanTieredDeviceEviction(const CacheStore& store,
         return std::nullopt;
     }
     auto plan = consumer.Finish(store.HostPool() != nullptr);
-    return TieredVictims(std::move(plan), resource);
-}
-
-// Single-key compaction check without a full-cache scan: allows removing a Device key iff it is unpinned,
-// unprotected, and either an orphan (no live checkpoint depends on it) or already backed by Host/Disk without
-// breaking the Host-suffix rule.
-std::optional<PlannedEviction> PlanTieredCompaction(const CacheStore& store,
-                                                    const AdmissionCandidateConstraints& constraints,
-                                                    const CacheKey& key, std::pmr::memory_resource* resource) {
-    ProfileSpan profile_span{"Gds::TieredCompaction"};
-    const auto entry = store.Groups()[key.group_id].Index().Inspect(store.DevicePool(), key);
-    if (!entry || entry->pinned || constraints.protected_locations.contains(entry->location)) {
-        return std::nullopt;
-    }
-    const auto* node = store.Boundaries().Find(key.content_hash);
-    bool safe = false;
-    if (node == nullptr || !node->HasAnyCkptInSubtree()) {
-        safe = true;
-    } else if (store.GroupIsState(key.group_id)) {
-        // State copy is safe to remove if every State group at `node` exists on Host/Promise/Disk.
-        safe = (store.HostPool() != nullptr || store.DiskPool() != nullptr);
-        if (safe) {
-            for (std::size_t g = 0; g < store.Groups().size(); ++g) {
-                if (!store.GroupIsState(g)) continue;
-                const CacheKey sk{.group_id = static_cast<std::uint32_t>(g), .content_hash = key.content_hash};
-                const bool on_host = store.HasReservedHostKey(sk) ||
-                                     (store.HostPool() && store.Groups()[g].Index().Contains(*store.HostPool(), sk));
-                const bool on_disk = store.DiskPool() && store.Groups()[g].Index().Contains(*store.DiskPool(), sk);
-                if (!on_host && !on_disk) {
-                    safe = false;
-                    break;
-                }
-            }
-        }
-    } else {
-        // KV copy is safe to remove if the exact key exists on Host/Promise/Disk AND the
-        // recovery route remains intact (checked via lightweight trial view).
-        const bool on_lower =
-            store.HasReservedHostKey(key) ||
-            (store.HostPool() && store.Groups()[key.group_id].Index().Contains(*store.HostPool(), key)) ||
-            (store.DiskPool() && store.Groups()[key.group_id].Index().Contains(*store.DiskPool(), key));
-        if (on_lower) {
-            safe = CanRemoveDeviceCopyOnBoundaryTree(store, key);
-        }
-    }
-    if (!safe) return std::nullopt;
-
-    auto plan = std::make_shared<TieredGdsPlan>();
-    plan->device_removals.push_back(TieredGdsPlan::Member{
-        key.group_id, entry->location, key, constraints.request_reclaim_locations.contains(entry->location)});
-    plan->stats.watermark = store.Checkpoints().Watermark();
-    plan->stats.host_watermark = store.Checkpoints().HostWatermark();
-    plan->stats.committed_plans = 1;
-    plan->stats.device_copies_released = 1;
     return TieredVictims(std::move(plan), resource);
 }
 

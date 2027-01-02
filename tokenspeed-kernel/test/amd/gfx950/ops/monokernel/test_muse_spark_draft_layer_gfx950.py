@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from datetime import timedelta
 
 import dflash2_draft_reference as ref
@@ -37,7 +38,7 @@ if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
 import muse_spark_standins as standins  # noqa: E402
-from monokernel_testing import payloads  # noqa: E402
+from monokernel_testing import fill_words, payloads  # noqa: E402
 from monokernel_testing import words as plain_words  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
@@ -440,15 +441,14 @@ def _two_requests_worker(
                 run(a, tables[0:1], step, keys_a),
                 run(b, tables[1:2], step + 1, keys_b),
             ]
-            both = run(
-                {
-                    k: torch.cat([a[k], b[k]])
-                    for k in ("x", "residual", "seq_len", "positions", "slots")
-                },
-                tables,
-                step + 2,
-                keys_a + keys_b,
-            )
+            joined = {
+                k: torch.cat([a[k], b[k]])
+                for k in ("x", "residual", "seq_len", "positions", "slots")
+            }
+            # Production hands the drafter's original int64 positions to the
+            # layer. The two individual launches use the int32 reference.
+            joined["positions"] = joined["positions"].long()
+            both = run(joined, tables, step + 2, keys_a + keys_b)
             step += 3
             for q in range(2):
                 block = slice(q * rows, (q + 1) * rows)
@@ -456,6 +456,28 @@ def _two_requests_worker(
                 # stored); the output: every column.
                 assert torch.equal(both[0][block, own], one[q][0][:, own])
                 assert torch.equal(both[1][block], one[q][1]), (layer, q)
+
+            if not last:
+                # Reuse the scratch at both widths after clearing the weights.
+                # Every gate/up round must replace every seeded partial: the
+                # output alone would hide a stale one behind a zero factor.
+                assert torch.count_nonzero(one[0][1]) > 0
+                weights.gu.zero_()
+                count = 16 * 2 * ref.INTER_RANK
+                seed = torch.ones(count, device=device).view(torch.int32)
+                for rt, table, keys in (
+                    (a, tables[0:1], keys_a),
+                    (joined, tables, keys_a + keys_b),
+                ):
+                    used = plan(len(keys), last)
+                    for r in range(len(keys)):
+                        fill_words(scratch, used, "gpart", seed, row=r)
+                    _, cleared = run(rt, table, step, keys)
+                    step += 1
+                    assert torch.count_nonzero(cleared) == 0
+                    for r in range(len(keys)):
+                        left = plain_words(scratch, used, "gpart", count, row=r)
+                        assert not left.view(torch.float32).any(), (layer, r)
     finally:
         dist.destroy_process_group()
 
@@ -505,7 +527,8 @@ def test_one_binary_serves_every_layer_step_and_length():
     positions and slots and the page table's width: compiling the launches
     for one GPU's rank finds the first launch's binary. The last layer (it
     runs the final norm) is another plan, which the guard must see
-    compile."""
+    compile. The chained launches are other binaries, one for layers 0 to 3
+    and one for the last: serving compiles the first on layer 0 only."""
     rows, device = 8, torch.device("cuda:0")
     # Compiling alone reads none of these: plain device memory stands in for
     # the symmetric heap and the peers.
@@ -514,7 +537,9 @@ def test_one_binary_serves_every_layer_step_and_length():
     )
     peer_bases = torch.zeros(WORLD, dtype=torch.int64, device=device)
 
-    def compile_launch(layer: int, step: int, prefix: int) -> None:
+    def compile_launch(
+        layer: int, step: int, prefix: int, chained: bool = False
+    ) -> None:
         _, weights, rt = gluon_inputs.draft_layer_inputs(prefix, 0, rows, device)
         if layer == 4:
             rt["out"] = None
@@ -531,13 +556,184 @@ def test_one_binary_serves_every_layer_step_and_length():
             layer=layer,
             trace_buf=None,
             compile_only=True,
+            chained=chained,
         )
 
+    kernel = draft_layer.gluon_muse_spark_draft_layer_gfx950
     compile_launch(2, 31, 3000)
-    with assert_no_triton_compile(draft_layer.gluon_muse_spark_draft_layer_gfx950):
+    with assert_no_triton_compile(kernel):
         for layer, step, prefix in ((3, 32, 3001), (2, 33, 900), (3, 34, 9000)):
             compile_launch(layer, step, prefix)
     # The guard is live: the last layer's plan compiles.
     with pytest.raises(AssertionError, match="compiled 1 new"):
-        with assert_no_triton_compile(draft_layer.gluon_muse_spark_draft_layer_gfx950):
+        with assert_no_triton_compile(kernel):
             compile_launch(4, 35, 3000)
+
+    compile_launch(0, 36, 3000, chained=True)
+    with assert_no_triton_compile(kernel):
+        for layer, step, prefix in ((1, 36, 3000), (2, 36, 900), (3, 37, 9000)):
+            compile_launch(layer, step, prefix, chained=True)
+    with pytest.raises(AssertionError, match="compiled 1 new"):
+        with assert_no_triton_compile(kernel):
+            compile_launch(4, 37, 3000, chained=True)
+
+
+def _chain_worker(rank: int, init_method: str) -> None:
+    from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
+        muse_spark_draft_layer_decode,
+        prepare_muse_spark_draft_layer,
+    )
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=WORLD,
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        device = torch.device(f"cuda:{rank}")
+        ctx = get_or_create_context(heap_size=512 << 20)
+        group = IrisGroup(ctx, dist.group.WORLD, rank, device)
+        # Each arm keeps its own scratch across changes in width and parity.
+        scratch = [
+            ctx.zeros((plan(16, True).scratch_pairs,), dtype=torch.int64)
+            for _ in range(2)
+        ]
+        group.finish_prepare()
+        own = slice(rank * OWNED, (rank + 1) * OWNED)
+
+        def check(arms, last):
+            for name in (
+                "normed" if last else "out",
+                "residual_out",
+                "k_cache",
+                "v_cache",
+            ):
+                ref_output, actual = (arm[name] for arm in arms)
+                if name == "residual_out":
+                    ref_output, actual = ref_output[:, own], actual[:, own]
+                assert torch.isfinite(actual).all()
+                assert torch.equal(
+                    ref_output.view(torch.uint8), actual.view(torch.uint8)
+                )
+
+        forwards = {}
+        for step_id, rows in enumerate((8, 16, 8), start=31):
+            forwards[rows] = []
+            step = torch.full((1,), step_id, dtype=torch.int32, device=device)
+            prev = [None, None]
+            for layer in range(int(draft_layer.DRAFT_LAYERS)):
+                host, _, rt = gluon_inputs.draft_layer_inputs(
+                    8 * step_id + layer, rank, 8, device
+                )
+                names = {
+                    "input_norm": "in_gain",
+                    "post_norm": "post_gain",
+                    "attn_coef": "a_coef",
+                    "mlp_coef": "m_coef",
+                    "attn_base": "a_base",
+                    "mlp_base": "m_base",
+                    "qkv": "qkv_w",
+                    "q_norm": "q_norm",
+                    "k_norm": "k_norm",
+                    "o_proj": "o_w",
+                    "gate_up": "gu_w",
+                    "down": "down_w",
+                }
+                fused = prepare_muse_spark_draft_layer(
+                    tensors={k: host[v].to(device) for k, v in names.items()},
+                    rank=rank,
+                    max_rows=16,
+                    solution="gluon",
+                )
+                assert fused is not None
+                if rows == 16:
+                    # Two disjoint sets of physical pages and different inputs.
+                    slots = rt["k_cache"].shape[0]
+                    for name in ("x", "residual"):
+                        rt[name] = torch.cat((rt[name], rt[name].flip(0)))
+                    for name in ("positions", "seq_len", "k_cache", "v_cache"):
+                        rt[name] = torch.cat((rt[name], rt[name]))
+                    for name, offset in (
+                        ("slots", slots),
+                        ("page_table", slots // PAGE),
+                    ):
+                        rt[name] = torch.cat((rt[name], rt[name] + offset))
+                last = layer == int(draft_layer.DRAFT_LAYERS) - 1
+                arms = []
+                for chained in (False, True):
+                    current = dict(rt)
+                    if layer:
+                        current["x"] = (
+                            torch.full_like(rt["x"], float("nan"))
+                            if chained
+                            else prev[0]["out"]
+                        )
+                        current["residual"] = prev[chained]["residual_out"]
+                    current.update(
+                        out=None if last else torch.zeros_like(rt["x"]),
+                        residual_out=torch.zeros_like(rt["x"]),
+                        normed=torch.zeros_like(rt["x"]) if last else None,
+                        final_gain=torch.ones(OWNED, device=device) if last else None,
+                        k_cache=rt["k_cache"].clone(),
+                        v_cache=rt["v_cache"].clone(),
+                    )
+                    arms.append(current)
+                    if chained and layer in (1, 3) and rank == WORLD - 1:
+                        time.sleep(0.01)
+                    muse_spark_draft_layer_decode(
+                        fused,
+                        **current,
+                        scratch=scratch[chained],
+                        step=step,
+                        peer_bases=group.bases,
+                        layer_index=layer,
+                        compile_only=False,
+                        chained=chained,
+                    )
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                check(arms, last)
+                forwards[rows].append((fused, arms))
+                prev = arms
+
+        # Overlap consecutive launches as in serving. Both widths use
+        # both parities, with a different embedding on every forward.
+        for step_id in range(34, 54):
+            rows = (8, 16, 16, 8)[step_id % 4]
+            layers = forwards[rows]
+            step.fill_(step_id)
+            first = layers[0][1]
+            embedding = torch.roll(first[0]["x"], shifts=step_id, dims=1)
+            for current in first:
+                current["x"] = embedding
+            for chained in (False, True):
+                for layer, (fused, arms) in enumerate(layers):
+                    if chained and layer in (1, 3) and rank == WORLD - 1:
+                        time.sleep(0.01)
+                    muse_spark_draft_layer_decode(
+                        fused,
+                        **arms[chained],
+                        scratch=scratch[chained],
+                        step=step,
+                        peer_bases=group.bases,
+                        layer_index=layer,
+                        compile_only=False,
+                        chained=chained,
+                    )
+            torch.cuda.synchronize()
+            dist.barrier()
+            for layer, (_, arms) in enumerate(layers):
+                check(arms, layer == len(layers) - 1)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_draft_handoff_reuses_scratch_across_width_changes_and_late_peers():
+    """Only layer 0 may read x. Later layers must receive the current partial."""
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"requires {WORLD} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(_chain_worker, args=(init_method,), nprocs=WORLD, join=True)

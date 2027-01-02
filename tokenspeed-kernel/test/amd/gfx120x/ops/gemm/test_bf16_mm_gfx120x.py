@@ -55,3 +55,39 @@ def test_bf16_decode_mm_rows_share_one_compile() -> None:
     mm(a[:3], w)
     with assert_no_triton_compile(gluon_mm_bf16_decode_gfx120x):
         mm(a[:4], w)
+
+
+@pytest.mark.parametrize("m", [1, 4])
+def test_square_weight_selects_decode(m: int) -> None:
+    """Square BF16 weights used to be labelled KN and missed this kernel."""
+    from tokenspeed_kernel.ops.gemm import _mm_selected_kernel_name
+
+    torch.manual_seed(m)
+    a = torch.randn((m, 512), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((512, 512), device="cuda", dtype=torch.bfloat16)
+    assert (
+        _mm_selected_kernel_name(
+            a,
+            w,
+            A_scales=None,
+            B_scales=None,
+            out_dtype=torch.bfloat16,
+            quant=None,
+            features=None,
+        )
+        == "gluon_mm_bf16_decode_gfx120x"
+    )
+    out = mm(a, w)
+    expected = (a.float() @ w.float().T).to(torch.bfloat16)
+    torch.testing.assert_close(out, expected, rtol=8e-3, atol=1e-2)
+
+
+@pytest.mark.parametrize("n", [512, 1000])
+def test_nd_activation_matches_linear(n: int) -> None:
+    """N-D activations stay on BLAS; mm must still match F.linear."""
+    torch.manual_seed(n)
+    a = torch.randn((2, 4, 512), device="cuda", dtype=torch.bfloat16)
+    w = torch.randn((n, 512), device="cuda", dtype=torch.bfloat16)
+    out = mm(a, w)
+    expected = torch.nn.functional.linear(a, w)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

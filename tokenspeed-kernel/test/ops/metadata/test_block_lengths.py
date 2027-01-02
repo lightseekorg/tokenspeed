@@ -108,3 +108,12 @@ def test_misshaped_outputs_are_refused():
             rows_out=torch.empty(4, dtype=torch.int32),
             entries_out=torch.empty(4, 8, dtype=torch.int32),
         )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_long_lengths_are_clamped_before_int32_conversion(device):
+    lengths = torch.tensor([2**33, -3, 108], device=device, dtype=torch.int64)
+    rows, entries = _write(lengths, 8, 8192, 8, torch.int32)
+    expected = torch.tensor([8192, 8, 108], device=device, dtype=torch.int32)
+    assert torch.equal(rows, expected)
+    assert torch.equal(entries, expected[:, None].expand(-1, 8))

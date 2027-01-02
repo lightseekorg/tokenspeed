@@ -122,6 +122,6 @@ def test_the_same_cgroup_inode_on_two_hosts_is_two_scopes(monkeypatch):
     monkeypatch.setattr(resources.torch.cuda, "mem_get_info", lambda device: (1000, 2000))
     for host in ("a", "a", "b"):
         monkeypatch.setattr(resources, "current_boot_uuid", lambda host=host: host)
-        reports.append(resources.inspect_rank(0, memory_fraction=0.5))
+        reports.append(resources.inspect_rank("cuda:0", memory_fraction=0.5))
     keys = [{scope.key for scope in report.scopes} for report in reports]
     assert keys[0] == keys[1] and keys[0].isdisjoint(keys[2]) and len(keys[0]) == 4

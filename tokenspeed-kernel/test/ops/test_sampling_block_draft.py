@@ -116,12 +116,18 @@ def test_block_matches_serial(
         for _ in range(2)
     ]
 
+    # DSpark slices one step from [batch, steps, vocab], with a separate
+    # [batch, vocab] bias. Compare with the strided block bit for bit.
+    serial = logits
+    if probability_order == "tiled":
+        serial = logits.transpose(0, 1).contiguous().transpose(0, 1)
+
     def run(which, count):
         common = dict(offset_scale=width, sentinel=3.0, inverse_vocab_map=inverse)
         if which == 0:
             for s in range(steps):
                 draft_sample_and_record(
-                    logits[s, :count],
+                    serial[s, :count],
                     slots[:count],
                     writes[:count],
                     temperature,

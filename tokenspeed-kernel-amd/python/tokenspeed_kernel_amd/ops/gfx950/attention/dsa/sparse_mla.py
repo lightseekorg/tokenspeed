@@ -3613,9 +3613,7 @@ def _emit_oneblock_topk_tile(
     count_greater,
     remaining,
     shared_output_counters,
-    out,
-    row,
-    out_stride: gl.constexpr,
+    row_out,
     value_layout: gl.constexpr,
     BLOCK_N: gl.constexpr,
     PREFIX_SHIFT: gl.constexpr,
@@ -3650,12 +3648,12 @@ def _emit_oneblock_topk_tile(
     logical_offsets = candidate_start + offsets.to(gl.int32)
 
     gl.store(
-        out + row * out_stride + greater_position,
+        row_out + greater_position,
         logical_offsets,
         mask=greater_write,
     )
     gl.store(
-        out + row * out_stride + equal_position,
+        row_out + equal_position,
         logical_offsets,
         mask=equal_write,
     )
@@ -3672,9 +3670,7 @@ def _emit_oneblock_ties_tile(
     shared_output_counters,
     shared_tie_keys,
     shared_tie_offsets,
-    out,
-    row,
-    out_stride: gl.constexpr,
+    row_out,
     value_layout: gl.constexpr,
     BLOCK_N: gl.constexpr,
     PREFIX_SHIFT: gl.constexpr,
@@ -3702,7 +3698,7 @@ def _emit_oneblock_ties_tile(
     )
     logical_offsets = candidate_start + offsets.to(gl.int32)
     gl.store(
-        out + row * out_stride + reservation,
+        row_out + reservation,
         logical_offsets,
         mask=greater_mask,
     )
@@ -3719,9 +3715,7 @@ def _resolve_oneblock_ties(
     tie_count,
     count_greater,
     remaining,
-    out,
-    row,
-    out_stride: gl.constexpr,
+    row_out,
     TIE_CAP: gl.constexpr,
     FLASHINFER_TIES: gl.constexpr,
 ):
@@ -3754,7 +3748,7 @@ def _resolve_oneblock_ties(
     )
     rank = gl.sum(ranked_before.to(gl.int32), axis=1)
     gl.store(
-        out + row * out_stride + count_greater + rank,
+        row_out + count_greater + rank,
         shared_tie_offsets.load(row_layout),
         mask=(own < tie_count) & (rank < remaining),
     )
@@ -3772,9 +3766,7 @@ def _accumulate_compact_final_histogram_tile(
     shared_output_counters,
     shared_compact_keys,
     shared_compact_offsets,
-    out,
-    row,
-    out_stride: gl.constexpr,
+    row_out,
     value_layout: gl.constexpr,
     BLOCK_N: gl.constexpr,
     RADIX_BITS: gl.constexpr,
@@ -3824,7 +3816,7 @@ def _accumulate_compact_final_histogram_tile(
     )
 
     gl.store(
-        out + row * out_stride + reservation,
+        row_out + reservation,
         logical_offsets,
         mask=definite_winner,
     )
@@ -3839,9 +3831,7 @@ def _emit_compact_final_topk(
     count_greater,
     remaining,
     shared_output_counters,
-    out,
-    row,
-    out_stride: gl.constexpr,
+    row_out,
     topk: gl.constexpr,
     output_layout: gl.constexpr,
 ):
@@ -3866,19 +3856,228 @@ def _emit_compact_final_topk(
     equal_write = equal_mask & (equal_rank < remaining)
 
     gl.store(
-        out + row * out_stride + greater_position,
+        row_out + greater_position,
         logical_offsets,
         mask=greater_write,
     )
     gl.store(
-        out + row * out_stride + equal_position,
+        row_out + equal_position,
         logical_offsets,
         mask=equal_write,
     )
 
 
+@gluon.jit
+def _write_candidates(row_out, row, scores, score_stride, indices, positions, values):
+    if scores is None:
+        # Prefill exchanges packed records. Write each position and its
+        # FP32 score as an interleaved pair, without a later stack.
+        WIDTH: gl.constexpr = 2 * indices.shape[0]
+        records = gl.join(positions, values.to(gl.int32, bitcast=True)).reshape([WIDTH])
+        gl.store(row_out + gl.arange(0, WIDTH, layout=records.type.layout), records)
+    else:
+        gl.store(row_out + indices, positions)
+        gl.store(scores + row.to(gl.int64) * score_stride + indices, values)
+
+
+@gluon.jit
+def _emit_oneblock_candidates(
+    row_out,
+    row,
+    candidate_logits,
+    candidate_pages,
+    candidate_scores,
+    candidate_page_stride,
+    candidate_score_stride,
+    output_layout: gl.constexpr,
+    topk: gl.constexpr,
+    CANDIDATE_PAGE: gl.constexpr,
+):
+    """Replace a row's selected offsets with their logical positions through
+    the row's compact page table ``candidate_pages`` and store their scores,
+    as ``gather_index_candidates`` does: ``-1`` and ``-inf`` where an offset
+    is empty or its score is not above ``-inf``."""
+    # ``out`` was just written by other waves: every wave's stores land
+    # before any reads them back.
+    wait_vmem()
+    gl.barrier()
+    output_offsets = gl.arange(0, topk, layout=output_layout)
+    offsets = gl.load(row_out + output_offsets)
+    if candidate_scores is None:
+        # Writing interleaved records reuses other waves' offset storage.
+        wait_vmem()
+        gl.barrier()
+    valid = offsets >= 0
+    score = gl.load(candidate_logits + offsets, mask=valid, other=-float("inf"))
+    page = gl.load(
+        candidate_pages
+        + row.to(gl.int64) * candidate_page_stride
+        + offsets // CANDIDATE_PAGE,
+        mask=valid,
+        other=-1,
+    )
+    valid = valid & (score > -float("inf"))
+    _write_candidates(
+        row_out,
+        row,
+        candidate_scores,
+        candidate_score_stride,
+        output_offsets,
+        gl.where(valid, page * CANDIDATE_PAGE + offsets % CANDIDATE_PAGE, -1),
+        gl.where(valid, score, -float("inf")),
+    )
+
+
+@gluon.jit
+def _load_candidate_vectors(candidate_logits, offsets, vector_end):
+    # The caller checks for whole 4-vectors per row before rounding up
+    # vector_end. Lanes past candidate_len never vote or enter the selection.
+    return gl.amd.cdna4.buffer_load(
+        ptr=candidate_logits,
+        offsets=offsets,
+        mask=gl.max_constancy(offsets < vector_end, 4),
+        other=-float("inf"),
+    )
+
+
+@gluon.jit
+def _try_compact_candidates(
+    candidate_logits,
+    candidate_len,
+    vector_end,
+    shared_histogram,
+    counters,
+    row_out,
+    row,
+    pages,
+    scores,
+    page_stride,
+    score_stride,
+    PAGE: gl.constexpr,
+):
+    """Select top-2048 candidates via a 16-bit prefix and two scans.
+    Fall back to the ordinary radix passes on an ambiguous or crowded bin.
+    """
+    gl.static_assert(gl.num_warps() == 16, "one workgroup of 1024 threads")
+    K: gl.constexpr = 2048
+    BLOCK: gl.constexpr = 8192
+    tile_layout: gl.constexpr = _vector_layout(gl.num_warps(), 8)
+    layout: gl.constexpr = _vector_layout(gl.num_warps(), 2)
+    packed = gl.allocate_shared_memory(
+        gl.uint64,
+        [2 * K],
+        gl.PaddedSharedLayout.with_identity_for([[2 * K, 1]], [2 * K], [0]),
+    )
+    # Give each sign 2048 bins for the ordered keys' top 16 bits around
+    # unit magnitude (128 bins per exponent). Distribute the two tails
+    # over 64 bins each to spread out e.g. zeros. For every interior bin,
+    # membership and the count below it are exact even after this folding.
+    BASE: gl.constexpr = 0x3C00
+    ones = gl.full([BLOCK], 1, gl.int32, layout=tile_layout)
+    for tile in range(0, candidate_len, BLOCK):
+        offsets = tile + gl.arange(0, BLOCK, layout=tile_layout)
+        valid = offsets < candidate_len
+        values = _load_candidate_vectors(candidate_logits, offsets, vector_end)
+        key = _fp32_to_topk_key(values)
+        hi = ((key >> 16) & 0x7FFF).to(gl.int32)
+        lane = (offsets // 8) % 64
+        bucket = gl.minimum(gl.maximum(hi - BASE, lane), 1984 + lane)
+        bucket += (key >> 31).to(gl.int32) * 2048
+        shared_histogram.atomic_scatter_add(
+            ones, bucket * 2 + (lane % 2), axis=0, mask=valid
+        )
+    copies = shared_histogram.load(tile_layout).reshape([4096, 2])
+    shared_histogram.slice(0, 4096).store(
+        gl.convert_layout(gl.sum(copies, axis=1), _vector_layout(gl.num_warps(), 4))
+    )
+    selected, below, count = _select_shared_digit(shared_histogram, K, 4096)
+    interior = (selected % 2048 >= 64) & (selected % 2048 < 1984)
+    fits = interior & (count <= K)
+    if fits:
+        prefix = ((selected % 2048 + BASE) | ((selected // 2048) << 15)).to(gl.uint32)
+        # First half of LDS holds guaranteed winners. The second holds the
+        # threshold bin. Keep each score and its original column together.
+        for tile in range(0, candidate_len, BLOCK):
+            offsets = tile + gl.arange(0, BLOCK, layout=tile_layout)
+            valid = offsets < candidate_len
+            values = _load_candidate_vectors(candidate_logits, offsets, vector_end)
+            high = _fp32_to_topk_key(values) >> 16
+            keep = valid & (high <= prefix)
+            half = (high == prefix).to(gl.int32)
+            place = counters.atomic_scatter_add(ones, half, axis=0, mask=keep)
+            bits = values.to(gl.uint32, bitcast=True)
+            pairs = (bits.to(gl.uint64) << 32) | offsets.to(gl.uint64)
+            packed.atomic_scatter_xchg(pairs, half * K + place, axis=0, mask=keep)
+
+        pairs = packed.slice(K, K).load(layout)
+        keys = _fp32_to_topk_key(
+            (pairs >> 32).to(gl.uint32).to(gl.float32, bitcast=True)
+        )
+        indices = gl.arange(0, K, layout=layout)
+        valid = indices < count
+        # Finish the exact FP32 cutoff, eight bits per wave-local selection.
+        need = K - below
+        threshold = prefix
+        vote = gl.full([K], 1, gl.int32, layout=layout)
+        for shift in gl.static_range(8, -1, -8):
+            shared_histogram.slice(0, 256).store(
+                gl.zeros([256], gl.int32, layout=layout)
+            )
+            digit = ((keys >> shift) & 255).to(gl.int32)
+            match = valid
+            if shift == 0:
+                match = valid & ((keys >> 8) == threshold)
+            shared_histogram.atomic_scatter_add(vote, digit, axis=0, mask=match)
+            winner, lower, _ = _select_bins_in_wave(
+                _load_wave_bins(shared_histogram.slice(0, 256), 4), need
+            )
+            threshold = (threshold << 8) | winner.to(gl.uint32)
+            need -= lower
+
+        # Finish the first half with all other winners and exactly the
+        # remaining quota of ties. Arrival order is unspecified for this op.
+        counters.store(gl.zeros([2], gl.int32, layout=layout))
+        better = valid & (keys < threshold)
+        tie = valid & (keys == threshold)
+        place = counters.atomic_scatter_add(
+            vote, tie.to(gl.int32), axis=0, mask=better | tie
+        )
+        dest = gl.where(better, below + place, K - need + place)
+        packed.atomic_scatter_xchg(
+            pairs, dest, axis=0, mask=better | (tie & (place < need))
+        )
+
+        winners = packed.slice(0, K).load(layout)
+        offsets = winners.to(gl.int32)
+        score = (winners >> 32).to(gl.uint32).to(gl.float32, bitcast=True)
+        page = gl.load(pages + row.to(gl.int64) * page_stride + offsets // PAGE)
+        valid = score > -float("inf")
+        _write_candidates(
+            row_out,
+            row,
+            scores,
+            score_stride,
+            indices,
+            gl.where(valid, page * PAGE + offsets % PAGE, -1),
+            gl.where(valid, score, -float("inf")),
+        )
+    return fits
+
+
+def _oneblock_topk_launch_metadata(grid, kernel, args):
+    # Row lengths and whether a row needs the full radix passes are on
+    # device. Report the capacity explicitly, not as bytes transferred.
+    return {
+        "name": (
+            f"{kernel.name} [rows={grid[0]}, capacity={args['logits'].shape[1]}, "
+            f"topk={args['topk']}, candidate_page={args['CANDIDATE_PAGE']}]"
+        )
+    }
+
+
 # Prefill slices the row metadata at any row; see _dsa_persistent_radix_topk_kernel.
 @gluon.jit(
+    launch_metadata=_oneblock_topk_launch_metadata,
     do_not_specialize=(
         "block_table",
         "row_starts",
@@ -3886,6 +4085,8 @@ def _emit_compact_final_topk(
         "lens_out",
         "logits_stride",
         "block_table_cols",
+        "candidate_page_stride",
+        "candidate_score_stride",
     ),
 )
 def _dsa_oneblock_manual_radix_topk_kernel(
@@ -3915,7 +4116,21 @@ def _dsa_oneblock_manual_radix_topk_kernel(
     ALIGNED_ROWS: gl.constexpr,
     HIST_COPIES: gl.constexpr = 1,
     TIE_CAP: gl.constexpr = 0,
+    # With CANDIDATE_PAGE, ``out`` ends as the selected columns' logical
+    # positions through ``candidate_pages`` and ``candidate_scores`` holds
+    # their scores, or out interleaves both when candidate_scores
+    # is None (see _write_candidates).
+    candidate_pages=None,
+    candidate_scores=None,
+    candidate_page_stride=0,
+    candidate_score_stride=0,
+    CANDIDATE_PAGE: gl.constexpr = 0,
 ):
+    gl.static_assert(
+        CANDIDATE_PAGE == 0
+        or not (IS_DECODE or EMIT_POSITIONS or FLASHINFER_TIES or TIE_CAP > 0),
+        "candidates map the logical columns of a row-bounded selection",
+    )
     gl.static_assert(
         HIST_COPIES == 1 or not USE_COMPACT_FINAL,
         "the compact final pass keeps a single histogram copy",
@@ -3925,6 +4140,8 @@ def _dsa_oneblock_manual_radix_topk_kernel(
         "the compact final pass resolves its own threshold bucket",
     )
     row = gl.program_id(0)
+    # In int64: rows times the output stride can pass 2**31.
+    row_out = out + row.to(gl.int64) * out_stride
     value_layout: gl.constexpr = _vector_layout(
         gl.num_warps(),
         LOAD_ELEMS,
@@ -4052,9 +4269,22 @@ def _dsa_oneblock_manual_radix_topk_kernel(
         else:
             indices = logical_offsets
         gl.store(
-            out + row * out_stride + output_offsets,
+            row_out + output_offsets,
             gl.where(valid, indices, -1),
         )
+        if CANDIDATE_PAGE > 0:
+            _emit_oneblock_candidates(
+                row_out,
+                row,
+                candidate_logits,
+                candidate_pages,
+                candidate_scores,
+                candidate_page_stride,
+                candidate_score_stride,
+                output_layout,
+                topk,
+                CANDIDATE_PAGE,
+            )
         return
 
     shared_histogram.store(slot_zeros)
@@ -4065,6 +4295,28 @@ def _dsa_oneblock_manual_radix_topk_kernel(
         vector_end = gl.cdiv(candidate_len, 4) * 4
     else:
         vector_end = (candidate_len // 4) * 4
+    if CANDIDATE_PAGE > 0 and topk == 2048:
+        gl.static_assert(MAX_BUCKETS == 4096 and HIST_COPIES == 2)
+        # Only round up the live length for aligned, whole-vector rows.
+        # logits_stride is the contiguous row width here, even for one row.
+        if (logits_stride % 4 == 0) & ((logits.to(gl.uint64) & 15) == 0):
+            if _try_compact_candidates(
+                logits + gl.multiple_of(row_offset, 4),
+                candidate_len,
+                gl.cdiv(candidate_len, 4) * 4,
+                shared_histogram,
+                shared_output_counters,
+                row_out,
+                row,
+                candidate_pages,
+                candidate_scores,
+                candidate_page_stride,
+                candidate_score_stride,
+                CANDIDATE_PAGE,
+            ):
+                return
+            shared_histogram.store(slot_zeros)
+
     prefix = gl.full([], 0, gl.uint32)
     remaining = gl.full([], topk, gl.int32)
     if USE_COMPACT_FINAL:
@@ -4102,9 +4354,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         shared_output_counters,
                         shared_compact_keys,
                         shared_compact_offsets,
-                        out,
-                        row,
-                        out_stride,
+                        row_out,
                         compact_final_layout,
                         COMPACT_FINAL_BLOCK_N,
                         radix_bits,
@@ -4122,9 +4372,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         shared_output_counters,
                         shared_compact_keys,
                         shared_compact_offsets,
-                        out,
-                        row,
-                        out_stride,
+                        row_out,
                         compact_final_layout,
                         COMPACT_FINAL_BLOCK_N,
                         radix_bits,
@@ -4298,9 +4546,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                             shared_output_counters,
                             shared_tie_keys,
                             shared_tie_offsets,
-                            out,
-                            row,
-                            out_stride,
+                            row_out,
                             value_layout,
                             BLOCK_N,
                             shift,
@@ -4317,9 +4563,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                             shared_output_counters,
                             shared_tie_keys,
                             shared_tie_offsets,
-                            out,
-                            row,
-                            out_stride,
+                            row_out,
                             value_layout,
                             BLOCK_N,
                             shift,
@@ -4331,9 +4575,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         tie_count,
                         count_greater,
                         remaining,
-                        out,
-                        row,
-                        out_stride,
+                        row_out,
                         TIE_CAP,
                         FLASHINFER_TIES,
                     )
@@ -4341,7 +4583,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         # Other threads wrote `out`; the compiler orders only LDS hazards.
                         gl.barrier()
                         logical_offsets = gl.load(
-                            out + row * out_stride + output_offsets,
+                            row_out + output_offsets,
                         ).to(gl.int32)
                         block_idx = logical_offsets // page_size
                         block_offset = logical_offsets - block_idx * page_size
@@ -4351,7 +4593,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                             other=0,
                         ).to(gl.int32)
                         gl.store(
-                            out + row * out_stride + output_offsets,
+                            row_out + output_offsets,
                             page * page_size + block_offset,
                         )
                     return
@@ -4369,9 +4611,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         count_greater,
                         remaining,
                         shared_output_counters,
-                        out,
-                        row,
-                        out_stride,
+                        row_out,
                         value_layout,
                         BLOCK_N,
                         shift,
@@ -4388,9 +4628,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         count_greater,
                         remaining,
                         shared_output_counters,
-                        out,
-                        row,
-                        out_stride,
+                        row_out,
                         value_layout,
                         BLOCK_N,
                         shift,
@@ -4402,7 +4640,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                     # compiler only orders shared-memory hazards.
                     gl.barrier()
                     logical_offsets = gl.load(
-                        out + row * out_stride + output_offsets,
+                        row_out + output_offsets,
                     ).to(gl.int32)
                     block_idx = logical_offsets // page_size
                     block_offset = logical_offsets - block_idx * page_size
@@ -4412,8 +4650,21 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         other=0,
                     ).to(gl.int32)
                     gl.store(
-                        out + row * out_stride + output_offsets,
+                        row_out + output_offsets,
                         page * page_size + block_offset,
+                    )
+                if CANDIDATE_PAGE > 0:
+                    _emit_oneblock_candidates(
+                        row_out,
+                        row,
+                        candidate_logits,
+                        candidate_pages,
+                        candidate_scores,
+                        candidate_page_stride,
+                        candidate_score_stride,
+                        output_layout,
+                        topk,
+                        CANDIDATE_PAGE,
                     )
                 return
         if USE_COMPACT_FINAL and pass_index == 1:
@@ -4436,9 +4687,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                 count_greater,
                 tie_places,
                 shared_output_counters,
-                out,
-                row,
-                out_stride,
+                row_out,
                 topk,
                 output_layout,
             )
@@ -4450,8 +4699,21 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                         prefix,
                         count_greater,
                         remaining,
-                        out + row * out_stride,
+                        row_out,
                     )
+            if CANDIDATE_PAGE > 0:
+                _emit_oneblock_candidates(
+                    row_out,
+                    row,
+                    candidate_logits,
+                    candidate_pages,
+                    candidate_scores,
+                    candidate_page_stride,
+                    candidate_score_stride,
+                    output_layout,
+                    topk,
+                    CANDIDATE_PAGE,
+                )
             return
 
     full_end = candidate_len & -BLOCK_N
@@ -4466,9 +4728,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             count_greater,
             tie_places,
             shared_output_counters,
-            out,
-            row,
-            out_stride,
+            row_out,
             value_layout,
             BLOCK_N,
             0,
@@ -4485,9 +4745,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             count_greater,
             tie_places,
             shared_output_counters,
-            out,
-            row,
-            out_stride,
+            row_out,
             value_layout,
             BLOCK_N,
             0,
@@ -4499,7 +4757,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
         # orders shared-memory hazards.
         gl.barrier()
         logical_offsets = gl.load(
-            out + row * out_stride + output_offsets,
+            row_out + output_offsets,
         ).to(gl.int32)
         block_idx = logical_offsets // page_size
         block_offset = logical_offsets - block_idx * page_size
@@ -4509,7 +4767,7 @@ def _dsa_oneblock_manual_radix_topk_kernel(
             other=0,
         ).to(gl.int32)
         gl.store(
-            out + row * out_stride + output_offsets,
+            row_out + output_offsets,
             page * page_size + block_offset,
         )
     if FLASHINFER_TIES:
@@ -4520,8 +4778,21 @@ def _dsa_oneblock_manual_radix_topk_kernel(
                 prefix,
                 count_greater,
                 remaining,
-                out + row * out_stride,
+                row_out,
             )
+    if CANDIDATE_PAGE > 0:
+        _emit_oneblock_candidates(
+            row_out,
+            row,
+            candidate_logits,
+            candidate_pages,
+            candidate_scores,
+            candidate_page_stride,
+            candidate_score_stride,
+            output_layout,
+            topk,
+            CANDIDATE_PAGE,
+        )
 
 
 @gluon.jit
@@ -4738,6 +5009,8 @@ def _dsa_sampled_topk_kernel(
     list_offsets = gl.allocate_shared_memory(gl.int32, [CAP], list_shared_layout)
 
     row = gl.program_id(0)
+    # In int64: rows times the output stride can pass 2**31.
+    row_out = out + row.to(gl.int64) * out_stride
     candidate_start = gl.load(row_starts + row).to(gl.int32)
     candidate_end = gl.load(row_ends + row).to(gl.int32)
     candidate_len = gl.maximum(candidate_end - candidate_start, 0)
@@ -4748,7 +5021,7 @@ def _dsa_sampled_topk_kernel(
     output_offsets = gl.arange(0, topk, layout=output_layout)
     if candidate_len <= topk:
         gl.store(
-            out + row * out_stride + output_offsets,
+            row_out + output_offsets,
             gl.where(
                 output_offsets < candidate_len, candidate_start + output_offsets, -1
             ),
@@ -4862,9 +5135,9 @@ def _dsa_sampled_topk_kernel(
         ranks = gl.cumsum(flags, axis=0) - flags
         equal_rank = ranks >> 16
         selected = candidate_start + list_offsets.load(list_layout)
-        gl.store(out + row * out_stride + (ranks & 0xFFFF), selected, mask=greater)
+        gl.store(row_out + (ranks & 0xFFFF), selected, mask=greater)
         gl.store(
-            out + row * out_stride + (topk - remaining) + equal_rank,
+            row_out + (topk - remaining) + equal_rank,
             selected,
             mask=equal & (equal_rank < remaining),
         )
@@ -4876,7 +5149,7 @@ def _dsa_sampled_topk_kernel(
                     prefix,
                     topk - remaining,
                     remaining,
-                    out + row * out_stride,
+                    row_out,
                 )
         return
 
@@ -4939,9 +5212,7 @@ def _dsa_sampled_topk_kernel(
             topk - remaining,
             tie_places,
             counters,
-            out,
-            row,
-            out_stride,
+            row_out,
             value_layout,
             BLOCK_N,
             0,
@@ -4958,9 +5229,7 @@ def _dsa_sampled_topk_kernel(
             topk - remaining,
             tie_places,
             counters,
-            out,
-            row,
-            out_stride,
+            row_out,
             value_layout,
             BLOCK_N,
             0,
@@ -4974,7 +5243,7 @@ def _dsa_sampled_topk_kernel(
                 prefix,
                 topk - remaining,
                 remaining,
-                out + row * out_stride,
+                row_out,
             )
 
 
@@ -5608,7 +5877,12 @@ def _dsa_oneblock_topk_indices(
     lens_out: torch.Tensor,
     compile_only: bool,
     waves_per_eu: int | None = None,
+    candidates: tuple[torch.Tensor, torch.Tensor | None, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``candidates``, ``(pages, scores_out, page_size)``, turns ``out``
+    into the selected columns' logical positions through each row's compact
+    ``pages`` and writes their scores into ``scores_out`` in the same launch.
+    With ``scores_out=None``, ``out`` holds interleaved positions and scores."""
     device_index = logits.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -5643,7 +5917,10 @@ def _dsa_oneblock_topk_indices(
         row_ends,
         out,
         lens_out,
-        logits.stride(0),
+        # Candidate logits are contiguous. For a single row PyTorch
+        # allows a stride beyond storage, so use the actual row width
+        # when deciding whether a rounded vector load is safe.
+        logits.shape[1] if candidates is not None else logits.stride(0),
         out.stride(0),
         block_table_cols,
         page_size=int(page_size),
@@ -5664,10 +5941,24 @@ def _dsa_oneblock_topk_indices(
         HIST_COPIES=(
             _ONEBLOCK_DECODE_HIST_COPIES
             if is_decode and not plan.use_compact_final
-            else 1
+            else (2 if candidates is not None and topk == 2048 else 1)
         ),
         TIE_CAP=(
             _ONEBLOCK_DECODE_TIE_CAP if is_decode and not plan.use_compact_final else 0
+        ),
+        **(
+            {}
+            if candidates is None
+            else {
+                "candidate_pages": candidates[0],
+                "candidate_scores": candidates[1],
+                "candidate_page_stride": candidates[0].stride(0),
+                "candidate_score_stride": (
+                    0 if candidates[1] is None else candidates[1].stride(0)
+                ),
+                "CANDIDATE_PAGE": candidates[2],
+                **extern_compile_options(),
+            }
         ),
         num_warps=16,
         waves_per_eu=waves_per_eu,
@@ -6278,6 +6569,106 @@ def gluon_dsa_row_bounded_logical_topk_gfx950(
     return out, lens_out
 
 
+def row_bounded_candidates_supported(logits: torch.Tensor, topk: int) -> bool:
+    """Whether :func:`gluon_dsa_row_bounded_candidates_gfx950` serves
+    ``logits``' rows: wider than ``topk``, which the one-workgroup radix
+    selection needs. Host values only."""
+    return logits.shape[1] > int(topk)
+
+
+def gluon_dsa_row_bounded_candidates_gfx950(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    pages: torch.Tensor,
+    *,
+    page_size: int,
+    topk: int,
+    scores_out: torch.Tensor | None,
+    warm_variants: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`gluon_dsa_row_bounded_logical_topk_gfx950` over rows from
+    column 0, then its selection as ``gather_index_candidates`` returns it,
+    in one launch.
+
+    Args:
+        logits: FP32 ``[rows, cols]`` scores, each row's first ``row_ends``
+            columns live, ``cols`` wider than ``topk``
+            (:func:`row_bounded_candidates_supported`).
+        row_ends: int32 ``[rows]`` live columns of each row.
+        pages: int32 ``[rows, page_cols]`` logical page of each row's
+            ``page_size`` columns, rows contiguous.
+        page_size: Columns of a page.
+        topk: Candidates a row selects.
+        scores_out: FP32 ``[rows, topk]`` (unit inner stride) that receives
+            the selected scores, or None for packed position/score records.
+        warm_variants: Also compile, without launching, the variant another
+            row count picks.
+
+    Returns:
+        int32 ``[rows, topk]`` logical positions (``page * page_size +``
+        the column within its page; ``-1`` empty or where the score is not
+        above ``-inf``) and FP32 scores (``-inf`` there). Without ``scores_out``
+        both are views into interleaved records. The order within
+        a row, and the choice among scores that tie at the cutoff, can differ
+        from launch to launch.
+    """
+    topk = int(topk)
+    if not row_bounded_candidates_supported(logits, topk):
+        raise ValueError(
+            f"row-bounded candidates need rows wider than {topk}, got "
+            f"{logits.shape[1]}"
+        )
+    out, lens_out = _check_logical_topk_args(
+        logits,
+        row_ends,
+        row_ends,
+        topk=topk,
+        out=None,
+        lens_out=None,
+        pack_records=scores_out is None,
+    )
+    rows = logits.shape[0]
+    if pages.dtype != torch.int32 or pages.shape[0] != rows or pages.stride(1) != 1:
+        raise ValueError("candidate pages need int32 [rows, pages], rows contiguous")
+    if scores_out is not None and (
+        scores_out.dtype != torch.float32
+        or scores_out.shape != (rows, topk)
+        or scores_out.stride(1) != 1
+    ):
+        raise ValueError(f"candidate scores need FP32 [{rows}, {topk}] rows")
+    result = (
+        (out[..., 0], out[..., 1].view(torch.float32))
+        if scores_out is None
+        else (out, scores_out)
+    )
+    if rows == 0:
+        return result
+    select = partial(
+        _dsa_oneblock_topk_indices,
+        logits,
+        # No block table outside decode; any int32 pointer stands in.
+        row_ends,
+        None,
+        row_ends,
+        block_table_cols=0,
+        page_size=1,
+        topk=topk,
+        q_len_per_req=1,
+        is_decode=False,
+        emit_positions=False,
+        flashinfer_ties=False,
+        plan=_ROW_BOUNDED_ONEBLOCK_PLAN,
+        out=out,
+        lens_out=lens_out,
+        candidates=(pages, scores_out, int(page_size)),
+    )
+    if warm_variants:
+        for waves_per_eu in (0, _ONEBLOCK_SHARED_CU_WAVES_PER_EU):
+            select(compile_only=True, waves_per_eu=waves_per_eu)
+    select(compile_only=False)
+    return result
+
+
 def _check_logical_topk_args(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
@@ -6286,6 +6677,7 @@ def _check_logical_topk_args(
     topk: int,
     out: torch.Tensor | None,
     lens_out: torch.Tensor | None,
+    pack_records: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _check_topk_contract(topk)
     if logits.dim() != 2:
@@ -6310,7 +6702,7 @@ def _check_logical_topk_args(
         if not bounds.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
 
-    expected_out_shape = (rows, topk)
+    expected_out_shape = (rows, topk, 2) if pack_records else (rows, topk)
     if out is None:
         out = torch.empty(expected_out_shape, dtype=torch.int32, device=logits.device)
     else:

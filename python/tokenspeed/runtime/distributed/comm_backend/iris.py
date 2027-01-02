@@ -50,9 +50,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.communication.iris import IrisAllReduce
 
 _DEFAULT_PRODUCER_DIRECT_MAX_BYTES = 1024 * 1024
-# Fewer decode rows keep the gathered owned top-k: the gather-merge's
-# whole-row round, which skewed rows take, costs more than it saves there.
-_TOPK_MERGE_MIN_ROWS = 48
 
 
 class IrisBackend(CommBackend):
@@ -167,11 +164,7 @@ class IrisBackend(CommBackend):
         self, rows: int, topk: int, group: Group, rider_bytes: int
     ) -> bool:
         state = self._topk_merges.get(group)
-        return (
-            state is not None
-            and rows >= _TOPK_MERGE_MIN_ROWS
-            and state.serves(rows, topk, rider_bytes)
-        )
+        return state is not None and state.serves(rows, topk, rider_bytes)
 
     def gather_owned_topk(
         self,
@@ -321,6 +314,15 @@ class IrisBackend(CommBackend):
             )
             self.install_word_max(group, state)
         return state.max_rows >= max_rows
+
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        state = self._word_maxes.get(group)
+        if state is None or not state.can_argmax(logits):
+            return None
+        out = torch.empty(logits.shape[0], dtype=torch.int64, device=logits.device)
+        return state.argmax(logits, vocab_offset, out)
 
     def prepare_broadcast(self, group: Group, cap_bytes: int) -> bool:
         """Prepare ``group``'s rank-zero broadcast of int32 words, unless one is

@@ -862,7 +862,15 @@ class DeviceHandle:
                 done.op_id = fence
                 self._state_commits.push(committed, done)
         if pages:
-            executor.zero_cache_pages(pages)
+            # On the default stream only if this plan's copies, stores, loads
+            # or landing fences are there too; else on the forward's stream.
+            on_default = copies or cache_ops or remote_prefill is not None
+            executor.zero_cache_pages(
+                pages,
+                stream=(
+                    executor.default_stream if on_default else executor.execution_stream
+                ),
+            )
         if l2 is not None:
             if cache_ops:
                 # A load's or restore's destination may be a block that a
@@ -1549,7 +1557,7 @@ class DeviceHandle:
                     placement = runner.expert_placement
                     if enabled:
                         placement.reset_load()
-                    placement.load_rows.recording_enabled.fill_(enabled)
+                    placement.load_rows.set_recording_enabled(enabled)
 
     def apply_expert_placement(
         self,
@@ -1561,12 +1569,10 @@ class DeviceHandle:
     ) -> None:
         """Move one chunk of layers' expert weights and switch their routing tables.
 
-        Runs inside the execution stream: the P2P over the EP group and the
-        slot copies land behind the in-flight forward, each layer's tables
-        switch right after its slots, and the next forward is enqueued after
-        the whole chunk. The stream is synchronized at the
-        end -- a deliberate, low-rate host wait like ``update_weights`` -- so a
-        P2P failure surfaces in this call rather than in a later forward.
+        The execution stream orders EP transfers and slot copies after the
+        in-flight forward. Each layer's tables switch right after its slots.
+        The next forward is enqueued after the whole chunk. Synchronizing the
+        stream at the end surfaces transfer failures in this call.
 
         Args:
             layer_ids: The chunk's layers.
@@ -1889,7 +1895,7 @@ def start_expert_load_window(executor: ModelExecutor) -> None:
         for placement in placements:
             placement.reset_load()
             if placement.load_rows.recording_enabled is not None:
-                placement.load_rows.recording_enabled.fill_(True)
+                placement.load_rows.set_recording_enabled(True)
 
 
 def arm_data_plane_sync_debug(device: str) -> None:
@@ -2373,6 +2379,7 @@ def build_device_side(
         gather_group_value_weight,
         partials_merge_shape,
         prepare_decode_exchange,
+        prepare_decode_multicast,
         reserve_decode_exchange,
         streams_group_value_projection,
         takes_group_value_weight,
@@ -2542,6 +2549,7 @@ def build_device_side(
                     default=0,
                 ),
             )
+            prepare_decode_multicast(kvp_group, dsa_attentions)
             streams = streams_group_value_projection(kvp_group)
             for attention, weight in value_attentions:
                 attention.group_value_streams = streams
@@ -2666,6 +2674,7 @@ def build_device_side(
     def build_components(
         *,
         graph_reserve_bytes: int,
+        prefill_graphs: bool,
         probe_batch_rows: int | None,
         profiled_cache_bytes: int | None,
         reuse_target_backend: AttentionBackend | None,
@@ -2682,6 +2691,7 @@ def build_device_side(
             decode_input_tokens=decode_input_tokens,
             overlap_schedule_depth=overlap_schedule_depth,
             graph_reserve_bytes=graph_reserve_bytes,
+            prefill_graphs=prefill_graphs,
             post_profile_bytes=post_profile_bytes,
             probe_batch_rows=probe_batch_rows,
             profiled_cache_bytes=profiled_cache_bytes,
@@ -2702,6 +2712,7 @@ def build_device_side(
     narrowing = narrowing_prefill_model(target.model)
     attention = build_components(
         graph_reserve_bytes=0,
+        prefill_graphs=False,
         probe_batch_rows=(
             probe_arena_floor(
                 server_args,

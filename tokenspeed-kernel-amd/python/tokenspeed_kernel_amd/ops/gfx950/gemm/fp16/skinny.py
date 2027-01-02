@@ -470,6 +470,23 @@ _SKINNY_CONFIGS: dict[tuple[int, int], _SkinnyConfig] = {
     (1024, 8192): _SkinnyConfig(split_k=16, num_xcds=8, first_m=33, last_m=160),
 }
 
+# Shapes measured only with a consumer that sums the partials in its own
+# launch. Kept apart so that gemm.mm does not take these shapes: other models
+# project the same shape there.
+_SKINNY_PARTS_CONFIGS: dict[tuple[int, int], _SkinnyConfig] = {
+    # A 4096-wide latent projected to a quarter of an 8192-wide hidden state
+    # (Muse TP4 post-expert column shard): 256 programs per row tile
+    # (32 N-tiles x 8 K-splits). ``last_m`` is also the last row count of the
+    # fused TP4 MLP boundary: each smaller count that was timed there gained
+    # over projecting the replicated weight, and 160 rows lost.
+    (2048, 4096): _SkinnyConfig(split_k=8, num_xcds=8, first_m=33, last_m=152),
+}
+
+
+def _config(N: int, K: int) -> _SkinnyConfig:
+    config = _SKINNY_CONFIGS.get((N, K))
+    return _SKINNY_PARTS_CONFIGS[(N, K)] if config is None else config
+
 
 def supports_gluon_mm_a16w16_skinny_gfx950(M: int, N: int, K: int) -> bool:
     """Whether the skinny GEMM has a measured config for this problem.
@@ -499,10 +516,26 @@ def supports_gluon_mm_a16w16_skinny_weight_gfx950(N: int, K: int) -> bool:
     return (N, K) in _SKINNY_CONFIGS
 
 
+def supports_gluon_mm_a16w16_skinny_parts_gfx950(M: int, N: int, K: int) -> bool:
+    """Whether the split-K partials have a measured config for this problem.
+
+    Args:
+        M: Activation rows.
+        N: Weight rows (output columns).
+        K: Inner dimension.
+
+    Returns:
+        True when ``launch_gluon_mm_a16w16_skinny_parts_gfx950`` takes ``M``
+        rows of an ``[N, K]`` weight.
+    """
+    config = _SKINNY_PARTS_CONFIGS.get((N, K))
+    return config is not None and config.first_m <= M <= config.last_m
+
+
 # The launch and the ahead-of-time compile take their options from the same
 # three helpers, so they name the same binaries.
 def _main_options(N: int, K: int, row_tile: int) -> dict[str, int]:
-    config = _SKINNY_CONFIGS[(N, K)]
+    config = _config(N, K)
     return dict(
         BLOCK_M=row_tile,
         BLOCK_N=SKINNY_BLOCK_N,
@@ -528,7 +561,7 @@ def _partials(device: torch.device, N: int, K: int) -> torch.Tensor:
     return _get_partial_scratch(
         device,
         N // SKINNY_BLOCK_N,
-        _SKINNY_CONFIGS[(N, K)].split_k,
+        _config(N, K).split_k,
         SKINNY_BLOCK_N,
         SKINNY_PARTIAL_M,
     )
@@ -594,6 +627,95 @@ def compile_gluon_mm_a16w16_skinny_gfx950(B: torch.Tensor) -> None:
     )
 
 
+def _check_inputs(A: torch.Tensor, B: torch.Tensor) -> tuple[int, int, int]:
+    """Raise unless ``A`` and ``B`` are skinny GEMM operands; return ``(M, N, K)``."""
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
+        raise ValueError(
+            f"skinny GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
+        )
+    M, K = A.shape
+    N = B.shape[0]
+    if A.dtype != torch.bfloat16 or B.dtype != torch.bfloat16:
+        raise TypeError(f"skinny GEMM expects BF16 inputs, got {A.dtype=} {B.dtype=}")
+    if not A.is_cuda or B.device != A.device:
+        raise ValueError(
+            f"skinny GEMM expects inputs on one GPU, got {A.device} {B.device}"
+        )
+    if M > SKINNY_MAX_M:
+        raise ValueError(f"skinny GEMM takes at most {SKINNY_MAX_M} rows, got M={M}")
+    if not A.is_contiguous() or not B.is_contiguous():
+        raise ValueError("skinny GEMM expects contiguous inputs")
+    return M, N, K
+
+
+def _launch_partials(
+    A: torch.Tensor, B: torch.Tensor, M: int, N: int, K: int
+) -> torch.Tensor:
+    """Stream the weight once per row tile; return the split-K partials."""
+    split_k = _config(N, K).split_k
+    partials = _partials(A.device, N, K)
+    _check_aligned(activation=A, weight=B, scratch=partials)
+    row_tile = next(
+        (tile for tile in SKINNY_ROW_TILES if M <= tile), SKINNY_ROW_TILES[-1]
+    )
+    row_tiles = -(-M // row_tile)
+    gluon_mm_a16w16_skinny_gfx950[(row_tiles * (N // SKINNY_BLOCK_N) * split_k,)](
+        A, B, partials, M, N, K, **_main_options(N, K, row_tile)
+    )
+    return partials
+
+
+def compile_gluon_mm_a16w16_skinny_parts_gfx950(B: torch.Tensor) -> None:
+    """Compile, without launching, every binary the partials launch may use.
+
+    Args:
+        B: Contiguous ``[N, K]`` BF16 weight on a GPU, of a shape that
+            ``launch_gluon_mm_a16w16_skinny_parts_gfx950`` takes.
+    """
+    N, K = B.shape
+    rows = _SKINNY_PARTS_CONFIGS[(N, K)].first_m
+    A = torch.empty((rows, K), dtype=B.dtype, device=B.device)
+    for row_tile in SKINNY_ROW_TILES:
+        compile_ahead(
+            gluon_mm_a16w16_skinny_gfx950,
+            A,
+            B,
+            _partials(B.device, N, K),
+            rows,
+            N,
+            K,
+            **_main_options(N, K, row_tile),
+        )
+
+
+def launch_gluon_mm_a16w16_skinny_parts_gfx950(
+    A: torch.Tensor,
+    B: torch.Tensor,
+) -> tuple[torch.Tensor, int]:
+    """Compute the split-K partial sums of ``A @ B.T`` and leave them unsummed.
+
+    For a consumer that sums them in its own launch. The partials live in a
+    scratch buffer that the next skinny GEMM of the same shape overwrites.
+
+    Args:
+        A: Contiguous ``[M, K]`` BF16 activation at a 16-byte aligned address.
+        B: Contiguous ``[N, K]`` BF16 weight on ``A``'s device, 16-byte
+            aligned; ``(M, N, K)`` must pass
+            ``supports_gluon_mm_a16w16_skinny_parts_gfx950``.
+
+    Returns:
+        ``(partials, split_k)``: the ``[split_k, SKINNY_PARTIAL_M, N]`` FP32
+        partials, of which rows past ``M`` are not written. The product is
+        their sum in split order, rounded once to BF16.
+    """
+    M, N, K = _check_inputs(A, B)
+    if not supports_gluon_mm_a16w16_skinny_parts_gfx950(M, N, K):
+        raise ValueError(f"skinny partials have no config for M={M}, N={N}, K={K}")
+    split_k = _config(N, K).split_k
+    partials = _launch_partials(A, B, M, N, K)
+    return partials.view(split_k, SKINNY_PARTIAL_M, N), split_k
+
+
 def launch_gluon_mm_a16w16_skinny_gfx950(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -617,24 +739,9 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
     Returns:
         ``[M, N]`` BF16 product.
     """
-    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
-        raise ValueError(
-            f"skinny GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
-        )
-    M, K = A.shape
-    N = B.shape[0]
-    if A.dtype != torch.bfloat16 or B.dtype != torch.bfloat16:
-        raise TypeError(f"skinny GEMM expects BF16 inputs, got {A.dtype=} {B.dtype=}")
-    if not A.is_cuda or B.device != A.device:
-        raise ValueError(
-            f"skinny GEMM expects inputs on one GPU, got {A.device} {B.device}"
-        )
+    M, N, K = _check_inputs(A, B)
     if not supports_gluon_mm_a16w16_skinny_gfx950(M, N, K):
         raise ValueError(f"skinny GEMM has no config for M={M}, N={N}, K={K}")
-    if M > SKINNY_MAX_M:
-        raise ValueError(f"skinny GEMM takes at most {SKINNY_MAX_M} rows, got M={M}")
-    if not A.is_contiguous() or not B.is_contiguous():
-        raise ValueError("skinny GEMM expects contiguous inputs")
     if out is None:
         out = torch.empty((M, N), dtype=A.dtype, device=A.device)
     elif (
@@ -647,18 +754,9 @@ def launch_gluon_mm_a16w16_skinny_gfx950(
             f"skinny GEMM out must be a contiguous [{M}, {N}] BF16 tensor on "
             f"{A.device}"
         )
-    num_tiles = N // SKINNY_BLOCK_N
-    split_k = _SKINNY_CONFIGS[(N, K)].split_k
-    partials = _partials(A.device, N, K)
-    _check_aligned(activation=A, weight=B, output=out, scratch=partials)
-    row_tile = next(
-        (tile for tile in SKINNY_ROW_TILES if M <= tile), SKINNY_ROW_TILES[-1]
-    )
-    row_tiles = -(-M // row_tile)
-    gluon_mm_a16w16_skinny_gfx950[(row_tiles * num_tiles * split_k,)](
-        A, B, partials, M, N, K, **_main_options(N, K, row_tile)
-    )
-    gluon_mm_a16w16_skinny_reduce_gfx950[(-(-M // SKINNY_REDUCE_M) * num_tiles,)](
-        partials, out, M, N, **_reduce_options(N, K)
-    )
+    _check_aligned(output=out)
+    partials = _launch_partials(A, B, M, N, K)
+    gluon_mm_a16w16_skinny_reduce_gfx950[
+        (-(-M // SKINNY_REDUCE_M) * (N // SKINNY_BLOCK_N),)
+    ](partials, out, M, N, **_reduce_options(N, K))
     return out

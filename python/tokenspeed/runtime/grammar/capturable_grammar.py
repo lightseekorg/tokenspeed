@@ -361,6 +361,8 @@ class EagerGrammarBuffers:
 
         with torch.device(device):
             self.bitmask = torch.full((max_bs * n, width), -1, dtype=torch.int32)
+        # Leading rows of ``bitmask`` that may still hold a grammar's mask.
+        self._masked_rows = 0
 
         # The fill writes this; the forward copies it to ``bitmask``.
         self.host_bitmask = torch.full(
@@ -405,6 +407,13 @@ class EagerGrammarBuffers:
         )
         rows = len(grammars) * n if has_candidates else len(grammars)
         self.bitmask[:rows].copy_(self.host_bitmask[:rows], non_blocking=True)
+        self._masked_rows = max(self._masked_rows, rows)
+
+    def clear(self) -> None:
+        """Allow every token again in the rows earlier grammar batches masked."""
+        if self._masked_rows > 0:
+            self.bitmask[: self._masked_rows].fill_(-1)
+            self._masked_rows = 0
 
 
 def bind_grammar_mask_buf(
@@ -502,8 +511,7 @@ def setup_grammar_step(
         return None
     # The captured graph reads this memory whether or not it was filled:
     # clear what a grammar batch left.
-    rows = bs * eager_buffers.max_tokens_per_req if is_spec_decode else bs
-    eager_buffers.bitmask[:rows].fill_(-1)
+    eager_buffers.clear()
     return None
 
 

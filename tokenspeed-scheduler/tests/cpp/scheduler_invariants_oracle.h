@@ -299,6 +299,10 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
 
     detail::CheckCheckpointTreeDistances(coordinator, violations);
 
+    if (!scheduler.StoragePending() && CacheCoordinatorTestAccess::HasRecoveryMetadataHolds(coordinator)) {
+        violations.push_back("recovery metadata holds remain after storage drained");
+    }
+
     if (scheduler.ActiveLcmBlocks() + scheduler.EmptyLcmBlocks() > scheduler.TotalLcmBlocks()) {
         violations.push_back("active and empty parents exceed the Device pool");
     }

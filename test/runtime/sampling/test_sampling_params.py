@@ -69,6 +69,12 @@ def test_temperature_rejects_negative():
         params.verify(vocab_size=32)
 
 
+@pytest.mark.parametrize("temperature", [float("nan"), float("inf"), -float("inf")])
+def test_temperature_rejects_nonfinite(temperature):
+    with pytest.raises(ValueError, match="temperature must be finite"):
+        SamplingParams(temperature=temperature).verify(vocab_size=32)
+
+
 def test_temperature_zero_collapses_to_greedy():
     # Greedy pins the seed and forces top_k=1.
     params = SamplingParams(temperature=0.0, top_k=40, seed=7)
