@@ -1,0 +1,62 @@
+api_version: ci.tokenspeed.io/v1
+name: eval-deepseek-v4.1-flash-dspark-gsm8k-gb200-slurm
+type: eval
+workflow_stage: model-test
+triggers:
+  - manual
+# The model modules this task serves; pull requests changing only other models skip it.
+model_sources:
+  - python/tokenspeed/runtime/models/deepseek_v41.py
+  - python/tokenspeed/runtime/models/deepseek_v41_engram.py
+  - python/tokenspeed/runtime/models/deepseek_v41_moe.py
+  - python/tokenspeed/runtime/models/deepseek_v41_vision.py
+runner:
+  labels:
+    - slurm-gb200-4gpu
+env:
+  CI: "true"
+install:
+  - bash test/ci_system/install_deps.sh
+server:
+  command: >-
+    ts serve
+    --model deepseek-ai/DeepSeek-V4.1-Flash-1214
+    --speculative-algorithm DSPARK
+    --tensor-parallel-size 4
+    --enable-expert-parallel
+    --moe-backend mega_moe
+    --dtype bfloat16
+    --max-model-len 1048576
+    --max-total-tokens 1048576
+    --max-num-seqs 32
+    --chunked-prefill-size 8192
+    --disable-kvstore
+    --trust-remote-code
+    --max-cudagraph-capture-size 32
+    --host 127.0.0.1
+    --port 8000
+  ready:
+    url: http://127.0.0.1:8000/readiness
+    timeout: 1800
+    interval: 10
+eval:
+  install:
+    - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]==1.11.1'
+  # The model card's sampling. A greedy reasoning answer can keep second-guessing
+  # itself until the cap.
+  command: >-
+    HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
+    /tmp/evalscope-perf/bin/evalscope eval
+    --model deepseek-ai/DeepSeek-V4.1-Flash-1214
+    --api-url http://127.0.0.1:8000/v1
+    --api-key EMPTY_TOKEN
+    --datasets gsm8k
+    --dataset-hub huggingface
+    --dataset-args '{"gsm8k":{"dataset_id":"openai/gsm8k"}}'
+    --eval-batch-size 32
+    --generation-config '{"do_sample":true,"temperature":1.0,"top_p":0.95,"seed":42,"max_tokens":8192}'
+report:
+  github_step_summary: true
+score_threshold: 0.95
+# A draft that loads wrong keeps the score but loses its acceptance.
+accept_rate_threshold: 0.3

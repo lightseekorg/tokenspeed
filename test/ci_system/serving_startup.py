@@ -333,7 +333,7 @@ def summarize_startup_phases(
     return summary
 
 
-def _referenced_artifact_logs(
+def referenced_artifact_logs(
     text: str, artifacts_dir: Path, seen_files: set[Path]
 ) -> List[Path]:
     """Return existing ``.log`` files under ``artifacts_dir`` named in ``text``."""
@@ -383,7 +383,7 @@ def collect_startup_spans(
 
     def _collect_text(text: str, source: str) -> None:
         if artifacts_dir is not None and artifacts_root is not None:
-            for role_log in _referenced_artifact_logs(text, artifacts_dir, seen_files):
+            for role_log in referenced_artifact_logs(text, artifacts_dir, seen_files):
                 role_source = role_log.relative_to(artifacts_root).as_posix()
                 _extend_unique(
                     parse_startup_spans(

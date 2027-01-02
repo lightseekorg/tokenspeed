@@ -30,6 +30,8 @@ server:
 eval:
   install:
     - python3 -m uv venv --seed --clear /tmp/evalscope-perf && python3 -m uv pip install --python /tmp/evalscope-perf/bin/python 'evalscope[perf]'
+  # About 3% of answers keep deliberating until the cap, and a long cap lets them
+  # dominate the run time. The other answers average about 350 tokens.
   command: >-
     HF_HOME=${RUNNER_TEMP:-/tmp}/hf-eval-cache
     /tmp/evalscope-perf/bin/evalscope eval
@@ -40,7 +42,7 @@ eval:
     --dataset-hub huggingface
     --dataset-args '{"ocr_bench":{"dataset_id":"echo840/OCRBench"}}'
     --eval-batch-size 16
-    --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":65536}'
+    --generation-config '{"do_sample":false,"temperature":0.0,"max_tokens":4096}'
 report:
   github_step_summary: true
 score_threshold: 0.90

@@ -580,9 +580,9 @@ settings are specific to Ascend 950:
 
 ## Validation
 
-The CI jobs serve the earlier `deepseek-ai/DeepSeek-V4.1-Flash-1017`
-checkpoint: the B200 and AMD GSM8K jobs, the GB300 Slurm 1P1D GSM8K job, and
-the manual 1P1D smoke test. The nightly and manual AIME26 jobs on B200 and
+The CI jobs serve the `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint: the
+B200 and AMD GSM8K jobs, and the manual GB200 Slurm GSM8K, GB300 Slurm 1P1D
+GSM8K, and 1P1D smoke jobs. The nightly and manual AIME26 jobs on B200 and
 AMD also use this checkpoint. They exercise sampled DSpark with DeepInfer
 at temperature 1.0 and top-p 0.95 and require a score of at least 0.80.
 
@@ -592,6 +592,6 @@ runs one TP4 prefill engine and one TP4 decode engine on two four-GPU nodes,
 with same-checkpoint DSpark, `mega_moe` with expert parallelism,
 host-resident Engram tables, and Mooncake transfer after the completed
 prompt. It requires a GSM8K accuracy of at least 0.90 on 100 samples with
-greedy decoding and runs in the GB300 Slurm per-commit workflow. To run only
-this case, select its YAML in **Slurm Dispatch**, choose cluster `gb300`, and
-optionally provide a pull request number.
+greedy decoding. It runs only on request: select its YAML in **Slurm
+Dispatch**, choose cluster `gb300`, and optionally provide a pull request
+number.
