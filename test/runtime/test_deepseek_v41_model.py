@@ -9040,6 +9040,7 @@ def test_v41_megamhc_elided_y_bf16_staged_prefill_ignores_nan_pending_x(monkeypa
             aux_stream=None,
             hc_stream=None,
             engram_storage=None,
+            eplb_load_stream=None,
         )
         _initialize(layer)
     for module in layer.modules():
