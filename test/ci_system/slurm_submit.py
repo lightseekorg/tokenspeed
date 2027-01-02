@@ -518,26 +518,33 @@ def _streams_equal(first, second) -> bool:
             return True
 
 
+def _git_failure_detail(action: str, result: subprocess.CompletedProcess[str]) -> str:
+    detail = (result.stderr or result.stdout or "").strip()
+    if detail:
+        return f"git {action} failed: {detail}"
+    return f"git {action} exited with {result.returncode}"
+
+
 def _verify_comparison_snapshot(
     target: Path,
     expected_tree: Path,
     commit: str,
     base_revision: str,
     base_ref: str,
-) -> bool:
+) -> str | None:
     try:
         if not stat.S_ISREG(target.lstat().st_mode):
-            return False
+            return "not a regular file"
         with (
             tarfile.open(target) as actual,
             tarfile.open(expected_tree) as expected,
         ):
             if actual.pax_headers.get("comment") != commit:
-                return False
+                return "archive commit header mismatch"
             expected_members = expected.getmembers()
             actual_members = actual.getmembers()
             if len(actual_members) != len(expected_members) + 2:
-                return False
+                return "archive member count mismatch"
             bundle_member, revision_member = actual_members[-2], actual_members[-1]
             if (
                 bundle_member.name != ".slurm/repository.bundle"
@@ -545,7 +552,7 @@ def _verify_comparison_snapshot(
                 or revision_member.name != ".slurm/base-revision"
                 or not revision_member.isreg()
             ):
-                return False
+                return "missing repository metadata members"
             for expected_member, actual_member in zip(
                 expected_members, actual_members[:-2]
             ):
@@ -562,7 +569,7 @@ def _verify_comparison_snapshot(
                     expected_member.mode,
                     expected_member.linkname,
                 ):
-                    return False
+                    return f"archive member mismatch: {expected_member.name}"
                 if expected_member.isreg():
                     expected_stream = expected.extractfile(expected_member)
                     actual_stream = actual.extractfile(actual_member)
@@ -571,51 +578,77 @@ def _verify_comparison_snapshot(
                         or actual_stream is None
                         or not _streams_equal(expected_stream, actual_stream)
                     ):
-                        return False
+                        return f"archive content mismatch: {expected_member.name}"
             revision_stream = actual.extractfile(revision_member)
             if (
                 revision_stream is None
                 or revision_stream.read() != f"{base_revision}\n".encode()
             ):
-                return False
+                return "base revision metadata mismatch"
             bundle_stream = actual.extractfile(bundle_member)
             if bundle_stream is None:
-                return False
+                return "missing repository bundle stream"
             with tempfile.TemporaryDirectory() as directory:
                 bundle_path = Path(directory) / "repository.bundle"
                 with bundle_path.open("wb") as output:
                     shutil.copyfileobj(bundle_stream, output)
                 listed = subprocess.run(
                     ["git", "bundle", "list-heads", str(bundle_path)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                ).stdout.splitlines()
-                heads = {}
-                for line in listed:
-                    sha, _, ref = line.partition(" ")
-                    if ref:
-                        heads[ref] = sha
-                if heads.get("HEAD") != commit or heads.get(base_ref) != base_revision:
-                    return False
-                bare = Path(directory) / "bare"
-                subprocess.run(
-                    ["git", "init", "-q", "--bare", str(bare)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                verify = subprocess.run(
-                    ["git", "-C", str(bare), "bundle", "verify", str(bundle_path)],
                     check=False,
                     capture_output=True,
                     text=True,
                 )
-                if verify.returncode != 0:
-                    return False
-    except (OSError, tarfile.TarError, subprocess.CalledProcessError):
-        return False
-    return True
+                if listed.returncode != 0:
+                    return _git_failure_detail("bundle list-heads", listed)
+                heads = {}
+                for line in listed.stdout.splitlines():
+                    sha, _, ref = line.partition(" ")
+                    if ref:
+                        heads[ref] = sha
+                if heads.get("HEAD") != commit or heads.get(base_ref) != base_revision:
+                    return "bundle heads mismatch"
+                bare = Path(directory) / "bare"
+                init = subprocess.run(
+                    ["git", "init", "-q", "--bare", str(bare)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if init.returncode != 0:
+                    return _git_failure_detail("init --bare", init)
+                unbundle = subprocess.run(
+                    [
+                        "git",
+                        f"--git-dir={bare}",
+                        "bundle",
+                        "unbundle",
+                        str(bundle_path),
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if unbundle.returncode != 0:
+                    return _git_failure_detail("bundle unbundle", unbundle)
+                rev_list = subprocess.run(
+                    [
+                        "git",
+                        f"--git-dir={bare}",
+                        "rev-list",
+                        "--objects",
+                        commit,
+                        base_revision,
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if rev_list.returncode != 0:
+                    return _git_failure_detail("rev-list --objects", rev_list)
+    except (OSError, tarfile.TarError) as exc:
+        return str(exc)
+    return None
 
 
 def comparison_snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
@@ -640,10 +673,13 @@ def comparison_snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
             check=True,
         )
         if target.exists() or target.is_symlink():
-            if not _verify_comparison_snapshot(
+            mismatch = _verify_comparison_snapshot(
                 target, temporary, commit, base_revision, base_ref
-            ):
-                raise ValueError(f"Existing snapshot does not match {commit}: {target}")
+            )
+            if mismatch is not None:
+                raise ValueError(
+                    f"Existing snapshot does not match {commit}: {target} ({mismatch})"
+                )
             return target
         with tempfile.TemporaryDirectory(dir=target.parent) as directory:
             bundle = Path(directory) / "repository.bundle"
@@ -700,11 +736,13 @@ def comparison_snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
                     ],
                     check=True,
                 )
-                if not _verify_comparison_snapshot(
+                mismatch = _verify_comparison_snapshot(
                     target, expected_tree, commit, base_revision, base_ref
-                ):
+                )
+                if mismatch is not None:
                     raise ValueError(
-                        f"Existing snapshot does not match {commit}: {target}"
+                        f"Existing snapshot does not match {commit}: {target} "
+                        f"({mismatch})"
                     ) from error
     finally:
         temporary.unlink(missing_ok=True)
@@ -1620,6 +1658,73 @@ def detail_block(artifact_id: str, task_name: str, detail: str) -> list[str]:
     ]
 
 
+def _copy_published_fd(dir_fd: int, dest_dir: Path) -> None:
+    subdirs: list[str] = []
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            try:
+                entry_stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(entry_stat.st_mode):
+                subdirs.append(entry.name)
+            elif stat.S_ISREG(entry_stat.st_mode):
+                try:
+                    file_fd = os.open(
+                        entry.name,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=dir_fd,
+                    )
+                except OSError:
+                    continue
+                try:
+                    if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                        continue
+                    with (
+                        os.fdopen(file_fd, "rb", closefd=False) as src,
+                        (dest_dir / entry.name).open("wb") as dst,
+                    ):
+                        shutil.copyfileobj(src, dst)
+                finally:
+                    os.close(file_fd)
+    for name in subdirs:
+        try:
+            child_fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dir_fd,
+            )
+        except OSError:
+            continue
+        try:
+            child_dest = dest_dir / name
+            child_dest.mkdir(exist_ok=True)
+            _copy_published_fd(child_fd, child_dest)
+        finally:
+            os.close(child_fd)
+
+
+def _copy_published_dir(source_dir: Path, target_dir: Path) -> bool:
+    """Copy regular files and real subdirectories without following symlinks."""
+    try:
+        source_fd = os.open(
+            source_dir,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+    except OSError:
+        return False
+    try:
+        if target_dir.is_symlink() or target_dir.is_file():
+            target_dir.unlink()
+        elif target_dir.exists():
+            shutil.rmtree(target_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _copy_published_fd(source_fd, target_dir)
+    finally:
+        os.close(source_fd)
+    return True
+
+
 def write_report(
     submissions: list[Submission],
     states: dict[str, dict[str, str]],
@@ -1724,13 +1829,10 @@ def write_report(
         if result_path.exists():
             shutil.copy2(result_path, report_dir / f"{artifact_id}-result.json")
         published_dir = result_dir / "published"
-        if published_dir.is_dir():
-            published_target = report_dir / f"{artifact_id}-published"
-            if published_target.exists():
-                shutil.rmtree(published_target)
-            shutil.copytree(published_dir, published_target)
-            published_summary = published_dir / "summary.md"
-            if published_summary.is_file():
+        published_target = report_dir / f"{artifact_id}-published"
+        if _copy_published_dir(published_dir, published_target):
+            published_summary = published_target / "summary.md"
+            if not published_summary.is_symlink() and published_summary.is_file():
                 body = clean_report_text(
                     published_summary.read_text(encoding="utf-8", errors="replace")
                 ).strip()

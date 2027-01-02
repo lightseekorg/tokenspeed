@@ -784,6 +784,102 @@ def test_snapshot_repository_supports_offline_comparison_worktrees(tmp_path):
     assert not list(archive_path.parent.glob("*.tmp"))
 
 
+def test_comparison_snapshot_verifies_bundle_contents_and_explicit_bare_config(
+    monkeypatch, tmp_path
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (repo / "README.md").write_text("base\n")
+    subprocess.run(["git", "-C", repo, "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "base"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+    )
+    (repo / "README.md").write_text("candidate\n")
+    subprocess.run(["git", "-C", repo, "commit", "-qam", "candidate"], check=True)
+    commit = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("[safe]\n\tbareRepository = explicit\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+
+    artifacts = tmp_path / "artifacts"
+    archive_path = comparison_snapshot(repo, artifacts, commit)
+    # Reuse must succeed even when safe.bareRepository=explicit is set.
+    assert comparison_snapshot(repo, artifacts, commit) == archive_path
+
+    def rewrite_bundle(mutated_bundle: bytes) -> None:
+        rebuilt = tmp_path / "rebuilt.tar"
+        subprocess.run(
+            ["git", "-C", str(repo), "archive", f"--output={rebuilt}", commit],
+            check=True,
+        )
+        bundle_file = tmp_path / "mutated.bundle"
+        bundle_file.write_bytes(mutated_bundle)
+        revision_file = tmp_path / "base-revision"
+        revision_file.write_text(f"{base}\n")
+        with tarfile.open(rebuilt, "a") as archive:
+            archive.add(bundle_file, arcname=".slurm/repository.bundle")
+            archive.add(revision_file, arcname=".slurm/base-revision")
+        os.replace(rebuilt, archive_path)
+
+    with tarfile.open(archive_path) as archive:
+        bundle_stream = archive.extractfile(".slurm/repository.bundle")
+        assert bundle_stream is not None
+        original_bundle = bundle_stream.read()
+
+    # Truncated packfile after a valid bundle header must be rejected with git stderr.
+    header_end = original_bundle.index(b"\n\n") + 2
+    rewrite_bundle(original_bundle[: header_end + 10])
+    with pytest.raises(
+        ValueError,
+        match=r"Existing snapshot does not match.*git bundle unbundle failed:",
+    ):
+        comparison_snapshot(repo, artifacts, commit)
+
+    # Valid packfile that omits the advertised candidate commit must be rejected.
+    base_only_bundle = tmp_path / "base-only.bundle"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "bundle",
+            "create",
+            "-q",
+            str(base_only_bundle),
+            "origin/main",
+        ],
+        check=True,
+    )
+    base_only_raw = base_only_bundle.read_bytes()
+    base_pack = base_only_raw[base_only_raw.index(b"\n\n") + 2 :]
+    rewrite_bundle(original_bundle[:header_end] + base_pack)
+    with pytest.raises(
+        ValueError,
+        match=r"Existing snapshot does not match.*git rev-list --objects failed:.*bad object",
+    ):
+        comparison_snapshot(repo, artifacts, commit)
+
+
 def test_run_isolates_comparison_and_standard_snapshots_in_mixed_selection(
     monkeypatch, tmp_path
 ):
@@ -1294,6 +1390,67 @@ def test_write_report_copies_published_artifacts_and_summary(tmp_path):
     assert "### kernel-benchmark-nvidia-sm100 (123-published)" in summary_text
     assert "# NVIDIA kernel benchmark comparison" in summary_text
     assert "**Passed:** all cases passed." in summary_text
+
+
+def test_write_report_skips_published_symlinks(tmp_path):
+    secret_file = tmp_path / "host-secret.txt"
+    secret_file.write_text("TOP_SECRET_FILE\n")
+    secret_dir = tmp_path / "host-secret-dir"
+    secret_dir.mkdir()
+    (secret_dir / "nested.txt").write_text("TOP_SECRET_DIR\n")
+    (secret_dir / "summary.md").write_text("TOP_SECRET_SUMMARY\n")
+
+    run_root = tmp_path / "runs"
+    log_a = tmp_path / "job-a.log"
+    log_a.write_text("ok\n")
+    published_a = run_root / "123" / "published"
+    (published_a / "logs").mkdir(parents=True)
+    (published_a / "comparison.json").write_text('{"suite_id": "sm100"}\n')
+    (published_a / "escape.txt").symlink_to(secret_file)
+    (published_a / "escape-dir").symlink_to(secret_dir)
+    (published_a / "logs" / "dangling.log").symlink_to("/nonexistent/container/path")
+    (published_a / "summary.md").symlink_to(secret_file)
+    (run_root / "123" / "result.json").write_text('{"ok": true}')
+
+    log_b = tmp_path / "job-b.log"
+    log_b.write_text("ok\n")
+    (run_root / "124").mkdir(parents=True)
+    (run_root / "124" / "published").symlink_to(secret_dir)
+    (run_root / "124" / "result.json").write_text('{"ok": true}')
+
+    task = Task(
+        "test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        "kernel-benchmark-nvidia-sm100",
+        "perf",
+        "gb200-1gpu",
+        1,
+    )
+    report = tmp_path / "report"
+    assert write_report(
+        [Submission(task, "123", log_a), Submission(task, "124", log_b)],
+        {
+            "123": {"state": "COMPLETED", "elapsed": "00:01:00", "exit_code": "0:0"},
+            "124": {"state": "COMPLETED", "elapsed": "00:01:00", "exit_code": "0:0"},
+        },
+        run_root,
+        report,
+    )
+
+    copied_a = report / "123-published"
+    assert json.loads((copied_a / "comparison.json").read_text()) == {
+        "suite_id": "sm100"
+    }
+    assert not (copied_a / "escape.txt").exists()
+    assert not (copied_a / "escape-dir").exists()
+    assert not (copied_a / "logs" / "dangling.log").exists()
+    assert not (copied_a / "summary.md").exists()
+    assert not (report / "124-published").exists()
+
+    summary_text = (report / "summary.md").read_text()
+    assert "TOP_SECRET_FILE" not in summary_text
+    assert "TOP_SECRET_DIR" not in summary_text
+    assert "TOP_SECRET_SUMMARY" not in summary_text
+    assert len(json.loads((report / "manifest.json").read_text())) == 2
 
 
 def test_report_surfaces_eval_threshold_failure(monkeypatch, tmp_path, capsys):
