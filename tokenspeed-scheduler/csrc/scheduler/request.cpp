@@ -75,6 +75,14 @@ std::span<const std::string> Request::PromptPrefixHashes(std::int32_t num_pages)
     return std::span<const std::string>(hashes).first(num_pages);
 }
 
+std::span<const std::string> Request::CachedPromptPrefixHashes(std::int32_t num_pages) const {
+    _assert(prompt_prefix_hashes_.has_value(), "prompt prefix hashes must be populated before read-only lookup");
+    const auto& hashes = *prompt_prefix_hashes_;
+    _assert(num_pages >= 0 && static_cast<std::size_t>(num_pages) <= hashes.size(),
+            "cached prompt prefix hash lookup stays within populated pages");
+    return std::span<const std::string>(hashes).first(static_cast<std::size_t>(num_pages));
+}
+
 void Request::AppendPrefixHashes(std::vector<std::string>& hashes, std::int32_t num_pages) const {
     _assert(num_pages >= static_cast<std::int32_t>(hashes.size()) && num_pages <= TokenSize() / prefix_granularity_,
             "completed hashes append only full token pages");

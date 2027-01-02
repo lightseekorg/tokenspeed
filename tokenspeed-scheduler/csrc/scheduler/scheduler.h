@@ -153,6 +153,11 @@ public:
         bool apply_prefill_watermark;
     };
     ExecutionPlan NextExecutionPlan(PlanOptions options);
+    // Plan an early prefill window for a single waiting prompt on an idle fused
+    // replica. Admits only when a sole Submitted request exists, its actual
+    // uncached suffix fits in `max_early_tokens`, and the first forward
+    // finishes the prompt; otherwise plans decode-only.
+    ExecutionPlan NextEarlyPrefillPlan(std::int32_t max_early_tokens);
     // Take the writes that can run immediately after feedback. The next
     // plan includes any early writes the runtime has not taken.
     std::vector<SharedL2WriteOperation> TakeEarlySharedL2Writes();
@@ -175,6 +180,12 @@ public:
         bool has_decode_work;
     };
     PrefillGateProbe ProbePrefillGate() const;
+    // The first vote uses the last prefix estimate. Recheck residency just
+    // before using the vote, while planning still owns the scheduler lock.
+    std::uint64_t SoleLocalPrefill(std::int32_t max_early_tokens, bool recheck) const;
+    // Nonzero local lease identity only while the sole request has a usable
+    // Host landing. Its expected suffix bounds who may request an early window.
+    std::uint64_t SolePeerPrefill(std::int32_t max_early_tokens) const;
 
     // Above this pressure hold new prompts back when delay is enabled.
     // Resident chunks must be able to consume their own reservations.
@@ -519,8 +530,12 @@ private:
         // (NextExecutionPlan).
         bool emit_held_write_backs{false};
     };
+    ExecutionPlan nextExecutionPlan(PlanOptions options, std::int32_t max_early_tokens);
+    std::int32_t probeCachedPrefixTokens(const Request& request, const fsm::AdmissionResources& admission,
+                                         std::int32_t limit) const;
     BuiltOperations buildForwardOperations(ExecutionPlan& plan, std::vector<Request*> candidates,
-                                           std::vector<WriteBackOperation>& write_back_operations, PlanOptions options);
+                                           std::vector<WriteBackOperation>& write_back_operations, PlanOptions options,
+                                           std::int32_t max_early_tokens);
     // What considering a Submitted request for admission produced: the
     // first-chunk event (admitted), or no event (feedback distinguishes
     // capacity failure from waiting for a request slot).
@@ -555,7 +570,7 @@ private:
     FirstChunkOutcome schedulePrefillFirstChunk(ExecutionPlan& plan, AdmissionFeedback& feedback, Request* request,
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
-                                                bool must_complete);
+                                                bool must_complete, std::int32_t max_early_tokens);
     FirstChunkOutcome finalizeFirstChunkAdmission(ExecutionPlan& plan, Request& request, fsm::PrefillSource source,
                                                   std::int32_t decode_input_tokens,
                                                   std::span<const std::string> candidate_prefix_hashes,
@@ -623,6 +638,8 @@ private:
         std::int32_t headroom;
         std::int32_t state_checkpoint;
         std::span<const std::string> candidate_prefix_hashes;
+        // Early-window suffix limit for a cold fallback; 0 selects ordinary admission.
+        std::int32_t max_early_tokens;
         // Reported via feedback if the cold chunk aligns to zero tokens.
         AdmissionShortfall prior_shortfall;
     };
@@ -818,10 +835,13 @@ private:
     // sees this struct -- it receives build.plan and an AdmissionFeedback --
     // so batch and budget accounting stay behind pushOperation.
     struct PlanBuild {
-        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options) : plan{output_plan}, options{plan_options} {}
+        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options, std::int32_t early_token_limit)
+            : plan{output_plan}, options{plan_options}, max_early_tokens{early_token_limit} {}
 
         ExecutionPlan& plan;
         PlanOptions options;
+        // Positive only during NextEarlyPrefillPlan; 0 selects ordinary admission.
+        std::int32_t max_early_tokens;
         std::vector<ForwardOperation> operations;
         std::vector<ForwardOperation> remote_decode;
         std::vector<ForwardOperation> remote_prefill;
@@ -890,11 +910,9 @@ private:
     // returns nullopt without reporting a capacity failure. `yield_tokens`
     // and `must_complete` as for schedulePrefillFirstChunk (the yield applies
     // to a resumed chunk too).
-    std::optional<PrefillOperation> schedulePrefillCandidate(ExecutionPlan& plan, AdmissionFeedback& feedback,
+    std::optional<PrefillOperation> schedulePrefillCandidate(PlanBuild& build, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t token_budget,
-                                                             std::int32_t decode_reserve,
-                                                             std::vector<LoadBackOperation>& load_backs,
-                                                             std::int32_t kv_page_budget, std::int32_t yield_tokens,
+                                                             std::int32_t decode_reserve, std::int32_t yield_tokens,
                                                              bool must_complete);
 
     std::optional<std::int32_t> wholePromptTokens(Request& request, Request* resident_holder, bool has_state_group);

@@ -428,14 +428,7 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
                         std::max((request->PrefillSize() - 1) / config_.prefix_granularity, 0);
                     admission->prefix_keys =
                         coordinator_.Prober().PreparePrefixKeys(request->PromptPrefixHashes(candidate_prefix_pages));
-                    const PromptPrefix prompt{
-                        .prefix_hashes = request->PromptPrefixHashes(max_tokens / config_.prefix_granularity),
-                        .tokens = request->TokenSlice(0, max_tokens),
-                        .max_tokens = max_tokens,
-                        .prepared_keys = admission->prefix_keys};
-                    const auto probe = coordinator_.Prober().ProbePromptPrefix(prompt);
-                    admission->cached_prefix_tokens =
-                        std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+                    admission->cached_prefix_tokens = probeCachedPrefixTokens(*request, *admission, max_tokens);
                 }
             }
         }
@@ -720,6 +713,59 @@ std::vector<std::int64_t> Scheduler::AdmissionCapacityCurve(std::int32_t token_s
     return curve;
 }
 
+std::int32_t Scheduler::probeCachedPrefixTokens(const Request& request, const fsm::AdmissionResources& admission,
+                                                std::int32_t limit) const {
+    const PromptPrefix prompt{
+        .prefix_hashes = request.CachedPromptPrefixHashes(limit / config_.prefix_granularity),
+        .tokens = request.TokenSlice(0, limit),
+        .max_tokens = limit,
+        .prepared_keys = admission.prefix_keys,
+    };
+    const auto hit = coordinator_.Prober().ProbePromptPrefix(prompt);
+    return std::max(hit.device.num_common_tokens, hit.host.num_common_tokens);
+}
+
+std::uint64_t Scheduler::SoleLocalPrefill(std::int32_t max_early_tokens, bool recheck) const {
+    if (max_early_tokens <= 0 || config_.role != Role::kFused || requests_.size() != 1) return 0;
+    const auto& request = *requests_.front();
+    const auto* submitted = request.GetIf<fsm::Submitted>();
+    if (!submitted || request.AdmissionId() == 0 || request.AwaitsBootstrap() || !belowPrefillWatermark()) return 0;
+    const auto& admission = submitted->admission;
+    // A peer landing must prove its own live lease, even for a short prompt.
+    // A resolved hint (self, local sufficiency or a miss) is a local request.
+    if (admission.peer.Landing() || admission.peer.HasHit() ||
+        (!request.PeerHolder().empty() && !admission.peer.Prepared())) {
+        return 0;
+    }
+    const auto required = request.PrefillSize() - max_early_tokens;
+    if (required <= 0) return request.AdmissionId();
+    if (config_.disable_prefix_cache || admission.cached_prefix_tokens < required) return 0;
+    if (!recheck) return request.AdmissionId();
+
+    // A cached prompt may have lost pages since submission. Reuse prepared
+    // keys and the same replay and prompt-logprob bounds as first admission.
+    const auto limit = cacheablePrefixTokens(request);
+    if (limit < required) return 0;
+    return probeCachedPrefixTokens(request, admission, limit) >= required ? request.AdmissionId() : 0;
+}
+
+std::uint64_t Scheduler::SolePeerPrefill(std::int32_t max_early_tokens) const {
+    if (max_early_tokens <= 0 || config_.role != Role::kFused || !peer_host_landings_ || requests_.size() != 1) {
+        return 0;
+    }
+    const auto& request = *requests_.front();
+    const auto* submitted = request.GetIf<fsm::Submitted>();
+    if (!submitted) return 0;
+    const auto* ready = submitted->admission.peer.Ready();
+    if (!ready || !ready->hold.lease.IssuedBy(*peer_host_landings_) || peer_now_us_ >= ready->hold.deadline_us) {
+        return 0;
+    }
+    const std::int64_t suffix =
+        static_cast<std::int64_t>(request.PrefillSize()) - submitted->admission.peer.Landing()->end_tokens;
+    if (suffix <= 0 || suffix > max_early_tokens || !belowPrefillWatermark()) return 0;
+    return ready->hold.lease.OperationId();
+}
+
 Scheduler::PrefillGateProbe Scheduler::ProbePrefillGate() const {
     PrefillGateProbe probe{.wants_prefill = false, .has_decode_work = false};
     if (config_.role != Role::kFused) {
@@ -777,6 +823,15 @@ bool Scheduler::belowPrefillWatermark() const {
 }
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
+    return nextExecutionPlan(options, /*max_early_tokens=*/0);
+}
+
+ExecutionPlan Scheduler::NextEarlyPrefillPlan(std::int32_t max_early_tokens) {
+    _assert(max_early_tokens > 0, "early prefill plan requires a positive token limit");
+    return nextExecutionPlan(PlanOptions{.allow_prefill = true, .apply_prefill_watermark = true}, max_early_tokens);
+}
+
+ExecutionPlan Scheduler::nextExecutionPlan(PlanOptions options, std::int32_t max_early_tokens) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
     const auto gds_round_guard = coordinator_.BeginPlanningRound(/*flush_on_end=*/true);
     // The stream-ordered stores this plan makes (retraction images, eviction
@@ -832,8 +887,16 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     bool has_forward = false;
     bool builds_work = false;
     bool builds_extends = false;
+    // An early prefill window may admit only a sole waiting Submitted prompt on
+    // an idle fused replica. If another request or resident chunk is present,
+    // fall back to decode-only instead of admitting extra work.
+    if (max_early_tokens > 0 && (config_.role != Role::kFused || requests_.size() != 1 ||
+                                 !requests_.front()->Is<fsm::Submitted>() || !local_candidates.empty())) {
+        options.allow_prefill = false;
+        max_early_tokens = 0;
+    }
     if (forward_allowed_) {
-        built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
+        built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options, max_early_tokens);
         has_forward = !built.forward.empty();
         builds_work = has_forward || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
         builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {

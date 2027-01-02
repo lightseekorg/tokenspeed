@@ -644,10 +644,8 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             // retracts.
             const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
             const bool first_admission = blocker->Is<fsm::Submitted>();
-            if (auto admitted =
-                    schedulePrefillCandidate(build.plan, feedback, blocker, budget, config_.decode_input_tokens,
-                                             build.load_backs, build.kv_page_budget, /*yield_tokens=*/0,
-                                             /*must_complete=*/false)) {
+            if (auto admitted = schedulePrefillCandidate(build, feedback, blocker, budget, config_.decode_input_tokens,
+                                                         /*yield_tokens=*/0, /*must_complete=*/false)) {
                 if (remote_grant) {
                     // The blocker is now RemotePrefilling: the peer's prefill
                     // is out against its pages (pdTransferInFlight).
