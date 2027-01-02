@@ -6185,7 +6185,7 @@ TEST_CASE("SlruHostCache.RepairScanTieOrderCursorMatchesBeforeOrderAcrossGroupsA
     // remaining suffix while visiting ONLY the remaining entries (never the prefix).
     for (std::size_t split = 0; split < reference.size(); ++split) {
         CacheEvictionCandidates resumed = CacheEvictionCandidates::ForRepairScan(coord.Store().Groups(), host);
-        resumed.SeekAfterCandidate(reference[split]);
+        resumed.SeekAfterCandidate(reference[split], /*index_order_start_group=*/std::nullopt);
         std::vector<CacheEvictionCandidates::Candidate> suffix;
         while (auto c = resumed.Next({}, empty, empty, [](CacheBlockLocation) { return false; })) {
             suffix.push_back(*c);

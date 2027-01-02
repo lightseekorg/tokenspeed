@@ -111,6 +111,7 @@ public:
     void SeekAfterRank(PrefixCacheIndex::EvictionRank rank) {
         _assert(!next_cached_ && aging_.tree == nullptr, "SeekAfterRank requires a fresh unaged traversal");
         resume_after_.reset();
+        index_order_split_.reset();
         for (std::size_t i = 0; i < cursors_.size(); ++i) {
             GroupCursor& group = cursors_[i];
             _assert(!group.started && group.snapshots.empty(), "SeekAfterRank precedes candidate selection");
@@ -124,18 +125,41 @@ public:
         }
     }
 
+    // For a non-SLRU repair scan, returns the lowest group id switched to
+    // `StreamMode::kIndexOrder` at `rank` (if any), so a resumed scan keeps
+    // those groups in index order even if the tick ended on a normally sorted
+    // candidate in a lower group or the oversized group shrunk below the cap.
+    std::optional<std::uint32_t> IndexOrderStartGroupForRank(PrefixCacheIndex::EvictionRank rank) const noexcept {
+        if (index_order_split_ && index_order_split_->first == rank) {
+            return index_order_split_->second;
+        }
+        return std::nullopt;
+    }
+
     // Start an unaged traversal strictly after `candidate` in `Before()` order,
     // resuming within `candidate.Rank()` so a single rank larger than a scan
     // budget is never skipped. Must be called on a fresh unaged traversal.
-    void SeekAfterCandidate(const Candidate& candidate) {
+    void SeekAfterCandidate(const Candidate& candidate, std::optional<std::uint32_t> index_order_start_group) {
         _assert(!next_cached_ && aging_.tree == nullptr, "SeekAfterCandidate requires a fresh unaged traversal");
         _assert(candidate.aged_distance == 0 && candidate.rank_epoch == candidate.last_access_epoch,
                 "SeekAfterCandidate requires an unaged candidate");
         resume_after_ = candidate;
         const PrefixCacheIndex::EvictionRank rank = candidate.Rank();
-        const bool index_order_resume = traversal_kind_ == TraversalKind::kRepairScan &&
-                                        candidate.boundary_tier == BoundaryTier::kSink &&
-                                        candidate.position_rank == std::numeric_limits<std::int64_t>::max();
+        const bool index_order_candidate = traversal_kind_ == TraversalKind::kRepairScan &&
+                                           candidate.boundary_tier == BoundaryTier::kSink &&
+                                           candidate.position_rank == std::numeric_limits<std::int64_t>::max();
+        std::optional<std::uint32_t> effective_index_order_start =
+            traversal_kind_ == TraversalKind::kRepairScan ? index_order_start_group : std::nullopt;
+        if (index_order_candidate) {
+            effective_index_order_start = effective_index_order_start
+                                              ? std::min(*effective_index_order_start, candidate.group_id)
+                                              : candidate.group_id;
+        }
+        if (effective_index_order_start) {
+            index_order_split_ = {rank, *effective_index_order_start};
+        } else {
+            index_order_split_.reset();
+        }
         for (std::size_t i = 0; i < cursors_.size(); ++i) {
             GroupCursor& group = cursors_[i];
             _assert(!group.started && group.snapshots.empty(), "SeekAfterCandidate precedes candidate selection");
@@ -178,17 +202,26 @@ public:
                         },
                         /*inclusive=*/true);
                 }
-            } else if (index_order_resume && !groups_[group.group_id].Index().SlruEnabled(pool_)) [[unlikely]] {
-                if (group.group_id < candidate.group_id) {
-                    groups_[group.group_id].Index().SeekAfterEvictionRank(pool_, group.index_cursor, rank);
-                } else if (group.group_id == candidate.group_id) {
+            } else if (effective_index_order_start && !groups_[group.group_id].Index().SlruEnabled(pool_))
+                [[unlikely]] {
+                if (index_order_candidate) {
+                    if (group.group_id < candidate.group_id) {
+                        groups_[group.group_id].Index().SeekAfterEvictionRank(pool_, group.index_cursor, rank);
+                    } else if (group.group_id == candidate.group_id) {
+                        group.stream_mode = StreamMode::kIndexOrder;
+                        group.index_order_rank = rank;
+                        groups_[group.group_id].Index().SeekToEvictionKey(pool_, group.index_cursor, rank.epoch,
+                                                                          candidate.location, /*inclusive=*/false);
+                    } else {
+                        group.stream_mode = StreamMode::kIndexOrder;
+                        group.index_order_rank = rank;
+                        groups_[group.group_id].Index().SeekToEvictionRank(pool_, group.index_cursor, rank);
+                    }
+                } else if (group.group_id >= *effective_index_order_start) {
                     group.stream_mode = StreamMode::kIndexOrder;
                     group.index_order_rank = rank;
-                    groups_[group.group_id].Index().SeekToEvictionKey(pool_, group.index_cursor, rank.epoch,
-                                                                      candidate.location, /*inclusive=*/false);
+                    groups_[group.group_id].Index().SeekToEvictionRank(pool_, group.index_cursor, rank);
                 } else {
-                    group.stream_mode = StreamMode::kIndexOrder;
-                    group.index_order_rank = rank;
                     groups_[group.group_id].Index().SeekToEvictionRank(pool_, group.index_cursor, rank);
                 }
             } else if (group.stream_mode == StreamMode::kHostLeaf) [[unlikely]] {
@@ -1081,10 +1114,17 @@ private:
                                          .slru_tier = 0, .epoch = epoch_scratch_.front().metadata.last_access_epoch};
         group.stream_mode = StreamMode::kIndexOrder;
         group.index_order_rank = actual_rank;
+        if (!index_order_split_ || index_order_split_->first != actual_rank) {
+            index_order_split_ = {actual_rank, group.group_id};
+        } else {
+            index_order_split_->second = std::min(index_order_split_->second, group.group_id);
+        }
         for (GroupCursor& other : cursors_) {
-            if (other.group_id > group.group_id && other.stream_mode == StreamMode::kDefault &&
-                !other.index_exhausted && other.next_candidate == other.candidates.size() &&
-                !groups_[other.group_id].Index().SlruEnabled(pool_)) {
+            if (other.group_id > group.group_id && !other.index_exhausted &&
+                other.next_candidate == other.candidates.size() &&
+                !groups_[other.group_id].Index().SlruEnabled(pool_) &&
+                (other.stream_mode == StreamMode::kDefault ||
+                 (other.stream_mode == StreamMode::kIndexOrder && other.index_order_rank != actual_rank))) {
                 other.stream_mode = StreamMode::kIndexOrder;
                 other.index_order_rank = actual_rank;
             }
@@ -1187,6 +1227,7 @@ private:
     CheckpointAging aging_;
     TraversalKind traversal_kind_{TraversalKind::kDefault};
     std::optional<Candidate> resume_after_;
+    std::optional<std::pair<PrefixCacheIndex::EvictionRank, std::uint32_t>> index_order_split_;
     std::optional<Candidate> next_cached_;
     std::size_t next_request_reclaim_{0};
     std::vector<GroupCursor> cursors_;

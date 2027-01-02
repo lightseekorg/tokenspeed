@@ -6837,11 +6837,12 @@ TEST_CASE("DiskTierTest.LruRepairResumeAcrossMultiGroupOversizedAndShrinkingEpoc
     bool shrunk_group1 = false;
     std::size_t tick = 0;
     std::optional<CacheEvictionCandidates::Candidate> resume_after;
+    std::optional<std::uint32_t> resume_index_order_start;
     while (true) {
         CacheEvictionCandidates candidates =
             CacheEvictionCandidates::ForRepairScan(cache.coordinator.Store().Groups(), cache.host);
         if (resume_after) {
-            candidates.SeekAfterCandidate(*resume_after);
+            candidates.SeekAfterCandidate(*resume_after, resume_index_order_start);
         }
         std::size_t yielded = 0;
         std::optional<CacheEvictionCandidates::Candidate> last;
@@ -6887,11 +6888,195 @@ TEST_CASE("DiskTierTest.LruRepairResumeAcrossMultiGroupOversizedAndShrinkingEpoc
             break;
         }
         resume_after = last;
+        resume_index_order_start = last ? candidates.IndexOrderStartGroupForRank(last->Rank()) : std::nullopt;
         REQUIRE(tick < 200u);
     }
     CHECK(shrunk_group1);
     CHECK(seen_shared == expected_shared);
     CHECK(seen_later == expected_later);
+
+    // Case 2 (stale kIndexOrder across consecutive oversized epochs):
+    // Group 0 has entries in oversized epoch E1 AND oversized epoch E2;
+    // Group 1 has NO entries in E1 and 32 entries in E2 (<= cap). Resuming at
+    // E1 sets Group 1 to kIndexOrder(E1). When Group 0 finishes E1 and hits
+    // oversized E2 in the same traversal, loadOversizedRepairRank must update
+    // Group 1's stale kIndexOrder(E1) to kIndexOrder(E2) so Group 1 does NOT
+    // reset to kDefault and jump ahead of Group 0 (which would cause duplicates
+    // on a subsequent resume).
+    {
+        constexpr std::size_t kE1Tail = 16500;
+        constexpr std::size_t kE2Group0 = 16500;
+        constexpr std::size_t kE2Group1 = 32;
+        constexpr std::uint64_t kE1 = 50;
+        constexpr std::uint64_t kE2 = 51;
+        const std::int32_t kParents2 = static_cast<std::int32_t>((kE1Tail + kE2Group0 + kE2Group1) / 4 + 64);
+        DiskTierCache cache2(specs, /*disk_parents=*/64, limits, kParents2);
+        auto& g0 = cache2.coordinator.GroupPrefixIndex(0);
+        auto& g1 = cache2.coordinator.GroupPrefixIndex(1);
+
+        std::unordered_set<EntryInfo, EntryInfoHash> expected_e1;
+        std::unordered_set<EntryInfo, EntryInfoHash> expected_e2;
+        const auto add_entries = [&](std::uint32_t gid, PrefixCacheIndex& idx, std::size_t count, std::uint64_t epoch,
+                                     std::uint64_t salt, std::unordered_set<EntryInfo, EntryInfoHash>& dst) {
+            for (std::size_t i = 0; i < count; ++i) {
+                CacheBlockRef blk = cache2.coordinator.Host().AcquireHostBlock(gid, 0);
+                REQUIRE(blk);
+                const CacheBlockLocation loc = blk->Location();
+                const std::array<std::int32_t, 4> toks{static_cast<std::int32_t>(salt + i),
+                                                       static_cast<std::int32_t>(gid + 10),
+                                                       static_cast<std::int32_t>(epoch), 11};
+                const CacheKey key{.group_id = gid, .content_hash = HashPrefixPage(toks, ContentHash{})};
+                idx.Register(cache2.host, blk, key, epoch, /*logical_block_index=*/static_cast<std::int32_t>(i % 16),
+                             CacheBoundaryKind::kEndpoint, /*newly_cached=*/nullptr, SessionCacheOwner{});
+                dst.insert(EntryInfo{.group_id = gid, .location = loc});
+            }
+        };
+        add_entries(0, g0, kE1Tail, kE1, 9400000, expected_e1);
+        add_entries(0, g0, kE2Group0, kE2, 9500000, expected_e2);
+        add_entries(1, g1, kE2Group1, kE2, 9600000, expected_e2);
+
+        std::unordered_set<EntryInfo, EntryInfoHash> seen_e1;
+        std::unordered_set<EntryInfo, EntryInfoHash> seen_e2;
+        std::optional<CacheEvictionCandidates::Candidate> cursor_cand;
+        std::optional<std::uint32_t> cursor_split;
+        // Tick 0 consumes 16,384 of E1 (leaving 116 entries of E1 in group 0).
+        // Tick 1 resumes in E1 (setting group 1 to kIndexOrder(E1)), drains the
+        // remaining 116 entries of E1, and crosses into oversized E2 in the
+        // SAME tick!
+        for (std::size_t t = 0; t < 16; ++t) {
+            CacheEvictionCandidates cands =
+                CacheEvictionCandidates::ForRepairScan(cache2.coordinator.Store().Groups(), cache2.host);
+            if (cursor_cand) {
+                cands.SeekAfterCandidate(*cursor_cand, cursor_split);
+            }
+            std::size_t yielded = 0;
+            std::optional<CacheEvictionCandidates::Candidate> last;
+            while (yielded < 16384u) {
+                const auto cand = cands.Next({}, empty_locations, empty_locations, never_selected);
+                if (!cand) break;
+                const EntryInfo info{.group_id = cand->group_id, .location = cand->location};
+                if (cand->last_access_epoch == kE1) {
+                    REQUIRE(seen_e1.insert(info).second);
+                } else {
+                    REQUIRE(cand->last_access_epoch == kE2);
+                    // On Tick 1, group 1 must NOT jump ahead of group 0 at E2.
+                    if (t == 1u) {
+                        CHECK(cand->group_id == 0u);
+                    }
+                    REQUIRE(seen_e2.insert(info).second);
+                }
+                last = cand;
+                ++yielded;
+            }
+            if (yielded < 16384u) break;
+            cursor_cand = last;
+            cursor_split = last ? cands.IndexOrderStartGroupForRank(last->Rank()) : std::nullopt;
+        }
+        CHECK(seen_e1 == expected_e1);
+        CHECK(seen_e2 == expected_e2);
+    }
+
+    // Case 3 (tick ends on normal candidate while a higher group switched to
+    // kIndexOrder and then shrunk below the threshold before resumption):
+    // Group 0 has 16,384 normal entries ending at logical_block_index 0;
+    // Group 1 has 16,385 entries (triggering kIndexOrder for groups 1 and 2);
+    // Group 2 has 1 entry at logical_block_index 1 (normal position_rank -1 < 0).
+    // Tick 0 consumes Group 0 and ends on a normal candidate with
+    // index_order_start_group == 1. Evicting 1 entry from Group 1 drops it to
+    // 16,384. Tick 1 must restore kIndexOrder for groups >= 1 so Group 2's
+    // entry is NOT dropped by filterResumedCandidates!
+    {
+        constexpr std::size_t kG0Count = 16384;
+        constexpr std::size_t kG1Count = 16385;
+        constexpr std::uint64_t kEpoch = 77;
+        const std::vector<CacheGroupSpec> three_specs{
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+            {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+        };
+        const std::int32_t kParents3 = static_cast<std::int32_t>((kG0Count + kG1Count + 16) / 4 + 64);
+        DiskTierCache cache3(three_specs, /*disk_parents=*/64, limits, kParents3);
+        auto& g0 = cache3.coordinator.GroupPrefixIndex(0);
+        auto& g1 = cache3.coordinator.GroupPrefixIndex(1);
+        auto& g2 = cache3.coordinator.GroupPrefixIndex(2);
+
+        std::unordered_set<EntryInfo, EntryInfoHash> expected;
+        CacheBlockLocation g1_evict_loc{};
+        for (std::size_t i = 0; i < kG0Count; ++i) {
+            CacheBlockRef blk = cache3.coordinator.Host().AcquireHostBlock(0, 0);
+            REQUIRE(blk);
+            const CacheBlockLocation loc = blk->Location();
+            const std::array<std::int32_t, 4> toks{static_cast<std::int32_t>(9700000 + i), 1, 77, 1};
+            const CacheKey key{.group_id = 0, .content_hash = HashPrefixPage(toks, ContentHash{})};
+            // Position 0 is last in closed-prefix Before() order (-pos).
+            const std::int32_t pos = (i + 1u == kG0Count) ? 0 : 2;
+            g0.Register(cache3.host, blk, key, kEpoch, pos, CacheBoundaryKind::kEndpoint, /*newly_cached=*/nullptr,
+                        SessionCacheOwner{});
+            expected.insert(EntryInfo{.group_id = 0, .location = loc});
+        }
+        for (std::size_t i = 0; i < kG1Count; ++i) {
+            CacheBlockRef blk = cache3.coordinator.Host().AcquireHostBlock(1, 0);
+            REQUIRE(blk);
+            const CacheBlockLocation loc = blk->Location();
+            const std::array<std::int32_t, 4> toks{static_cast<std::int32_t>(9800000 + i), 2, 77, 1};
+            const CacheKey key{.group_id = 1, .content_hash = HashPrefixPage(toks, ContentHash{})};
+            g1.Register(cache3.host, blk, key, kEpoch, /*logical_block_index=*/0, CacheBoundaryKind::kEndpoint,
+                        /*newly_cached=*/nullptr, SessionCacheOwner{});
+            expected.insert(EntryInfo{.group_id = 1, .location = loc});
+            if (i == 0u) {
+                g1_evict_loc = loc;
+            }
+        }
+        // Group 2: single block at logical_block_index = 1 (normal position_rank = -1 < 0).
+        CacheBlockLocation g2_loc{};
+        {
+            CacheBlockRef blk = cache3.coordinator.Host().AcquireHostBlock(2, 0);
+            REQUIRE(blk);
+            g2_loc = blk->Location();
+            const std::array<std::int32_t, 4> toks{9900000, 3, 77, 1};
+            const CacheKey key{.group_id = 2, .content_hash = HashPrefixPage(toks, ContentHash{})};
+            g2.Register(cache3.host, blk, key, kEpoch, /*logical_block_index=*/1, CacheBoundaryKind::kEndpoint,
+                        /*newly_cached=*/nullptr, SessionCacheOwner{});
+            expected.insert(EntryInfo{.group_id = 2, .location = g2_loc});
+        }
+
+        std::unordered_set<EntryInfo, EntryInfoHash> seen;
+        std::optional<CacheEvictionCandidates::Candidate> cursor_cand;
+        std::optional<std::uint32_t> cursor_split;
+        for (std::size_t t = 0; t < 16; ++t) {
+            CacheEvictionCandidates cands =
+                CacheEvictionCandidates::ForRepairScan(cache3.coordinator.Store().Groups(), cache3.host);
+            if (cursor_cand) {
+                cands.SeekAfterCandidate(*cursor_cand, cursor_split);
+            }
+            std::size_t yielded = 0;
+            std::optional<CacheEvictionCandidates::Candidate> last;
+            while (yielded < 16384u) {
+                const auto cand = cands.Next({}, empty_locations, empty_locations, never_selected);
+                if (!cand) break;
+                REQUIRE(seen.insert(EntryInfo{.group_id = cand->group_id, .location = cand->location}).second);
+                last = cand;
+                ++yielded;
+            }
+            if (t == 0u) {
+                // Tick 0 consumed all 16,384 normal entries of Group 0 ending at
+                // position_rank == 0 while Group 1 triggered kIndexOrder split at 1.
+                REQUIRE(last.has_value());
+                CHECK(last->group_id == 0u);
+                CHECK(last->position_rank == 0);
+                CHECK(cands.IndexOrderStartGroupForRank(last->Rank()) == std::optional<std::uint32_t>{1u});
+                CHECK_FALSE(seen.contains(EntryInfo{.group_id = 2, .location = g2_loc}));
+                // Shrink Group 1 below the threshold (16,384 <= 16,384) before Tick 1.
+                REQUIRE(g1.Evict(cache3.host, g1_evict_loc));
+                expected.erase(EntryInfo{.group_id = 1, .location = g1_evict_loc});
+            }
+            if (yielded < 16384u) break;
+            cursor_cand = last;
+            cursor_split = last ? cands.IndexOrderStartGroupForRank(last->Rank()) : std::nullopt;
+        }
+        CHECK(seen.contains(EntryInfo{.group_id = 2, .location = g2_loc}));
+        CHECK(seen == expected);
+    }
 }
 
 TEST_CASE("DiskTierTest.SlruCleaningAvoidsEvictingMultiStateCheckpointWithMoreUrgentSibling") {

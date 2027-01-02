@@ -75,6 +75,10 @@ struct RepairScanResumeCursor {
         std::int64_t position_rank{0};
         std::uint32_t group_id{0};
         CacheBlockLocation location;
+        // On a non-SLRU repair scan, the first group switched to
+        // `StreamMode::kIndexOrder` at `rank` (if any), preserved across ticks
+        // even when a tick ends on a normally sorted candidate in a lower group.
+        std::optional<std::uint32_t> index_order_start_group;
     };
 
     PrefixCacheIndex::EvictionRank rank;

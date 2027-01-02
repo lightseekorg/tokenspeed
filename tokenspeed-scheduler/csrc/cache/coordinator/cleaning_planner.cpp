@@ -986,16 +986,18 @@ private:
         }
         if (resume_cursor->within_rank_after) {
             const RepairScanResumeCursor::CandidateTieBreaker& tie = *resume_cursor->within_rank_after;
-            candidates.SeekAfterCandidate(CacheEvictionCandidates::Candidate{
-                .last_access_epoch = resume_cursor->rank.epoch,
-                .position_rank = tie.position_rank,
-                .location = tie.location,
-                .group_id = tie.group_id,
-                .boundary_tier = static_cast<CacheEvictionCandidates::BoundaryTier>(tie.boundary_tier),
-                .rank_epoch = resume_cursor->rank.epoch,
-                .aged_distance = 0,
-                .slru_tier = resume_cursor->rank.slru_tier,
-            });
+            candidates.SeekAfterCandidate(
+                CacheEvictionCandidates::Candidate{
+                    .last_access_epoch = resume_cursor->rank.epoch,
+                    .position_rank = tie.position_rank,
+                    .location = tie.location,
+                    .group_id = tie.group_id,
+                    .boundary_tier = static_cast<CacheEvictionCandidates::BoundaryTier>(tie.boundary_tier),
+                    .rank_epoch = resume_cursor->rank.epoch,
+                    .aged_distance = 0,
+                    .slru_tier = resume_cursor->rank.slru_tier,
+                },
+                tie.index_order_start_group);
         } else {
             candidates.SeekAfterRank(resume_cursor->rank);
         }
@@ -1005,7 +1007,8 @@ private:
         bool hit_scan_budget, bool exact_tie_seek,
         const std::optional<PrefixCacheIndex::EvictionRank>& last_completed_rank,
         const std::optional<PrefixCacheIndex::EvictionRank>& last_seen_rank,
-        const std::optional<CacheEvictionCandidates::Candidate>& last_candidate) {
+        const std::optional<CacheEvictionCandidates::Candidate>& last_candidate,
+        std::optional<std::uint32_t> index_order_start_group) {
         if (!hit_scan_budget) {
             return std::nullopt;
         }
@@ -1036,6 +1039,7 @@ private:
                         .position_rank = last_candidate->position_rank,
                         .group_id = last_candidate->group_id,
                         .location = last_candidate->location,
+                        .index_order_start_group = index_order_start_group,
                     },
             };
         }
@@ -1128,8 +1132,9 @@ private:
             // Resume strictly after the last consumed candidate when SLRU's
             // tie-order index can seek directly past tie-breakers in O(log N),
             // or after the last completed (or seen) rank on LRU tiers.
-            next_resume_cursor = computeNextResumeCursor(hit_scan_budget, store_.UsesSlru(), last_completed_rank,
-                                                         last_seen_rank, last_candidate);
+            next_resume_cursor = computeNextResumeCursor(
+                hit_scan_budget, store_.UsesSlru(), last_completed_rank, last_seen_rank, last_candidate,
+                last_candidate ? candidates.IndexOrderStartGroupForRank(last_candidate->Rank()) : std::nullopt);
         }
         return next_resume_cursor;
     }
@@ -1317,8 +1322,9 @@ private:
         }
         repair_fallback_entries_visited_ = candidates.ScannedCandidates();
         if (!placed) {
-            next_resume_cursor = computeNextResumeCursor(hit_scan_budget, store_.UsesSlru(), last_completed_rank,
-                                                         last_seen_rank, last_candidate);
+            next_resume_cursor = computeNextResumeCursor(
+                hit_scan_budget, store_.UsesSlru(), last_completed_rank, last_seen_rank, last_candidate,
+                last_candidate ? candidates.IndexOrderStartGroupForRank(last_candidate->Rank()) : std::nullopt);
         }
         return next_resume_cursor;
     }
