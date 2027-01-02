@@ -428,5 +428,25 @@ def test_measure_run_round_pass_cut_short_leaves_no_samples(
     assert [h["sweep"] for _, h in measure_run._sample_files(sample_dir)] == ["other"]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_measure_run_sample_scan_skips_a_file_removed_meanwhile(
+    tmp_path, monkeypatch
+) -> None:
+    """A sample file that another sweep's cleanup removes between the listing
+    and the read is skipped; the scan goes on to the next file."""
+    from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
+    from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
+        ROUND_SAMPLES_PREFIX,
+    )
+
+    header = {"t": "h", "time": 1.0, "sweep": "kept"}
+    (tmp_path / f"{ROUND_SAMPLES_PREFIX}b.jsonl").write_text(json.dumps(header) + "\n")
+    listdir = os.listdir
+    gone = f"{ROUND_SAMPLES_PREFIX}a.jsonl"
+    monkeypatch.setattr(measure_run.os, "listdir", lambda d: [gone, *listdir(d)])
+    files = measure_run._sample_files(str(tmp_path))
+    assert [h["sweep"] for _, h in files] == ["kept"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

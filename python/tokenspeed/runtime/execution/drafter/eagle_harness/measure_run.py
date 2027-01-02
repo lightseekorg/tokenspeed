@@ -495,8 +495,11 @@ def _sample_files(sample_dir: str) -> list[tuple[str, dict]]:
         if not (name.startswith(ROUND_SAMPLES_PREFIX) and name.endswith(".jsonl")):
             continue
         path = os.path.join(sample_dir, name)
-        with open(path) as f:
-            line = f.readline()
+        try:
+            with open(path) as f:
+                line = f.readline()
+        except FileNotFoundError:  # A concurrent cut-short sweep removed it.
+            continue
         header = json.loads(line) if line.strip() else {}
         if header.get("t") == "h":
             files.append((path, header))
