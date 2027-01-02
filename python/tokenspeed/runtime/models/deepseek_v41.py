@@ -68,7 +68,7 @@ import logging
 import os
 import re
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import partial
@@ -134,6 +134,7 @@ from tokenspeed_kernel.ops.residual import (
     mhc_apply_pre_quantize_fp8,
     mhc_shifted_supports_elided_y_bf16,
     mhc_stream_mean,
+    prepare_mhc_decode_ffn,
     prepare_mhc_decode_weight,
     prepare_mhc_shifted_weight,
     try_mhc_decode_boundary,
@@ -4549,7 +4550,7 @@ _MHC_SINGLE_WAVE_MAX_ROWS = 336
 
 
 def _share_hc_residual(residual: torch.Tensor, fork: StreamFork, enabled: bool) -> None:
-    """Let ``fork``'s coefficient branch read ``residual`` on its aux stream.
+    """Share a residual or combination matrix with the coefficient branch.
 
     Eager forwards need no ``record_stream``: the caller holds ``residual``
     until the fork's scope has closed, and the scope's exit makes the main
@@ -4929,6 +4930,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 self.register_parameter(f"hc_{name}_{suffix}", param)
         self.register_buffer("hc_attn_packed_weight", None, persistent=False)
         self.register_buffer("hc_ffn_packed_weight", None, persistent=False)
+        self.hc_ffn_balance: Callable[[torch.Tensor, float], None] | None = None
         # BF16 terms the shifted join reads in place of hc_*_fn, when needed.
         self.register_buffer("hc_attn_shifted_weight", None, persistent=False)
         self.register_buffer("hc_ffn_shifted_weight", None, persistent=False)
@@ -4994,9 +4996,10 @@ class DeepseekV41DecoderLayer(nn.Module):
             and self.ffn.shared_expert_fused
             else (("none", True),)
         )
-        self.hc_ffn_packed_weight = prepare_mhc_decode_weight(
+        self.hc_ffn_packed_weight, self.hc_ffn_balance = prepare_mhc_decode_ffn(
             self.hc_ffn_fn,
             self.hc_sinkhorn_iters,
+            overlap=self.hc_stream_fork.aux_stream is not None,
             out=self.hc_ffn_packed_weight,
             variants=ffn_variants,
         )
@@ -5179,22 +5182,14 @@ class DeepseekV41DecoderLayer(nn.Module):
             # Ascend's expert-owned symmetric buffer has fixed capacity on every rank.
             codes, scales, _, _ = self.ffn.experts.input_buffers(x.shape[0], x.shape[0])
             routed_out = codes, scales
-        ffn_packed_weight = (
-            self.hc_ffn_packed_weight
-            if decode_hc and x.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
-            else None
-        )
+        single_wave = decode_hc and x.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
+        ffn_packed_weight = self.hc_ffn_packed_weight if single_wave else None
         # Decode graphs on HIP run the coefficient branch in line, so the
         # fused join is faster there; eager decode takes it too, which keeps
         # the warmups on the captured kernels. Above _MHC_SINGLE_WAVE_MAX_ROWS
         # on CUDA, MegaMHC with direct FP8 staging beats both multi-wave packed
         # CuTe and the overlapped local path.
-        prefer_ffn_overlap = (
-            decode_hc
-            and can_overlap
-            and graph_branches_overlap()
-            and x.shape[0] <= _MHC_SINGLE_WAVE_MAX_ROWS
-        )
+        prefer_ffn_overlap = single_wave and can_overlap and graph_branches_overlap()
         # Packed CuTe decode or MegaMHC writes MegaMoE's FP8 activations and
         # scales directly; under CUDA-graph capture, forward_mega_moe stages
         # routing directly when live_token_mask is supplied and otherwise keeps
@@ -5206,6 +5201,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             and not is_breakable_capture_active()
             else None
         )
+        balance = self.hc_ffn_balance if prefer_ffn_overlap else None
         residual, x, ffn_mixes, ffn_quantized = _v41_hc_post_pre(
             residual,
             attn_pre,
@@ -5228,7 +5224,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             norm=self.ffn_norm,
             hc_norm_eps=self.norm_eps,
             hc_eps=self.hc_eps,
-            sinkhorn_iters=self.hc_sinkhorn_iters,
+            sinkhorn_iters=1 if balance is not None else self.hc_sinkhorn_iters,
             prefer_overlap=prefer_ffn_overlap,
             quantize_fp8=routed_out is not None,
             # The MoE router (bf16_mega_gate / gate) always reads BF16 x.
@@ -5248,7 +5244,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             x = _v41_hc_input(residual, attn_pre, self.ffn_norm)
         ffn_overlap = (
             can_overlap
-            and ffn_mixes is None
+            and (ffn_mixes is None or balance is not None)
             and (decode_hc or not is_breakable_capture_active())
         )
         defer_moe = (
@@ -5271,7 +5267,11 @@ class DeepseekV41DecoderLayer(nn.Module):
         # they gather on the HC stream while the FFN runs. Both forks join
         # inside this layer's graph segment: the FFN holds no graph break.
         prefetch = engram_prefetch is not None and can_overlap
-        _share_hc_residual(residual, self.hc_stream_fork, ffn_overlap)
+        _share_hc_residual(
+            residual if ffn_mixes is None else ffn_mixes[2],
+            self.hc_stream_fork,
+            ffn_overlap,
+        )
         if prefetch:
             engram_prefetch.hash_ids.record_stream(self.engram_prefetch_fork.aux_stream)
         engram_rows = None
@@ -5294,6 +5294,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                         self.hc_eps,
                         self.hc_sinkhorn_iters,
                     )
+                elif balance is not None:
+                    # Only the following post consumes the combination matrix.
+                    balance(ffn_mixes[2].view(-1, 16), self.hc_eps)
             active_staging = None if ffn_quantized is None else ffn_staging
             x = self._forward_ffn(
                 x,

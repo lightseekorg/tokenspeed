@@ -85,6 +85,19 @@ rank 256 (Qwen4-35B-A3B), or 6.9 MiB at width 2,560 and rank 320.
 The fused reduction changes BF16 rounding and
 can change greedy tokens. Exact-numerics execution retains the standard mixer.
 
+## Packed mHC combination matrix
+
+The packed boundary produces a normalized input, two mixing vectors and a
+four-by-four combination matrix. Only the next post needs the matrix.
+`prepare_mhc_decode_ffn` packs the FFN weight and selects the schedule at
+warmup. With an auxiliary coefficient stream and PDL enabled, the boundary
+performs the first column normalization and the stream completes the remaining
+steps in place alongside the FFN. This applies to every positive iteration
+count. The layer joins the stream before returning. Otherwise the boundary
+runs all iterations inline. Both kernels share the same FP32 Sinkhorn loop
+in `thirdparty/cute_dsl/mhc_boundary.py`. The continuation keeps no device
+tensors.
+
 ## Portable mHC post and pre-norm (hc=4)
 
 `triton_mhc_post` (`_mhc_post_hc4_triton_kernel`) widens its hidden tile to
