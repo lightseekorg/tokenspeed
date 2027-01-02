@@ -23,8 +23,11 @@
 from __future__ import annotations
 
 import gc
+import json
 import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
@@ -32,9 +35,12 @@ from test.runtime.test_deepseek_v41_cache import R1
 from test.runtime.test_deepseek_v41_engram import _mapping as _engram_mapping
 from test.runtime.test_deepseek_v41_fused_decode import (
     _assert_bitwise,
+    _index_source_attention,
     _load_decode_projections,
+    _load_indexer_q_projection,
     _real_backend,
     _require_fused_cuda,
+    _seed_ratio2_cache,
     _supported_config,
 )
 from test.runtime.test_deepseek_v41_model import (
@@ -51,6 +57,7 @@ import pytest
 import torch
 from tokenspeed_kernel.ops.attention import dsv41
 from tokenspeed_kernel.platform import current_platform
+from torch.profiler import ProfilerActivity, profile
 
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.models import deepseek_v41 as v41
@@ -60,6 +67,7 @@ from tokenspeed.runtime.models.deepseek_v41 import (
     v41_mxfp8_config,
 )
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.env import global_server_args_dict
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -77,6 +85,26 @@ def _ordinary_bytes() -> int:
         if segment["device"] == torch.cuda.current_device()
         and tuple(segment["segment_pool_id"]) == (0, 0)
     )
+
+
+def _profile_cuda_kernels(fn: Callable[[], None]) -> list[dict[str, object]]:
+    """Run ``fn`` under CUDA profiling and return kernel trace events.
+
+    Args:
+        fn: Zero-argument callable launching CUDA work to trace.
+
+    Returns:
+        List of Chrome trace event dictionaries with ``cat == "kernel"``.
+    """
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    with tempfile.NamedTemporaryFile(suffix=".json") as trace_file:
+        prof.export_chrome_trace(trace_file.name)
+        with open(trace_file.name, encoding="utf-8") as handle:
+            trace = json.load(handle)
+    return [event for event in trace["traceEvents"] if event.get("cat") == "kernel"]
 
 
 class _DecodeBackend(_Backend):
@@ -437,6 +465,152 @@ def test_v41_l20_deferred_candidates_handoff_to_l24_in_graph() -> None:
     _assert_bitwise(cap_20, want_20)
     _assert_bitwise(cap_24, want_24)
     torch.testing.assert_close(cap_blocks, want_blocks, rtol=0, atol=0)
+
+    # Confirm deferred L20 candidate reduction starts on aux_stream only after
+    # L20 core attention completes on the main stream, using in-repo kernel
+    # anchors and stream IDs rather than third-party kernel names.
+    def _run_l20_deferred() -> None:
+        events: list[torch.cuda.Event] = []
+        l20._deferred_candidate_events = events
+        backend.begin_indexer_forward()
+        try:
+            l20(meta.positions, hidden20, ctx, reduce_output=False)
+            for done in events:
+                torch.cuda.current_stream().wait_event(done)
+        finally:
+            l20._deferred_candidate_events = None
+            backend.end_indexer_forward()
+
+    kernels = _profile_cuda_kernels(_run_l20_deferred)
+    swa_events = [ev for ev in kernels if "_swa_rope_insert" in str(ev["name"])]
+    block_max_events = [
+        ev for ev in kernels if "_block_max_from_logits" in str(ev["name"])
+    ]
+    assert len(swa_events) == 1 and len(block_max_events) == 1
+    main_stream_id = swa_events[0]["args"]["stream"]
+    swa_end = float(swa_events[0]["ts"]) + float(swa_events[0]["dur"])
+    assert block_max_events[0]["args"]["stream"] != main_stream_id
+    post_swa_main = sorted(
+        (
+            ev
+            for ev in kernels
+            if ev["args"]["stream"] == main_stream_id and float(ev["ts"]) >= swa_end
+        ),
+        key=lambda ev: float(ev["ts"]),
+    )
+    assert post_swa_main
+    first_attn_end = float(post_swa_main[0]["ts"]) + float(post_swa_main[0]["dur"])
+    assert float(block_max_events[0]["ts"]) >= first_attn_end
+
+
+@requires_blackwell
+@torch.inference_mode()
+def test_v41_early_index_q_quantization_matches_serial_in_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify early main-stream index_q quantization matches serial in graph."""
+    _require_fused_cuda()
+    monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
+
+    attn = _index_source_attention(seed=6100, aux_stream=None)
+    _load_decode_projections(attn, seed=6101)
+    _load_indexer_q_projection(attn, seed=6102, scale_exp=123)
+    attn.prepare_joint_compressor()
+    attn.prepare_fused_decode()
+    assert attn.compressor is not None
+    assert attn.joint_compressor_weight is not None
+    assert attn.fused_joint_q_weight is not None
+
+    backend, tables = _real_backend(max_bs=2, index_topk=4)
+    _seed_ratio2_cache(backend, tables, seed=6105)
+    initial_arena = backend.cache_pool.arena.buffer.clone()
+    req_indices = torch.arange(2, device="cuda", dtype=torch.int64)
+    seq_lens = torch.tensor([70, 74], device="cuda", dtype=torch.int64)
+    backend.refresh_decode_metadata(
+        2,
+        2,
+        req_indices,
+        seq_lens,
+        forward_mode=ForwardMode.DECODE,
+        block_tables=tables,
+        for_graph_replay=False,
+    )
+    positions = backend.query_metadata(ForwardMode.DECODE).positions
+    assert backend.indexer_needs_scores(2, positions, req_indices, ForwardMode.DECODE)
+    ctx = _ctx(backend, 2, ForwardMode.DECODE)
+    hidden = torch.randn(2, 512, device="cuda", dtype=torch.bfloat16)
+
+    def _run_l2() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        backend.cache_pool.arena.buffer.copy_(initial_arena)
+        backend.begin_indexer_forward()
+        try:
+            out = attn(positions, hidden, ctx, reduce_output=False)
+            record = backend.sparse_topk.decode
+            assert record is not None
+            return (
+                out.clone(),
+                record.logical_rows.clone(),
+                backend.cache_pool.arena.buffer.clone(),
+            )
+        finally:
+            backend.end_indexer_forward()
+
+    # Serial baseline with aux_stream=None.
+    serial_out, serial_rows, serial_arena = _run_l2()
+
+    # Eager overlap with early index_q quantization on main while aux_stream
+    # finishes writing global KV.
+    attn.stream_fork = StreamFork(torch.cuda.Stream())
+    overlap_out, overlap_rows, overlap_arena = _run_l2()
+    _assert_bitwise(overlap_out, serial_out)
+    torch.testing.assert_close(overlap_rows, serial_rows, rtol=0, atol=0)
+    assert torch.equal(overlap_arena, serial_arena)
+
+    # Confirm index_q quantization ran on the caller stream alongside SWA write
+    # rather than behind global KV writes on aux_stream.
+    kernels = _profile_cuda_kernels(lambda: _run_l2())
+    quant_events = [
+        ev for ev in kernels if "_index_query_rope_quant" in str(ev["name"])
+    ]
+    swa_events = [ev for ev in kernels if "_swa_rope_insert" in str(ev["name"])]
+    global_events = [ev for ev in kernels if "_global_rope_scatter" in str(ev["name"])]
+    assert len(quant_events) == 1
+    assert len(swa_events) == 1
+    assert len(global_events) == 1
+    assert quant_events[0]["args"]["stream"] == swa_events[0]["args"]["stream"]
+    assert quant_events[0]["args"]["stream"] != global_events[0]["args"]["stream"]
+
+    # CUDA graph capture and replay on a fresh batch matches serial bit-exact.
+    graph_stream = torch.cuda.Stream()
+    graph_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(graph_stream):
+        backend.cache_pool.arena.buffer.copy_(initial_arena)
+        backend.begin_indexer_forward()
+        attn(positions, hidden, ctx, reduce_output=False)
+        backend.end_indexer_forward()
+        backend.cache_pool.arena.buffer.copy_(initial_arena)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=graph_stream):
+            backend.begin_indexer_forward()
+            captured_out = attn(positions, hidden, ctx, reduce_output=False)
+            record = backend.sparse_topk.decode
+            assert record is not None
+            captured_rows = record.logical_rows.clone()
+            backend.end_indexer_forward()
+    torch.cuda.current_stream().wait_stream(graph_stream)
+
+    hidden.normal_()
+    attn.stream_fork = StreamFork(None)
+    want_out, want_rows, want_arena = _run_l2()
+
+    captured_out.zero_()
+    captured_rows.fill_(-1)
+    backend.cache_pool.arena.buffer.copy_(initial_arena)
+    graph.replay()
+    _assert_bitwise(captured_out, want_out)
+    torch.testing.assert_close(captured_rows, want_rows, rtol=0, atol=0)
+    assert torch.equal(backend.cache_pool.arena.buffer, want_arena)
+    graph.reset()
 
 
 def _check_v41_gvr_and_deferred_candidates_release() -> None:

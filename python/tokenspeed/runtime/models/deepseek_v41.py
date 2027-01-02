@@ -80,6 +80,7 @@ from tokenspeed_kernel.ops.attention.dsv41 import (
     DeferredCandidateExtraction,
     IndexKeyInput,
     IndexQueryInput,
+    PreparedIndexQuery,
     allocate_fp8_output,
     defer_candidate_extraction,
     has_canonical_fused_prefill,
@@ -3353,8 +3354,28 @@ class DeepseekV41Attention(nn.Module):
         deferred_candidates: DeferredCandidateExtraction | None = None
         early_kv = overlap and mode.is_decode() and fused_decode and self.is_kv_source
         start_early = early_weights_overlap or early_kv
+        can_quantize_index_q_early = (
+            early_kv
+            and self.joint_q_weight is None
+            and self.fused_joint_q_weight is not None
+            and isinstance(backend, DeepseekV41AttentionBackend)
+        )
 
-        def write_global() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        def write_global(
+            active_fork: StreamFork | None,
+        ) -> tuple[torch.Tensor | None, torch.Tensor | None, bool]:
+            """Project optional joint weights and write global KV cache rows.
+
+            Args:
+                active_fork: Active ``StreamFork`` when running early on
+                    ``aux_stream`` so a checkpoint can be recorded once index
+                    head weights are ready, or ``None`` otherwise.
+
+            Returns:
+                Tuple ``(joint_index_weights, precomputed_weights,
+                weights_ready_early)`` where ``weights_ready_early`` is True
+                when a checkpoint was recorded before writing global KV.
+            """
             compressor_projection = joint_index_weights = None
             if (
                 self.joint_compressor_weight is not None
@@ -3383,6 +3404,22 @@ class DeepseekV41Attention(nn.Module):
                 if fuse_wkv
                 else (None, early_index_weights)
             )
+            weights_ready_early = False
+            if (
+                can_quantize_index_q_early
+                and active_fork is not None
+                and active_fork.overlaps
+            ):
+                early_weights_candidate = (
+                    joint_index_weights
+                    if joint_index_weights is not None
+                    else precomputed_weights
+                )
+                if early_weights_candidate is not None:
+                    assert consumer is not None
+                    active_fork.record_checkpoint()
+                    early_weights_candidate.record_stream(consumer)
+                    weights_ready_early = True
             self._write_global_kv(
                 hidden_states,
                 source_positions,
@@ -3393,7 +3430,7 @@ class DeepseekV41Attention(nn.Module):
                 precomputed_latent=precomputed_latent,
                 projected=compressor_projection,
             )
-            return joint_index_weights, precomputed_weights
+            return joint_index_weights, precomputed_weights, weights_ready_early
 
         if hidden_states.is_cuda:
             self.rotary_emb._prepare_cache(hidden_states.device)
@@ -3401,6 +3438,7 @@ class DeepseekV41Attention(nn.Module):
             for tensor in (hidden_states, positions, requests):
                 if tensor is not None:
                     tensor.record_stream(self.stream_fork.aux_stream)
+        early_weights_ready = False
         with (
             self.stream_fork.scope(enable=overlap, overlap=True)
             if start_early
@@ -3414,7 +3452,11 @@ class DeepseekV41Attention(nn.Module):
                             hidden_states, block_scale=None, output_dtype=None
                         )
                     if early_kv:
-                        joint_index_weights, precomputed_weights = write_global()
+                        (
+                            joint_index_weights,
+                            precomputed_weights,
+                            early_weights_ready,
+                        ) = write_global(early_fork)
             qkv = self._project_qkv(hidden_states, hidden_fp8)
             qr, swa = qkv.split((self.q_norm.weight.numel(), self.head_dim), dim=-1)
             need_normalized = (
@@ -3533,7 +3575,7 @@ class DeepseekV41Attention(nn.Module):
                 index_branch = fork.branch_after_main if start_early else fork.branch
                 with index_branch():
                     if not early_kv:
-                        joint_index_weights, precomputed_weights = write_global()
+                        joint_index_weights, precomputed_weights, _ = write_global(None)
                     if rows.keep_rows is not None:
                         # Preserve the projection batch: narrowing before QKV
                         # can change quantized GEMM arithmetic for retained
@@ -3680,9 +3722,15 @@ class DeepseekV41Attention(nn.Module):
                                 kv_stream = (
                                     self.stream_fork.aux_stream if early_kv else None
                                 )
-                                # The joint projection can run while the index stream writes KV.
+                                # The joint projection can run while the index
+                                # stream writes KV.
                                 query_stream = (
                                     consumer if kv_stream is not None else None
+                                )
+                                weights = (
+                                    joint_index_weights
+                                    if joint_index_weights is not None
+                                    else precomputed_weights
                                 )
                                 with torch.cuda.stream(query_stream):
                                     joint_out = fp8_projection(
@@ -3693,39 +3741,65 @@ class DeepseekV41Attention(nn.Module):
                                         None,
                                         plan=self._fused_joint_q_fp8_plan,
                                     )
+                                    joint_main_q, index_projection = joint_out.split(
+                                        (
+                                            self.fused_q_weight.shape[0],
+                                            self.indexer.wq_b.weight.shape[0],
+                                        ),
+                                        dim=-1,
+                                    )
+                                    if early_weights_ready:
+                                        # Index head weights finished on
+                                        # aux_stream before the global KV write;
+                                        # quantize index_q on main while
+                                        # aux_stream finishes writing global KV.
+                                        fork.join_checkpoint()
+                                        index_q, index_weights = (
+                                            self.indexer.query_from_projections(
+                                                index_projection,
+                                                weights,
+                                                index_positions,
+                                                self.rotary_emb,
+                                                mode.is_decode(),
+                                            )
+                                        )
+                                        index_q, index_weights = (
+                                            backend.prepare_index_query(
+                                                self.layer_id, index_q, index_weights
+                                            )
+                                        )
                                 if kv_stream is not None:
                                     assert query_stream is not None
-                                    joint_out.record_stream(kv_stream)
+                                    if early_weights_ready:
+                                        if isinstance(index_q, PreparedIndexQuery):
+                                            index_q.data.record_stream(kv_stream)
+                                            index_q.scales.record_stream(kv_stream)
+                                        else:
+                                            index_q.record_stream(kv_stream)
+                                        index_weights.record_stream(kv_stream)
+                                    else:
+                                        joint_out.record_stream(kv_stream)
                                     kv_stream.wait_stream(query_stream)
-                                joint_main_q, index_projection = joint_out.split(
-                                    (
-                                        self.fused_q_weight.shape[0],
-                                        self.indexer.wq_b.weight.shape[0],
-                                    ),
-                                    dim=-1,
-                                )
                                 if overlap and kv_stream is None:
                                     joint_main_q.record_stream(consumer)
                                     fork.record_checkpoint()
                                     wait_for_joint_q = True
-                                weights = (
-                                    joint_index_weights
-                                    if joint_index_weights is not None
-                                    else precomputed_weights
-                                )
-                                if weights is None:
-                                    weights, _ = self.indexer.weights_proj(
-                                        index_x, block_scale=None, output_dtype=None
+                                if not early_weights_ready:
+                                    if weights is None:
+                                        weights, _ = self.indexer.weights_proj(
+                                            index_x,
+                                            block_scale=None,
+                                            output_dtype=None,
+                                        )
+                                    index_q, index_weights = (
+                                        self.indexer.query_from_projections(
+                                            index_projection,
+                                            weights,
+                                            index_positions,
+                                            self.rotary_emb,
+                                            mode.is_decode(),
+                                        )
                                     )
-                                index_q, index_weights = (
-                                    self.indexer.query_from_projections(
-                                        index_projection,
-                                        weights,
-                                        index_positions,
-                                        self.rotary_emb,
-                                        mode.is_decode(),
-                                    )
-                                )
                             elif index_x.shape[0]:
                                 index_q, index_weights = self.indexer(
                                     index_x,
@@ -3921,18 +3995,6 @@ class DeepseekV41Attention(nn.Module):
                         swa_norm_weight=swa_norm_weight,
                         swa_norm_eps=self.kv_norm.variance_epsilon,
                     )
-        if deferred_candidates is not None and deferred_candidates.has_tasks:
-            # Main has joined only row picks and slots; run candidate-block
-            # reduction and top-k on aux_stream overlapping core attention,
-            # output projection, and MoE before Reindex geometry reads them.
-            aux = self.stream_fork.aux_stream
-            assert aux is not None
-            assert self._deferred_candidate_events is not None
-            with torch.cuda.stream(aux):
-                deferred_candidates.run()
-                done = torch.cuda.Event()
-                done.record(aux)
-            self._deferred_candidate_events.append(done)
         if overlap:
             # Aux-owned scratch can outlive this layer through source/reuse
             # records. Main consumers and allocator reuse both follow the join.
@@ -4026,6 +4088,25 @@ class DeepseekV41Attention(nn.Module):
             ),
             **({"mxfp8_out": True} if mxfp8_out else {}),
         )
+        if deferred_candidates is not None and deferred_candidates.has_tasks:
+            # Order candidate-block reduction (block_max_from_logits or
+            # prepare_native_block_scores) and block top-k behind an event
+            # recorded after forward_v41 so they do not run beside core
+            # attention on the same SMs. Running on aux_stream after
+            # forward_v41 overlaps the output projection and MoE before
+            # Reindex geometry reads the candidate blocks.
+            aux = self.stream_fork.aux_stream
+            assert aux is not None
+            assert self._deferred_candidate_events is not None
+            main_stream = torch.cuda.current_stream(q.device)
+            after_attn = torch.cuda.Event()
+            after_attn.record(main_stream)
+            with torch.cuda.stream(aux):
+                aux.wait_event(after_attn)
+                deferred_candidates.run()
+                done = torch.cuda.Event()
+                done.record(aux)
+            self._deferred_candidate_events.append(done)
         if fp8_out is not None:
             return None
         if q.shape[0] == 0:

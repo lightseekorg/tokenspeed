@@ -727,10 +727,20 @@ DSpark decode uses the same contract over its BF16 window workspace.
 At a global KV source with an index stream, fused decode starts the
 compressor and cache write as soon as the hidden states are ready. The
 caller stream projects QKV, normalizes the query latent and computes the
-joint main and index queries. The index stream waits for that result before
-using its slice. The caller writes the sliding window without waiting for
-the global KV write. Only a joint query produced on the index stream needs
-a checkpoint. Attention reads both caches after the streams join.
+joint main and index queries. When fused joint Q is active (without a
+canonical `joint_q_weight`) and the early branch projects indexer head
+weights before writing global KV, the index stream records the fork's
+reusable checkpoint once those weights are ready; the caller stream waits on
+that checkpoint after the joint projection and rotates and packs the index
+query while the index stream finishes writing global KV. Otherwise, the
+index stream waits for the joint projection and prepares the index query
+itself. On overlap layers that do not move global KV writes forward, a joint
+query produced on the index stream uses that checkpoint instead to release
+the main query slice to the caller. The caller writes the sliding window
+without waiting for the global KV write. Attention reads both caches after
+the streams join. At the candidate-source layer, deferred candidate-block
+extraction waits on an event recorded after core attention so it overlaps
+the output projection and MoE rather than contending with core attention.
 Layers that reuse another layer's global KV have no write to move forward.
 
 The native epilogue requires eight query heads per output group. Unsupported
