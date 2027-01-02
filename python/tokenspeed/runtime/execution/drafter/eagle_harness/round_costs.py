@@ -64,16 +64,17 @@ side of it) was measured disturbed. If one key is clearly the one whose
 drop leaves the rest on each other's, that key's line is dropped (it reads
 between its neighbours); with three or four keys and no such key, or where
 that key, the only one off, reads fast where it is off, between and near the
-lines of the two keys on either side there, on the line after it elsewhere,
-and neither it nor the two keys after it far below the key before, the lines
-are kept (a knee or a wiggle cannot be told); so are they where the keys off
-are of two side by side, each on the line of the two keys beyond it, those
-lines crossing between them at each context either key, or an end key beside
-them, is off (a roofline turning there) and at one at least, and no key far
-below the one before it (a cost does not fall with the batch). Otherwise the
-fit refuses, naming the keys to measure again and, where one key only is
-beyond such a pair, another batch size near it to measure should they read
-alike.
+lines of the two keys on either side there, on the line after it elsewhere
+(or on the line before it, the line after it rising across that line before
+the next key), and neither it nor the two keys after it far below the key
+before, the lines are kept (a knee or a wiggle cannot be told); so are they
+where the keys off are of two side by side, each on the line of the two keys
+beyond it, those lines crossing between them at each context either key, or
+an end key beside them, is off (a roofline turning there) and at one at
+least, and no key far below the one before it (a cost does not fall with the
+batch). Otherwise the fit refuses, naming the keys to measure again and,
+where one key only is beyond such a pair, another batch size near it to
+measure should they read alike.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -131,6 +132,9 @@ _DISTURBED_DEPTH = 1.3
 # A key's line further than this off the line across the keys beside it (at
 # the anchor contexts, see _off_keys) was measured while disturbed.
 _OFF_NEIGHBOURS = 0.15
+# A key on a line can read off it by up to this much (relative) from the
+# fit's rounding.
+_ROUNDING = 1e-9
 _ANCHOR_CTX = (1000.0, 4000.0)
 
 
@@ -556,11 +560,14 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     the two keys after it below the one before it by more than that (a cost
     does not fall with the batch), and, at a context it is off the line
     across its neighbours' (:func:`_on_at`), between the lines of the two
-    keys before it and the two after it (past them), with the line after it
-    within twice ``_OFF_NEIGHBOURS`` of its value and it within that of the
-    line before it, as a roofline's knee is; at a context it is on that line
-    (as on a short context's flat cost), the line after it is within
-    ``_OFF_NEIGHBOURS`` of its value. Where the line before it reads below
+    keys before it and the two after it (past them, within ``_ROUNDING``),
+    with the line after it within twice ``_OFF_NEIGHBOURS`` of its value and
+    it within that of the line before it, as a roofline's knee is; at a
+    context it is on that line (as on a short context's flat cost), the line
+    after it is within ``_OFF_NEIGHBOURS`` of its value, or, with it on the
+    line before it and the line after it rising across that line before the
+    next key (as a roofline turning at another batch there), below its value
+    by not more than twice that. Where the line before it reads below
     the key before it (read on across a gap in the batch sizes), it is within
     ``_OFF_NEIGHBOURS`` of that key and the line after it rises by more than
     ``_OFF_NEIGHBOURS`` of its value to the next key, that line may instead
@@ -570,15 +577,23 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     key, ys = nodes[i]
     left, right = _at(key, *nodes[i - 2 : i]), _at(key, *nodes[i + 1 : i + 3])
     on = _on_at(nodes[i], nodes[i - 1], nodes[i + 1])
+    on_left = _on_at(nodes[i], *nodes[i - 2 : i])
+    left_next = _at(nodes[i + 1][0], *nodes[i - 2 : i])
     return all(
         y >= p * (1 - _OFF_NEIGHBOURS)
         and n >= y * (1 - _OFF_NEIGHBOURS)
         and n2 >= n * (1 - _OFF_NEIGHBOURS)
         and (
-            abs(r / y - 1) <= _OFF_NEIGHBOURS
+            (
+                abs(r / y - 1) <= _OFF_NEIGHBOURS
+                or ol
+                and y * (1 - 2 * _OFF_NEIGHBOURS) <= r < min(y, l)
+                and n > ln
+                and n2 > n
+            )
             if o
             else (
-                min(l, r) <= y <= max(l, r)
+                min(l, r) * (1 - _ROUNDING) <= y <= max(l, r) * (1 + _ROUNDING)
                 and l > 0
                 and (
                     abs(y / l - 1) <= 2 * _OFF_NEIGHBOURS
@@ -590,7 +605,7 @@ def _knee(nodes: list[tuple], i: int) -> bool:
                 and abs(r / y - 1) <= 2 * _OFF_NEIGHBOURS
             )
         )
-        for y, p, l, r, n, n2, o in zip(
+        for y, p, l, r, n, n2, o, ol, ln in zip(
             ys,
             nodes[i - 1][1],
             left,
@@ -598,6 +613,8 @@ def _knee(nodes: list[tuple], i: int) -> bool:
             nodes[i + 1][1],
             nodes[i + 2][1],
             on,
+            on_left,
+            left_next,
         )
     )
 
