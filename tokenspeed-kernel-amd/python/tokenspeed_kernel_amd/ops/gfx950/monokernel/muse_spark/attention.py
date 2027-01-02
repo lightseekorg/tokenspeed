@@ -63,11 +63,14 @@ token at position ``L0 + t``, where ``L0`` is the request's own.
   a CTA: the attn tasks take the even splits and the attn_wide tasks, on the
   CTAs without an attn task, the odd ones. Two requests have no free CTA, so
   their tasks run two splits each, one after the other
-  (:func:`attn_stage`). A task publishes FP32 ``acc / l`` and
-  the LSE of the 8 q heads of its KV head of each row (an empty split
-  publishes ``-inf``) as plain
-  words, then one flag (``Mailbox.store_words`` / ``raise_flag``): at 8 rows
-  a task writes 64 x 64 values, and tagged pairs would double the stores.
+  (:func:`attn_stage`). One request with an FP8 cache has its contiguous
+  splits already from ``LONG_SPLIT_KEYS`` cached keys, and no key groups: each
+  warp takes 32 keys of a chunk of 256, for every row, and the FP8 q scores
+  the launch's own keys too (:func:`_long_split`). A task publishes FP32
+  ``acc / l`` and the LSE of the 8 q heads of its KV head of each row (an
+  empty split publishes ``-inf``) as plain words, then one flag
+  (``Mailbox.store_words`` / ``raise_flag``): at 8 rows a task writes
+  64 x 64 values, and tagged pairs would double the stores.
   On a sliding layer, from chains of 3 tokens up to ``ZS_ROWS`` rows
   (:func:`zs_handoff`), it instead stores ``acc / l`` as zero-sentinel
   words, each its own flag (``Mailbox.store_zs``), in the fixed region
@@ -89,7 +92,7 @@ from __future__ import annotations
 from tokenspeed_kernel_amd._extern import wave_uniform_i32
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
-from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import puts
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark import kv_waves, puts
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     GATE_ROW,
     GRID,
@@ -97,7 +100,9 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.muse_spark.dims import (
     K_ROW,
     KV,
     KV_HEADS,
+    PAGE,
     Q_HEADS,
+    QK_SCALE,
     QKVG,
     V_ROW,
 )
@@ -108,7 +113,6 @@ cdna4 = gl.amd.cdna4
 
 HEAD = HEAD_DIM
 GROUP = gl.constexpr(8)  # q heads per KV head
-PAGE = gl.constexpr(64)  # tokens a KV page
 KV_STRIDE = KV  # cache elements a slot: its 2 KV heads
 # Keys a chunk, the same for either cache dtype: an FP8 chunk takes half the
 # LDS bytes of a BF16 one.
@@ -126,11 +130,20 @@ LONG_KEYS = gl.constexpr(32768)
 # that gate and head hold at the launch's start would end their splits last.
 # At least LONG_KEYS: only the long path has the wide splits.
 WIDE_KEYS = gl.constexpr(163840)
+# Cached keys from which one request with an FP8 cache takes _long_split
+# (has_long_splits). Below, a split has so few chunks that the key groups end
+# sooner: they run in one round on the CTAs that hold no gate or head task. At
+# most WIDE_KEYS: such a request has no wide splits in key groups.
+LONG_SPLIT_KEYS = gl.constexpr(81920)
 # Two requests share splits (attn_stage) only if this many cached keys are
 # left between the longer one's half and the shorter one's first round. The
 # margin covers the later start of the CTAs that run gate and head, and the
 # second round's load of the other request's q.
 SHARE_MARGIN = gl.constexpr(20480)
+# Chunks (kv_waves.CHUNK) that an odd split of _long_split has less than an
+# even one: its CTA runs a gate or head task first and starts about that much
+# later. At LONG_SPLIT_KEYS an even split has 3 or 4 chunks, an odd one 1 or 2.
+LATE_CHUNKS = gl.constexpr(2)
 WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own included
 # A sliding layer's attention splits: one a task. A full layer has at least
 # twice as many tasks a request (layer.attn_splits), so the attn stage tells
@@ -138,8 +151,11 @@ WINDOW = 2048  # a sliding layer attends the last 2048 positions, its own includ
 SLIDING_SPLITS = 16
 EPS = gl.constexpr(1e-5)
 Q_GAIN = gl.constexpr(5.473006248474121)  # qk_scale_factor as an FP32 norm gain
-# exp2 softmax of (q . k) / sqrt(64).
-QK_SCALE = gl.constexpr(0.125 * 1.4426950408889634)
+# _long_split keeps no running softmax maximum (kv_waves.py). A score is at most
+# this product, in log2 units: at 64, a million keys' sum of exp2(score) times
+# an FP8 v stays below 2^93. FP32 holds 2^127, which leaves room for the FP8
+# rounding of q and k.
+assert Q_GAIN * HEAD * QK_SCALE < 64
 HEAD_TASKS = KV_HEADS
 MERGE_TASKS = Q_HEADS
 # The most rows of a launch whose attn tasks hand their outputs to the merge
@@ -215,8 +231,9 @@ def stages(
     a key group (:func:`_group_loop`): ``splits / 2`` tasks a request and KV
     head, which hand their outputs on as plain words and flags. A launch of
     one request then also has the ``attn_wide`` stage, as many tasks on the
-    CTAs past the attn stage's: from ``WIDE_KEYS`` cached keys they take
-    every other split (:func:`attn_task`), below they do nothing."""
+    CTAs past the attn stage's: from ``WIDE_KEYS`` cached keys
+    (``LONG_SPLIT_KEYS`` with an FP8 cache) they take every other split
+    (:func:`attn_task`), below they do nothing."""
     if merge_heads not in (1, 2) or int(GROUP) % merge_heads:
         raise ValueError(f"a merge task takes 1 or 2 q heads, got {merge_heads}")
     if zs and not (zs_handoff(rows, chain) and merge_heads == 1):
@@ -268,6 +285,22 @@ def has_paired_splits(plan, splits):
     each, one a key group (:func:`stages`' ``paired``)."""
     p = plan.plan
     return 2 * p.stage("attn").tasks == p.rows // p.chain * int(KV_HEADS) * splits
+
+
+@gluon.constexpr_function
+def is_fp8(dtype):
+    """Whether a KV cache of element type ``dtype`` is FP8, not BF16."""
+    return dtype.primitive_bitwidth == 8
+
+
+@gluon.constexpr_function
+def has_long_splits(plan, splits, fp8):
+    """Whether the attn tasks of ``plan`` take :func:`_long_split` from
+    ``LONG_SPLIT_KEYS`` cached keys: one request, two splits a task
+    (:func:`has_paired_splits`) and an FP8 cache (``fp8``). Two requests have
+    no CTA without an attn task and keep the key groups."""
+    p = plan.plan
+    return fp8 and p.rows == p.chain and has_paired_splits(plan, splits)
 
 
 @gluon.constexpr_function
@@ -626,13 +659,6 @@ def _page_copy_layout(nw):
 
 
 @gluon.jit
-def _page_of(table, c, hi):
-    """The page-table entry of key ``c``, clamped to the split's last key
-    (or key 0)."""
-    return gl.load(table + gl.maximum(gl.minimum(c, hi - 1), 0) // PAGE)
-
-
-@gluon.jit
 def _issue_page(ring, cache, page, c, hi, g, offs, half: gl.constexpr, slot):
     """Copy the page of keys ``c .. c + 64`` (entry ``page``) into half
     ``half`` of ring slot ``slot``, through a descriptor at the page: the
@@ -735,8 +761,8 @@ def _group_loop(
         # chunk i + 3's pages and chunk i + 2's copies.
         gl.barrier()
         if PAGES:
-            na = _page_of(table, c0 + 3 * BN, hi)
-            nb = _page_of(table, c0 + 3 * BN + PAGE, hi)
+            na = kv_waves.page_of(table, c0 + 3 * BN, hi)
+            nb = kv_waves.page_of(table, c0 + 3 * BN + PAGE, hi)
             _issue_chunk(
                 k_ring,
                 v_ring,
@@ -981,12 +1007,12 @@ def _first_chunks(
     pb = hi * 0
     pages = gl.zeros([BN], gl.int32, gl.SliceLayout(1, cl))
     if PAGES:
-        p0a = _page_of(table, lo, hi)
-        p0b = _page_of(table, lo + PAGE, hi)
-        p1a = _page_of(table, lo + BN, hi)
-        p1b = _page_of(table, lo + BN + PAGE, hi)
-        pa = _page_of(table, lo + 2 * BN, hi)
-        pb = _page_of(table, lo + 2 * BN + PAGE, hi)
+        p0a = kv_waves.page_of(table, lo, hi)
+        p0b = kv_waves.page_of(table, lo + PAGE, hi)
+        p1a = kv_waves.page_of(table, lo + BN, hi)
+        p1b = kv_waves.page_of(table, lo + BN + PAGE, hi)
+        pa = kv_waves.page_of(table, lo + 2 * BN, hi)
+        pb = kv_waves.page_of(table, lo + 2 * BN + PAGE, hi)
         _issue_chunk(k_ring, v_ring, 0, p0a, p0b, k_cache, v_cache, g, lo, hi, offs)
         c1 = lo + BN
         _issue_chunk(k_ring, v_ring, 1, p1a, p1b, k_cache, v_cache, g, c1, hi, offs)
@@ -1112,12 +1138,24 @@ def _rope_rows(cos_sin, L0, q_tok, k_tok, qp):
 
 
 @gluon.jit
-def attn_task(plan: gl.constexpr, length):
+def _runs_wide_tasks(n, FP8: gl.constexpr):
+    """Whether the ``attn_wide`` tasks of a launch run at ``n`` cached keys
+    (``FP8``: of an FP8 cache). attn_task starts the tasks by it, and
+    attn_stage cuts the keys of an FP8 cache by it: if the two disagreed, the
+    merge would wait for a split that no task publishes. An SGPR, so that the
+    stage's CTAs branch on a scalar."""
+    start: gl.constexpr = LONG_SPLIT_KEYS if FP8 else WIDE_KEYS
+    return wave_uniform_i32((n >= start).to(gl.int32)) != 0
+
+
+@gluon.jit
+def attn_task(plan: gl.constexpr, length, FP8: gl.constexpr):
     """``(task, half, active)`` of attn_stage on this CTA, for a plan with two
     splits a task (:func:`has_paired_splits`). ``length`` is ``seq_len`` of
     the launch's first row. An ``attn_wide`` task (:func:`stages`) is the
     attn task of its index with ``half`` 1, active only from ``WIDE_KEYS``
-    cached keys; the attn tasks have ``half`` 0."""
+    cached keys (``LONG_SPLIT_KEYS`` with ``FP8``, an FP8 cache); the attn
+    tasks have ``half`` 0."""
     task, active = schedule.stage_task(plan, "attn")
     half = 0
     if schedule.has_stage(plan, "attn_wide"):
@@ -1126,9 +1164,7 @@ def attn_task(plan: gl.constexpr, length):
         if on_wide:
             task = wide_task
             half = 1
-            # An SGPR, so that the stage's CTAs branch on a scalar.
-            wide = (length - 1 >= WIDE_KEYS).to(gl.int32)
-            active = wave_uniform_i32(wide) != 0
+            active = _runs_wide_tasks(length - 1, FP8)
     return task, half, active
 
 
@@ -1158,6 +1194,130 @@ def _stamp(mb, half, STAGE: gl.constexpr, point: gl.constexpr):
 
 
 @gluon.jit
+def _split_of(task, half):
+    """The ``(KV head, split)`` of attn task ``task`` (``half`` 0) or
+    attn_wide task ``task`` (``half`` 1) in :func:`_long_split`. Tasks 8
+    apart are on one XCD (CTAs go to the 8 XCDs in turn) and take the two KV
+    heads of the same keys, whose bytes share cache lines."""
+    return task // 8 % KV_HEADS, task // 16 * 16 + task % 8 * 2 + half
+
+
+@gluon.jit
+def _split_keys(n, s, SPLITS: gl.constexpr):
+    """The keys ``lo .. hi`` of split ``s`` of ``n`` cached keys in
+    :func:`_long_split`: whole chunks (``kv_waves.CHUNK``), the last one
+    clipped to ``n``. Splits have equally many, the first ones one more, and
+    odd splits ``LATE_CHUNKS`` less."""
+    gl.static_assert(
+        LONG_SPLIT_KEYS // kv_waves.CHUNK >= SPLITS // 2 * LATE_CHUNKS,
+        "an odd split has no chunk to give up",
+    )
+    chunks = (n + kv_waves.CHUNK - 1) // kv_waves.CHUNK
+    chunks += SPLITS // 2 * LATE_CHUNKS
+    each = chunks // SPLITS
+    more = chunks % SPLITS
+    first = s * each + gl.minimum(s, more) - s // 2 * LATE_CHUNKS
+    last = first + each + (s < more).to(gl.int32) - s % 2 * LATE_CHUNKS
+    lo = wave_uniform_i32(first * kv_waves.CHUNK)
+    return lo, wave_uniform_i32(gl.minimum(last * kv_waves.CHUNK, n))
+
+
+@gluon.jit
+def _publish_sums(mb, l, acc, g, s, SPLITS: gl.constexpr):
+    """Split ``s`` of KV head ``g`` of a launch of one request from its sums
+    ``l [64]`` and ``acc [64, 64]``, which have no running max: the plain
+    words and the flag of :func:`_publish_split`. ``acc / l`` takes one
+    reciprocal a row."""
+    out: gl.constexpr = acc.type.layout
+    r = gl.arange(0, kv_waves.ROWS, gl.SliceLayout(1, out))
+    c = gl.arange(0, HEAD, gl.SliceLayout(0, out))
+    copy = 2 * mb.row_offset(r // GROUP)
+    lse = gl.where(l > 0, gl.log2(l), float("-inf"))
+    mb.store_words("lse", copy + s * Q_HEADS + g * GROUP + r % GROUP, lse)
+    part = copy + ((s * KV_HEADS + g) * GROUP + r % GROUP) * HEAD
+    inv = 1.0 / gl.where(l > 0, l, 1.0)
+    mb.store_words("part", part[:, None] + c[None, :], acc * inv[:, None])
+    puts.raise_flag(mb, "pflag", mb.row_offset(0) + g * SPLITS + s)
+
+
+@gluon.jit
+def _long_split(
+    mb,
+    task,
+    half,
+    n,
+    table,
+    k_cache,
+    v_cache,
+    proj,
+    OWN: gl.constexpr,
+    SPLITS: gl.constexpr,
+    STAGE: gl.constexpr,
+):
+    """One split of the ``n >= LONG_SPLIT_KEYS`` cached keys of a launch of
+    one request (:func:`has_long_splits`), for every row: that of attn task
+    ``task`` (``half`` 0) or of attn_wide task ``task`` (``half`` 1).
+
+    The request has ``SPLITS`` contiguous splits a KV head, one a CTA
+    (:func:`_split_of`, :func:`_split_keys`), whose cached keys ``kv_waves``
+    takes. q scores all keys, the launch's own included, rounded once from
+    FP32 to the cache's FP8, as in the regular path's prologue."""
+    C: gl.constexpr = schedule.chain(mb.plan)
+    gl.static_assert(C * GROUP == kv_waves.ROWS, "the waves take 64 rows")
+    gl.static_assert(SPLITS % 16 == 0, "_split_of takes tasks in groups of 16")
+    KT: gl.constexpr = kv_waves.OWN_KEYS
+    nw: gl.constexpr = gl.num_warps()
+    kv_dtype: gl.constexpr = k_cache.dtype.element_ty
+    gl.static_assert(is_fp8(kv_dtype), "kv_waves counts a cached key as KV bytes")
+    g, s = _split_of(task, half)
+    lo, hi = _split_keys(n, s, SPLITS)
+    k_ring, v_ring = kv_waves.ring(kv_dtype)
+    # As in _attn_round: the pages and a projection handed on by the launch
+    # before load ahead of the copies, and the copies go before the poll.
+    pages = kv_waves.first_pages(table, lo, hi)
+    q_tok, k_tok, qp, eq, q_at, k_at, v_at = _pair_words(g, C, kv_waves.ROWS, KT, nw)
+    if not OWN:
+        got_q = gl.load(proj + (q_tok * PROJ_WORDS)[:, :, None] + q_at)
+        got_k = gl.load(proj + (k_tok * PROJ_WORDS)[:, :, None] + k_at)
+        got_v = gl.load(proj + (k_tok * PROJ_WORDS)[:, :, None] + v_at)
+    kv_waves.begin(k_ring, v_ring, pages, k_cache, v_cache, g, lo, hi)
+    if OWN:
+        got_q, got_k, got_v = mb.poll_many(
+            ("qkvg", "qkvg", "qkvg"),
+            (
+                mb.row_offset(q_tok)[:, :, None] + q_at,
+                mb.row_offset(k_tok)[:, :, None] + k_at,
+                mb.row_offset(k_tok)[:, :, None] + v_at,
+            ),
+        )
+    _stamp(mb, half, STAGE, trace.READY)
+    q_lo, q_hi = _pair_values(got_q, eq, 2)
+    inv = gl.rsqrt(gl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
+    q = gl.reshape(
+        gl.join(q_lo * inv * Q_GAIN, q_hi * inv * Q_GAIN), [kv_waves.ROWS, HEAD]
+    )
+    q8 = gl.convert_layout(q.to(kv_dtype), kv_waves.q_layout(nw))
+    k_lo, k_hi = _pair_values(got_k, eq, 2)
+    inv = gl.rsqrt(gl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
+    v_lo, v_hi = _pair_values(got_v, eq, 2)
+    own_k, own_v = kv_waves.store_own(
+        gl.reshape(gl.join(k_lo * inv, k_hi * inv), [KT, HEAD]).to(kv_dtype),
+        gl.reshape(gl.join(v_lo, v_hi), [KT, HEAD]).to(kv_dtype),
+    )
+    l_w, acc_w = kv_waves.attend(
+        q8, k_ring, v_ring, table, pages, k_cache, v_cache, g, lo, hi
+    )
+    # The last split of an attn task takes the launch's tokens: the attn_wide
+    # tasks start later.
+    if s == SPLITS - 2:
+        l_w, acc_w = kv_waves.own_step(q8, own_k, own_v, l_w, acc_w, C)
+    l, acc = kv_waves.reduce(l_w, acc_w)
+    _stamp(mb, half, STAGE, trace.COMPUTED)
+    _publish_sums(mb, l, acc, g, s, SPLITS)
+    _stamp(mb, half, STAGE, trace.END)
+
+
+@gluon.jit
 def attn_stage(
     mb,
     task,
@@ -1178,9 +1338,10 @@ def attn_stage(
 ):
     """Run attn task ``task``: :func:`_attn_round` for each split it takes.
 
-    One request's task takes one round. With two requests of two splits a task
-    (:func:`has_paired_splits`) the two lengths decide which CTA runs which
-    splits, in one of two ways:
+    One request's task takes one round, or :func:`_long_split` from
+    ``LONG_SPLIT_KEYS`` cached keys of an FP8 cache (:func:`has_long_splits`).
+    With two requests of two splits a task (:func:`has_paired_splits`) the two
+    lengths decide which CTA runs which splits, in one of two ways:
 
     * Each task runs both its splits. The low task IDs take the shorter
       request: their CTAs run gate and head tasks first, so they start later.
@@ -1192,7 +1353,8 @@ def attn_stage(
       round by ``SHARE_MARGIN``.
 
     Only the CTA of a split changes. Its keys, its output words and the order
-    of its sums are those of the request's own launch.
+    of its sums do not depend on the other request. They are those of the
+    request's own launch, unless that takes :func:`_long_split`.
 
     Args:
         half: 1 for an ``attn_wide`` task, else 0 (:func:`attn_task`).
@@ -1201,7 +1363,44 @@ def attn_stage(
     :func:`_attn_round` describes the other arguments.
     """
     _stamp(mb, half, STAGE, trace.START)
-    if has_two_paired_requests(mb.plan, SPLITS):
+    FP8: gl.constexpr = is_fp8(k_cache.dtype.element_ty)
+    if has_long_splits(mb.plan, SPLITS, FP8):
+        gl.static_assert(not ROPE, "_long_split has no RoPE")
+        n = gl.load(seq_len) - 1
+        if _runs_wide_tasks(n, FP8):
+            _long_split(
+                mb,
+                task,
+                half,
+                n,
+                table,
+                k_cache,
+                v_cache,
+                proj,
+                OWN,
+                SPLITS,
+                STAGE,
+            )
+        else:
+            _attn_round(
+                mb,
+                task,
+                0,  # the attn_wide tasks do nothing here (attn_task)
+                False,
+                seq_len,
+                table,
+                table_stride,
+                k_cache,
+                v_cache,
+                cos_sin,
+                proj,
+                ROPE,
+                OWN,
+                SPLITS,
+                LAYER_WINDOW,
+                STAGE,
+            )
+    elif has_two_paired_requests(mb.plan, SPLITS):
         tasks: gl.constexpr = KV_HEADS * (SPLITS // 2)
         gl.static_assert((tasks & (tasks - 1)) == 0, "one bit is the request")
         n0, n1 = pair
@@ -1362,7 +1561,7 @@ def _attn_round(
     # A BF16 cache's chunks copy a page at a time (whole-page splits).
     PAGES: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 16
     # The key groups score an FP8 cache's keys as stored (FP8 MFMAs).
-    FP8QK: gl.constexpr = k_cache.dtype.element_ty.primitive_bitwidth == 8
+    FP8QK: gl.constexpr = is_fp8(k_cache.dtype.element_ty)
     if GROUPED:
         # A long context takes the key groups (a BF16 cache with whole pages
         # a split, so a chunk is two whole pages). Uniform (an SGPR), so the
@@ -1370,8 +1569,13 @@ def _attn_round(
         long = wave_uniform_i32((L0 >= LONG_KEYS).to(gl.int32)) != 0
         if PAIRED:
             gl.static_assert(WIDE_KEYS >= LONG_KEYS, "wide splits: the long path")
-            wide = wave_uniform_i32((L0 >= WIDE_KEYS).to(gl.int32)) != 0
-            per = gl.where(wide, (L0 + SPLITS - 1) // SPLITS, per)
+            if has_long_splits(mb.plan, SPLITS, FP8QK):
+                # attn_stage calls this only below LONG_SPLIT_KEYS.
+                gl.static_assert(WIDE_KEYS >= LONG_SPLIT_KEYS, "no wide splits here")
+                wide: gl.constexpr = False
+            else:
+                wide = wave_uniform_i32((L0 >= WIDE_KEYS).to(gl.int32)) != 0
+                per = gl.where(wide, (L0 + SPLITS - 1) // SPLITS, per)
         if PAGES:
             per = gl.where(long, (per + PAGE - 1) // PAGE * PAGE, per)
     # The round's run of ``per`` keys: a wide split, else the task's number.

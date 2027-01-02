@@ -29,9 +29,13 @@ from test.runtime import test_deepseek_v41_cache as cache_test
 from test.runtime.test_deepseek_v41_engram import _mapping
 from test.runtime.test_deepseek_v41_model import (
     _Backend,
+    _checkpoint,
     _config,
     _ctx,
+    _eplb_mapping,
     _initialize,
+    _loader_config,
+    _loader_model,
     _quant,
 )
 
@@ -58,11 +62,11 @@ from tokenspeed.runtime.layers.attention.backends.specific.deepseek_v41 import (
 )
 from tokenspeed.runtime.layers.attention.configs.deepseek_v41 import DeepseekV41Config
 from tokenspeed.runtime.layers.linear import LinearBase
+from tokenspeed.runtime.model_loader.utils import set_default_torch_dtype
 from tokenspeed.runtime.models import deepseek_v41 as v41_model
 from tokenspeed.runtime.models.deepseek_v41 import (
     DeepseekV41Attention,
     _ReferenceFp8LinearMethod,
-    prepare_grouped_fp8_projection,
     v41_mxfp8_config,
 )
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -131,11 +135,7 @@ def _load_q_projection(attn, *, seed, scale_exponent):
     layer = attn.wq_b
     weight = _random_codes(layer.weight.shape, layer.weight.device)
     scales = _checkpoint_scales(*weight.shape, weight.device, exponent=scale_exponent)
-    loader = getattr(layer.weight, "weight_loader", None)
-    if loader is None:
-        layer.weight.data.copy_(weight)
-    else:
-        loader(layer.weight, weight)
+    layer.weight.weight_loader(layer.weight, weight)
     layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, scales)
     layer.quant_method.process_weights_after_loading(layer)
 
@@ -145,21 +145,8 @@ def _load_wo_a(attn, *, seed, scale_exponent):
     layer = attn.wo_a
     weight = _random_codes(layer.weight.shape, layer.weight.device)
     scales = _checkpoint_scales(*weight.shape, weight.device, exponent=scale_exponent)
-    expanded = scales.view(torch.float8_e8m0fnu).view(torch.uint8)
-    expanded = expanded.repeat_interleave(32, dim=0)
-    attn.wo_a_scale_inv.copy_(expanded)
-    prepared = prepare_grouped_fp8_projection(weight, expanded, attn.n_local_groups)
-    assert prepared is not None
-    if layer.weight.dtype == weight.dtype:
-        layer.weight.data.copy_(weight)
-    else:
-        layer.weight.data = weight
-    assert layer.weight.dtype == torch.float8_e4m3fn
-    if attn.wo_a_scales is None:
-        attn.wo_a_scales = prepared
-    else:
-        attn.wo_a_scales.copy_(prepared)
-    attn.wo_a_fp8 = True
+    attn.load_wo_a_fp8(weight, scales.repeat_interleave(32, dim=0))
+    attn.prepare_output_projections()
 
 
 def _load_decode_projections(attn, *, seed):
@@ -173,7 +160,6 @@ def _load_decode_projections(attn, *, seed):
         ):
             module.quant_method.process_weights_after_loading(module)
             module.quant_method.prepare_weight_scales(module)
-    attn.prepare_output_projections()
     assert attn.wo_b_fp8 and attn.wo_b_scales is not None
 
 
@@ -291,8 +277,9 @@ def _require_fused_cuda():
         pytest.skip("requires the native V4.1 fused-decode kernel")
 
 
+@pytest.mark.parametrize("layer_id", [2, 20])
 @torch.inference_mode()
-def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
+def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm, layer_id):
     """Fusing the write and overlapping it must apply query RoPE exactly once."""
     from torch.profiler import ProfilerActivity, profile
 
@@ -310,33 +297,48 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
         attn = DeepseekV41Attention(
             config,
             _mapping(0, 1, 1),
-            2,
+            layer_id,
             20,
             v41_mxfp8_config(_quant()),
-            "layers.2.attn",
+            f"layers.{layer_id}.attn",
             aux_stream=None,
         )
     _initialize(attn)
     _load_decode_projections(attn, seed=4978)
     attn.prepare_fused_decode()
+    attn.prepare_joint_compressor()
     backend, tables = _real_backend(index_topk=config.index_topk)
     hidden = torch.randn(1, config.hidden_size, dtype=torch.bfloat16, device="cuda")
     mode = ForwardMode.DECODE
     ctx = _ctx(backend, 1, mode)
-    assert attn._uses_fused_attention(ctx)
+    assert attn.fused_q_weight is not None
 
-    def decode():
-        backend.cache_pool.arena.buffer.zero_()
-        # A nonzero position makes an extra query rotation observable.
+    def read_cache():
+        pool = backend.cache_pool
+        return (
+            pool.swa(layer_id).clone(),
+            pool.global_kv(layer_id).clone(),
+            pool.index_k(layer_id).clone(),
+        )
+
+    # A nonzero position makes an extra query rotation observable.
+    req_pool_indices = torch.tensor([0], device="cuda", dtype=torch.int64)
+    seq_lens = torch.tensor([70], device="cuda", dtype=torch.int32)
+
+    def refresh(*, for_graph_replay: bool):
         backend.refresh_decode_metadata(
             1,
             1,
-            torch.tensor([0], device="cuda"),
-            torch.tensor([70], device="cuda"),
+            req_pool_indices,
+            seq_lens,
             forward_mode=mode,
             block_tables=tables,
-            for_graph_replay=False,
+            for_graph_replay=for_graph_replay,
         )
+
+    def decode():
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=False)
         positions = backend.query_metadata(mode).positions
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             output = attn(positions, hidden, ctx, reduce_output=True)
@@ -346,7 +348,7 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
             for event in prof.events()
             if event.device_type == torch.autograd.DeviceType.CUDA
         )
-        return output, backend.cache_pool.swa(2).clone(), fused_write
+        return output, read_cache(), fused_write
 
     expected, cache, fused = decode()
     assert fused
@@ -354,23 +356,51 @@ def test_fused_decode_swa_write_preserves_index_overlap(pdl_for_fp8_gemm):
     actual, written, fused = decode()
     assert not fused
     assert torch.isfinite(expected).all() and expected.count_nonzero() > 0
-    assert cache.count_nonzero() > 0
     _assert_bitwise(actual, expected)
-    _assert_bitwise(written, cache)
+    for result, reference in zip(written, cache, strict=True):
+        assert reference.count_nonzero() > 0
+        _assert_bitwise(result, reference)
+
+    backend.init_forward_metadata_capture_cuda_graph(
+        1, req_pool_indices, seq_lens, mode, block_tables=tables
+    )
+    positions = backend.query_metadata(mode).positions
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = attn(positions, hidden, ctx, reduce_output=True)
+    attn.stream_fork = v41_model.StreamFork(None)
+    for _ in range(2):
+        hidden.normal_()
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=False)
+        expected = attn(positions, hidden, ctx, reduce_output=True)
+        reference_cache = read_cache()
+        backend.cache_pool.arena.buffer.zero_()
+        refresh(for_graph_replay=True)
+        graph.replay()
+        _assert_bitwise(captured, expected)
+        for result, reference in zip(read_cache(), reference_cache, strict=True):
+            assert reference.count_nonzero() > 0
+            _assert_bitwise(result, reference)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("kvp_size", [1, 2])
+@pytest.mark.parametrize("draft", [False, True], ids=["target", "dspark"])
 @torch.inference_mode()
-def test_kvp_keeps_canonical_weights_without_unused_fused_copies(pdl_for_fp8_gemm):
+def test_qcp_projection_layout(pdl_for_fp8_gemm, kvp_size, draft):
     _require_fused_cuda()
     torch.manual_seed(4400)
     config = _supported_config()
+    if draft:
+        config.kv_source_layer_ids = config.index_source_layer_ids = []
+        config.compress_ratios = [0] * config.num_hidden_layers
     mapping = Mapping(
         rank=0,
         world_size=2,
         attn_tp_size=2,
         attn_qcp_size=2,
-        attn_kvp_size=2,
+        attn_kvp_size=kvp_size,
         dense_tp_size=1,
         moe_tp_size=1,
         moe_ep_size=2,
@@ -380,16 +410,24 @@ def test_kvp_keeps_canonical_weights_without_unused_fused_copies(pdl_for_fp8_gem
             config,
             mapping,
             1,
-            config.num_hidden_layers,
+            v41_model._ced_decoder_start(config),
             v41_mxfp8_config(_quant()),
             "layers.1.attn",
             aux_stream=None,
         )
     _initialize(attn)
     _load_decode_projections(attn, seed=4401)
-    assert mapping.attn.head_tp_size == 1 and mapping.attn.kvp_size == 2
+    assert mapping.attn.head_tp_size == 1 and mapping.attn.kvp_size == kvp_size
     assert attn.wo_a_fp8 and attn.wq_b.weight.dtype == torch.float8_e4m3fn
+    query = attn.wq_b.weight.clone()
+    output = attn.wo_a.weight.clone()
     attn.prepare_fused_decode()
+    if draft and kvp_size == 1:
+        assert attn.fused_q_weight.data_ptr() == attn.wq_b.weight.data_ptr()
+        assert attn.fused_wo_a_weight.data_ptr() == attn.wo_a.weight.data_ptr()
+        return
+    _assert_bitwise(attn.wq_b.weight, query)
+    _assert_bitwise(attn.wo_a.weight, output)
     assert all(
         t is None
         for t in (
@@ -402,22 +440,18 @@ def test_kvp_keeps_canonical_weights_without_unused_fused_copies(pdl_for_fp8_gem
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("seed", [4100, 4110, 4120])
+@pytest.mark.parametrize(
+    "seed,window", [(4100, False), (4110, False), (4120, False), (4250, True)]
+)
 @torch.inference_mode()
-def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
-    pdl_for_fp8_gemm, monkeypatch, seed
+def test_fused_decode_and_prefill_match_canonical(
+    pdl_for_fp8_gemm, monkeypatch, seed, window
 ):
     _require_fused_cuda()
     attn = _attention(seed=seed)
     if attn.wq_b.weight.dtype != torch.float8_e4m3fn:
         pytest.skip("fused decode requires canonical FP8 Q weights")
     _load_decode_projections(attn, seed=seed + 1)
-    canonical = (
-        attn.wq_b.weight.clone(),
-        attn.wq_b.weight_scale_inv.clone(),
-        attn.wo_a.weight.clone(),
-        attn.wo_a_scales.clone(),
-    )
     hidden = torch.randn(1, 128, device="cuda", dtype=torch.bfloat16)
 
     # Observe the actual wo_b operands while running the real projection. Each
@@ -456,8 +490,23 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
         ).flatten(-2)
         return x @ weight.T
 
-    plain_backend, plain_tables = _real_backend()
-    plain_decode = _decode(attn, plain_backend, plain_tables, hidden)
+    if window:
+        from test.runtime.test_deepseek_v41_dspark import (
+            _history_slots,
+            _window_backend,
+        )
+
+        positions = torch.tensor([128], device="cuda")
+        history = _history_slots(positions - 1, 128, 64)
+        cache = torch.randn(3, 64, 512, dtype=torch.bfloat16, device="cuda")
+
+    def decode():
+        if not window:
+            return _decode(attn, *_real_backend(), hidden)
+        backend = _window_backend(positions, cache, history, 1, 64)
+        return attn(positions, hidden, _ctx(backend, 1, ForwardMode.DECODE), True)
+
+    plain_decode = decode()
     plain_reference = projection_reference(projection_inputs[-1])
     torch.testing.assert_close(
         plain_decode.float(),
@@ -490,8 +539,7 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
             attn.fused_wo_a_scales,
         )
     )
-    fused_backend, fused_tables = _real_backend()
-    fused_decode = _decode(attn, fused_backend, fused_tables, hidden)
+    fused_decode = decode()
     assert (
         fused_attention_outputs
     ), "The numeric comparison must execute fused attention"
@@ -537,16 +585,36 @@ def test_fused_decode_matches_canonical_and_keeps_prefill_weights(
     # comparison above.
     prefill_delta = (fused_prefill.float() - plain_prefill.float()).norm(dim=-1)
     assert torch.all(prefill_delta / plain_prefill.float().norm(dim=-1) < 0.055)
-    for actual, expected in zip(
-        (
-            attn.wq_b.weight,
-            attn.wq_b.weight_scale_inv,
-            attn.wo_a.weight,
-            attn.wo_a_scales,
-        ),
-        canonical,
-    ):
-        _assert_bitwise(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_fused_projection_checkpoint_reload(monkeypatch, pdl_for_fp8_gemm):
+    """A runtime shard retains the permuted codes. A raw reload permutes once."""
+    _require_fused_cuda()
+    config = _loader_config()
+    config.num_attention_heads, config.o_groups = 64, 8
+    config.head_dim, config.qk_rope_head_dim = 512, 64
+    config.q_lora_rank = config.o_lora_rank = 128
+    config.index_n_heads, config.index_head_dim = 32, 128
+    config.engram_layer_ids, config.engram_num_embeddings = [], []
+    mapping = _eplb_mapping(0, 2)
+    with set_default_torch_dtype(torch.bfloat16):
+        model = _loader_model(monkeypatch, config, 0, "cuda", mapping=mapping)
+        restored = _loader_model(monkeypatch, config, 0, "cuda", mapping=mapping)
+    weights = _checkpoint(config)
+    model.load_weights(weights.items())
+    restored.load_state_dict(model.state_dict())
+    restored.post_load_weights()
+    model.load_weights(reversed(weights.items()))
+    for layer, copy in zip(model.model.layers, restored.model.layers, strict=True):
+        attn = layer.attn
+        assert attn.fused_q_weight.data_ptr() == attn.wq_b.weight.data_ptr()
+        assert attn.fused_wo_a_weight.data_ptr() == attn.wo_a.weight.data_ptr()
+        _assert_bitwise(copy.attn.fused_q_weight, attn.fused_q_weight)
+        _assert_bitwise(copy.attn.fused_wo_a_weight, attn.fused_wo_a_weight)
+        _assert_bitwise(copy.attn.fused_q_scales, attn.fused_q_scales)
+        _assert_bitwise(copy.attn.fused_wo_a_scales, attn.fused_wo_a_scales)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -557,7 +625,10 @@ def test_fused_decode_graph_sees_in_place_weight_refresh(pdl_for_fp8_gemm):
     if attn.wq_b.weight.dtype != torch.float8_e4m3fn:
         pytest.skip("fused decode requires canonical FP8 Q weights")
     _load_decode_projections(attn, seed=4201)
+    q_ptr, o_ptr = attn.wq_b.weight.data_ptr(), attn.wo_a.weight.data_ptr()
     attn.prepare_fused_decode()
+    assert attn.fused_q_weight.data_ptr() == q_ptr
+    assert attn.fused_wo_a_weight.data_ptr() == o_ptr
     prepared = (
         attn.fused_q_weight,
         attn.fused_q_scales,

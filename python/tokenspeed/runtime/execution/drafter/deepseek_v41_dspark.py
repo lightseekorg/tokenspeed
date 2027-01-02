@@ -90,14 +90,18 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_WINDOW_SIZE,
 )
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     DsparkSampledWorkspace,
     dspark_greedy_workspace,
     dspark_sampled_workspace,
+    sample_dspark_block_deepinfer,
     sample_dspark_block_greedy,
     sample_dspark_block_sampled_inplace,
     uses_sampled_dspark_proposals,
 )
+from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
+from tokenspeed.runtime.sampling.registry import resolve_sampling_backend_class
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
@@ -280,6 +284,8 @@ class DeepseekV41DSpark(BaseDrafter):
     supports_dp_local_graph: bool = True
     supports_block_vocab_projection = True
     shares_target_embed_head = True
+    # dspark_anchors bounds each decode row's accepted length below by 1.
+    clamps_accept_lengths = True
     supports_speculative_sampling = True
 
     def __init__(
@@ -330,7 +336,9 @@ class DeepseekV41DSpark(BaseDrafter):
         # bind_sampling_backend allocates only the selected sampler's workspace.
         self.candidates: torch.Tensor | None = None
         self.partials: torch.Tensor | None = None
-        self._sampled_workspace: DsparkSampledWorkspace | None = None
+        self._sampled_workspace: (
+            DsparkSampledWorkspace | DeepInferSamplingBackend | None
+        ) = None
         self._context_aux_stream: Any | None = self.model.aux_stream
         self._context_device_module: Any | None = (
             torch.get_device_module(self._context_aux_stream.device)
@@ -364,7 +372,9 @@ class DeepseekV41DSpark(BaseDrafter):
                     enabled=True,
                     min_batch_size=self.adaptive_min_batch_size,
                     verify_width=self.spec_num_tokens,
-                    min_gain=0.02,
+                    min_gain=resolve_sampling_backend_class(
+                        global_server_args_dict["sampling_backend"]
+                    ).dspark_adaptive_min_gain,
                     reserve_padding_anchors=True,
                 )
             )
@@ -430,7 +440,7 @@ class DeepseekV41DSpark(BaseDrafter):
         for slot, host in enumerate(buffers.packet_hosts):
             if host is packet:
                 # The ring slot stays busy until its upload has completed.
-                event = torch.cuda.Event()
+                event = torch.get_device_module(self.device).Event()
                 event.record()
                 buffers.packet_events[slot] = event
         self.prepare_verify_budget_layout(
@@ -469,12 +479,6 @@ class DeepseekV41DSpark(BaseDrafter):
         # The Markov argmax is a deterministic target-vocabulary ID.
         return True
 
-    def _clamp_output_ids(self, tokens: torch.Tensor) -> None:
-        # Clamping point proposals before publication would hide invalid draw IDs.
-        if self.runtime_states is not None and self.runtime_states.point_proposals:
-            tokens = tokens[:, :1]
-        tokens.clamp_(0, int(self.vocab_size) - 1)
-
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None:
             return
@@ -504,7 +508,8 @@ class DeepseekV41DSpark(BaseDrafter):
             raise ValueError("V4.1 DSpark requires dense draft_probs")
         if not uses_sampled_dspark_proposals(type(sampling_backend)):
             raise ValueError(
-                "sampled V4.1 DSpark requires flashinfer, flashinfer_full or sonic"
+                "sampled V4.1 DSpark requires --sampling-backend "
+                "flashinfer, sonic or deepinfer"
             )
         if self.draft_model.mapping.attn.tp_size > 1:
             if self.adaptive_verify is not None:
@@ -513,6 +518,9 @@ class DeepseekV41DSpark(BaseDrafter):
                 raise ValueError(
                     "Sampled DSpark requires a replicated Markov projection"
                 )
+        if isinstance(sampling_backend, DeepInferSamplingBackend):
+            self._sampled_workspace = sampling_backend
+            return
         # Packing changes the target layout only. The Markov walk always
         # writes every conditional proposal in the fixed-width slot.
         vocab_size = int(self.vocab_size)
@@ -567,6 +575,10 @@ class DeepseekV41DSpark(BaseDrafter):
         self._invalidate_device_budget()
         if self.confidence_scores is not None:
             self.confidence_scores.fill_(float("inf"))
+        monokernel = self.draft_model.monokernel
+        if monokernel is not None:
+            # The draft launches' heap copy of the shared embedding shard.
+            monokernel.refresh_embedding()
 
     def verify_candidates(self) -> torch.Tensor:
         if self._verify_candidates is None:
@@ -746,7 +758,7 @@ class DeepseekV41DSpark(BaseDrafter):
                 block_tables=tables,
                 num_tokens=num_tokens,
                 decode_query_indptr=ctx.decode_query_indptr,
-                for_graph_replay=torch.cuda.is_current_stream_capturing(),
+                for_graph_replay=is_current_stream_capturing(ib.input_ids_buf.device),
             )
             yield
         finally:
@@ -855,6 +867,9 @@ class DeepseekV41DSpark(BaseDrafter):
             buffers: Persistent budget buffer bundle for ``graph_bs``.
             graph_bs: Captured decode graph batch size to build tables for.
         """
+        # Only the DP-local CUDA policy consumes a device calibration table.
+        if torch.device(self.device).type == "npu":
+            return
         costs = self.adaptive_verify.costs
         policy_ms = costs.policy_ms("default")
         matching = sorted(
@@ -1094,7 +1109,7 @@ class DeepseekV41DSpark(BaseDrafter):
             return full
         buffers = self._verify_budget_buffers[padded_bs]
         tp = int(self.draft_model.mapping.attn.tp_size)
-        if self.dp_local_graph and tp == 1:
+        if self.dp_local_graph and tp == 1 and buffers.device_cal is not None:
             self._poll_device_budget(buffers)
             completed = self._matching_device_budget(
                 buffers, actual_bs=actual_bs, padded_bs=padded_bs
@@ -1269,6 +1284,17 @@ class DeepseekV41DSpark(BaseDrafter):
                 draft_width=self.block_size,
             )
         self._verify_budget_buffers[graph_bs] = buffers
+        device = torch.device(self.device)
+        module = torch.get_device_module(device)
+        has_padding = self.dp_local_graph or self.draft_model.mapping.attn.dp_size > 1
+        # The selected budget uses delayed feedback. Allocate that budget
+        # with the confidence of the drafts being verified this round.
+        use_latest = (
+            has_padding
+            or resolve_sampling_backend_class(
+                global_server_args_dict["sampling_backend"]
+            ).dspark_uses_latest_confidence
+        )
         for capacity in self.decode_graph_query_capacities(graph_bs):
             if capacity == graph_bs * self.spec_num_tokens:
                 continue
@@ -1282,41 +1308,51 @@ class DeepseekV41DSpark(BaseDrafter):
                     indptr_out=self._verify_indptr[: graph_bs + 1],
                     counts_out=buffers.counts,
                     valid_out=buffers.valid,
-                    active_count=(
-                        buffers.packet[2:3]
-                        if self.dp_local_graph
-                        or self.draft_model.mapping.attn.dp_size > 1
-                        else None
-                    ),
-                    latest_scores=(
-                        self.confidence_scores
-                        if self.dp_local_graph
-                        or self.draft_model.mapping.attn.dp_size > 1
-                        else None
-                    ),
+                    active_count=buffers.packet[2:3] if has_padding else None,
+                    latest_scores=self.confidence_scores if use_latest else None,
                     request_slots=(
                         self.input_buffers.req_pool_indices_buf[:graph_bs]
-                        if self.dp_local_graph
-                        or self.draft_model.mapping.attn.dp_size > 1
+                        if use_latest
                         else None
                     ),
                 )
 
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            stream.wait_stream(module.current_stream())
+            with module.stream(stream):
                 for _ in range(3):
                     _allocate()
-            torch.cuda.current_stream().wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with self.memory_saver_adapter.cuda_graph(
-                graph, pool=pool, stream=stream, tag="cuda_graph"
-            ):
+            module.current_stream().wait_stream(stream)
+            if device.type == "npu":
+                graph = module.NPUGraph()
+                capture = (
+                    self.memory_saver_adapter.npu_graph(
+                        graph,
+                        pool=pool,
+                        stream=stream,
+                        tag="acl_graph",
+                        policy=self.draft_model_runner.server_args.acl_graph_memory_policy,
+                        pool_scope="decode",
+                        auto_dispatch_capture=False,
+                    )
+                    if global_server_args_dict["enable_memory_saver"]
+                    else module.graph(graph, pool=pool, stream=stream)
+                )
+            else:
+                graph = module.CUDAGraph()
+                capture = self.memory_saver_adapter.cuda_graph(
+                    graph, pool=pool, stream=stream, tag="cuda_graph"
+                )
+            with capture:
                 _allocate()
             self._verify_budget_graphs[(graph_bs, capacity)] = graph
         self._verify_layout_counts = None
         self._restore_verify_calibration(graph_bs)
         self._sync_device_calibration(buffers, graph_bs)
-        if self.dp_local_graph and int(self.draft_model.mapping.attn.tp_size) == 1:
+        if (
+            self.dp_local_graph
+            and int(self.draft_model.mapping.attn.tp_size) == 1
+            and device.type == "cuda"
+        ):
             # Warm the serving-time device budget kernel for this bucket so
             # finish_round never triggers Triton JIT compilation while serving.
             # Reuse InputBuffers slices and device_decision so pointer dtypes
@@ -1369,6 +1405,10 @@ class DeepseekV41DSpark(BaseDrafter):
         if self._verify_cache_initialized:
             return
         self._verify_cache_initialized = True
+        # The persistent profile key below identifies CUDA devices by UUID.
+        # Ascend calibrates its ACL graphs locally at startup.
+        if torch.device(self.device).type == "npu":
+            return
         import tokenspeed_engine
         import tokenspeed_kernel
 
@@ -1402,6 +1442,22 @@ class DeepseekV41DSpark(BaseDrafter):
             try:
                 args = self.draft_model_runner.server_args
                 model_config = self.draft_model_runner.model_config
+                backend_cls = resolve_sampling_backend_class(
+                    global_server_args_dict["sampling_backend"]
+                )
+                if (
+                    backend_cls.dspark_uses_latest_confidence
+                    and backend_cls.dspark_adaptive_min_gain == 0.0
+                ):
+                    verify_allocation = "current-confidence-zero-min-gain"
+                elif backend_cls.dspark_uses_latest_confidence:
+                    verify_allocation = f"current-confidence-min-gain-{backend_cls.dspark_adaptive_min_gain}"
+                elif backend_cls.dspark_adaptive_min_gain == 0.02:
+                    verify_allocation = "native"
+                else:
+                    verify_allocation = (
+                        f"native-min-gain-{backend_cls.dspark_adaptive_min_gain}"
+                    )
                 identity = {
                     "schema": 4,
                     "measurement": (
@@ -1437,6 +1493,7 @@ class DeepseekV41DSpark(BaseDrafter):
                     "draft_moe_backend": args.draft_moe_backend,
                     "graph_step": self.verify_graph_token_step,
                     "verify_width": self.spec_num_tokens,
+                    "verify_allocation": verify_allocation,
                     "calibration": {
                         "context_endpoints": STARTUP_CONTEXT_ENDPOINTS,
                         "include_context_limit": True,
@@ -1645,7 +1702,7 @@ class DeepseekV41DSpark(BaseDrafter):
             )
             host = buffers.free_device_slots.popleft()
             host.copy_(buffers.device_decision, non_blocking=True)
-            event = torch.cuda.Event()
+            event = torch.get_device_module(self.device).Event()
             event.record()
             buffers.pending_device.append(
                 _PendingDeviceBudget(
@@ -1687,7 +1744,7 @@ class DeepseekV41DSpark(BaseDrafter):
             )
         host.copy_(scores, non_blocking=True)
         contexts.copy_(self.input_buffers.seq_lens_buf[: ctx.bs], non_blocking=True)
-        event = torch.cuda.Event()
+        event = torch.get_device_module(self.device).Event()
         event.record()
         self.adaptive_verify.enqueue(
             snapshot,
@@ -1805,12 +1862,24 @@ class DeepseekV41DSpark(BaseDrafter):
         logits_input = (
             draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
         )
-        base_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        fp8 = (
+            self.lm_head.fp8_weight
+            if isinstance(self.lm_head, ParallelLMHead)
+            else None
+        )
+        base_logits = self.model.local_base_logits(
+            logits_input,
+            self.lm_head.weight,
+            None if fp8 is None else (fp8, self.lm_head.fp8_scale),
+        )
         if step_major:
             # Keep each step contiguous for zero-copy DeepGEMM and argmax.
             base_logits = base_logits.transpose(0, 1)
         if self._sampled_workspace is not None and mapping.attn.tp_size > 1:
             base_logits = all_gather(base_logits, mapping.attn.tp_group, dim=-1)
+            # The shared head may pad to TP * 64 while the replicated Markov
+            # projection pads only to 64. Only trailing padding differs.
+            base_logits = base_logits[..., :markov_vocab]
         return base_logits
 
     def _propose(
@@ -1844,25 +1913,57 @@ class DeepseekV41DSpark(BaseDrafter):
                 "DSpark base logits do not span the Markov projection's "
                 f"vocabulary: {base_logits.shape[-1]} != {markov_vocab}"
             )
+        monokernel = getattr(self.model, "monokernel", None)
         if self._sampled_workspace is None:
             assert self.candidates is not None
-            sample_dspark_block_greedy(
-                base_logits,
-                bonus,
-                self.model.markov_head,
-                # The walk follows the Markov projection's local vocabulary.
-                self.model.markov_projection,
-                self.tp_group,
-                self.candidates,
-                self.partials,
-                tokens[:, 1:],
-                mutate_logits=True,
-            )
+            # The draft monokernel's walk samples the block in one launch.
+            if monokernel is None or not monokernel.draft_walk(
+                base_logits, bonus, tokens[:, 1:]
+            ):
+                sample_dspark_block_greedy(
+                    base_logits,
+                    bonus,
+                    self.model.markov_head,
+                    # The walk follows the Markov projection's local vocabulary.
+                    self.model.markov_projection,
+                    self.tp_group,
+                    self.candidates,
+                    self.partials,
+                    tokens[:, 1:],
+                    mutate_logits=True,
+                )
             if (
                 self.runtime_states is not None
                 and self.runtime_states.draft_probs is not None
             ):
                 self.runtime_states.record_point_proposals(write_slots, tokens[:, 1:])
+        elif isinstance(self._sampled_workspace, DeepInferSamplingBackend):
+            assert (
+                self.runtime_states is not None
+                and self.runtime_states.draft_probs is not None
+                and self.runtime_states.draft_sample_ids is not None
+            )
+            sample_dspark_block_deepinfer(
+                base_logits,
+                bonus,
+                self.model.markov_head,
+                slots,
+                write_slots,
+                start_pos,
+                self.runtime_states.draft_probs,
+                self._sampled_workspace,
+                self.model.local_base_logits,
+                tokens[:, 1:],
+            )
+            active = (write_slots != self.runtime_states.draft_probs.shape[0] - 1)[
+                :, None
+            ]
+            recorded = torch.where(
+                active,
+                tokens[:, 1:],
+                self.runtime_states.draft_sample_ids[-1, : self.block_size],
+            )
+            self.runtime_states.record_draft_samples(write_slots, recorded, step=0)
         else:
             assert (
                 self.runtime_states is not None
@@ -2126,8 +2227,7 @@ class DeepseekV41DSpark(BaseDrafter):
         finally:
             self._join_context_write()
         self._draft_blocks(base_ctx, start_pos, next_tokens)
-        self._clamp_output_ids(next_tokens[:num_prefill_outputs])
-        self._clamp_output_ids(next_tokens[num_extends:])
+        # The executor's publication bounds the rows to the vocabulary.
         return next_tokens
 
     @torch.inference_mode()
@@ -2260,6 +2360,7 @@ class DeepseekV41DSpark(BaseDrafter):
             return
         arena = runner.token_to_kv_pool.arena
         device = torch.device(runner.device)
+        module = torch.get_device_module(device)
         group = (
             drafter._verification_host_group
             if len(drafter._verification_group) > 1
@@ -2438,6 +2539,10 @@ class DeepseekV41DSpark(BaseDrafter):
                                         torch.iinfo(torch.int32).max
                                     )
                                     prepare_metadata(q)
+                                    if device.type == "npu":
+                                        runner.update_npu_graph_lengths(
+                                            graphs[q], ib.seq_lens_buf[:bs]
+                                        )
 
                                 rank_sizes = [bs] * len(drafter._verification_group)
 
@@ -2479,9 +2584,9 @@ class DeepseekV41DSpark(BaseDrafter):
                                     raise RuntimeError(
                                         "non-finite synthetic startup profile"
                                     )
-                            torch.cuda.synchronize(device)
+                            module.synchronize(device)
                     finally:
-                        torch.cuda.synchronize(device)
+                        module.synchronize(device)
                         arena.zero_blocks(blocks)
                         executor.nan_guard.reset(0)
                         drafter.adaptive_verify.costs.install(
@@ -2516,7 +2621,7 @@ class DeepseekV41DSpark(BaseDrafter):
                         )
                     lower = context + 1
         finally:
-            torch.cuda.synchronize(device)
+            module.synchronize(device)
             drafter.adaptive_verify.feedback = old_feedback
             drafter.adaptive_verify.costs.install(
                 "default",

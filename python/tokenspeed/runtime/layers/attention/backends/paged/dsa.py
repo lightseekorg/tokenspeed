@@ -141,9 +141,12 @@ _LOGGED_SPARSE_LEAVES: set[tuple] = set()
 _OWNED_INDEX_COLUMN_ALIGN = 16
 
 # Sparse prefills of at least this many rows attend every head on a row shard;
-# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300
-# and above ~3.3k rows of a fresh prompt on gfx950.
+# at TP8 the exchanges cost less than the core saves above ~3k rows on GB300.
 _ROW_SHARD_MIN_ROWS = 4096
+# The gfx950 minimum where a split at least halves the count of 16-head tiles.
+# Served GLM-5.4 (64 heads, TP8, MI350X): a fresh prompt loses at 2816 rows and
+# gains at 3072; with 32k cached tokens it gains from 2560, the lowest measured.
+_GFX950_ROW_SHARD_MIN_ROWS = 3072
 # Measured crossover (short-extend A/B on K3.1): 128-512 rows on 32k-64k keep the sharded arm, 2000 on 64k does not.
 _ROW_SHARD_HISTORY_TOKENS_PER_ROW = 48
 
@@ -492,8 +495,12 @@ class DSABackend(PagedAttentionBackend):
         self._row_shard_prefill = (
             row_shard and len(self.kvp_group) == 1 and platform.is_nvidia
         )
-        # The gfx950 core reads the selection once per tile of 16 heads. This
-        # checks its geometry; configure_runtime asks the registry for the core.
+        # On gfx950 the split pays from 3072 rows when it at least halves the
+        # 16-head tiles. Measured at TP8: 64 heads (8 tiles to 4) gain there, 96
+        # heads (8 to 6) lose on a fresh prompt. This checks the core's geometry;
+        # configure_runtime asks the registry for the core.
+        split_tiles = math.ceil(self.num_attention_heads / 16)
+        local_tiles = spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
         self._gfx950_row_shard = (
             row_shard
             and (len(self.kvp_group) == 1 or dsa_kvp_history_prefill(config))
@@ -503,8 +510,12 @@ class DSABackend(PagedAttentionBackend):
             and config.kv_cache_quant_method != "per_token_head"
             and (self.kv_lora_rank, self.qk_rope_head_dim) == (512, 64)
             and self.num_local_heads * spec.attn_tp_size == self.num_attention_heads
-            and math.ceil(self.num_attention_heads / 16)
-            < spec.attn_tp_size * math.ceil(self.num_local_heads / 16)
+            and split_tiles < local_tiles
+        )
+        self._gfx950_row_shard_min_rows = (
+            _GFX950_ROW_SHARD_MIN_ROWS
+            if 2 * split_tiles <= local_tiles
+            else _ROW_SHARD_MIN_ROWS
         )
         if self._row_shard_prefill:
             # NCCL connects the exchange's peers on its first all-to-all.
@@ -2939,7 +2950,7 @@ class DSABackend(PagedAttentionBackend):
         return (
             self._gfx950_row_shard
             and self._row_shard_prefill
-            and q.shape[0] >= _ROW_SHARD_MIN_ROWS
+            and q.shape[0] >= self._gfx950_row_shard_min_rows
             and q.dtype == torch.bfloat16
         )
 

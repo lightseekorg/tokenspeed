@@ -25,6 +25,7 @@ fp32 reference."""
 
 import os
 import sys
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -97,7 +98,9 @@ def _lane_router():
         consumed_group_ids=(FULL,),
     )
     router.set_cache_pool(_router_pool())
-    lanes = Eagle4TreeLanes(2, 3, 4, torch.device("cpu"), slides=True)
+    lanes = Eagle4TreeLanes(
+        2, 3, 4, torch.device("cpu"), slides=True, allocation_region=nullcontext
+    )
     router.bind_tree_draft(lanes)
     router.init_cuda_graph_state(4)
     return router, leaf, lanes
@@ -263,7 +266,12 @@ def test_trtllm_lanes_match_reference(topk, steps, frozen, poison, kv_dtype):
     router.set_cache_pool(pool)
     router.init_cuda_graph_state(8)
     lanes = Eagle4TreeLanes(
-        topk, steps, 8, torch.device("cuda"), slides=frozen is not None
+        topk,
+        steps,
+        8,
+        torch.device("cuda"),
+        slides=frozen is not None,
+        allocation_region=nullcontext,
     )
     router.bind_tree_draft(lanes)
     lengths = torch.tensor(frontier, dtype=torch.int32, device="cuda")

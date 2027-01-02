@@ -62,7 +62,10 @@ from tokenspeed.runtime.execution.memory_delta import (
 )
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import ForwardLogprobs
-from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
+from tokenspeed.runtime.layers.attention.backends.base import (
+    AttentionBackend,
+    tree_verify_query_width,
+)
 from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
     BatchBlockTables,
 )
@@ -1332,6 +1335,7 @@ class ForwardStepRunner:
             self.input_buffers.state_write_req_pool_indices_buf[:bs].fill_(
                 self.input_buffers.state_write_padding_pool_index
             )
+            self.input_buffers.mark_tails_dirty(bs=bs)
             self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
             if self.in_graph_decode_refresh_enabled:
                 self.reset_decode_step_ctrl()
@@ -1525,6 +1529,7 @@ class ForwardStepRunner:
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+                self.input_buffers.mark_tails_dirty(bs=bs)
                 self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
                 if self.in_graph_decode_refresh_enabled:
                     self.reset_decode_step_ctrl()
@@ -2123,6 +2128,18 @@ class ForwardStepRunner:
                 self._decode_query_tokens or padded_bs * self.max_tokens_per_req
             )
             packed = query_tokens != padded_bs * self.max_tokens_per_req
+            if self.config.spec_draft_tree and verify_layout is None and bs > 0:
+                # A tree verify's commit reads the verify at the rows per
+                # request declared since its metadata refresh
+                # (set_verify_query_width; one row is the root verify). A
+                # replay runs none of the backend's Python, so these rows are
+                # its only host-side signal of the graph's width (an eager
+                # forward checks its own against the same rule).
+                self.attn_backend.set_verify_query_width(
+                    tree_verify_query_width(
+                        padded_bs, query_tokens // padded_bs, self.max_tokens_per_req
+                    )
+                )
             if self._expert_load_rows is not None:
                 if packed:
                     self._expert_load_rows.validate_packed()
@@ -2130,6 +2147,7 @@ class ForwardStepRunner:
                         self.drafter.mark_packed_verify_rows(
                             self._expert_load_rows.rows(query_tokens), bs=bs
                         )
+                    self._expert_load_rows.mark_dirty(query_tokens)
                 elif self.dp_local_graph:
                     self._expert_load_rows.mark_local(
                         query_tokens, bs * self.max_tokens_per_req
@@ -2195,6 +2213,13 @@ class ForwardStepRunner:
                 if self._expert_load_rows is not None:
                     self._expert_load_rows.clear()
                 if padded_bs != bs:
+                    if self.config.spec_draft_tree:
+                        # _compact_accepted_tree shifts positions_buf for
+                        # padding rows inside the captured graph; force the
+                        # next pure-decode step to scrub the padded tail.
+                        self.input_buffers.mark_tails_dirty(
+                            num_tokens=padded_bs * self.max_tokens_per_req
+                        )
                     ctx.bs = bs
                     ctx.output_layout = live_output_layout
 

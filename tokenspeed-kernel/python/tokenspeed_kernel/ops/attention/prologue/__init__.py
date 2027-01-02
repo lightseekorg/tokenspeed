@@ -75,18 +75,38 @@ from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
     SelectedKernel,
+    resolve_kernel_override,
     select_kernel,
     spec_matches_shape_traits,
     spec_matches_traits,
 )
-from tokenspeed_kernel.signature import dense_tensor_format, format_signature
+from tokenspeed_kernel.signature import (
+    FormatSignature,
+    dense_tensor_format,
+    format_signature,
+)
+
+
+def _select(
+    mode: str,
+    signature: FormatSignature,
+    traits: tuple[tuple[str, object], ...],
+    features: frozenset[str],
+    solution: str | None,
+    override: str | None,
+) -> SelectedKernel:
+    """Select the kernel for a request. An override from the environment or
+    ``kernel_override`` can change between calls, so it is part of the key."""
+    override = resolve_kernel_override("attention", mode, override)
+    return _select_cached(mode, signature, traits, features, solution, override)
 
 
 @lru_cache(maxsize=4096)
-def _select(
+def _select_cached(
     mode: str,
-    dtype: torch.dtype,
+    signature: FormatSignature,
     traits: tuple[tuple[str, object], ...],
     features: frozenset[str],
     solution: str | None,
@@ -95,11 +115,10 @@ def _select(
     """Select the kernel for a request, once per distinct request; an override
     may name only a kernel this platform runs whose traits cover the request,
     since solutions drop inputs their traits exclude."""
-    role = "q" if mode == "gqa_prologue" else "query"
     kernel = select_kernel(
         "attention",
         mode,
-        format_signature(**{role: dense_tensor_format(dtype)}),
+        signature,
         features=features,
         traits=dict(traits),
         solution=solution,
@@ -112,7 +131,7 @@ def _select(
         and spec_matches_traits(spec, dict(traits))
         and spec_matches_shape_traits(spec, dict(traits))
     ):
-        raise ValueError(
+        raise NoKernelFoundError(
             f"{kernel.name} does not serve attention.{mode} with {dict(traits)}"
         )
     return kernel
@@ -199,7 +218,12 @@ def gqa_prologue(
         else frozenset()
     )
     kernel = _select(
-        "gqa_prologue", q.dtype, tuple(traits.items()), features, solution, override
+        "gqa_prologue",
+        format_signature(q=dense_tensor_format(q.dtype)),
+        tuple(traits.items()),
+        features,
+        solution,
+        override,
     )
     shape_params = {
         "num_tokens": num_tokens,
@@ -223,6 +247,180 @@ def gqa_prologue(
             query_dtype=query_dtype,
             return_kv=return_kv,
             enable_pdl=pdl_enabled(),
+        )
+
+
+def _select_projection_prologue(
+    num_tokens: int,
+    rows_dtype: torch.dtype,
+    weight: torch.Tensor,
+    *,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    solution: str | None,
+    override: str | None,
+) -> SelectedKernel:
+    # ``cache`` may be another target kind (MLA's); no kernel serves those.
+    if not isinstance(cache, HeadKVCache) or not isinstance(norm, HeadNorm | None):
+        raise NoKernelFoundError("fp8_projection_prologue takes per-head K/V rows")
+    # The weight rows are Q | K | V | gate, the gate as wide as Q.
+    kv_columns = 2 * cache.k_cache.shape[-2] * cache.head_dim
+    if (
+        weight.ndim != 2
+        or not weight.is_contiguous()
+        # K/V heads are at most as many as query heads.
+        or not 0 < 2 * kv_columns <= weight.shape[0]
+        or (weight.shape[0] - kv_columns) % (2 * cache.head_dim)
+    ):
+        raise NoKernelFoundError(
+            f"fp8_projection_prologue needs a contiguous Q | K | V | gate weight "
+            f"with {kv_columns} K/V rows, got {tuple(weight.shape)}"
+        )
+    traits = {
+        "num_tokens": num_tokens,
+        "num_columns": weight.shape[0],
+        "hidden_size": weight.shape[1],
+        "head_dim": cache.head_dim,
+        "has_norm": norm is not None,
+        "norm_weight_offset": None if norm is None else norm.weight_offset,
+        "round_before_rope": norm is not None and norm.round_before_rope,
+        "batch_invariant": norm is not None and norm.batch_invariant,
+        "kv_format": cache.format.value,
+        "same_kv_strides": cache.k_cache.stride() == cache.v_cache.stride(),
+        "query_dtype": query_dtype,
+        "mrope": rotary is not None and rotary.positions.ndim == 2,
+        "partial_rotary": rotary is not None and rotary.rotary_dim != cache.head_dim,
+        "rope_style": "none" if rotary is None else rotary.style.value,
+        "rope_table_below_2gb": rotary is None or rotary.cos_sin_cache.nbytes < 2**31,
+    }
+    return _select(
+        "fp8_projection_prologue",
+        format_signature(
+            rows=dense_tensor_format(rows_dtype),
+            weight=dense_tensor_format(weight.dtype),
+        ),
+        tuple(traits.items()),
+        frozenset(),
+        solution,
+        override,
+    )
+
+
+def fp8_projection_prologue_folds(
+    num_tokens: int,
+    weight: torch.Tensor,
+    *,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    solution: str | None,
+    override: str | None,
+) -> bool:
+    """Whether :func:`fp8_projection_prologue` takes this request, with the
+    rows quantized to FP8 E4M3.
+
+    Args:
+        num_tokens: Rows of the forward.
+        weight: The FP8 ``[N, K]`` weight of the packed projection.
+        norm, rotary, cache, query_dtype: As :func:`gqa_prologue` takes them.
+        solution: Optional registered solution name.
+        override: Optional exact registered kernel name.
+    """
+    try:
+        _select_projection_prologue(
+            num_tokens,
+            torch.float8_e4m3fn,
+            weight,
+            norm=norm,
+            rotary=rotary,
+            cache=cache,
+            query_dtype=query_dtype,
+            solution=solution,
+            override=override,
+        )
+    except NoKernelFoundError:
+        return False
+    return True
+
+
+def fp8_projection_prologue(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    *,
+    norm: HeadNorm | None,
+    rotary: Rotary | None,
+    cache: HeadKVCache,
+    query_dtype: torch.dtype,
+    solution: str | None,
+    override: str | None,
+    compile_only: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The FP8 packed projection with the GQA prologue folded in.
+
+    Writes the K/V rows and returns the query as ``mm`` of the FP8 rows and
+    weight, rounded to BF16, followed by :func:`gqa_prologue` would, bit for
+    bit. Callers check :func:`fp8_projection_prologue_folds` first.
+
+    Args:
+        codes: FP8 rows ``[num_tokens, K]``.
+        scales: One FP32 scale per row.
+        weight: FP8 ``[N, K]`` weight; its rows are ``Q | K | V | gate``, the
+            gate as wide as the query and K and V as wide as ``cache``'s heads.
+        weight_scales: One FP32 scale per weight row.
+        norm, rotary, cache, query_dtype: As :func:`gqa_prologue` takes them.
+        solution: Optional registered solution name.
+        override: Optional exact registered kernel name.
+        compile_only: Compile what the kernel selects at any row count and
+            launch nothing, for a startup that serves no row count in its
+            window. Only the dtypes and shapes of ``codes`` and ``scales``
+            count; the K/V rows are not written and the returned rows are
+            unset.
+
+    Returns:
+        The query ``[num_tokens, Q]`` in ``query_dtype`` and the BF16 gate
+        ``[num_tokens, Q]``.
+    """
+    kernel = _select_projection_prologue(
+        codes.shape[0],
+        codes.dtype,
+        weight,
+        norm=norm,
+        rotary=rotary,
+        cache=cache,
+        query_dtype=query_dtype,
+        solution=solution,
+        override=override,
+    )
+    shape_params = {
+        "num_tokens": codes.shape[0],
+        "num_columns": weight.shape[0],
+        "hidden_size": weight.shape[1],
+    }
+    ShapeCapture.get().record(
+        "attention", "fp8_projection_prologue", kernel.name, codes.dtype, shape_params
+    )
+    with kernel_scope(
+        "attention",
+        "fp8_projection_prologue",
+        codes.dtype,
+        kernel_name=kernel.name,
+        **shape_params,
+    ):
+        return kernel(
+            codes=codes,
+            scales=scales,
+            weight=weight,
+            weight_scales=weight_scales,
+            norm=norm,
+            rotary=rotary,
+            cache=cache,
+            query_dtype=query_dtype,
+            compile_only=compile_only,
         )
 
 
@@ -308,7 +506,7 @@ def _select_mla(
         }
     return _select(
         "mla_prologue",
-        query_dtype,
+        format_signature(query=dense_tensor_format(query_dtype)),
         tuple(traits.items()),
         frozenset(),
         solution,
@@ -500,4 +698,5 @@ __all__ = [
 # Backend registration (side-effect imports)
 import tokenspeed_kernel.ops.attention.prologue.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.composite  # noqa: E402,F401
+import tokenspeed_kernel.ops.attention.prologue.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.prologue.triton  # noqa: E402,F401

@@ -37,7 +37,11 @@ from tokenspeed.runtime.layers.attention.dsa.utils import (
     _prepare_dsa_topk_for_mtp_decode,
 )
 from tokenspeed.runtime.layers.linear import ReplicatedLinear
-from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from tokenspeed.runtime.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from tokenspeed.runtime.layers.quantization.base_config import QuantizationConfig
 from tokenspeed.runtime.layers.quantization.mxfp4 import (
     preprocess_mxfp4_checkpoint_weights,
@@ -47,14 +51,17 @@ from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.deepseek_nextn import (
     DeepseekModelNextN,
     DeepseekNextNWeights,
+    warm_nextn_projection,
 )
 from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.glm5 import (
     GlmMoeDsaDecoderLayer,
     GlmMoeDsaForCausalLM,
+    GlmMoeDsaMonokernelDecoderLayer,
     load_fused_indexer_projection,
     pad_fused_qkv_a_proj_weight_for_fp8_blockscale,
 )
+from tokenspeed.runtime.models.glm5_monokernel import Glm5Monokernel
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
@@ -62,9 +69,21 @@ if TYPE_CHECKING:
 
 class GlmMoeDsaModelNextN(DeepseekModelNextN):
     decoder_cls = GlmMoeDsaDecoderLayer
+    # The decoder layer with --decode-monokernel.
+    monokernel_decoder_cls = GlmMoeDsaMonokernelDecoderLayer
     # Quark MXFP4 checkpoints list the draft layer's block-FP8 attention
     # modules by checkpoint name (``model.layers.78.self_attn.*``).
     decoder_named_after_checkpoint_layer = True
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        mapping: Mapping,
+        quant_config: QuantizationConfig | None = None,
+    ) -> None:
+        if config.decode_monokernel:
+            self.decoder_cls = self.monokernel_decoder_cls
+        super().__init__(config, mapping, quant_config)
 
     def decoder_positions(self, positions: torch.Tensor, ctx: ForwardContext):
         """What the decoder layer takes as ``positions``."""
@@ -77,6 +96,20 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
         ctx: ForwardContext,
         captured_hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, None]:
+        hidden_states, residual = self.decode_rows(
+            input_ids, positions, ctx, captured_hidden_states
+        )
+        return self.normed(hidden_states, residual, ctx), None
+
+    def decode_rows(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        ctx: ForwardContext,
+        captured_hidden_states: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The decoder layer's rows and residual, before the final norm. The
+        residual is None where the rows are complete."""
         if captured_hidden_states is None:
             if not ctx.forward_mode.is_idle():
                 raise ValueError("GLM-MoE-DSA NextN requires captured_hidden_states.")
@@ -93,21 +126,26 @@ class GlmMoeDsaModelNextN(DeepseekModelNextN):
                 input_ids, token_positions, captured_hidden_states
             )
 
-        hidden_states, _ = self.eh_proj(fused)
-
-        residual = None
-        hidden_states, residual = self.decoder(
+        hidden_states, residual = self.project_input(fused, ctx)
+        return self.decoder(
             self.decoder_positions(positions, ctx),
             hidden_states,
             ctx,
             residual,
         )
 
+    def normed(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        ctx: ForwardContext,
+    ) -> torch.Tensor:
+        """The final norm of :meth:`decode_rows`' rows."""
         if not ctx.forward_mode.is_idle():
             hidden_states, _ = self.decoder.comm_manager.final_norm(
                 hidden_states, residual, ctx, self.shared_head.norm
             )
-        return hidden_states, None
+        return hidden_states
 
 
 class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
@@ -127,6 +165,8 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
             getattr(config, "index_share_for_mtp_iteration", False)
         )
         self._init_indexer_pairing_state()
+        # The draft layer's packed launches (--decode-monokernel).
+        self.monokernel: Glm5Monokernel | None = None
         # ``q_a_proj`` / ``kv_a_proj_with_mqa`` checkpoint tensors waiting for
         # their partner before the fused projection is written. Kept on the
         # instance because a live update streams the checkpoint in chunks and
@@ -170,6 +210,23 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
 
     prepare_dsa_topk_for_mtp_decode = staticmethod(_prepare_dsa_topk_for_mtp_decode)
 
+    def build_monokernel(self) -> Glm5Monokernel:
+        """The decode launches of the draft layer's FFN and of the head behind
+        the layer, at one row a request."""
+        layer = self.model.decoder
+        return Glm5Monokernel(
+            "GLM-5.3 draft",
+            self.config,
+            {layer.layer_id: layer},
+            attention_layers=(),
+            front_layers=(),
+            ffn_layers=(layer.layer_id,),
+            head=(self.model.shared_head.norm, self.lm_head),
+            required=False,
+            mapping=self.mapping,
+            tokens_per_request=1,
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -177,21 +234,53 @@ class GlmMoeDsaForCausalLMNextN(DeepseekNextNWeights, GlmMoeDsaForCausalLM):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         captured_hidden_states: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> LogitsProcessorOutput:
         # The first NextN pass is the sparse catch-up over the whole target
         # verify window and keeps the target's post-verify lengths for it; the
         # accepted prefix is never published here (the drafter's step loop
         # publishes it for the one-token steps that follow).
         with report_collective_sizing(ctx, ctx.bs, ctx.global_bs):
-            hidden_states, _ = self.model(
-                input_ids,
-                positions,
-                ctx,
-                captured_hidden_states=captured_hidden_states,
+            hidden_states, residual = self.model.decode_rows(
+                input_ids, positions, ctx, captured_hidden_states
             )
+            if self._head_launches(hidden_states, residual, ctx):
+                normed, tokens = self.monokernel.head.run(hidden_states)
+                return LogitsProcessorOutput(
+                    next_token_logits=None, next_token_ids=tokens, hidden_states=normed
+                )
+            hidden_states = self.model.normed(hidden_states, residual, ctx)
         logits_metadata = LogitsMetadata.from_forward_context(ctx)
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, logits_metadata
+        )
+
+    def _head_launches(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        ctx: ForwardContext,
+    ) -> bool:
+        """Whether this step's tokens come from the head launch: it takes
+        complete rows, as the layer's FFN launch returns them, one a request, and
+        gives greedy tokens only, no logits."""
+        launches = None if self.monokernel is None else self.monokernel.head
+        if launches is None or residual is not None:
+            # The regular FFN can leave its rows to be combined in the norm.
+            return False
+        rows = hidden_states.shape[0]
+        return (
+            self.logits_processor.do_argmax
+            and rows == ctx.bs
+            and launches.serves(rows, ctx)
+        )
+
+    def warmup_prefill_boundaries(self, num_tokens: int) -> None:
+        """Warm the all-reduce between a prompt's projection and its layer."""
+        warm_nextn_projection(
+            self.model.eh_proj,
+            self.model.zero_residual,
+            self.model.decoder.comm_manager,
+            num_tokens,
         )
 
     def get_hot_token_id(self) -> None:

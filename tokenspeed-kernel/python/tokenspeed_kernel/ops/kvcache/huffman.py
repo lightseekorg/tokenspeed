@@ -20,9 +20,15 @@
 
 """Host KV codebook preparation and device operations."""
 
+from collections.abc import Callable
+
 import numpy as np
 import torch
-from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.selection import (
+    NoKernelFoundError,
+    resolve_kernel_override,
+    select_kernel,
+)
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 STREAM_BYTES = 512
@@ -80,6 +86,71 @@ def huffman_lookups(
             raise ValueError("overlapping or incomplete prefix codes")
         lut[row] = np.repeat(symbols | (widths[row, symbols] << 8), sizes)
     return torch.from_numpy((widths << 16) | codes), torch.from_numpy(lut)
+
+
+def _check(tensor, dtype, shape, device):
+    if (
+        tensor.device != device
+        or tensor.dtype != dtype
+        or tensor.shape != shape
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(f"expected contiguous {dtype} {shape} on {device}")
+
+
+def _check_host_rows(host_slots, host_tails):
+    for host, dtype in ((host_slots, torch.int32), (host_tails, torch.uint8)):
+        if (
+            host.device.type != "cpu"
+            or host.dtype != dtype
+            or not host.numel()
+            or not host.is_pinned()
+            or not host[0].is_contiguous()
+            or host.stride(0) < host[0].numel()
+        ):
+            raise ValueError("expected nonoverlapping pinned Host rows")
+
+
+def plan_huffman_write(
+    arena: torch.Tensor,
+    fields: torch.Tensor,
+    groups: torch.Tensor,
+    enc: torch.Tensor,
+    host_slots: torch.Tensor,
+    host_tails: torch.Tensor,
+    *,
+    tokens_per_page: int,
+) -> Callable[[torch.Tensor, torch.Tensor], None] | None:
+    """Bind a direct arena-to-Host writer, or return None for staged transfers.
+
+    Use the field descriptors, channel groups, encoding table and pinned rows
+    of one pool. The returned callable accepts trusted one-based block pairs
+    and one reserved physical tail ID per page. Keep destinations disjoint and
+    all tensors alive until the current stream completes.
+    """
+    from tokenspeed_kernel.ops.kvcache import cute_dsl  # noqa: F401
+
+    mode = "plan_huffman_write"
+    signature = format_signature(pages=dense_tensor_format(arena.dtype))
+    override = resolve_kernel_override("kvcache", mode, None)
+    try:
+        plan = select_kernel("kvcache", mode, signature)
+    except NoKernelFoundError:
+        if override is not None:
+            raise
+        return None
+    writer = plan(
+        arena,
+        fields,
+        groups,
+        enc,
+        host_slots,
+        host_tails,
+        tokens_per_page=tokens_per_page,
+    )
+    if writer is None and override is not None:
+        raise ValueError(f"{override} does not support this Huffman layout")
+    return writer
 
 
 def _select(mode: str, pages: torch.Tensor):

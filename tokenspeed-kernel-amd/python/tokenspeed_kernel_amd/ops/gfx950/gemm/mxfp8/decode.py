@@ -42,6 +42,7 @@ import torch
 from tokenspeed_kernel_amd._extern import extern_compile_options, wait_vmem
 from tokenspeed_kernel_amd._scratch import stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.gemm.splitk import check_splitk_counters
 
 cdna4 = gl.amd.cdna4
@@ -455,6 +456,7 @@ def _steady_step(
 
 # M follows the batch; without do_not_specialize its value-1 and
 # divisible-by-16 classes would each compile another binary.
+@cached_launch
 @gluon.jit(launch_metadata=_mxfp8_decode_launch_metadata, do_not_specialize=("M",))
 def gluon_mm_mxfp8_decode_gfx950(
     a_ptr,

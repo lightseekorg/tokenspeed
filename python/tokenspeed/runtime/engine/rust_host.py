@@ -939,6 +939,7 @@ class HostDataPlane:
         *,
         defer_recurrent_state: bool,
         replica_memory_transitions: bool,
+        prefills: bool,
     ) -> None:
         self._device = handle
         self._defer_recurrent_state = defer_recurrent_state
@@ -968,7 +969,11 @@ class HostDataPlane:
         # The host's matcher entries (``set_grammar_entries``), with grammar
         # on.
         self._grammar_entries: HostGrammarEntries | None = None
-        self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._gc_hooks = GcHooks(
+            full_collection_interval=FULL_COLLECTION_INTERVAL,
+            # Whether this engine's role runs prefills at all.
+            wait_for_prefill=prefills,
+        )
         self._signal_emitter = None
         # Steady-state batch metadata cache keyed on ordered request_ids and
         # cleared whenever admissions change.
@@ -1286,7 +1291,15 @@ class HostDataPlane:
             )
             if idle_forward:
                 self._device.run_idle_forward(dp_metadata)
-        self._gc_hooks.note_round(forwarded=results is not None or idle_forward)
+        # With attention DP the ranks' batches differ, so ask for any rank's
+        # prefill: every rank must collect in the same round.
+        if dp_metadata is not None:
+            prefilled = not dp_metadata.all_decode_or_idle
+        else:
+            prefilled = num_extends > 0
+        self._gc_hooks.note_round(
+            forwarded=results is not None or idle_forward, prefilled=prefilled
+        )
         if results is None:
             return None
         if self._signal_emitter is not None:
@@ -1459,16 +1472,19 @@ class HostDataPlane:
         self, dp: tuple[list[int], list[int], list[int], list[int]]
     ) -> None:
         """A frozen round's idle forward: every rank's tokens, requests and
-        prefill rows, plus the ranks scoring prompts."""
+        prefill rows, plus the ranks scoring prompts. The peers forward in this
+        round, so it counts for the garbage collection as theirs does."""
         num_tokens, batch_sizes, num_extends, prompt_ranks = dp
-        self._device.run_idle_forward(
-            DpForwardMetadata.from_ranks(
-                global_num_tokens=num_tokens,
-                global_batch_size=batch_sizes,
-                global_num_extends=num_extends,
-                prompt_logprob_ranks=frozenset(prompt_ranks),
-                need_idle_forward=True,
-            )
+        metadata = DpForwardMetadata.from_ranks(
+            global_num_tokens=num_tokens,
+            global_batch_size=batch_sizes,
+            global_num_extends=num_extends,
+            prompt_logprob_ranks=frozenset(prompt_ranks),
+            need_idle_forward=True,
+        )
+        self._device.run_idle_forward(metadata)
+        self._gc_hooks.note_round(
+            forwarded=True, prefilled=not metadata.all_decode_or_idle
         )
 
     def check_weight_update(self, payload: bytes) -> tuple[bool, str]:
@@ -2399,6 +2415,7 @@ class HostBootstrap:
                     epd_receive.publisher if epd_receive is not None else None
                 ),
                 replica_memory_transitions=replica_memory_transitions,
+                prefills=server_args.disaggregation_mode != "decode",
                 starting=server_args.enable_startup_requests,
                 record_cache_observations=device.specs.cache_observation_capacity > 0,
                 defer_recurrent_state=device.specs.replay_retirement_enabled,

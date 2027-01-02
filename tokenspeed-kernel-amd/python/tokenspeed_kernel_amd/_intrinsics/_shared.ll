@@ -115,3 +115,17 @@ done:
   %result = phi i32 [ %old, %update ], [ 0, %entry ]
   ret i32 %result
 }
+
+; Add %value to the element.
+define i32 @__tokenspeed_shared_add_i32_masked(i32 %address, i32 %index, i32 %value, i32 %live) alwaysinline {
+entry:
+  %enabled = icmp ne i32 %live, 0
+  br i1 %enabled, label %update, label %done
+update:
+  %base = inttoptr i32 %address to ptr addrspace(3)
+  %ptr = getelementptr i32, ptr addrspace(3) %base, i32 %index
+  %old = atomicrmw add ptr addrspace(3) %ptr, i32 %value syncscope("workgroup") monotonic, align 4
+  br label %done
+done:
+  ret i32 0
+}

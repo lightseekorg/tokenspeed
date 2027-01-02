@@ -31,7 +31,8 @@ scheduler bridge and the kernels that expands raw group tables:
   logical -> physical mapping point cache-concepts.md Principle 5 asks for;
 * it derives every KV write location (extend spans, the decode / verify
   window, and the draft steps the drafters publish) from those same tables,
-  so slot math has exactly one home;
+  so slot math has exactly one home (a captured DFLASH step hands them to the
+  prepare kernel, which applies ``page_table_slots`` as the uniform resolve does);
 * it dispatches a layer's forward to the leaf of ``layer.group_id`` with
   that group's write locations.
 
@@ -58,6 +59,7 @@ from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLa
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
+    DraftStepTargets,
     PrefillRequestLayout,
     reject_bounded_replay,
 )
@@ -807,18 +809,25 @@ class CacheGroupRouter(AttentionBackend):
         """The forward's rows padded with the dummy slot 0 to the rows a
         graph-padded forward carries: the extend span, then a MIXED round's
         decode rows, then the stack buffer's zero tail; decode rows carry their
-        own slots, and a narrower tree verify of one request its window's
-        first ``rows`` (``_tree_verify_rows``). A forward wider than the buffer
-        runs eager and gets a fresh tensor."""
+        own slots, and a narrower tree verify each request's window's leading
+        ``rows / bs`` slots (``_tree_verify_rows``). A forward wider than the
+        buffer runs eager and gets a fresh tensor."""
         locations = self.forward_write_locations(layer, forward_mode)
         if locations.numel() == rows:
             return locations
+        window = self._decode_tokens_per_req
         if (
             forward_mode.is_decode()
             and self._tree_verify_armed
-            and rows < locations.numel() == self._decode_tokens_per_req
+            and rows < locations.numel()
+            and locations.numel() % window == 0
+            and rows % (locations.numel() // window) == 0
         ):
-            return locations[:rows]
+            bs = locations.numel() // window
+            if bs == 1:
+                return locations[:rows]
+            # contiguous: a one-row verify's reshape is a strided view.
+            return locations.view(bs, window)[:, : rows // bs].reshape(-1).contiguous()
         if not forward_mode.is_extend_or_mixed():
             raise ValueError(
                 f"{locations.numel()} {forward_mode.name.lower()} write slots for {rows} rows"
@@ -1319,6 +1328,43 @@ class CacheGroupRouter(AttentionBackend):
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         for leaf in self.leaves.values():
             leaf.fill_block_decode_seq_lens(bs, block_seq_lens)
+
+    def draft_single_group_step_targets(
+        self, draft_query_width: int
+    ) -> DraftStepTargets | None:
+        """Return fused write targets for a single-group captured DFLASH step,
+        or ``None`` when the router has multiple groups or a non-matching
+        expansion."""
+        if len(self.leaves) != 1:
+            return None
+        leaf = next(iter(self.leaves.values()))
+        if leaf.block_decode_expansion != draft_query_width:
+            return None
+        buffers = leaf.fused_block_length_buffers()
+        if buffers is None:
+            return None
+        decode_seq_lens, request_lens = buffers
+        if not decode_seq_lens.is_cuda:
+            return None
+        view = self.draft_history_view()
+        if view.table.shape[1] == 0:
+            return None
+        return DraftStepTargets(
+            decode_seq_lens=decode_seq_lens,
+            request_lens=request_lens,
+            min_seq_len=leaf.spec_num_tokens,
+            max_context_len=leaf.max_context_len,
+            decode_locs=self.stacks.decode_locs[self._draft_history_index()],
+            page_table=view.table,
+            page_size=view.page_size,
+        )
+
+    def finish_fused_draft_step_locations(self, bs: int, num_tokens: int) -> None:
+        """Complete router bookkeeping after a fused kernel wrote
+        ``stacks.decode_locs`` directly."""
+        self.sparse_topk.write_slots.clear()
+        self._decode_request_offset = 0
+        self._publish_decode_locations(bs, num_tokens)
 
     @contextmanager
     def override_num_extends(self, num_extends: int):

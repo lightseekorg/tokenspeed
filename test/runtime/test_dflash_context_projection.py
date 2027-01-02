@@ -287,7 +287,7 @@ def _sink_drafter(model, device, max_bs: int, spec_num_tokens: int):
     drafter.device = device
     drafter.hidden_size = int(model.config.hidden_size)
     drafter.target_layer_ids = list(model.target_layer_ids)
-    drafter.spec_num_tokens = spec_num_tokens
+    drafter.spec_num_tokens = drafter.draft_query_width = spec_num_tokens
     drafter.draft_model_runner = SimpleNamespace(model=model)
     # A layerless draft writes no K/V.
     drafter.token_to_kv_pool = None
@@ -296,9 +296,13 @@ def _sink_drafter(model, device, max_bs: int, spec_num_tokens: int):
         positions_buf=torch.arange(max_bs * spec_num_tokens, device=device),
     )
     drafter.attn_backend = SimpleNamespace(
+        decode_window_locations=lambda: torch.arange(
+            max_bs * spec_num_tokens, device=device
+        )
+        + 100,
         draft_write_locations_uniform=lambda out, starts, width: out.copy_(
             torch.arange(out.numel(), device=device) + 100
-        )
+        ),
     )
     drafter.context_starts_buf = torch.zeros(max_bs, dtype=torch.int64, device=device)
     drafter.context_locs_buf = torch.zeros(

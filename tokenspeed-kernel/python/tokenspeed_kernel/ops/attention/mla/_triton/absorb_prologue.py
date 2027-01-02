@@ -26,7 +26,7 @@ part and the latent row), for decode-sized rows on gfx950."""
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.ops.embedding.triton import (
     MLARopeSetKVBufferLaunch,
     _mla_rope_set_kv_buffer_lanes,
@@ -108,6 +108,7 @@ def _mla_absorb_rope_launch_metadata(grid, kernel, args):
     }
 
 
+@cached_launch
 @triton.jit(
     launch_metadata=_mla_absorb_rope_launch_metadata,
     do_not_specialize=["num_tokens"],

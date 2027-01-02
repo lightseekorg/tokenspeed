@@ -251,12 +251,17 @@ def _k3moe_mfma_tile(
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     ROW_LAYOUT: gl.constexpr,
     COPY_WEIGHTS: gl.constexpr,
+    prefetched,
+    PREFETCH_NEXT: gl.constexpr,
+    next_valid,
 ):
     """Project row tile ``row_tile`` against the column block staged in LDS.
 
     Returns the tile's sanitized values, mailbox offsets and mask for
     ``_iris_lamport_push``. ``COPY_WEIGHTS`` issues the block's copy behind
-    this tile's latent loads; later tiles of the program find it complete.
+    this tile's latent loads. With RMSNorm, subsequent tiles consume
+    the previous tile's prefetch and return the next one alongside the
+    projection result.
     """
     STEPS: gl.constexpr = K // (NUM_WARPS * CHUNK)
     COLUMN_TILES: gl.constexpr = LOCAL_WIDTH // 16
@@ -278,7 +283,7 @@ def _k3moe_mfma_tile(
     tile_columns = gl.arange(0, 16, layout=gl.SliceLayout(0, store_layout))
     out_rows = first_row + tile_rows
     out_columns = first_column + tile_columns
-    # A run's tiles past the last row store nothing.
+    # The last 16-row tile can be partial.
     valid = (out_rows < M)[:, None] & (out_columns >= 0)[None, :]
     columns = RANK * LOCAL_WIDTH + out_columns
     prefix = gl.amd.cdna4.buffer_load(
@@ -327,14 +332,19 @@ def _k3moe_mfma_tile(
     # Rows past M repeat row M - 1 instead of masking; rows never mix or get stored.
     a_rows = gl.minimum(a_rows, M - 1)
     # Strides are multiples of eight elements, so row loads stay 16-byte vectors.
-    a_offsets = (
-        gl.multiple_of(a_rows * latent_stride, 8)[None, :, None] + k_offsets
-    ).to(gl.int32)
-    latent = ()
-    for step in gl.static_range(STEPS):
-        latent += (
-            gl.amd.cdna4.buffer_load(latent_ptr, a_offsets + step * NUM_WARPS * CHUNK),
-        )
+    if COPY_WEIGHTS or not HAS_NORM:
+        a_offsets = (
+            gl.multiple_of(a_rows * latent_stride, 8)[None, :, None] + k_offsets
+        ).to(gl.int32)
+        latent = ()
+        for step in gl.static_range(STEPS):
+            latent += (
+                gl.amd.cdna4.buffer_load(
+                    latent_ptr, a_offsets + step * NUM_WARPS * CHUNK
+                ),
+            )
+    else:
+        latent = prefetched
     operands = ()
     for step in gl.static_range(STEPS):
         operands += (gl.convert_layout(latent[step], dot_a),)
@@ -367,6 +377,7 @@ def _k3moe_mfma_tile(
             )
             gl.amd.cdna4.async_copy.commit_group()
 
+    upcoming = ()
     if HAS_NORM:
         # Triton RMSNorm's FP32 ops and one BF16 rounding; only the sum order differs.
         gl.amd.cdna4.async_copy.wait_group(STEPS)
@@ -376,6 +387,23 @@ def _k3moe_mfma_tile(
             x = latent[step].to(gl.float32)
             squares += gl.sum(x * x, axis=2)
         inverse_rms = gl.rsqrt(gl.sum(squares, axis=0) / K + eps)
+        if PREFETCH_NEXT:
+            # At this point the sum of squares no longer needs registers.
+            # Overlap the next latent read with scaling and the MFMA chain.
+            # Suppress all reads for the missing tile of a short run.
+            next_rows = gl.minimum(a_rows + 16, M - 1)
+            next_offsets = (
+                gl.multiple_of(next_rows * latent_stride, 8)[None, :, None] + k_offsets
+            ).to(gl.int32)
+            for step in gl.static_range(STEPS):
+                upcoming += (
+                    gl.amd.cdna4.buffer_load(
+                        latent_ptr,
+                        next_offsets + step * NUM_WARPS * CHUNK,
+                        mask=(next_offsets >= 0) & next_valid,
+                        other=0.0,
+                    ),
+                )
         normalized = ()
         for step in gl.static_range(STEPS):
             x = latent[step].to(gl.float32)
@@ -408,7 +436,38 @@ def _k3moe_mfma_tile(
         + RANK * MAX_ELEMENTS
         + elements
     )
-    return values, offsets, valid
+    return (values, offsets, valid), upcoming
+
+
+@gluon.jit
+def _k3moe_push_tiles(
+    tiles,
+    regions,
+    RANK: gl.constexpr,
+    WORLD_SIZE: gl.constexpr,
+    PEER_SIGNAL_STORE_CACHE: gl.constexpr,
+    RUN: gl.constexpr,
+):
+    """Publish all projected tiles after the final weight and latent loads."""
+    own = gl.multiple_of(regions[RANK].to(gl.pointer_type(gl.bfloat16)), 16)
+    for run in gl.static_range(RUN):
+        values, offsets, valid = tiles[run]
+        published = ()
+        for _ in gl.static_range(1, WORLD_SIZE):
+            published += (values,)
+        _iris_lamport_push(
+            published,
+            regions,
+            0,
+            offsets,
+            valid,
+            gl.program_id(0),
+            RANK,
+            WORLD_SIZE,
+            PEER_SIGNAL_STORE_CACHE,
+        )
+        # Write through: the reducer may poll the own slot from another XCD.
+        gl.amd.cdna4.buffer_store(values, own, offsets, mask=valid, cache=".wt")
 
 
 @gluon.jit
@@ -438,7 +497,7 @@ def _k3moe_mfma_send(
     ROW_LAYOUT: gl.constexpr,
     RUN: gl.constexpr,
 ):
-    """Project a 16-column tile of RUN row tiles into slot RANK of every mailbox.
+    """Project a 16-column tile of up to RUN row tiles into slot RANK of every mailbox.
 
     Subgroup s owns the CHUNK-wide K slices s, s + NUM_WARPS, ... of a tile:
     it copies their weights to LDS, loads their latent and moves it into MFMA
@@ -453,7 +512,14 @@ def _k3moe_mfma_send(
     gl.static_assert(K % (NUM_WARPS * CHUNK) == 0)
     STEPS: gl.constexpr = K // (NUM_WARPS * CHUNK)
     COLUMN_TILES: gl.constexpr = LOCAL_WIDTH // 16
-    first_tile = (program // COLUMN_TILES) * RUN
+    group = program // COLUMN_TILES
+    row_tiles = (M + 15) // 16
+    groups = (row_tiles + RUN - 1) // RUN
+    # Divide whole tiles evenly. Short runs go first so the first finishers
+    # can consume their rows while longer runs still project. For example,
+    # ten tiles use runs of 2, 2, 3, 3 with the same grid as four runs of 3.
+    short_groups = groups * RUN - row_tiles
+    first_tile = group * RUN - gl.minimum(group, short_groups)
     first_column = (program % COLUMN_TILES) * 16
 
     # L2 operands load before the weights, as loads complete in order; norm via LDS.
@@ -491,56 +557,47 @@ def _k3moe_mfma_send(
             ),
         )
     tiles = ()
+    prefetched = ()
     for run in gl.static_range(RUN):
-        tiles += (
-            _k3moe_mfma_tile(
-                latent_ptr,
-                weight_ptr,
-                prefix_ptr,
-                shared_ptr,
-                epochs,
-                regions,
-                staged_norm,
-                staged_weights,
-                first_tile + run,
-                first_column,
-                M,
-                latent_stride,
-                prefix_stride,
-                shared_stride,
-                eps,
-                RANK,
-                WORLD_SIZE,
-                K,
-                LOCAL_WIDTH,
-                MAX_ELEMENTS,
-                CHUNK,
-                HAS_NORM,
-                NUM_WARPS,
-                PEER_SIGNAL_STORE_CACHE,
-                ROW_LAYOUT,
-                run == 0,
-            ),
-        )
-    own = gl.multiple_of(regions[RANK].to(gl.pointer_type(gl.bfloat16)), 16)
-    for run in gl.static_range(RUN):
-        values, offsets, valid = tiles[run]
-        published = ()
-        for _ in gl.static_range(1, WORLD_SIZE):
-            published += (values,)
-        _iris_lamport_push(
-            published,
+        if RUN > 1 and run == RUN - 1:
+            if group < short_groups:
+                _k3moe_push_tiles(
+                    tiles, regions, RANK, WORLD_SIZE, PEER_SIGNAL_STORE_CACHE, RUN - 1
+                )
+                return
+        tile, prefetched = _k3moe_mfma_tile(
+            latent_ptr,
+            weight_ptr,
+            prefix_ptr,
+            shared_ptr,
+            epochs,
             regions,
-            0,
-            offsets,
-            valid,
-            gl.program_id(0),
+            staged_norm,
+            staged_weights,
+            first_tile + run,
+            first_column,
+            M,
+            latent_stride,
+            prefix_stride,
+            shared_stride,
+            eps,
             RANK,
             WORLD_SIZE,
+            K,
+            LOCAL_WIDTH,
+            MAX_ELEMENTS,
+            CHUNK,
+            HAS_NORM,
+            NUM_WARPS,
             PEER_SIGNAL_STORE_CACHE,
+            ROW_LAYOUT,
+            run == 0,
+            prefetched,
+            run + 1 < RUN,
+            group >= short_groups if run + 2 == RUN else True,
         )
-        # Write through: the reducer may poll the own slot from another XCD.
-        gl.amd.cdna4.buffer_store(values, own, offsets, mask=valid, cache=".wt")
+        tiles += (tile,)
+    _k3moe_push_tiles(tiles, regions, RANK, WORLD_SIZE, PEER_SIGNAL_STORE_CACHE, RUN)
 
 
 @gluon.jit
@@ -1143,8 +1200,8 @@ def iris_k3moe_mfma_lamport_gather(
     """Normalize, project, add and gather M decode rows of the K3 tail with MFMA.
 
     The contract of ``iris_k3moe_gemv_lamport_gather`` for any M with
-    ``cdiv(M, 16) * 16 * LOCAL_WIDTH <= MAX_ELEMENTS``. The row tiles split
-    into runs of RUN, and each of the first ``cdiv(cdiv(M, 16), RUN) *
+    ``cdiv(M, 16) * 16 * LOCAL_WIDTH <= MAX_ELEMENTS``. Split row tiles into
+    runs of at most RUN. Each of the first ``cdiv(cdiv(M, 16), RUN) *
     LOCAL_WIDTH // 16`` programs projects one 16-column tile of every row
     tile in a run, storing each 16 x 16 tile as a
     contiguous 256-element block of its slot (tile ``t`` of the row-major

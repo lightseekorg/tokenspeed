@@ -161,6 +161,8 @@ def _ngram_prefix(
 @triton.jit
 def _ngram_predecessor(
     ids,
+    future_inputs,
+    future_stride0,
     snapshots,
     positions,
     reset,
@@ -171,13 +173,21 @@ def _ngram_predecessor(
     rows,
     request,
     local_row,
+    slot,
     live,
     distance: tl.constexpr,
     vocab: tl.constexpr,
     check_history,
 ):
     from_batch = live & (local_row >= distance)
-    current = tl.load(ids + rows - distance, from_batch, other=-1).to(tl.int64)
+    if future_inputs is not None:
+        current = tl.load(
+            future_inputs + slot * future_stride0 + local_row - distance,
+            from_batch,
+            other=-1,
+        ).to(tl.int64)
+    else:
+        current = tl.load(ids + rows - distance, from_batch, other=-1).to(tl.int64)
     # Most programs in a long packed run need no request history. Skip its
     # pointer chasing and seed checks when every live row has this predecessor.
     if (check_history == 0) | (tl.sum((live & ~from_batch).to(tl.int32), 0) > 0):
@@ -202,8 +212,22 @@ def _ngram_predecessor(
 
 # The seed views (snapshots, positions, reset, ends) start at batch-dependent
 # offsets of one buffer, so their alignment must not select a compilation.
-_SEED_VIEWS = ["snapshots", "positions", "reset", "ends"]
-_BATCH_SCALARS = ["total", "capacity", "bs", "uniform_length", "check_history"]
+_SEED_VIEWS = [
+    "snapshots",
+    "positions",
+    "reset",
+    "ends",
+    "future_inputs",
+    "bounded_ids",
+]
+_BATCH_SCALARS = [
+    "total",
+    "capacity",
+    "bs",
+    "uniform_length",
+    "check_history",
+    "future_stride0",
+]
 
 
 @triton.jit(
@@ -220,6 +244,8 @@ def _prepare_ngram_hash(
     tail,
     needs_seed,
     ids,
+    future_inputs,
+    future_stride0,
     bounded_ids,
     previous,
     token_mask,
@@ -243,14 +269,15 @@ def _prepare_ngram_hash(
     ROWS: tl.constexpr,
     COLS: tl.constexpr,
 ):
-    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     layer = tl.program_id(1)
     live = rows < total
     # Uniform request lengths index directly; ragged batches binary-search the
     # request ends. A runtime branch, so batch shape never selects a compile.
     if uniform_length > 0:
-        request = rows // uniform_length
-        start = (request * uniform_length).to(tl.int64)
+        # Both branches must yield an int32 request and an int64 start.
+        request = (rows // uniform_length).to(tl.int32)
+        start = request.to(tl.int64) * uniform_length
     else:
         lo = tl.full((ROWS,), 0, tl.int32)
         hi = tl.full((ROWS,), bs, tl.int32)
@@ -261,14 +288,23 @@ def _prepare_ngram_hash(
             lo = tl.where((lo < hi) & right, mid + 1, lo)
             hi = tl.where((lo < hi) & ~right, mid, hi)
         request = lo
-        start = tl.load(ends + request - 1, live & (request > 0), other=0)
+        start = tl.load(ends + request - 1, live & (request > 0), other=0).to(tl.int64)
     local_row = rows - start
-    raw = tl.load(ids + rows, live, other=-1).to(tl.int64)
+    if future_inputs is not None:
+        slot = tl.load(slots + request, live, other=0).to(tl.int64)
+        raw = tl.load(
+            future_inputs + slot * future_stride0 + local_row, live, other=-1
+        ).to(tl.int64)
+    else:
+        slot = tl.full((ROWS,), 0, tl.int64)
+        raw = tl.load(ids + rows, live, other=-1).to(tl.int64)
     valid = live & (raw >= 0) & (raw < vocab)
     lookbacks = ()
     for distance in tl.static_range(1, 4):
         value = _ngram_predecessor(
             ids,
+            future_inputs,
+            future_stride0,
             snapshots,
             positions,
             reset,
@@ -279,6 +315,7 @@ def _prepare_ngram_hash(
             rows,
             request,
             local_row,
+            slot,
             live,
             distance,
             vocab,
@@ -362,33 +399,75 @@ def prepare_ngram_inputs(
     hash_params: NGramHashParams,
     *,
     bounded_ids: torch.Tensor | None = None,
+    future_inputs: torch.Tensor | None = None,
 ) -> None:
-    """Resolve raw lookbacks, token masks and hashes in one read-only state pass.
+    """Resolve raw lookbacks, token masks and hashes in one read-only pass.
 
-    ``snapshots`` is [requests,4], current token then newest-first history.
-    ``positions`` and ``reset`` describe those host snapshots; only reseeded
-    slots require a zero/one-token frontier delta. ``request_ends`` contains
-    cumulative packed input lengths, including zero-length requests.
-    ``tail`` and ``needs_seed`` are runtime-owned and never mutated here.
-    ``prefix`` [requests,3] retains the resolved starting history for commit.
-    ``previous`` [capacity,3], ``token_mask`` [capacity] and ``hashes``
-    [capacity,layers,3*heads] are caller-owned stable outputs. Rows after
-    ``total`` are dead padding. Uniform positive request length selects direct
-    indexing; zero selects ragged indexing. Optional bounded_ids receives the
-    live input IDs clamped to the model vocabulary. The hash always reads
-    the original IDs, which only need storage for the live rows.
+    Args:
+        snapshots: ``[requests, 4]`` current token then newest-first history.
+        positions: ``[requests]`` frontier positions of ``snapshots``.
+        reset: ``[requests]`` reseed flags; reseeded slots require a 0 or 1
+            token frontier delta against ``cache_lengths``.
+        slots: ``[requests]`` request-pool slot indices.
+        cache_lengths: Pool-indexed accepted cache lengths.
+        request_ends: ``[requests]`` cumulative packed input lengths.
+        tail: Pool-indexed accepted history, read-only here.
+        needs_seed: Pool-indexed seed flags, read-only here.
+        ids: Packed raw token IDs when ``future_inputs`` is ``None``.
+        previous: ``[capacity, 3]`` caller-owned lookback output buffer.
+        token_mask: ``[capacity]`` caller-owned valid-token mask buffer.
+        prefix: ``[requests, 3]`` resolved starting history for commit.
+        hashes: ``[capacity, layers, 3 * heads]`` output hash buffer.
+        total: Active token count; rows after ``total`` are dead padding.
+        vocab_size: Input vocabulary size for validity and clamping.
+        uniform_length: Positive uniform request length for direct indexing,
+            or ``0`` for ragged indexing.
+        hash_params: Precomputed Engram hash tables and constants.
+        bounded_ids: Optional ``[total]`` contiguous destination for clamped
+            model token IDs.
+        future_inputs: Optional ``[pool, width]`` contiguous raw decode IDs
+            per request slot, fusing the decode gather and clamp into
+            ``bounded_ids`` without aliasing ``ids``.
     """
-    if not 0 <= total <= min(ids.numel(), previous.shape[0]):
+    if future_inputs is not None:
+        if (
+            future_inputs.ndim != 2
+            or future_inputs.stride(1) != 1
+            or future_inputs.device != ids.device
+            or uniform_length <= 0
+            or uniform_length > future_inputs.shape[1]
+            or total != slots.numel() * uniform_length
+        ):
+            raise ValueError(
+                "fused future_inputs requires uniform decode rows matching "
+                "contiguous [pool, width] storage"
+            )
+        if bounded_ids is None:
+            raise ValueError("fused future_inputs requires bounded_ids destination")
+    limit = (
+        previous.shape[0]
+        if future_inputs is not None
+        else min(ids.numel(), previous.shape[0])
+    )
+    if not 0 <= total <= limit:
         raise ValueError("live Engram rows must fit the input and output buffers")
+    source_dtype = future_inputs.dtype if future_inputs is not None else ids.dtype
     if bounded_ids is not None and (
         bounded_ids.shape != (total,)
         or bounded_ids.device != ids.device
-        or bounded_ids.dtype != ids.dtype
+        or bounded_ids.dtype != source_dtype
         or not bounded_ids.is_contiguous()
         or (
             total
+            and future_inputs is None
             and bounded_ids.untyped_storage().data_ptr()
             == ids.untyped_storage().data_ptr()
+        )
+        or (
+            total
+            and future_inputs is not None
+            and bounded_ids.untyped_storage().data_ptr()
+            == future_inputs.untyped_storage().data_ptr()
         )
     ):
         raise ValueError("bounded model IDs require a separate contiguous output")
@@ -407,6 +486,11 @@ def prepare_ngram_inputs(
             torch.where(seed[:, None], snapshots.gather(1, columns), tail[slots])
         )
         prefix.masked_fill_((prefix < 0) | (prefix >= vocab_size), -1)
+        source_ids = (
+            future_inputs.index_select(0, slots)[:, :uniform_length].reshape(-1)
+            if future_inputs is not None
+            else ids
+        )
         rows = torch.arange(total, device=ids.device)
         requests = torch.searchsorted(request_ends, rows, right=True)
         starts = torch.cat((request_ends.new_zeros(1), request_ends[:-1]))
@@ -414,17 +498,19 @@ def prepare_ngram_inputs(
         columns = (distances - local[:, None] - 1).clamp(0, 2)
         values = torch.where(
             local[:, None] >= distances,
-            ids[(rows[:, None] - distances).clamp_min(0)],
+            source_ids[(rows[:, None] - distances).clamp_min(0)],
             prefix[requests].gather(1, columns),
         )
         values.masked_fill_((values < 0) | (values >= vocab_size), -1)
         previous[:total].copy_(values)
-        token_mask[:total].copy_((ids[:total] >= 0) & (ids[:total] < vocab_size))
+        token_mask[:total].copy_(
+            (source_ids[:total] >= 0) & (source_ids[:total] < vocab_size)
+        )
         previous[total:].fill_(-1)
         token_mask[total:].zero_()
         if bounded_ids is not None:
-            bounded_ids.copy_(ids[:total].clamp(0, vocab_size - 1))
-        hash_ids = ids[: previous.shape[0]]
+            bounded_ids.copy_(source_ids[:total].clamp(0, vocab_size - 1))
+        hash_ids = source_ids[: previous.shape[0]]
         if hash_ids.numel() < previous.shape[0]:
             hash_ids = torch.nn.functional.pad(
                 hash_ids, (0, previous.shape[0] - hash_ids.numel()), value=-1
@@ -450,6 +536,8 @@ def prepare_ngram_inputs(
         tail,
         needs_seed,
         ids,
+        future_inputs,
+        0 if future_inputs is None else future_inputs.stride(0),
         bounded_ids,
         previous,
         token_mask,

@@ -87,8 +87,8 @@ run a clamp and a copy or subtraction.
 `causal_window_slots` maps each query row's last `window` tokens to cache slots
 through its request's page table, for a sliding-window read that takes explicit
 slots. A `k`-token verify passes request lengths; prefill rows pass their own
-lengths and page-table rows. AMD GPUs run one Triton launch with one program per
-row; other devices run the same integer arithmetic as tensor ops.
+lengths and page-table rows. NVIDIA and AMD GPUs run one Triton launch with one
+program per row. Other devices use equivalent tensor operations.
 
 ## Decode tables and write locations
 
@@ -130,6 +130,9 @@ On Ascend without a drafter, it also writes the sampled IDs for the next
 forward to the request's slot. Only completing prefill requests have a
 sampled row. Decode requests use their packed output span. Padding slots
 receive no writes, and zero accepted inputs preserve the prepared history.
+On uniform decode, `prepare_ngram_inputs` can also read raw token IDs
+directly from a pool-indexed `future_inputs` table and write clamped model
+IDs into `bounded_ids` in one launch.
 
 ### Ascend prefill setup
 
@@ -150,3 +153,14 @@ moves every request's draft position and draft sequence length one token on.
 CUDA and ROCm run one Triton kernel over the requests; the column, the batch
 and whether a step follows are runtime arguments. Other devices run the copy
 and the two adds it replaces.
+
+## Deterministic draft publication
+
+For a point proposal the draw is the proposed token itself. On CUDA and
+ROCm, `publish_point_window` writes the next input window, the separate
+draw record without the anchor, and the readiness bit in one launch.
+The saved slots identify the requests that owned the draft. Live slots
+are unique. Repeated trailing graph padding writes only the sink slot.
+The writes complete together at the existing stream boundary. The bit
+does not synchronize other streams. Invalid token IDs stay intact so a
+handoff can detect them. Dense proposals keep their own draw records.

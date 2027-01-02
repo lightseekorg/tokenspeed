@@ -35,7 +35,11 @@ from utils import file_rendezvous, is_cdna4
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
 
-from monokernel_testing import words  # noqa: E402
+from monokernel_testing import payloads, words  # noqa: E402
+from test_deepseek_v41_head_gfx950 import (  # noqa: E402
+    dequantize_groups,
+    woa_reference,
+)
 from test_deepseek_v41_shared_gfx950 import _e4m3, _regular_mm  # noqa: E402
 from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
     IrisGroup,
@@ -44,11 +48,7 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
     rank_ordered_fold,
 )
-from tokenspeed_kernel.ops.gemm import (  # noqa: E402
-    grouped_bf16_projection_quantize_fp8,
-)
 from tokenspeed_kernel.ops.residual import (  # noqa: E402
-    mhc_apply_pre,
     mhc_mixes,
     mhc_post,
 )
@@ -60,6 +60,7 @@ from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: 
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     FLASH_TP4,
 )
+from tokenspeed_kernel_amd.ops.gfx950.monokernel.plan import launch_tag  # noqa: E402
 
 WORLD = 4
 STEP = 5
@@ -149,7 +150,13 @@ def _worker(rank, init_method, rows, chain):
             folded = rank_ordered_fold(parts, torch.empty_like(part))
             want_res = mhc_post(folded, res, post.unsqueeze(-1), comb)
             assert torch.equal(res_out, want_res), f"launch {k}: res'"
-            want_y = mhc_apply_pre(want_res, pre, norm_weight=None, norm_eps=None)
+            # Match seam.publish's FMA order (normalized mhc_apply_pre's collapse).
+            streams = want_res.double()
+            pre_f64 = pre.double()
+            acc = (pre_f64[:, 0:1] * streams[:, 0]).float()
+            for s in range(1, 4):
+                acc = (pre_f64[:, s : s + 1] * streams[:, s] + acc.double()).float()
+            want_y = acc.bfloat16()
             got_y = torch.stack(
                 [words(scratch, plan, "yw", H // 2, row=r) for r in range(rows)]
             ).view(torch.bfloat16)
@@ -201,8 +208,9 @@ def _proj_worker(rank, init_method, rows):
         g = torch.Generator().manual_seed(600 + rank)
         attn = (torch.randn(rows, 8 * groups, 512, generator=g) / 4).bfloat16()
         attn = attn.to(device)
-        woa = (torch.randn(groups, 1024, 4096, generator=g) / 64).bfloat16()
-        woa = woa.to(device)
+        woa, woa_s = _e4m3((groups * 1024, 4096), g)
+        woa = woa.view(groups, 1024, 4096).to(device)
+        woa_s = woa_s.view(groups, 1024, 128).to(device)
         wob, wob_s = _e4m3((H, groups * 1024), g)
         wob, wob_s = wob.to(device), wob_s.to(device)
         res, post, comb, pre, fn, scale, base = _shared_inputs(rows, 0, device)
@@ -237,23 +245,50 @@ def _proj_worker(rank, init_method, rows):
             shared_ops=(dummy,) * 4,
             expert_ops=(dummy,) * 5 + (0,) * 8,
             trace_buf=None,
-            head_ops=(attn, attn.stride(0), woa, wob, wob_s),
+            head_ops=(attn, attn.stride(0), woa, woa_s, wob, wob_s),
         )
         torch.cuda.synchronize()
         dist.barrier()
         # The ranks' partials as this rank received them, [source rank][H].
+        # Tagged pairs up to the seam's pair rows, else words.
         apart = torch.stack(
             [
-                words(scratch, plan, "apart", int(seam.MAX_WORLD) * H // 2, row=r)
+                (
+                    payloads(
+                        scratch,
+                        plan,
+                        "apart",
+                        WORLD * H // 2,
+                        launch_tag(STEP, 3),
+                        row=r,
+                    )
+                    if rows <= seam.PAIR_ROWS
+                    else words(scratch, plan, "apart", WORLD * H // 2, row=r)
+                )
                 for r in range(rows)
             ]
-        ).view(rows, int(seam.MAX_WORLD), H // 2)
+        ).view(rows, WORLD, H // 2)
         parts = apart[:, :WORLD].transpose(0, 1).contiguous().view(torch.bfloat16)
         # This rank's partial: wo_a and wo_b of its attention output.
-        codes, scales = grouped_bf16_projection_quantize_fp8(
-            attn.view(rows, groups, 4096), woa
+        # wob from woa's own codes (test_deepseek_v41_head_gfx950), which
+        # match the reference's within its rounding.
+        width = groups * 1024
+        wow = torch.stack(
+            [
+                words(scratch, plan, "wow", head.wow_words(WORLD), row=r)
+                for r in range(rows)
+            ]
         )
-        want_part = _regular_mm(codes.view(rows, -1), scales, wob, wob_s)
+        codes = wow[:, : width // 4].contiguous().view(torch.float8_e4m3fn)
+        scales = wow[:, width // 4 :].to(torch.uint8).contiguous()
+        want_codes, want_scales = woa_reference(attn, woa, woa_s)
+        torch.testing.assert_close(
+            dequantize_groups(codes, scales),
+            dequantize_groups(want_codes, want_scales),
+            rtol=2**-3,
+            atol=2**-6 * dequantize_groups(want_codes, want_scales).abs().max().item(),
+        )
+        want_part = _regular_mm(codes, scales, wob, wob_s)
         torch.testing.assert_close(
             parts[rank].float(),
             want_part.float(),

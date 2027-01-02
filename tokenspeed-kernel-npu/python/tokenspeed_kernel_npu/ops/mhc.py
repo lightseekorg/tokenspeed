@@ -101,5 +101,20 @@ def ascend_mhc_shifted_post_pre_norm(*args):
     return _launch(*args, quantize_fp8=False, routed_out=None)
 
 
-def ascend_mhc_shifted_post_pre_norm_quantize_fp8(*args, routed_out=None):
+def ascend_mhc_shifted_post_pre_norm_quantize_fp8(
+    *args, store_y_bf16: bool, routed_out=None
+):
+    """Run Ascend shifted mHC join with FP8 quantization.
+
+    Args:
+        *args: Positional arguments matching ``try_mhc_shifted_post_pre_norm``.
+        store_y_bf16: Must be True; Ascend always materializes BF16 ``y``.
+        routed_out: Optional tuple of routed FP8 codes and scales views.
+
+    Returns:
+        7-tuple ``(new_residual, y, new_pre, new_post, new_comb, y_fp8,
+        y_sf)``.
+    """
+    if not store_y_bf16:
+        raise ValueError("Ascend shifted mHC join requires store_y_bf16=True")
     return _launch(*args, quantize_fp8=True, routed_out=routed_out)

@@ -43,12 +43,15 @@ if TYPE_CHECKING:
 class PooledSamplingBackend(SamplingBackend):
     """Pool-indexed scalars, graph-safe coins, packed outputs, and DP buffers.
 
-    This class deliberately contains no sampling kernel imports. CUDA and
-    Ascend backends share the state/lifecycle contract while selecting their
-    kernels at module import time.
+    This class deliberately contains no sampling kernel imports. Host coin
+    buffers, per-slot CPU generators, and Batch-DP verification hooks
+    (``_USES_HOST_COINS``, ``_SUPPORTS_DP_VERIFY``) are retained for runtime
+    plugin backends; built-in subclasses that do not need them opt out via
+    class attributes.
     """
 
     _HAS_POOL_STATE = True
+    _USES_HOST_COINS = True
     _SUPPORTS_DP_VERIFY = True
 
     def __init__(self, config: SamplingBackendConfig) -> None:
@@ -153,9 +156,12 @@ class PooledSamplingBackend(SamplingBackend):
         )
 
         # sample() uses a persistent buffer because it may run in a graph.
-        self._sample_count_weights = torch.ones_like(self._ones_buf)
+        self._sample_count_weights = torch.ones_like(self._accept_length_buf)
         self._prefill_state = PrefillSamplingState(self._sample_count_weights)
-        self._cpu_generator_per_slot: list[torch.Generator | None] = [None] * pool_rows
+        self._cpu_generator_per_slot: list[torch.Generator | None] = []
+        if not self._USES_HOST_COINS:
+            return
+        self._cpu_generator_per_slot = [None] * pool_rows
         self._cpu_generator_per_slot[0] = self._capture_gen
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
@@ -164,13 +170,34 @@ class PooledSamplingBackend(SamplingBackend):
         self._top_p_pool[pool_idx].fill_(float(sp.top_p))
         self._seed_pool[pool_idx].fill_(int(sp.seed))
 
+        if not self._USES_HOST_COINS:
+            return
         cpu_gen = torch.Generator(device="cpu")
         cpu_gen.manual_seed(int(sp.seed))
         self._cpu_generator_per_slot[pool_idx] = cpu_gen
 
+    def _allocate_verify_outputs(self, max_rows: int, max_n: int) -> None:
+        # Broadcast only tokens and lengths. The index buffer stays local.
+        group = self.config.tp_group
+        rows = padded_sampling_rows(max_rows, len(group) if group else 1)
+        self._predict_max = rows * max_n
+        self._allocate_output_pack(self._predict_max + rows, rows)
+        self._predict_buf = self._output_pack_buf[: self._predict_max]
+        self._accept_length_buf = self._output_pack_buf[self._predict_max :]
+        self._accept_index_buf = torch.zeros_like(self._predict_buf)
+
     def _init_shared_buffers(self, config: SamplingBackendConfig) -> None:
+        self._predict_local_buf: torch.Tensor | None = None
+        self._accept_index_local_buf: torch.Tensor | None = None
+        self._accept_length_local_buf: torch.Tensor | None = None
+
         max_pad_bs = self._dp_max_pad_bs
         max_n = config.max_draft_tokens_per_req
+        self._coins_buf: torch.Tensor | None = None
+        self._final_coins_buf: torch.Tensor | None = None
+        self._capture_gen: torch.Generator | None = None
+        if not self._USES_HOST_COINS:
+            return
         self._coins_buf = torch.zeros(
             (max_pad_bs, max_n), dtype=torch.float32, device=config.device
         )
@@ -180,19 +207,6 @@ class PooledSamplingBackend(SamplingBackend):
 
         self._capture_gen = self._create_capture_generator(config)
         self._capture_gen.manual_seed(config.random_seed)
-
-        self._ones_buf = torch.ones(
-            (max_pad_bs,), dtype=torch.int32, device=config.device
-        )
-        # DP padding may need more verify rows than max_bs; re-carve the shared
-        # packed output slab so predict, accept_length, accept_index,
-        # request_ends, and nan_flags stay contiguous.
-        if max_pad_bs != config.max_bs:
-            self._allocate_verify_outputs(max_pad_bs, max_n)
-
-        self._predict_local_buf: torch.Tensor | None = None
-        self._accept_index_local_buf: torch.Tensor | None = None
-        self._accept_length_local_buf: torch.Tensor | None = None
 
     def _create_capture_generator(
         self, config: SamplingBackendConfig
@@ -209,7 +223,7 @@ class PooledSamplingBackend(SamplingBackend):
         bs: int,
         request_pool_indices: list[int] | None = None,
     ) -> None:
-        if bs <= 0:
+        if not self._USES_HOST_COINS or bs <= 0:
             return
 
         n = min(num_tokens_per_req, self.config.max_draft_tokens_per_req)

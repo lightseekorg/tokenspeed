@@ -476,7 +476,7 @@ def test_in_graph_decode_prologue_dynamic_actual_bs_and_zero_compiles():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.inference_mode()
 def test_steady_state_row_slots_elision_and_invalidation():
-    """InputBuffers skips _stage_row_slots H2D on unchanged steady-state decode
+    """InputBuffers skips _stage_batch_rows H2D on unchanged steady-state decode
     and immediately invalidates on membership change, fresh slot, or reset."""
     max_bs, max_tokens, pad_slot = 8, 16, 15
     ib = InputBuffers(
@@ -508,14 +508,14 @@ def test_steady_state_row_slots_elision_and_invalidation():
             return 0
 
     stage_calls = 0
-    orig_stage = ib._stage_row_slots
+    orig_stage = ib._stage_batch_rows
 
     def spy_stage(*args, **kwargs):
         nonlocal stage_calls
         stage_calls += 1
         return orig_stage(*args, **kwargs)
 
-    with patch.object(ib, "_stage_row_slots", side_effect=spy_stage):
+    with patch.object(ib, "_stage_batch_rows", side_effect=spy_stage):
         op1 = _DecodeOp([3, 7], [1, 2], [True, False])
         ib.fill_input_buffers(
             op1,
@@ -537,7 +537,7 @@ def test_steady_state_row_slots_elision_and_invalidation():
         assert stage_calls == 1
         assert ib.fresh_execution_slots().numel() == 0
 
-        # fill_input_buffers with skip_row_slots_upload=True also skips _stage_row_slots.
+        # fill_input_buffers with skip_row_slots_upload=True also skips _stage_batch_rows.
         op2 = _DecodeOp([3, 7], [1, 2], [False, False])
         ib.fill_input_buffers(
             op2,
@@ -1422,7 +1422,7 @@ def test_explicit_decode_handoff_and_restore_replay_cuda_graph_with_idle_dp_peer
 
         with patch.object(
             executor.input_buffers,
-            "_stage_row_slots",
+            "_stage_batch_rows",
             side_effect=AssertionError("steady-state decode must elide row upload"),
         ):
             step3 = _exec_decode(ordinary_op, [101], [1, 0])

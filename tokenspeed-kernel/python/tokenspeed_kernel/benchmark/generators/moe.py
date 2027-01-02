@@ -482,6 +482,30 @@ def _make_mxfp4_weights(
     )
 
 
+def _with_layer_geometry(
+    weights: SimpleNamespace,
+    *,
+    num_experts: int,
+    top_k: int,
+    intermediate_size_per_partition: int,
+) -> SimpleNamespace:
+    """Return ``weights`` with the geometry a runtime MoE layer declares.
+
+    FlashInfer's TRT-LLM apply kernels read the route count, the global expert
+    count and the intermediate size from the layer, not from the weight shapes.
+    The weights carry no ``tp_size``, which those kernels then take as 1, so
+    ``intermediate_size`` is this rank's partition.
+    """
+    return SimpleNamespace(
+        **{
+            **vars(weights),
+            "num_experts": num_experts,
+            "top_k": top_k,
+            "intermediate_size": intermediate_size_per_partition,
+        }
+    )
+
+
 def _prepare_routed_weights(
     *,
     weight_dtype_name: str,
@@ -568,6 +592,12 @@ def _prepare_routed_weights(
             ep_rank=ep_rank,
             ep_size=ep_size,
         )
+    weights = _with_layer_geometry(
+        weights,
+        num_experts=num_experts,
+        top_k=top_k,
+        intermediate_size_per_partition=intermediate_size_per_partition,
+    )
     moe_ops.moe_process_weights(plan, weights)
     return plan, weights
 

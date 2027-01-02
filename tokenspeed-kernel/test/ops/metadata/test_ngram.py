@@ -754,3 +754,172 @@ def test_commit_ngram_next_inputs_unaligned_slices_compile_once():
             (11, 1, 3),
         ):
             run(bs, width, offset)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("width", [1, 4])
+def test_prepare_ngram_fused_future_inputs_matches_separate_gather(device, width):
+    """Fused future_inputs gather and clamp matches separate index_select."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    generator = torch.Generator().manual_seed(20261231)
+    bs, vocab, pool = 7, 128, 13
+    total = bs * width
+    capacity = total + 11
+    slots = torch.randperm(pool, generator=generator)[:bs].to(device)
+    lengths = torch.full((bs,), width, dtype=torch.int32, device=device)
+    snapshots = torch.randint(
+        -3, vocab + 3, (bs, 4), generator=generator, dtype=torch.int64
+    ).to(device)
+    positions = torch.full((bs,), 50, dtype=torch.int64, device=device)
+    reset = (torch.arange(bs) % 2 == 0).to(device)
+    needs_seed = (torch.arange(pool) % 3 == 0).to(device)
+    cache = torch.full((pool,), 50, dtype=torch.int32, device=device)
+    tail = torch.randint(
+        -3, vocab + 3, (pool, 3), generator=generator, dtype=torch.int64
+    ).to(device)
+    future_inputs = torch.randint(
+        -4, vocab + 4, (pool, width + 2), generator=generator, dtype=torch.int32
+    ).to(device)
+    gathered_ids = future_inputs.index_select(0, slots)[:, :width].reshape(-1).clone()
+    params = hash_params(device)
+
+    ref_prev = torch.full((capacity, 3), 99, dtype=torch.int64, device=device)
+    ref_mask = torch.ones(capacity, dtype=torch.bool, device=device)
+    ref_prefix = torch.empty((bs, 3), dtype=torch.int64, device=device)
+    ref_hashes = torch.empty((capacity, 2, 6), dtype=torch.int64, device=device)
+    ref_bounded = torch.empty(total, dtype=torch.int32, device=device)
+    prepare_ngram_inputs(
+        snapshots,
+        positions,
+        reset,
+        slots,
+        cache,
+        lengths.cumsum(0),
+        tail,
+        needs_seed,
+        gathered_ids,
+        ref_prev,
+        ref_mask,
+        ref_prefix,
+        ref_hashes,
+        total,
+        vocab,
+        width,
+        params,
+        bounded_ids=ref_bounded,
+    )
+
+    fused_prev = torch.full((capacity, 3), 99, dtype=torch.int64, device=device)
+    fused_mask = torch.ones(capacity, dtype=torch.bool, device=device)
+    fused_prefix = torch.empty((bs, 3), dtype=torch.int64, device=device)
+    fused_hashes = torch.empty((capacity, 2, 6), dtype=torch.int64, device=device)
+    fused_bounded = torch.empty(total, dtype=torch.int32, device=device)
+    prepare_ngram_inputs(
+        snapshots,
+        positions,
+        reset,
+        slots,
+        cache,
+        lengths.cumsum(0),
+        tail,
+        needs_seed,
+        torch.empty(0, dtype=torch.int32, device=device),
+        fused_prev,
+        fused_mask,
+        fused_prefix,
+        fused_hashes,
+        total,
+        vocab,
+        width,
+        params,
+        bounded_ids=fused_bounded,
+        future_inputs=future_inputs,
+    )
+
+    torch.testing.assert_close(fused_bounded, ref_bounded, rtol=0, atol=0)
+    torch.testing.assert_close(fused_prev, ref_prev, rtol=0, atol=0)
+    torch.testing.assert_close(fused_mask, ref_mask, rtol=0, atol=0)
+    torch.testing.assert_close(fused_prefix, ref_prefix, rtol=0, atol=0)
+    torch.testing.assert_close(fused_hashes, ref_hashes, rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="bounded_ids"):
+        prepare_ngram_inputs(
+            snapshots,
+            positions,
+            reset,
+            slots,
+            cache,
+            lengths.cumsum(0),
+            tail,
+            needs_seed,
+            torch.empty(0, dtype=torch.int32, device=device),
+            fused_prev,
+            fused_mask,
+            fused_prefix,
+            fused_hashes,
+            total,
+            vocab,
+            width,
+            params,
+            future_inputs=future_inputs,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
+def test_ngram_fused_future_inputs_reuses_compilation():
+    """Fused future_inputs prepare avoids recompiles across batch shapes."""
+    from tokenspeed_kernel.ops.metadata import ngram
+    from utils import assert_no_triton_compile
+
+    params = hash_params("cuda")
+    pool = 35
+    capacity = 256
+    seed = torch.zeros(32 * 7, dtype=torch.int64, device="cuda")
+    slots = torch.arange(32, dtype=torch.int64, device="cuda")
+    cache = torch.zeros(pool, dtype=torch.int32, device="cuda")
+    tail = torch.full((pool, 3), -1, dtype=torch.int64, device="cuda")
+    needs_seed = torch.ones(pool, dtype=torch.bool, device="cuda")
+    ids = torch.ones(capacity, dtype=torch.int32, device="cuda")
+    previous = torch.empty((capacity, 3), dtype=torch.int64, device="cuda")
+    mask = torch.empty(capacity, dtype=torch.bool, device="cuda")
+    prefix = torch.empty((32, 3), dtype=torch.int64, device="cuda")
+    hashes = torch.empty((capacity, 2, 6), dtype=torch.int64, device="cuda")
+    bounded_backing = torch.empty(capacity + 3, dtype=torch.int32, device="cuda")
+
+    def run(bs, width, stride, offset):
+        total = bs * width
+        future = torch.ones((pool, stride), dtype=torch.int32, device="cuda")
+        lengths = torch.full((bs,), width, dtype=torch.int32, device="cuda")
+        seed.zero_()
+        seed[bs * 5 : bs * 6] = 1
+        seed[bs * 6 : bs * 7] = lengths.cumsum(0)
+        cache.zero_()
+        bounded = bounded_backing[offset : offset + total]
+        prepare_ngram_inputs(
+            seed[: bs * 4].view(bs, 4),
+            seed[bs * 4 : bs * 5],
+            seed[bs * 5 : bs * 6],
+            slots[:bs],
+            cache,
+            seed[bs * 6 : bs * 7],
+            tail,
+            needs_seed,
+            ids,
+            previous[:capacity],
+            mask[:capacity],
+            prefix[:bs],
+            hashes[:capacity],
+            total,
+            128,
+            width,
+            params,
+            bounded_ids=bounded,
+            future_inputs=future,
+        )
+
+    run(16, 4, 4, 0)
+    with assert_no_triton_compile(ngram._prepare_ngram_hash):
+        run(17, 3, 5, 1)
+        run(23, 5, 7, 3)
+        run(31, 2, 6, 2)

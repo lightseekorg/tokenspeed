@@ -48,11 +48,16 @@ struct Api {
   const char* (*get_error_string)(Error error) = nullptr;
 };
 
-Result<> Init();
+enum class Runtime { kCuda, kHip, kAscend };
+
+Result<> Init(Runtime runtime);
 
 const Api& GetApi();
 
 bool IsHip();
+
+// True when the bound runtime is AscendCL, which serves an NPU through the same table; IsHip() is false then.
+bool IsNpu();
 
 Result<> Check(Error error, const char* call, std::source_location location = std::source_location::current());
 

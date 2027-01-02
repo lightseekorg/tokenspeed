@@ -1052,7 +1052,9 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
-            if isinstance(self.hf_text_config, Glm53FlashTextConfig):
+            if isinstance(self.hf_text_config, Glm53FlashTextConfig) or (
+                resolve_architecture(self.hf_config) in _GLM_DSA_TARGET_ARCHITECTURES
+            ):
                 # Its launches serve decode steps of whole requests.
                 self.hf_text_config.decode_tokens_per_request = (
                     decode_tokens_per_request(server_args)
@@ -1067,6 +1069,10 @@ class ModelConfig:
             )
         if is_qwen4_exp_model:
             self.hf_text_config.enable_ple_hot_cache = enable_ple_hot_cache
+            # The target and its shared cache must use the same startup setting.
+            self.hf_text_config.enable_fp8_prefill = (
+                not is_draft_worker and envs.TOKENSPEED_QWEN4_EXP_FP8_PREFILL.get()
+            )
         self.mm_attention_backend = getattr(server_args, "mm_attention_backend", None)
         self.dtype = _get_and_verify_dtype(self.hf_text_config, dtype)
 

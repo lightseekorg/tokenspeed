@@ -1256,8 +1256,9 @@ The forward stall check uses its own signal lane when async completion is enable
 A failed submission drains without acknowledging
 a partial copy.
 
-`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
-in the memory saver's `cache_transfer` region. Each load copies ordinary
+`HuffmanPool` orders K/V pairs by consumer. Reads use bounded scratch in the
+memory saver's `cache_transfer` region. Only online calibration and staged
+writes require separate write scratch in that region. Each load copies ordinary
 fields first, using the transfer lane for its tracker index. This keeps
 in-flight block IDs separate while the codec reuses scratch in stream order.
 The load publishes each consumer after its last scatter, including consumers
@@ -1344,8 +1345,7 @@ next step's inputs and the verifier's recorded draft distributions
 (`RuntimeStates`), the MTP stash, DSpark's context windows, Eagle's draft
 history frontier, the Inkling conv ring and its pending-hydration bit, the
 DSA KPool tail, and the sampling backend's per-request state (the sampling
-scalars, the penalty token counts and logit bias of the `*_full` backends,
-the FlashInfer backends' per-slot coin generator) — everything its rid-flip
+scalars, the per-request seed, penalty token counts and logit bias) — everything its rid-flip
 reset would otherwise reinitialize, so the import claims the new slot for
 the request and penalties and seeded sampling continue exactly. Each owner
 implements `SlotStateExporter` (`execution/slot_state.py`) by listing its

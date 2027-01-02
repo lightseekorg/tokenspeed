@@ -23,10 +23,11 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import reprlib
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, NamedTuple
 
 from tokenspeed_kernel.platform import PlatformInfo, current_platform
 from tokenspeed_kernel.plugins import list_plugins
@@ -233,9 +234,7 @@ class KernelPlan:
                 raise ValueError(
                     f"Planned kernel {self.kernel.name}: static trait {name} changed"
                 )
-        if not spec_matches_traits(self.spec, actual) or not spec_matches_shape_traits(
-            self.spec, actual
-        ):
+        if _first_trait_mismatch(self.spec, actual) is not None:
             raise ValueError(
                 f"Input is outside planned kernel {self.kernel.name}'s domain"
             )
@@ -418,9 +417,9 @@ def _rank(
 
 
 def _trait_value_matches(spec_values: frozenset[Any], trait_value: Any) -> bool:
-    if not isinstance(trait_value, (set, frozenset)):
-        trait_value = frozenset({trait_value})
-    return trait_value.issubset(spec_values)
+    if isinstance(trait_value, (set, frozenset)):
+        return trait_value.issubset(spec_values)
+    return trait_value in spec_values
 
 
 # MoE size traits a kernel may constrain either exactly (``<name>`` lists the
@@ -434,21 +433,36 @@ _ALIGNED_SIZE_TRAITS = {
 }
 
 
-def _size_satisfies_alignment(spec: KernelSpec, name: str, size: Any) -> bool:
+class _BoundMismatch(NamedTuple):
+    rule: str
+    input_name: str
+
+
+class _ExpectedInteger(NamedTuple):
+    input_name: str
+
+
+# Exact traits and predicates need only their declaration name. A bound
+# such as k_align also needs the input name k, and a type check has no bound.
+_TraitMismatch = str | _BoundMismatch | _ExpectedInteger
+
+
+def _size_mismatch(spec: KernelSpec, name: str, size: Any) -> _TraitMismatch | None:
     try:
         size_value = int(size)
     except (TypeError, ValueError):
-        return False
+        return _ExpectedInteger(name)
     exact_sizes = spec.traits.get(name)
     if exact_sizes is not None and size_value not in exact_sizes:
-        return False
-    alignments = spec.traits.get(_ALIGNED_SIZE_TRAITS[name])
-    if alignments is None:
-        return True
-    return any(
+        return name
+    alignment_name = _ALIGNED_SIZE_TRAITS[name]
+    alignments = spec.traits.get(alignment_name)
+    if alignments is not None and not any(
         int(alignment) > 0 and size_value % int(alignment) == 0
         for alignment in alignments
-    )
+    ):
+        return _BoundMismatch(alignment_name, name)
+    return None
 
 
 def spec_matches_traits(
@@ -467,27 +481,34 @@ def spec_matches_traits(
             the spec are ignored. When ``True`` (reference compatibility checks),
             every requested trait must be explicitly present on the spec.
     """
+    return _value_trait_mismatch(spec, traits, require_all_traits) is None
+
+
+def _value_trait_mismatch(
+    spec: KernelSpec, traits: dict[str, Any], require_all_traits: bool
+) -> _TraitMismatch | None:
     # Size traits (see _ALIGNED_SIZE_TRAITS) match against the kernel's
     # declared exact sizes and supported alignments (if any), so a MoE kernel
     # whose weight layout cannot take the layer's geometry is never selected.
     # A kernel pinned to exact sizes needs the request to state the size.
     for size_name in _ALIGNED_SIZE_TRAITS:
         if size_name in spec.traits and size_name not in traits:
-            return False
+            return size_name
     for trait_name, trait_value in traits.items():
         if trait_name in _ALIGNED_SIZE_TRAITS:
-            if not _size_satisfies_alignment(spec, trait_name, trait_value):
-                return False
+            mismatch = _size_mismatch(spec, trait_name, trait_value)
+            if mismatch is not None:
+                return mismatch
             continue
 
         spec_values = spec.traits.get(trait_name)
         if spec_values is None:
             if require_all_traits:
-                return False
+                return trait_name
             continue
         if not _trait_value_matches(spec_values, trait_value):
-            return False
-    return True
+            return trait_name
+    return None
 
 
 def ref_compatible_with_spec(ref: KernelSpec, spec: KernelSpec) -> bool:
@@ -552,39 +573,58 @@ def spec_matches_shape_traits(spec: KernelSpec, traits: dict[str, Any]) -> bool:
     ``mnk_problem_filter`` last, followed by the remaining traits in
     alphabetical order.
     """
+    return _shape_trait_mismatch(spec, traits) is None
+
+
+def _shape_trait_mismatch(
+    spec: KernelSpec, traits: dict[str, Any]
+) -> _TraitMismatch | None:
     for trait_name, bounds in spec.traits.items():
         for suffix, satisfies in _BOUND_SUFFIXES:
             if not trait_name.endswith(suffix):
                 continue
-            value = traits.get(trait_name[: -len(suffix)])
+            dim = trait_name[: -len(suffix)]
+            if dim not in traits:
+                return _BoundMismatch(trait_name, dim)
+            value = traits[dim]
             if not isinstance(value, int):
-                return False
-            if not any(satisfies(value, bound) for bound in bounds):
-                return False
+                return _ExpectedInteger(dim)
+            for bound in bounds:
+                if satisfies(value, bound):
+                    break
+            else:
+                return _BoundMismatch(trait_name, dim)
 
     for dim in _SHAPE_DIMS:
         exact = spec.traits.get(dim)
         if exact is None:
             continue
-        value = traits.get(dim)
-        if not isinstance(value, int) or value not in exact:
-            return False
+        if dim not in traits:
+            return dim
+        value = traits[dim]
+        if not isinstance(value, int):
+            return _ExpectedInteger(dim)
+        if value not in exact:
+            return dim
 
     problem_filters = spec.traits.get("mnk_problem_filter")
     if problem_filters is not None:
         m, n, k = traits.get("m"), traits.get("n"), traits.get("k")
-        if not all(isinstance(dim, int) for dim in (m, n, k)):
-            return False
+        for dim, value in (("m", m), ("n", n), ("k", k)):
+            if dim not in traits:
+                return "mnk_problem_filter"
+            if not isinstance(value, int):
+                return _ExpectedInteger(dim)
         if not any(problem_filter(m, n, k) for problem_filter in problem_filters):
-            return False
+            return "mnk_problem_filter"
 
     problem_filters = spec.traits.get("problem_filter")
     if problem_filters is not None and not any(
         problem_filter(traits) for problem_filter in problem_filters
     ):
-        return False
+        return "problem_filter"
 
-    return True
+    return None
 
 
 def traits_problem_filter(
@@ -605,16 +645,21 @@ def traits_problem_filter(
     return accepts
 
 
+def _first_trait_mismatch(
+    spec: KernelSpec, traits: dict[str, Any]
+) -> _TraitMismatch | None:
+    mismatch = _value_trait_mismatch(spec, traits, require_all_traits=False)
+    if mismatch is not None:
+        return mismatch
+    return _shape_trait_mismatch(spec, traits)
+
+
 def _filter_by_traits(
     specs: list[KernelSpec],
     traits: dict[str, Any],
 ) -> list[KernelSpec]:
     """Filter kernels by op-specific trait compatibility."""
-    return [
-        spec
-        for spec in specs
-        if spec_matches_traits(spec, traits) and spec_matches_shape_traits(spec, traits)
-    ]
+    return [spec for spec in specs if _first_trait_mismatch(spec, traits) is None]
 
 
 def override_candidates(
@@ -983,6 +1028,43 @@ def kernel_override(
             _global_overrides[key] = old
 
 
+def _describe_trait_mismatch(
+    spec: KernelSpec, traits: dict[str, Any], mismatch: _TraitMismatch
+) -> str:
+    def requested(name: str) -> str:
+        value = reprlib.repr(traits[name]) if name in traits else "<missing>"
+        return f"{name}={value}"
+
+    if isinstance(mismatch, _ExpectedInteger):
+        return f"{requested(mismatch.input_name)} (expected integer)"
+    if isinstance(mismatch, _BoundMismatch):
+        bounds = reprlib.repr(set(spec.traits[mismatch.rule]))
+        return f"{requested(mismatch.input_name)} ({mismatch.rule}: {bounds})"
+    if mismatch == "mnk_problem_filter":
+        return f"{mismatch} ({requested('m')}, {requested('n')}, {requested('k')})"
+    if mismatch == "problem_filter":
+        return mismatch
+    values = reprlib.repr(set(spec.traits[mismatch]))
+    return f"{requested(mismatch)} (supported: {values})"
+
+
+def _explain_trait_filter(
+    specs: list[KernelSpec], traits: dict[str, Any] | None
+) -> tuple[list[KernelSpec], dict[str, str]]:
+    if not traits:
+        return specs, {}
+
+    matched = []
+    rejections = {}
+    for spec in specs:
+        mismatch = _first_trait_mismatch(spec, traits)
+        if mismatch is None:
+            matched.append(spec)
+        else:
+            rejections[spec.name] = _describe_trait_mismatch(spec, traits, mismatch)
+    return matched, rejections
+
+
 def explain_selection(
     family: str,
     mode: str,
@@ -999,8 +1081,12 @@ def explain_selection(
     The ``Override`` line reports what :func:`select_kernel` would honour for
     this operator right now -- the ``TOKENSPEED_KERNEL_OVERRIDE_*`` environment
     variable, an enclosing :func:`kernel_override`, or the explicit
-    ``override`` argument, in that precedence -- and the overridden kernel is
-    marked ``[SELECTED (override)]`` instead of the ranking's first entry.
+    ``override`` argument, in that precedence. The ranking and exclusions
+    describe ordinary selection. A forced kernel is marked in the ranking
+    if it matched, otherwise the override is explained separately.
+
+    Only the first failed trait check is reported. Changing the input order
+    can expose a different failure. Fixing one does not imply eligibility.
 
     Args:
         override: Explicit override target, as a caller would pass to
@@ -1022,6 +1108,7 @@ def explain_selection(
 
         Filtered out:
           - aiter_decode: vendor mismatch (requires amd)
+          - fixed_decode: trait mismatch: head_dim=256 (supported: {128})
     """
     platform = platform or current_platform()
     registry = KernelRegistry.get()
@@ -1053,8 +1140,7 @@ def explain_selection(
         solution=solution,
     )
 
-    if traits:
-        candidates = _filter_by_traits(candidates, traits)
+    candidates, trait_rejections = _explain_trait_filter(candidates, traits)
 
     scored = _rank(candidates, platform, traits)
 
@@ -1108,9 +1194,13 @@ def explain_selection(
                     f"vendor mismatch (requires "
                     f"{', '.join(spec.capability.vendors)})"
                 )
-            missing = spec.capability.missing_features(platform)
-            if missing:
-                reasons.append(f"missing features: {', '.join(missing)}")
+            missing_platform = spec.capability.missing_features(platform)
+            if missing_platform:
+                reasons.append(f"missing features: {', '.join(missing_platform)}")
+            if features and (missing_operator := features - spec.features):
+                reasons.append(
+                    f"missing operator features: {', '.join(sorted(missing_operator))}"
+                )
             min_arch_version = spec.capability.min_arch_version_for(platform.vendor)
             if min_arch_version:
                 if not (platform.arch_version >= min_arch_version):
@@ -1124,6 +1214,8 @@ def explain_selection(
                 )
             if solution and spec.solution != solution:
                 reasons.append(f"solution mismatch (is {spec.solution!r})")
+            if spec.name in trait_rejections:
+                reasons.append(f"trait mismatch: {trait_rejections[spec.name]}")
             reason_str = "; ".join(reasons) if reasons else "unknown"
             lines.append(f"  - {spec.name}: {reason_str}")
 

@@ -48,7 +48,7 @@ from tokenspeed.runtime.layers.logits_processor import (
     LogitsProcessorOutput,
 )
 from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-from tokenspeed.runtime.sampling.backends.flashinfer import FlashInferSamplingBackend
+from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.server_args import ServerArgs
@@ -80,7 +80,7 @@ class _ConditionalDraft(ToyDraftModel):
 @torch.inference_mode()
 def test_mtp_first_chain_uses_sampled_inputs_and_lands_full_q(monkeypatch):
     if not torch.cuda.is_available() or torch.version.hip is not None:
-        pytest.skip("requires CUDA FlashInfer")
+        pytest.skip("requires CUDA DeepInfer")
     monkeypatch.setitem(global_server_args_dict, "numerics", "rl-bitwise")
     monkeypatch.setitem(
         global_server_args_dict, "speculative_rejection_sample_method", "standard"
@@ -91,7 +91,7 @@ def test_mtp_first_chain_uses_sampled_inputs_and_lands_full_q(monkeypatch):
         speculative_draft_model_path="x",
         device="cuda",
         disaggregation_mode="prefill",
-        sampling_backend="flashinfer",
+        sampling_backend="deepinfer",
         sampling_stream="per-request",
         speculative_num_steps=STEPS,
         speculative_num_draft_tokens=STEPS + 1,
@@ -110,7 +110,7 @@ def test_mtp_first_chain_uses_sampled_inputs_and_lands_full_q(monkeypatch):
         vocab_size=VOCAB,
     )
     assert config.max_draft_tokens_per_req == 1
-    backend = FlashInferSamplingBackend(config)
+    backend = DeepInferSamplingBackend(config)
     states.init_draft_probs(spec_num_tokens=STEPS + 1, reject_threshold=2.0)
     drafter.bind_sampling_backend(backend)
     params = SamplingParams(temperature=1.0, top_k=-1, seed=42)

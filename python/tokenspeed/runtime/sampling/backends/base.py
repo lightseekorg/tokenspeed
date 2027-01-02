@@ -30,12 +30,14 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.distributed as dist
+from tokenspeed_kernel.ops.metadata.synthetic_lengths import draw_synthetic_lengths
 from tokenspeed_kernel.ops.sampling import (
     DeferredTargetProbs,
     sample_synthetic_targets,
     write_synthetic_verify_outputs,
 )
 
+from tokenspeed.runtime.configs.numerics import SAMPLING_STREAMS
 from tokenspeed.runtime.distributed.comm_backend import get_global_backend
 from tokenspeed.runtime.execution.slot_state import (
     PREPARED_MARKER_BYTES,
@@ -50,6 +52,7 @@ from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.utils import is_pin_memory_available
 
 if TYPE_CHECKING:
+    import numpy as np
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
 
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
@@ -132,9 +135,9 @@ class SpeculativeSamplingPools:
 @dataclass
 class SamplingBackendConfig:
     synthetic_acceptance_length: float | None
-    # Random stream of the FlashInfer backends' sampled rows ("batch" or
-    # "per-request", see ServerArgs.sampling_stream). Behaviour-selecting, so
-    # it has no default: every constructor names the stream it wants.
+    # Compatibility field: accepts "batch" or "per-request" and selects no path.
+    # FlashInfer always uses its batch stream; DeepInfer and draft proposals
+    # always use per-request (seed, position) streams.
     sampling_stream: str
     # Selected-token logprob recipe (see
     # ServerArgs.logprob_order). Behaviour-selecting, so no default either.
@@ -142,9 +145,6 @@ class SamplingBackendConfig:
     # Packed CSR vs fixed-width speculative verification. Behaviour-selecting,
     # so every constructor names it explicitly.
     enable_packed_verify: bool
-
-    # Only ascend_full applies the optional top-p candidate truncation.
-    npu_sampling_top_p_top_k_cap: bool = False
 
     enable_nan_detection: bool = False
 
@@ -157,15 +157,14 @@ class SamplingBackendConfig:
     # they only declare _SUPPORTS_OUTPUT_CUMULATIVE_PROBS.
     enable_output_cumulative_probs: bool = False
 
-    # Sizing for pre-allocated per-backend buffers (e.g. coin buffers for
-    # rejection sampling). Required to keep RNG out of the CUDA graph.
+    # Size the graph-stable per-backend buffers.
     max_bs: int = 1
     max_draft_tokens_per_req: int = 1
     # Sizing like max_bs: with draft trees (``ServerArgs.speculative_draft_tree``) a backend allocates and warms its tree verify; the ``tree`` argument of ``verify`` picks the rule.
     draft_tree: bool = False
 
     # Sizing for backend-owned per-request state (e.g. token-count buffers
-    # for penalties in FlashInferFullSamplingBackend). Indexed by req_pool_idx, not
+    # for penalties in DeepInferSamplingBackend). Indexed by req_pool_idx, not
     # batch row, so the data survives batch membership changes.
     max_req_pool_size: int = 0
     vocab_size: int = 0
@@ -179,6 +178,15 @@ class SamplingBackendConfig:
 
     # Optional peer role. Standalone samplers have no PD peer.
     disaggregation_mode: str | None = None
+    # Terminal ID for rows with no legal logits.
+    eos_token_id: int = 0
+
+    def __post_init__(self) -> None:
+        if self.sampling_stream not in SAMPLING_STREAMS:
+            raise ValueError(
+                f"Unknown sampling_stream {self.sampling_stream!r}; "
+                f"expected one of {SAMPLING_STREAMS}"
+            )
 
     @classmethod
     def from_server_args(
@@ -186,6 +194,7 @@ class SamplingBackendConfig:
         server_args: ServerArgs,
         *,
         hf_config: PretrainedConfig,
+        eos_token_ids: set[int] | None = None,
         max_bs: int,
         max_draft_tokens_per_req: int,
         device: str,
@@ -194,21 +203,25 @@ class SamplingBackendConfig:
         vocab_size: int = 0,
         tp_group: tuple[int, ...] | None = None,
     ) -> SamplingBackendConfig:
-        npu_sampling_top_p_top_k_cap = getattr(
-            hf_config, "npu_sampling_top_p_top_k_cap", False
-        )
-        if not isinstance(npu_sampling_top_p_top_k_cap, bool):
-            raise ValueError("HF config npu_sampling_top_p_top_k_cap must be a boolean")
-
+        eos = getattr(hf_config, "eos_token_id", None)
+        if isinstance(eos, (list, tuple)):
+            eos = eos[0] if eos else None
+        if eos_token_ids and eos not in eos_token_ids:
+            eos = min(eos_token_ids)
         prefill_only = server_args.disaggregation_mode == "prefill"
         return cls(
             synthetic_acceptance_length=(
                 None if prefill_only else server_args.synthetic_acceptance_length
             ),
-            sampling_stream=server_args.sampling_stream,
+            # --sampling-stream is an ignored compatibility flag.
+            sampling_stream=(
+                server_args.sampling_stream
+                if server_args.sampling_stream is not None
+                else "per-request"
+            ),
             logprob_order=server_args.logprob_order,
             disaggregation_mode=server_args.disaggregation_mode,
-            npu_sampling_top_p_top_k_cap=npu_sampling_top_p_top_k_cap,
+            eos_token_id=0 if eos is None else eos,
             enable_nan_detection=server_args.enable_nan_detection,
             enable_output_logprobs=server_args.enable_output_logprobs,
             enable_output_cumulative_probs=server_args.enable_output_cumulative_probs,
@@ -257,18 +270,25 @@ class SamplingBackend(ABC):
     supports_packed_verify: bool = False
     supports_packed_verify_filters: bool = False
     supports_packed_verify_output_logprobs: bool = True
+    verify_reads_slots: bool = True
     # Backends that can consume a deferred decode NanGuard logits audit inside
     # their fused verify-sampling kernel.
     supports_deferred_nan_audit: bool = False
     # Backends that can consume zero-copy 3-D untransposed decode logits
     # ``[rows, tp_size, vocab_shard]`` directly from all-to-all exchange.
     supports_untransposed_logits: bool = False
+    force_applied: bool = False
+    # Adaptive V4.1 DSpark policy attributes read from the resolved backend class.
+    dspark_adaptive_min_gain: float = 0.02
+    dspark_uses_latest_confidence: bool = False
+    dspark_requires_fp32_base_logits: bool = False
 
     # Subclasses that hold per-pool-idx state (scalars like temperature /
     # top_k, plus large rows like _counts / _logit_bias) flip this to True
     # so prepare_step() performs flip detection + _reset_slot. False skips
     # pool-state work only; shared synthetic lengths still need refreshing.
     _HAS_POOL_STATE: bool = False
+    _USES_OFFSET_POOL: bool = False
     _SUPPORTS_DP_VERIFY: bool = False
     _SUPPORTS_SYNTHETIC_ACCEPTANCE: bool = False
     # The common diagnostic boundary (sampling/diagnostics.py) needs sample()
@@ -302,6 +322,7 @@ class SamplingBackend(ABC):
         self._synthetic_floor: int = 0
         self._synthetic_frac: float = 0.0
         self._synthetic_is_integer: bool = True
+        self._synthetic_limited: bool = False
         if config.synthetic_acceptance_length is not None:
             if not self._SUPPORTS_SYNTHETIC_ACCEPTANCE:
                 raise ValueError(
@@ -331,6 +352,12 @@ class SamplingBackend(ABC):
                 self._synthetic_coins = torch.empty(
                     (config.max_bs,), device=config.device
                 )
+                # On CUDA one launch draws a step's lengths
+                # (draw_synthetic_lengths), keyed by the seed and this counter.
+                self._synthetic_seed = config.random_seed
+                self._synthetic_step = torch.zeros(
+                    (1,), dtype=torch.int32, device=config.device
+                )
 
         # The admission whose sampling state was prepared in each slot.
         # A reused external request ID must still reset its previous state.
@@ -344,8 +371,7 @@ class SamplingBackend(ABC):
         self._batch_composition_epoch: int = 0
         self._last_step_admission_ids: tuple[int, ...] | None = None
 
-        # Pool-indexed kernels (the Triton Gumbel-max routes, the FlashInfer
-        # backends' per-request stream) take int32 pool indices and a
+        # Pool-indexed Triton kernels take int32 pool indices and a
         # pool-indexed offsets table; see _req_pool_indices_for_kernels and
         # _prepare_sampling_offsets. Backends with DP padding re-carve them.
         self._req_pool_indices_i32: torch.Tensor = torch.empty(
@@ -355,10 +381,10 @@ class SamplingBackend(ABC):
             torch.zeros(
                 (config.max_req_pool_size + 1,), dtype=torch.int64, device=config.device
             )
-            if self._HAS_POOL_STATE
+            if self._USES_OFFSET_POOL
             else None
         )
-        if self._HAS_POOL_STATE:
+        if self._USES_OFFSET_POOL:
             self._allocate_pool_index_buffer(config.max_bs)
 
         # Resolved once; None means maybe_broadcast is a no-op.
@@ -390,9 +416,13 @@ class SamplingBackend(ABC):
             (0,), dtype=torch.int32, device=config.device
         )
         self._output_pack_buf: torch.Tensor = self._output_slab_buf
+        self._host_outputs_buf: torch.Tensor = self._output_slab_buf
         self._predict_buf: torch.Tensor = self._output_slab_buf
         self._accept_length_buf: torch.Tensor = self._output_slab_buf
         self._accept_index_buf: torch.Tensor = self._output_slab_buf
+        # Per row, whether the device ended the request; the executor's stop
+        # conditions write it.
+        self.request_ends_buf: torch.Tensor = self._output_slab_buf
         self._request_ends_buf: torch.Tensor = self._output_slab_buf
         self._nan_flags_buf: torch.Tensor = self._output_slab_buf
         self._d2h_pin_memory: bool = (
@@ -494,15 +524,7 @@ class SamplingBackend(ABC):
         self._max_output_rows = max_rows
         self._predict_max = max_rows * max_n
         verify_words = verify_outputs_words(max_rows, max_n)
-        self._request_ends_offset = verify_words
-        self._nan_flags_offset = verify_words + max_rows
-        slab_words = verify_words + 2 * max_rows
-        self._output_slab_buf = torch.zeros(
-            (slab_words,),
-            dtype=torch.int32,
-            device=self.config.device,
-        )
-        self._output_pack_buf = self._output_slab_buf[:verify_words]
+        self._allocate_output_pack(verify_words, max_rows)
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[
             self._predict_max : self._predict_max + max_rows
@@ -510,19 +532,6 @@ class SamplingBackend(ABC):
         self._accept_index_buf = self._output_pack_buf[
             self._predict_max + max_rows : verify_words
         ]
-        self._request_ends_buf = self._output_slab_buf[
-            self._request_ends_offset : self._nan_flags_offset
-        ]
-        self._nan_flags_buf = self._output_slab_buf[self._nan_flags_offset : slab_words]
-        self._d2h_ring = [
-            _PinnedOutputSlot(
-                torch.empty(
-                    (slab_words,), dtype=torch.int32, pin_memory=self._d2h_pin_memory
-                )
-            )
-            for _ in range(_D2H_RING_SLOTS)
-        ]
-        self._d2h_ring_cursor = 0
 
     def request_ends_view(self, max_bs: int) -> torch.Tensor:
         """Return the ``[max_bs]`` int32 ``request_ends`` slice of the output slab."""
@@ -558,6 +567,38 @@ class SamplingBackend(ABC):
             torch.empty(size, dtype=torch.int32, pin_memory=self._d2h_pin_memory),
             None,
         )
+
+    def _allocate_output_pack(self, words: int, max_rows: int) -> None:
+        """Allocate packed outputs, ``request_ends``, and ``nan_flags`` in one slab.
+
+        ``_output_pack_buf`` is the leading ``words`` slice sent by
+        ``broadcast_verify_outputs``. Both ``request_ends_buf`` and
+        ``_nan_flags_buf`` start on 16-byte boundaries behind it so Triton
+        kernels see aligned pointers and one D2H can ship all step outputs.
+        """
+        ends_at = -(-words // 4) * 4
+        nan_flags_at = ends_at + -(-max_rows // 4) * 4
+        slab_words = nan_flags_at + max_rows
+        self._max_output_rows = max_rows
+        self._request_ends_offset = ends_at
+        self._nan_flags_offset = nan_flags_at
+        self._output_slab_buf = torch.zeros(
+            (slab_words,), dtype=torch.int32, device=self.config.device
+        )
+        self._output_pack_buf = self._output_slab_buf[:words]
+        self._host_outputs_buf = self._output_slab_buf[: ends_at + max_rows]
+        self.request_ends_buf = self._output_slab_buf[ends_at : ends_at + max_rows]
+        self._request_ends_buf = self.request_ends_buf
+        self._nan_flags_buf = self._output_slab_buf[nan_flags_at:slab_words]
+        self._d2h_ring = [
+            _PinnedOutputSlot(
+                torch.empty(
+                    (slab_words,), dtype=torch.int32, pin_memory=self._d2h_pin_memory
+                )
+            )
+            for _ in range(_D2H_RING_SLOTS)
+        ]
+        self._d2h_ring_cursor = 0
 
     def _allocate_pool_index_buffer(self, max_rows: int) -> None:
         """Size the int32 pool-index staging buffer for up to ``max_rows`` rows."""
@@ -785,6 +826,12 @@ class SamplingBackend(ABC):
         """Supported CSR proposal laws, independent of the legacy packed flag."""
         return frozenset()
 
+    # Optional whole-row checks for the dense P/D payload before the H2D copy.
+    validate_remote_draft: Callable[[list[int], np.ndarray], bool] | None = None
+    # Whether local decode handoffs verify recorded dense proposals on every
+    # round, even without an explicit anchor.
+    validates_local_drafts: bool = False
+
     # Context-only drafters may use a local verifier that owns its own q pool.
     # A provider returns the FP32 mass for each ID in [batch, steps].
     local_draft_mass: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
@@ -792,11 +839,6 @@ class SamplingBackend(ABC):
     def reads_sparse_draft_q(self) -> bool:
         """Whether ``verify`` reads DFlash2's sparse ``RuntimeStates.future_draft_q``
         rather than the dense ``RuntimeStates.draft_probs`` rows."""
-        return False
-
-    def uses_canonical_sparse_draft_q(self) -> bool:
-        """Whether sparse DFlash2 proposals should match the dense FlashInfer
-        canonical softmax and Gumbel-max reduction order bit-for-bit."""
         return False
 
     def reads_only_argmax(self) -> bool:
@@ -942,6 +984,9 @@ class SamplingBackend(ABC):
         synthetic_state = (
             synthetic_generator.get_state() if synthetic_generator is not None else None
         )
+        synthetic_step = (
+            None if self._synthetic_is_integer else self._synthetic_step.clone()
+        )
         try:
             self._prepare_synthetic_acceptance()
             if self._prefill_state is not None:
@@ -954,14 +999,28 @@ class SamplingBackend(ABC):
         finally:
             if synthetic_state is not None:
                 synthetic_generator.set_state(synthetic_state)
+            if synthetic_step is not None:
+                self._synthetic_step.copy_(synthetic_step)
 
     def _prepare_synthetic_acceptance(self) -> None:
         if self._synthetic_lengths is None:
             return
         if self._synthetic_is_integer:
-            self._synthetic_lengths.fill_(self._synthetic_floor)
+            if self._synthetic_limited:
+                self._synthetic_lengths.fill_(self._synthetic_floor)
+                self._synthetic_limited = False
             return
         # Refill outside capture, like the rejection sampler's coin buffers.
+        if self._synthetic_lengths.is_cuda:
+            # One launch, keyed by a device step counter: no host state.
+            draw_synthetic_lengths(
+                self._synthetic_lengths,
+                self._synthetic_step,
+                self._synthetic_seed,
+                self._synthetic_frac,
+                self._synthetic_floor,
+            )
+            return
         # A private device generator avoids host copies and global RNG state.
         self._synthetic_coins.uniform_(generator=self._synthetic_generator)
         torch.lt(
@@ -983,6 +1042,7 @@ class SamplingBackend(ABC):
         self._synthetic_lengths[
             row_offset : row_offset + force_single_token.numel()
         ].masked_fill_(force_single_token, 1)
+        self._synthetic_limited = True
 
     @staticmethod
     def sample_synthetic_targets(
@@ -1143,12 +1203,12 @@ class SamplingBackend(ABC):
         self,
         output_tokens: torch.Tensor,
         output_lengths: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """One D2H of the packed predict+accept_length region.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """One D2H of the output tokens, their lengths and ``request_ends_buf``.
 
         Applies when both outputs alias into ``_output_pack_buf``, where
         ``verify()`` lands them (and a backend's ``sample()`` may). Otherwise
-        returns None and the caller falls back to two D2Hs.
+        returns None and the caller falls back to one D2H each.
         """
         if (
             output_tokens.data_ptr() != self._output_pack_buf.data_ptr()
@@ -1157,21 +1217,20 @@ class SamplingBackend(ABC):
             return None
         n_t = output_tokens.numel()
         n_l = output_lengths.numel()
-        # Copy the whole [0, predict_max + n_l). The gap [n_t, predict_max)
-        # is stale padding (max_bs * max_n  vs.  bs * n) — small enough that
-        # the saved launch beats the wasted bandwidth.
-        size = self._predict_max + n_l
+        # Copy the leading output pack and request_ends in one host transfer.
+        size = self._host_outputs_buf.numel()
         cpu_pack, slot = self._acquire_d2h_host_slot(size)
-        cpu_pack.copy_(self._output_pack_buf[:size], non_blocking=True)
+        cpu_pack.copy_(self._host_outputs_buf, non_blocking=True)
         tokens_cpu = cpu_pack[:n_t].view(output_tokens.shape)
         lengths_cpu = cpu_pack[self._predict_max : self._predict_max + n_l]
+        ends_cpu = cpu_pack[-self.request_ends_buf.numel() :]
         if slot is not None:
             done_event = None
             if output_tokens.device.type != "cpu":
                 done_event = torch.get_device_module(output_tokens.device).Event()
                 done_event.record()
             slot.done_event = done_event
-        return tokens_cpu, lengths_cpu
+        return tokens_cpu, lengths_cpu, ends_cpu
 
     def copy_packed_step_outputs_d2h(
         self,

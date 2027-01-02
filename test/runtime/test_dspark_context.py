@@ -22,7 +22,6 @@
 
 import os
 import sys
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -124,14 +123,20 @@ def test_prefill_context_write_does_not_require_decode_window():
     positions = torch.arange(5)
     slots = torch.arange(128, 133)
     writes = []
-    drafter = SimpleNamespace(
-        _update_draft_prefix_lengths=lambda ctx, accepted: None,
-        _prepare_proposal_features=lambda ctx, hidden, accepted: None,
-        input_buffers=SimpleNamespace(positions_buf=positions),
-        _write_native_cache=lambda h, p, loc, **kw: writes.append((h, p, loc, kw)),
+
+    class ContextWriter(DFlash):
+        def _write_native_cache(self, hidden, positions, locs, **kwargs):
+            writes.append((hidden, positions, locs, kwargs))
+
+    drafter = ContextWriter.__new__(ContextWriter)
+    drafter.spec_num_tokens = 4
+    drafter.input_buffers = SimpleNamespace(
+        positions_buf=positions,
+        input_lengths_buf=torch.tensor([5]),
+        req_pool_indices_buf=torch.tensor([0]),
     )
-    drafter._context_cache_locations = partial(DFlash._context_cache_locations, drafter)
-    drafter._target_positions = partial(DFlash._target_positions, drafter)
+    drafter.runtime_states = SimpleNamespace(valid_cache_lengths=torch.tensor([0]))
+    drafter.draft_seq_lens_buf = torch.zeros(1, dtype=torch.int32)
     # No decode accessor: pure prefill must use the draft router's span.
     drafter.attn_backend = SimpleNamespace(
         group_ids=("draft_swa",),
@@ -148,15 +153,32 @@ def test_prefill_context_write_does_not_require_decode_window():
             extend_span_locations=lambda: slots + 1000,
         ),
     )
-    DFlash._update_native_cache_from_target(
-        drafter,
+    drafter._update_native_cache_from_target(
         ctx,
         SimpleNamespace(hidden_states=hidden),
         torch.ones(1, dtype=torch.int32),
     )
+    assert drafter.draft_seq_lens_buf.tolist() == [5]
     assert len(writes) == 1
     torch.testing.assert_close(writes[0][2], slots)
     assert writes[0][3] == {"decode_only": False}
+
+
+def test_decode_context_write_takes_the_window_of_this_round():
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    drafter = DFlash.__new__(DFlash)
+    drafter.spec_num_tokens = drafter.draft_query_width = 4
+    window = torch.arange(128, 136)
+    drafter.attn_backend = SimpleNamespace(decode_window_locations=lambda: window)
+    ctx = SimpleNamespace(
+        adaptive_verify_layout=None, bs=2, num_extends=0, input_num_tokens=8
+    )
+    assert drafter._context_cache_locations(ctx) is window
+    # The router still holds a round of two requests.
+    ctx.bs, ctx.input_num_tokens = 1, 4
+    with pytest.raises(RuntimeError, match="8 verify slots for 4 target rows"):
+        drafter._context_cache_locations(ctx)
 
 
 if __name__ == "__main__":

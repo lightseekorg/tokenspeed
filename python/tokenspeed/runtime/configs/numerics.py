@@ -249,16 +249,12 @@ def resolve_numerics_envelope(server_args: ServerArgs) -> None:
         _PLUGIN_ENVELOPES[server_args.numerics][0](server_args)
 
 
-# Sampling backends whose greedy rows break exact logit ties toward the lowest
-# token id in every batch shape: ``greedy`` is a canonical argmax, the
-# FlashInfer backends overlay one on their pool route under rl-bitwise.
-RL_BITWISE_SAMPLING_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "greedy"})
+# Canonical greedy ties select the smallest token ID in every batch shape.
+RL_BITWISE_SAMPLING_BACKENDS = frozenset({"deepinfer", "greedy"})
 
-# ``--sampling-stream``: which random stream the FlashInfer backends' sampled
-# (non-greedy) rows draw from. ``batch`` is flashinfer's Philox stream keyed by
-# the batch row; ``per-request`` is the Gumbel-max pool route keyed by
-# (request seed, position) and position-keyed chain verify coins, which the
-# bitwise envelope requires.
+# Spellings ``--sampling-stream`` still accepts. The flag selects nothing:
+# FlashInfer draws from its batch stream, DeepInfer and draft proposals from
+# per-request (seed, position) streams.
 SAMPLING_STREAMS = ("batch", "per-request")
 
 # ``--yarn-ramp-mask-device`` selects the deepseek_yarn linear ramp device;
