@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_storage import (
         HostCacheResources,
         HostL2Allocator,
+        SnapshotAllocator,
     )
     from tokenspeed.runtime.cache.peer import PeerGeometry
     from tokenspeed.runtime.cache.shared_l2.client import SharedL2ClientConfig
@@ -2293,6 +2294,7 @@ def build_device_side(
     peer_outbox,
     shared_l2_handle,
     host_l2_allocator: HostL2Allocator | None,
+    snapshot_allocator: SnapshotAllocator | None = None,
 ) -> DeviceBuild:
     """Construct the whole device side and return the three views of it.
 
@@ -2336,6 +2338,7 @@ def build_device_side(
             ``cache/shared_l2/rank.py``); a rank without a pool leaves it
             unused.
         host_l2_allocator: Local pool selected at startup, or None for built-in allocation.
+        snapshot_allocator: External local snapshot pool, independent of L2.
 
     Returns:
         A ``DeviceBuild``. No device object escapes except inside the
@@ -2946,6 +2949,7 @@ def build_device_side(
             ),
             host_register_serialize=server_args.kvstore_host_register_serialize,
             host_l2_allocator=host_l2_allocator,
+            snapshot_allocator=snapshot_allocator,
             release_host_cache_on_sleep=server_args.release_host_cache_on_sleep,
             release_snapshot_on_sleep=server_args.release_snapshot_on_sleep,
             host_headroom_bytes=server_args.kvstore_host_headroom_gib * 1024**3,

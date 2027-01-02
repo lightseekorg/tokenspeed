@@ -391,7 +391,13 @@ smallest requested or available whole-LCM block count across ranks and log
 the reduced size. Once capacities are agreed, an unreadable pool or capacity
 for no block on any rank stops startup before further checks or allocation.
 All ranks agree on the resulting block count before allocation.
-Snapshots and slot-state rows still count against ordinary Host memory.
+A plugin can independently register a `SnapshotAllocator` with
+`register_snapshot_allocator(device, factory)`, even without KVStore. Its
+request-private buffers are never exposed via Peer Prefix. External snapshot
+and L2 allocators on a device share a pool. Reserve the snapshot first
+using `reservation_bytes` (including rounding), then cap L2 to the remainder.
+Round the KV and slot-state allocations separately. Both use the external
+pool when selected. Built-in allocation charges both to ordinary Host memory.
 An external L2 with neither reservation needs no ordinary Host memory budget,
 even when the available share falls below the per-rank headroom.
 
@@ -1358,7 +1364,7 @@ cache executor measures them **once**, at construction (`SlotStateLayout`:
 sizes are fixed for its lifetime), so a store or restore only slices the
 arena row at the recorded offsets and never re-measures an owner on the
 forward thread. The executor keeps a pinned arena of
-`--retraction-snapshot-max-requests` × `blob_bytes`, indexed by the op's
+(`--retraction-snapshot-max-requests` + 1) × `blob_bytes`, indexed by the op's
 `snapshot_slot`; the store exports the victim's slot on the write stream
 (the slot is reused only behind the fence), the restore imports into the
 new slot and lets a request-keyed owner claim it. A request-keyed owner —

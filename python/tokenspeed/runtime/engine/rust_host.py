@@ -190,6 +190,7 @@ from tokenspeed.runtime.pd.kv_events import KVEventsConfig
 from tokenspeed.runtime.plugins.registry import (
     TraceProvider,
     create_host_l2_allocator,
+    create_snapshot_allocator,
     get_trace_provider,
 )
 from tokenspeed.runtime.sampling.registry import get_sampling_backend_class
@@ -1830,6 +1831,7 @@ class HostBootstrap:
                 if server_args.enable_kvstore and server_args.shared_l2_config is None
                 else None
             )
+            snapshot_allocator = create_snapshot_allocator(server_args)
             before_memory_profile = None
             if server_args.device == "npu":
 
@@ -1839,6 +1841,7 @@ class HostBootstrap:
                         pg_manager.get_process_group("gloo", mapping.world_group),
                         replica_memory_transitions=replica_memory_transitions,
                         host_l2_allocator=host_l2_allocator,
+                        snapshot_allocator=snapshot_allocator,
                     )
                     if replica_memory_transitions:
                         from tokenspeed.runtime.utils.ascend_memory_saver_adapter import (
@@ -1914,6 +1917,7 @@ class HostBootstrap:
                 ),
                 shared_l2_handle=shared_l2_handle,
                 host_l2_allocator=host_l2_allocator,
+                snapshot_allocator=snapshot_allocator,
             )
             validate_kv_events_cache_groups(
                 server_args.kv_events_config, device.specs.cache_groups

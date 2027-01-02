@@ -74,6 +74,13 @@ def _rendezvous(rank, rendezvous, protocols):
             class OtherPool:
                 pass
 
+            with pytest.raises(RuntimeError, match="snapshot allocator mismatch"):
+                check_memory_protocol(
+                    dist.group.WORLD,
+                    replica_memory_transitions=protocols[rank] == 3,
+                    host_l2_allocator=None,
+                    snapshot_allocator=Pool() if rank == 0 else None,
+                )
             for remote in (None, OtherPool()):
                 with pytest.raises(RuntimeError, match="Host L2 allocator mismatch"):
                     check_memory_protocol(

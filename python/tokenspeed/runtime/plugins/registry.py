@@ -58,7 +58,7 @@ if TYPE_CHECKING:
     from torch import device, nn
     from torch.distributed import ProcessGroup
 
-    from tokenspeed.runtime.cache.host_storage import HostL2Allocator
+    from tokenspeed.runtime.cache.host_storage import HostL2Allocator, SnapshotAllocator
     from tokenspeed.runtime.configs.model_config import AttentionArch, ModelConfig
     from tokenspeed.runtime.configs.protocols import ConfigLike as PretrainedConfig
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -102,6 +102,8 @@ __all__ = [
     "get_post_model_init_hooks",
     "register_host_l2_allocator",
     "create_host_l2_allocator",
+    "register_snapshot_allocator",
+    "create_snapshot_allocator",
     "PostProfileReserveHook",
     "register_post_profile_reserve_hook",
     "get_post_profile_reserve_hooks",
@@ -328,6 +330,28 @@ def register_host_l2_allocator(
 def create_host_l2_allocator(server_args: ServerArgs) -> HostL2Allocator | None:
     """A missing factory or a factory returning None selects the built-in allocator."""
     factory = _HOST_L2_ALLOCATORS.get(server_args.device)
+    return factory(server_args) if factory is not None else None
+
+
+SnapshotAllocatorFactory = Callable[["ServerArgs"], "SnapshotAllocator | None"]
+_SNAPSHOT_ALLOCATORS: dict[str, SnapshotAllocatorFactory] = {}
+
+
+def register_snapshot_allocator(
+    device: str, factory: SnapshotAllocatorFactory, *, override: bool = False
+) -> None:
+    """Select local snapshot storage independently of the L2 prefix tier."""
+    _put(
+        _SNAPSHOT_ALLOCATORS,
+        device,
+        factory,
+        kind="snapshot allocator",
+        override=override,
+    )
+
+
+def create_snapshot_allocator(server_args: ServerArgs) -> SnapshotAllocator | None:
+    factory = _SNAPSHOT_ALLOCATORS.get(server_args.device)
     return factory(server_args) if factory is not None else None
 
 
