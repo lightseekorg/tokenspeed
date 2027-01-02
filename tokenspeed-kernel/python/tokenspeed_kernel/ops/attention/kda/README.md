@@ -23,7 +23,9 @@ prefill continuation.
 
 On SM100, SM103 and SM107, the backend selects FlashInfer's ordinary or
 persistent CuTe KDA scan, reading token-strided Q/K/V directly from
-convolution output. Persistent prefill admits
+convolution output. CuTe scans read beta logits directly from token-strided
+projection views with dense heads. Persistent scans require a 16-byte-aligned
+beta base address and row stride. Persistent prefill admits
 BF16 gates, head counts divisible by eight and gate bounds in `[-5, 0)`, and is
 selected when `2 * requests * heads > SM count`; smaller workloads retain the
 ordinary decomposed scan. FP32 initial and final states are

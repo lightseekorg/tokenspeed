@@ -32,7 +32,7 @@ from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
 
 
 @lru_cache(maxsize=None)
-def _compile_cutedsl_kda(device: int, gate_dtype: torch.dtype, lower_bound: float):
+def _compile_cutedsl_kda(device: int, gate_dtype: torch.dtype):
     import cutlass
     import cutlass.cute as cute
     from flashinfer.kda_kernels import kda_chunked_bt16 as kda
@@ -41,7 +41,15 @@ def _compile_cutedsl_kda(device: int, gate_dtype: torch.dtype, lower_bound: floa
         gate_dtype
     ]
     fakes, checkpoints, checkpoint_starts, checkpoint_indices = kda._unified_fakes(
-        cutlass.BFloat16, cutlass.Float32, True, True, False, False, False, gate_type
+        cutlass.BFloat16,
+        cutlass.Float32,
+        True,
+        True,
+        False,
+        False,
+        False,
+        gate_type,
+        strided_beta=True,
     )
     # The public wrapper updates state in place and retains GPU scratch globally.
     # Use its compiled kernel with separate state output and invocation-owned scratch.
@@ -56,14 +64,15 @@ def _compile_cutedsl_kda(device: int, gate_dtype: torch.dtype, lower_bound: floa
             0,
             0,
             kda.DEFAULT_SCALE,
+            kda.DEFAULT_GATE_LOWER_BOUND * kda.LOG2_E,
             checkpoints,
             checkpoint_starts,
             checkpoint_indices,
             True,
-            lower_bound * kda.LOG2_E,
             kda.THREADS_PER_CTA,
             None,
             gate_type,
+            True,  # strided_beta
             options="--enable-tvm-ffi",
         )
 
@@ -120,7 +129,7 @@ def _run_persistent_kda(
         k[0],
         v[0],
         g_raw.contiguous()[0],
-        beta_logits.contiguous()[0],
+        beta_logits[0],
         A_log.contiguous(),
         dt_bias.reshape(heads, dim).contiguous(),
         initial_state.view(-1, dim, dim),
@@ -160,6 +169,7 @@ def _run_cutedsl_kda(
     initial_state,
     cu_seqlens,
     sm_count,
+    lower_bound,
     plan,
 ):
     from cuda.bindings.driver import CUstream
@@ -185,7 +195,7 @@ def _run_cutedsl_kda(
         g_raw.contiguous(),
         A_log.contiguous(),
         dt_bias.reshape(heads, 128).contiguous(),
-        beta_logits.contiguous(),
+        beta_logits,
         cu_seqlens,
         plan.sequence_order,
         0,
@@ -207,6 +217,7 @@ def _run_cutedsl_kda(
         num_ctas,
         chunks_per_cta,
         q.shape[-1] ** -0.5,
+        lower_bound * kda.LOG2_E,
         None,
         None,
         None,
@@ -235,7 +246,8 @@ def cutedsl_kda_prefill(
         q/k/v: BF16 [1, capacity, heads, 128], with dense head/features and
             16-byte-aligned bases and token strides. Token rows may be strided.
         g_raw: BF16 or FP32 raw gate with the same shape as q.
-        beta_logits: BF16 [1, capacity, heads] raw beta logits.
+        beta_logits: BF16 [1, capacity, heads] with dense heads. Persistent
+            scans require a 16-byte-aligned base and token stride.
         A_log/dt_bias: FP32 per-head decay and per-channel gate bias.
         initial_state: FP32 [sequences, heads, 128, 128] gathered cache state.
         cu_seqlens: Device int64 boundaries [sequences + 1]. Live lengths may
@@ -264,7 +276,7 @@ def cutedsl_kda_prefill(
     can_compile_persistent = (
         heads % 8 == 0 and g_raw.dtype == torch.bfloat16 and -5.0 <= lower_bound < 0
     )
-    compiled_cutedsl = _compile_cutedsl_kda(q.device.index, g_raw.dtype, lower_bound)
+    compiled_cutedsl = _compile_cutedsl_kda(q.device.index, g_raw.dtype)
     compiled_persistent = None
     if can_compile_persistent:
         compiled_persistent = _compile_persistent_kda(
@@ -272,6 +284,8 @@ def cutedsl_kda_prefill(
         )
 
     if can_compile_persistent and plan.persistent:
+        if beta_logits.data_ptr() % 16 or beta_logits.stride(1) % 8:
+            raise ValueError("Persistent KDA requires 16-byte-aligned beta rows")
         return _run_persistent_kda(
             compiled_persistent,
             q,
@@ -299,6 +313,7 @@ def cutedsl_kda_prefill(
             initial_state,
             cu_seqlens,
             sm_count,
+            lower_bound,
             plan,
         )
 
