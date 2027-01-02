@@ -599,3 +599,110 @@ def test_decode_cuda_graph_tracks_dynamic_lengths() -> None:
     assert captured[0] is out
     assert captured[1] is lens_out
     _assert_selection(captured, expected)
+
+
+@pytest.mark.parametrize("topk_pools", [512, 1024, 2048])
+def test_decode_persistent_topk_and_fallback_match_reference(
+    monkeypatch, topk_pools: int
+) -> None:
+    """Hopper+ persistent top-k and its native-unavailable fallback agree with reference."""
+    import tokenspeed_kernel.ops.attention.kpool.triton as kpool_triton
+
+    seq_len = (topk_pools + 37) * _POOL + 3
+    q, cache, pooled_k, weights, seq_lens, index_table, kv_table = _setup(
+        [seq_len, seq_len - 19], q_len_per_req=2, seed=53 + topk_pools
+    )
+    req_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device="cuda")
+    causal_lens = torch.tensor(
+        [seq_len - 1, seq_len, seq_len - 20, seq_len - 19],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    expected = _reference(
+        q,
+        pooled_k,
+        weights,
+        causal_lens,
+        req_ids,
+        index_table,
+        kv_table,
+        topk=topk_pools,
+    )
+    # Non-4-aligned max_seq_len exercises padded score width with clamped pool_lens.
+    non_aligned_max_seq_len = (topk_pools + 37) * _POOL
+    orig_loader = kpool_triton._load_persistent_topk
+    persistent_fn, persistent_supported = orig_loader()
+    persistent_calls = 0
+    if persistent_fn is not None and persistent_supported():
+
+        def _counting_persistent(*args, **kwargs):
+            nonlocal persistent_calls
+            persistent_calls += 1
+            return persistent_fn(*args, **kwargs)
+
+        monkeypatch.setattr(
+            kpool_triton,
+            "_load_persistent_topk",
+            lambda: (_counting_persistent, persistent_supported),
+        )
+    got_default = kpool_decode_topk(
+        q,
+        cache,
+        weights,
+        seq_lens,
+        index_table,
+        kv_table,
+        pool_size=_POOL,
+        page_size=_PAGE,
+        kv_page_size=_KV_PAGE,
+        topk_pools=topk_pools,
+        softmax_scale=_DIM**-0.5,
+        q_len_per_req=2,
+        max_seq_len=non_aligned_max_seq_len,
+    )
+    _assert_selection(got_default, expected)
+    if (
+        persistent_fn is not None
+        and persistent_supported()
+        and not kpool_triton._use_gvr_topk(topk_pools)
+    ):
+        assert persistent_calls == 1
+
+    # Simulate missing native persistent_topk binary and verify clean fallback.
+    monkeypatch.setattr(
+        kpool_triton, "_load_persistent_topk", lambda: (None, lambda: False)
+    )
+    got_fallback = kpool_decode_topk(
+        q,
+        cache,
+        weights,
+        seq_lens,
+        index_table,
+        kv_table,
+        pool_size=_POOL,
+        page_size=_PAGE,
+        kv_page_size=_KV_PAGE,
+        topk_pools=topk_pools,
+        softmax_scale=_DIM**-0.5,
+        q_len_per_req=2,
+        max_seq_len=non_aligned_max_seq_len,
+    )
+    _assert_selection(got_fallback, expected)
+
+
+def test_decode_metadata_clamps_pool_lens_across_multi_query_boundaries() -> None:
+    """Multi-query metadata clamps pool_lens to the unpadded pool bound."""
+    seq_lens = torch.tensor([16, 405], dtype=torch.int32, device="cuda")
+    pool_lens = torch.empty(6, dtype=torch.int32, device="cuda")
+    req_ids, causal_lens = _prepare_kpool_decode_metadata(
+        seq_lens,
+        num_tokens=6,
+        q_len_per_req=3,
+        pool_size=4,
+        max_num_pools=99,
+        pool_lens_out=pool_lens,
+        clamp_pool_lens=True,
+    )
+    assert req_ids.tolist() == [0, 0, 0, 1, 1, 1]
+    assert causal_lens.tolist() == [14, 15, 16, 403, 404, 405]
+    assert pool_lens.tolist() == [3, 3, 4, 99, 99, 99]

@@ -372,6 +372,7 @@ def quantize_fp8(
     override: str | None = None,
     solution: str | None = None,
     *,
+    scale_layout: Literal["token_major", "mn_major", "mn_major_tma"] | None = None,
     required_features: frozenset[str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Quantize a tensor to FP8 and return its scale when one is used.
@@ -404,6 +405,8 @@ def quantize_fp8(
         Python scalar scales are returned as a one-element FP32 tensor.
     """
     if dequantize:
+        if scale_layout is not None:
+            raise ValueError("FP8 dequantization does not accept scale_layout")
         if enable_pdl:
             raise ValueError("FP8 dequantization does not support enable_pdl=True")
         if scale is not None:
@@ -435,10 +438,16 @@ def quantize_fp8(
             group_size=group_size,
             block_size=block_size,
             scale_encoding=scale_encoding,
+            scale_layout=scale_layout,
             enable_pdl=enable_pdl,
             override=override,
             solution=solution,
             required_features=required_features,
+        )
+
+    if scale_layout is not None:
+        raise ValueError(
+            "static or plain FP8 quantization does not accept scale_layout"
         )
 
     traits = {"dequantize": False, "has_scale": scale is not None}
@@ -472,6 +481,7 @@ def _quantize_fp8_dynamic(
     group_size: int | None = None,
     block_size: tuple[int, int] | list[int] | None = None,
     scale_encoding: Literal["float32", "ue8m0", "packed_ue8m0"] = "float32",
+    scale_layout: Literal["token_major", "mn_major", "mn_major_tma"] | None = None,
     # kernel options
     enable_pdl: bool = False,
     # dispatch options
@@ -511,6 +521,32 @@ def _quantize_fp8_dynamic(
 
     if granularity not in {"token", "token_group", "block"}:
         raise ValueError(f"unsupported FP8 dynamic granularity: {granularity!r}")
+    if scale_layout is not None:
+        if scale_layout not in {"token_major", "mn_major", "mn_major_tma"}:
+            raise ValueError(f"unsupported FP8 scale_layout: {scale_layout!r}")
+        if scale_layout == "mn_major_tma" and (
+            granularity != "token_group"
+            or group_size != 128
+            or scale_encoding != "float32"
+        ):
+            raise ValueError(
+                "scale_layout='mn_major_tma' requires token_group granularity "
+                "with group_size=128 and scale_encoding='float32'"
+            )
+        if scale_layout == "mn_major" and (
+            granularity != "token_group"
+            or group_size != 128
+            or scale_encoding not in {"float32", "packed_ue8m0"}
+        ):
+            raise ValueError(
+                "scale_layout='mn_major' requires token_group granularity "
+                "with group_size=128 and float32 or packed_ue8m0 scales"
+            )
+        if scale_layout == "token_major" and scale_encoding == "packed_ue8m0":
+            raise ValueError(
+                "scale_encoding='packed_ue8m0' uses MN-major scale storage, "
+                "not scale_layout='token_major'"
+            )
     if granularity == "token_group":
         if group_size is None or group_size <= 0:
             raise ValueError(
@@ -528,6 +564,7 @@ def _quantize_fp8_dynamic(
         x.shape[0] if x.ndim == 2 else None,
         granularity_trait,
         scale_encoding,
+        scale_layout=scale_layout,
         solution=solution,
         override=override,
         required_features=required_features,
@@ -566,6 +603,7 @@ def _select_fp8_dynamic(
     granularity_trait: str,
     scale_encoding: str,
     *,
+    scale_layout: str | None = None,
     solution: str | None,
     override: str | None,
     required_features: frozenset[str] | None = None,
@@ -574,9 +612,25 @@ def _select_fp8_dynamic(
         "granularity": granularity_trait,
         "scale_encoding": scale_encoding,
         "scale_layout": (
-            "mn_major" if scale_encoding == "packed_ue8m0" else "token_major"
+            scale_layout
+            if scale_layout is not None
+            else ("mn_major" if scale_encoding == "packed_ue8m0" else "token_major")
         ),
     }
+    # Token-major FP8 quantizers omit the ``scale_layout`` trait and therefore
+    # wildcard-match any requested layout. Require the matching layout feature
+    # whenever a caller explicitly asks for an MN-major float32 scale layout so
+    # higher-priority token-major kernels cannot preempt it.
+    layout_features: frozenset[str] = frozenset()
+    if scale_layout == "mn_major_tma":
+        layout_features = frozenset({"mn_major_tma_scales"})
+    elif scale_layout == "mn_major" and scale_encoding == "float32":
+        layout_features = frozenset({"mn_major_scales"})
+    effective_features = (
+        (required_features | layout_features)
+        if required_features is not None and layout_features
+        else (required_features or layout_features or None)
+    )
     if rows is not None:
         # Rows of a 2-D x, for kernels with a row bound (``m_max``). Kernels
         # without one ignore it; a kernel with one never gets other ranks.
@@ -586,7 +640,7 @@ def _select_fp8_dynamic(
         "fp8_with_scale",
         dense_format_signature(("x",), (dtype,)),
         traits=traits,
-        features=required_features,
+        features=effective_features,
         solution=solution,
         override=override,
     )

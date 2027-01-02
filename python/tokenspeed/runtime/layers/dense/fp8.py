@@ -359,6 +359,7 @@ class Fp8LinearMethod(LinearMethodBase):
         # Prequantized scales must match the layout mm_activation_scale_layout
         # reports; a GEMM that quantizes BF16 activations itself takes them as is.
         if block_scale is None:
+            solution = self._get_block_solution()
             scale_encoding = (
                 "packed_ue8m0"
                 if layer.weight_scale_inv.dtype == torch.int32
@@ -376,21 +377,26 @@ class Fp8LinearMethod(LinearMethodBase):
                     block_size=self.quant_config.weight_block_size,
                     out=out_2d,
                     out_dtype=output_dtype,
-                    solution=self._get_block_solution(),
+                    solution=solution,
                 )
                 if scale_encoding == "float32" and input_2d.dtype == torch.bfloat16
                 else "k_major"
             )
             if layout != "online":
-                mn_major = layout == "mn_major"
-                # The GEMM reads MN-major scales, which this quantizer writes natively.
+                native_scale_layout = (
+                    layout if layout in ("mn_major", "mn_major_tma") else None
+                )
                 input_2d, block_scale = quantize_fp8(
-                    input_2d,
+                    (
+                        input_2d.contiguous()
+                        if native_scale_layout is not None
+                        else input_2d
+                    ),
                     granularity="token_group",
                     group_size=self.quant_config.weight_block_size[1],
                     scale_encoding=scale_encoding,
-                    enable_pdl=pdl_enabled() and not mn_major,
-                    override="trtllm_quantize_fp8_mn_major" if mn_major else None,
+                    scale_layout=native_scale_layout,
+                    enable_pdl=pdl_enabled() and native_scale_layout is None,
                 )
         output = mm(
             input_2d,
