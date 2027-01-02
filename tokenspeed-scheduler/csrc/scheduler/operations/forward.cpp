@@ -1662,7 +1662,7 @@ void Scheduler::scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& buil
     ProfileSpan profile_span{"Scheduler::scheduleDecodeBatch"};
     for (Request* request : candidates) {
         if (build.Full(config_.max_batch_size) ||
-            build.token_budget < build.pending_prefill_reserve + config_.decode_input_tokens) {
+            build.token_budget - build.pending_prefill_reserve < config_.decode_input_tokens) {
             return;
         }
         if ((!request->Is<fsm::PrefillDone>() && !request->Is<fsm::Decoding>()) || build.Scheduled(*request)) {
@@ -1827,17 +1827,18 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
             .has_overdue_prefill = has_overdue_prefill,
         });
     }
-    if (config_.enable_mixed_prefill_decode) {
-        // The decode batch's prefill reserve exists to protect a prefill that
-        // may ride beside it; with the delay gate closed no prefill can, so
-        // the decodes take the whole budget.
-        const bool has_local_prefill =
-            !interval_owes_decodes && std::ranges::any_of(candidates, [this, &build](const Request* request) {
-                return request->IsAnyOf<fsm::Prefilling, fsm::Submitted>() && prefillAllowed(*request, build);
-            });
-        build.pending_prefill_reserve = has_local_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
-        scheduleDecodeBatch(feedback, build, candidates);
-    } else if (interval_owes_decodes) {
+    const bool mixed = config_.enable_mixed_prefill_decode;
+    const bool reserve_prefill =
+        mixed && !interval_owes_decodes && std::ranges::any_of(candidates, [this, &build](const Request* request) {
+            return request->IsAnyOf<fsm::Prefilling, fsm::Submitted>() && prefillAllowed(*request, build);
+        });
+    const std::int32_t prefill_reserve = reserve_prefill ? MinPrefillChunkTokens(coordinator_) : 0;
+    // If even one decode cannot fit beside the reserve, use prefill-first
+    // order. A prompt waiting for a slot must let the slot holders decode.
+    const bool decode_first =
+        interval_owes_decodes || (mixed && build.token_budget - prefill_reserve >= config_.decode_input_tokens);
+    if (decode_first) {
+        build.pending_prefill_reserve = prefill_reserve;
         scheduleDecodeBatch(feedback, build, candidates);
     }
 
@@ -1852,7 +1853,7 @@ void Scheduler::buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, st
         schedulePrefillWork(feedback, build, candidates, new_prompts_sealed);
     }
 
-    if (!config_.enable_mixed_prefill_decode && !interval_owes_decodes && !build.pushed_prefill) {
+    if (!decode_first && !build.pushed_prefill) {
         scheduleDecodeBatch(feedback, build, candidates);
     }
 
