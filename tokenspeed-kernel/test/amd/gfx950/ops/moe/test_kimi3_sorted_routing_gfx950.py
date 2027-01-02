@@ -23,7 +23,7 @@
 import pytest
 import torch
 from tokenspeed_kernel.platform import current_platform
-from utils import assert_no_triton_compile
+from utils import assert_no_triton_compile, recorded_triton_launches
 
 pytestmark = pytest.mark.skipif(
     not current_platform().is_cdna4, reason="the gfx950 MoE sort format is CDNA4"
@@ -260,8 +260,9 @@ def test_sorted_routing_graph_replay_and_one_binary():
     references = [_reference(*layer, 2.827, True) for layer in layers]
     snapshots = []
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream), assert_no_triton_compile(
-        _kimi3_sigmoid_bias_topk_sorted_kernel
+    with (
+        torch.cuda.stream(stream),
+        assert_no_triton_compile(_kimi3_sigmoid_bias_topk_sorted_kernel),
     ):
         eager = [_fused(*layer, 2.827, True, scratch) for layer in layers]
         stream.synchronize()
@@ -369,7 +370,9 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
         * 0.1
     ).to(torch.bfloat16)
     scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
-    weights, ids, *sorted_routes = _fused(logits, bias, 2.827, True, scratch)
+    # Exercise the TP8 self-sort and helper sort with both stage GEMMs.
+    down = (*_shared_down_inputs(rows, 600), None) if rows in (64, 192) else None
+    weights, ids, *sorted_routes = _fused(logits, bias, 2.827, True, scratch, down)[:6]
 
     def apply(routes):
         module._situ_sorted_routes = routes
@@ -391,14 +394,14 @@ def test_a8w4_moe_takes_the_fused_sort_bitwise(
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
-# 32-column programs through 32 rows, 64-column programs above, and 128-row
-# chunks past 128 rows, the first with a one-row tail; a row-strided output in
-# each.
+# Check both column tile widths, strided outputs and the 128-row chunks
+# for large batches. At 129 rows the final chunk has just one live row.
 @pytest.mark.parametrize(
     "rows, out_kind",
     (
         (1, "strided"),
         (1, "allocated"),
+        (17, "strided"),
         (33, "contiguous"),
         (128, "strided"),
         (129, "strided"),
@@ -432,15 +435,77 @@ def test_sorted_routing_carries_shared_down(rows, out_kind):
     _assert_scratch_ready(scratch)
 
 
+@pytest.mark.parametrize(
+    "rows, kind, normalize",
+    (
+        (17, "random", False),
+        (32, "coarse", True),
+        (33, "special", True),
+        (64, "same_rows", True),
+        (65, "coarse", True),
+        (113, "special", False),
+        (128, "same_rows", True),
+        (129, "random", True),
+        (150, "coarse", False),
+        (168, "special", True),
+        (255, "same_rows", True),
+        (256, "same_rows", True),
+    ),
+)
+def test_packed_sort_matches_general_sort_and_projection(rows, kind, normalize):
+    """Cross every mask boundary, including 256 picks of the same expert."""
+    from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
+        kimi3_sorted_routing_scratch,
+    )
+
+    scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
+    logits, bias = _logits(kind, rows, rows + 912)
+    hidden, weight = _shared_down_inputs(rows, rows + 120)
+    # Adding one independent output tile selects the original Triton path
+    # with exactly the same input rows, K dimension and rounding order.
+    wide = torch.cat((weight, weight[:64]))
+    want = _fused(logits, bias, 2.827, normalize, scratch, (hidden, wide, None))
+    with recorded_triton_launches() as launched:
+        got = _fused(logits, bias, 2.827, normalize, scratch, (hidden, weight, None))
+    if rows <= current_platform().sm_count:
+        assert launched == ["_kimi3_packed_sort_kernel"]
+    _check(got[:6], want[:6], rows)
+    assert torch.equal(
+        got[6].view(torch.int16), want[6][:, :_SHARED_N].view(torch.int16)
+    )
+    _assert_scratch_ready(scratch)
+
+
+def test_packed_sort_falls_back_for_misaligned_pairs():
+    """An odd word offset can hold the ordinary masks but not atomic pairs."""
+    from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
+        kimi3_sorted_routing_scratch,
+    )
+
+    words = kimi3_sorted_routing_scratch(torch.device("cuda")).numel()
+    scratch = torch.zeros(words + 1, dtype=torch.int32, device="cuda")[1:]
+    logits, bias = _logits("random", 151, 287)
+    hidden, weight = _shared_down_inputs(151, 44)
+    with recorded_triton_launches() as launched:
+        got = _fused(logits, bias, 2.827, True, scratch, (hidden, weight, None))
+    assert launched == ["_kimi3_sigmoid_bias_topk_sorted_kernel"]
+    _check(got[:6], _reference(logits, bias, 2.827, True), 151)
+    _check_shared_down(got[6], hidden, weight)
+    _assert_scratch_ready(scratch)
+
+
 def test_sorted_routing_shared_down_graph_replay():
     """Captured launches carrying the projection replay with their own rows."""
+    from tokenspeed_kernel.ops.moe._gluon.kimi3_routing import _kimi3_packed_sort_kernel
     from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
         kimi3_sorted_routing_scratch,
     )
 
     scratch = kimi3_sorted_routing_scratch(torch.device("cuda"))
     layers = []
-    for rows in (8, 96, 16, 288, 33):
+    # Alternate the packed exchange with each older sort. In particular,
+    # the 96-row launch leaves its bank for the 16-row launch to clear.
+    for rows in (8, 17, 96, 16, 168, 288, 129, 33, 128):
         logits, bias = _logits("random", rows, 900 + rows)
         hidden, weight = _shared_down_inputs(rows, 950 + rows)
         out = torch.empty((rows, _SHARED_N), dtype=torch.bfloat16, device="cuda")
@@ -449,8 +514,14 @@ def test_sorted_routing_shared_down_graph_replay():
     stream = torch.cuda.Stream()
     snapshots = []
     with torch.cuda.stream(stream):
-        for logits, bias, hidden, weight, out in layers:
-            _fused(logits, bias, 2.827, True, scratch, (hidden, weight, out))
+        # Warm at the right edge of each bucket, then vary the row count.
+        for rows in (32, 64, 128, 256):
+            logits, bias = _logits("random", rows, 847)
+            hidden, weight = _shared_down_inputs(rows, 905)
+            _fused(logits, bias, 2.827, True, scratch, (hidden, weight, None))
+        with assert_no_triton_compile(_kimi3_packed_sort_kernel):
+            for logits, bias, hidden, weight, out in layers:
+                _fused(logits, bias, 2.827, True, scratch, (hidden, weight, out))
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
