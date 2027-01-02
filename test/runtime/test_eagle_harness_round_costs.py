@@ -649,6 +649,27 @@ def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
             (1.0, 1.0, 1.0, 1.0, 1.0, 0.9999999999, 1.2, 1.2000000001, 1.2),
             tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
         ),
+        # A knee at batch 16 at the longer context; at the shorter one, a
+        # cost falling by more than _OFF_NEIGHBOURS past the keys the knee's
+        # checks read (48 to 56, or to 56 and on to 64), the keys beside the
+        # fall within _OFF_NEIGHBOURS of their neighbours' lines.
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72),
+            (1.0,) * 6 + (1.2, 1.4, 1.52, 1.26, 1.26, 1.26),
+            tuple(
+                max(1, 0.0725 * k) for k in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72)
+            ),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80),
+            tuple(v / 13 for v in (13,) * 6 + (15.6, 18.2, 19.76, 16.38, 13, 13, 13)),
+            tuple(
+                max(1, 10.875 * k / 150)
+                for k in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80)
+            ),
+        ),
+        # Three keys, the last at half the cost of the one before it.
+        ((8, 16, 24), (1.0, 2.0, 1.0), (1.0, 2.0, 1.0)),
     ],
 )
 def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
@@ -657,12 +678,43 @@ def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
     """A cost does not fall with the batch, and a slow block is no knee, at
     any context: where the longer context's roofline reads as turning, the
     shorter context's cost falling by more than ``_OFF_NEIGHBOURS`` from key
-    to key there, or the longer one's a slow flat block past a knee, or the
-    shorter one's stepping, falling into a dip or flat in a slow block past
-    a knee at the longer one, the fit refuses."""
+    to key there or past it, or the longer one's a slow flat block past a
+    knee, or the shorter one's stepping, falling into a dip or flat in a slow
+    block past a knee at the longer one, the fit refuses; as it does for a
+    cost falling by more than that of too few keys to tell a knee."""
     records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
     with pytest.raises(ValueError, match="again"):
         fit_round_costs(records)
+
+
+@pytest.mark.parametrize("key", [128, 160, 200, 240])
+@pytest.mark.parametrize("context", ["short", "long"])
+def test_fit_round_costs_refuses_a_cost_falling_far_past_a_knee(
+    caplog, key, context
+) -> None:
+    """Rooflines turning at about 26 at the shorter context and 14 at the
+    longer one on the default batch sizes up to 256, one context's cost
+    falling by 18% to ``key``, far past the keys the knee's checks read, and
+    rising on its roofline from there (no key off its neighbours' lines
+    there): the fit refuses, naming the two keys of the fall, and warns of
+    no knee kept."""
+    keys = (1, 2, 4, *range(8, 257, 8))
+    shapes = {
+        "short": lambda k: max(1, k / 26),
+        "long": lambda k: max(1, 10.875 * k / 150),
+    }
+    fall = 0.82 * shapes[context](key - 8) / shapes[context](key)
+    short, long = (
+        tuple(shapes[c](k) * (fall if c == context and k >= key else 1.0) for k in keys)
+        for c in ("short", "long")
+    )
+    again = rf"measure batch sizes \[{key - 8}, {key}\] again"
+    for seed in range(4):
+        caplog.clear()
+        records = sum((_two(k, s, l, seed) for k, s, l in zip(keys, short, long)), [])
+        with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match=again):
+            fit_round_costs(records)
+        assert not caplog.messages
 
 
 # Batch sizes past a gap after batch 32, through 56 and 64.
@@ -728,7 +780,8 @@ def test_fit_round_costs_reads_keys_disturbed_at_an_end_as_no_turn(slow, scale) 
     [
         {1: 1.0, 8: 1.0, 64: 4.0},
         {1: 1.0, 2: 1.0, 64: 3.0, 128: 6.0},
-        {8: 1.0, 16: 2.0, 24: 1.0},
+        # A wiggle, down by less than _OFF_NEIGHBOURS past its top.
+        {8: 1.0, 16: 2.0, 24: 1.8},
         # _rising, one key 1.1 times as slow.
         {8: 1.4, 16: 1.8 * 1.1, 24: 2.2, 32: 2.6},
         {1: 1.05, 2: 1.1 * 1.1, 4: 1.2, 8: 1.4},
@@ -736,8 +789,9 @@ def test_fit_round_costs_reads_keys_disturbed_at_an_end_as_no_turn(slow, scale) 
 )
 def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None:
     """Three keys, or four with no key clearly to drop (a roofline's knee, a
-    key disturbed a little, or a wiggle), cannot tell which: every line is
-    kept, with a warning. Two keys are not checked."""
+    key disturbed a little, or a wiggle not falling by more than
+    ``_OFF_NEIGHBOURS``), cannot tell which: every line is kept, with a
+    warning. Two keys are not checked against each other's lines."""
     records = sum((_scaled(key, scale) for key, scale in scales.items()), [])
     with caplog.at_level(logging.WARNING):
         costs = RoundCosts({"version": 1, **fit_round_costs(records)})

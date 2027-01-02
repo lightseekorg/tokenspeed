@@ -75,6 +75,9 @@ is off (a roofline turning there) and at one at least, and no key far below
 the one before it (a cost does not fall with the batch). Otherwise the fit
 refuses, naming the keys to measure again and, where one key only is beyond
 such a pair, another batch size near it to measure should they read alike.
+Whatever lines are kept, the fit refuses where a key's is far below the one
+before it at a context (a cost does not fall with the batch), naming those
+two keys to measure again.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -517,6 +520,15 @@ def _lines(graph: dict[str, dict], term: str) -> dict[int, list]:
     return out
 
 
+def _nodes(graph: dict[str, dict], term: str) -> list[tuple]:
+    """``term``'s lines (:func:`_lines`) as :func:`_drop_one_off` holds them:
+    ``(key, values at the anchor contexts)``, ascending."""
+    return [
+        (key, tuple(line[0] + line[1] * c / 1000.0 for c in _ANCHOR_CTX))
+        for key, line in _lines(graph, term).items()
+    ]
+
+
 def _on_at(m: tuple, a: tuple, b: tuple) -> list[bool]:
     """Per anchor context, whether ``m``'s line is within ``_OFF_NEIGHBOURS``
     of the line across ``a``'s and ``b``'s (past them too) there; a line at
@@ -766,20 +778,23 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
     warning; so are those of a candidate, the only key off, below that line
     but between and near the lines of the two keys on either side and not far
     below the key before it (:func:`_knee`), and those of keys off that are
-    of two keys a roofline turns between (:func:`_turn`).
+    of two keys a roofline turns between (:func:`_turn`). Then, of every
+    term's lines kept, none is below the key before it by more than
+    ``_OFF_NEIGHBOURS`` at an anchor context (a cost does not fall with the
+    batch, whichever check above kept the lines). The warnings are logged
+    once the fit passes that.
 
     Raises:
         ValueError: Of more keys, no candidate to drop (but a knee or a
             turn), or more than one: names the keys to measure again and,
             where one key only is beyond a turn, another batch size near it
-            to measure should they read alike.
+            to measure should they read alike. A kept line far below the key
+            before it: names those two keys to measure again.
     """
+    notes = []
     for term in _terms(graph):
         name = term if term == "depth" else f"width {term}"
-        nodes = [
-            (key, tuple(line[0] + line[1] * c / 1000.0 for c in _ANCHOR_CTX))
-            for key, line in _lines(graph, term).items()
-        ]
+        nodes = _nodes(graph, term)
         off = _off_keys(nodes)
         if not off:
             continue
@@ -825,7 +840,7 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
                     "roofline's knee"
                 )
             )
-            logger.warning(
+            notes.append(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
                 f"{off} are off their neighbours', {why}: kept"
             )
@@ -863,7 +878,7 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
                 )
             )
         key = keys[drop]
-        logger.warning(
+        notes.append(
             f"EAGLE-Harness round costs: dropped batch size {key}'s {name} "
             "line, off its neighbours'"
         )
@@ -872,6 +887,30 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
             entry["depth"] = None
         else:
             del entry["verify"][term]
+    # Whichever check above kept them, no line is below the key before it by
+    # more than _OFF_NEIGHBOURS at a context (a cost does not fall with the
+    # batch; a line at or below zero there prices nothing).
+    for term in _terms(graph):
+        nodes = _nodes(graph, term)
+        falls = [
+            i
+            for i in range(1, len(nodes))
+            if any(
+                0 < p and y < p * (1 - _OFF_NEIGHBOURS)
+                for p, y in zip(nodes[i - 1][1], nodes[i][1])
+            )
+        ]
+        if falls:
+            name = term if term == "depth" else f"width {term}"
+            again = sorted({nodes[j][0] for i in falls for j in (i - 1, i)})
+            raise ValueError(
+                f"EAGLE-Harness round costs: the {name} lines of batch sizes "
+                f"{[nodes[i][0] for i in falls]} are each more than "
+                f"{_OFF_NEIGHBOURS:.0%} below the one before (a cost does not fall "
+                f"with the batch): measure batch sizes {again} again"
+            )
+    for note in notes:
+        logger.warning(note)
 
 
 class RoundTimer:
