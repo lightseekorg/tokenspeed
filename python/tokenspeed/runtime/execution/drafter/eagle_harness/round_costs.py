@@ -66,7 +66,7 @@ between its neighbours); with three or four keys and no such key, or where
 that key, the only one off, reads fast where it is off, between and near the
 lines of the two keys on either side there, on the line after it elsewhere
 (or on the line before it, the line after it rising across that line by the
-next key, with any key past it rising along it or above it), and neither it
+next key, with each key past it rising, along it or above it), and neither it
 nor the two keys after it far below the key before, the lines are kept (a
 knee or a wiggle cannot be told); so are they where the keys off are of two
 side by side, each on the line of the two keys beyond it, those lines
@@ -544,13 +544,15 @@ def _at(key: int, a: tuple, b: tuple) -> list[float]:
 
 def _below(m: tuple, a: tuple, b: tuple) -> bool:
     """Whether ``m``'s line is below the line across ``a``'s and ``b``'s
-    (past them too) at every anchor context it is off that line
-    (:func:`_on_at`; a context it is on, as on a short context's flat cost,
-    does not tell), or, on it at each, at every anchor context (nodes as
-    :func:`_on`)."""
+    (past them too; by more than ``_ROUNDING``) at every anchor context it
+    is off that line (:func:`_on_at`; a context it is on, as on a short
+    context's flat cost, does not tell), or, on it at each, at every anchor
+    context (nodes as :func:`_on`)."""
     on = _on_at(m, a, b)
     return all(
-        ym < y for ym, y, o in zip(m[1], _at(m[0], a, b), on) if not o or all(on)
+        ym < y * (1 - _ROUNDING)
+        for ym, y, o in zip(m[1], _at(m[0], a, b), on)
+        if not o or all(on)
     )
 
 
@@ -567,15 +569,18 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     after it is within ``_OFF_NEIGHBOURS`` of its value, or, with it on the
     line before it and the line after it rising across that line by the next
     key (as a roofline turning at another batch there: the next key not
-    below that line or its value, within ``_ROUNDING``, and any key past the
-    line after it up over half the way from the key before it to that line,
-    and on that line or, with the next key on the line before it, above it,
-    with the key after it on the line across those two and above it), below
-    its value by not more than twice that. Where the line before it reads
-    below the key before it (read on across a gap in the batch sizes), it is
-    within ``_OFF_NEIGHBOURS`` of that key and the line after it rises by
-    more than ``_OFF_NEIGHBOURS`` of its value to the next key, that line
-    may instead be within twice ``_OFF_NEIGHBOURS`` of its value."""
+    below that line or its value, within ``_ROUNDING``, each key past the
+    line after it up over half the way from the key before it to the line
+    across the two keys before it, as a roofline keeps rising past its turn,
+    and the first on the line after it or, with the next key on the line
+    before it, above it by more than ``_OFF_NEIGHBOURS``, with the key after
+    it on the line across those two), below its value by more than
+    ``_OFF_NEIGHBOURS`` and not more than twice that. Where the line before
+    it reads below the key before it (read on across a gap in the batch
+    sizes), it is within ``_OFF_NEIGHBOURS`` of that key and the line after
+    it rises by more than ``_OFF_NEIGHBOURS`` of its value to the next key,
+    that line may instead be within twice ``_OFF_NEIGHBOURS`` of its
+    value."""
     if not 2 <= i < len(nodes) - 2:
         return False
     key, ys = nodes[i]
@@ -583,26 +588,34 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     on = _on_at(nodes[i], nodes[i - 1], nodes[i + 1])
     on_left = _on_at(nodes[i], *nodes[i - 2 : i])
     left_next = _at(nodes[i + 1][0], *nodes[i - 2 : i])
-    # Past the line after it: the key there, that line there, whether the key
-    # is on it, and the key after it with whether it is on the line across the
-    # two keys before it (none past the last key).
-    beyond = [(float("inf"), 0.0, True, 0.0, False)] * len(ys)
-    if i + 3 < len(nodes):
-        past = (
-            zip(nodes[i + 4][1], _on_at(nodes[i + 4], *nodes[i + 2 : i + 4]))
-            if i + 4 < len(nodes)
-            else [(0.0, False)] * len(ys)
-        )
-        beyond = [
-            (n3, r3, o3, n4, o4)
-            for n3, r3, o3, (n4, o4) in zip(
-                nodes[i + 3][1],
-                _at(nodes[i + 3][0], *nodes[i + 1 : i + 3]),
-                _on_at(nodes[i + 3], *nodes[i + 1 : i + 3]),
-                past,
-            )
-        ]
     next_on_left = _on_at(nodes[i + 1], *nodes[i - 2 : i])
+    # Per context: whether each key past the line after it is up over half
+    # the way from the key before it to the line across the two keys before
+    # it (a roofline keeps rising past its turn; a flat block does not).
+    rises = [
+        all(
+            m[1][c] > (b[1][c] + _at(m[0], a, b)[c]) / 2
+            for a, b, m in zip(nodes[i + 1 :], nodes[i + 2 :], nodes[i + 3 :])
+        )
+        for c in range(len(ys))
+    ]
+    # The key past the line after it, that line there and whether the key is
+    # on it, and whether the key after it is on the line across the two keys
+    # before it (none past the last key).
+    third = (
+        zip(
+            nodes[i + 3][1],
+            _at(nodes[i + 3][0], *nodes[i + 1 : i + 3]),
+            _on_at(nodes[i + 3], *nodes[i + 1 : i + 3]),
+        )
+        if i + 3 < len(nodes)
+        else [(float("inf"), 0.0, True)] * len(ys)
+    )
+    fourth_on = (
+        _on_at(nodes[i + 4], *nodes[i + 2 : i + 4])
+        if i + 4 < len(nodes)
+        else [False] * len(ys)
+    )
     return all(
         y >= p * (1 - _OFF_NEIGHBOURS)
         and n >= y * (1 - _OFF_NEIGHBOURS)
@@ -611,11 +624,10 @@ def _knee(nodes: list[tuple], i: int) -> bool:
             (
                 abs(r / y - 1) <= _OFF_NEIGHBOURS
                 or ol
-                and y * (1 - 2 * _OFF_NEIGHBOURS) <= r < min(y, l)
+                and y * (1 - 2 * _OFF_NEIGHBOURS) <= r < y * (1 - _OFF_NEIGHBOURS)
                 and n >= max(y, ln) * (1 - _ROUNDING)
-                and n2 > n
-                and n3 > (n2 + r3) / 2
-                and (o3 or o1 and n3 > r3 and o4 and n4 > n3)
+                and rise
+                and (o3 or o1 and n3 > r3 * (1 + _OFF_NEIGHBOURS) and o4)
             )
             if o
             else (
@@ -631,7 +643,7 @@ def _knee(nodes: list[tuple], i: int) -> bool:
                 and abs(r / y - 1) <= 2 * _OFF_NEIGHBOURS
             )
         )
-        for y, p, l, r, n, n2, o, ol, ln, o1, (n3, r3, o3, n4, o4) in zip(
+        for y, p, l, r, n, n2, o, ol, ln, o1, rise, (n3, r3, o3), o4 in zip(
             ys,
             nodes[i - 1][1],
             left,
@@ -642,7 +654,9 @@ def _knee(nodes: list[tuple], i: int) -> bool:
             on_left,
             left_next,
             next_on_left,
-            beyond,
+            rises,
+            third,
+            fourth_on,
         )
     )
 
@@ -655,10 +669,11 @@ def _turn(nodes: list[tuple], i: int) -> bool:
     below the one before it, by more than ``_OFF_NEIGHBOURS`` (a cost does
     not fall with the batch), and, at a context either of the two, or an end
     key beside them, is off the line across its neighbours', those lines
-    cross between the two, the line after above the line before and rising,
-    as a roofline turning between them does (at a context all are on it, as
-    on a short context's flat cost, the lines need not cross; at one context
-    at least, they do). With one key only on a side, that side's line is the
+    cross between the two or at either (within ``_ROUNDING``), the line after
+    above the line before and rising (by more than that), as a roofline
+    turning between them does (at a context all are on it, as on a short
+    context's flat cost, the lines need not cross; at one context at least,
+    they do). With one key only on a side, that side's line is the
     one across it and the pair's key (which the data cannot check)."""
     before = nodes[i - 2 : i] if i >= 2 else nodes[max(i - 1, 0) : i + 1]
     after = nodes[i + 2 : i + 4] if i + 4 <= len(nodes) else nodes[i + 1 : i + 3]
@@ -679,7 +694,12 @@ def _turn(nodes: list[tuple], i: int) -> bool:
         and _on(nodes[i], *before)
         and _on(nodes[i + 1], *after)
         and all(
-            (o or la > ra and lb < rb and ra < rb)
+            (
+                o
+                or la >= ra * (1 - _ROUNDING)
+                and lb <= rb * (1 + _ROUNDING)
+                and ra < rb * (1 - _ROUNDING)
+            )
             and y0 >= y * (1 - _OFF_NEIGHBOURS)
             and y1 >= y0 * (1 - _OFF_NEIGHBOURS)
             and z0 >= y1 * (1 - _OFF_NEIGHBOURS)
