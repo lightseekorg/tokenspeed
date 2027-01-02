@@ -1,0 +1,1 @@
+{"bits":25,"budget":1,"cast":"fp32","fallback":"last_positive","input":"fp32","prefix":"linear","reduce":"fp32","reduction":"tree","scan":"fp32","size":5,"target":"scaled","tile":5}

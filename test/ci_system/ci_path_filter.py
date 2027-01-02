@@ -129,6 +129,8 @@ RUNNER_GROUP_PATHS = {
         )
     },
     "test/ci/deepswe": frozenset(),
+    # The offline verifier runs Lean proofs and audits; no GPU task runs it.
+    "test/verifier": frozenset(),
     ".github/workflows/nvidia-kernel-benchmark.yml": frozenset(),
     # GPU jobs install the scheduler wheel, which is built without its tests.
     "tokenspeed-scheduler/tests": frozenset(),

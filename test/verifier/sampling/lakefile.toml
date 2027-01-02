@@ -1,0 +1,52 @@
+name = "samplingVerifier"
+version = "0.1.0"
+defaultTargets = ["samplecheck", "Check", "Limits", "Specialize", "Floor"]
+
+[[lean_lib]]
+name = "Model"
+
+[[lean_lib]]
+name = "Check"
+
+[[lean_lib]]
+name = "Encode"
+
+[[lean_exe]]
+name = "samplecheck"
+root = "Main"
+
+[[lean_lib]]
+name = "ReusableCDF"
+
+[[lean_lib]]
+name = "Limits"
+
+[[lean_lib]]
+name = "Specialize"
+
+[[lean_lib]]
+name = "Floor"
+
+[[lean_lib]]
+name = "Observe"
+
+[[lean_lib]]
+name = "Selection"
+
+[[lean_lib]]
+name = "Schedule"
+
+[[lean_lib]]
+name = "Contract"
+
+[[lean_lib]]
+name = "ExpInterval"
+
+[[lean_lib]]
+name = "GridCover"
+
+[[lean_lib]]
+name = "StreamCheck"
+
+[[lean_lib]]
+name = "Events"

@@ -1,0 +1,9 @@
+.lake/
+.venv/
+.ruff_cache/
+__pycache__/
+*.pyc
+/out/
+proofs/*/build/
+
+.remember/

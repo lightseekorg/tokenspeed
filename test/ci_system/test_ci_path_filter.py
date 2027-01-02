@@ -505,6 +505,7 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
     ("path", "expected"),
     [
         ("test/ci/deepswe/run_deepswe.sh", set()),
+        ("test/verifier/sampling/tools/audit.py", set()),
         (".github/workflows/nvidia-kernel-benchmark.yml", set()),
         (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
         (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),

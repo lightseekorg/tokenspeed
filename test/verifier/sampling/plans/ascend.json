@@ -1,0 +1,32 @@
+[
+  {
+    "algorithm": {"name":"cdf","schedule":{"size":5,"tile":5,"cast":"fp32","reduce":"fp32","scan":"fp32","reduction":"tree","prefix":"linear","target":"unit","fallback":"row_end"}},
+    "domain": {"sizes":[5,33,4096,32768,163840],"bits":25,"input":"fp32"},
+    "budget": {"grid":1},
+    "kernel": {"adapter":"tools.targets:tokenspeed","device":"npu:0"}
+  },
+  {
+    "algorithm": {"name":"topk","k":2},
+    "domain": {"sizes":[4,33,163840],"bits":24,"input":"fp32","representation":"logits"},
+    "budget": {"grid":0,"tv_ppm":1},
+    "kernel": {"adapter":"tools.targets:tokenspeed","device":"npu:0"}
+  },
+  {
+    "algorithm": {"name":"topp","ties":"prefix"},
+    "domain": {"sizes":[4,33,163840],"bits":25,"input":"fp32","representation":"logits"},
+    "budget": {"grid":2,"tv_ppm":1000},
+    "kernel": {"adapter":"tools.targets:tokenspeed","device":"npu:0"}
+  },
+  {
+    "algorithm": {"name":"minp","multiply":"fp32","m":12582912},
+    "domain": {"sizes":[1024,32768,163840],"bits":24,"input":"fp32"},
+    "budget": {"grid":1,"tv_ppm":1000},
+    "kernel": {"adapter":"tools.targets:tokenspeed","device":"npu:0"}
+  },
+  {
+    "algorithm": {"name":"target","depth":3},
+    "domain": {"sizes":[128,4096,163840],"bits":25,"input":"fp32"},
+    "budget": {"grid":1},
+    "kernel": {"adapter":"tools.targets:tokenspeed","device":"npu:0"}
+  }
+]

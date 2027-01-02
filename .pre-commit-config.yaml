@@ -3,7 +3,8 @@ default_stages: [pre-commit, pre-push, manual]
 default_language_version:
   python: python3.12
 
-exclude: ^tokenspeed-futuretensor/
+# test/verifier pins its proven PTX by sha256, so no hook may rewrite it.
+exclude: ^(tokenspeed-futuretensor|test/verifier)/
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
