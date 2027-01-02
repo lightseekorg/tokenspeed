@@ -68,7 +68,7 @@ public:
     private:
         friend class HostTailPool;
         // The row identity distinguishes stale completions after block reuse.
-        std::vector<std::pair<std::int32_t, std::weak_ptr<Row>>> rows;
+        std::vector<std::pair<std::int32_t, std::weak_ptr<Row>>> rows_;
     };
 
     HostTailPool(HostTailConfig config, std::int32_t parents, const std::vector<std::int32_t>& packing)
@@ -142,10 +142,10 @@ public:
             auto it = rows_.find(block);
             if (it == rows_.end() || it->second->state != State::Reserved || !seen.insert(block).second)
                 throw std::logic_error("Host block has no unique pending tail reservation");
-            write.rows.emplace_back(block, it->second);
+            write.rows_.emplace_back(block, it->second);
             appendIds(*it->second, write.ids);
         }
-        for (const auto& item : write.rows) rows_.at(item.first)->state = State::Writing;
+        for (const auto& item : write.rows_) rows_.at(item.first)->state = State::Writing;
         return write;
     }
 
@@ -153,14 +153,14 @@ public:
         std::lock_guard lock(mutex_);
         if (spilled.size() != write.ids.size() || std::ranges::any_of(spilled, [](auto v) { return v > 1; }))
             throw std::invalid_argument("expected one raw flag per Host tail");
-        for (const auto& [block, weak] : write.rows) {
+        for (const auto& [block, weak] : write.rows_) {
             const auto row = weak.lock();
             auto it = rows_.find(block);
             if (it == rows_.end() || it->second != row || row->state != State::Writing)
                 throw std::logic_error("stale Host tail report");
         }
         auto flag = spilled.begin();
-        for (const auto& item : write.rows) {
+        for (const auto& item : write.rows_) {
             auto& row = *rows_.at(item.first);
             for (auto& part : row.spilled) part = *flag++;
             row.state = State::Reported;
