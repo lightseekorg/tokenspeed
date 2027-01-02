@@ -113,7 +113,15 @@ def report(tmp_path):
             2 if number == 3 else 1,
         )
         stem = f"{task.name}-{COMMIT[:12]}-{number}000"
-        script = slurm.render_script(task, source, root / "runs", root / "cache", IMAGE)
+        script = slurm.render_script(
+            task,
+            source,
+            root / "runs",
+            root / "cache",
+            IMAGE,
+            source_sha=COMMIT,
+            comparison=False,
+        )
         scripts[task.name] = script
         (root / "scripts" / f"{stem}.sbatch").write_text(script)
         rows.append(
@@ -216,3 +224,96 @@ def test_all_passed_needs_no_retained_files_or_slurm(report, monkeypatch, tmp_pa
     )
     monkeypatch.setenv("INSTALL_TOKENSPEED_MLA_FROM_SOURCE", "0")
     assert retry_ci.replay(manifest, root, tmp_path / "retry", "slurm-dispatch") == 0
+
+
+def test_replay_supports_comparison_snapshot_alongside_ordinary_snapshot(
+    report, monkeypatch, tmp_path
+):
+    root, manifest, _ = report
+    base_commit = "c" * 40
+    comparison_source = root / "snapshots" / f"{COMMIT}-{base_commit}-repository.tar"
+    bundle_file = tmp_path / "repository.bundle"
+    bundle_file.write_bytes(b"# v2 git bundle\n")
+    revision_file = tmp_path / "base-revision"
+    revision_file.write_text(f"{base_commit}\n")
+    with tarfile.open(
+        comparison_source,
+        "w",
+        format=tarfile.PAX_FORMAT,
+        pax_headers={"comment": COMMIT},
+    ) as archive:
+        archive.addfile(tarfile.TarInfo("source.txt"))
+        archive.add(bundle_file, arcname=".slurm/repository.bundle")
+        archive.add(revision_file, arcname=".slurm/base-revision")
+
+    benchmark_task = slurm.Task(
+        "test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        "kernel-benchmark-nvidia-sm100",
+        "perf",
+        "gb200-1gpu",
+        1,
+    )
+    stem = f"{benchmark_task.name}-{COMMIT[:12]}-4000"
+    benchmark_script = slurm.render_script(
+        benchmark_task,
+        comparison_source,
+        root / "runs",
+        root / "cache",
+        IMAGE,
+        source_sha=COMMIT,
+        comparison=True,
+        pr_number="42",
+        merge_sha=COMMIT,
+    )
+    (root / "scripts" / f"{stem}.sbatch").write_text(benchmark_script)
+    rows = json.loads(manifest.read_text())
+    rows.append(
+        {
+            "job_id": "4",
+            "task": asdict(benchmark_task),
+            "log": str(root / "logs" / f"{stem}-4.out"),
+            "state": "FAILED",
+            "exit_code": "1:0",
+        }
+    )
+    manifest.write_text(json.dumps(rows))
+    (manifest.parent / "4-result.json").write_text('{"ok": false}')
+
+    submitted_names = []
+
+    def command(argv, **kwargs):
+        if argv[0] == "squeue":
+            return subprocess.CompletedProcess(argv, 0, stdout="")
+        assert argv[0] == "sbatch"
+        submitted_names.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=str(200 + len(submitted_names))
+        )
+
+    def wait(submissions, run_root, output, source_pr):
+        assert [s.task.name for s in submissions] == [
+            "case-2",
+            "case-3",
+            "kernel-benchmark-nvidia-sm100",
+        ]
+        return True
+
+    monkeypatch.setattr(retry_ci.subprocess, "run", command)
+    monkeypatch.setattr(slurm, "wait_all", wait)
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+    output = tmp_path / "retry"
+    assert retry_ci.replay(manifest, root, output, "slurm-dispatch") == 0
+    assert len(submitted_names) == 3
+
+    # Corrupting base-revision inside the comparison archive must fail replay.
+    revision_file.write_text("d" * 40 + "\n")
+    with tarfile.open(
+        comparison_source,
+        "w",
+        format=tarfile.PAX_FORMAT,
+        pax_headers={"comment": COMMIT},
+    ) as archive:
+        archive.add(bundle_file, arcname=".slurm/repository.bundle")
+        archive.add(revision_file, arcname=".slurm/base-revision")
+    with pytest.raises(ValueError, match="does not match its base revision"):
+        retry_ci.replay(manifest, root, tmp_path / "retry-bad", "slurm-dispatch")

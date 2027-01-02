@@ -106,6 +106,13 @@ class CommBackend(ABC):
         the same path."""
         return False
 
+    def vocab_argmax(
+        self, logits: torch.Tensor, group: Group, vocab_offset: int
+    ) -> torch.Tensor | None:
+        """Each row's global argmax over the group's vocabulary shards in one
+        launch, or None when the prepared word MAX cannot serve it."""
+        return None
+
     def prepare_word_max(self, group: Group, max_rows: int) -> bool:
         """Prepare ``group``'s word MAX (``try_word_max``) for calls of up to
         ``max_rows`` words, unless one is prepared already.

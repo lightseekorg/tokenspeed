@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import subprocess
+import tarfile
 import textwrap
 from pathlib import Path
 
@@ -31,6 +32,7 @@ import pytest
 from slurm_submit import (
     Submission,
     Task,
+    comparison_snapshot,
     gpu_count,
     harden_bootstrap,
     load_task,
@@ -56,6 +58,8 @@ from slurm_submit import (
     wait_all,
     write_report,
 )
+
+TEST_SHA = "a" * 40
 
 
 def write_task(
@@ -100,6 +104,17 @@ def write_task(
     )
     path.write_text("\n".join(lines) + "\n")
     return relative.as_posix()
+
+
+def write_kernel_benchmark(repo: Path) -> str:
+    relative = write_task(repo, task_type="perf")
+    path = repo / relative
+    path.write_text(
+        path.read_text().replace(
+            "workflow_stage: model-test", "workflow_stage: kernel-benchmark"
+        )
+    )
+    return relative
 
 
 def test_run_slurm_without_user(monkeypatch):
@@ -252,6 +267,8 @@ def test_render_script_passes_declared_gb300_runner_unchanged():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert "--runner=gb300-1gpu" in script
@@ -273,11 +290,40 @@ def test_render_script_passes_declared_and_effective_runners():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert "--runner=b200-4gpu" in script
     assert "--runner-override=gb300-4gpu" in script
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' in script
+
+
+def test_render_script_clones_comparison_revisions():
+    base_sha = "b" * 40
+    script = render_script(
+        Task("test/ci/perf/example.yaml", "example", "perf", "gb200-1gpu", 1),
+        Path(f"/shared/{TEST_SHA}-{base_sha}-repository.tar"),
+        Path("/shared/runs"),
+        Path("/shared/cache"),
+        "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=True,
+        pr_number="884",
+        merge_sha=TEST_SHA,
+    )
+
+    assert f"export TOKENSPEED_CI_SOURCE_SHA={TEST_SHA}" in script
+    assert (
+        'git clone --quiet "$src/.slurm/repository.bundle" "$src/repository"' in script
+    )
+    assert 'src="$src/repository"' in script
+    assert "export BASE_REF=origin/main" in script
+    assert "export CANDIDATE_REF=HEAD" in script
+    assert "export PR_NUMBER=884" in script
+    assert f"export MERGE_SHA={TEST_SHA}" in script
+    assert "GITHUB_REPOSITORY,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT" in script
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
 
 def test_select_all_filters_exact_runner(monkeypatch, tmp_path):
@@ -303,6 +349,110 @@ def test_select_all_filters_exact_runner(monkeypatch, tmp_path):
     )
     assert select_tasks(args, tmp_path) == [
         Task(config, "example", "eval", "gb200-1gpu", 1)
+    ]
+
+
+def test_select_all_includes_kernel_benchmarks(monkeypatch, tmp_path):
+    config = write_task(tmp_path)
+    benchmark = write_kernel_benchmark(tmp_path)
+    monkeypatch.setattr(
+        "slurm_submit.build_matrix",
+        lambda *_: {
+            "include": [
+                {
+                    "config": config,
+                    "type": "eval",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "model-test",
+                },
+                {
+                    "config": benchmark,
+                    "type": "perf",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "kernel-benchmark",
+                },
+            ]
+        },
+    )
+    args = argparse.Namespace(
+        config=None,
+        runner=["gb200-1gpu"],
+        task_types=["eval", "perf"],
+        match=None,
+        trigger="all",
+    )
+
+    assert select_tasks(args, tmp_path) == [
+        Task(config, "example", "eval", "gb200-1gpu", 1),
+        Task(benchmark, "example", "perf", "gb200-1gpu", 1),
+    ]
+
+
+def test_select_config_accepts_kernel_benchmark(tmp_path):
+    benchmark = write_kernel_benchmark(tmp_path)
+    args = argparse.Namespace(
+        config=benchmark,
+        runner=[],
+        task_types=["perf"],
+        match=None,
+        trigger=None,
+    )
+
+    assert select_tasks(args, tmp_path) == [
+        Task(benchmark, "example", "perf", "gb200-1gpu", 1)
+    ]
+
+
+def test_select_config_rejects_sm100_kernel_benchmark_on_gb300():
+    repo_root = Path(__file__).resolve().parents[2]
+    args = argparse.Namespace(
+        config="test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        runner=[],
+        runner_alias=["gb200-1gpu=gb300-1gpu"],
+        task_types=["perf"],
+        match=None,
+        trigger=None,
+    )
+
+    with pytest.raises(ValueError, match="requires sm100"):
+        select_tasks(args, repo_root)
+
+
+def test_select_all_excludes_incompatible_kernel_benchmark_on_gb300(
+    monkeypatch, tmp_path
+):
+    config = write_task(tmp_path, runner="gb200-1gpu", task_type="eval")
+    benchmark = write_kernel_benchmark(tmp_path)
+    monkeypatch.setattr(
+        "slurm_submit.build_matrix",
+        lambda *_: {
+            "include": [
+                {
+                    "config": config,
+                    "type": "eval",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "model-test",
+                },
+                {
+                    "config": benchmark,
+                    "type": "perf",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "kernel-benchmark",
+                },
+            ]
+        },
+    )
+    args = argparse.Namespace(
+        config=None,
+        runner=[],
+        runner_alias=["gb200-1gpu=gb300-1gpu"],
+        task_types=["eval", "perf"],
+        match=None,
+        trigger="all",
+    )
+
+    assert select_tasks(args, tmp_path) == [
+        Task(config, "example", "eval", "gb300-1gpu", 1, 1, "gb200-1gpu")
     ]
 
 
@@ -539,6 +689,273 @@ def test_snapshot_preserves_published_archive(tmp_path, corrupt):
     assert not list(target.parent.glob("*.tmp"))
 
 
+def test_snapshot_repository_supports_offline_comparison_worktrees(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (repo / "README.md").write_text("base\n")
+    subprocess.run(["git", "-C", repo, "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "base"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+    )
+    (repo / "README.md").write_text("candidate\n")
+    subprocess.run(["git", "-C", repo, "commit", "-qam", "candidate"], check=True)
+    commit = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    expected_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    artifacts = tmp_path / "artifacts"
+    archive_path = comparison_snapshot(repo, artifacts, commit)
+
+    assert archive_path.name == f"{commit}-{expected_base}-repository.tar"
+    # Repeating comparison_snapshot for the same (commit, base) reuses the inode.
+    inode = archive_path.stat().st_ino
+    with archive_path.open("rb") as reader:
+        assert comparison_snapshot(repo, artifacts, commit) == archive_path
+        assert archive_path.stat().st_ino == inode
+        assert os.fstat(reader.fileno()).st_nlink == 1
+
+    # Advancing origin/main produces a distinct snapshot archive.
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", commit],
+        check=True,
+    )
+    advanced_path = comparison_snapshot(repo, artifacts, commit)
+    assert advanced_path.name == f"{commit}-{commit}-repository.tar"
+    assert advanced_path != archive_path
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", expected_base],
+        check=True,
+    )
+
+    bundle = tmp_path / "repository.bundle"
+    with tarfile.open(archive_path) as archive:
+        archive.extract(".slurm/repository.bundle", tmp_path, filter="data")
+        archive.extract(".slurm/base-revision", tmp_path, filter="data")
+    os.replace(tmp_path / ".slurm/repository.bundle", bundle)
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "clone", "-q", bundle, checkout], check=True)
+    base_revision = (tmp_path / ".slurm/base-revision").read_text().strip()
+    subprocess.run(
+        ["git", "-C", checkout, "branch", "-f", "origin/main", base_revision],
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", checkout, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    base = subprocess.run(
+        ["git", "-C", checkout, "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == commit
+    assert base == expected_base
+    assert (checkout / "README.md").read_text() == "candidate\n"
+    subprocess.run(
+        ["git", "-C", checkout, "worktree", "add", "--detach", tmp_path / "base", base],
+        check=True,
+    )
+    assert (tmp_path / "base" / "README.md").read_text() == "base\n"
+
+    # A corrupted comparison snapshot is rejected without replacing its inode.
+    archive_path.write_bytes(b"stale")
+    with pytest.raises(ValueError, match="Existing snapshot does not match"):
+        comparison_snapshot(repo, artifacts, commit)
+    assert not list(archive_path.parent.glob("*.tmp"))
+
+
+def test_comparison_snapshot_verifies_bundle_contents_and_explicit_bare_config(
+    monkeypatch, tmp_path
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (repo / "README.md").write_text("base\n")
+    subprocess.run(["git", "-C", repo, "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "base"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+    )
+    (repo / "README.md").write_text("candidate\n")
+    subprocess.run(["git", "-C", repo, "commit", "-qam", "candidate"], check=True)
+    commit = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text("[safe]\n\tbareRepository = explicit\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+
+    artifacts = tmp_path / "artifacts"
+    archive_path = comparison_snapshot(repo, artifacts, commit)
+    # Reuse must succeed even when safe.bareRepository=explicit is set.
+    assert comparison_snapshot(repo, artifacts, commit) == archive_path
+
+    def rewrite_bundle(mutated_bundle: bytes) -> None:
+        rebuilt = tmp_path / "rebuilt.tar"
+        subprocess.run(
+            ["git", "-C", str(repo), "archive", f"--output={rebuilt}", commit],
+            check=True,
+        )
+        bundle_file = tmp_path / "mutated.bundle"
+        bundle_file.write_bytes(mutated_bundle)
+        revision_file = tmp_path / "base-revision"
+        revision_file.write_text(f"{base}\n")
+        with tarfile.open(rebuilt, "a") as archive:
+            archive.add(bundle_file, arcname=".slurm/repository.bundle")
+            archive.add(revision_file, arcname=".slurm/base-revision")
+        os.replace(rebuilt, archive_path)
+
+    with tarfile.open(archive_path) as archive:
+        bundle_stream = archive.extractfile(".slurm/repository.bundle")
+        assert bundle_stream is not None
+        original_bundle = bundle_stream.read()
+
+    # Truncated packfile after a valid bundle header must be rejected with git stderr.
+    header_end = original_bundle.index(b"\n\n") + 2
+    rewrite_bundle(original_bundle[: header_end + 10])
+    with pytest.raises(
+        ValueError,
+        match=r"Existing snapshot does not match.*git bundle unbundle failed:",
+    ):
+        comparison_snapshot(repo, artifacts, commit)
+
+    # Valid packfile that omits the advertised candidate commit must be rejected.
+    base_only_bundle = tmp_path / "base-only.bundle"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "bundle",
+            "create",
+            "-q",
+            str(base_only_bundle),
+            "origin/main",
+        ],
+        check=True,
+    )
+    base_only_raw = base_only_bundle.read_bytes()
+    base_pack = base_only_raw[base_only_raw.index(b"\n\n") + 2 :]
+    rewrite_bundle(original_bundle[:header_end] + base_pack)
+    with pytest.raises(
+        ValueError,
+        match=r"Existing snapshot does not match.*git rev-list --objects failed:.*bad object",
+    ):
+        comparison_snapshot(repo, artifacts, commit)
+
+
+def test_run_isolates_comparison_and_standard_snapshots_in_mixed_selection(
+    monkeypatch, tmp_path
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    eval_config = write_task(repo, runner="gb200-1gpu", task_type="eval")
+    bench_config = write_kernel_benchmark(repo)
+    subprocess.run(["git", "-C", repo, "add", "."], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "initial"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+    )
+    commit = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    monkeypatch.setattr(
+        "slurm_submit.build_matrix",
+        lambda *_: {
+            "include": [
+                {
+                    "config": eval_config,
+                    "type": "eval",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "model-test",
+                },
+                {
+                    "config": bench_config,
+                    "type": "perf",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "kernel-benchmark",
+                },
+            ]
+        },
+    )
+    submitted: dict[str, str] = {}
+
+    def capture_submit(task, script, artifact_root, args, submit_commit, **_kwargs):
+        assert submit_commit == commit
+        submitted[task.config] = script
+        return Submission(task, "1", tmp_path / "job.log")
+
+    monkeypatch.setattr("slurm_submit.submit", capture_submit)
+    artifacts = tmp_path / "artifacts"
+    assert (
+        main(
+            [
+                "--all",
+                "--runner=gb200-1gpu",
+                "--type=eval",
+                "--type=perf",
+                f"--repo-root={repo}",
+                f"--artifact-root={artifacts}",
+                f"--cache-dir={tmp_path / 'cache'}",
+                "--container-image=ghcr.io/example/image@sha256:abc",
+            ]
+        )
+        == 0
+    )
+    assert f"export TOKENSPEED_CI_SOURCE_SHA={commit}\n" in submitted[eval_config]
+    assert f"export TOKENSPEED_CI_SOURCE_SHA={commit}\n" in submitted[bench_config]
+    assert f"/snapshots/{commit}.tar\n" in submitted[eval_config]
+    assert "repository.bundle" not in submitted[eval_config]
+    assert f"/snapshots/{commit}-{commit}-repository.tar\n" in submitted[bench_config]
+    assert "repository.bundle" in submitted[bench_config]
+
+
 def test_pr_worktree_rejects_shallow_checkout(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -568,6 +985,8 @@ def test_render_script_contains_cluster_requirements():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     assert "--setup-mode=slurm" in script
     assert "--container-remap-root" in script
@@ -603,6 +1022,8 @@ def test_retained_bootstrap_retries_and_stops_before_evaluation(
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/original@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     script = harden_bootstrap(original)
     assert harden_bootstrap(script) == script
@@ -665,6 +1086,8 @@ def test_render_script_carries_the_tokenspeed_mla_override_into_the_container():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     container_env = [line for line in script.splitlines() if "--container-env=" in line]
@@ -679,6 +1102,8 @@ def test_render_script_mounts_only_allocated_gb300_devices():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' in script
@@ -713,6 +1138,8 @@ def test_render_script_mounts_only_allocated_gb300_devices():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' in multinode_script
 
@@ -731,6 +1158,8 @@ def test_render_multinode_gb300_keeps_devices_out_of_client_step():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert (
@@ -753,6 +1182,8 @@ def test_multi_node_client_step_reads_server_output_from_shared_run_dir(
         tmp_path / "runs",
         tmp_path / "cache",
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     # The server step logs a line and keeps serving; the client step passes
     # only once that line reaches server.log in the job's run directory,
@@ -806,6 +1237,8 @@ def test_render_script_orchestrates_multi_node_server_and_head_client():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert "--nodes=4" in script
@@ -914,6 +1347,110 @@ def test_write_report_collects_logs_and_results(monkeypatch, tmp_path):
         "**Target PR:** [#884](https://github.com/lightseekorg/tokenspeed/pull/884)"
         in (report / "summary.md").read_text()
     )
+
+
+def test_write_report_copies_published_artifacts_and_summary(tmp_path):
+    log = tmp_path / "job.log"
+    log.write_text("benchmark output\n")
+    run_root = tmp_path / "runs"
+    published = run_root / "123" / "published"
+    (published / "logs").mkdir(parents=True)
+    (published / "comparison.json").write_text('{"suite_id": "sm100"}\n')
+    (published / "logs" / "setup.log").write_text("ok\n")
+    (published / "summary.md").write_text(
+        "# NVIDIA kernel benchmark comparison\n\n**Passed:** all cases passed.\n"
+    )
+    (run_root / "123" / "result.json").write_text('{"ok": true}')
+    task = Task(
+        "test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        "kernel-benchmark-nvidia-sm100",
+        "perf",
+        "gb200-1gpu",
+        1,
+    )
+
+    report = tmp_path / "report"
+    assert write_report(
+        [Submission(task, "123", log)],
+        {
+            "123": {
+                "state": "COMPLETED",
+                "elapsed": "00:10:00",
+                "exit_code": "0:0",
+            }
+        },
+        run_root,
+        report,
+    )
+
+    copied = report / "123-published"
+    assert json.loads((copied / "comparison.json").read_text()) == {"suite_id": "sm100"}
+    assert (copied / "logs" / "setup.log").read_text() == "ok\n"
+    summary_text = (report / "summary.md").read_text()
+    assert "### kernel-benchmark-nvidia-sm100 (123-published)" in summary_text
+    assert "# NVIDIA kernel benchmark comparison" in summary_text
+    assert "**Passed:** all cases passed." in summary_text
+
+
+def test_write_report_skips_published_symlinks(tmp_path):
+    secret_file = tmp_path / "host-secret.txt"
+    secret_file.write_text("TOP_SECRET_FILE\n")
+    secret_dir = tmp_path / "host-secret-dir"
+    secret_dir.mkdir()
+    (secret_dir / "nested.txt").write_text("TOP_SECRET_DIR\n")
+    (secret_dir / "summary.md").write_text("TOP_SECRET_SUMMARY\n")
+
+    run_root = tmp_path / "runs"
+    log_a = tmp_path / "job-a.log"
+    log_a.write_text("ok\n")
+    published_a = run_root / "123" / "published"
+    (published_a / "logs").mkdir(parents=True)
+    (published_a / "comparison.json").write_text('{"suite_id": "sm100"}\n')
+    (published_a / "escape.txt").symlink_to(secret_file)
+    (published_a / "escape-dir").symlink_to(secret_dir)
+    (published_a / "logs" / "dangling.log").symlink_to("/nonexistent/container/path")
+    (published_a / "summary.md").symlink_to(secret_file)
+    (run_root / "123" / "result.json").write_text('{"ok": true}')
+
+    log_b = tmp_path / "job-b.log"
+    log_b.write_text("ok\n")
+    (run_root / "124").mkdir(parents=True)
+    (run_root / "124" / "published").symlink_to(secret_dir)
+    (run_root / "124" / "result.json").write_text('{"ok": true}')
+
+    task = Task(
+        "test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        "kernel-benchmark-nvidia-sm100",
+        "perf",
+        "gb200-1gpu",
+        1,
+    )
+    report = tmp_path / "report"
+    assert write_report(
+        [Submission(task, "123", log_a), Submission(task, "124", log_b)],
+        {
+            "123": {"state": "COMPLETED", "elapsed": "00:01:00", "exit_code": "0:0"},
+            "124": {"state": "COMPLETED", "elapsed": "00:01:00", "exit_code": "0:0"},
+        },
+        run_root,
+        report,
+    )
+
+    copied_a = report / "123-published"
+    assert json.loads((copied_a / "comparison.json").read_text()) == {
+        "suite_id": "sm100"
+    }
+    assert not (copied_a / "escape.txt").exists()
+    assert not (copied_a / "escape-dir").exists()
+    assert not (copied_a / "logs" / "dangling.log").exists()
+    assert not (copied_a / "summary.md").exists()
+    assert not (report / "124-published").exists()
+
+    summary_text = (report / "summary.md").read_text()
+    assert "TOP_SECRET_FILE" not in summary_text
+    assert "TOP_SECRET_DIR" not in summary_text
+    assert "TOP_SECRET_SUMMARY" not in summary_text
+    assert len(json.loads((report / "manifest.json").read_text())) == 2
 
 
 def test_report_surfaces_eval_threshold_failure(monkeypatch, tmp_path, capsys):
@@ -1419,6 +1956,8 @@ def test_pack_step_states_maps_named_steps_to_slots(monkeypatch):
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
         slot=2,
     )
     step_name = re.search(r"--job-name=([\w-]+)", script).group(1)
@@ -1499,6 +2038,8 @@ def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     pattern = r"^(?:container|server)_command=\(\n(.*?)\n\)$"
     [command] = [shlex.split(s) for s in re.findall(pattern, script, re.M | re.S)]

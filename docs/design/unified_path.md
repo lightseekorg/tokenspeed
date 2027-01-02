@@ -746,6 +746,12 @@ dependencies, and with two it waits for both to finish. `StreamFork` therefore
 waits once per branch: a join with no unjoined branch work, including a scope's
 closing join after an explicit one, adds nothing.
 
+Staged EPLB expert-load recording in fused DeepSeek V4.1 MegaMoE layers uses
+its own `eplb_load_stream` (`DeepseekV4MoE.load_stream_fork`), separate from
+`aux_stream`, so joining before `forward_mega_moe` returns protects
+`staging.routing_out` reuse without prematurely serializing unjoined
+cross-layer decode index work on `aux_stream`.
+
 AMD GPUs have no hardware graph scheduler. The HIP runtime submits a linear
 graph as one batch of the dispatch packets it captured at instantiation, but
 replays a graph with concurrent branches segment by segment across several
@@ -955,12 +961,16 @@ something the idle refresh cannot express:
 * **HybridLinearAttnBackend / Qwen4ExpBackend / MSAHybrid**: pure fan-out to
   their children so the real captures described earlier are reached.
 
+For a noncausal MHA draft block, the same broadcast writes the clamped
+block end once per request and once per query position. Draft layers read
+the contiguous request vector directly. Both views belong to the current
+batch and refresh together, including inside graph replay. Neither is
+indexed by request slot.
+
 A new backend implements `refresh_decode_metadata` and inherits both
 `init_cuda_graph_state` (the page-table / cache-seqlens pair, sized by
 `block_decode_expansion`; extend it for extra persistent state) and
-capture; a new override must name its kernel-imposed asymmetry here. Leaf
-capture/refresh signatures are pinned by
-`test_unified_decode_path.py::TestLeafSignatureConformanceTest`.
+capture; a new override must name its kernel-imposed asymmetry here.
 
 ### Graded CUDA-graph support
 
@@ -2147,6 +2157,8 @@ on a valid request row and select column zero for overflow before addressing
 the table. Overflow still produces dummy slot zero, even if the first page
 is live. A table with zero columns yields zero slots without a page load.
 Only the active output prefix is written.
+The drafters' Triton launches (`execution/cache_loc_kernel.py`) apply the same
+rule on the device through one helper, `page_table_slots`.
 
 `CacheBatchMetadata` travels no further than the runner; no backend receives
 it (`cache_metadata` / `forward_batch` kwargs are gone). V4.1 consumes the
@@ -2254,11 +2266,13 @@ history destinations through `write_locations`.
   KV follows the draft group's pages even when its retention differs from
   the target's. Extend rows take the draft's extend span. Verify rows take
   the target's verify width from each request's first verify position,
-  resolved through `draft_write_locations_uniform`: the draft's own decode
-  window has the draft's query width, which DSpark narrows by the anchor
-  row. The runner refreshes both routers before the target forward;
-  capture-tap writes and the fallback context write resolve over that same
-  round's draft table.
+  resolved through the draft router. A uniform decode with matching query
+  and verify widths reuses that router's freshly published window. Mixed,
+  packed and narrower queries (including DSpark) resolve the verify slots
+  separately through `draft_write_locations_uniform`. The context write
+  precedes proposal publication on the same stream. During decode only
+  `dflash_prepare_decode` advances the accepted prefix. Other rounds derive
+  it from the last accepted target position.
 * **Writes outside the backend** (the attention prologue) fetch their slots
   immediately before the write. An offloaded latent
   projection uses the compute slots returned by its sparse prepare. When a draft step-0
@@ -3145,7 +3159,7 @@ offsets are computed in 64 bits before multiplying by the runtime stride.
 Scalar prefix-length reads share one binary across slice alignments.
 
 `test_batch_shape_recompiles_gfx950.py` checks binary reuse across runtime sizes;
-`test_mla_prefix_chunks.py` exercises a table offset beyond 2**31.
+`test_mla_prefix_chunks.py` exercises a table offset beyond 2^31.
 Full serving validation must additionally show no compilation after
 readiness with the compilation monitor enabled.
 
@@ -3172,8 +3186,8 @@ concepts](cache-concepts.md), "Principle 5").
   slots; FlashMLA's
   tile schedule stays off the views (capture keeps its object alive, replay
   refresh leaves it alone, eager refresh and every drafter seq_lens edit
-  bind a fresh one, in-graph edits keep theirs alive); leaf capture/refresh
-  signature conformance.
+  bind a fresh one, in-graph edits keep theirs alive); the Inkling wrapper
+  forwards every field of the extend bundle to its inner node.
 * `test/runtime/execution/test_draft_target_wiring.py` — the drafter's
   target-forward hook: DFLASH arms its capture sink on the context only
   on decode-only, non-idle rounds, the sink concatenates the taps and
@@ -3205,8 +3219,7 @@ concepts](cache-concepts.md), "Principle 5").
   were deleted; a parallel layout is a `Mapping` fact from an explicit server
   argument and per-forward row metadata rides `ForwardContext`.
 * Every `init_forward_metadata` signature carries `query_shard` with no
-  default (`test_unified_decode_path.py` binds it on every runner-facing node
-  and leaf; leaves also take `page_table_cpu`), and
+  default (leaves also take `page_table_cpu`), and
   `grep -rn "input_num_tokens" python/tokenspeed/runtime/models/longcat_flash.py
   python/tokenspeed/runtime/models/base/causal_lm.py` stays empty — a model
   under query context parallelism reads its row count from its tensors or
@@ -3224,8 +3237,8 @@ concepts](cache-concepts.md), "Principle 5").
   extend_with_prefix: bool = False' python/tokenspeed/runtime/layers/attention/backends/`
   must stay empty — no `init_forward_metadata` parameter in the extend
   bundle is optional or defaulted (`test/runtime/test_unified_decode_path.py`
-  binds the runner call shape against every runner-facing node and every
-  leaf). Metadata dataclasses may still hold `None` for fields a decode
+  checks that the Inkling wrapper forwards every field of the bundle). Metadata
+  dataclasses may still hold `None` for fields a decode
   batch does not carry; the contract is about the call, not the record.
   The one permitted match is the private `QSAIndexerBackend._metadata`
   helper, which is not an `init_forward_metadata`.

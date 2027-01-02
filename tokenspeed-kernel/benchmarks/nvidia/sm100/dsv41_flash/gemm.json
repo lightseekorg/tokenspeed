@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "nvidia.sm100.dsv41_flash.gemm.mm/flashinfer_mm_mxfp8/wq_a_wkv-n1792-k5120-mxfp8-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [6, 192, 4096],
+          "N": 1792,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [[1, 32]],
+          "scale_layout": "swizzled",
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1,
+            "atol": 0.001,
+            "rtol": 0.01
+          }
+        },
+        "registration": "flashinfer_mm_mxfp8",
+        "cold_cache": true,
+        "seed": 4101
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.dsv41_flash.gemm.mm/flashinfer_mm_mxfp8/tp4-wq_b-n8192-k1280-mxfp8-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [6, 192, 4096],
+          "N": 8192,
+          "K": 1280,
+          "quant": "mxfp8",
+          "block_size": [[1, 32]],
+          "scale_layout": "swizzled",
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1,
+            "atol": 0.001,
+            "rtol": 0.01
+          }
+        },
+        "registration": "flashinfer_mm_mxfp8",
+        "cold_cache": true,
+        "seed": 4102
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.dsv41_flash.gemm.mm/flashinfer_mm_mxfp8/tp4-wo_b-n5120-k2048-mxfp8-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [6, 192, 4096],
+          "N": 5120,
+          "K": 2048,
+          "quant": "mxfp8",
+          "block_size": [[1, 32]],
+          "scale_layout": "swizzled",
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1,
+            "atol": 0.001,
+            "rtol": 0.01
+          }
+        },
+        "registration": "flashinfer_mm_mxfp8",
+        "cold_cache": true,
+        "seed": 4103
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.dsv41_flash.gemm.mm/flashinfer_mm_mxfp8/tp4-shared_gate_up-n1152-k5120-mxfp8-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [6, 192, 4096],
+          "N": 1152,
+          "K": 5120,
+          "quant": "mxfp8",
+          "block_size": [[1, 32]],
+          "scale_layout": "swizzled",
+          "out_dtype": "bfloat16",
+          "validation": {
+            "runs": 1,
+            "atol": 0.001,
+            "rtol": 0.01
+          }
+        },
+        "registration": "flashinfer_mm_mxfp8",
+        "cold_cache": true,
+        "seed": 4104
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.dsv41_flash.gemm.mm/torch_mm/tp4-lm_head-m192-n32320-k5120-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": 192,
+          "N": 32320,
+          "K": 5120,
+          "quant": "none",
+          "dtype": "bfloat16"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 4105
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.dsv41_flash.gemm.grouped_bf16_projection/grouped_bf16_projection_rowcta/tp4-wo_a-m1-g2-n1024-k4096-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "grouped_bf16_projection",
+        "parameters": {
+          "groups": 2,
+          "M": 1,
+          "N": 1024,
+          "K": 4096,
+          "x_token_stride": 32768,
+          "dtype": "bfloat16"
+        },
+        "registration": "grouped_bf16_projection_rowcta",
+        "cold_cache": true,
+        "seed": 4106
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

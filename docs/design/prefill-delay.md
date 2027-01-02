@@ -23,6 +23,9 @@ same few rounds. The gate is the control-plane half of the mechanism; the
 scheduler half is `Scheduler::PlanOptions::allow_prefill` and
 `Scheduler::ProbePrefillGate`.
 
+For gate settings and defaults, see the
+[scheduler and memory parameters](../configuration/scheduler-memory.md#scheduler-and-memory-parameters).
+
 <a id="1-the-two-attempt-points"></a>
 <a id="_1-the-two-attempt-points"></a>
 ## The two attempt points
@@ -53,7 +56,8 @@ The two intervals are the whole policy:
 * **ALL** is the throughput knob. Opening the gate costs the group a round on
   the extend path, so the ALL point opens it only when every rank that would
   otherwise decode has prefill work to put in that round: one rank's prefill
-  never interrupts the others' decode alone.
+  never interrupts the others' decode alone (unless the optional
+  [early window](#optional-early-window-for-a-short-prompt) below is enabled).
 * **ANY** is the latency bound. A rank whose prompt waits must not wait
   forever, so at least every `any_interval` rounds one rank's backlog is
   enough. It must be at least `attempt_interval`; otherwise the ALL points a
@@ -109,9 +113,11 @@ skewed request routing, `any_interval` controls those peers' cadence too.
 <a id="_3-agreement-without-a-second-collective"></a>
 ## Agreement without a second collective
 
-`probe_prefill_gate` is called in `EventLoop::dp_round`, and its two booleans
+`probe_prefill_gate` is called in `EventLoop::dp_round`, and its two values
 ride the per-round batch all-gather that already publishes `num_tokens`,
-`batch_size`, and `num_extends`. Each rank therefore sees every rank's probe
+`batch_size`, and `num_extends` (`wants_prefill` is a boolean for the ordinary
+gate, or `2 + leader_rank` when the optional early window below nominates a
+candidate). Each rank therefore sees every rank's probe
 before its next plan, and the counter is updated from the same gathered rows
 (`any(num_extends > 0)` resets it; an all-idle round resets it too, so a
 prompt arriving at an idle engine sees an ALL point). Both inputs to the
@@ -163,3 +169,63 @@ is `--max-num-seqs` divided by the attention-DP size, and a full batch
 already defers prefill silently (`PlanBuild::Full`). A deployment that wants
 the gate to choose *when* to prefill, rather than have a full batch choose
 for it, must leave slots free.
+
+## Optional early window for a short prompt
+
+With fused attention DP and Prefill Delay enabled, an idle replica can
+request an early window for one short prompt while other replicas decode.
+The ordinary ALL and ANY votes, capacity checks and local scheduling policy
+take precedence. Only a single submitted prompt below the watermark qualifies;
+if a second waiting prompt exists on the same replica or more than one idle
+replica votes in the same round, no early window is granted and the prompts
+wait for the ordinary gate.
+
+- For an ordinary prompt, count the remaining tokens after the cached prefix.
+  The vote uses the submission estimate. If admission depends on cached pages,
+  the scheduler probes them again at plan time with the same replay and
+  prompt-logprob limits. A cancelled request cannot pass its vote to another
+  admission, even if its public request ID is reused. A holder hint that
+  settled on local computation follows this same path. A pending transfer
+  never counts as a local hit.
+- A prompt with a peer landing must still have a matching live Host lease.
+  The suffix starts at the confirmed Host boundary. A short prompt cannot
+  bypass a missing or expired lease by claiming a local hit.
+
+The estimate only nominates a candidate. Admission (`NextEarlyPrefillPlan`)
+checks the bound on the uncached suffix after matching the live prefix and
+requires the first forward to finish the prompt. A partial first chunk waits
+for a regular window without recording a capacity failure. The threshold
+counts new prompt tokens and excludes replay of cached tokens needed to
+rebuild model state; for example, a 128-token replay window can add up to 128
+tokens to the first forward, still bounded by the ordinary chunk budget. A
+displaced tail or a cold fallback that would exceed the limit must wait for a
+regular window.
+
+In the existing demand word, `0` means no demand, `1` means regular demand,
+and `2 + leader_rank` identifies an early-window candidate on the replica
+whose leader has global rank `leader_rank`. The admission ID or lease stays
+local. At a closed ALL point, exactly one replica may advance a prompt: all
+its TP members must vote for that replica and no other demand may be present.
+Each member rechecks its own candidate under the scheduler lock at plan time.
+No extra collective or device allocation is needed.
+
+`--prefill-delay-release-window` also permits an early-window vote in the
+first `N` scheduling rounds after an ANY point with no prefill demand (for
+example, `6` covers offsets 1 through 6). It does not impose a minimum gap
+between prefills and must be smaller than the ANY interval. With `0`, only
+closed ALL points can grant an early window.
+
+A successful early prefill resets the ordinary age on every rank, which can
+shift the next ALL point for other prompts. All ranks carry the previous ANY
+deadline until it passes, a normal prefill runs, or the group becomes idle;
+that deadline still requires a gathered demand vote. While a carried ANY
+deadline is pending, further early votes are paused. The pause lasts through
+the remainder of the original ANY interval, calculated from the grant's offset
+within that interval. Once it passes, the next closed ALL point or an active
+release window can grant another early window. With
+`--prefill-single-round`, an early window immediately before ANY is skipped to
+avoid consecutive prefill rounds during decode. An empty carried ANY deadline
+also starts the release window when it passes. Rejected or unused votes never
+consume the window. Because an early window moves a mixed round earlier and
+can split requests that would have batched, check decode throughput and
+first-token latency before enabling it.

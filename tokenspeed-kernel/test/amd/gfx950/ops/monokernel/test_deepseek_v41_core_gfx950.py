@@ -35,6 +35,8 @@ if not is_cdna4():
 
 from monokernel_testing import words  # noqa: E402
 from tokenspeed_kernel.ops.attention import dsv41  # noqa: E402
+from tokenspeed_kernel_amd._extern import extern_compile_options  # noqa: E402
+from tokenspeed_kernel_amd._triton import gl, gluon  # noqa: E402
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     core,
     layer,
@@ -168,3 +170,156 @@ def test_attention_core_matches_regular_kernels(rows, world, glb_w):
     # The tiles' states merge in another order than the regular splits, and
     # the regular splits' partials are BF16.
     torch.testing.assert_close(got.float(), want.float(), rtol=0.008, atol=0.008)
+
+
+@gluon.jit
+def _cv_rows_kernel(
+    cache,
+    slots,
+    length,
+    values_out,
+    scales_out,
+    page_stride,
+    capacity,
+    fresh,
+    SWA: gl.constexpr,
+    FRESH: gl.constexpr,
+):
+    """Tile ``program_id`` of ``slots``' rows as a fronted launch's core
+    loads them past the caches, raw: values, then scales (with ``FRESH``
+    the rows flagged in ``fresh`` past the caches, as a KV source's)."""
+    tile = gl.program_id(0)
+    NW: gl.constexpr = gl.num_warps()
+    if SWA:
+        raw: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 16], [2, 32, 1], [NW, 1, 1], [2, 1, 0]
+        )
+        rows: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, raw))
+    else:
+        raw: gl.constexpr = gl.BlockedLayout(
+            [1, 1, 2, 2], [4, 16, 1, 1], [NW, 1, 1, 1], [3, 2, 1, 0]
+        )
+        rows: gl.constexpr = gl.SliceLayout(
+            1, gl.SliceLayout(2, gl.SliceLayout(3, raw))
+        )
+    width = gl.num_programs(0) * 64
+    slot, valid = core._tile_slots(slots, 0, tile, length, width, capacity, 64, rows)
+    lane_slot, lane_valid = core._lane_slots(slots, 0, tile, length, width, capacity)
+    r = tile * 64 + gl.arange(0, 64, rows)
+    if SWA:
+        values, scales = core._load_swa_rows(
+            cache, slot, valid, page_stride, raw, ".cv", lane_slot, lane_valid
+        )
+        c = gl.arange(0, 32, gl.SliceLayout(0, gl.SliceLayout(2, raw)))
+        b = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(1, raw)))
+        gl.store(
+            values_out
+            + (r * 512)[:, None, None]
+            + (c * 16)[None, :, None]
+            + b[None, None, :],
+            values,
+        )
+        gl.store(scales_out + (r * 32)[:, None] + c[None, :], scales)
+    elif FRESH:
+        flag, _ = core._tile_slots(fresh, 0, tile, length, width, 2, 64, rows)
+        lane_flag, _ = core._lane_slots(fresh, 0, tile, length, width, 2)
+        values, scales = core._load_global_rows(
+            cache,
+            slot,
+            valid,
+            page_stride,
+            raw,
+            ".cv",
+            lane_slot,
+            lane_valid,
+            valid & (flag == 1),
+            lane_valid & (lane_flag == 1),
+        )
+    else:
+        values, scales = core._load_global_rows(
+            cache, slot, valid, page_stride, raw, ".cv", lane_slot, lane_valid
+        )
+    if not SWA:
+        sl: gl.constexpr = gl.SliceLayout(3, raw)
+        c = gl.arange(0, 16, gl.SliceLayout(0, gl.SliceLayout(2, sl)))
+        s = gl.arange(0, 2, gl.SliceLayout(0, gl.SliceLayout(1, sl)))
+        w = gl.arange(
+            0, 2, gl.SliceLayout(0, gl.SliceLayout(1, gl.SliceLayout(2, raw)))
+        )
+        at = (r * 32)[:, None, None] + (c * 2)[None, :, None] + s[None, None, :]
+        gl.store(values_out + (2 * at)[:, :, :, None] + w[None, None, None, :], values)
+        gl.store(scales_out + at, scales)
+
+
+# A fronted launch's core reads the rows its front writes past the caches, by
+# buffer loads (int32 offsets from one base), from cache fields that span the
+# whole arena: rows under 2 GiB, between 2 and 4 GiB, and past 4 GiB of the
+# field's base, two pages far apart in a tile, at the serving page strides
+# (global-fresh: a KV source's, the window's pages' rows fresh).
+@pytest.mark.parametrize("fmt", ["swa", "global", "global-fresh"])
+def test_core_loads_rows_past_2gib(fmt):
+    g = torch.Generator().manual_seed(23)
+    stride, data, scale_bytes = {
+        "swa": (1612800, 512, 16),
+        "global": (23040, 256, 32),
+        "global-fresh": (23040, 256, 32),
+    }[fmt]
+    pages = (9 << 29) // stride
+    raw = torch.randint(0, 256, (pages * stride,), dtype=torch.uint8, device="cuda")
+    cache = raw.as_strided(
+        (pages, 64, data + scale_bytes), (stride, data + scale_bytes, 1)
+    )
+    # Window rows: consecutive in a page or two (one page under 2 GiB and one
+    # past 4 GiB, two pages between 2 and 4 GiB); top-k rows anywhere.
+    low, mid, far = 3, (5 << 29) // stride, pages - 2
+    window = torch.cat(
+        (
+            low * 64 + torch.arange(40, 64),
+            far * 64 + torch.arange(0, 40),
+            mid * 64 + torch.arange(32, 64),
+            (mid + 1) * 64 + torch.arange(0, 32),
+        )
+    )
+    picked = torch.randint(0, pages * 64, (512,), generator=g)
+    # Fresh rows among scattered ones in a top-k tile.
+    picked[:5] = far * 64 + torch.arange(40, 45)
+    slots = window if fmt == "swa" else torch.cat((window, picked))
+    fresh = torch.isin(slots // 64, torch.tensor([low, mid, mid + 1, far]))
+    # Negative slots and slots past the cache read nothing.
+    slots[[5, 70]] = -1
+    slots[9] = pages * 64
+    slots = slots.int().cuda()
+    n = slots.numel()
+    values = torch.zeros(n, data, dtype=torch.uint8, device="cuda")
+    scales = torch.zeros(n, 32, dtype=torch.uint8, device="cuda")
+    _cv_rows_kernel[(n // 64,)](
+        cache,
+        slots,
+        n - 3,
+        values if fmt == "swa" else values.view(torch.int32),
+        scales,
+        stride,
+        pages * 64,
+        fresh.int().cuda(),
+        fmt == "swa",
+        fmt == "global-fresh",
+        num_warps=4,
+        **extern_compile_options(),
+    )
+    torch.cuda.synchronize()
+    live = (slots >= 0) & (slots < pages * 64)
+    live[n - 3 :] = False
+    at = slots.clamp(0, pages * 64 - 1).long()
+    base = (at // 64) * stride
+    row = at % 64
+    want = raw[(base + row * data)[:, None] + torch.arange(data, device="cuda")]
+    scale_at = base + 64 * data + row * scale_bytes
+    if fmt == "swa":
+        # A 16-byte chunk's scale: byte c // 2 of the row's 16.
+        want_scales = raw[scale_at[:, None] + torch.arange(32, device="cuda") // 2]
+    else:
+        want_scales = raw[scale_at[:, None] + torch.arange(32, device="cuda")]
+    want = torch.where(live[:, None], want, 0)
+    want_scales = torch.where(live[:, None], want_scales, 0)
+    assert torch.equal(values, want)
+    assert torch.equal(scales, want_scales)

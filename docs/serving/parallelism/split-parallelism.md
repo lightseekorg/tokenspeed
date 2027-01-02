@@ -257,14 +257,13 @@ follows the room residue (`room % dp_size`).
 Under `ts serve`, the bundled gateway registers each attention-DP rank as a
 worker of its own, and its routing policy (`--policy`) picks the rank of each
 request. With attention DP, `ts serve` defaults to `--policy round_robin`,
-which spreads requests evenly over the ranks. Each rank keeps its own prefix
-cache, so multi-turn sessions reuse their history only when every turn
-reaches the same rank: route them by a header that identifies the session,
-for example `--policy consistent_hashing --routing-key-headers
-x-correlation-id`. The gateway reads the key only from the headers that
-`--routing-key-headers` names. The gateway's `--dp-aware` option is
-deprecated and ignored, since every rank already registers as a worker, and
-`--grouped-dp-sticky` has no effect on such workers.
+which spreads requests evenly over the ranks. To keep every turn of a
+multi-turn session on the rank that holds its prefix cache, route by a header
+that identifies the session, for example `--policy consistent_hashing
+--routing-key-headers x-correlation-id`. The gateway reads the key only from
+the headers that `--routing-key-headers` names. The gateway's `--dp-aware`
+option is deprecated and ignored, since every rank already registers as a
+worker, and `--grouped-dp-sticky` has no effect on such workers.
 
 ## Identify scheduler ranks
 

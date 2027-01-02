@@ -26,7 +26,9 @@ The following table lists the backend selection parameters and their purposes:
 | `--sampling-backend` | `flashinfer` (default on NVIDIA), `deepinfer` (default on Ascend), `greedy` (default on AMD), `triton`, or `sonic`. See [Sampling backends](#sampling-backends) for capabilities and migration. |
 | `--disable-deepseek-v41-token-blacklist` | Allow DeepSeek V4.1 to generate BOS, PAD, and image control/placeholder token IDs `0, 2, 129262..129264`; these are masked by default. |
 
-**Upgrading with FP8 QSA.** If you omit the flag on an eligible unified worker,
+**Upgrading with FP8 QSA.** If you omit both
+`--enable-qsa-prefill-bf16-scratch` and `--disable-qsa-prefill-bf16-scratch`
+on an eligible unified worker,
 automatic direct reads reserve `chunked-prefill-size × local query heads × 512`
 bytes for BF16 output, reducing the KV pool. The new prefill policy changes the
 L3 and peer cache identity. Old prefixes cannot be reused, and workers with
@@ -34,9 +36,6 @@ different policies cannot share prefixes during a rolling upgrade. Use
 `--disable-qsa-prefill-bf16-scratch` to keep the previous path and cache identity.
 
 ## Sampling backends
-
-Platform defaults when `--sampling-backend` is omitted: `flashinfer` on NVIDIA,
-`deepinfer` on Ascend NPU, and `greedy` on AMD.
 
 - `flashinfer` (default on NVIDIA): temperature, top-k, and top-p on
   FlashInfer's batch stream (Philox keyed by batch row, per-slot CPU coin
@@ -115,7 +114,7 @@ interleaved scale plane with the same atom page IDs.
 
 Set `TOKENSPEED_QWEN_FLAT_KV=0` before startup to select the plane-based layout
 for Qwen3, Qwen3.5, Qwen3.8, and Qwen4-Exp decoders.
-Use the same setting on prefill and decode workers in a P/D deployment.
+Use the same setting on prefill and decode workers in a PD deployment.
 L3 identity follows the selected layout.
 
 ## LongCat-Flash MoE requirements

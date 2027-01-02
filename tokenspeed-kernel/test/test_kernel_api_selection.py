@@ -99,6 +99,7 @@ import tokenspeed_kernel.ops.quantization.triton as _quantization_triton
 import tokenspeed_kernel.ops.quantization.trtllm as _quantization_trtllm
 import tokenspeed_kernel.ops.residual as _residual_pkg
 import tokenspeed_kernel.ops.residual._cute_dsl.gated_prefill as _residual_gated_prefill
+import tokenspeed_kernel.ops.residual._triton.column_block_add as _residual_triton_column_block_add
 import tokenspeed_kernel.ops.residual._triton.wide_residual as _residual_triton_wide_residual
 import tokenspeed_kernel.ops.residual.cuda as _residual_cuda
 import tokenspeed_kernel.ops.residual.cute_fused as _residual_cute_fused
@@ -212,6 +213,7 @@ _RELOAD_MODULES = [
     # Residual registration modules.
     _residual_gated_blend,
     _residual_gated_prefill,
+    _residual_triton_column_block_add,
     _residual_triton_wide_residual,
     _residual_cuda,
     _residual_cute_fused,
@@ -322,6 +324,7 @@ def test_residual_family_exports_and_modes():
         "attn_res_fwd",
         "attn_res_fwd_available",
         "boundary_gathers_mailbox",
+        "column_block_add_",
         "gated_blend_rmsnorm",
         "gated_residual_combine",
         "gated_residual_finalize_combine_norm",
@@ -335,6 +338,7 @@ def test_residual_family_exports_and_modes():
         "mhc_post",
         "mhc_post_normalized_dot_gate",
         "mhc_pre",
+        "mhc_shifted_supports_elided_y_bf16",
         "mhc_stream_mean",
         "pad_gated_residual_projection_weight",
         "post_norm_residual_pre_norm",
@@ -364,6 +368,7 @@ def test_residual_family_exports_and_modes():
     }
     assert residual_modes == {
         "attn_res_fwd",
+        "column_block_add",
         "gated_blend_rmsnorm",
         "gated_residual_prefill",
         "hyperconnection_combine",
@@ -3285,6 +3290,21 @@ def _attention_merge_state() -> object:
     lse_a = torch.empty((4, 16), dtype=torch.float32)
     lse_b = torch.empty((4, 16), dtype=torch.float32)
     return _attention_pkg.attn_merge_state(out_a, lse_a, out_b, lse_b)
+
+
+def _residual_column_block_add() -> object:
+    # CPU tensors take ``+=`` without selection, so the case selects directly.
+    target = torch.zeros((4, 896), dtype=torch.bfloat16)
+    kernel = select_kernel(
+        "residual",
+        "column_block_add",
+        format_signature(
+            target=dense_tensor_format(torch.bfloat16),
+            source=dense_tensor_format(torch.bfloat16),
+        ),
+        traits={"num_tokens": 4, "hidden_size": 896},
+    )
+    return kernel(target, target.clone())
 
 
 def _mhc_pre() -> object:
@@ -7963,6 +7983,14 @@ _CASES = [
         "apply",
         "flashinfer_trtllm_mxint4_moe_apply",
         _moe_apply_mxint4_trtllm,
+    ),
+    _case(
+        _is_supported_gpu,
+        "supported-gpu",
+        "residual",
+        "column_block_add",
+        "triton_column_block_add",
+        _residual_column_block_add,
     ),
     _case(
         _is_cdna4,

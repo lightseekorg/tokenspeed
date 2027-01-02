@@ -927,7 +927,7 @@ in-forward checkpoint each finish published and where its request resumed
 (`CheckpointLineage`, bounded). A shared `C(n-2)` stays: one another first
 admission also resumed at, or one an acquisition or publication touched after
 `C(n-1)`'s request resumed there
-(`BoundaryTree::Node::latest_state_access_epoch`) -- a fork, or a system prompt
+(`BoundaryTree::Node::LatestStateAccessEpoch`) -- a fork, or a system prompt
 every new conversation resumes at. The scheduler sees no conversations, so a
 boundary only this conversation has resumed from so far is demoted even when
 another request published it before, until the next hit there. A boundary no
@@ -1065,8 +1065,8 @@ final window whole, and keeps at least a prefix page of new tokens when the
 window is smaller than a page (a junction cut may shorten a chunk to any
 positive count, so it imposes no minimum of its own) — the first chunk spends
 the hit window before sizing its new tokens (and waits for a fresher budget
-when none is left), and in fused mixed mode the decode batch leaves that same
-amount for a pending local prefill (`MinPrefillChunkTokens`). Replay is derived at admission only: a retracted
+when none is left). This bound contributes to the mixed-mode prefill reserve
+(`MinPrefillChunkTokens`, §3.3). Replay is derived at admission only: a retracted
 request's replayable pages are imaged with every other group's, and the chunk
 it resumes has `replay = 0` by construction, so nothing is re-derived at
 restore (§4). Replayable groups combine freely with State groups: a junction
@@ -2104,9 +2104,9 @@ restore resumes a streaming client and takes no budget — then decodes: a
 client is streaming them, and a long prefill chunk must not starve them of
 token budget; then the shared local-prefill phases (resident chunks, then new
 prompts) spend what remains, then `maybeRetractForCapacity`. The decode batch
-leaves `pending_prefill_reserve` untouched when a local prefill is pending:
-the budget a hit chunk needs to re-feed its replay window and still advance
-(`MinPrefillChunkTokens`, §1.3; zero without replayable groups). A restore
+reserves `MinPrefillChunkTokens` for eligible local prefill (§1.3).
+If no decode fits alongside the reserve, the scheduler tries prefill first.
+If that attempt schedules no prefill, decodes may use the full budget. A restore
 that failed for capacity seals new-prompt admission for the round
 (`new_prompts_sealed`), as on the D role, and a lone-request compaction ends
 the round's prefill work, resident chunks included (`scheduleLocalPrefillWork`,
@@ -2124,8 +2124,8 @@ round that scheduled any skips the prefill phases. Every chunk starts a new
 interval, but no prompt is held back more than `N` rounds in total. Each
 `Submitted` or `Prefilling` request that a round does not schedule counts the
 rounds in which the interval skipped the prefill phases while it waited
-(`Request::PrefillDeferredRounds`). The count is never reset: a victim
-retracted in such a round counts the round, and the count survives the
+(`PrefillPacing::deferred_rounds`). Without bounded suspension, the count is
+never reset: a victim retracted in such a round counts the round, and it survives the
 restore. While any request has counted `N`, the scheduler suspends the
 interval and plans the round as if no decode rounds were owed. So the interval
 adds at most `N` decode steps to a prompt's time to first token, whatever its
@@ -2708,8 +2708,9 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   accepted tokens, not a fixed number, so any margin is an estimate that lags
   the real endpoint and delays publication and reclaim behind it. A finish
   that overtakes a forward still in flight (an overlapped decode) publishes
-  the KV rows below the frontier, which are final, but not the State
-  groups' live slot that forward is writing (`PublicationPoint::kFinalKvOnly`).
+  nothing until that forward lands: the request waits in `Finishing`, so the
+  State groups' live slot is never published while a forward writes it
+  (`settleFinishedRequests`, §1.2).
 - A `Retracted` request holds no Device pages; its image is held by that state
   alone (Host pins and pool refs) and dropped with it. It becomes a
   readmission candidate only once every store it waits for has landed, at

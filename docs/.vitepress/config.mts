@@ -275,7 +275,7 @@ export default defineConfig({
       {
         text: "Operations",
         items: [
-          { text: "Publish and recover releases", link: "/operations/weekly-release" },
+          { text: "Publish and recover releases", link: "/operations/component-release" },
           {
             text: "Troubleshoot Host memory",
             link: "/operations/host-memory-troubleshooting"
@@ -309,6 +309,11 @@ export default defineConfig({
               { text: "Prefill row junctions", link: "/design/row-junction" },
               { text: "KDA prefill CUDA graphs", link: "/design/kda-prefill-subgraphs" },
               { text: "Draft-tree speculation", link: "/design/tree-speculation" },
+              { text: "Adaptive verification", link: "/design/adaptive-verify" },
+              {
+                text: "Adaptive DFlash framework on Ascend",
+                link: "/design/npu-adaptive-verify"
+              },
               { text: "Full-vocabulary binary output", link: "/design/full-vocabulary-output" }
             ]
           },

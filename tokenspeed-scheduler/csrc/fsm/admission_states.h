@@ -262,8 +262,8 @@ struct AdmissionResources {
     PrefillProgress prefill;
     // Reported only if the prompt takes local admission.
     const char* peer_local_reason{nullptr};
-    // Last usable hit observed by a lookup or probe, for load reporting only;
-    // admission always probes again.
+    // Last observed hit for load reporting and early-window votes. The
+    // first-chunk plan rechecks actual coverage before spending a vote.
     std::int32_t cached_prefix_tokens{0};
     StoragePreparation storage;
     PeerPreparation peer;

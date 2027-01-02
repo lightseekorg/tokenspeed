@@ -346,7 +346,9 @@ class EncodeDataPlane:
         # thread.
         self._copies: list[tuple[Any | None, list[tuple]]] = []
         self._lock = threading.Lock()
-        self._gc_hooks = GcHooks(full_collection_interval=FULL_COLLECTION_INTERVAL)
+        self._gc_hooks = GcHooks(
+            full_collection_interval=FULL_COLLECTION_INTERVAL, wait_for_prefill=True
+        )
 
     def _observe(self, phase: str, items: list) -> None:
         active = []
@@ -527,7 +529,8 @@ class EncodeDataPlane:
                 failure = self._run_tower(misses)
             self._publish(misses, from_cache=False, failure=failure)
         self._observe("encoded", [])
-        self._gc_hooks.note_round(forwarded=True)
+        # Every batch is part of a prompt's prefill; no decode runs here.
+        self._gc_hooks.note_round(forwarded=True, prefilled=True)
 
     def _run_tower(
         self, misses: list[tuple[int, int, MultimodalDataItem]]

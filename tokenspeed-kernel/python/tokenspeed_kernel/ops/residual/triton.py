@@ -35,6 +35,7 @@ from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_num_warps,
 )
 from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -47,7 +48,11 @@ from tokenspeed_kernel.signature import (
     format_signature,
     format_signatures,
 )
-from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
+from tokenspeed_kernel.warmup import (
+    compile_registered_variants,
+    kernel_launcher,
+    register_triton_warmup,
+)
 
 _DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 _MIX_SIGNATURES = format_signatures(
@@ -1803,9 +1808,12 @@ def _mhc_pre_weighted_tile_hc4(
         other=0.0,
         eviction_policy=evict,
     ).to(tl.float32)
-    # Preserve the rounding point of the unfused path, which materializes
-    # the weighted residual sum as BF16 before RMSNorm reads it back.
-    return (p0 * r0 + p1 * r1 + p2 * r2 + p3 * r3).to(tl.bfloat16).to(tl.float32)
+    # Match the CUDA mHC epilogue's FMA order even with FP fusion disabled.
+    # Round the weighted sum to BF16 before RMSNorm.
+    acc = tl.fma(p1, r1, p0 * r0)
+    acc = tl.fma(p2, r2, acc)
+    acc = tl.fma(p3, r3, acc)
+    return acc.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit
@@ -2546,125 +2554,59 @@ def _normalized_dot_gate_kernel(
 ):
     if enable_pdl:
         tl.extra.cuda.gdc_wait()
-    row = tl.program_id(0).to(tl.int64)
-    h_base = h_ptr + (row * hc) * dim
-    o_base = o_ptr + (row * hc) * dim
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // hc
+    stream = pid % hc
+    h_row = h_ptr + pid * dim
+    o_row = o_ptr + pid * dim
     d = tl.arange(0, block_d)
     if tl.load(mask_ptr + row) == 0:
         if not in_place:
             for tile_start in range(0, dim, block_d):
                 offs = tile_start + d
                 in_bounds = offs < dim
-                for c in tl.static_range(hc):
-                    h_bf16 = tl.load(h_base + c * dim + offs, mask=in_bounds)
-                    tl.store(
-                        o_base + c * dim + offs,
-                        h_bf16,
-                        mask=in_bounds,
-                        eviction_policy="evict_first",
-                    )
+                h_bf16 = tl.load(h_row + offs, mask=in_bounds)
+                tl.store(
+                    o_row + offs,
+                    h_bf16,
+                    mask=in_bounds,
+                    eviction_policy="evict_first",
+                )
         if enable_pdl:
             tl.extra.cuda.gdc_launch_dependents()
         return
 
     kv_base = kv_ptr + (row * (hc + 1)) * dim
-    if hc == 4:
-        g0 = _engram_stream_gate(h_base, kv_base, qw_ptr, kw_ptr, eps, dim, block_d)
-        g1 = _engram_stream_gate(
-            h_base + dim,
-            kv_base + dim,
-            qw_ptr + dim,
-            kw_ptr + dim,
-            eps,
-            dim,
-            block_d,
-        )
-        g2 = _engram_stream_gate(
-            h_base + 2 * dim,
-            kv_base + 2 * dim,
-            qw_ptr + 2 * dim,
-            kw_ptr + 2 * dim,
-            eps,
-            dim,
-            block_d,
-        )
-        g3 = _engram_stream_gate(
-            h_base + 3 * dim,
-            kv_base + 3 * dim,
-            qw_ptr + 3 * dim,
-            kw_ptr + 3 * dim,
-            eps,
-            dim,
-            block_d,
-        )
-        v_base = kv_base + 4 * dim
-        # Load the shared value vector once per token across all four streams.
-        for tile_start in range(0, dim, block_d):
-            offs = tile_start + d
-            in_bounds = offs < dim
+    gate = _engram_stream_gate(
+        h_row,
+        kv_base + stream * dim,
+        qw_ptr + stream * dim,
+        kw_ptr + stream * dim,
+        eps,
+        dim,
+        block_d,
+    )
+    v_base = kv_base + hc * dim
+    for tile_start in range(0, dim, block_d):
+        offs = tile_start + d
+        in_bounds = offs < dim
+        h_val = tl.load(h_row + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        if hc == 1:
             val = tl.load(
                 v_base + offs,
                 mask=in_bounds,
                 other=0.0,
                 eviction_policy="evict_first",
             ).to(tl.float32)
-            h0 = tl.load(h_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
-            tl.store(
-                o_base + offs,
-                (h0 + g0 * val).to(o_ptr.dtype.element_ty),
-                mask=in_bounds,
-                eviction_policy="evict_first",
-            )
-            h1 = tl.load(h_base + dim + offs, mask=in_bounds, other=0.0).to(tl.float32)
-            tl.store(
-                o_base + dim + offs,
-                (h1 + g1 * val).to(o_ptr.dtype.element_ty),
-                mask=in_bounds,
-                eviction_policy="evict_first",
-            )
-            h2 = tl.load(h_base + 2 * dim + offs, mask=in_bounds, other=0.0).to(
-                tl.float32
-            )
-            tl.store(
-                o_base + 2 * dim + offs,
-                (h2 + g2 * val).to(o_ptr.dtype.element_ty),
-                mask=in_bounds,
-                eviction_policy="evict_first",
-            )
-            h3 = tl.load(h_base + 3 * dim + offs, mask=in_bounds, other=0.0).to(
-                tl.float32
-            )
-            tl.store(
-                o_base + 3 * dim + offs,
-                (h3 + g3 * val).to(o_ptr.dtype.element_ty),
-                mask=in_bounds,
-                eviction_policy="evict_first",
-            )
-    else:
-        v_base = kv_base + hc * dim
-        for c in tl.static_range(hc):
-            gate = _engram_stream_gate(
-                h_base + c * dim,
-                kv_base + c * dim,
-                qw_ptr + c * dim,
-                kw_ptr + c * dim,
-                eps,
-                dim,
-                block_d,
-            )
-            for tile_start in range(0, dim, block_d):
-                offs = tile_start + d
-                in_bounds = offs < dim
-                h_val = tl.load(h_base + c * dim + offs, mask=in_bounds, other=0.0).to(
-                    tl.float32
-                )
-                val = tl.load(v_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
-                tl.store(
-                    o_base + c * dim + offs,
-                    (h_val + gate * val).to(o_ptr.dtype.element_ty),
-                    mask=in_bounds,
-                    eviction_policy="evict_first",
-                )
+        else:
+            # Consecutive programs share one token's value vector in L2.
+            val = tl.load(v_base + offs, mask=in_bounds, other=0.0).to(tl.float32)
+        tl.store(
+            o_row + offs,
+            (h_val + gate * val).to(o_ptr.dtype.element_ty),
+            mask=in_bounds,
+            eviction_policy="evict_first",
+        )
     if enable_pdl:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -2705,23 +2647,49 @@ def normalized_dot_gate(
         num_warps = 8 if block_d >= 512 else 4
         in_place = out.data_ptr() == residual.data_ptr()
         enable_pdl = pdl_enabled()
-        kernel_launcher(_normalized_dot_gate_kernel, (tokens,))(
-            residual,
-            key_value,
-            query_weight,
-            key_weight,
-            mask,
-            out,
-            float(eps),
-            dim=dim,
-            hc=hc,
-            block_d=block_d,
-            in_place=in_place,
-            enable_pdl=enable_pdl,
-            num_warps=num_warps,
-            enable_fp_fusion=False,
+        launch_kw = {
+            "dim": dim,
+            "hc": hc,
+            "block_d": block_d,
+            "in_place": in_place,
+            "enable_pdl": enable_pdl,
+            "num_warps": num_warps,
+            "enable_fp_fusion": False,
             **({"launch_pdl": True} if enable_pdl else {}),
-        )
+        }
+        max_npu_grid = 65535
+        if residual.device.type == "npu" and tokens * hc > max_npu_grid:
+            raw_chunk = max(1, max_npu_grid // hc)
+            # Round down to a multiple of 8 tokens so every BF16 chunk slice
+            # keeps 16-byte base alignment for h_ptr, kv_ptr, and o_ptr.
+            chunk_tokens = (raw_chunk // 8) * 8 if raw_chunk >= 8 else raw_chunk
+            h_flat = residual.view(tokens, hc, dim)
+            kv_flat = key_value.view(tokens, (hc + 1) * dim)
+            m_flat = mask.view(tokens)
+            o_flat = out.view(tokens, hc, dim)
+            for start in range(0, tokens, chunk_tokens):
+                end = min(start + chunk_tokens, tokens)
+                kernel_launcher(_normalized_dot_gate_kernel, ((end - start) * hc,))(
+                    h_flat[start:end],
+                    kv_flat[start:end],
+                    query_weight,
+                    key_weight,
+                    m_flat[start:end],
+                    o_flat[start:end],
+                    float(eps),
+                    **launch_kw,
+                )
+        else:
+            kernel_launcher(_normalized_dot_gate_kernel, (tokens * hc,))(
+                residual,
+                key_value,
+                query_weight,
+                key_weight,
+                mask,
+                out,
+                float(eps),
+                **launch_kw,
+            )
     return out
 
 
@@ -3212,6 +3180,271 @@ def _mhc_post_normalized_dot_gate_hc4_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@cache
+def _mhc_post_engram_split_max_tokens(device: torch.device) -> int:
+    """Return the token-count ceiling for 2-stage Engram mHC-post dispatch.
+
+    Scales with the device's SM count (3x SMs, e.g. 456 on 152-SM GPUs) so
+    low-M decode raises occupancy across chunks while larger batches stay on
+    the single-CTA kernel once token parallelism saturates the SMs.
+
+    Args:
+        device: Target CUDA or ROCm device.
+
+    Returns:
+        Exclusive upper bound on token count for 2-stage dispatch.
+    """
+    return 3 * torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@triton.jit(
+    do_not_specialize_on_alignment=["mask_ptr"],
+)
+def _mhc_post_engram_stage1_hc4_kernel(
+    x_ptr,
+    r_ptr,
+    post_ptr,
+    comb_ptr,
+    kv_ptr,
+    qw_ptr,
+    kw_ptr,
+    mask_ptr,
+    partials_ptr,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
+    chunks: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // chunks
+    chunk = (pid % chunks).to(tl.int32)
+    if tl.load(mask_ptr + row) == 0:
+        if enable_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
+
+    offs = chunk * block_d + tl.arange(0, block_d)
+    in_bounds = offs < dim
+    x_row = x_ptr + row * dim
+    r_row = r_ptr + (row * 4) * dim
+    kv_row = kv_ptr + (row * 5) * dim
+    (
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    ) = _load_mhc_post_coeffs_hc4(post_ptr, comb_ptr, row)
+
+    h0, h1, h2, h3 = _mhc_post_tile_hc4(
+        x_row,
+        r_row,
+        offs,
+        in_bounds,
+        dim,
+        "evict_last",
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    )
+    hh0, kk0, hwk0 = _engram_stream_tile_sums(
+        h0, kv_row, qw_ptr, kw_ptr, offs, in_bounds
+    )
+    hh1, kk1, hwk1 = _engram_stream_tile_sums(
+        h1, kv_row + dim, qw_ptr + dim, kw_ptr + dim, offs, in_bounds
+    )
+    hh2, kk2, hwk2 = _engram_stream_tile_sums(
+        h2, kv_row + 2 * dim, qw_ptr + 2 * dim, kw_ptr + 2 * dim, offs, in_bounds
+    )
+    hh3, kk3, hwk3 = _engram_stream_tile_sums(
+        h3, kv_row + 3 * dim, qw_ptr + 3 * dim, kw_ptr + 3 * dim, offs, in_bounds
+    )
+    p_base = partials_ptr + (row * chunks + chunk.to(tl.int64)) * 12
+    tl.store(p_base, hh0)
+    tl.store(p_base + 1, kk0)
+    tl.store(p_base + 2, hwk0)
+    tl.store(p_base + 3, hh1)
+    tl.store(p_base + 4, kk1)
+    tl.store(p_base + 5, hwk1)
+    tl.store(p_base + 6, hh2)
+    tl.store(p_base + 7, kk2)
+    tl.store(p_base + 8, hwk2)
+    tl.store(p_base + 9, hh3)
+    tl.store(p_base + 10, kk3)
+    tl.store(p_base + 11, hwk3)
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit(
+    do_not_specialize=["eps"],
+    do_not_specialize_on_alignment=["mask_ptr"],
+)
+def _mhc_post_engram_stage2_hc4_kernel(
+    x_ptr,
+    r_ptr,
+    post_ptr,
+    comb_ptr,
+    kv_ptr,
+    mask_ptr,
+    partials_ptr,
+    o_ptr,
+    eps,
+    dim: tl.constexpr,
+    block_d: tl.constexpr,
+    chunks: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // chunks
+    chunk = (pid % chunks).to(tl.int32)
+    offs = chunk * block_d + tl.arange(0, block_d)
+    in_bounds = offs < dim
+    x_row = x_ptr + row * dim
+    r_row = r_ptr + (row * 4) * dim
+    o_row = o_ptr + (row * 4) * dim
+    (
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    ) = _load_mhc_post_coeffs_hc4(post_ptr, comb_ptr, row)
+
+    h0, h1, h2, h3 = _mhc_post_tile_hc4(
+        x_row,
+        r_row,
+        offs,
+        in_bounds,
+        dim,
+        "evict_first",
+        p0,
+        p1,
+        p2,
+        p3,
+        c00,
+        c01,
+        c02,
+        c03,
+        c10,
+        c11,
+        c12,
+        c13,
+        c20,
+        c21,
+        c22,
+        c23,
+        c30,
+        c31,
+        c32,
+        c33,
+    )
+    if tl.load(mask_ptr + row) == 0:
+        _store_hc4_tile(o_row, offs, in_bounds, dim, h0, h1, h2, h3)
+    else:
+        # Accumulate chunk partials in exact 0..chunks-1 order to match the
+        # single-CTA kernel's FP32 reduction bit-for-bit.
+        p_row = partials_ptr + (row * chunks) * 12
+        acc_hh0 = 0.0
+        acc_kk0 = 0.0
+        acc_hwk0 = 0.0
+        acc_hh1 = 0.0
+        acc_kk1 = 0.0
+        acc_hwk1 = 0.0
+        acc_hh2 = 0.0
+        acc_kk2 = 0.0
+        acc_hwk2 = 0.0
+        acc_hh3 = 0.0
+        acc_kk3 = 0.0
+        acc_hwk3 = 0.0
+        for c in tl.static_range(0, chunks):
+            base = p_row + c * 12
+            acc_hh0 += tl.load(base)
+            acc_kk0 += tl.load(base + 1)
+            acc_hwk0 += tl.load(base + 2)
+            acc_hh1 += tl.load(base + 3)
+            acc_kk1 += tl.load(base + 4)
+            acc_hwk1 += tl.load(base + 5)
+            acc_hh2 += tl.load(base + 6)
+            acc_kk2 += tl.load(base + 7)
+            acc_hwk2 += tl.load(base + 8)
+            acc_hh3 += tl.load(base + 9)
+            acc_kk3 += tl.load(base + 10)
+            acc_hwk3 += tl.load(base + 11)
+        g0 = _engram_gate_from_sums(acc_hh0, acc_kk0, acc_hwk0, eps, dim)
+        g1 = _engram_gate_from_sums(acc_hh1, acc_kk1, acc_hwk1, eps, dim)
+        g2 = _engram_gate_from_sums(acc_hh2, acc_kk2, acc_hwk2, eps, dim)
+        g3 = _engram_gate_from_sums(acc_hh3, acc_kk3, acc_hwk3, eps, dim)
+        v_row = kv_ptr + (row * 5 + 4) * dim
+        val = tl.load(
+            v_row + offs, mask=in_bounds, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        out_ty = o_row.dtype.element_ty
+        _store_hc4_tile(
+            o_row,
+            offs,
+            in_bounds,
+            dim,
+            (h0.to(tl.float32) + g0 * val).to(out_ty),
+            (h1.to(tl.float32) + g1 * val).to(out_ty),
+            (h2.to(tl.float32) + g2 * val).to(out_ty),
+            (h3.to(tl.float32) + g3 * val).to(out_ty),
+        )
+    if enable_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
 @register_kernel(
     "residual",
     "mhc_post_normalized_dot_gate",
@@ -3236,7 +3469,11 @@ def triton_mhc_post_normalized_dot_gate(
     """Fuse hc=4 mHC post-mapping with Engram normalized dot-product gating.
 
     Avoids materializing the intermediate post-mapped residual streams in HBM
-    by computing them in registers across two tiled passes.
+    by computing them in registers across two tiled passes. Below ``3 * SMs``
+    tokens on multi-chunk hidden widths, dispatches a PDL-chained 2-stage pair
+    across ``(tokens * chunks,)`` to raise SM occupancy while summing chunk
+    partials in exact ``0..chunks-1`` order for bit-exact parity with the
+    single-CTA kernel.
 
     Args:
         hidden_states: Contiguous BF16 previous sublayer output ``[..., H]``.
@@ -3257,27 +3494,109 @@ def triton_mhc_post_normalized_dot_gate(
     out = torch.empty_like(residual)
     if tokens:
         block_d = min(1024, max(32, triton.next_power_of_2(dim)))
+        chunks = triton.cdiv(dim, block_d)
         num_warps = 2 if block_d >= 256 else 4
         enable_pdl = pdl_enabled()
-        kernel_launcher(_mhc_post_normalized_dot_gate_hc4_kernel, (tokens,))(
-            hidden_states.view(tokens, dim),
-            residual.view(tokens, 4, dim),
-            post.view(tokens, 4),
-            comb.view(tokens, 4, 4),
-            key_value.view(tokens, 5 * dim),
+        common_kw = {
+            "dim": dim,
+            "block_d": block_d,
+            "enable_pdl": enable_pdl,
+            "num_warps": num_warps,
+            "num_stages": 2,
+            "enable_fp_fusion": False,
+            **({"launch_pdl": True} if enable_pdl else {}),
+        }
+        x_view = hidden_states.view(tokens, dim)
+        r_view = residual.view(tokens, 4, dim)
+        post_view = post.view(tokens, 4)
+        comb_view = comb.view(tokens, 4, 4)
+        kv_view = key_value.view(tokens, 5 * dim)
+        mask_view = mask.view(tokens)
+        out_view = out.view(tokens, 4, dim)
+        eps_f = float(eps)
+        single_args = (
+            x_view,
+            r_view,
+            post_view,
+            comb_view,
+            kv_view,
             query_weight,
             key_weight,
-            mask.view(tokens),
-            out.view(tokens, 4, dim),
-            float(eps),
-            dim=dim,
-            block_d=block_d,
-            enable_pdl=enable_pdl,
-            num_warps=num_warps,
-            num_stages=2,
-            enable_fp_fusion=False,
-            **({"launch_pdl": True} if enable_pdl else {}),
+            mask_view,
+            out_view,
+            eps_f,
         )
+
+        def stage1_args(partials_buf: torch.Tensor):
+            return (
+                x_view,
+                r_view,
+                post_view,
+                comb_view,
+                kv_view,
+                query_weight,
+                key_weight,
+                mask_view,
+                partials_buf,
+            )
+
+        def stage2_args(partials_buf: torch.Tensor):
+            return (
+                x_view,
+                r_view,
+                post_view,
+                comb_view,
+                kv_view,
+                mask_view,
+                partials_buf,
+                out_view,
+                eps_f,
+            )
+
+        split_max = _mhc_post_engram_split_max_tokens(residual.device)
+        use_split = tokens < split_max and chunks > 1
+        if use_split:
+            if is_warming_up():
+                compile_registered_variants(
+                    _mhc_post_normalized_dot_gate_hc4_kernel,
+                    *single_args,
+                    **common_kw,
+                )
+            partials = torch.empty(
+                (tokens, chunks, 12), dtype=torch.float32, device=residual.device
+            )
+            grid = (tokens * chunks,)
+            kernel_launcher(_mhc_post_engram_stage1_hc4_kernel, grid)(
+                *stage1_args(partials),
+                chunks=chunks,
+                **common_kw,
+            )
+            kernel_launcher(_mhc_post_engram_stage2_hc4_kernel, grid)(
+                *stage2_args(partials),
+                chunks=chunks,
+                **common_kw,
+            )
+        else:
+            if chunks > 1 and is_warming_up():
+                warm_partials = torch.empty(
+                    (1, chunks, 12), dtype=torch.float32, device=residual.device
+                )
+                compile_registered_variants(
+                    _mhc_post_engram_stage1_hc4_kernel,
+                    *stage1_args(warm_partials),
+                    chunks=chunks,
+                    **common_kw,
+                )
+                compile_registered_variants(
+                    _mhc_post_engram_stage2_hc4_kernel,
+                    *stage2_args(warm_partials),
+                    chunks=chunks,
+                    **common_kw,
+                )
+            kernel_launcher(_mhc_post_normalized_dot_gate_hc4_kernel, (tokens,))(
+                *single_args,
+                **common_kw,
+            )
     return out
 
 
@@ -3286,6 +3605,12 @@ register_triton_warmup(_mhc_pre_mix_hc4_kernel, variants=({"n_splits": (1, 2)},)
 register_triton_warmup(
     _normalized_dot_gate_kernel, variants=({"in_place": (False, True)},)
 )
+for _mhc_engram_kernel in (
+    _mhc_post_normalized_dot_gate_hc4_kernel,
+    _mhc_post_engram_stage1_hc4_kernel,
+    _mhc_post_engram_stage2_hc4_kernel,
+):
+    register_triton_warmup(_mhc_engram_kernel, variants=({},))
 
 
 # ===-----------------------------------------------------------------------===#

@@ -120,7 +120,7 @@ the decode node's output. For the response fields and limitations, see
 ### Gateway settings for long prompts and busy engines
 
 A TokenSpeed prefill engine answers a request's prefill side once the
-request's KV reached its decode engine: after the prompt's queue and
+request's KV has reached its decode engine: after the prompt's queue and
 computation, the decode allocation, and the transfer. The engines bound these
 waits themselves with `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT` and
 `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` (see

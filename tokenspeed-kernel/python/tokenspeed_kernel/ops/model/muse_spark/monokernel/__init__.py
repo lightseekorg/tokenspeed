@@ -112,6 +112,81 @@ def _prepare(
     )
 
 
+def prepare_muse_spark_front(
+    *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
+) -> FusedDecodeLayer | None:
+    """Pack one TP8 rank's Muse Spark boundary layer (L0 / L61) for its fused
+    front launch, which serves one request of up to ``max_rows`` (at most 8)
+    rows."""
+    return _prepare("muse_spark_front", max_rows, solution, tensors=tensors)
+
+
+def muse_spark_front_decode(
+    layer: FusedDecodeLayer,
+    *,
+    h: torch.Tensor,
+    a: torch.Tensor,
+    pooled_out: torch.Tensor,
+    topk_ids_out: torch.Tensor,
+    topk_weights_out: torch.Tensor,
+    h_mid_out: torch.Tensor,
+    seq_len: torch.Tensor,
+    slot: torch.Tensor,
+    page_table: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cos_sin: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer_index: int,
+    proj_in: torch.Tensor | None,
+    stuck_rec: torch.Tensor | None,
+    compile_only: bool,
+) -> None:
+    """Run one TP8 rank's front launch of a Muse Spark boundary layer: all of
+    the layer before its experts, for the ``rows`` rows of one request.
+
+    Args:
+        layer: The packed layer (:func:`prepare_muse_spark_front`).
+        h: This rank's FP32 columns ``[rows, 1024]`` of the residual that
+            enters the layer.
+        a: BF16 attention input ``[rows, 8192]``. The output gate reads it with
+            ``proj_in`` too.
+        pooled_out: BF16 ``[rows, 4096]``, the normalized expert input.
+        topk_ids_out: int32 ``[rows, 8]``, the routes' expert ids.
+        topk_weights_out: FP32 ``[rows, 8]``, the routes' weights.
+        h_mid_out: FP32 ``[rows, 8192]``, the residual after attention.
+        proj_in: None, or the q | k | v that the launch before projected.
+        stuck_rec: None, or the record of :func:`muse_spark_stuck_record`.
+        compile_only: Compile the launch without running it.
+
+    The other operands are :func:`muse_spark_layer_decode`'s.
+    """
+    layer.decode(
+        weights=layer.weights,
+        h=h,
+        a=a,
+        pooled_out=pooled_out,
+        topk_ids_out=topk_ids_out,
+        topk_weights_out=topk_weights_out,
+        h_mid_out=h_mid_out,
+        seq_len=seq_len,
+        slot=slot,
+        page_table=page_table,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cos_sin=cos_sin,
+        scratch=scratch,
+        step=step,
+        peer_bases=peer_bases,
+        layer_index=layer_index,
+        proj_in=proj_in,
+        stuck_rec=stuck_rec,
+        compile_only=compile_only,
+    )
+
+
 def prepare_muse_spark_layer(
     *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
 ) -> FusedDecodeLayer | None:
@@ -652,7 +727,8 @@ def muse_spark_target_head_decode(
             (``rows`` in ``{8, 16}``).
         out_ids: Contiguous int64 ``[rows]`` output tensor of global greedy
             token ids in ``0 .. 202047`` (ties broken toward lower id; ``0``
-            when all tokens are masked; ``-1`` when all unmasked tokens are
+            when all tokens are masked; ``-1`` when no token is masked and
+            all are NaN; the lowest masked id when every unmasked token is
             NaN).
         scratch: int64 mailbox scratch of at least ``head.scratch_pairs`` on
             the Iris symmetric heap.

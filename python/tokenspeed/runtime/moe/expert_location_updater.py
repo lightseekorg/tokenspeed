@@ -21,30 +21,16 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Executes a committed expert placement: move slot weights, switch the tables.
+"""Apply a committed placement on the execution stream, one chunk at a time.
 
-Runs on the forward thread (``DeviceHandle.apply_expert_placement``), inside
-the execution stream, one chunk of layers per call. Per layer:
+Each layer stages all incoming and same-card copies before overwriting live
+weights, so local cycles are safe. Fabric peers push directly into staging.
+Batched P2P pairs sends and receives in logical expert order. Both read
+duplicate copies from the first receive's staging slot and switch the layer's
+tables in place after its processed weights and scales have landed.
 
-1. P2P: receive every incoming slot into the **staging buffer** and send
-   every outgoing slot from its live tensor, in one ``batch_isend_irecv``
-   over the EP device group, then wait. The plan orders both ends by logical
-   expert id, so the pairs match without any further agreement. Live slots
-   are not written until every P2P completed, so the sends need no clone.
-2. Same-GPU copies live -> staging (an expert moving between two local slots
-   may be part of a cycle).
-3. Live writes: staging -> live for the received and same-GPU slots, then
-   free-riders live -> live in slot order (the source landed first).
-4. The layer's routing tables switch in place
-   (``ExpertLocationMetadata.switch_layer``; the host rows of the whole chunk
-   were prepared once up front), so a forward never sees a layer whose
-   tables and slots disagree.
-
-The staging buffer is one layer's worth of slot tensors, reserved at startup
-before the KV arena is sized (a transient allocation inside the op could not
-be guaranteed under a cache-first memory budget). Slot tensors are the
-*processed* parameters (quantized weights and scales included): the rebalance
-moves bytes between identical slots and never re-runs weight processing.
+Startup reserves one layer of scratch before sizing the KV arena. Serial
+target and draft updates can share the same fabric mapping.
 """
 
 from __future__ import annotations
@@ -52,6 +38,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -66,9 +53,35 @@ from tokenspeed.runtime.moe.expert_location import (
 )
 from tokenspeed.runtime.moe.expert_rebalance import ExpertRebalanceSpecs, SlotMoves
 
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.communication.expert_exchange import (
+        ExpertExchange,
+        ExpertExchangeWorkspace,
+    )
+
 __all__ = ["ExpertLocationUpdater", "build_expert_location_updater"]
 
 logger = logging.getLogger(__name__)
+
+
+def _fabric_sends(
+    placement: ExpertLocationMetadata,
+    layer_id: int,
+    new_row: torch.Tensor,
+    moves: SlotMoves,
+) -> list[tuple[int, int, int]]:
+    """Resolve the staging destination of each remote and same-card copy."""
+    rank = placement.ep_rank
+    sends = []
+    if moves.send:
+        held = placement.local_slot_logical_experts(layer_id, rank)
+        by_rank = new_row.view(placement.ep_size, -1).tolist()
+        # Only the first occurrence on a peer receives the expert.
+        sends = [
+            (src, peer, by_rank[peer].index(held[src])) for src, peer in moves.send
+        ]
+    sends.extend((src, rank, dst) for dst, src in moves.local_copy)
+    return sends
 
 
 class ExpertLocationUpdater:
@@ -88,6 +101,8 @@ class ExpertLocationUpdater:
             must then be summed over the EP group).
         num_groups: The model's expert groups, or None.
         num_nodes: Nodes the job spans.
+        cpu_group: EP control group for agreeing on shared staging at startup.
+        shared_workspace: Staging available for reuse by serial updates.
     """
 
     def __init__(
@@ -101,6 +116,8 @@ class ExpertLocationUpdater:
         all_to_all_ep: bool,
         num_groups: int | None,
         num_nodes: int,
+        cpu_group: dist.ProcessGroup | None = None,
+        shared_workspace: ExpertExchangeWorkspace | None = None,
     ) -> None:
         if len(peer_ranks) != placement.ep_size or ep_rank != placement.ep_rank:
             raise ValueError(
@@ -127,9 +144,27 @@ class ExpertLocationUpdater:
             num_groups=num_groups,
             num_nodes=num_nodes,
         )
-        self._staging = self._reserve_staging()
+        reference = self._validate_layers()
+        self._exchange: ExpertExchange | None = None
+        self._staging: tuple[torch.Tensor, ...] = ()
+        if cpu_group is not None:
+            from tokenspeed_kernel.ops.communication.expert_exchange import (
+                try_create_expert_exchange,
+            )
 
-    def _reserve_staging(self) -> tuple[torch.Tensor, ...]:
+            self._exchange = try_create_expert_exchange(
+                group=process_group,
+                cpu_group=cpu_group,
+                ranks=self._peer_ranks,
+                weights=self._weights_of_layer,
+                redundant=placement.num_physical_experts
+                - placement.num_logical_experts,
+                shared=shared_workspace,
+            )
+        if self._exchange is None:
+            self._staging = tuple(torch.empty_like(tensor) for tensor in reference)
+
+    def _validate_layers(self) -> tuple[torch.Tensor, ...]:
         """One layer's worth of slot tensors; every layer must share their layout."""
         if not self._weights_of_layer:
             raise ValueError("the model exposes no routed expert weights to rebalance")
@@ -165,16 +200,29 @@ class ExpertLocationUpdater:
                     "first MoE layer's; the staging buffer is shared by every layer"
                 )
         assert reference is not None
-        return tuple(torch.empty_like(tensor) for tensor in reference)
+        return reference
+
+    @property
+    def workspace(self) -> ExpertExchangeWorkspace | None:
+        """Return the shareable staging workspace, or None for batched P2P."""
+        return self._exchange.workspace if self._exchange is not None else None
 
     @property
     def staging_bytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in self._staging)
+        """New device storage in bytes, accounting for shared staging only once."""
+        if self._exchange is not None:
+            return self._exchange.staging_bytes
+        return sum(t.nbytes for t in self._staging)
 
     def prewarm(self) -> None:
-        """Exchange one element with every peer so the first rebalance pays no channel setup."""
+        """Warm the selected transport before the first rebalance."""
         ep_size = len(self._peer_ranks)
         if ep_size == 1:
+            return
+        if self._exchange is not None:
+            # Compile the fixed model layout without touching live destinations.
+            tensors = next(iter(self._weights_of_layer.values()))
+            self._exchange.transfer(tensors, [(0, self._ep_rank, 0)], [])
             return
         device = self._staging[0].device
         send = torch.zeros(ep_size, dtype=torch.int32, device=device)
@@ -214,14 +262,41 @@ class ExpertLocationUpdater:
         for index, layer_id in enumerate(prepared.layer_ids):
             moves = moves_by_layer[layer_id]
             tensors = self._weights_of_layer.get(layer_id)
-            if tensors is not None and not moves.is_empty:
-                self._move_weights(layer_id, tensors, moves)
+            if tensors is not None:
+                self._move_weights(
+                    layer_id, tensors, moves, prepared.physical_to_logical[index]
+                )
             # The table switch follows the layer's weights on the same stream.
             self._placement.switch_layer(prepared, index)
 
+    @staticmethod
+    def _log_moves(layer_id: int, moves: SlotMoves) -> None:
+        # Watchdog line: a hang in the batch below names the plan it ran.
+        digest = hashlib.blake2b(
+            repr((moves.recv, moves.send)).encode(), digest_size=4
+        ).hexdigest()
+        logger.info(
+            f"Expert rebalance layer {layer_id}: {len(moves.recv)} slots in, "
+            f"{len(moves.send)} slots out, {len(moves.local_copy)} same-GPU, "
+            f"{len(moves.free_rider)} free-riders (plan {digest})"
+        )
+
     def _move_weights(
-        self, layer_id: int, tensors: Sequence[torch.Tensor], moves: SlotMoves
+        self,
+        layer_id: int,
+        tensors: Sequence[torch.Tensor],
+        moves: SlotMoves,
+        new_row: torch.Tensor,
     ) -> None:
+        if moves.send or moves.recv:
+            self._log_moves(layer_id, moves)
+        writes = moves.staging_writes()
+        if self._exchange is not None:
+            # Idle peers also join both fences.
+            sends = _fabric_sends(self._placement, layer_id, new_row, moves)
+            self._exchange.transfer(tensors, sends, writes)
+            return
+
         staging = self._staging
         ops: list[dist.P2POp] = []
         for dst_slot, src_rank in moves.recv:
@@ -231,26 +306,14 @@ class ExpertLocationUpdater:
             for tensor in tensors:
                 ops.append(self._p2p(dist.isend, tensor[src_slot], dst_rank))
         if ops:
-            # Watchdog line: a hang in the batch below names the plan it ran.
-            digest = hashlib.blake2b(
-                repr((moves.recv, moves.send)).encode(), digest_size=4
-            ).hexdigest()
-            logger.info(
-                f"Expert rebalance layer {layer_id}: {len(moves.recv)} slots in, "
-                f"{len(moves.send)} slots out, {len(moves.local_copy)} same-GPU, "
-                f"{len(moves.free_rider)} free-riders (plan {digest})"
-            )
             for work in dist.batch_isend_irecv(ops):
                 work.wait()
         for dst_slot, src_slot in moves.local_copy:
             for tensor, buffer in zip(tensors, staging):
                 buffer[dst_slot].copy_(tensor[src_slot])
-        for dst_slot, _ in (*moves.recv, *moves.local_copy):
+        for dst_slot, src_slot in writes:
             for tensor, buffer in zip(tensors, staging):
-                tensor[dst_slot].copy_(buffer[dst_slot])
-        for dst_slot, src_slot in moves.free_rider:
-            for tensor in tensors:
-                tensor[dst_slot].copy_(tensor[src_slot])
+                tensor[dst_slot].copy_(buffer[src_slot])
 
 
 def _all_to_all_ep(model: torch.nn.Module) -> bool:
@@ -270,15 +333,21 @@ def _all_to_all_ep(model: torch.nn.Module) -> bool:
 
 
 def build_expert_location_updater(
-    model: torch.nn.Module, model_config, server_args
+    model: torch.nn.Module,
+    model_config,
+    server_args,
+    *,
+    placement: ExpertLocationMetadata | None = None,
+    shared_workspace: ExpertExchangeWorkspace | None = None,
 ) -> ExpertLocationUpdater:
-    """Reserve the staging buffer and warm the P2P channels for ``--enable-eplb``.
+    """Reserve staging and warm the transfer path for ``--enable-eplb``.
 
-    Called by the target ``ModelRunner`` right after ``load_model`` and before
-    the cache profile sizes the KV arena. The EP device and gloo groups are
-    created here if the MoE mapping did not already (idempotent).
+    The runner factory passes each loaded model's placement before KV profiling.
+    Callers still inside the model's loading scope may omit it to use the
+    current global placement. Serial updates may reuse ``shared_workspace``.
     """
-    placement = get_global_expert_location_metadata()
+    if placement is None:
+        placement = get_global_expert_location_metadata()
     if placement is None or placement.physical_load is None:
         raise ValueError(
             "--enable-eplb needs the expert placement with load recording "
@@ -297,10 +366,24 @@ def build_expert_location_updater(
             model_config
         ).num_groups,
         num_nodes=mapping.nnodes,
+        cpu_group=pg_manager.get_process_group("gloo", mapping.moe.ep_group),
+        shared_workspace=shared_workspace,
     )
     updater.prewarm()
+    exchange = updater._exchange
+    if exchange is not None:
+        from tokenspeed.runtime.distributed.comm_backend.registry import (
+            register_comm_lifecycle_owner,
+        )
+
+        register_comm_lifecycle_owner(exchange.workspace)
+        action = "reusing" if exchange.reused_workspace else "reserved"
+        staging = (
+            f"{action} {exchange.workspace.row_bytes / 2**20:.2f} MiB of fabric staging"
+        )
+    else:
+        staging = f"reserved {updater.staging_bytes / 2**20:.2f} MiB of P2P staging"
     logger.info(
-        f"Expert rebalance: staging buffer of {updater.staging_bytes / 2**20:.1f} MiB "
-        f"reserved; P2P channels warmed over {len(mapping.moe.ep_group)} EP ranks"
+        f"Expert rebalance: {staging} over {len(mapping.moe.ep_group)} EP ranks"
     )
     return updater

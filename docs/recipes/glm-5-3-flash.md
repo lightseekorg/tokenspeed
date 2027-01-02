@@ -26,8 +26,8 @@ your agentic workload.
 
 <RecipeBuilder :models="['glm-5-3-flash']" />
 
-With **Multimodal requests** off, `--language-model-only` skips loading the
-vision encoder.
+On MI355X, with **Multimodal requests** off, `--language-model-only` skips
+loading the vision encoder.
 
 ## Serve on AMD GPUs
 

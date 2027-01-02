@@ -30,7 +30,6 @@ Choose one installation path. Each link goes to a section of this page:
   engine from a repository checkout. For H100/H200 with CUDA Toolkit 12.9, use
   the dedicated [Hopper / CUDA 12.9 source-install recipe](hopper-cu129.md).
 
-<a id="start-a-runner-container"></a>
 ## Optional: Start a runner container
 
 Use the runner container as your development environment. Replace
@@ -154,7 +153,7 @@ To select a particular ROCm nightly, pin `tokenspeed`, `tokenspeed-kernel`, and
 versions are available there.
 
 For the nightly publication schedule, replacement behavior, and recovery
-instructions, see [Nightly releases](../operations/weekly-release.md#nightly-releases).
+instructions, see [Nightly releases](../operations/component-release.md#nightly-releases).
 
 ### From source
 
@@ -225,15 +224,12 @@ tokenspeed serve --help
 All three commands should exit successfully. `tokenspeed env` prints the
 runtime environment, and `tokenspeed serve --help` prints the server options.
 
-<a id="launch"></a>
 ## Launch a server
 
-Follow [Launching a server](launching.md) to start your first server, check its
+Follow [Launch a server](launching.md) to start your first server, check its
 readiness, and verify inference with an API request. For model-specific launch
 configurations, see [Model recipes](../recipes/models.md).
 
-<a id="amd-rdna4-gfx1201"></a>
-<a id="amd-rdna3-gfx1100"></a>
 ### Optional: Launch on AMD RDNA3 (`gfx1100`) or RDNA4 (`gfx1201`)
 
 `gfx1100` devices, including the Radeon PRO W7900, and `gfx1201` devices,
@@ -257,7 +253,7 @@ tokenspeed serve Qwen/Qwen3-0.6B \
 ```
 
 Use `Qwen/Qwen3-0.6B` as the model name when verifying this server with the API
-request in [Launching a server](launching.md#minimal-launch). Architecture
+request in [Launch a server](launching.md#start-a-minimal-server). Architecture
 detection reports RDNA3 and RDNA4 separately from CDNA4/CDNA5. CDNA-specific
 matrix and async-copy capabilities remain disabled for `gfx1100` and `gfx1201`.
 
@@ -309,7 +305,6 @@ configuration, follow these steps:
    replace this path with your local checkpoint path outside CI:
 
    ```bash
-   # CI mounts this checkpoint read-only; use your local checkpoint path otherwise.
    MODEL_PATH=/data/weights/Qwen3-0.6B
    test -r "$MODEL_PATH/config.json"
    ```

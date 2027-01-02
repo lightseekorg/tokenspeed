@@ -166,7 +166,15 @@ def test_gluon_mhc_apply_pre_matches_triton(tokens: int) -> None:
     )
     actual = mhc_apply_pre(residual, pre, norm_weight=weight, norm_eps=RMS_EPS)
     expected = triton_mhc_apply_pre(residual, pre, norm_weight=weight, norm_eps=RMS_EPS)
-    stream_sum = (pre.unsqueeze(-1) * residual.float()).sum(1).bfloat16().double()
+    # Match the normalized kernels' FP32 FMA order before the BF16 round.
+    streams = residual.double()
+    pre_f64 = pre.double()
+    acc = (pre_f64[:, 0:1] * streams[:, 0]).float()
+    for stream in range(1, 4):
+        acc = (
+            pre_f64[:, stream : stream + 1] * streams[:, stream] + acc.double()
+        ).float()
+    stream_sum = acc.bfloat16().double()
     reference = (
         stream_sum
         * torch.rsqrt(stream_sum.square().mean(-1, keepdim=True) + RMS_EPS)
@@ -268,7 +276,9 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
     assert prepared is not None
     fused = (prepared, *args[6:])
     plain = try_mhc_shifted_post_pre_norm(*args[:5], *fused)
-    quantized = try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], *fused)
+    quantized = try_mhc_shifted_post_pre_norm_quantize_fp8(
+        *args[:5], *fused, store_y_bf16=True
+    )
     new_residual = mhc.launch_gluon_mhc_post_gfx950(
         hidden_states, residual, post.unsqueeze(-1), comb
     )
@@ -304,7 +314,17 @@ def test_gluon_mhc_shifted_post_pre_norm_declines() -> None:
     # the boundary.
     assert try_mhc_shifted_post_pre_norm(*args[:5], prepared, *args[6:]) is None
     assert (
-        try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], prepared, *args[6:])
+        try_mhc_shifted_post_pre_norm_quantize_fp8(
+            *args[:5], prepared, *args[6:], store_y_bf16=True
+        )
+        is None
+    )
+    valid_args = _shifted_args(64, seed=6)
+    valid_prepared = prepare_mhc_shifted_weight(valid_args[5])
+    assert (
+        try_mhc_shifted_post_pre_norm_quantize_fp8(
+            *valid_args[:5], valid_prepared, *valid_args[6:], store_y_bf16=False
+        )
         is None
     )
     # Mixers the kernels do not serve are not prepared.

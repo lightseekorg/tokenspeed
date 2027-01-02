@@ -30,7 +30,6 @@ handoff and retraction and define its random-stream contract.
 BS1 bypasses agreement only after the global graph shape has been proven.
 `TOKENSPEED_VERIFY_DIAG_T4=1` restores the BS1 T4 candidate for diagnosis.
 `TOKENSPEED_VERIFY_DIAG_T12_T20=1` adds diagnostic capacities at BS4/8.
-`TOKENSPEED_VERIFY_DIAG_PACKED_FULL=1` adds the full-width `packed_full` diagnostic capture variant.
 `TOKENSPEED_VERIFY_DENSE_BUCKETS=1` enables the dense step-`bs` capacity ladder at BS4/8.
 `TOKENSPEED_VERIFY_FEEDBACK_GRAPH=1` captures the NPU online calibration feedback step in an ACLGraph.
 `TOKENSPEED_VERIFY_EARLY_NATIVE=1` (default `0`) extends the global-graph native short-circuit beyond BS1 to any batch size whose profiled packed tiers cannot beat native verification by `min_gain` across all contexts and variants; startup verifies this setting and the profiled cost signature across all ranks and rejects mismatches.

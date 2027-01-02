@@ -90,6 +90,7 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_WINDOW_SIZE,
 )
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata
+from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 from tokenspeed.runtime.models.deepseek_v41_dspark_heads import (
     DsparkSampledWorkspace,
     dspark_greedy_workspace,
@@ -283,6 +284,8 @@ class DeepseekV41DSpark(BaseDrafter):
     supports_dp_local_graph: bool = True
     supports_block_vocab_projection = True
     shares_target_embed_head = True
+    # dspark_anchors bounds each decode row's accepted length below by 1.
+    clamps_accept_lengths = True
     supports_speculative_sampling = True
 
     def __init__(
@@ -476,12 +479,6 @@ class DeepseekV41DSpark(BaseDrafter):
         # The Markov argmax is a deterministic target-vocabulary ID.
         return True
 
-    def _clamp_output_ids(self, tokens: torch.Tensor) -> None:
-        # Clamping point proposals before publication would hide invalid draw IDs.
-        if self.runtime_states is not None and self.runtime_states.point_proposals:
-            tokens = tokens[:, :1]
-        tokens.clamp_(0, int(self.vocab_size) - 1)
-
     def bind_sampling_backend(self, sampling_backend) -> None:
         if self.runtime_states is None:
             return
@@ -578,6 +575,10 @@ class DeepseekV41DSpark(BaseDrafter):
         self._invalidate_device_budget()
         if self.confidence_scores is not None:
             self.confidence_scores.fill_(float("inf"))
+        monokernel = self.draft_model.monokernel
+        if monokernel is not None:
+            # The draft launches' heap copy of the shared embedding shard.
+            monokernel.refresh_embedding()
 
     def verify_candidates(self) -> torch.Tensor:
         if self._verify_candidates is None:
@@ -1861,7 +1862,16 @@ class DeepseekV41DSpark(BaseDrafter):
         logits_input = (
             draft_hidden.transpose(0, 1).contiguous() if step_major else draft_hidden
         )
-        base_logits = self.model.local_base_logits(logits_input, self.lm_head.weight)
+        fp8 = (
+            self.lm_head.fp8_weight
+            if isinstance(self.lm_head, ParallelLMHead)
+            else None
+        )
+        base_logits = self.model.local_base_logits(
+            logits_input,
+            self.lm_head.weight,
+            None if fp8 is None else (fp8, self.lm_head.fp8_scale),
+        )
         if step_major:
             # Keep each step contiguous for zero-copy DeepGEMM and argmax.
             base_logits = base_logits.transpose(0, 1)
@@ -1903,20 +1913,25 @@ class DeepseekV41DSpark(BaseDrafter):
                 "DSpark base logits do not span the Markov projection's "
                 f"vocabulary: {base_logits.shape[-1]} != {markov_vocab}"
             )
+        monokernel = getattr(self.model, "monokernel", None)
         if self._sampled_workspace is None:
             assert self.candidates is not None
-            sample_dspark_block_greedy(
-                base_logits,
-                bonus,
-                self.model.markov_head,
-                # The walk follows the Markov projection's local vocabulary.
-                self.model.markov_projection,
-                self.tp_group,
-                self.candidates,
-                self.partials,
-                tokens[:, 1:],
-                mutate_logits=True,
-            )
+            # The draft monokernel's walk samples the block in one launch.
+            if monokernel is None or not monokernel.draft_walk(
+                base_logits, bonus, tokens[:, 1:]
+            ):
+                sample_dspark_block_greedy(
+                    base_logits,
+                    bonus,
+                    self.model.markov_head,
+                    # The walk follows the Markov projection's local vocabulary.
+                    self.model.markov_projection,
+                    self.tp_group,
+                    self.candidates,
+                    self.partials,
+                    tokens[:, 1:],
+                    mutate_logits=True,
+                )
             if (
                 self.runtime_states is not None
                 and self.runtime_states.draft_probs is not None
@@ -2212,8 +2227,7 @@ class DeepseekV41DSpark(BaseDrafter):
         finally:
             self._join_context_write()
         self._draft_blocks(base_ctx, start_pos, next_tokens)
-        self._clamp_output_ids(next_tokens[:num_prefill_outputs])
-        self._clamp_output_ids(next_tokens[num_extends:])
+        # The executor's publication bounds the rows to the vocabulary.
         return next_tokens
 
     @torch.inference_mode()

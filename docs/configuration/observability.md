@@ -28,25 +28,6 @@ throughput accumulated since the previous line, `avg_accept_len` /
 `accept_rate` under speculative decoding, and `#queue-req`. Every field is a
 host-side scheduler counter. The line adds no GPU synchronization.
 
-Logging is synchronous by default. With `--enable-async-logging`, the Rust
-host's `tracing` output and the default Python root logger each use a queue
-of at most 8,192 records. A background thread owns writes and flushes, so
-an occasional slow write to a distributed file system or collector does
-not hold the thread emitting the log. When a queue fills, new records are
-dropped without writing a synchronous overflow warning. This removes output
-stalls from the serving thread; it does not increase the sink's throughput.
-
-The host explicitly drains Python logs on both normal and error returns,
-before notifying the launcher of a failure; it does not rely on Python
-interpreter finalization. Python cleanup waits up to five seconds, and the
-Rust appender also performs a bounded, best-effort drain on exit. A sink
-that remains blocked through shutdown can lose pending records.
-
-Colorful Python loggers retain their direct handlers. Custom handlers remain
-under `TOKENSPEED_LOGGING_CONFIG_PATH` control: combining that variable with
-`--enable-async-logging` is rejected. Configure asynchronous handlers in the
-custom file, or use the default configuration with this flag.
-
 `#queue-req` counts requests admitted to the scheduler but not yet running.
 On a PD engine that includes requests still bootstrapping with the peer —
 on the prefill role, waiting for the decode side to allocate their KV pages —
@@ -58,7 +39,28 @@ bootstrapping share. Under
 bootstraps only until the prefill server admits it, which does not wait for
 the decode allocation; a computed prompt then stays in the `prefill` share
 until its destination is allocated and its transfer starts
-([P/D admission](pd-transport.md#pd-admission)).
+([PD admission](pd-transport.md#pd-admission)).
+
+Logging is synchronous by default. With `--enable-async-logging`, the Rust
+host's `tracing` output and the default Python root logger each use a queue
+of at most 8,192 records. A background thread owns writes and flushes, so
+an occasional slow write to a distributed file system or collector does
+not hold the thread emitting the log. When a queue fills, new records are
+dropped without writing a synchronous overflow warning. This removes output
+stalls from the serving thread; it does not increase the sink's throughput.
+C++ scheduler logs still write synchronously, and formatting and queueing
+still cost CPU time.
+
+The host explicitly drains Python logs on both normal and error returns,
+before notifying the launcher of a failure; it does not rely on Python
+interpreter finalization. Python cleanup waits up to five seconds, and the
+Rust appender also performs a bounded, best-effort drain on exit. A sink
+that remains blocked through shutdown can lose pending records.
+
+Colorful Python loggers retain their direct handlers. Custom handlers remain
+under `TOKENSPEED_LOGGING_CONFIG_PATH` control: combining that variable with
+`--enable-async-logging` is rejected. Configure asynchronous handlers in the
+custom file, or use the default configuration with this flag.
 
 `tokenspeed:request_queue_time_seconds` is the Prometheus per-request
 queue-wait histogram (`--enable-metrics`): the wall time from a request's
@@ -321,11 +323,6 @@ finish event only. A duplicate-ID refusal logs a finish event for the rejected
 submission with an abort reason; the original request with that ID remains live
 and emits its own finish event later.
 
-Logging uses synchronous writers by default. `--enable-async-logging` moves
-Rust and Python root logger writes to bounded background queues; C++ scheduler
-logs still write synchronously. Formatting and queueing cost CPU time, and full
-asynchronous queues can drop records.
-
 For a first successful prefill admission, set `TOKENSPEED_PREFIX_CACHE_DIAGNOSTICS=1`
 to include the Device and Host contributions to the prefix hit in
 `[PrefixCacheDiagnostic]`. Their sum is the resumed token count.
@@ -414,7 +411,8 @@ The following table defines the fields in `request_stats`:
 
 KV cache events publish reusable prefix-cache mutations from the live C++
 scheduler path, on two media: the GPU cache (no medium) and, with Host L2
-(`--enable-kvstore`), the pinned Host cache (medium `CPU_PINNED`). The
+(on unless `--disable-kvstore` is set), the pinned Host cache (medium
+`CPU_PINNED`). The
 scheduler caches block hash lineage on prefix-cache nodes, so publishing a
 stored block uses the parent node's cached hash instead of rebuilding the full
 ancestor prefix.
@@ -494,7 +492,7 @@ metrics carry the `model_name` and `app_key` labels.
 | `tokenspeed:kv_transfer_failures_total` | Counter | Transfers aborted on failure: send failures on the prefill node, and rooms failed on prefill-node loss (heartbeat) on the decode node. Timeouts are counted separately. |
 | `tokenspeed:decode_kv_timeout_releases_total` | Counter | Decode rooms the replica agreed to release on timeout without confirming that remote writes had stopped. The replica leader counts each room once by `protocol`. Retirement after receiving all cancellation acknowledgments is excluded. A late write could overwrite reused KV. |
 
-Every prefill server states its policy ([P/D admission](pd-transport.md#pd-admission)) in
+Every prefill server states its policy ([PD admission](pd-transport.md#pd-admission)) in
 what it registers with the bootstrap server (`decode_allocation_policy`,
 served to Decode servers as `prefill_decode_allocation_policy` in `/route`).
 

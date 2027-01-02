@@ -317,7 +317,8 @@ def launch_gluon_muse_spark_target_head_gfx950(
             (``rows`` in ``{8, 16}``).
         out_ids: Contiguous int64 ``[rows]`` output tensor of global greedy
             token ids in ``0 .. 202047`` (ties broken toward lower id; ``0``
-            when all tokens are masked; ``-1`` when all unmasked tokens are
+            when all tokens are masked; ``-1`` when no token is masked and
+            all are NaN; the lowest masked id when every unmasked token is
             NaN).
         scratch: int64 mailbox pairs of at least
             ``target_head_plan(rows).scratch_pairs`` on the Iris symmetric heap.

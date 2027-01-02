@@ -154,6 +154,8 @@ class CpuConfig:
     epd_admission_max_waiting = None
     eager_grammar: bool = False
     prefill_delay: object = None
+    prefill_delay_min_tokens: int = 0
+    prefill_delay_release_window: int = 0
     metrics_prometheus_dir: object = None
     metrics_relay_endpoint: object = None
     engine_metrics: bool = False

@@ -1,12 +1,9 @@
-<a id="experimental-hopper--cuda-129-installation"></a>
-<a id="experimental-hopper-cuda-12-9-installation"></a>
 # Install TokenSpeed on Hopper with CUDA 12.9
 
 This experimental source-install recipe targets H100 and H200 GPUs, CUDA
 Toolkit 12.9, and Python 3.11 on Linux. It installs the kernel package,
 `tokenspeed-engine` (which embeds the scheduler), and Python runtime from this
-checkout. Perform GPU build and serving
-validation on the target host.
+checkout. Perform GPU build and serving validation on the target host.
 
 ## Prerequisites
 
@@ -161,5 +158,5 @@ All commands should exit successfully. The Python command prints the Torch
 version, Torch CUDA runtime version, and GPU name. Dependency checks alone do
 not validate binary ABI compatibility or model serving correctness.
 
-Next, follow [Launching a server](launching.md) to verify model serving with an
+Next, follow [Launch a server](launching.md) to verify model serving with an
 API request, or choose a configuration from [Model recipes](../recipes/models.md).

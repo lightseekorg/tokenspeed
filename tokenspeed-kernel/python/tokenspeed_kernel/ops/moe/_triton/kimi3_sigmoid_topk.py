@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.gemm.types import RouterLogitPartials
+from tokenspeed_kernel.ops.moe._gluon.kimi3_routing import _kimi3_packed_sort_kernel
 from tokenspeed_kernel.ops.moe._triton.common import _float32_to_ordered_key
 from tokenspeed_kernel.platform import Platform, current_platform
 
@@ -768,7 +769,10 @@ def kimi3_sigmoid_bias_topk_sorted(
     routes in the format of the gfx950 MoE ``gluon_moe_sorting`` (896 local
     experts from zero), with each expert's routes in flat top-k order.
     Through 32 rows, the row programs instead wait for each other and place
-    their own routes in the same sort.
+    their own routes in the same sort. For the TP8 shared projection and
+    block size 16, the Gluon path extends this through 128 rows by exchanging
+    packed expert ids and building the arrival masks in shared memory.
+    At 129–256 rows helpers place 16 rows each from packed id/weight pairs.
     Given ``shared_down``, programs between the rows and the sort also write
     that independent projection, so it costs no launch of its own.
 
@@ -867,41 +871,76 @@ def kimi3_sigmoid_bias_topk_sorted(
             shared_block_m = _SHARED_DOWN_CHUNK_ROWS
             shared_block_k = _SHARED_DOWN_CHUNK_BLOCK_K
         shared_tiles = shared_column_tiles * triton.cdiv(rows, shared_block_m)
-    _kimi3_sigmoid_bias_topk_sorted_kernel[(rows + shared_tiles + helpers,)](
-        router_logits,
-        correction_bias,
-        topk_ids,
-        topk_weights,
-        sorted_ids,
-        sorted_weights,
-        sorted_expert_ids,
-        num_valid_ids,
-        scratch,
-        shared_hidden,
-        shared_weight,
-        shared_out,
-        shared_out_stride,
-        rows,
-        helpers,
-        ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
-        NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
-        BLOCK_SHIFT=block_size.bit_length() - 1,
-        ROW_WORDS=_SORTED_ROW_WORDS,
-        # Mask words the rows use, in power-of-two buckets: one binary each
-        # through 32 (self-sorting), 64, 128, 256 and 512 rows.
-        WORDS=triton.next_power_of_2(triton.cdiv(rows, 32)),
-        HELPER_ROUTES=_SORTED_HELPER_ROUTES,
-        SHARED_TILES=shared_tiles,
-        SHARED_COLUMN_TILES=shared_column_tiles,
-        SHARED_K=shared_width,
-        SHARED_BLOCK_M=shared_block_m,
-        SHARED_BLOCK_N=shared_block_n,
-        SHARED_BLOCK_K=shared_block_k,
-        SELF_SORT=self_sort,
-        num_warps=8,
-        num_stages=1,
-        waves_per_eu=1,
-    )
+    # Keep every producer resident for the packed exchange. Its widest
+    # bucket reuses the general masks as naturally aligned 64-bit pairs.
+    if (
+        17 <= rows <= 256
+        and block_size == 16
+        and shared_width == 768
+        and shared_weight.shape[0] == 7168
+        and rows <= current_platform().sm_count
+        and (rows <= 128 or scratch.storage_offset() % 2 == 0)
+    ):
+        packed_helpers = triton.cdiv(rows, 16) if rows > 128 else 0
+        projections = triton.cdiv(rows, 128) * (7168 // 64)
+        _kimi3_packed_sort_kernel[(rows + packed_helpers + projections,)](
+            router_logits,
+            correction_bias,
+            topk_ids,
+            topk_weights,
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            scratch,
+            shared_hidden,
+            shared_weight,
+            shared_out,
+            shared_out_stride,
+            rows,
+            SCALE=float(routed_scaling_factor),
+            NORMALIZE=normalize_topk_weights,
+            SELF_OFFSET=896 * _SORTED_ROW_WORDS + 16,
+            BLOCK_M=triton.next_power_of_2(rows),
+            num_warps=4,
+            waves_per_eu=1,
+        )
+    else:
+        _kimi3_sigmoid_bias_topk_sorted_kernel[(rows + shared_tiles + helpers,)](
+            router_logits,
+            correction_bias,
+            topk_ids,
+            topk_weights,
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+            scratch,
+            shared_hidden,
+            shared_weight,
+            shared_out,
+            shared_out_stride,
+            rows,
+            helpers,
+            ROUTED_SCALING_FACTOR=float(routed_scaling_factor),
+            NORMALIZE_TOPK_WEIGHTS=normalize_topk_weights,
+            BLOCK_SHIFT=block_size.bit_length() - 1,
+            ROW_WORDS=_SORTED_ROW_WORDS,
+            # Mask words the rows use, in power-of-two buckets: one binary each
+            # through 32 (self-sorting), 64, 128, 256 and 512 rows.
+            WORDS=triton.next_power_of_2(triton.cdiv(rows, 32)),
+            HELPER_ROUTES=_SORTED_HELPER_ROUTES,
+            SHARED_TILES=shared_tiles,
+            SHARED_COLUMN_TILES=shared_column_tiles,
+            SHARED_K=shared_width,
+            SHARED_BLOCK_M=shared_block_m,
+            SHARED_BLOCK_N=shared_block_n,
+            SHARED_BLOCK_K=shared_block_k,
+            SELF_SORT=self_sort,
+            num_warps=8,
+            num_stages=1,
+            waves_per_eu=1,
+        )
     routes_and_sort = (
         topk_weights,
         topk_ids,

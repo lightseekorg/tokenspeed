@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "kimi_k3_tp8",
+    "heads": 12,
+    "key_dim": 128,
+    "value_dim": 128,
+    "dtype": "bfloat16",
+    "lower_bound": -5.0,
+    "recurrent_layout": "v_major"
+  },
+  "cases": [
+    {
+      "id": "nvidia.sm100.kimi_k3.attention.kda_paged_prefill/chunk-8k-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "attention",
+        "mode": "kda_paged_prefill",
+        "parameters": {
+          "batch": 1,
+          "tokens_per_sequence": 8192
+        },
+        "cold_cache": true,
+        "seed": 4701
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 10.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.attention.kda_paged_prefill/turn-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 30,
+      "definition": {
+        "family": "attention",
+        "mode": "kda_paged_prefill",
+        "parameters": {
+          "batch": 1,
+          "tokens_per_sequence": [1024, 2048, 3072]
+        },
+        "cold_cache": true,
+        "seed": 4702
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.attention.kda_fused_paged_verify/verify-t8-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "kda_fused_paged_verify",
+        "parameters": {
+          "batch": [1, 2, 8],
+          "draft_token_num": 8,
+          "history_length": [0, 8],
+          "conv_kernel_size": 4,
+          "state_page_bytes": 884736,
+          "state_pages": 1025
+        },
+        "cold_cache": true,
+        "seed": 4711
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.attention.kda_fused_paged_verify/verify-t6-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "attention",
+        "mode": "kda_fused_paged_verify",
+        "parameters": {
+          "batch": [8, 12, 16, 48],
+          "draft_token_num": 6,
+          "history_length": [0, 8],
+          "conv_kernel_size": 4,
+          "state_page_bytes": 884736,
+          "state_pages": 1025
+        },
+        "cold_cache": true,
+        "seed": 4712
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.attention.kda_retained_commit/retained-t8-l69-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 30,
+      "definition": {
+        "family": "attention",
+        "mode": "kda_retained_commit",
+        "parameters": {
+          "batch": [1, 2, 8],
+          "draft_token_num": 8,
+          "accepted_length": [1, 4],
+          "layers": 69,
+          "state_groups": 3,
+          "conv_kernel_size": 4,
+          "state_page_bytes": 884736,
+          "state_pages": 17
+        },
+        "cold_cache": true,
+        "seed": 4731
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.attention.kda_retained_commit/retained-t6-l69-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 30,
+      "definition": {
+        "family": "attention",
+        "mode": "kda_retained_commit",
+        "parameters": {
+          "batch": [8, 12, 16, 48],
+          "draft_token_num": 6,
+          "accepted_length": [1, 4],
+          "layers": 69,
+          "state_groups": 3,
+          "conv_kernel_size": 4,
+          "state_page_bytes": 884736,
+          "state_pages": 97
+        },
+        "cold_cache": true,
+        "seed": 4732
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    }
+  ]
+}

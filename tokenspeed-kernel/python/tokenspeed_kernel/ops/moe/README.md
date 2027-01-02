@@ -1084,25 +1084,40 @@ buffers still takes this router.
 The routing-only kernel has no expert-plan workspace or 8,192-token limit.
 Other contracts retain their routers.
 
-On gfx950, `kimi3_sigmoid_bias_topk_sorted` (`_triton/kimi3_sigmoid_topk.py`)
-also sorts the routes by expert for the A8W4 SiTU decode, in one launch for
-up to 256 rows. Each row program routes one row with the packed top-k's own
-code, so ids and FP32 weights match `kimi3_sigmoid_bias_topk` bit for bit,
-writes them through to memory, sets its row's bit in each selected expert's
-arrival mask, and increments an arrival counter. From 33 rows, one sorting
-program per 512 routes follows the row programs in the grid (so every row
-program has dispatched before they wait) and polls the counter. Each sorting
-program derives the expert offsets from the masks and places its share of the
-routes at their expert's first slot plus the number of earlier rows in that
-expert's mask, in `gluon_moe_sorting`'s block-16 format. Through 32 rows, the
-masks fit one word per expert and there are no sorting programs: once every
-row has arrived, each row program derives the same offsets and places its own
-routes. Routes within an expert therefore follow the flat top-k order, as
-`deterministic_order=True` does. Every launch leaves the caller-owned scratch
-ready for the next, so sequential and graph-replayed launches can share it:
-the last sorting program zeroes it, and self-sorting launches alternate
-between two mask buffers, each zeroing the one its predecessor read. The
-Kimi-K3 TP decode on gfx950 uses it, and the MoE then skips its own sort.
+On gfx950, `kimi3_sigmoid_bias_topk_sorted` also sorts routes by expert for
+the A8W4 SiTU decode, in one launch for up to 512 rows. Independent programs
+in that launch can carry the shared experts' BF16 down projection.
+Both sorts return the same IDs and FP32 weights as
+`kimi3_sigmoid_bias_topk` and the same stable block-16 expert order as
+`gluon_moe_sorting` with `deterministic_order=True`. Each route's slot is
+the expert's first padded slot plus the number of earlier rows selecting
+that expert.
+
+With the TP8 projection (768 inputs, 7168 outputs), block size 16 and
+17–256 rows, `_gluon/kimi3_routing.py` exchanges atomic words. IDs start
+at one in this exchange, so zero means a word has yet to arrive. Through
+128 rows each word holds two or three expert IDs. Each workgroup builds
+expert masks in LDS, computes offsets and places its own row.
+
+At 129–256 rows, a helper per 16 rows builds the masks and places those
+rows. Each word then holds an ID and its FP32 weight as one 64-bit pair.
+The helpers reuse the general sort's scratch if it is naturally aligned.
+Once every helper has read the pairs, the last clears them for reuse.
+The dispatch limits producers to the device's CU count. Separate workgroups
+project up to 128 rows onto 64 columns with four wavefronts, accumulating
+three slices of 256 input columns in FP32.
+
+The general path in `_triton/kimi3_sigmoid_topk.py` sets each row's bits
+in global expert masks and increments an arrival counter. Through 32 rows,
+each row places its own routes after all rows arrive. From 33 rows, a
+sorting program per 512 routes follows the row programs in the grid, waits
+for the counter and places its share of the routes.
+
+Every launch leaves the caller-owned scratch ready for the next launch on
+the same stream, including graph replay. The last sorting program clears
+the general sort's masks and counters. Both self-sorting paths and the
+latent gather alternate between two 896-word banks. Each launch clears the
+previous bank and its counter while it uses the other bank.
 
 ## Kimi-K3 front projections
 
