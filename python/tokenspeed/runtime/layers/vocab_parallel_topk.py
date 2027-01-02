@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.sampling import (
 
 from tokenspeed.runtime.layers.logits_processor import should_apply_lm_head_quant_method
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
+from tokenspeed.runtime.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from tokenspeed.runtime.utils import get_colorful_logger
 
 logger = get_colorful_logger(__name__)
@@ -104,16 +105,16 @@ class VocabParallelTopK:
 
     def _plan(self, tp_rank: int, skip_all_gather: bool, dp_sampling: bool) -> None:
         head = self.lm_head
-        shard = getattr(head, "shard_indices", None)
         if (
             self.tp_size <= 1
-            or shard is None
+            or not isinstance(head, VocabParallelEmbedding)
+            or head.tp_size != self.tp_size
+            or head.tp_rank != tp_rank
             or not hasattr(head, "weight")
             or skip_all_gather
             or dp_sampling
         ):
             return
-        num_org = int(shard.num_org_elements)
         if not vocab_topk_merge_supports(self.tp_size, self.top_k):
             logger.info(
                 f"Vocab-parallel top-k disabled: no one-launch merge of "
@@ -128,17 +129,19 @@ class VocabParallelTopK:
                 "carries it in.",
             )
             return
-        if (
-            int(shard.num_added_elements) != 0
-            or int(shard.num_org_elements_padded) != num_org
-            or num_org * self.tp_size != self.vocab_size
-            or int(shard.org_vocab_start_index) != num_org * tp_rank
-        ):
+        if not head.tiles_vocab(self.vocab_size):
             logger.info(
                 f"Vocab-parallel top-k disabled: this {self.tp_size:d}-way vocabulary "
                 "shard "
                 "is padded or carries added tokens, so a shard-local index is "
                 "not a global token id.",
+            )
+            return
+        if int(head.num_embeddings_per_partition) < self.top_k:
+            logger.info(
+                f"Vocab-parallel top-k disabled: shard width "
+                f"{int(head.num_embeddings_per_partition):d} is smaller than "
+                f"top-{self.top_k:d}.",
             )
             return
         self._enabled = True

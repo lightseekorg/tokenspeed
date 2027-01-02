@@ -351,15 +351,20 @@ def test_sampled_rows_stay_fp32_shards_capped_as_the_gathered_rows() -> None:
         tp_group=(0, 1),
     )
     head.quant_method = Inkling2LMHeadMethod()
-    asked = []
 
-    def supports(dtype, columns, tp_size):
-        asked.append((dtype, columns, tp_size))
-        return True
-
-    assert processor.keep_sampled_logits_vocab_sharded(head, supports)
-    # 60 of 64 head rows: the second shard's 28 real columns.
-    assert asked == [(torch.float32, 28, 2)]
+    # 60 of 64 head rows: Inkling2 projects FP32 shards of widths 32 and 28.
+    assert not processor.keep_sampled_logits_vocab_sharded(
+        head, lambda dtype, columns, tp_size: dtype != torch.float32
+    )
+    assert not processor.keep_sampled_logits_vocab_sharded(
+        head, lambda dtype, columns, tp_size: columns != 32
+    )
+    assert not processor.keep_sampled_logits_vocab_sharded(
+        head, lambda dtype, columns, tp_size: columns != 28
+    )
+    assert processor.keep_sampled_logits_vocab_sharded(
+        head, lambda dtype, columns, tp_size: dtype == torch.float32 and tp_size == 2
+    )
     shard = processor.sampled_vocab_shard(torch.zeros(3, 32), head)
     assert (shard.columns, shard.vocab_start) == (28, 32)
     assert (shard.softcap, shard.softcap_form) == (30.0, "tanh")

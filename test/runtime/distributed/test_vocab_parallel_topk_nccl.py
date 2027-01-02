@@ -61,7 +61,7 @@ def _inputs(device):
     return weight.to(device), hidden.to(device)
 
 
-def _quantized_head(shard, device, logits):
+def _quantized_head(shard, rank, world_size, device, group, logits):
     """A head the production predicate accepts as genuinely quantized.
 
     Mock the NVFP4 capability probe during construction and stand in for
@@ -73,8 +73,18 @@ def _quantized_head(shard, device, logits):
 
     import tokenspeed.runtime.layers.dense.nvfp4 as nvfp4_module
     from tokenspeed.runtime.layers.dense.nvfp4 import Nvfp4W4A16LinearMethod
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
 
-    head = nn.Module()
+    head = ParallelLMHead(
+        num_embeddings=shard * world_size,
+        embedding_dim=HIDDEN,
+        org_num_embeddings=shard * world_size,
+        padding_size=1,
+        tp_rank=rank,
+        tp_size=world_size,
+        tp_group=group,
+        params_dtype=torch.float32,
+    ).to(device)
     head.register_parameter(
         "weight",
         nn.Parameter(
@@ -101,6 +111,7 @@ def _quantized_head(shard, device, logits):
 
 def _selector(rank, world_size, device, group, quantized=False):
     """The production selector, planned against this rank's shard."""
+    from tokenspeed.runtime.layers.vocab_parallel_embedding import ParallelLMHead
     from tokenspeed.runtime.layers.vocab_parallel_topk import VocabParallelTopK
 
     weight, _ = _inputs(device)
@@ -108,17 +119,20 @@ def _selector(rank, world_size, device, group, quantized=False):
     if quantized:
         _, hidden = _inputs(device)
         rank_logits = torch.matmul(hidden, weight[rank * shard : (rank + 1) * shard].T)
-        head = _quantized_head(shard, device, rank_logits)
+        head = _quantized_head(shard, rank, world_size, device, group, rank_logits)
     else:
-        head = SimpleNamespace(
-            weight=weight[rank * shard : (rank + 1) * shard], quant_method=None
-        )
-    head.shard_indices = SimpleNamespace(
-        num_org_elements=shard,
-        num_org_elements_padded=shard,
-        num_added_elements=0,
-        org_vocab_start_index=rank * shard,
-    )
+        head = ParallelLMHead(
+            num_embeddings=VOCAB,
+            embedding_dim=HIDDEN,
+            org_num_embeddings=VOCAB,
+            padding_size=1,
+            tp_rank=rank,
+            tp_size=world_size,
+            tp_group=group,
+            params_dtype=weight.dtype,
+        ).to(device)
+        with torch.no_grad():
+            head.weight.copy_(weight[rank * shard : (rank + 1) * shard])
     selector = VocabParallelTopK(
         head,
         tp_size=world_size,
@@ -353,12 +367,13 @@ def _check_gvr_candidates(rank, world_size, device, group, *, dtype):
         + torch.arange(world_size * shard, device=device, dtype=torch.int32) % 191
     )
     logits[1] = bits.view(torch.float32).to(dtype)
-    head = _quantized_head(shard, device, logits[:, rank * shard : (rank + 1) * shard])
-    head.shard_indices = SimpleNamespace(
-        num_org_elements=shard,
-        num_org_elements_padded=shard,
-        num_added_elements=0,
-        org_vocab_start_index=rank * shard,
+    head = _quantized_head(
+        shard,
+        rank,
+        world_size,
+        device,
+        group,
+        logits[:, rank * shard : (rank + 1) * shard],
     )
     selector = VocabParallelTopK(
         head,

@@ -569,6 +569,46 @@ class VocabParallelEmbedding(torch.nn.Module):
             return all_reduce(self._partial_lookup(input_), self.tp_group)
         return self._partial_lookup(input_)
 
+    def tiles_vocab(self, vocab_size: int) -> bool:
+        """Whether all TP shards equally tile ``vocab_size`` with no padding or added tokens."""
+        return (
+            self.num_added_embeddings == 0
+            and self.org_vocab_size == vocab_size
+            and self.num_embeddings_padded == vocab_size
+        )
+
+    def restore_vocab_order(
+        self, logits: torch.Tensor, vocab_size: int | None = None
+    ) -> torch.Tensor:
+        """Restore global token-ID order from rank-major gathered split-vocab logits.
+
+        Excludes both base and added padding regions and truncates to
+        ``vocab_size`` (defaults to ``self.num_embeddings``) in one concat.
+        """
+        limit = (
+            self.num_embeddings
+            if vocab_size is None
+            else min(vocab_size, self.num_embeddings)
+        )
+        shards = logits.unflatten(1, (self.tp_size, self.num_embeddings_per_partition))
+        base_width = self.shard_indices.num_org_elements_padded
+        added_width = self.shard_indices.num_added_elements_padded
+        base_count = min(self.org_vocab_size, limit)
+        added_count = max(0, limit - self.org_vocab_size)
+        parts: list[torch.Tensor] = []
+        for offset, width, count in (
+            (0, base_width, base_count),
+            (base_width, added_width, added_count),
+        ):
+            for rank in range(self.tp_size):
+                take = min(width, count - rank * width)
+                if take <= 0:
+                    break
+                parts.append(shards[:, rank, offset : offset + take])
+        return (
+            torch.cat(parts, dim=1) if parts else logits.new_empty((logits.shape[0], 0))
+        )
+
     def _partial_lookup(
         self, input_: torch.Tensor, out: torch.Tensor | None = None
     ) -> torch.Tensor:
@@ -598,8 +638,9 @@ class VocabParallelEmbedding(torch.nn.Module):
                 ),
                 out=out,
             )
-        if self.tp_size == 1:
-            # No shard mask here: clamp the out-of-range ids CUDA-graph capture warmup can feed.
+        if self.tp_size == 1 and not self.num_added_embeddings:
+            # No shard mask or base-padding gap here: clamp out-of-range ids
+            # CUDA-graph capture warmup can feed.
             masked_input = input_.clamp(min=0, max=self.num_embeddings_padded - 1)
             return self.quant_method.embedding(self, masked_input)
         # Build the mask.
