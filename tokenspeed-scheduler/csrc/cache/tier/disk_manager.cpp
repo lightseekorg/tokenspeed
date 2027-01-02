@@ -429,13 +429,7 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
             // The Host boundary is atomic: every owner must move every row
             // before publishing Full, SWA and State together with the tail.
             if (!disabled_ && !ticket.detached) {
-                for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
-                    coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
-                                                       /*inherited_metadata=*/std::nullopt);
-                }
-                if (ticket.tail) {
-                    coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
-                }
+                coordinator_.Host().CacheHostBlocks(ticket.host_blocks, ticket.keys, ticket.tail_prior, ticket.tail);
             } else {
                 ticket.host_blocks.clear();
             }

@@ -292,22 +292,21 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
     ticket.success = event.success;
     ticket.quarantined = !event.retired;
     const auto kind = ticket.kind;
-    if (kind == StorageKind::kGet) {
+    if (kind == StorageKind::kGet && !ticket.detached) {
+        if (event.retired) {
+            coordinator_.Host().CacheHostBlocks(ticket.blocks, ticket.keys, ticket.success, ticket.tail_prior,
+                                                ticket.tail);
+        }
         for (std::size_t i = 0; i < ticket.success.size(); ++i) {
-            if (!ticket.detached && event.object_failures[i]) {
+            if (event.object_failures[i]) {
                 rememberNegative(ticket.keys[i]);
                 if (published_.erase(ticket.keys[i]) > 0) std::erase(published_order_, ticket.keys[i]);
             }
-            if (event.retired && !ticket.detached && ticket.success[i]) {
-                coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
-                                                   /*inherited_metadata=*/std::nullopt);
+            if (event.retired && ticket.success[i]) {
                 // A successful accepted GET proves the immutable object also
                 // existed remotely. A later producer need not PUT it again.
                 rememberPublished(ticket.keys[i]);
             }
-        }
-        if (event.retired && !ticket.detached && ticket.tail) {
-            coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
         }
     }
     if (!event.retired) return;  // Quarantine is charged until a process/transport teardown proves safety.

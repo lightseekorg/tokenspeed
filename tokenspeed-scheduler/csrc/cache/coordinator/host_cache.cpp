@@ -502,6 +502,34 @@ void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& t
     }
 }
 
+void HostCache::CacheHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
+                                const ContentHash& tail_prior, const std::optional<TailPublication>& tail) {
+    cacheHostBlocks(blocks, keys, /*publish_mask=*/std::nullopt, tail_prior, tail);
+}
+
+void HostCache::CacheHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
+                                std::span<const std::uint8_t> publish_mask, const ContentHash& tail_prior,
+                                const std::optional<TailPublication>& tail) {
+    cacheHostBlocks(blocks, keys, publish_mask, tail_prior, tail);
+}
+
+void HostCache::cacheHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
+                                std::optional<std::span<const std::uint8_t>> publish_mask,
+                                const ContentHash& tail_prior, const std::optional<TailPublication>& tail) {
+    _assert(store_.HostPool() != nullptr, "CacheHostBlocks requires a host pool");
+    _assert(blocks.size() == keys.size(), "CacheHostBlocks requires one block per key");
+    _assert(!publish_mask || publish_mask->size() == keys.size(), "CacheHostBlocks publish mask must match keys size");
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (publish_mask && (*publish_mask)[i] == 0) {
+            continue;
+        }
+        CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt);
+    }
+    if (tail) {
+        CacheHostTail(tail_prior, *tail);
+    }
+}
+
 std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment segment,
                                                              bool placed_on_host) {
     std::vector<HostPublication> published;
