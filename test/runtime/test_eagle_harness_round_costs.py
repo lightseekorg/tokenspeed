@@ -306,7 +306,9 @@ def _roofline(key: int) -> float:
 def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     """Where a roofline turns, the knee is off the line across its
     neighbours' but on both lines of the two keys on either side of it:
-    every key is kept. A disturbed knee is on neither: it is dropped."""
+    every key is kept. Through a few percent of noise, a knee reading fast
+    is between those lines: every key is kept, with a warning. A disturbed
+    knee is on neither: it is dropped."""
     keys = (1, 2, 4, 8, 16, 32, 64, 128)
     with caplog.at_level(logging.WARNING):
         fitted = fit_round_costs(sum((_scaled(k, _roofline(k)) for k in keys), []))
@@ -314,6 +316,15 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     costs = RoundCosts({"version": 1, **fitted})
     for key in keys:
         assert costs.verify(key, 2000, 8) == pytest.approx(_roofline(key) * _f(8, 2000))
+    noise = {1: 0.96, 2: 0.96, 4: 1.04, 8: 0.96, 16: 0.96, 24: 1.04, 32: 0.96}
+    records = sum((_scaled(k, _roofline(k) * s) for k, s in noise.items()), [])
+    with caplog.at_level(logging.WARNING):
+        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+    assert any(m.endswith("knee: kept") for m in caplog.messages)
+    for key, s in noise.items():
+        assert costs.verify(key, 2000, 8) == pytest.approx(
+            _roofline(key) * s * _f(8, 2000)
+        )
     for scale in (1.5, 2.0):
         records = []
         for key in keys:
@@ -381,6 +392,7 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         (_LADDER, _flat, (16,), 1.15),
         ((1, 2, 4, 8, 16, 32, 64, 128), _roofline, (16, 32, 64), 1.5),
         (_EIGHT, _flat, (16, 24, 32), 1.3),
+        (_LADDER, _roofline, (16,), 1.25),
     ],
 )
 def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
@@ -389,13 +401,13 @@ def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
     """Keys side by side one run measured disturbed alike, or a key
     disturbed so little it is on its side's line: no key is clearly the one
     to drop (a clean key whose drop leaves the rest on each other's lines is
-    on its other side's line, or below the line of the keys beside it, as no
-    slower key is): the fit refuses, naming the keys from the first off its
-    neighbours', whose drop does or beside a candidate to the last, through
-    the nearer end when the key beyond on one side is off the line of the
-    two beyond on the other (a disturbed end block), and from an end two
-    keys further: the disturbed ones among them. Measured again in a newer
-    file, they clear it."""
+    on its other side's line, below the line of the keys beside it, as no
+    slower key is, or one of two such keys): the fit refuses, naming the
+    keys from the first off its neighbours', whose drop does or beside a
+    candidate to the last, through the nearer end when the key beyond on
+    one side is off the line of the two beyond on the other (a disturbed end
+    block), and from an end two keys further: the disturbed ones among
+    them. Measured again in a newer file, they clear it."""
     records = []
     for key in keys:
         records += _scaled(key, shape(key) * (scale if key in slow else 1.0))

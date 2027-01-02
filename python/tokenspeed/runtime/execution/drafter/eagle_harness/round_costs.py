@@ -62,9 +62,10 @@ those alone. Per line (a verify width's or the depth's), a key off its
 neighbours' lines (a roofline's knee is on both lines of the keys either
 side of it) was measured disturbed. If one key is clearly the one whose
 drop leaves the rest on each other's, that key's line is dropped (it reads
-between its neighbours); with three or four keys and no such key, the lines
-are kept (a knee or a wiggle cannot be told); otherwise the fit refuses,
-naming the keys to measure again.
+between its neighbours); with three or four keys and no such key, or where
+that key reads fast between the lines of the two keys on either side, the
+lines are kept (a knee or a wiggle cannot be told); otherwise the fit
+refuses, naming the keys to measure again.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -518,11 +519,28 @@ def _on(m: tuple, a: tuple, b: tuple) -> bool:
     return True
 
 
+def _at(key: int, a: tuple, b: tuple) -> list[float]:
+    """The line across ``a``'s and ``b``'s (past them too) at ``key``, per
+    anchor context (nodes as :func:`_on`)."""
+    t = (key - a[0]) / (b[0] - a[0])
+    return [(1 - t) * ya + t * yb for ya, yb in zip(a[1], b[1])]
+
+
 def _below(m: tuple, a: tuple, b: tuple) -> bool:
     """Whether ``m``'s line is below the line across ``a``'s and ``b``'s
     (past them too) at every anchor context (nodes as :func:`_on`)."""
-    t = (m[0] - a[0]) / (b[0] - a[0])
-    return all(ym < (1 - t) * ya + t * yb for ya, yb, ym in zip(a[1], b[1], m[1]))
+    return all(ym < y for ym, y in zip(m[1], _at(m[0], a, b)))
+
+
+def _knee(nodes: list[tuple], i: int) -> bool:
+    """Whether the ``i``-th of ``nodes`` is between the lines of the two keys
+    before it and the two after it (past them) at every anchor context, as a
+    roofline's knee is."""
+    if not 2 <= i < len(nodes) - 2:
+        return False
+    key, ys = nodes[i]
+    left, right = _at(key, *nodes[i - 2 : i]), _at(key, *nodes[i + 1 : i + 3])
+    return all(min(l, r) <= y <= max(l, r) for y, l, r in zip(ys, left, right))
 
 
 def _off_keys(nodes: list[tuple]) -> list[int]:
@@ -552,16 +570,17 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
     neighbours' (:func:`_off_keys`), drop in place, with a warning, the line
     of the one candidate: a key whose drop leaves the rest on each other's
     (of four keys or more), not on the line of the two keys on either side,
-    off itself if any such key is, and not below the line of the keys it is
-    checked against (a disturbed key reads slower). The key reads between
-    its neighbours (a dropped depth is ``None``). A refusal repeats on each
-    measurement of a steady wiggle: three keys, or four with no candidate
-    to drop, cannot tell a disturbed key from a roofline's knee or a wiggle,
-    and their lines are kept, with a warning.
+    and not below the line of the keys it is checked against (a disturbed
+    key reads slower). The key reads between its neighbours (a dropped depth
+    is ``None``). A refusal repeats on each measurement of a steady wiggle:
+    three keys, or four with no candidate to drop, cannot tell a disturbed
+    key from a roofline's knee or a wiggle, and their lines are kept, with a
+    warning; so are those of a candidate below that line but between the
+    lines of the two keys on either side (:func:`_knee`).
 
     Raises:
-        ValueError: Of more keys, no candidate to drop, or more than one:
-            names the keys to measure again.
+        ValueError: Of more keys, no candidate to drop (but a knee), or more
+            than one: names the keys to measure again.
     """
     for term in _terms(graph):
         name = term if term == "depth" else f"width {term}"
@@ -579,30 +598,31 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
             if not _off_keys(nodes[:i] + nodes[i + 1 :])
         ]
         # A clean key beside disturbed ones may be a drop that leaves them on
-        # the rest's lines: one on either side's line is no candidate. A few
-        # percent of noise on two keys throws the line extrapolated to the end
-        # key beside them off, where the keys between are on their
-        # neighbours': the keys off are the candidates, if any is.
+        # the rest's lines: one on either side's line is no candidate.
         cands = [
             i
             for i in fits
             if not (i >= 2 and _on(nodes[i], *nodes[i - 2 : i]))
             and not (i + 2 < n and _on(nodes[i], *nodes[i + 1 : i + 3]))
         ]
-        cands = [i for i in cands if keys[i] in off] or cands
         # The keys each candidate is checked against (:func:`_off_keys`).
         beside = {
             i: [1, 2] if i == 0 else [n - 3, n - 2] if i == n - 1 else [i - 1, i + 1]
             for i in cands
         }
-        drop = cands[0] if len(cands) == 1 else None
+        drop, knee = cands[0] if len(cands) == 1 else None, False
         if drop is not None and _below(nodes[drop], *(nodes[j] for j in beside[drop])):
-            drop = None
-        if drop is None and n <= 4:
+            drop, knee = None, _knee(nodes, drop)
+        if drop is None and (n <= 4 or knee):
+            why = (
+                f"batch size {keys[cands[0]]}'s line reads as a roofline's knee"
+                if knee
+                else "of too few batch sizes to tell a disturbed one from a "
+                "roofline's knee"
+            )
             logger.warning(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
-                f"{off} are off their neighbours', of too few batch sizes to "
-                "tell a disturbed one from a roofline's knee: kept"
+                f"{off} are off their neighbours', {why}: kept"
             )
             continue
         if drop is None:
