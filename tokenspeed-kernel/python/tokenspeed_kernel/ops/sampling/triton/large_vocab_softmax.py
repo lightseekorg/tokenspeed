@@ -840,17 +840,7 @@ def triton_sparse_large_vocab_softmax(
     return output
 
 
-@register_kernel(
-    "sampling",
-    "large_vocab_softmax_deferred",
-    name="triton_large_vocab_softmax_deferred",
-    solution="triton",
-    signatures=format_signatures(
-        "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
-    ),
-    priority=Priority.PORTABLE,
-)
-def triton_large_vocab_softmax_deferred(
+def _launch_deferred_softmax(
     logits: torch.Tensor,
     output: torch.Tensor,
     *,
@@ -858,32 +848,33 @@ def triton_large_vocab_softmax_deferred(
     top_ks: torch.Tensor,
     top_ps: torch.Tensor,
     enable_pdl: bool,
+    materialize_filtered: bool,
 ) -> tuple[torch.Tensor, DeferredTargetProbs]:
-    """Compute deferred large-vocab softmax, materializing filtered rows only.
+    """Validate inputs and run deferred two-pass large-vocab softmax.
 
-    Greedy rows (``top_k == 1``) and uncut stochastic rows (``top_k > 128``
-    and ``top_p >= 1.0``) leave ``output`` untouched and record compact
-    per-row descriptors in ``DeferredTargetProbs`` from tile 0 of pass 2.
-    Filtered rows materialize dense FP32 probabilities in ``output`` for
-    in-place Top-K/Top-P renormalization. Partial scratch and row descriptors
-    are allocated per call so no device memory persists after release.
+    When ``materialize_filtered`` is True, pass 2 launches across all vocab
+    tiles and writes FP32 probabilities into ``output`` in place for filtered
+    rows only while tile 0 populates ``DeferredTargetProbs`` descriptors. When
+    ``materialize_filtered`` is False, pass 2 launches tile 0 only and leaves
+    ``output`` untouched (callers must guarantee every row is greedy or uncut).
 
     Args:
         logits: 2D CUDA tensor ``[rows, vocab]`` in BF16, FP16, or FP32 with
             unit column stride (padded row strides are supported).
         output: Preallocated 2D FP32 CUDA tensor ``[rows, vocab]`` on the
-            logits device with unit column stride and non-overlapping rows
-            (``stride(0) >= vocab`` when ``rows > 1``), written in place for
-            filtered rows only.
+            logits device with unit column stride and non-overlapping rows.
+            Written in place for filtered rows when ``materialize_filtered``
+            is True; untouched when False.
         temp_arr: Contiguous 1D FP32 per-row temperatures ``[rows]``.
         top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
         top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
         enable_pdl: Whether to launch with programmatic dependent launch.
+        materialize_filtered: Launch all pass-2 tiles to materialize filtered
+            rows when True, or launch tile 0 only when False.
 
     Returns:
-        ``(output, deferred)`` where ``output`` holds dense probabilities for
-        filtered rows and ``deferred`` holds ``logits``, ``row_state``, and
-        ``row_stats`` for on-demand evaluation of uncut and greedy rows.
+        ``(output, deferred)`` with populated ``DeferredTargetProbs``
+        descriptors.
     """
     if not logits.is_cuda or logits.ndim != 2 or logits.stride(1) != 1:
         raise ValueError(
@@ -979,7 +970,8 @@ def triton_large_vocab_softmax_deferred(
             num_warps=8,
             **launch_options,
         )
-        _triton_softmax_pass2_deferred[(rows, tiles)](
+        pass2_tiles = tiles if materialize_filtered else 1
+        _triton_softmax_pass2_deferred[(rows, pass2_tiles)](
             logits,
             temp_arr,
             top_ks,
@@ -1001,3 +993,110 @@ def triton_large_vocab_softmax_deferred(
             **launch_options,
         )
     return output, deferred
+
+
+@register_kernel(
+    "sampling",
+    "large_vocab_softmax_deferred",
+    name="triton_large_vocab_softmax_deferred",
+    solution="triton",
+    signatures=format_signatures(
+        "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_large_vocab_softmax_deferred(
+    logits: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    temp_arr: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, DeferredTargetProbs]:
+    """Compute deferred large-vocab softmax, materializing filtered rows only.
+
+    Greedy rows (``top_k == 1``) and uncut stochastic rows (``top_k > 128``
+    and ``top_p >= 1.0``) leave ``output`` untouched and record compact
+    per-row descriptors in ``DeferredTargetProbs`` from tile 0 of pass 2.
+    Filtered rows materialize dense FP32 probabilities in ``output`` for
+    in-place Top-K/Top-P renormalization. Partial scratch and row descriptors
+    are allocated per call so no device memory persists after release.
+
+    Args:
+        logits: 2D CUDA tensor ``[rows, vocab]`` in BF16, FP16, or FP32 with
+            unit column stride (padded row strides are supported).
+        output: Preallocated 2D FP32 CUDA tensor ``[rows, vocab]`` on the
+            logits device with unit column stride and non-overlapping rows
+            (``stride(0) >= vocab`` when ``rows > 1``), written in place for
+            filtered rows only.
+        temp_arr: Contiguous 1D FP32 per-row temperatures ``[rows]``.
+        top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
+        top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
+        enable_pdl: Whether to launch with programmatic dependent launch.
+
+    Returns:
+        ``(output, deferred)`` where ``output`` holds dense probabilities for
+        filtered rows and ``deferred`` holds ``logits``, ``row_state``, and
+        ``row_stats`` for on-demand evaluation of uncut and greedy rows.
+    """
+    return _launch_deferred_softmax(
+        logits,
+        output,
+        temp_arr=temp_arr,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=enable_pdl,
+        materialize_filtered=True,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "large_vocab_softmax_deferred_uncut",
+    name="triton_large_vocab_softmax_deferred_uncut",
+    solution="triton",
+    signatures=format_signatures(
+        "logits", "dense", {torch.float16, torch.bfloat16, torch.float32}
+    ),
+    priority=Priority.PORTABLE,
+)
+def triton_large_vocab_softmax_deferred_uncut(
+    logits: torch.Tensor,
+    output: torch.Tensor,
+    *,
+    temp_arr: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, DeferredTargetProbs]:
+    """Compute deferred large-vocab softmax when every row is greedy or uncut.
+
+    Launches only tile 0 per row in pass 2 (recording greedy winners and uncut
+    log-sum-exp stats in ``DeferredTargetProbs`` without launching dead tiles
+    for filtered-row materialization). Callers must guarantee every row has
+    ``top_k == 1`` or ``top_k > 128 and top_p >= 1.0``.
+
+    Args:
+        logits: 2D CUDA tensor ``[rows, vocab]`` in BF16, FP16, or FP32 with
+            unit column stride (padded row strides are supported).
+        output: Preallocated 2D FP32 CUDA tensor ``[rows, vocab]`` on the
+            logits device with unit column stride and non-overlapping rows
+            (left untouched).
+        temp_arr: Contiguous 1D FP32 per-row temperatures ``[rows]``.
+        top_ks: Contiguous 1D int32 per-row top-k limits ``[rows]``.
+        top_ps: Contiguous 1D FP32 per-row top-p thresholds ``[rows]``.
+        enable_pdl: Whether to launch with programmatic dependent launch.
+
+    Returns:
+        ``(output, deferred)`` with compact per-row descriptors for every row.
+    """
+    return _launch_deferred_softmax(
+        logits,
+        output,
+        temp_arr=temp_arr,
+        top_ks=top_ks,
+        top_ps=top_ps,
+        enable_pdl=enable_pdl,
+        materialize_filtered=False,
+    )

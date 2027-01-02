@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.sampling import (
     FUSED_SMALL_K_MAX_K,
     FUSED_SMALL_K_MAX_VOCAB,
     FUSED_SMALL_K_MIN_VOCAB,
+    FUSED_TOPK_TOPP_MAX_K,
 )
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import (
@@ -61,6 +62,7 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     top_p_renorm_prob,
     try_verify_softmax,
     try_verify_softmax_deferred,
+    try_verify_softmax_deferred_uncut,
     verify_softmax_deferred_supports,
 )
 from tokenspeed_kernel.ops.sampling.triton import gather_and_expand_scalars
@@ -73,6 +75,7 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
 from tokenspeed.runtime.execution.slot_state import aligned_slot_state_bytes
 from tokenspeed.runtime.sampling.backends.base import (
     CUDA_GRAPH_VARIANT_DEFAULT,
+    CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
     SPECULATIVE_ACCEPT_THRESHOLD_ACC,
     SPECULATIVE_ACCEPT_THRESHOLD_SINGLE,
     SamplingBackend,
@@ -160,6 +163,10 @@ class FlashInferSamplingBackend(SamplingBackend):
         self._init_shared_buffers(config)
         self._init_pool_scalars(config)
         self._tree_sampler = TreeRejectionSampler(self._dp_max_pad_bs, config.device)
+        self._dspark_uncut_variant_enabled: bool = False
+        self._dspark_batch_all_uncut: bool = False
+        self._dspark_uncut_epoch: int = -1
+        self._dspark_capture_uncut: bool | None = None
         # Auto-routing state for direct-from-logits small-K fusion (both eager
         # and CUDA-graph variant selection). Refreshed only when batch
         # membership changes in prepare_step().
@@ -508,6 +515,12 @@ class FlashInferSamplingBackend(SamplingBackend):
             when every row of ``probs`` is materialized.
         """
         if can_defer and self._uses_fused_filter(logits):
+            if self.dspark_batch_all_uncut():
+                deferred_result = try_verify_softmax_deferred_uncut(
+                    logits, temperatures, top_ks, top_ps
+                )
+                if deferred_result is not None:
+                    return deferred_result
             deferred_result = try_verify_softmax_deferred(
                 logits, temperatures, top_ks, top_ps
             )
@@ -729,6 +742,21 @@ class FlashInferSamplingBackend(SamplingBackend):
         # kernel, and restore _TOP_K_DISABLED on the default route.
         self._top_k_pool[0].fill_(1 if enabled else _TOP_K_DISABLED)
 
+    @staticmethod
+    def _is_dspark_uncut_params(sp: SamplingParams) -> bool:
+        """Match ``dspark_markov._record_direct`` on host SamplingParams."""
+        return sp.top_k == 1 or (sp.top_k > FUSED_TOPK_TOPP_MAX_K and sp.top_p >= 1.0)
+
+    def enable_dspark_uncut_graph_variant(self) -> None:
+        """Enable a zero-IF-node decode graph variant for uncut DSpark."""
+        self._dspark_uncut_variant_enabled = True
+
+    def dspark_batch_all_uncut(self) -> bool:
+        """Return whether the active DSpark step skips top-k/top-p filtering."""
+        if self._dspark_capture_uncut is not None:
+            return self._dspark_capture_uncut
+        return self._dspark_uncut_variant_enabled and self._dspark_batch_all_uncut
+
     def prepare_step(
         self,
         admission_ids: Sequence[int],
@@ -736,6 +764,7 @@ class FlashInferSamplingBackend(SamplingBackend):
         sampling_params_list: list[SamplingParams],
         num_tokens_per_req: int = 1,
     ) -> None:
+        self._dspark_capture_uncut = None
         super().prepare_step(
             admission_ids,
             request_pool_indices,
@@ -753,19 +782,29 @@ class FlashInferSamplingBackend(SamplingBackend):
             )
             self._set_small_k_mode(all_small_k)
             self._small_k_epoch = self._batch_composition_epoch
+        if (
+            self._dspark_uncut_variant_enabled
+            and self._dspark_uncut_epoch != self._batch_composition_epoch
+        ):
+            self._dspark_batch_all_uncut = all(
+                self._is_dspark_uncut_params(sp) for sp in sampling_params_list
+            )
+            self._dspark_uncut_epoch = self._batch_composition_epoch
 
     def prepare_capture(self, bs: int, num_tokens_per_req: int = 1) -> None:
         self._set_small_k_mode(False)
         self._small_k_epoch = -1
+        self._dspark_capture_uncut = None
+        self._dspark_uncut_epoch = -1
         super().prepare_capture(bs=bs, num_tokens_per_req=num_tokens_per_req)
 
     def cuda_graph_capture_variants(self, num_tokens_per_req: int) -> tuple[str, ...]:
+        variants: list[str] = [CUDA_GRAPH_VARIANT_DEFAULT]
         if self._can_use_fused_small_k_verify(num_tokens_per_req):
-            return (
-                CUDA_GRAPH_VARIANT_DEFAULT,
-                CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K,
-            )
-        return (CUDA_GRAPH_VARIANT_DEFAULT,)
+            variants.append(CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K)
+        if self._dspark_uncut_variant_enabled and num_tokens_per_req > 1:
+            variants.append(CUDA_GRAPH_VARIANT_DSPARK_UNCUT)
+        return tuple(variants)
 
     def prepare_capture_variant(
         self,
@@ -777,15 +816,27 @@ class FlashInferSamplingBackend(SamplingBackend):
             raise ValueError(f"Unsupported CUDA graph variant: {variant}")
         self.prepare_capture(bs=bs, num_tokens_per_req=num_tokens_per_req)
         self._set_small_k_mode(variant == CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K)
+        self._dspark_capture_uncut = variant == CUDA_GRAPH_VARIANT_DSPARK_UNCUT
         # Force refresh on the next real prepare_step even if admissions repeat.
         self._small_k_epoch = -1
+        self._dspark_uncut_epoch = -1
 
     def cuda_graph_replay_variant(self, num_tokens_per_req: int) -> str:
         if self._all_small_k_batch and self._can_use_fused_small_k_verify(
             num_tokens_per_req
         ):
             return CUDA_GRAPH_VARIANT_FLASHINFER_SMALL_K
+        if (
+            self._dspark_uncut_variant_enabled
+            and num_tokens_per_req > 1
+            and self._dspark_batch_all_uncut
+        ):
+            return CUDA_GRAPH_VARIANT_DSPARK_UNCUT
         return CUDA_GRAPH_VARIANT_DEFAULT
+
+    def reset_capture_state(self) -> None:
+        super().reset_capture_state()
+        self._dspark_capture_uncut = None
 
     def _prepare_step_hook(
         self,

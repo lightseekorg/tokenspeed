@@ -51,6 +51,7 @@ from tokenspeed_kernel.thirdparty.deepgemm import (
     cublaslt_gemm_nt_add_inplace,
     has_cublaslt_gemm_nt,
 )
+from tokenspeed_kernel.warmup import kernel_launcher, register_triton_warmup
 
 __all__ = [
     "DsparkMarkovSampleWorkspace",
@@ -208,6 +209,16 @@ def _dspark_markov_init_kernel(
         k_mask = k_offs < rank
         vals = tl.load(src_base + k_offs, mask=k_mask, other=0.0)
         tl.store(dst_base + k_offs, vals, mask=k_mask)
+
+
+register_triton_warmup(
+    _dspark_markov_init_kernel,
+    variants=lambda bound: (
+        ({"track_any_filtered": (False, True)},)
+        if bound["any_filtered_ptr"].dtype == torch.bool
+        else ()
+    ),
+)
 
 
 @triton.jit(
@@ -1223,6 +1234,7 @@ def _dspark_markov_softmax_impl(
     mutate_logits: bool,
     write_slots: torch.Tensor | None = None,
     draft_probs: torch.Tensor | None = None,
+    track_any_filtered: bool,
 ) -> torch.Tensor:
     """Normalize Markov logits and optionally record rows that skip filtering.
 
@@ -1250,6 +1262,8 @@ def _dspark_markov_softmax_impl(
             intermediate logits through ``workspace.probs``.
         write_slots: Destination slot per row for direct recording.
         draft_probs: FP32 proposal table for direct recording.
+        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
+            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]``. With direct recording only rows
@@ -1272,14 +1286,16 @@ def _dspark_markov_softmax_impl(
         return workspace.probs[:0]
 
     num_blocks = triton.cdiv(vocab_size, workspace.block_size_v)
-    track_any_filtered = (
-        workspace.draw_stats is not None and workspace.any_filtered is not None
+    should_track_any_filtered = (
+        track_any_filtered
+        and workspace.draw_stats is not None
+        and workspace.any_filtered is not None
     )
     if prepare_step_inputs:
-        if track_any_filtered:
+        if should_track_any_filtered:
             assert workspace.any_filtered is not None
             workspace.any_filtered.zero_()
-        _dspark_markov_init_kernel[(rows,)](
+        kernel_launcher(_dspark_markov_init_kernel, (rows,))(
             anchor_ids,
             slots,
             temperature_pool,
@@ -1292,7 +1308,11 @@ def _dspark_markov_softmax_impl(
             workspace.top_ks,
             workspace.top_ps,
             workspace.seeds,
-            workspace.any_filtered if track_any_filtered else workspace.top_ks,
+            (
+                workspace.any_filtered
+                if workspace.any_filtered is not None
+                else workspace.top_ks
+            ),
             rows,
             embedding.shape[0],
             rank,
@@ -1302,7 +1322,7 @@ def _dspark_markov_softmax_impl(
             workspace.markov_embed.stride(0),
             COPY_K=_COPY_K,
             max_top_k=FUSED_TOPK_TOPP_MAX_K,
-            track_any_filtered=track_any_filtered,
+            track_any_filtered=should_track_any_filtered,
         )
 
     use_pdl = (
@@ -1392,6 +1412,7 @@ def triton_dspark_markov_softmax(
     prepare_step_inputs: bool,
     write_slots: torch.Tensor | None = None,
     draft_probs: torch.Tensor | None = None,
+    track_any_filtered: bool,
 ) -> torch.Tensor:
     """Normalize Markov logits without mutating ``base_logits``.
 
@@ -1413,6 +1434,8 @@ def triton_dspark_markov_softmax(
             before running the step (required on ``step == 0``).
         write_slots: Destination slot per row for direct recording.
         draft_probs: FP32 proposal table for direct recording.
+        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
+            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]`` populated with normalized probabilities
@@ -1435,6 +1458,7 @@ def triton_dspark_markov_softmax(
         mutate_logits=False,
         write_slots=write_slots,
         draft_probs=draft_probs,
+        track_any_filtered=track_any_filtered,
     )
 
 
@@ -1465,6 +1489,7 @@ def triton_dspark_markov_softmax_inplace(
     prepare_step_inputs: bool,
     write_slots: torch.Tensor | None = None,
     draft_probs: torch.Tensor | None = None,
+    track_any_filtered: bool,
 ) -> torch.Tensor:
     """Normalize Markov logits, accumulating bias into ``base_logits`` in place.
 
@@ -1492,6 +1517,8 @@ def triton_dspark_markov_softmax_inplace(
             before running the step (required on ``step == 0``).
         write_slots: Destination slot per row for direct recording.
         draft_probs: FP32 proposal table for direct recording.
+        track_any_filtered: Populate ``workspace.any_filtered`` during step-0
+            metadata gather. Pass False on uncut graph variants.
 
     Returns:
         FP32 ``workspace.probs[:rows]`` populated with normalized probabilities
@@ -1514,6 +1541,7 @@ def triton_dspark_markov_softmax_inplace(
         mutate_logits=True,
         write_slots=write_slots,
         draft_probs=draft_probs,
+        track_any_filtered=track_any_filtered,
     )
 
 

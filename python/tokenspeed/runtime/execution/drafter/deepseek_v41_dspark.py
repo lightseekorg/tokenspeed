@@ -524,17 +524,22 @@ class DeepseekV41DSpark(BaseDrafter):
         # Packing changes the target layout only. The Markov walk always
         # writes every conditional proposal in the fixed-width slot.
         vocab_size = int(self.vocab_size)
+        max_rows = int(self.input_buffers.max_bs)
+        topk_topp_workspace_bytes = sampling_backend.dspark_topk_topp_workspace_size(
+            max_rows, vocab_size
+        )
+        if topk_topp_workspace_bytes > 0:
+            sampling_backend.enable_dspark_uncut_graph_variant()
         self._sampled_workspace = dspark_sampled_workspace(
-            max_rows=int(self.input_buffers.max_bs),
+            max_rows=max_rows,
             vocab_size=vocab_size,
             rank=int(self.model.markov_embedding.embedding_dim),
             embed_dtype=self.model.markov_embedding.weight.dtype,
             pools=sampling_backend.speculative_sampling_pools(),
-            topk_topp_workspace_bytes=sampling_backend.dspark_topk_topp_workspace_size(
-                int(self.input_buffers.max_bs), vocab_size
-            ),
+            topk_topp_workspace_bytes=topk_topp_workspace_bytes,
             renorm_probs=sampling_backend.renorm_dspark_probabilities,
             device=self.device,
+            is_batch_uncut=sampling_backend.dspark_batch_all_uncut,
         )
 
     def export_slot_state(self, slot, out, stream, *, admission_id: int) -> None:
@@ -604,6 +609,14 @@ class DeepseekV41DSpark(BaseDrafter):
         step = min(bs, self.verify_graph_token_step)
         full = bs * self.spec_num_tokens
         return tuple(dict.fromkeys((*range(bs, full, step), full)))
+
+    def decode_graph_query_variant_supported(self, variant: str) -> bool:
+        """Return whether packed query-capacity graphs support ``variant``."""
+        from tokenspeed.runtime.sampling.backends.base import (
+            CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        )
+
+        return variant != CUDA_GRAPH_VARIANT_DSPARK_UNCUT
 
     def prepare_decode_graph_token_capture_layout(
         self, *, bs: int, query_tokens: int

@@ -194,6 +194,7 @@ def _workspace(backend: FlashInferSamplingBackend, rows: int) -> DsparkSampledWo
         topk_topp_workspace_bytes=backend.dspark_topk_topp_workspace_size(rows, VOCAB),
         renorm_probs=backend.renorm_dspark_probabilities,
         device=torch.device("cuda"),
+        is_batch_uncut=None,
     )
 
 

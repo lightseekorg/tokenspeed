@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.sampling.flashinfer import (
     sparse_softmax_batch_invariant,
     try_verify_softmax,
     try_verify_softmax_deferred,
+    try_verify_softmax_deferred_uncut,
 )
 from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_softmax_pass1,
@@ -47,9 +48,10 @@ from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
     _triton_sparse_softmax_pass2,
     triton_large_vocab_softmax,
     triton_large_vocab_softmax_deferred,
+    triton_large_vocab_softmax_deferred_uncut,
     triton_sparse_large_vocab_softmax,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import select_kernel
 from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import softmax as cuda_softmax
@@ -963,3 +965,108 @@ def test_deferred_verify_softmax_uses_int64_row_offsets(device: str) -> None:
     assert reconstructed[1, vocab - 3].item() == pytest.approx(1.0, abs=1e-5)
     assert reconstructed[1, 0].item() < 1e-6
     assert out[0, 0].item() == pytest.approx(1.0 / vocab, rel=1e-4)
+
+
+def test_try_verify_softmax_deferred_uncut_parity_and_graph_replay(
+    device: str,
+) -> None:
+    """Uncut deferred softmax matches deferred softmax with zero recompiles."""
+    selected = select_kernel(
+        "sampling",
+        "large_vocab_softmax_deferred_uncut",
+        format_signature(logits=dense_tensor_format(torch.bfloat16)),
+    )
+    assert selected.name == "triton_large_vocab_softmax_deferred_uncut"
+    assert selected.impl is triton_large_vocab_softmax_deferred_uncut
+
+    torch.manual_seed(23)
+    vocab = 129280
+    max_rows = 33
+    logits = torch.randn((max_rows, vocab), dtype=torch.bfloat16, device=device)
+    temps = torch.linspace(0.6, 1.4, max_rows, device=device)
+    top_k_off = 1 << 30
+    top_ks = torch.full((max_rows,), top_k_off, dtype=torch.int32, device=device)
+    top_ks[::4] = 1
+    top_ps = torch.ones((max_rows,), dtype=torch.float32, device=device)
+
+    # Warmup once; verify small-vocab rejection returns None.
+    assert (
+        try_verify_softmax_deferred_uncut(logits[:4], temps[:4], top_ks[:4], top_ps[:4])
+        is not None
+    )
+    assert (
+        try_verify_softmax_deferred_uncut(
+            logits[:4, :65535].contiguous(), temps[:4], top_ks[:4], top_ps[:4]
+        )
+        is None
+    )
+
+    with assert_no_triton_compile(
+        _triton_softmax_pass1, _triton_softmax_pass2_deferred
+    ):
+        for rows in (1, 16, max_rows):
+            got_res = try_verify_softmax_deferred_uncut(
+                logits[:rows], temps[:rows], top_ks[:rows], top_ps[:rows]
+            )
+            ref_res = try_verify_softmax_deferred(
+                logits[:rows], temps[:rows], top_ks[:rows], top_ps[:rows]
+            )
+            assert got_res is not None and ref_res is not None
+            got_out, got_def = got_res
+            ref_out, ref_def = ref_res
+            torch.testing.assert_close(
+                got_def.row_state, ref_def.row_state, rtol=0, atol=0
+            )
+            uncut_mask = got_def.row_state == DEFERRED_TARGET_UNCUT
+            if uncut_mask.any():
+                torch.testing.assert_close(
+                    got_def.row_stats[uncut_mask],
+                    ref_def.row_stats[uncut_mask],
+                    rtol=0,
+                    atol=0,
+                )
+            torch.testing.assert_close(
+                materialize_deferred_rows_torch(got_out, got_def),
+                materialize_deferred_rows_torch(ref_out, ref_def),
+                rtol=0,
+                atol=0,
+            )
+
+        # Verify output buffer is left untouched under direct kernel call.
+        sentinel = torch.full((4, vocab), 7.5, dtype=torch.float32, device=device)
+        out_u, def_u = triton_large_vocab_softmax_deferred_uncut(
+            logits[:4],
+            sentinel,
+            temp_arr=temps[:4],
+            top_ks=top_ks[:4],
+            top_ps=top_ps[:4],
+            enable_pdl=pdl_enabled(),
+        )
+        assert (out_u == 7.5).all()
+        assert int(def_u.row_state[0].item()) >= 0
+        assert int(def_u.row_state[1].item()) == DEFERRED_TARGET_UNCUT
+
+        # Replay one captured graph across open and greedy batches.
+        g_rows = 8
+        g_logits = logits[:g_rows].clone()
+        g_temps = temps[:g_rows].clone()
+        g_ks = top_ks[:g_rows].clone()
+        g_ps = top_ps[:g_rows].clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_res = try_verify_softmax_deferred_uncut(g_logits, g_temps, g_ks, g_ps)
+            assert g_res is not None
+            g_out, g_deferred = g_res
+        for mode in ("open", "greedy", "mixed_uncut_greedy"):
+            g_ks.fill_(top_k_off)
+            g_ps.fill_(1.0)
+            if mode == "greedy":
+                g_ks.fill_(1)
+            elif mode == "mixed_uncut_greedy":
+                g_ks[::2] = 1
+            graph.replay()
+            got = materialize_deferred_rows_torch(g_out, g_deferred)
+            ref = try_verify_softmax(g_logits, g_temps, g_ks)
+            assert ref is not None
+            torch.testing.assert_close(got, ref, rtol=1e-6, atol=1e-7)
+        graph.reset()

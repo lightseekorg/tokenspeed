@@ -2270,6 +2270,88 @@ def test_fine_verify_graph_capture_plan_and_keys():
     runner._decode_query_tokens = 192
     assert runner._cuda_graph_key(32) == ("default", 32)
 
+    # With an uncut-enabled FlashInferSamplingBackend, dspark_uncut is captured
+    # only at full query capacity; packed query steps fall back to default.
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        SamplingBackendConfig,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    fi_backend = FlashInferSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="per-request",
+            logprob_order="softmax",
+            enable_packed_verify=False,
+            max_bs=32,
+            max_draft_tokens_per_req=6,
+            max_req_pool_size=64,
+            vocab_size=128,
+            device=torch.device("cpu"),
+        )
+    )
+    fi_backend.enable_dspark_uncut_graph_variant()
+    fi_backend.prepare_step(
+        [1],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1)],
+        num_tokens_per_req=6,
+    )
+    runner.sampling_backend = fi_backend
+    uncut_plans = {bs: runner._cuda_graph_capture_plans(bs) for bs in runner.capture_bs}
+    for bs in runner.capture_bs:
+        full_q = bs * runner.max_tokens_per_req
+        assert [
+            plan.query_tokens
+            for plan in uncut_plans[bs]
+            if plan.sampler_variant == CUDA_GRAPH_VARIANT_DSPARK_UNCUT
+        ] == [full_q]
+    runner.graphs = {}
+    for items in uncut_plans.values():
+        for plan in items:
+            runner.graphs[plan.graph_key] = object()
+    runner._decode_query_tokens = 152
+    assert runner._cuda_graph_key(32) == ("default:query152", 32)
+    runner._decode_query_tokens = 192
+    assert runner._cuda_graph_key(32) == ("dspark_uncut", 32)
+
+    # Sonic's whole-verify variant is still captured and replayed at packed
+    # query capacities because decode_graph_query_variant_supported rejects only
+    # dspark_uncut.
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    sonic = SonicSamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="torch",
+            enable_packed_verify=False,
+            max_bs=32,
+            max_draft_tokens_per_req=6,
+            max_req_pool_size=64,
+            vocab_size=512,
+            device="cpu",
+        )
+    )
+    sonic.prepare_step(
+        [1],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1)],
+        num_tokens_per_req=6,
+    )
+    runner.sampling_backend = sonic
+    sonic_plans = {bs: runner._cuda_graph_capture_plans(bs) for bs in runner.capture_bs}
+    runner.graphs = {}
+    for items in sonic_plans.values():
+        for plan in items:
+            runner.graphs[plan.graph_key] = object()
+    runner._decode_query_tokens = 152
+    assert runner._cuda_graph_key(32) == ("sonic_whole_verify:query152", 32)
+
 
 @pytest.fixture(autouse=True)
 def adaptive_test_small_batches(monkeypatch):
@@ -2842,6 +2924,30 @@ def test_bind_sampling_backend_contracts_for_sonic():
             adaptive=False, runtime_states=unallocated_states
         ).bind_sampling_backend(greedy)
 
+    # Binding FlashInfer when the fused Top-K/Top-P workspace is unavailable
+    # (CPU or small vocab) must not enable the dspark_uncut graph variant.
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    fi_cpu = FlashInferSamplingBackend(sonic_cfg)
+    assert fi_cpu.dspark_topk_topp_workspace_size(4, vocab) == 0
+    _drafter(adaptive=False).bind_sampling_backend(fi_cpu)
+    assert CUDA_GRAPH_VARIANT_DSPARK_UNCUT not in fi_cpu.cuda_graph_capture_variants(
+        width
+    )
+    fi_cpu.prepare_step(
+        [1],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1)],
+        num_tokens_per_req=width,
+    )
+    assert not fi_cpu.dspark_batch_all_uncut()
+
     local_mass_states = RuntimeStates(pool, vocab, vocab, width, device="cpu")
     local_mass_states.local_draft_mass = lambda rows, tokens: torch.ones_like(
         tokens, dtype=torch.float32
@@ -2851,6 +2957,194 @@ def test_bind_sampling_backend_contracts_for_sonic():
         _drafter(
             adaptive=False, runtime_states=local_mass_states
         ).bind_sampling_backend(sonic)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_bind_sampling_backend_enables_uncut_variant_with_fused_workspace():
+    """Verify bind_sampling_backend gates dspark_uncut on fused filter."""
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        SamplingBackendConfig,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    vocab, pool, width = 1024, 6, 5
+    device = torch.device("cuda:0")
+    states = RuntimeStates(pool, vocab, vocab, width, device=device)
+    states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+
+    drafter = DeepseekV41DSpark.__new__(DeepseekV41DSpark)
+    drafter.device = device
+    drafter.vocab_size = vocab
+    drafter.spec_num_tokens = width
+    drafter.spec_num_steps = width - 1
+    drafter.runtime_states = states
+    drafter.input_buffers = InputBuffers(4, 4 * width, pool, device=device)
+    drafter.draft_model = SimpleNamespace(
+        mapping=SimpleNamespace(attn=SimpleNamespace(tp_size=1))
+    )
+    drafter.model = SimpleNamespace(
+        markov_embedding=SimpleNamespace(
+            embedding_dim=8, weight=SimpleNamespace(dtype=torch.bfloat16)
+        ),
+        markov_projection=SimpleNamespace(
+            num_embeddings_per_partition=vocab, tp_size=1
+        ),
+    )
+    drafter.block_size = width - 1
+    drafter.adaptive_verify = None
+    drafter.candidates = None
+    drafter.partials = None
+    drafter._sampled_workspace = None
+
+    fi_cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="softmax",
+        enable_packed_verify=False,
+        max_bs=4,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=pool,
+        vocab_size=vocab,
+        device=device,
+    )
+    fi_cuda = FlashInferSamplingBackend(fi_cfg)
+    has_fused_ws = fi_cuda.dspark_topk_topp_workspace_size(4, vocab) > 0
+    drafter.bind_sampling_backend(fi_cuda)
+    assert (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT in fi_cuda.cuda_graph_capture_variants(width)
+    ) == has_fused_ws
+    fi_cuda.prepare_step(
+        [1],
+        [1],
+        [SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1)],
+        num_tokens_per_req=width,
+    )
+    assert fi_cuda.dspark_batch_all_uncut() == has_fused_ws
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="requires NVIDIA CUDA",
+)
+@torch.inference_mode()
+def test_flashinfer_verify_uncut_variant_matches_default_on_gpu():
+    """Verify uncut FlashInfer verify matches default eagerly and in graphs."""
+    from tokenspeed_kernel.ops.sampling.flashinfer import (
+        verify_softmax_deferred_supports,
+    )
+
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        SamplingBackendConfig,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    device = torch.device("cuda:0")
+    bs, width, pool, vocab = 4, 5, 8, 129280
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
+        max_bs=bs,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=pool,
+        vocab_size=vocab,
+        device=device,
+    )
+    ref_backend = FlashInferSamplingBackend(cfg)
+    uncut_backend = FlashInferSamplingBackend(cfg)
+    uncut_backend.enable_dspark_uncut_graph_variant()
+
+    torch.manual_seed(73)
+    logits = torch.randn((bs * width, vocab), dtype=torch.bfloat16, device=device)
+    if not uncut_backend._uses_fused_filter(logits):
+        pytest.skip("fused Top-K/Top-P filter unavailable")
+    assert verify_softmax_deferred_supports(logits)
+    candidates = torch.randint(0, vocab, (bs, width), dtype=torch.int32, device=device)
+    draft_probs = torch.softmax(
+        torch.randn((pool + 1, width, vocab), dtype=torch.float32, device=device),
+        dim=-1,
+    )
+    req_pool_indices = torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device)
+    valid_cache_lengths = torch.full((pool + 1,), 16, dtype=torch.int32, device=device)
+    sampling_info = SamplingBatchInfo(
+        req_pool_indices=req_pool_indices,
+        valid_cache_lengths=valid_cache_lengths,
+        draft_probs=draft_probs,
+        vocab_size=vocab,
+        device=device,
+    )
+    logits_output = LogitsProcessorOutput(next_token_logits=logits)
+    params = [
+        SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=11),
+        SamplingParams(temperature=0.0, seed=12),
+        SamplingParams(temperature=1.1, top_k=-1, top_p=1.0, seed=13),
+        SamplingParams(temperature=0.6, top_k=-1, top_p=1.0, seed=14),
+    ]
+
+    # Eager parity: both backends see identical inputs and coins.
+    ref_backend.prepare_step([1, 2, 3, 4], [1, 2, 3, 4], params, width)
+    uncut_backend.prepare_step([1, 2, 3, 4], [1, 2, 3, 4], params, width)
+    assert uncut_backend.dspark_batch_all_uncut()
+    assert not ref_backend.dspark_batch_all_uncut()
+
+    ref_tokens, ref_acc = ref_backend.verify(
+        logits_output, sampling_info, candidates, tree=None
+    )
+    uncut_tokens, uncut_acc = uncut_backend.verify(
+        logits_output, sampling_info, candidates, tree=None
+    )
+    torch.testing.assert_close(uncut_tokens, ref_tokens, rtol=0, atol=0)
+    torch.testing.assert_close(uncut_acc, ref_acc, rtol=0, atol=0)
+
+    # CUDA graph capture and replay parity on identical inputs and coins.
+    g_logits = logits.clone()
+    g_candidates = candidates.clone()
+    g_out_logits = LogitsProcessorOutput(next_token_logits=g_logits)
+
+    ref_backend.prepare_capture_variant(bs, width, CUDA_GRAPH_VARIANT_DEFAULT)
+    uncut_backend.prepare_capture_variant(bs, width, CUDA_GRAPH_VARIANT_DSPARK_UNCUT)
+    assert uncut_backend.dspark_batch_all_uncut()
+    ref_graph = torch.cuda.CUDAGraph()
+    uncut_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(ref_graph):
+        g_ref_tokens, g_ref_acc = ref_backend.verify(
+            g_out_logits, sampling_info, g_candidates, tree=None
+        )
+    with torch.cuda.graph(uncut_graph):
+        g_uncut_tokens, g_uncut_acc = uncut_backend.verify(
+            g_out_logits, sampling_info, g_candidates, tree=None
+        )
+    ref_backend.reset_capture_state()
+    uncut_backend.reset_capture_state()
+
+    ref_backend.prepare_step([11, 12, 13, 14], [1, 2, 3, 4], params, width)
+    uncut_backend.prepare_step([11, 12, 13, 14], [1, 2, 3, 4], params, width)
+    assert uncut_backend.cuda_graph_replay_variant(width) == (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT
+    )
+    # Poison uncut output views before replay so missing graph writes fail.
+    g_uncut_tokens[::width].fill_(-1)
+    g_uncut_acc.fill_(-1)
+    ref_graph.replay()
+    uncut_graph.replay()
+    torch.testing.assert_close(g_uncut_tokens, g_ref_tokens, rtol=0, atol=0)
+    torch.testing.assert_close(g_uncut_acc, g_ref_acc, rtol=0, atol=0)
+    ref_graph.reset()
+    uncut_graph.reset()
 
 
 def _sampled_v41_draft_model(monkeypatch, rejection_method: str, *, adaptive: bool):
@@ -4698,6 +4992,229 @@ def test_dspark_markov_workspace_and_conditional_if_guards(monkeypatch):
     with pytest.raises(ValueError, match="predicate"):
         with _capture_if_node(graph, None):
             pass
+
+    # Default capture wraps each step's renorm+scatter inside an IF node while
+    # keeping softmax (and its cuBLASLt bias add) on the main capture stream.
+    # Uncut capture (is_batch_uncut() == True) omits all IF nodes, renorm,
+    # scatter, and any_filtered tracking completely.
+    from tokenspeed.runtime.models import deepseek_v41_dspark_heads as dspark_heads
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        SamplingBackendConfig,
+        SpeculativeSamplingPools,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    capture_graph = _FakeCapturingGraph()
+    events: list[tuple[str, int, int, bool]] = []
+    monkeypatch.setattr(
+        dspark_heads, "capturing_cuda_graph_for_if_node", lambda _dev: capture_graph
+    )
+    monkeypatch.setattr(
+        dspark_heads,
+        "dspark_markov_softmax_inplace",
+        lambda _b, step, *_a, prepare_step_inputs, **_k: (
+            events.append(("softmax", step, capture_graph.depth, True))
+            or ws_direct.probs[:2]
+        ),
+    )
+    monkeypatch.setattr(
+        dspark_heads,
+        "dspark_markov_softmax_inplace_untracked",
+        lambda _b, step, *_a, prepare_step_inputs, **_k: (
+            events.append(("softmax", step, capture_graph.depth, False))
+            or ws_direct.probs[:2]
+        ),
+    )
+    monkeypatch.setattr(
+        dspark_heads,
+        "dspark_probs_scatter_filtered",
+        lambda _p, _ws, _dp, step, *_a: events.append(
+            ("scatter", step, capture_graph.depth, False)
+        ),
+    )
+    monkeypatch.setattr(
+        dspark_heads,
+        "dspark_probs_sample_direct",
+        lambda _ws, _dp, step, *_a, **_k: events.append(
+            ("sample", step, capture_graph.depth, False)
+        ),
+    )
+    rows, block, vocab = 2, 4, 129280
+    pools = SpeculativeSamplingPools(
+        temperature=torch.ones(4),
+        top_k=torch.full((4,), -1, dtype=torch.int32),
+        top_p=torch.ones(4),
+        seed=torch.zeros(4, dtype=torch.int64),
+    )
+    markov = SimpleNamespace(
+        embedding=SimpleNamespace(
+            weight=torch.empty((vocab, 64), dtype=torch.bfloat16)
+        ),
+        projection=SimpleNamespace(
+            weight=torch.empty((vocab, 64), dtype=torch.bfloat16)
+        ),
+    )
+    out = torch.empty((rows, block), dtype=torch.int32)
+
+    sampled_ws_default = dspark_heads.DsparkSampledWorkspace(
+        kernel_ws=ws_direct,
+        topk_topp_ws=torch.empty((16,), dtype=torch.uint8),
+        pools=pools,
+        renorm_probs=lambda probs, *_a, **_k: (
+            events.append(("renorm", -1, capture_graph.depth, False)) or probs
+        ),
+        is_batch_uncut=lambda: False,
+    )
+    dspark_heads.sample_dspark_block_sampled_inplace(
+        torch.empty((rows, block, vocab), dtype=torch.bfloat16),
+        torch.zeros((rows,), dtype=torch.int32),
+        markov,
+        torch.zeros((rows,), dtype=torch.int64),
+        torch.zeros((rows,), dtype=torch.int64),
+        torch.zeros((rows,), dtype=torch.int64),
+        torch.empty((4, block, vocab), dtype=torch.float32),
+        sampled_ws_default,
+        vocab,
+        out,
+    )
+    assert capture_graph.depth == 0
+    assert capture_graph.predicates == [ws_direct.any_filtered] * block
+    assert events == [
+        ("softmax", 0, 0, True),
+        ("renorm", -1, 1, False),
+        ("scatter", 0, 1, False),
+        ("sample", 0, 0, False),
+        ("softmax", 1, 0, True),
+        ("renorm", -1, 1, False),
+        ("scatter", 1, 1, False),
+        ("sample", 1, 0, False),
+        ("softmax", 2, 0, True),
+        ("renorm", -1, 1, False),
+        ("scatter", 2, 1, False),
+        ("sample", 2, 0, False),
+        ("softmax", 3, 0, True),
+        ("renorm", -1, 1, False),
+        ("scatter", 3, 1, False),
+        ("sample", 3, 0, False),
+    ]
+
+    # Uncut variant: zero IF nodes, zero renorm/scatter,
+    # and track_any_filtered=False.
+    uncut_graph = _FakeCapturingGraph()
+    events.clear()
+    monkeypatch.setattr(
+        dspark_heads, "capturing_cuda_graph_for_if_node", lambda _dev: uncut_graph
+    )
+    sampled_ws_uncut = dspark_heads.DsparkSampledWorkspace(
+        kernel_ws=ws_direct,
+        topk_topp_ws=torch.empty((16,), dtype=torch.uint8),
+        pools=pools,
+        renorm_probs=lambda probs, *_a, **_k: (
+            events.append(("renorm", -1, uncut_graph.depth, False)) or probs
+        ),
+        is_batch_uncut=lambda: True,
+    )
+    dspark_heads.sample_dspark_block_sampled_inplace(
+        torch.empty((rows, block, vocab), dtype=torch.bfloat16),
+        torch.zeros((rows,), dtype=torch.int32),
+        markov,
+        torch.zeros((rows,), dtype=torch.int64),
+        torch.zeros((rows,), dtype=torch.int64),
+        torch.zeros((rows,), dtype=torch.int64),
+        torch.empty((4, block, vocab), dtype=torch.float32),
+        sampled_ws_uncut,
+        vocab,
+        out,
+    )
+    assert uncut_graph.depth == 0
+    assert uncut_graph.predicates == []
+    assert events == [
+        ("softmax", 0, 0, False),
+        ("sample", 0, 0, False),
+        ("softmax", 1, 0, False),
+        ("sample", 1, 0, False),
+        ("softmax", 2, 0, False),
+        ("sample", 2, 0, False),
+        ("softmax", 3, 0, False),
+        ("sample", 3, 0, False),
+    ]
+
+    # FlashInferSamplingBackend exposes the uncut graph variant only once
+    # DSpark enables it and routes uncut/greedy batches to DSPARK_UNCUT while
+    # routing any filtered request back to DEFAULT.
+    fi_cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="per-request",
+        logprob_order="softmax",
+        enable_packed_verify=False,
+        max_bs=4,
+        max_draft_tokens_per_req=5,
+        max_req_pool_size=8,
+        vocab_size=vocab,
+        device=torch.device("cpu"),
+    )
+    fi_backend = FlashInferSamplingBackend(fi_cfg)
+    assert (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT not in fi_backend.cuda_graph_capture_variants(5)
+    )
+    assert not fi_backend.dspark_batch_all_uncut()
+
+    fi_backend.enable_dspark_uncut_graph_variant()
+    assert fi_backend.cuda_graph_capture_variants(1) == (CUDA_GRAPH_VARIANT_DEFAULT,)
+    assert CUDA_GRAPH_VARIANT_DSPARK_UNCUT in fi_backend.cuda_graph_capture_variants(5)
+
+    fi_backend.prepare_capture_variant(4, 5, CUDA_GRAPH_VARIANT_DEFAULT)
+    assert not fi_backend.dspark_batch_all_uncut()
+    fi_backend.prepare_capture_variant(4, 5, CUDA_GRAPH_VARIANT_DSPARK_UNCUT)
+    assert fi_backend.dspark_batch_all_uncut()
+    fi_backend.reset_capture_state()
+    assert not fi_backend.dspark_batch_all_uncut()
+
+    # Uncut stochastic + greedy batch -> DSPARK_UNCUT.
+    fi_backend.prepare_step(
+        [1, 2],
+        [1, 2],
+        [
+            SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=1),
+            SamplingParams(temperature=0.0, seed=2),
+        ],
+        num_tokens_per_req=5,
+    )
+    assert fi_backend.dspark_batch_all_uncut()
+    assert fi_backend.cuda_graph_replay_variant(5) == CUDA_GRAPH_VARIANT_DSPARK_UNCUT
+
+    # Mixed batch with top_p < 1.0 -> DEFAULT.
+    fi_backend.prepare_step(
+        [1, 3],
+        [1, 3],
+        [
+            SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=3),
+            SamplingParams(temperature=0.8, top_p=0.95, seed=4),
+        ],
+        num_tokens_per_req=5,
+    )
+    assert not fi_backend.dspark_batch_all_uncut()
+    assert fi_backend.cuda_graph_replay_variant(5) == CUDA_GRAPH_VARIANT_DEFAULT
+
+    # Filtered top_k -> never DSPARK_UNCUT.
+    fi_backend.prepare_step(
+        [4],
+        [4],
+        [SamplingParams(temperature=0.8, top_k=50, top_p=1.0, seed=5)],
+        num_tokens_per_req=5,
+    )
+    assert not fi_backend.dspark_batch_all_uncut()
+    assert fi_backend.cuda_graph_replay_variant(5) != CUDA_GRAPH_VARIANT_DSPARK_UNCUT
+
+    # Idle DP rank (empty batch, sentinel slots only) -> DSPARK_UNCUT.
+    fi_backend.prepare_step([], [], [], num_tokens_per_req=5)
+    assert fi_backend.dspark_batch_all_uncut()
+    assert fi_backend.cuda_graph_replay_variant(5) == CUDA_GRAPH_VARIANT_DSPARK_UNCUT
 
     # cublaslt_gemm_nt_add_inplace rejects unsupported dtypes and shapes.
     a = torch.empty((4, 8), dtype=torch.bfloat16)
