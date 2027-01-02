@@ -25,6 +25,27 @@ Draft storage retains native width. The executor configuration explicitly carrie
 `enable_adaptive_verify` from the server arguments to graph owners, including
 ordinary non-speculative startup where it is false.
 
+## DeepSeek V4.1 DSpark
+
+Adaptive V4.1 DSpark accepts the `deepinfer`, `greedy` and `sonic` sampling
+backends. With DeepInfer it selects a graph capacity from completed N−2
+feedback and measured step costs with no additional gain threshold. It uses
+the latest N−1 confidence scores in request slots to divide that budget.
+At the default confidence temperature of one, each additional position
+receives the FP32 product of the conditional sigmoid probabilities through
+that position. Equal scores favor lower request indices, then earlier
+positions. TS reserves one anchor per graph row and excludes padding from
+the extra positions. The graph ladder, startup calibration and DP agreement
+belong to the engine, so equal inputs to the allocator need the same total
+budget for a direct comparison.
+
+The Markov drafter always publishes full-width dense proposals. Verification
+reads only the packed target rows. Each row uses its original request, prefix
+and position. The last row of each live interval draws a bonus from the target
+and ignores the next proposal. An empty interval contributes no token, count
+or pending anchor. Replaying a different CSR layout changes neither the
+fixed output stride nor the slot that owns the proposal.
+
 ## Causal allocation and online calibration
 
 For each sampled proposal position, read its peak probability, sampled-token
@@ -120,9 +141,8 @@ FlashInfer sampler kernel handles both greedy and stochastic parameters, while
 DFlash's adaptive controller retains native full-width verification whenever an
 active row has no completed N-2 feedback from a valid proposal law (including
 greedy requests and steady mixed
-batches). Startup profiles the representative nucleus path; the fast FlashInfer
-backend does not support min-p, and the penalty-bearing full backend has no
-packed path. The Triton
+batches). Startup profiles the representative nucleus path; the FlashInfer
+backend does not support min-p. The Triton
 packed chain consumes the DFlash2 sparse selector records. Sparse rejection
 sampling uses the native finite-top-k or no-filter per-row kernels with CSR
 coordinates. The boundary row is a bonus draw; it never tests the unverified
@@ -137,11 +157,11 @@ the captured graph. Sparse packed and native rows share position-keyed random
 streams. Dense block and packed chain trajectories may differ, so compare
 their distributions.
 
-Adaptive DFlash rejects FlashInfer under bitwise numerics envelopes. A peer
-can force the batch onto native verification, which draws acceptance coins
-from a different random stream than packed verification. The same request
-seed can then produce different tokens across batches. Disable adaptive
-verification to keep FlashInfer with `--numerics rl-bitwise`.
+Adaptive DFlash requires `flashinfer`, `triton`, or `deepinfer` (dense
+proposals). Adaptive DFlash is unavailable under `--numerics rl-bitwise`.
+Batch composition and measured costs can move the bonus draw to a position
+where a wider round would test a draft proposal. Even with position-keyed
+randomness, the same seed can then produce different tokens.
 
 The distributed device state keeps one common veto collective even when no
 measured tier can win. A packed tier's reward cannot exceed native reward, so
@@ -166,8 +186,7 @@ retain copy storage but have no references back to the drafter.
 The NVIDIA CuTe packed verifier uses the exact `max(p - q, 0)` residual and
 falls back to the target row's lowest-index argmax when its residual mass is
 zero. Native FlashInfer keeps its existing `d - 1` zero-residual boundary
-handling, while Ascend packed verification samples from the complete target
-distribution `p` in that case.
+handling.
 
 Initial DFlash packed MHA admission is restricted to SM90 (Hopper) GPUs
 (`current_platform().is_hopper`); SM100 (Blackwell) and other GPU architectures

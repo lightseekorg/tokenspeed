@@ -43,7 +43,10 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     TOP_P_ONE_EPS,
 )
 
-__all__ = ["dflash2_sample_path", "dflash2_sample_step"]
+__all__ = [
+    "dflash2_sample_path",
+    "dflash2_sample_step",
+]
 
 
 @triton.jit(do_not_specialize=["start_step", "anchor_stride"])
@@ -145,9 +148,10 @@ def _dflash2_sample_path_kernel(
         take_sample = sampled & finite
         proposal = proposal & finite
         if take_sample:
-            scaled = row / temperature
-            scaled_max = tl.max(scaled, axis=0)
-            weights = tl.where(lane_ok, tl.exp(scaled - scaled_max), 0.0)
+            # At low temperatures a large common offset can round away the
+            # Gumbel noise and bias tied scores toward the smaller token id.
+            scaled = (row - row_max) / temperature
+            weights = tl.where(lane_ok, tl.exp(scaled), 0.0)
             q_out = weights / tl.sum(weights, axis=0)
             uniform = tl.maximum(
                 tl.rand(tl.randint(seed, draft_offset + step), ids), 1.0e-7
@@ -196,17 +200,15 @@ def _dflash2_sample_path_kernel(
                 tl.store(slot_ptr + node_base + node + 1, tl.where(proposal, node, -1))
 
 
-def _launch_dflash2_sample_path(
+def _validate_dflash2_walk_inputs(
     candidate_ids: torch.Tensor,
     scores: torch.Tensor,
     anchor_token_ids: torch.Tensor,
     req_pool_indices: torch.Tensor,
     temperature_pool: torch.Tensor,
     top_k_pool: torch.Tensor,
-    top_p_pool: torch.Tensor,
     seed_pool: torch.Tensor,
     valid_cache_lengths: torch.Tensor,
-    offset_scale: int,
     vocab_size: int,
     tokens: torch.Tensor,
     table_rows: torch.Tensor,
@@ -216,9 +218,9 @@ def _launch_dflash2_sample_path(
     slot: torch.Tensor,
     *,
     step: int | None,
-    point_ids: bool,
     api_name: str,
-) -> torch.Tensor:
+    extra_cuda_tensors: tuple[torch.Tensor, ...] = (),
+) -> tuple[int, int, int]:
     if candidate_ids.ndim != 3:
         raise ValueError(f"candidate_ids must be 3D, got {candidate_ids.ndim}D")
     batch_size, num_steps, top_k = candidate_ids.shape
@@ -289,7 +291,6 @@ def _launch_dflash2_sample_path(
         req_pool_indices,
         temperature_pool,
         top_k_pool,
-        top_p_pool,
         seed_pool,
         valid_cache_lengths,
         tokens,
@@ -298,9 +299,56 @@ def _launch_dflash2_sample_path(
         q_ids,
         pos,
         slot,
+        *extra_cuda_tensors,
     )
     if not all(tensor.device.type == "cuda" for tensor in tensors):
         raise ValueError(f"{api_name} requires CUDA tensors")
+    return batch_size, num_steps, top_k
+
+
+def _launch_dflash2_sample_path(
+    candidate_ids: torch.Tensor,
+    scores: torch.Tensor,
+    anchor_token_ids: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    top_k_pool: torch.Tensor,
+    top_p_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    offset_scale: int,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    table_rows: torch.Tensor,
+    q: torch.Tensor,
+    q_ids: torch.Tensor,
+    pos: torch.Tensor,
+    slot: torch.Tensor,
+    *,
+    step: int | None,
+    point_ids: bool,
+    api_name: str,
+) -> torch.Tensor:
+    batch_size, num_steps, top_k = _validate_dflash2_walk_inputs(
+        candidate_ids,
+        scores,
+        anchor_token_ids,
+        req_pool_indices,
+        temperature_pool,
+        top_k_pool,
+        seed_pool,
+        valid_cache_lengths,
+        vocab_size,
+        tokens,
+        table_rows,
+        q,
+        q_ids,
+        pos,
+        slot,
+        step=step,
+        api_name=api_name,
+        extra_cuda_tensors=(top_p_pool,),
+    )
     if batch_size == 0 or num_steps == 0:
         return tokens
 

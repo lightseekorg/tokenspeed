@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.ple import ple_host_gather
+from tokenspeed_kernel.ops.ple import ple_device_gather, ple_host_gather
 from tokenspeed_kernel.platform import current_platform
 from torch import nn
 
@@ -370,7 +370,7 @@ class PLELookup(nn.Module):
         return values
 
     def allocate_lookup_buffer(self, tokens: int, device: torch.device) -> torch.Tensor:
-        """Destination for a host gather, shaped like a flattened lookup."""
+        """Destination for a fused gather, shaped like a flattened lookup."""
 
         return torch.empty(
             (tokens, self.embedding_dim),
@@ -441,7 +441,25 @@ class PLELookup(nn.Module):
 
     def gather_device(self, ids: torch.Tensor) -> torch.Tensor:
         """Read this rank's device table without reducing other ranks yet."""
-        embeddings = self.ngram_embedding(ids, reduce_results=False)
+        table = self.ngram_embedding
+        # An FP8 table on a GPU gathers, scales and casts in one kernel. Other
+        # tables use the module lookup below.
+        if self.embed_store_dtype == torch.float8_e4m3fn and table.weight.is_cuda:
+            # __init__ builds a plain row table without added vocabulary.
+            # ple_device_gather raises on IDs of the wrong size or layout.
+            shard = table.shard_indices
+            return ple_device_gather(
+                table.weight,
+                ids,
+                self.allocate_lookup_buffer(ids.shape[0], ids.device),
+                self._checkpoint_weight_scale,
+                shard_range=(
+                    (shard.org_vocab_start_index, shard.org_vocab_end_index)
+                    if table.tp_size > 1
+                    else None
+                ),
+            )
+        embeddings = table(ids, reduce_results=False)
         if self.embed_store_dtype is not None:
             embeddings = (embeddings.float() * self._checkpoint_weight_scale).to(
                 self.embed_output_dtype

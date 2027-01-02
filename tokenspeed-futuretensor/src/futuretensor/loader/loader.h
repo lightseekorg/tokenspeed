@@ -26,10 +26,12 @@
 #include "futuretensor/fiber/abort_source.h"
 #include "futuretensor/fiber/channel.h"
 #include "futuretensor/fiber/reactor.h"
+#include "futuretensor/gpu/aclshmem.h"
 #include "futuretensor/gpu/cuda.h"
 #include "futuretensor/gpu/nccl.h"
 #include "futuretensor/io/io_backend.h"
 #include "futuretensor/io/io_types.h"
+#include "futuretensor/io/mooncake_backend.h"
 #include "futuretensor/loader/load_entry.h"
 #include "futuretensor/loader/load_outcome.h"
 #include "futuretensor/loader/load_stats.h"
@@ -53,10 +55,12 @@ Result<> ReleaseTransferWindow(TransferWindow& window);
 
 struct LoaderConfig {
   std::vector<std::string> filenames{};
+  cuda::Runtime runtime;
   int device{0};
   int rank{0};
   int world_size{1};
-  // Borrowed until Close(). Null for a single rank.
+  aclshmem::Window symmetric_window{};
+  // Borrowed NCCL or RCCL communicator. Null on NPU and for a single rank.
   nccl::Communicator communicator{nullptr};
   std::size_t staging_buffer_size{0};
   std::size_t device_buffer_size{0};
@@ -68,6 +72,7 @@ struct LoaderConfig {
   // Every rank must adopt a window of device_buffer_size or all must start fresh.
   std::optional<TransferWindow> adopted_window{};
   bool keep_window{false};
+  MooncakeReader mooncake_reader{};
 };
 
 struct ReadyEntry {
@@ -101,6 +106,7 @@ class Loader {
 
   // An empty result lets the caller check signals after kNextPatience. kOutOfRange ends iteration.
   Result<std::optional<ReadyEntry>> Next();
+  std::optional<ReadyEntry> TryNextReady();
   // Interrupt cancels a distributed load so peers can exit without draining. Close stops a single rank.
   void Interrupt();
   void Release(std::size_t entry_index);
@@ -139,6 +145,10 @@ class Loader {
 
   char* DeviceBuffer() const { return static_cast<char*>(device_buffer_); }
 
+  void CountTakenEntry() {
+    taken_tensor_count_.store(taken_tensor_count_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+
   Result<> Open();
   Result<> OpenFiles();
   Result<> UseFileMappings();
@@ -162,10 +172,7 @@ class Loader {
   Result<> RegisterTransferWindow();
 
   LoaderConfig config_;
-  // All ranks agree on targets. A sole target always reads its own data.
-  const bool needs_transfers_{
-      config_.world_size > 1 &&
-      std::ranges::any_of(config_.entries, [](const LoadEntry& entry) { return entry.target_ranks.size() > 1; })};
+  const bool needs_transfers_{config_.world_size > 1 && NeedsTransfers(config_.entries)};
   LoadStats stats_;
   IoContext io_context_{.read_retries = stats_.read_retries};
   std::unique_ptr<IoBackend> io_backend_;
@@ -180,6 +187,7 @@ class Loader {
   cuda::Event window_setup_done_;
   void* device_buffer_{nullptr};
   bool device_buffer_from_nccl_{false};
+  bool shmem_acquired_{false};
   std::optional<TransferWindow> kept_window_;
   bool reads_drained_{true};
   bool staging_drained_{true};

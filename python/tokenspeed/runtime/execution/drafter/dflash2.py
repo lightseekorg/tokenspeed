@@ -32,6 +32,7 @@ proposal sampler with -inf outside the candidate set, recording a full row.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -69,6 +70,9 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.sampling.backends.base import SamplingBackend
+
+
+logger = logging.getLogger(__name__)
 
 
 class _Fp8ShardHeadMethod:
@@ -184,6 +188,8 @@ class DFlash2(DFlash):
                 candidates.
         """
         super().bind_sampling_backend(sampling_backend)
+        if self.model.monokernel_state is not None:
+            self._bind_target_head(sampling_backend)
         self._walk_positions = None
         self._point_rows = None
         if self.runtime_states.point_proposals:
@@ -208,11 +214,8 @@ class DFlash2(DFlash):
             )
         if not 0 < self.selector_top_k <= self.runtime_states.vocab_size:
             raise ValueError("DFlash2 selector width must fit the target vocabulary")
+        self._walk_positions = torch.zeros_like(self.runtime_states.valid_cache_lengths)
         pools = sampling_backend.speculative_sampling_pools()
-        if sampling_backend.config.sampling_stream == "per-request":
-            self._walk_positions = torch.zeros_like(
-                self.runtime_states.valid_cache_lengths
-            )
         # Only the target is nucleus-filtered. Passing its top-p here would
         # make the selector take the best lane on top-p-only requests.
         self._walk_pools = SpeculativeSamplingPools(
@@ -228,6 +231,40 @@ class DFlash2(DFlash):
         )
         self._draft_q = self.runtime_states.future_draft_q
         self.runtime_states.init_draft_sample_ids(self.spec_num_tokens)
+
+    def _bind_target_head(self, sampling_backend: SamplingBackend) -> None:
+        """Give the target's logits processor the greedy head monokernel, or
+        take it away where the verifier reads more than each row's argmax."""
+        processor = self.logits_processor
+        config = sampling_backend.config
+        head = None
+        # With grammar enabled, only the sharded greedy verifier can
+        # postpone the head until the executor has joined the mask stream.
+        if (
+            processor.can_fuse_decode_head()
+            and sampling_backend.reads_only_argmax()
+            and not config.enable_nan_detection
+            and not config.enable_output_cumulative_probs
+            and not self.requires_full_target_logits
+            and self.runtime_states.point_proposals
+        ):
+            head = self.model.monokernel_state.target_argmax(
+                scale=1.0 if processor.logit_scale is None else processor.logit_scale,
+                softcap=processor.final_logit_softcapping,
+            )
+        processor.decode_argmax = head
+        if head is None:
+            logger.info("DFlash2 uses the regular target projection")
+            return
+        when = (
+            "at verification after the mask"
+            if processor.sampled_logits_vocab_sharded
+            else "during target forward"
+        )
+        logger.info(
+            f"DFlash2 greedy target head enabled {when} for decode rows "
+            f"{sorted(head.heads)}. Prefill and other shapes use the regular projection."
+        )
 
     def _bind_point_walk(self) -> None:
         """Best-edge walk for the greedy backend, whose q nothing reads.
@@ -726,8 +763,11 @@ class DFlash2(DFlash):
         else:
             pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
             table_rows = self.input_buffers.state_write_req_pool_indices_buf[:bs]
-        # The batch stream retains its pre-round position. Per-request draws
-        # use the same frontier as DraftProposalSampler.prepare_round.
+        # Only the deterministic point walk needs no proposal positions.
+        positions = self._walk_positions
+        if point_rows is not None:
+            positions = self.runtime_states.valid_cache_lengths
+        assert positions is not None
         walk_args = (
             candidate_ids,
             scores,
@@ -737,11 +777,7 @@ class DFlash2(DFlash):
             pools.top_k,
             pools.top_p,
             pools.seed,
-            (
-                self.runtime_states.valid_cache_lengths
-                if self._walk_positions is None
-                else self._walk_positions
-            ),
+            positions,
             self.spec_num_tokens,
             self.draft_vocab_size,
             out,

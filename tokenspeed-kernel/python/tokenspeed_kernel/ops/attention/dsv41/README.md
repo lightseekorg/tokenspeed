@@ -16,7 +16,22 @@ strides as runtime parameters so standalone and joint compressor outputs share
 one compiled kernel.
 
 The native Blackwell DeepGEMM indexer writes BF16 logits and passes BF16 rows
-through masking, alignment, candidate gathering, and DeepSelect. Full dense and
+through masking, alignment, candidate gathering, and Top-K selection. For
+replicated-KV decode and verification (where `history_rows` is `None` and
+`replicated_kv` is `True`), eligible BF16 selections with `k` in
+`{512, 1024, 2048}` and sequence bound `<= 16384` (such as sparse Reindex
+`2048 x 8 = 16384` rows and short-context Full/candidate pools) dispatch to
+the vendored Blackwell CuTe DSL GVR selector (`gvr_row_decode_topk`), which
+allocates its shared workspace inside the runtime's zeroed state region and
+warms the shared prefill fallback plans before serving so uncaptured serving
+batches never trigger CuTe DSL compilation. Sharded-KV decode
+(`replicated_kv=False`) and callers that leave KV ownership unspecified
+(`replicated_kv=None` or no `index_metadata`) stay on DeepSelect so every
+KV-parallel rank breaks cutoff ties consistently before filtering by local
+page ownership. Wider decode rows (`> 16384`), prefill, and other `k` values
+or layouts also keep DeepSelect because GVR's `R=1` self-sampling path
+regresses on sparse or tied ReLU MQA logits above 16,384 columns. Full dense
+and
 paged scoring reduce heads in FP32 by default. Set
 `TOKENSPEED_DSV41_MQA_REDUCE_DTYPE=bfloat16` before worker startup to use BF16
 head weights and BF16 reduction. Native sparse candidate scoring uses BF16.
@@ -34,15 +49,22 @@ can share a packed history. Each BF16 logits tile still fits
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` (10 GiB by default).
 
 On Blackwell, DeepSelect reads only the visible prefix of each row, with
-invalid pages masked in place. The scorer releases each logits matrix before
-allocating the next tile. DeepGEMM distributes work by visible key ranges
-at 16,384 columns for multiple histories or 131,072 columns for one history.
-Shorter histories and shapes that exceed the scheduler's shared memory or
-32-bit cost limits use grid-stride scoring. Warmup compiles both paths.
-Within one forward, Full layers share the visible ranges and schedule
-for each query tile and SM count. Each layer still gathers its own keys.
-Graph capture records the range and schedule producers so replay uses the
-current page table and lengths.
+invalid pages masked in place. When the packed history buffer covers the
+aligned width, `_dense_scores` rounds `max_seqlen_k` up to DeepSelect's row
+stride alignment and slices back to the logical capacity so `_prepared_picks`
+and `prepare_native_dense_scores` borrow the score view without copying. When a
+copy is still required (unaligned pointers, strided inputs, or single histories
+narrower than the aligned stride), `_prepare_dense` uses vectorized 128-bit
+loads and stores with `evict_first` hints, skips loads on future tiles, and
+stops after each row's final aligned live segment for native selection. The
+scorer releases each logits matrix before allocating the next tile. DeepGEMM
+distributes work by visible key ranges at 16,384 columns for multiple histories
+or 131,072 columns for one history. Shorter histories and shapes that exceed
+the scheduler's shared memory or 32-bit cost limits use grid-stride scoring.
+Warmup compiles both paths. Within one forward, Full layers share the visible
+ranges and schedule for each query tile and SM count. Each layer still gathers
+its own keys. Graph capture records the range and schedule producers so replay
+uses the current page table and lengths.
 
 The AMD Gluon gfx950 scorer instead tiles each call's FP32 logits: the same
 `TOKENSPEED_PREFILL_INDEX_LOGITS_MB` bounds one live `[query rows, history]`
@@ -118,13 +140,24 @@ Each native selection tile finishes in one kernel (`finish_write_selection`):
 the filter and position sort of `finish_selection`, the output copy and
 counts of `write_selection`, and, when the caller passes `SelectionSlots`,
 the `global_slots` lookup. A candidate-source pass finishes its row and block
-picks in the same launch, on separate programs. Native sparse Reindex skips
-the candidate mask: rows whose candidate pool fits the selection width were
-not scored, and the kernel takes such a pool whole, as the mask's equal 0.0
-scores did; scored rows are read only on [0, end). DeepSelect does not run
-its NaN check on rows that short, so their uninitialized logits are never
-inspected. Rows, lengths, candidate blocks and slots stay bit-identical to
-the separate finish, write and slot passes.
+picks in the same launch, on separate programs, unless the caller enters
+`defer_candidate_extraction(collector)` on a decode candidate-source layer.
+Under deferred candidate extraction, `index_topk` finishes row picks and
+physical slots immediately and queues candidate block reduction
+(`block_max_from_logits` or `prepare_native_block_scores`), block Top-K, and
+`finish_write_candidates` onto `collector` so the model can join row picks for
+core attention and run candidate extraction asynchronously on `aux_stream`
+before Reindex geometry preparation reads the published blocks. That overlaps
+the layer's FFN, whose expert kernel waits for the reduction's last program, so
+`prepare_native_block_scores` splits each row over enough programs to fill the
+GPU instead of leaving the longest context to a few. Native sparse
+Reindex skips the candidate mask: rows whose candidate pool fits the selection
+width were not scored, and the kernel takes such a pool whole, as the mask's
+equal 0.0 scores did; scored rows are read only on [0, end). DeepSelect and
+GVR both take the short-row identity path without inspecting scores on rows
+that short, so their uninitialized logits are never evaluated. Rows, lengths,
+candidate blocks and slots stay bit-identical to the separate finish, write
+and slot passes.
 
 Native candidate block maxima preserve the producer's score dtype (BF16 on
 Blackwell, FP32 on Hopper), with the newest-block pinning and logical-position
@@ -226,6 +259,13 @@ can read the main Q view straight from a joint main/index projection when
 each token's heads are contiguous.
 
 ## Device verification budget selection
+
+`dsv41.verify_layout` assigns a selected budget to request prefixes on GPU and
+Ascend. It ranks sequential FP32 products of conditional confidence probabilities,
+breaking ties in request and token order. The outputs are counts, packed source
+rows, CSR boundaries and a validity flag. Padding keeps its anchor and receives
+no additional positions. The Ascend implementation uses device tensors and
+linear scratch under ACL graph capture.
 
 `dsv41.select_verify_budget` evaluates `VerifyBudgetPolicy` directly on GPU for a
 decode batch (`request_slots`, `seq_lens`, `latest_scores`) against the bucket's
@@ -345,14 +385,23 @@ general byte-strided `_gather_kernel` for FP32, V4, unpack (`slots=None`), or
 unaligned views. Both vectorized kernels specialize cache and output pointer
 alignment, pass the page stride in 16-byte units, tile eight rows per four-warp
 CTA, mark large output stores `evict_first`, and support programmatic
-dependent launch. On Blackwell, the global KV path converts E2M1 pairs to FP16
-in hardware before scaling and packing the BF16 output.
+dependent launch. `snapshot_swa_prefix` applies the same 32-bit vectorized FP8
+and UE8M0 decode inside `_snapshot_swa_prefix` for 16-byte-aligned `swa` caches
+(four rows per four-warp CTA across a persistent grid, with `evict_first`
+stores, 64-bit page offsets, a runtime 4-byte output-alignment guard, and
+programmatic dependent launch), falling back to `_gather_kernel` for `swa_v4`
+or unaligned caches. On Blackwell, the global KV path converts E2M1 pairs to
+FP16 in hardware before scaling and packing the BF16 output.
 
 `dspark_workspace` splits the history copy (`_dspark_workspace_kernel`) from
 current-block normalization, RoPE, and SWA encoding
 (`_dspark_workspace_current_kernel`). The history copy issues 128-bit `uint64`
 vector loads and stores at two warps when the window and output strides are
 16-byte aligned, falling back to BF16 row copies for unaligned views.
+`dspark_workspace_history` and `dspark_workspace_current` expose those two
+halves separately over a caller-owned `[batch, history + block_size, 512]`
+workspace so draft stages can overlap the history copy on an auxiliary stream
+with main-stream QKV projections and join before encoding the current block.
 
 `dspark_rows_multi` fuses per-stage DSpark context-window writes into one
 Triton launch (`_dspark_rows_multi_kernel`) across up to four stages per launch

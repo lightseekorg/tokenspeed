@@ -62,6 +62,8 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     SelectionSlots,
 )
 from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    DeferredCandidateExtraction,
+    defer_candidate_extraction,
     index_logit_rows,
     tiled_index_logit_bytes,
 )
@@ -82,6 +84,8 @@ __all__ = [
     "PreparedRoPEPositions",
     "prepare_index_query",
     "SelectionSlots",
+    "DeferredCandidateExtraction",
+    "defer_candidate_extraction",
     "decode_rows",
     "decode_window",
     "global_slots",
@@ -151,6 +155,8 @@ __all__ = [
     "dspark_anchors",
     "dspark_block",
     "dspark_workspace",
+    "dspark_workspace_current",
+    "dspark_workspace_history",
     "history_pack",
 ]
 
@@ -2086,6 +2092,75 @@ def dspark_rows_multi(
     )
 
 
+def dspark_workspace_history(
+    window: torch.Tensor,
+    page: torch.Tensor,
+    row: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Copy DSpark history rows into the prefix of a preallocated workspace.
+
+    Writes ``out[:, :history_width, :]`` in place without touching trailing
+    current-block columns so callers can overlap the history gather on an
+    auxiliary stream with stage projections on the main stream.
+
+    Args:
+        window: BF16 ``[pages, page_rows, 512]`` history field with unit column
+            stride. Page and row strides may include other fields or padding.
+        page: Integer ``[batch, history_width]`` valid history page addresses.
+        row: Integer history row addresses shaped like ``page``.
+        out: Caller-owned BF16 ``[batch, >= history_width, 512]`` workspace
+            with contiguous rows written in place.
+
+    Returns:
+        ``out``, with its history prefix populated.
+    """
+    return _kernel("dspark_workspace_history", window)(window, page, row, out)
+
+
+def dspark_workspace_current(
+    values: torch.Tensor,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    positions: torch.Tensor | None,
+    cos_sin_cache: torch.Tensor | None,
+    out: torch.Tensor,
+    history: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Encode current DSpark block rows into the suffix of ``out``.
+
+    Writes ``out[:, history : history + block_size, :]`` in place, leaving the
+    leading history columns untouched.
+
+    Args:
+        values: BF16 ``[batch * block_size, 512]`` current rows with unit
+            column stride.
+        norm_weight: Optional BF16 RMSNorm weight applied before RoPE.
+        norm_eps: RMSNorm epsilon, present exactly with ``norm_weight``.
+        positions: Integer current-row positions, given exactly with a RoPE
+            table; negative positions use position zero.
+        cos_sin_cache: Optional FP32 interleaved-tail RoPE table.
+        out: Caller-owned BF16 ``[batch, >= history + block_size, 512]``
+            workspace with contiguous rows written in place.
+        history: Non-negative leading history column count in ``out``.
+        block_size: Positive number of current rows per request.
+
+    Returns:
+        ``out``, with its current-block suffix populated.
+    """
+    return _kernel("dspark_workspace_current", values)(
+        values,
+        norm_weight,
+        norm_eps,
+        positions,
+        cos_sin_cache,
+        out,
+        history,
+        block_size,
+    )
+
+
 def dspark_workspace(
     values: torch.Tensor,
     norm_weight: torch.Tensor | None,
@@ -2233,6 +2308,7 @@ def dspark_block(
     rows_per_page: int,
     hc_mult: int,
     block_size: int,
+    reads: torch.Tensor | None = None,
     *,
     rope_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -2247,6 +2323,9 @@ def dspark_block(
         rows_per_page: Number of rows per SWA page.
         hc_mult: Hyper-Connection stream count.
         block_size: Proposal block length per request.
+        reads: Optional int32 ``[n*block, window+block]`` destination
+            (GPU only) receiving each row's cache reads: its request's
+            history slots, then ``request*block + j`` for block row j.
         rope_positions: Optional contiguous int32 ``[n * block_size]``
             destination receiving ``max(position, 0)`` for reuse by fused
             attention across stages.
@@ -2309,6 +2388,13 @@ def dspark_block(
             slots % rows_per_page,
             indices,
         )
+    if reads is not None and (
+        reads.shape != (n * block_size, window + block_size)
+        or reads.dtype != torch.int32
+        or not reads.is_contiguous()
+        or reads.device != history_slots.device
+    ):
+        raise ValueError("DSpark block reads must be int32 [n*block, window+block]")
     return _kernel("dspark_block", history_slots)(
         bonus,
         start_pos,
@@ -2317,6 +2403,7 @@ def dspark_block(
         rows_per_page,
         hc_mult,
         block_size,
+        reads=reads,
         rope_positions=rope_positions,
     )
 
@@ -2417,6 +2504,8 @@ def decode_rows(
         ):
             raise ValueError("invalid decode address tables or output buffers")
     ascend = positions.device.type == "npu" and current_platform().is_ascend_950
+    # Ascend and AMD GPUs resolve the cache addresses in the rows' launch.
+    fused = ascend or (positions.is_cuda and current_platform().is_amd)
     # The verify-layout producer bounds the counts before publishing the CSR.
     # Inspecting its device values during capture would synchronize the stream.
     if (
@@ -2474,9 +2563,9 @@ def decode_rows(
             num_extends,
             width,
             query_start_loc,
-            cache_addresses=cache_addresses if ascend else None,
+            cache_addresses=cache_addresses if fused else None,
         )
-    if cache_addresses is not None and not ascend:
+    if cache_addresses is not None and not fused:
         compressor_metadata(
             positions, requests, plan.tail_table, plan.tail_pages, *plan.compressor
         )
@@ -3069,6 +3158,7 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 
 # Backend registration (side-effect imports)
 # isort: off
+import tokenspeed_kernel.ops.attention.dsv41.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
@@ -3161,6 +3251,7 @@ def new_index_metadata(
     history_rows: tuple[int, ...] | None,
     immutable_index_k: torch.Tensor | None = None,
     visible_total: int | None = None,
+    replicated_kv: bool | None = None,
 ) -> object:
     """Create invocation-owned reusable index geometry for these exact inputs.
 
@@ -3190,6 +3281,12 @@ def new_index_metadata(
     paged page table (decode and verify). request_indices only groups paged
     scoring; dense scoring ignores it.
 
+    replicated_kv optionally declares KV page ownership. Pass True when KV
+    pages are replicated on this rank to permit eligible Blackwell GVR BF16
+    decode selection. Pass False for sharded KV pages, or omit (None) when
+    ownership is unspecified, to keep DeepSelect's consistent cross-rank tie
+    breaking.
+
     visible_total is None or a host bound, valid for every replay of a captured
     graph, on the rows' summed visible lengths, each clamped to the table's
     capacity and rounded up to 64. AMD Gluon on CDNA4 packs Full logits into
@@ -3206,6 +3303,8 @@ def new_index_metadata(
         raise ValueError("history_rows must be positive and cover every query row")
     if visible_total is not None and visible_total < 0:
         raise ValueError("visible_total must be nonnegative")
+    if replicated_kv is not None and not isinstance(replicated_kv, bool):
+        raise TypeError("replicated_kv must be a bool or None")
     return IndexMetadata(
         page_table,
         visible_lens,
@@ -3213,6 +3312,7 @@ def new_index_metadata(
         history_rows,
         immutable_index_k,
         visible_total,
+        replicated_kv=bool(replicated_kv),
     )
 
 
@@ -3258,10 +3358,10 @@ def verify_layout(
     every request receives an anchor. query_capacity is in [B,B*(D+1)].
     Int64 outputs are packed source rows [query_capacity], CSR [B+1] and
     counts [B]; valid_out is a scalar bool. Inputs and outputs share a device.
-    Requires GPU scores with unit column stride and B*(D+1) <= 4096.
+    Requires GPU or NPU scores with unit column stride and B*(D+1) <= 4096.
     Unsupported layouts raise ValueError.
     All outputs have stable caller-owned storage and no host readback is used.
-    latest_scores [slots,D] and request_slots [B] select current GPU
+    latest_scores [slots,D] and request_slots [B] select current device
     confidence by request; pass None for both to use the history only. A
     non-finite latest row uses the entire history row from scores. Supply both
     or neither; slot indices must address the table.
@@ -3279,8 +3379,8 @@ def verify_layout(
     if scores.ndim != 2 or scores.dtype != torch.float32:
         raise ValueError("verification scores must be FP32 [batch, draft width]")
     bs, draft_width = scores.shape
-    if not scores.is_cuda:
-        raise ValueError("verification layout requires a CUDA or ROCm GPU")
+    if not scores.is_cuda and scores.device.type != "npu":
+        raise ValueError("verification layout requires a CUDA, ROCm or Ascend device")
     if scores.stride(1) != 1 or (
         latest_scores is not None
         and latest_scores.ndim == 2

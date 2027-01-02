@@ -212,20 +212,44 @@ def _k3moe_routed_twoshot_program(
     ``iris_k3moe_lamport_twoshot_topk`` (``TOPK``) or the plain two-shot does."""
     TILE: gl.constexpr = offsets.shape[0] * offsets.shape[1]
     chunks = ()
-    for delta in gl.static_range(WORLD_SIZE):
-        owner = (RANK + delta) % WORLD_SIZE
-        if TOPK:
-            token = (owner * shard + gl.program_id(0) * TILE) // ROUTED_WIDTH
-            slot_offsets = token * (TOPK - 1) * ROUTED_WIDTH + owner * shard + offsets
-            summed = gl.zeros(offsets.shape, gl.float32, layout)
+    if TOPK:
+        # Load four owners at once. Each group of 16 lanes reads a
+        # contiguous 128-element tile, eight BF16 values per lane.
+        # Transpose only after the slot-ordered sum and BF16 rounding.
+        gl.static_assert(TILE == 128 and WORLD_SIZE == 8)
+        wide: gl.constexpr = gl.BlockedLayout([8], [64], [1], [0])
+        lane = gl.arange(0, 4 * TILE, layout=wide)
+        unpack: gl.constexpr = gl.BlockedLayout([2, 4], [64, 1], [1, 1], [1, 0])
+        for group in gl.static_range(0, WORLD_SIZE, 4):
+            owners = (RANK + group + lane // TILE) % WORLD_SIZE
+            start = owners * shard + gl.program_id(0) * TILE
+            token = start // ROUTED_WIDTH
+            # Each row and each shard start on a whole tile.
+            base = token * (TOPK - 1) * ROUTED_WIDTH + start
+            slot_offsets = gl.multiple_of(base, 8) + lane % TILE
+            summed = gl.zeros([4 * TILE], gl.float32, wide)
             for slot in gl.static_range(TOPK):
                 summed += gl.amd.cdna4.buffer_load(
                     partials_ptr, slot_offsets + slot * ROUTED_WIDTH
                 ).to(gl.float32)
-            local = summed.to(gl.bfloat16)
-        else:
+            local = _iris_sanitize_lamport_bf16(summed.to(gl.bfloat16))
+            # Restore the two-shot layout of one 32-bit word per lane
+            # per owner. The first split separates even and odd owners.
+            by_owner = gl.permute(gl.reshape(local, [4, TILE]), (1, 0))
+            packed = gl.convert_layout(by_owner, unpack)
+            even, odd = gl.split(gl.reshape(packed, [TILE, 2, 2]))
+            first, third = gl.split(even)
+            second, fourth = gl.split(odd)
+            tiles = (first, second, third, fourth)
+            for delta in gl.static_range(4):
+                chunks += (
+                    gl.convert_layout(gl.reshape(tiles[delta], [64, 2]), layout),
+                )
+    else:
+        for delta in gl.static_range(WORLD_SIZE):
+            owner = (RANK + delta) % WORLD_SIZE
             local = gl.amd.cdna4.buffer_load(input_ptr + owner * shard, offsets)
-        chunks += (_iris_sanitize_lamport_bf16(local),)
+            chunks += (_iris_sanitize_lamport_bf16(local),)
     _iris_lamport_twoshot_tile(
         chunks,
         region_sym_ptr,
@@ -305,6 +329,7 @@ def _k3moe_shared_rs_program(
         WORLD_SIZE,
         MAX_SHARD_ELEMENTS,
         layout,
+        TP4_RANK_ORDER=False,
     )
     gl.amd.cdna4.buffer_store(reduced, output_ptr + first + RANK * BLOCK, lane)
 

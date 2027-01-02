@@ -88,6 +88,8 @@ add_library(futuretensor_core STATIC
     src/futuretensor/fiber/pollable_fd.cc
     src/futuretensor/fiber/reactor.cc
 
+    src/futuretensor/gpu/aclshmem.cc
+    src/futuretensor/gpu/ascend.cc
     src/futuretensor/gpu/cuda.cc
     src/futuretensor/gpu/dynamic_library.cc
     src/futuretensor/gpu/nccl.cc
@@ -95,6 +97,7 @@ add_library(futuretensor_core STATIC
     src/futuretensor/io/host_staging_buffer.cc
     src/futuretensor/io/io_backend.cc
     src/futuretensor/io/mmap_backend.cc
+    src/futuretensor/io/mooncake_backend.cc
     src/futuretensor/io/uring_backend.cc
     src/futuretensor/io/uring_ring.cc
 
@@ -211,6 +214,8 @@ if(FUTURETENSOR_BUILD_TESTS)
         tests/cpp/fiber/future_test.cc
         tests/cpp/fiber/pollable_fd_test.cc
         tests/cpp/fiber/reactor_test.cc
+
+        tests/cpp/gpu/ascend_test.cc
 
         tests/cpp/io/io_backend_test.cc
         tests/cpp/io/page_cache_test.cc

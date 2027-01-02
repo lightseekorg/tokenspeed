@@ -136,6 +136,9 @@ class BaseDrafter:
     supports_dp_local_graph: bool = False
     # One verify and one draft projection per graph, with separate logits processors.
     supports_block_vocab_projection = False
+    # run() bounds each decode request's accepted length below by 1 itself, so
+    # the executor need not (drafter_accept_lengths).
+    clamps_accept_lengths: bool = False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
     # instead of the dense ``RuntimeStates.draft_probs`` rows.
@@ -200,6 +203,13 @@ class BaseDrafter:
         whose extend runs draft kernels runs them here, on every rank alike,
         inside ``kernel_warmup``. The default has none.
         """
+
+    @property
+    def warms_prompt_rounds(self) -> bool:
+        """Whether the startup also drafts after dummy prompts. The decode
+        warmups draft after a verify, which is enough for a drafter that runs
+        the same steps after a prompt."""
+        return False
 
     @classmethod
     def decode_projection_capacities(cls, args: ServerArgs) -> tuple[int, int] | None:

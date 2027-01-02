@@ -97,11 +97,23 @@ def mega_mhc_direct_staging_eligible() -> bool:
     return is_mega_mhc_direct_staging_available()
 
 
+def mega_mhc_optional_y_bf16_eligible() -> bool:
+    """Whether the installed DeepGEMM mega_mhc accepts ``y_bf16=None``."""
+    if not (platform.is_nvidia and platform.arch_version.major == 10):
+        return False
+    from tokenspeed_kernel.thirdparty.cuda.mega_mhc import (
+        is_mega_mhc_optional_y_bf16_available,
+    )
+
+    return is_mega_mhc_optional_y_bf16_available()
+
+
 @register_kernel(
     "residual",
     "mhc_shifted_post_pre_norm",
     name="deep_gemm_mhc_shifted_post_pre_norm",
     solution="deep_gemm",
+    features={"canonical_mhc_boundary"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 9),
@@ -151,6 +163,7 @@ def deep_gemm_mhc_shifted_post_pre_norm(
     "mhc_shifted_post_pre_norm_quantize_fp8",
     name="deep_gemm_mhc_shifted_post_pre_norm_quantize_fp8",
     solution="deep_gemm",
+    features={"canonical_mhc_boundary", "optional_y_bf16"},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
         max_arch_version=ArchVersion(10, 9),
@@ -176,11 +189,38 @@ def deep_gemm_mhc_shifted_post_pre_norm_quantize_fp8(
     norm_weight,
     norm_eps,
     *,
+    store_y_bf16: bool,
     y_fp8_out=None,
     y_routed_sf_out=None,
     y_shared_sf_out=None,
     shared_sf_block_m=None,
 ):
+    """Run DeepGEMM MegaMHC shifted join with FP8 quantization.
+
+    Args:
+        x: Contiguous BF16 sublayer output ``[T, H]``.
+        residual: Contiguous BF16 residual streams ``[T, 4, H]``.
+        pre: Contiguous FP32 carried pre-mix ``[T, 4]``.
+        post: Contiguous FP32 post-mix ``[T, 4]``.
+        comb: Contiguous FP32 combine mix ``[T, 4, 4]``.
+        weight: Contiguous FP32 mixer projection ``[24, 4 * H]``.
+        scale: Contiguous FP32 HC scales ``[3]``.
+        base: Contiguous FP32 HC biases ``[24]``.
+        rms_eps: Epsilon for coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: Contiguous BF16 RMSNorm weight ``[H]``.
+        norm_eps: Input RMSNorm epsilon.
+        store_y_bf16: Whether to allocate and write BF16 normalized input.
+        y_fp8_out: Optional MegaMoE E4M3 codes destination.
+        y_routed_sf_out: Optional MegaMoE routed scales destination.
+        y_shared_sf_out: Optional MegaMoE shared scales destination.
+        shared_sf_block_m: Optional MegaMoE ``BLOCK_M`` tile height.
+
+    Returns:
+        7-tuple ``(new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf)``
+        with ``y=None`` when ``store_y_bf16=False``.
+    """
     from tokenspeed_kernel.thirdparty.cuda.mega_mhc import (
         shifted_post_pre_norm_quantize_fp8,
     )
@@ -199,6 +239,7 @@ def deep_gemm_mhc_shifted_post_pre_norm_quantize_fp8(
         sinkhorn_iters,
         norm_weight,
         norm_eps,
+        store_y_bf16=store_y_bf16,
         y_fp8_out=y_fp8_out,
         y_routed_sf_out=y_routed_sf_out,
         y_shared_sf_out=y_shared_sf_out,
@@ -304,7 +345,9 @@ if platform.is_ascend_950 and has_optional_package("deep_gemm"):
             mode,
             name=name,
             features=(
-                {"routed_fp8_output"} if mode.endswith("quantize_fp8") else frozenset()
+                {"canonical_mhc_boundary", "routed_fp8_output"}
+                if mode.endswith("quantize_fp8")
+                else {"canonical_mhc_boundary"}
             ),
             solution="deep_gemm",
             capability=CapabilityRequirement(vendors=frozenset({"ascend"})),

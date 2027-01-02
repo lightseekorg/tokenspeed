@@ -21,7 +21,8 @@ register additional envelopes.
 - `rl-bitwise` folds the determinism switches
   (`--batch-invariant-collectives`, `--disable-autotune`, `--disable-tf32`,
   `--disable-pdl`, no fused all-reduce, batch-invariant MoE planning,
-  `--sampling-stream per-request`, and `--dsa-slot-order selection`) so tokens
+  `--dsa-slot-order selection`, and `deepinfer` sampling — or `greedy` on AMD —
+  while rejecting `flashinfer`) so tokens
   and logprobs are bitwise identical across runs and batch compositions within
   one deployment with a fixed world size, parallel layout, model, and kernels.
   It also folds the trainer-operation-order switches documented on this page so
@@ -90,15 +91,18 @@ This flag is off by default, and `rl-bitwise` does not fold it in. Under
 
 ### `--sampling-stream` option
 
-Syntax: `--sampling-stream {batch,per-request}`. The default is `batch`.
+Syntax: `--sampling-stream {batch,per-request}`. Accepted for compatibility and
+ignored: the flag no longer selects a runtime execution path.
 
-- `batch` keys FlashInfer's Philox stream by the batch row, so a request's draw
-  depends on its co-batch.
-- `per-request` draws every non-greedy row from a stream keyed by the request's
-  seed and position only, so a request samples the same tokens alone and inside
-  any batch.
-
-`rl-bitwise` folds this option to `per-request`.
+- `flashinfer` (the NVIDIA default) always draws from FlashInfer's batch stream
+  (Philox keyed by batch row, per-slot CPU coin generators for verify), so it is
+  not accepted under `--numerics rl-bitwise`.
+- `deepinfer` (the Ascend default, opt-in on NVIDIA and AMD) always keys target
+  and draft proposal random draws by request seed and logical position,
+  independent of batch composition. Select `--sampling-backend deepinfer` (or
+  `greedy`) for `--numerics rl-bitwise`. Draft proposals anchor to the final
+  prompt chunk's end or the cache frontier plus the tokens just committed.
+  Identical seeds do not compensate for changes in model logits.
 
 ## Trainer operation order
 

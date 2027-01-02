@@ -68,7 +68,7 @@ from tokenspeed_kernel.ops.sampling.triton import (
     DRAFT_SAMPLE_OFFSET_SALT,
 )
 
-from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
+from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES, SAMPLING_STREAMS
 from tokenspeed.runtime.layers.sampled_vocab_shard import gather_topk_pairs
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
@@ -101,8 +101,9 @@ class DraftProposalSampler:
                 ``draft_probs_vocab_start``) and ``valid_cache_lengths``.
             input_buffers: The executor's batch-ordered pool index buffers.
             spec_num_tokens: Verify chain width N; steps ``0..N-2`` record.
-            sampling_stream: The backend's stream policy. ``per-request``
-                anchors proposals to the round's accepted frontier.
+            sampling_stream: Ignored compatibility spelling (``batch`` or
+                ``per-request``). Proposals are always keyed by the accepted
+                frontier of this round.
             vocab_map: ``[V_draft]`` full-vocab id of each draft logit column
                 (Eagle3 hot tokens), or None when the draft vocab is the
                 target's. Bound once: the recorded rows scatter through it,
@@ -132,11 +133,13 @@ class DraftProposalSampler:
         )
         self._spec_num_tokens = spec_num_tokens
         max_bs = input_buffers.max_bs
-        self._round_offsets: torch.Tensor | None = None
-        self._seq_lens_buf: torch.Tensor | None = None
-        if sampling_stream == "per-request":
-            self._round_offsets = torch.zeros(max_bs, dtype=torch.int64, device=device)
-            self._seq_lens_buf = input_buffers.seq_lens_buf
+        if sampling_stream not in SAMPLING_STREAMS:
+            raise ValueError(
+                f"Unknown sampling_stream {sampling_stream!r}; "
+                f"expected one of {SAMPLING_STREAMS}"
+            )
+        self._round_offsets = torch.zeros(max_bs, dtype=torch.int64, device=device)
+        self._seq_lens_buf = input_buffers.seq_lens_buf
         pool_rows = self._valid_cache_lengths.shape[0]
         vocab_size = self._draft_probs.shape[2]
         # The sharded sampler stages per-slot offsets; whole rows read positions directly.
@@ -223,36 +226,24 @@ class DraftProposalSampler:
         cached prefix. For decode it's the previous frontier plus the accepted
         length. The executor publishes that new frontier after drafting.
         """
-        round_offsets = self._round_offsets
-        if round_offsets is None:
-            return
-        seq_lens = self._seq_lens_buf
-        assert seq_lens is not None
         bs = accept_lengths.numel()
-        offsets = round_offsets[:bs]
-        offsets[:num_extends].copy_(seq_lens[:num_extends])
-        decode_slots = self._req_pool_indices_buf[num_extends:bs]
-        offsets[num_extends:].copy_(self._valid_cache_lengths[decode_slots])
-        offsets[num_extends:].add_(accept_lengths[num_extends:])
+        offsets = self._round_offsets[:bs]
+        offsets[:num_extends].copy_(self._seq_lens_buf[:num_extends])
+        if num_extends < bs:
+            decode_slots = self._req_pool_indices_buf[num_extends:bs]
+            offsets[num_extends:].copy_(self._valid_cache_lengths[decode_slots])
+            offsets[num_extends:].add_(accept_lengths[num_extends:])
         offsets.mul_(self._spec_num_tokens).add_(DRAFT_SAMPLE_OFFSET_SALT)
 
     def _refresh_offsets(self, step: int, bs: int) -> None:
         """This step's Philox offset per slot: its round's position and the salted step."""
         offsets_pool = self._offsets_pool
         assert offsets_pool is not None
-        if self._round_offsets is not None:
-            # The write indices send padded rows to a separate sink. Readers
-            # of the padding slot (0) see its fixed offset.
-            offsets_pool.index_copy_(
-                0,
-                self._state_write_req_pool_indices_buf[:bs],
-                self._round_offsets[:bs] + step,
-            )
-            return
-        torch.add(
-            self._valid_cache_lengths.to(torch.int64) * self._spec_num_tokens,
-            DRAFT_SAMPLE_OFFSET_SALT + step,
-            out=offsets_pool,
+        # Padding reads slot zero and writes to a separate sink.
+        offsets_pool.index_copy_(
+            0,
+            self._state_write_req_pool_indices_buf[:bs],
+            self._round_offsets[:bs] + step,
         )
 
     def propose(

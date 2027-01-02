@@ -117,7 +117,6 @@ class LayerWeights:
             self.pre_gain,
         )
         w13s, s13 = self.w13s, self.w13s.stride()
-        w2s, s2 = self.w2s, self.w2s.stride()
         moe_ops = (
             self.router,
             self.router_bias,
@@ -127,9 +126,10 @@ class LayerWeights:
             self.w13.stride(0),
             *s13,
             self.w2,
-            w2s,
+            self.w2s,
             self.w2.stride(0),
-            *s2,
+            self.w2s.stride(0),
+            self.w2s.stride(2),
             self.pre_exp_gain,
             self.pen_gain,
             self.post,
@@ -195,7 +195,7 @@ def pack_layer(
         post: BF16 post-expert projection ``[8192, 4096]``.
 
     Raises:
-        ValueError: A tensor has an unexpected shape or dtype.
+        ValueError: A tensor has an unexpected shape, dtype or layout.
     """
     if not 0 <= rank < WORLD:
         raise ValueError(f"rank {rank} is not in a group of {WORLD}")
@@ -224,6 +224,16 @@ def pack_layer(
         errors.append(
             f"experts: expected {EXPERTS} experts, got {w13.shape[0]} and {w2.shape[0]}"
         )
+    # ex2 reads the w2 scales as 4-byte words of the swizzled layout
+    # (swizzle_cdna4_mxfp4_scale): bytes, contiguous along dimension 1, and
+    # every expert and column block starts on a word.
+    if (
+        w2s.ndim != 3
+        or w2s.element_size() != 1
+        or w2s.stride(1) != 1
+        or any(n % 4 for n in (w2s.data_ptr(), w2s.stride(0), w2s.stride(2)))
+    ):
+        errors.append("experts: w2 scales are not word-aligned swizzled scales")
     # The expert stages read these with buffer loads, whose byte offset (the
     # expert's offset plus the in-expert one) is 32-bit: every byte of each
     # tensor must lie below 2^31.
@@ -262,4 +272,68 @@ def pack_layer(
     )
 
 
-__all__ = ["LayerWeights", "pack_layer"]
+@dataclass(frozen=True)
+class FrontWeights:
+    """Packed weights of a boundary layer's fused front launch (L0 / L61)."""
+
+    rank: int
+    full: bool
+    qkvg: torch.Tensor  # BF16 tiles [QKVG, HIDDEN]
+    o: torch.Tensor  # BF16 tiles [HIDDEN, Q]
+    alpha1: torch.Tensor  # FP32 [OWNED]
+    beta1: torch.Tensor  # FP32 [OWNED]
+    pre_gain: torch.Tensor  # FP32 [OWNED]
+    router: torch.Tensor  # FP32 [EXPERTS, OWNED]
+    router_bias: torch.Tensor  # FP32 [EXPERTS]
+    pool: torch.Tensor  # BF16 tiles [POOL_OWNED, HIDDEN]
+    pre_exp_gain: torch.Tensor  # FP32 [POOLED]
+
+
+def pack_front(
+    *,
+    rank: int,
+    full: bool,
+    qkvg: torch.Tensor,
+    o: torch.Tensor,
+    alpha1: torch.Tensor,
+    beta1: torch.Tensor,
+    pre_gain: torch.Tensor,
+    router: torch.Tensor,
+    router_bias: torch.Tensor,
+    pool: torch.Tensor,
+    pre_exp_gain: torch.Tensor,
+) -> FrontWeights:
+    """Pack one TP8 rank's weights for :func:`front.launch_gluon_muse_spark_front_gfx950`."""
+    if not 0 <= rank < WORLD:
+        raise ValueError(f"rank must be in 0..{WORLD - 1}, got {rank}")
+    bf16, f32 = torch.bfloat16, torch.float32
+    errors: list[str] = []
+    errors += _mismatch("qkvg", qkvg, (QKVG, HIDDEN), bf16)
+    errors += _mismatch("o", o, (HIDDEN, Q), bf16)
+    errors += _mismatch("alpha1", alpha1, (HIDDEN,), f32)
+    errors += _mismatch("beta1", beta1, (HIDDEN,), f32)
+    errors += _mismatch("pre_gain", pre_gain, (HIDDEN,), f32)
+    errors += _mismatch("router", router, (HIDDEN, EXPERTS), f32)
+    errors += _mismatch("router_bias", router_bias, (EXPERTS,), f32)
+    errors += _mismatch("pool", pool, (POOLED, HIDDEN), bf16)
+    errors += _mismatch("pre_exp_gain", pre_exp_gain, (POOLED,), f32)
+    if errors:
+        raise ValueError("; ".join(errors))
+    own = slice(rank * OWNED, (rank + 1) * OWNED)
+    pool_own = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
+    return FrontWeights(
+        rank=rank,
+        full=full,
+        qkvg=bf16_tiles(qkvg),
+        o=bf16_tiles(o),
+        alpha1=alpha1[own],
+        beta1=beta1[own],
+        pre_gain=pre_gain[own].contiguous(),
+        router=router[own].t().contiguous(),
+        router_bias=router_bias.contiguous(),
+        pool=bf16_tiles(pool[pool_own]),
+        pre_exp_gain=pre_exp_gain.contiguous(),
+    )
+
+
+__all__ = ["FrontWeights", "LayerWeights", "pack_front", "pack_layer"]

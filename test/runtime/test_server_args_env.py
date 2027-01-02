@@ -178,31 +178,27 @@ def test_adaptive_dspark_cli_reaches_runtime_and_resets():
         global_server_args_dict.update(original)
 
 
-def test_sampled_adaptive_dspark_requires_recorded_proposals():
+def test_sampled_adaptive_dspark_validates_supported_backends():
     argv = [
         "--model",
         "x",
         "--speculative-algorithm",
         "DSPARK",
-        "--sampling-backend",
-        "flashinfer",
-        "--grammar-backend",
-        "none",
         "--disable-prefill-graph",
         "--enable-dsv41-adaptive-dspark",
     ]
-    with pytest.raises(ValueError, match="sampling-stream per-request"):
-        prepare_server_args(argv)
-    args = prepare_server_args(argv + ["--sampling-stream", "per-request"])
-    assert args.speculative_rejection_sample_method == "standard"
+    for backend in ("deepinfer", "greedy", "sonic"):
+        args = prepare_server_args(argv + ["--sampling-backend", backend])
+        assert args.sampling_backend == backend
+        assert args.speculative_rejection_sample_method == "standard"
+    for rejected in ("triton", "flashinfer"):
+        with pytest.raises(ValueError, match="deepinfer, greedy or sonic"):
+            prepare_server_args(argv + ["--sampling-backend", rejected])
 
 
-@pytest.mark.parametrize(
-    "backend, message",
-    [("flashinfer", "attention TP1"), ("sonic", "Sonic requires attention TP1")],
-)
-def test_sampled_adaptive_dspark_rejects_attention_tp(backend, message):
-    with pytest.raises(ValueError, match=message):
+@pytest.mark.parametrize("backend", ["sonic", "deepinfer"])
+def test_sampled_adaptive_dspark_rejects_attention_tp(backend):
+    with pytest.raises(ValueError, match="requires attention TP1"):
         prepare_server_args(
             [
                 "--model",
@@ -266,7 +262,7 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive(flag):
         _dp_local_graph_args()
         + [
             "--sampling-backend",
-            "flashinfer",
+            "sonic",
             flag,
             "--sampling-stream",
             "per-request",
@@ -280,14 +276,13 @@ def test_dp_local_cuda_graph_accepts_sampled_adaptive(flag):
 
 
 def test_dp_local_cuda_graph_sampled_path_keeps_adaptive_validation():
-    with pytest.raises(ValueError, match="sampling-stream per-request"):
+    with pytest.raises(ValueError, match="disable-prefill-graph"):
         prepare_server_args(
             _dp_local_graph_args()
             + [
                 "--sampling-backend",
-                "flashinfer",
+                "deepinfer",
                 "--enable-dsv41-adaptive-dspark",
-                "--disable-prefill-graph",
                 "--grammar-backend",
                 "none",
             ]
@@ -319,7 +314,7 @@ def test_dp_local_cuda_graph_accepts_sonic():
         (["--enforce-eager"], "require CUDA graphs"),
         (["--disaggregation-mode", "prefill"], "decode-capable worker"),
         (["--disaggregation-mode", "encode"], "decode-capable worker"),
-        (["--sampling-backend", "flashinfer"], "sonic sampling, adaptive DSpark"),
+        (["--sampling-backend", "triton"], "deepinfer, greedy or sonic"),
         (["--tensor-parallel-size", "2"], "attention/dense/MoE/LM-head TP1"),
         (
             ["--world-size", "2", "--data-parallel-size", "2"],
@@ -528,7 +523,7 @@ def test_adaptive_disallows_fixed_width_output(algorithm, flag):
         algorithm,
         "--disable-prefill-graph",
         "--sampling-backend",
-        "flashinfer" if algorithm == "DFLASH" else "greedy",
+        "triton" if algorithm == "DFLASH" else "greedy",
         flag,
         "--enable-output-logprobs",
     ]
@@ -557,14 +552,12 @@ def test_dflash_adaptive_rejects_both_simulated_acceptance_modes(monkeypatch):
         "--speculative-draft-model-path",
         "y",
         "--sampling-backend",
-        "flashinfer",
+        "triton",
         "--enable-adaptive-verify",
         "--disable-prefill-graph",
     ]
     assert prepare_server_args(argv).enable_adaptive_verify
-    with pytest.raises(
-        ValueError, match="adaptive verification requires real acceptance"
-    ):
+    with pytest.raises(ValueError, match="synthetic-acceptance-length requires"):
         prepare_server_args(argv + ["--synthetic-acceptance-length", "2"])
     monkeypatch.setenv("TOKENSPEED_SPEC_SIMULATED_ACCEPT_LEN", "2")
     with pytest.raises(ValueError, match="real acceptance"):

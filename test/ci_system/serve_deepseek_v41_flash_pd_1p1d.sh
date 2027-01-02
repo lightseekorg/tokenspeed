@@ -197,6 +197,7 @@ COMMON_ARGS=(
   --tensor-parallel-size "$WORLD_SIZE"
   --trust-remote-code
   --moe-backend "$MOE_BACKEND"
+  --sampling-backend deepinfer
   --dtype bfloat16
   --load-format auto
   --comm-fusion-max-num-tokens 4096

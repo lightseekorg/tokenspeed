@@ -46,7 +46,6 @@ from tokenspeed.runtime.sampling.backends.triton import (
     _TOP_K_TOP_P_PAD,
     TritonSamplingBackend,
 )
-from tokenspeed.runtime.sampling.backends.triton_full import TritonFullSamplingBackend
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
@@ -64,7 +63,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires 
 def _backend(backend_cls: type[TritonSamplingBackend]) -> TritonSamplingBackend:
     config = SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=8,
         max_req_pool_size=4,
@@ -141,9 +140,7 @@ def _draw_positions(backend, slots, *, start, steps):
     return torch.stack(outputs)
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [TritonSamplingBackend, TritonFullSamplingBackend]
-)
+@pytest.mark.parametrize("backend_cls", [TritonSamplingBackend])
 @pytest.mark.parametrize("destination", [1, 2])
 @pytest.mark.parametrize("delayed", [False, True])
 @pytest.mark.parametrize("top_k", [1, 128])
@@ -155,7 +152,7 @@ def test_prepared_restore_samples_like_unretracted(
         temperature=1.0,
         top_k=top_k,
         seed=17,
-        frequency_penalty=0.25 if backend_cls is TritonFullSamplingBackend else 0.0,
+        frequency_penalty=0.0,
     )
     # Exercise both route changes (no-filter -> top-k) and pad expansion
     # (small top-k -> top-k 128) when the requested batch returns.
@@ -185,9 +182,7 @@ def test_prepared_restore_samples_like_unretracted(
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize(
-    "backend_cls", [TritonSamplingBackend, TritonFullSamplingBackend]
-)
+@pytest.mark.parametrize("backend_cls", [TritonSamplingBackend])
 def test_equal_size_resident_batches_sample_their_own_distribution(backend_cls):
     backend = _backend(backend_cls)
     filtered = SamplingParams(top_k=1, seed=17)

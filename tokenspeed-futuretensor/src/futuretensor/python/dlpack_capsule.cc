@@ -1,6 +1,7 @@
 // Copyright (c) 2026 LightSeek Foundation
 // SPDX-License-Identifier: MIT
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -21,9 +22,25 @@ struct ExportedTensor {
 
 void DeleteExportedTensor(dlpack::ManagedTensor* self) { delete static_cast<ExportedTensor*>(self->manager_ctx); }
 
+// The device type tells the consumer which of its backends owns the buffer.
+dlpack::DeviceType ExportedDeviceType() {
+  // DLPack has no Ascend device type. torch_npu serves the NPU as PyTorch's privateuse1 device, which
+  // PyTorch exchanges as the extension device, so a CUDA capsule would be imported as a CUDA tensor.
+  if (cuda::IsNpu()) {
+    return dlpack::kExtDev;
+  }
+  return cuda::IsHip() ? dlpack::kRocm : dlpack::kCuda;
+}
+
+// A consumer renames the capsule. An abandoned batch may still own unconsumed descriptors.
+void DeleteUnconsumedTensor(PyObject* capsule) {
+  if (PyCapsule_IsValid(capsule, "dltensor")) {
+    DeleteExportedTensor(static_cast<dlpack::ManagedTensor*>(PyCapsule_GetPointer(capsule, "dltensor")));
+  }
+}
+
 }  // namespace
 
-// The loader owns the buffer. Only a DLPack consumer frees the descriptor.
 nb::object MakeDlpackCapsule(void* data, std::size_t size, int device) {
   auto exported = std::make_unique<ExportedTensor>();
   exported->shape = static_cast<std::int64_t>(size);
@@ -31,7 +48,7 @@ nb::object MakeDlpackCapsule(void* data, std::size_t size, int device) {
       .dl_tensor =
           dlpack::Tensor{
               .data = data,
-              .device = dlpack::Device{cuda::IsHip() ? dlpack::kRocm : dlpack::kCuda, device},
+              .device = dlpack::Device{ExportedDeviceType(), device},
               .ndim = 1,
               .dtype = dlpack::DataType{.code = dlpack::kInt, .bits = 8, .lanes = 1},
               .shape = &exported->shape,
@@ -41,7 +58,7 @@ nb::object MakeDlpackCapsule(void* data, std::size_t size, int device) {
       .manager_ctx = exported.get(),
       .deleter = DeleteExportedTensor,
   };
-  PyObject* capsule = PyCapsule_New(&exported->managed, "dltensor", nullptr);
+  PyObject* capsule = PyCapsule_New(&exported->managed, "dltensor", DeleteUnconsumedTensor);
   if (capsule == nullptr) {
     throw nb::python_error();
   }

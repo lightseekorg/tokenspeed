@@ -56,7 +56,7 @@ norm, as in ``attn_tail``:
 * gu, 896 tasks in rounds: gate/up (3584 + 3584 rows a rank, 112 MiB) in 56
   groups of 128 rows x 16 K parts of 512. Each task writes FP32 words
   into ``gpart`` and raises its own ``gflag`` for all token rows.
-* act, 112 tasks of 32 dimensions: the K parts' sums rounded to BF16, then
+* act, 56 tasks of 64 dimensions: the K parts' sums rounded to BF16, then
   ``silu(g) u`` rounded to BF16, into ``act``.
 * down, 448 tasks in rounds: down (8192 x 3584, 56 MiB) in 64 groups of 128
   rows x 7 K parts of 512, FP32 partials into ``dpart``.
@@ -113,8 +113,8 @@ COEF_TASKS = gl.constexpr(COEF_KPARTS * OWNED_COEFS // COEF_ROWS)  # 32
 BLOCK = DRAFT_BLOCK  # the convolution's span
 CONV_COLS = gl.constexpr(128)
 CONV_TASKS = gl.constexpr(HIDDEN // CONV_COLS)  # 64
-ACT_COLS = gl.constexpr(32)
-ACT_TASKS = gl.constexpr(INTER // ACT_COLS)  # 112
+ACT_COLS = gl.constexpr(64)
+ACT_TASKS = gl.constexpr(INTER // ACT_COLS)  # 56
 FIN_TASKS = gl.constexpr(256)
 FIN_COLS = gl.constexpr(HIDDEN // FIN_TASKS)  # 32
 
@@ -639,13 +639,15 @@ def act_stage(mb, task, STAGE: gl.constexpr):
     RP: gl.constexpr = triton.next_power_of_2(R)
     mb.stamp(STAGE, trace.START)
     nw: gl.constexpr = gl.num_warps()
-    ll: gl.constexpr = kq_layout(GU_KPARTS, ACT_COLS // 2, nw)
+    # 16 lanes across the pairs, 4 across the K parts: the layout fixes the
+    # order of the sum over the K parts. More pairs wrap around the lanes.
+    ll: gl.constexpr = kq_layout(GU_KPARTS, 16, nw)
     r = gl.arange(0, RP, gl.SliceLayout(1, gl.SliceLayout(2, ll)))[:, None, None]
     k = gl.arange(0, GU_KPARTS, gl.SliceLayout(0, gl.SliceLayout(2, ll)))[None, :, None]
     q = gl.arange(0, ACT_COLS // 2, gl.SliceLayout(0, gl.SliceLayout(1, ll)))[
         None, None, :
     ]
-    # Each 32-column tile is inside one gate group and the matching up
+    # Each 64-column tile is inside one gate group and the matching up
     # group. Wait for every K part of both groups before reading any row.
     gl.static_assert(GU_ROWS % ACT_COLS == 0)
     idx = gl.arange(0, 2 * GU_KPARTS, gl.BlockedLayout([1], [64], [nw], [0]))
@@ -691,7 +693,7 @@ def act_stage(mb, task, STAGE: gl.constexpr):
 
 
 @gluon.jit
-def _fin_values(
+def fin_values(
     mb,
     task,
     base,
@@ -758,10 +760,10 @@ def fin_stage(
     COLS: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """Fin task ``task`` (:func:`_fin_values`), stored in ``out``, BF16
+    """Fin task ``task`` (:func:`fin_values`), stored in ``out``, BF16
     ``[rows, 8192]``: this rank's partial of the half, for a later launch."""
     R: gl.constexpr = schedule.rows(mb.plan)
-    r2, c2, y = _fin_values(mb, task, base, SRC, KP, CPART, COLS, STAGE)
+    r2, c2, y = fin_values(mb, task, base, SRC, KP, CPART, COLS, STAGE)
     gl.store(out + r2 * HIDDEN + c2, y.to(gl.bfloat16), mask=(r2 < R) & (c2 >= 0))
     mb.stamp(STAGE, trace.END)
 
@@ -779,12 +781,19 @@ def fin_to_owners(
     RED: gl.constexpr,
     STAGE: gl.constexpr,
 ):
-    """Fin task ``task`` (:func:`_fin_values`) put into the owner rank's
+    """Fin task ``task`` (:func:`fin_values`) put into the owner rank's
     ``RED`` slot of this rank, as scat would: the next sum in the same
     launch reads it from there."""
+    _, _, y = fin_values(mb, task, base, SRC, KP, CPART, COLS, STAGE)
+    put_owner(mb, task, y, COLS, RANK, RED)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.jit
+def put_owner(mb, task, y, COLS: gl.constexpr, RANK: gl.constexpr, RED: gl.constexpr):
+    """Publish the BF16 partial y to the sum owner in the destination mailbox."""
     R: gl.constexpr = schedule.rows(mb.plan)
     RP: gl.constexpr = triton.next_power_of_2(R)
-    r2, c2, y = _fin_values(mb, task, base, SRC, KP, CPART, COLS, STAGE)
     pairs: gl.constexpr = gl.BlockedLayout(
         [1, 2], [64 // (COLS // 2), COLS // 2], [gl.num_warps(), 1], [1, 0]
     )
@@ -801,4 +810,3 @@ def fin_to_owners(
     mb.put_peer(
         RED, col0 // OWNED, mb.row_offset(r) + at, word, mask=(r < R) & (p >= 0)
     )
-    mb.stamp(STAGE, trace.END)

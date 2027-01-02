@@ -25,10 +25,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/core/cache_block_ref.h"
 #include "cache/tier/peer.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
 
 // Rust owns offers, votes and deadlines. Each member's scheduler holds only
 // the exact pages it pinned, until the protocol authorizes their release.

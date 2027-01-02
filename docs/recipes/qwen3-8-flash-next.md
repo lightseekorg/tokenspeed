@@ -101,6 +101,20 @@ FC1:
 
 A 16K-token prefill chunk is unchanged.
 
+### Experiment with FP8 inputs for large prefills
+
+Set `TOKENSPEED_QWEN4_EXP_FP8_PREFILL=1` (off by default) to use FP8 for
+target GDN and QKV input projections on pure eager prefills above 8,192 rows.
+Mixed batches, decode, verification, MTP and cache formats stay unchanged.
+Per-channel weight and per-token activation scaling change numerics. Check
+quality on your workload. With NVFP4 at TP1 the extra weights reduce available
+cache space by about 1.8 GiB.
+
+Requires FlashInfer FP8 linear on SM100, SM103 or SM107, merged bias-free
+BF16 input projections and `--numerics auto`. Disable deterministic algorithms
+and `--batch-invariant-collectives`. Shared caches are isolated from BF16
+deployments. Restart the server to change weights.
+
 ## Serve on AMD GPUs
 
 The
@@ -170,7 +184,8 @@ object:
   store it in the model's compute dtype.
 - `ple_offload_embedding`: keep the PLE table in pinned host memory (`true`)
   or GPU memory (`false`). When omitted, offloading is on for NVIDIA CUDA and
-  off on other platforms.
+  off on other platforms. Set it to `true` on a GPU that cannot hold the
+  table.
 - `index_share_for_mtp_iteration: true`: reuse the QSA top-k selection across
   MTP steps. Checkpoints that set
   `text_config.index_share_for_mtp_iteration=true` don't need it.

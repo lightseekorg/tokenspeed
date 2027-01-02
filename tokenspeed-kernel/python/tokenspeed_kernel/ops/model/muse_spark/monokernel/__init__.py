@@ -51,10 +51,13 @@ __all__ = [
     "muse_spark_draft_layer_decode",
     "muse_spark_layer_decode",
     "muse_spark_stuck_record",
+    "muse_spark_target_head_decode",
+    "muse_spark_target_head_scratch_pairs",
     "prepare_muse_spark_draft_context",
     "prepare_muse_spark_draft_head",
     "prepare_muse_spark_draft_layer",
     "prepare_muse_spark_layer",
+    "prepare_muse_spark_target_head",
 ]
 
 
@@ -106,6 +109,81 @@ def _prepare(
         weights=weights,
         scratch_pairs=scratch_pairs,
         late_weights=late_weights,
+    )
+
+
+def prepare_muse_spark_front(
+    *, tensors: dict[str, Any], max_rows: int, solution: str | None = None
+) -> FusedDecodeLayer | None:
+    """Pack one TP8 rank's Muse Spark boundary layer (L0 / L61) for its fused
+    front launch, which serves one request of up to ``max_rows`` (at most 8)
+    rows."""
+    return _prepare("muse_spark_front", max_rows, solution, tensors=tensors)
+
+
+def muse_spark_front_decode(
+    layer: FusedDecodeLayer,
+    *,
+    h: torch.Tensor,
+    a: torch.Tensor,
+    pooled_out: torch.Tensor,
+    topk_ids_out: torch.Tensor,
+    topk_weights_out: torch.Tensor,
+    h_mid_out: torch.Tensor,
+    seq_len: torch.Tensor,
+    slot: torch.Tensor,
+    page_table: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cos_sin: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    layer_index: int,
+    proj_in: torch.Tensor | None,
+    stuck_rec: torch.Tensor | None,
+    compile_only: bool,
+) -> None:
+    """Run one TP8 rank's front launch of a Muse Spark boundary layer: all of
+    the layer before its experts, for the ``rows`` rows of one request.
+
+    Args:
+        layer: The packed layer (:func:`prepare_muse_spark_front`).
+        h: This rank's FP32 columns ``[rows, 1024]`` of the residual that
+            enters the layer.
+        a: BF16 attention input ``[rows, 8192]``. The output gate reads it with
+            ``proj_in`` too.
+        pooled_out: BF16 ``[rows, 4096]``, the normalized expert input.
+        topk_ids_out: int32 ``[rows, 8]``, the routes' expert ids.
+        topk_weights_out: FP32 ``[rows, 8]``, the routes' weights.
+        h_mid_out: FP32 ``[rows, 8192]``, the residual after attention.
+        proj_in: None, or the q | k | v that the launch before projected.
+        stuck_rec: None, or the record of :func:`muse_spark_stuck_record`.
+        compile_only: Compile the launch without running it.
+
+    The other operands are :func:`muse_spark_layer_decode`'s.
+    """
+    layer.decode(
+        weights=layer.weights,
+        h=h,
+        a=a,
+        pooled_out=pooled_out,
+        topk_ids_out=topk_ids_out,
+        topk_weights_out=topk_weights_out,
+        h_mid_out=h_mid_out,
+        seq_len=seq_len,
+        slot=slot,
+        page_table=page_table,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        cos_sin=cos_sin,
+        scratch=scratch,
+        step=step,
+        peer_bases=peer_bases,
+        layer_index=layer_index,
+        proj_in=proj_in,
+        stuck_rec=stuck_rec,
+        compile_only=compile_only,
     )
 
 
@@ -510,6 +588,7 @@ def muse_spark_draft_layer_decode(
     peer_bases: torch.Tensor,
     layer_index: int,
     compile_only: bool,
+    chained: bool = False,
 ) -> None:
     """One step of a packed DFlash2 draft layer for the blocks of one or two
     requests (8 rows each, request by request), on every rank of the TP8
@@ -543,6 +622,10 @@ def muse_spark_draft_layer_decode(
             (CUDA graph safe: the kernel reads it on device).
         peer_bases: int64 ``[8]`` Iris heap bases of the group's ranks.
         layer_index: Draft layer index, below 5.
+        chained: True for all five layers run in order on every rank, with
+            the same width, scratch and step: only layer 0 reads x, and each
+            later layer takes the partial that the layer before published.
+            False (the default): the layer runs on its own and reads x.
         compile_only: Only compile the launch for these operands, without
             running it: compile on every rank, synchronize the ranks, then
             launch (a launch polls its peers for about a minute before it
@@ -568,6 +651,105 @@ def muse_spark_draft_layer_decode(
         peer_bases=peer_bases,
         layer_index=layer_index,
         compile_only=compile_only,
+        chained=chained,
+    )
+
+
+def prepare_muse_spark_target_head(
+    *,
+    draft_head: FusedDecodeLayer,
+    max_rows: int,
+    scale: float,
+    softcap: float,
+    solution: str | None = None,
+) -> FusedDecodeLayer | None:
+    """The greedy target LM head over the draft head's packed vocabulary shard.
+
+    Args:
+        draft_head: From :func:`prepare_muse_spark_draft_head`. The target head
+            borrows its ``lm_head`` tensor.
+        max_rows: Token rows of one launch (``8`` or ``16``).
+        scale: Target output multiplier before softcapping.
+        softcap: Positive target logit cap.
+        solution: Optional registered solution (such as ``"gluon"``) to force.
+
+    Returns:
+        The target head, or None when no monokernel serves ``max_rows``.
+    """
+    return _prepare(
+        "muse_spark_target_head",
+        max_rows,
+        solution,
+        draft_weights=draft_head.weights,
+        scale=scale,
+        softcap=softcap,
+    )
+
+
+def muse_spark_target_head_scratch_pairs(
+    *, max_rows: int, solution: str | None = None
+) -> int | None:
+    """The int64 mailbox pairs that :func:`prepare_muse_spark_target_head`
+    needs for ``max_rows``, without packing weights.
+
+    Args:
+        max_rows: Token rows of one launch (``8`` or ``16``).
+        solution: Optional registered solution (such as ``"gluon"``) to force.
+
+    Returns:
+        The pairs, or None when no monokernel serves ``max_rows``.
+    """
+    try:
+        scratch = _select("muse_spark_target_head_scratch", max_rows, solution)
+    except NoKernelFoundError:
+        if solution is not None:
+            raise
+        return None
+    return scratch(max_rows=max_rows)
+
+
+def muse_spark_target_head_decode(
+    head: FusedDecodeLayer,
+    *,
+    x: torch.Tensor,
+    out_ids: torch.Tensor,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    peer_bases: torch.Tensor,
+    compile_only: bool,
+    vocab_mask: torch.Tensor | None = None,
+) -> None:
+    """Greedy target LM-head projection + 8-rank Iris argmax in one launch.
+
+    Args:
+        head: From :func:`prepare_muse_spark_target_head`.
+        x: Contiguous BF16 ``[rows, 8192]`` final-norm hidden states
+            (``rows`` in ``{8, 16}``).
+        out_ids: Contiguous int64 ``[rows]`` output tensor of global greedy
+            token ids in ``0 .. 202047`` (ties broken toward lower id; ``0``
+            when all tokens are masked; ``-1`` when no token is masked and
+            all are NaN; the lowest masked id when every unmasked token is
+            NaN).
+        scratch: int64 mailbox scratch of at least ``head.scratch_pairs`` on
+            the Iris symmetric heap.
+        step: int32 ``[1]`` (or scalar) counter that changes per launch
+            (CUDA graph safe).
+        peer_bases: int64 ``[8]`` Iris heap bases of the TP8 group's ranks.
+        compile_only: Only compile the launch for these operands.
+        vocab_mask: Optional int32 ``[>= rows, >= ceil(202048 / 32)]`` xgrammar
+            bitmask with unit column stride (bit ``t % 32`` of word ``t // 32``
+            set when global token ``t`` is allowed). Disallowed logits become
+            ``-inf`` before the NaN skip.
+    """
+    head.decode(
+        weights=head.weights,
+        x=x,
+        out_ids=out_ids,
+        scratch=scratch,
+        step=step,
+        peer_bases=peer_bases,
+        compile_only=compile_only,
+        vocab_mask=vocab_mask,
     )
 
 

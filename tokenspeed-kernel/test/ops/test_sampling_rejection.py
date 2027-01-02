@@ -522,6 +522,30 @@ def test_dflash2_sample_path_follows_the_selected_predecessor(device: str) -> No
     assert lanes[0].tolist() == [1, 0]
 
 
+def test_dflash2_low_temperature_draws_are_unbiased_and_shift_invariant(device):
+    bs = 4096
+    pools = _WalkPools([1.1e-6] * bs, [32] * bs, [1.0] * bs, device)
+    ids = torch.tensor([0, 128, 132], dtype=torch.int32, device=device)
+    ids = ids.expand(bs, 1, 3).contiguous()
+    anchors = torch.zeros(bs, dtype=torch.int64, device=device)
+    expected = torch.tensor([0.5, 0.5, 0.0], device=device).expand(bs, 1, 3)
+    draws = []
+    for shift in (0.0, 20.0):
+        scores = torch.tensor([shift, shift, shift - 20.0], device=device)
+        tokens, q, _, valid = _walk(
+            ids,
+            scores.expand(bs, 1, 3, 3).contiguous(),
+            anchors,
+            pools,
+            point_ids=False,
+        )
+        assert valid.all()
+        assert torch.equal(q, expected)
+        draws.append(tokens[:, 1])
+        assert 1900 <= (tokens[:, 1] == 0).sum().item() <= 2200
+    assert torch.equal(*draws)
+
+
 def test_dflash2_sample_path_ignores_the_lane_order(device: str) -> None:
     """Noise is keyed by token id: permuting the lanes keeps every token."""
     steps, top_k = 7, 16

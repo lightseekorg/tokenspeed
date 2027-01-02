@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -63,30 +63,30 @@ CacheCoordinator MakeTwoGroup(BlockPool& pool) {
                            /*checkpoint_retention_requests=*/0);
 }
 
-TEST(ForwardCacheOpsFree, ReturnsAllPagesToPool) {
+TEST_CASE("ForwardCacheOpsFree.ReturnsAllPagesToPool") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();
 
     std::vector<BlockTable> tables(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
-    ASSERT_LT(pool.NumEmptyLcmBlocks(), free_before);
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
+    REQUIRE(pool.NumEmptyLcmBlocks() < free_before);
 
     coordinator.Free(tables);
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before);
+    CHECK(pool.NumEmptyLcmBlocks() == free_before);
 }
 
-TEST(ForwardCacheOpsPrefill, FirstChunkAcquiresPagesForTokens) {
+TEST_CASE("ForwardCacheOpsPrefill.FirstChunkAcquiresPagesForTokens") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
-    EXPECT_EQ(tables[0].NumBlocks(), 2);
-    EXPECT_EQ(tables[1].NumBlocks(), 2);
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    CHECK(tables[0].NumBlocks() == 2);
+    CHECK(tables[1].NumBlocks() == 2);
 }
 
-TEST(ForwardCacheOpsPrefill, FirstChunkClaimsHitThenAcquiresOnlyRemainder) {
+TEST_CASE("ForwardCacheOpsPrefill.FirstChunkClaimsHitThenAcquiresOnlyRemainder") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     // W=16: the SWA bounded match needs ceil((16-1)/2) = 8 > 4 contiguous pages,
     // so all 4 prefix pages stay real hits and nothing slides out of window.
@@ -109,7 +109,7 @@ TEST(ForwardCacheOpsPrefill, FirstChunkClaimsHitThenAcquiresOnlyRemainder) {
         hashes8[i] = std::string(64, static_cast<char>('a' + i));
     }
     std::vector<BlockTable> r1(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, r1, /*num_tokens=*/8));
+    REQUIRE(AdmitForTest(coordinator, r1, /*num_tokens=*/8));
     CacheFullBlocksForTest(coordinator, r1, hashes8);
     const std::vector<std::int32_t> r1_full_ids = BlockTableLcmBlockIds(r1[0]);
     const std::vector<std::int32_t> r1_swa_ids = BlockTableLcmBlockIds(r1[1]);
@@ -118,134 +118,150 @@ TEST(ForwardCacheOpsPrefill, FirstChunkClaimsHitThenAcquiresOnlyRemainder) {
     // r2: same 8-token prefix, 12-token prefill target -> 4 NEW tokens.
     {
         const PrefixProbe prefix = coordinator.Prober().ProbePrefix(hashes8);
-        ASSERT_EQ(prefix.device.num_common_tokens, 8);
-        ASSERT_EQ(std::ranges::count(prefix.device.per_group[1].hits, std::uint8_t{1}), 4)
-            << "W=16 must keep every SWA prefix page real";
+        REQUIRE(prefix.device.num_common_tokens == 8);
+        {
+            INFO("W=16 must keep every SWA prefix page real");
+            REQUIRE(std::ranges::count(prefix.device.per_group[1].hits, std::uint8_t{1}) == 4);
+        }
     }
 
     // Claimed pages carry no available capacity: the next allocation starts a fresh block.
     {
         std::vector<BlockTable> probe(coordinator.NumGroups());
-        ASSERT_TRUE(AdmitForTest(coordinator, probe, coordinator.Prober().ProbePrefix(hashes8), GroupDemand{}));
-        EXPECT_EQ(probe[0].AvailableTokens(), 0);
-        EXPECT_EQ(probe[1].AvailableTokens(), 0);
-        EXPECT_EQ(coordinator.GroupBlocksNeededFor(0, probe[0], /*num_tokens=*/4), 2);
-        EXPECT_EQ(coordinator.GroupBlocksNeededFor(1, probe[1], /*num_tokens=*/4), 2);
+        REQUIRE(AdmitForTest(coordinator, probe, coordinator.Prober().ProbePrefix(hashes8), GroupDemand{}));
+        CHECK(probe[0].AvailableTokens() == 0);
+        CHECK(probe[1].AvailableTokens() == 0);
+        CHECK(coordinator.GroupBlocksNeededFor(0, probe[0], /*num_tokens=*/4) == 2);
+        CHECK(coordinator.GroupBlocksNeededFor(1, probe[1], /*num_tokens=*/4) == 2);
         coordinator.Free(probe);
     }
 
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();
     std::vector<BlockTable> r2(coordinator.NumGroups());
     PrefixProbe prefix = coordinator.Prober().ProbePrefix(hashes8);
-    ASSERT_TRUE(AdmitForTest(coordinator, r2, std::move(prefix), GroupDemand{.extent = DenseGrowth{4}}));
+    const bool admitted =
+        AdmitForTest(coordinator, r2, std::move(prefix), GroupDemand{.extent = DenseGrowth{4}}).has_value();
+    REQUIRE(admitted);
 
     // Per-group table: 4 claimed prefix pages + ceil(4 new / 2) = 2 fresh = 6.
-    ASSERT_EQ(r2[0].NumBlocks(), 6);
-    ASSERT_EQ(r2[1].NumBlocks(), 6);
+    REQUIRE(r2[0].NumBlocks() == 6);
+    REQUIRE(r2[1].NumBlocks() == 6);
 
     for (std::int32_t i = 0; i < 4; ++i) {
-        EXPECT_EQ(r2[0].Blocks()[i]->Location().lcm_block_id, r1_full_ids[i]) << "full slot " << i;
-        EXPECT_EQ(r2[1].Blocks()[i]->Location().lcm_block_id, r1_swa_ids[i]) << "swa slot " << i;
+        {
+            INFO("full slot " << i);
+            CHECK(r2[0].Blocks()[i]->Location().lcm_block_id == r1_full_ids[i]);
+        }
+        {
+            INFO("swa slot " << i);
+            CHECK(r2[1].Blocks()[i]->Location().lcm_block_id == r1_swa_ids[i]);
+        }
     }
 
     // Match already pinned the 4 prefix pages/group before free_before; claim
     // only transfers those refs. This operation allocates 2 new pages/group.
-    EXPECT_EQ(free_before - pool.NumEmptyLcmBlocks(), 4);
+    CHECK(free_before - pool.NumEmptyLcmBlocks() == 4);
 }
 
-TEST(ForwardCacheOpsPrefill, ChunkAcquiresAndCachesFullBlocks) {
+TEST_CASE("ForwardCacheOpsPrefill.ChunkAcquiresAndCachesFullBlocks") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
 
     // Second chunk: 4 more tokens -> +2 pages/group.
     // num_computed = 4 -> skipped = 4-4+1 = 1 -> 1/2 = 0 pages slid out yet.
     std::vector<std::string> hashes2{std::string(64, 'a'), std::string(64, 'b')};
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{4},
-                             },
-                             RequestProgress{
-                                 .completed_pages =
-                                     CompletedPages{
-                                         .prefix_hashes = hashes2,
-                                         .first_new_prefix_page = 0,
-                                         .boundary_kind = CacheBoundaryKind::kChunk,
-                                     },
-                                 .num_computed_tokens = 4,
-                             }));
-    EXPECT_EQ(tables[0].NumBlocks(), 4);
-    EXPECT_EQ(tables[1].NumBlocks(), 4);
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{4},
+                         },
+                         RequestProgress{
+                             .completed_pages =
+                                 CompletedPages{
+                                     .prefix_hashes = hashes2,
+                                     .first_new_prefix_page = 0,
+                                     .boundary_kind = CacheBoundaryKind::kChunk,
+                                 },
+                             .num_computed_tokens = 4,
+                         }));
+    CHECK(tables[0].NumBlocks() == 4);
+    CHECK(tables[1].NumBlocks() == 4);
     for (const CacheBlockRef& block : tables[1].Blocks()) {
-        EXPECT_TRUE(block) << "num_computed=4, W=4: no page is fully out of window yet";
+        {
+            INFO("num_computed=4, W=4: no page is fully out of window yet");
+            CHECK(block);
+        }
     }
 }
 
 // Register-before-punch: CacheFullBlocks skips holes, so punched pages' hashes
 // must be registered before the slide.
-TEST(ForwardCacheOpsPrefill, ChunkSlidesSwaWindowAndKeepsPunchedPageHashes) {
+TEST_CASE("ForwardCacheOpsPrefill.ChunkSlidesSwaWindowAndKeepsPunchedPageHashes") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);  // page=2, W=4
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
     // Chunk 0: 8 tokens -> 4 pages/group (chunk >> window is fine: the slide
     // happens on the next admission.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
     const std::int32_t free_before_chunk = pool.NumEmptyLcmBlocks();
 
     // Chunk 1: num_computed = 8 -> skipped = 8-4+1 = 5 -> 5/2 = 2 pages fully
     // out of window: SWA slots 0,1 punched, then 2 fresh pages acquired.
     std::vector<std::string> hashes{std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c'),
                                     std::string(64, 'd')};
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{4},
-                             },
-                             RequestProgress{
-                                 .completed_pages =
-                                     CompletedPages{
-                                         .prefix_hashes = hashes,
-                                         .first_new_prefix_page = 0,
-                                         .boundary_kind = CacheBoundaryKind::kChunk,
-                                     },
-                                 .num_computed_tokens = 8,
-                             }));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{4},
+                         },
+                         RequestProgress{
+                             .completed_pages =
+                                 CompletedPages{
+                                     .prefix_hashes = hashes,
+                                     .first_new_prefix_page = 0,
+                                     .boundary_kind = CacheBoundaryKind::kChunk,
+                                 },
+                             .num_computed_tokens = 8,
+                         }));
 
-    EXPECT_EQ(tables[0].NumBlocks(), 6);
+    CHECK(tables[0].NumBlocks() == 6);
     for (const CacheBlockRef& block : tables[0].Blocks()) {
-        EXPECT_TRUE(block);
+        CHECK(block);
     }
-    ASSERT_EQ(tables[1].NumBlocks(), 6);
-    EXPECT_FALSE(tables[1].Blocks()[0]);
-    EXPECT_FALSE(tables[1].Blocks()[1]);
+    REQUIRE(tables[1].NumBlocks() == 6);
+    CHECK_FALSE(tables[1].Blocks()[0]);
+    CHECK_FALSE(tables[1].Blocks()[1]);
     for (std::int32_t i = 2; i < 6; ++i) {
-        EXPECT_TRUE(tables[1].Blocks()[i]) << "slot " << i;
+        {
+            INFO("slot " << i);
+            CHECK(tables[1].Blocks()[i]);
+        }
     }
 
     // Only the two-page resume tail is cached. The older two SWA pages become
     // free before four fresh pages are acquired, for a net cost of two.
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before_chunk - 2);
+    CHECK(pool.NumEmptyLcmBlocks() == free_before_chunk - 2);
 
-    EXPECT_FALSE(coordinator.GroupPrefixIndex(1).Contains(
+    CHECK_FALSE(coordinator.GroupPrefixIndex(1).Contains(
         pool, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[0]}}));
-    EXPECT_FALSE(coordinator.GroupPrefixIndex(1).Contains(
+    CHECK_FALSE(coordinator.GroupPrefixIndex(1).Contains(
         pool, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[1]}}));
-    EXPECT_TRUE(coordinator.GroupPrefixIndex(1).Contains(
-        pool, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[2]}}));
-    EXPECT_TRUE(coordinator.GroupPrefixIndex(1).Contains(
-        pool, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[3]}}));
+    CHECK(coordinator.GroupPrefixIndex(1).Contains(pool,
+                                                   CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[2]}}));
+    CHECK(coordinator.GroupPrefixIndex(1).Contains(pool,
+                                                   CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[3]}}));
 }
 
 // The first decode step (query at position P) only reads keys back to P - W + 1.
-TEST(ForwardCacheOpsPrefill, ChunkSlidesSwaWindowBeforeAcquire) {
+TEST_CASE("ForwardCacheOpsPrefill.ChunkSlidesSwaWindowBeforeAcquire") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);  // page=2, W=4
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
     // 12-token prefill -> 6 pages/group, tails full.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/12));
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();
 
     // num_computed = 12 -> skipped = 12-4+1 = 9 -> 9/2 = 4 pages punched
@@ -254,64 +270,70 @@ TEST(ForwardCacheOpsPrefill, ChunkSlidesSwaWindowBeforeAcquire) {
     for (std::size_t i = 0; i < hashes.size(); ++i) {
         hashes[i] = std::string(64, static_cast<char>('a' + i));
     }
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .completed_pages =
-                                     CompletedPages{
-                                         .prefix_hashes = hashes,
-                                         .first_new_prefix_page = 0,
-                                         .boundary_kind = CacheBoundaryKind::kChunk,
-                                     },
-                                 .num_computed_tokens = 12,
-                             }));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .completed_pages =
+                                 CompletedPages{
+                                     .prefix_hashes = hashes,
+                                     .first_new_prefix_page = 0,
+                                     .boundary_kind = CacheBoundaryKind::kChunk,
+                                 },
+                             .num_computed_tokens = 12,
+                         }));
 
-    ASSERT_EQ(tables[1].NumBlocks(), 7);
+    REQUIRE(tables[1].NumBlocks() == 7);
     for (std::int32_t i = 0; i < 4; ++i) {
-        EXPECT_FALSE(tables[1].Blocks()[i]) << "slot " << i;
+        {
+            INFO("slot " << i);
+            CHECK_FALSE(tables[1].Blocks()[i]);
+        }
     }
     for (std::int32_t i = 4; i < 7; ++i) {
-        EXPECT_TRUE(tables[1].Blocks()[i]) << "slot " << i;
+        {
+            INFO("slot " << i);
+            CHECK(tables[1].Blocks()[i]);
+        }
     }
-    EXPECT_EQ(tables[0].NumBlocks(), 7);
+    CHECK(tables[0].NumBlocks() == 7);
     // Pool: the uncached SWA prefix frees four parents, then one page per group
     // consumes two parents.
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before + 2);
+    CHECK(pool.NumEmptyLcmBlocks() == free_before + 2);
 }
 
-TEST(ForwardCacheOpsDecode, StepAcquiresAndSlidesSwaWindow) {
+TEST_CASE("ForwardCacheOpsDecode.StepAcquiresAndSlidesSwaWindow") {
     BlockPool pool(/*num_lcm_blocks=*/64, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);  // swa window=4, prefix_granularity=2
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));  // 3 pages/group
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));  // 3 pages/group
 
     for (std::int32_t computed = 7; computed <= 13; ++computed) {
-        ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                                 GroupDemand{
-                                     .extent = DenseGrowth{1},
-                                 },
-                                 RequestProgress{
-                                     .num_computed_tokens = computed,
-                                 }));
+        REQUIRE(AdmitForTest(coordinator, tables,
+                             GroupDemand{
+                                 .extent = DenseGrowth{1},
+                             },
+                             RequestProgress{
+                                 .num_computed_tokens = computed,
+                             }));
     }
     // 13 tokens -> ceil(13/2) = 7 pages.
-    EXPECT_EQ(tables[0].NumBlocks(), 7);
+    CHECK(tables[0].NumBlocks() == 7);
     std::int32_t full_nulls = 0;
     for (const CacheBlockRef& block : tables[0].Blocks()) {
         if (!block) ++full_nulls;
     }
-    EXPECT_EQ(full_nulls, 0);
+    CHECK(full_nulls == 0);
     std::int32_t swa_active = 0;
     for (const CacheBlockRef& block : tables[1].Blocks()) {
         if (block) ++swa_active;
     }
-    EXPECT_LE(swa_active, 3);
+    CHECK(swa_active <= 3);
 }
 
-TEST(ForwardCacheOpsDecode, DecodeStepRegistersFilledPages) {
+TEST_CASE("ForwardCacheOpsDecode.DecodeStepRegistersFilledPages") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1});
     std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{
@@ -325,64 +347,67 @@ TEST(ForwardCacheOpsDecode, DecodeStepRegistersFilledPages) {
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
     // 8 tokens -> 4 full pages; pages 0-1 registered at prefill time.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));
     std::vector<std::string> hashes(4);
     for (std::size_t i = 0; i < hashes.size(); ++i) {
         hashes[i] = std::string(64, static_cast<char>('a' + i));
     }
     CacheFullBlocksForTest(coordinator, tables, std::span<const std::string>(hashes).first(2));
-    ASSERT_EQ(MatchPrefixForTest(coordinator, hashes).device.num_common_tokens, 4);
+    REQUIRE(MatchPrefixForTest(coordinator, hashes).device.num_common_tokens == 4);
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .completed_pages =
-                                     CompletedPages{
-                                         .prefix_hashes = hashes,
-                                         .first_new_prefix_page = 2,
-                                         .boundary_kind = CacheBoundaryKind::kChunk,
-                                     },
-                                 .num_computed_tokens = 8,
-                             }));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .completed_pages =
+                                 CompletedPages{
+                                     .prefix_hashes = hashes,
+                                     .first_new_prefix_page = 2,
+                                     .boundary_kind = CacheBoundaryKind::kChunk,
+                                 },
+                             .num_computed_tokens = 8,
+                         }));
 
     // Registration maps slots to this request's physical pages, not copies.
     const CoordinatorMatch hit = MatchPrefixForTest(coordinator, hashes).device;
-    EXPECT_EQ(hit.num_common_tokens, 8);
+    CHECK(hit.num_common_tokens == 8);
     for (std::int32_t i = 0; i < 4; ++i) {
-        EXPECT_EQ(hit.per_group[0].blocks[i]->Location().lcm_block_id, tables[0].Blocks()[i]->Location().lcm_block_id)
-            << "slot " << i;
+        {
+            INFO("slot " << i);
+            CHECK(hit.per_group[0].blocks[i]->Location().lcm_block_id ==
+                  tables[0].Blocks()[i]->Location().lcm_block_id);
+        }
     }
 }
 
-TEST(ForwardCacheOpsDecode, AdmissionWithEmptyHashesOnlySlidesAndAllocates) {
+TEST_CASE("ForwardCacheOpsDecode.AdmissionWithEmptyHashesOnlySlidesAndAllocates") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);  // page=2, W=4
     std::vector<BlockTable> tables(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));  // 4 pages/group
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));  // 4 pages/group
     const std::int32_t free_before = pool.NumEmptyLcmBlocks();
 
-    ASSERT_TRUE(AdmitForTest(coordinator, tables,
-                             GroupDemand{
-                                 .extent = DenseGrowth{1},
-                             },
-                             RequestProgress{
-                                 .num_computed_tokens = 8,
-                             }));
+    REQUIRE(AdmitForTest(coordinator, tables,
+                         GroupDemand{
+                             .extent = DenseGrowth{1},
+                         },
+                         RequestProgress{
+                             .num_computed_tokens = 8,
+                         }));
 
-    EXPECT_EQ(pool.NumEmptyLcmBlocks(), free_before);
-    EXPECT_EQ(tables[0].NumBlocks(), 5);
-    EXPECT_EQ(tables[1].NumBlocks(), 5);
-    EXPECT_FALSE(tables[1].Blocks()[0]);
-    EXPECT_FALSE(tables[1].Blocks()[1]);
+    CHECK(pool.NumEmptyLcmBlocks() == free_before);
+    CHECK(tables[0].NumBlocks() == 5);
+    CHECK(tables[1].NumBlocks() == 5);
+    CHECK_FALSE(tables[1].Blocks()[0]);
+    CHECK_FALSE(tables[1].Blocks()[1]);
     for (std::int32_t g = 0; g < coordinator.NumGroups(); ++g) {
-        EXPECT_EQ(coordinator.GroupPrefixIndex(g).NumEntries(pool), 0);
-        EXPECT_EQ(tables[static_cast<std::size_t>(g)].AvailableTokens(), 1);
+        CHECK(coordinator.GroupPrefixIndex(g).NumEntries(pool) == 0);
+        CHECK(tables[static_cast<std::size_t>(g)].AvailableTokens() == 1);
     }
 }
 
-TEST(MakeSpecsFromConfigTest, TranslatesCacheGroups) {
+TEST_CASE("MakeSpecsFromConfigTest.TranslatesCacheGroups") {
     SchedulerConfig config;
     config.prefix_granularity = 16;
     CacheGroupConfig full_grp;
@@ -397,16 +422,16 @@ TEST(MakeSpecsFromConfigTest, TranslatesCacheGroups) {
     config.cache_groups = {full_grp, swa_grp};
 
     std::vector<CacheGroupSpec> specs = MakeSpecsFromConfig(config);
-    ASSERT_EQ(specs.size(), 2u);
-    EXPECT_EQ(specs[0].attn_kind, AttnKind::kFull);
-    EXPECT_EQ(specs[0].sliding_window, 0);
-    EXPECT_EQ(specs[0].cache_blocks_per_lcm_block, 1);
-    EXPECT_EQ(specs[1].attn_kind, AttnKind::kSlidingWindow);
-    EXPECT_EQ(specs[1].sliding_window, 128);
-    EXPECT_EQ(specs[1].cache_blocks_per_lcm_block, 1);
+    REQUIRE(specs.size() == 2u);
+    CHECK(specs[0].attn_kind == AttnKind::kFull);
+    CHECK(specs[0].sliding_window == 0);
+    CHECK(specs[0].cache_blocks_per_lcm_block == 1);
+    CHECK(specs[1].attn_kind == AttnKind::kSlidingWindow);
+    CHECK(specs[1].sliding_window == 128);
+    CHECK(specs[1].cache_blocks_per_lcm_block == 1);
 }
 
-TEST(MakeSpecsFromConfigTest, StateGroupCarriesNoSpan) {
+TEST_CASE("MakeSpecsFromConfigTest.StateGroupCarriesNoSpan") {
     SchedulerConfig config;
     config.prefix_granularity = 4;
     CacheGroupConfig full_grp;
@@ -420,15 +445,18 @@ TEST(MakeSpecsFromConfigTest, StateGroupCarriesNoSpan) {
     config.cache_groups = {full_grp, state_grp};
 
     std::vector<CacheGroupSpec> specs = MakeSpecsFromConfig(config);
-    ASSERT_EQ(specs.size(), 2u);
-    EXPECT_EQ(specs[0].attn_kind, AttnKind::kFull);
-    EXPECT_EQ(specs[1].attn_kind, AttnKind::kState);
-    EXPECT_EQ(specs[1].sliding_window, 0);
-    EXPECT_EQ(specs[1].block_granularity, 0) << "a State group has no token span";
-    EXPECT_EQ(specs[1].cache_blocks_per_lcm_block, 1);
+    REQUIRE(specs.size() == 2u);
+    CHECK(specs[0].attn_kind == AttnKind::kFull);
+    CHECK(specs[1].attn_kind == AttnKind::kState);
+    CHECK(specs[1].sliding_window == 0);
+    {
+        INFO("a State group has no token span");
+        CHECK(specs[1].block_granularity == 0);
+    }
+    CHECK(specs[1].cache_blocks_per_lcm_block == 1);
 }
 
-TEST(MakeSpecsFromConfigTest, Qwen35Fp8UsesOneLogicalPAndPerGroupPacking) {
+TEST_CASE("MakeSpecsFromConfigTest.Qwen35Fp8UsesOneLogicalPAndPerGroupPacking") {
     SchedulerConfig config;
     config.prefix_granularity = 128;
     CacheGroupConfig full;
@@ -447,14 +475,14 @@ TEST(MakeSpecsFromConfigTest, Qwen35Fp8UsesOneLogicalPAndPerGroupPacking) {
 
     std::vector<CacheGroupSpec> specs = MakeSpecsFromConfig(config);
 
-    ASSERT_EQ(specs.size(), 4u);
-    EXPECT_EQ(specs[0].cache_blocks_per_lcm_block, 16);
-    EXPECT_EQ(specs[1].cache_blocks_per_lcm_block, 1);
-    EXPECT_EQ(specs[2].cache_blocks_per_lcm_block, 1);
-    EXPECT_EQ(specs[3].cache_blocks_per_lcm_block, 1);
+    REQUIRE(specs.size() == 4u);
+    CHECK(specs[0].cache_blocks_per_lcm_block == 16);
+    CHECK(specs[1].cache_blocks_per_lcm_block == 1);
+    CHECK(specs[2].cache_blocks_per_lcm_block == 1);
+    CHECK(specs[3].cache_blocks_per_lcm_block == 1);
 }
 
-TEST(MakeSpecsFromConfigTest, PreservesPerGroupCachePageTokens) {
+TEST_CASE("MakeSpecsFromConfigTest.PreservesPerGroupCachePageTokens") {
     SchedulerConfig config;
     config.prefix_granularity = 256;
     CacheGroupConfig history;
@@ -467,9 +495,9 @@ TEST(MakeSpecsFromConfigTest, PreservesPerGroupCachePageTokens) {
 
     const std::vector<CacheGroupSpec> specs = MakeSpecsFromConfig(config);
 
-    ASSERT_EQ(specs.size(), 2u);
-    EXPECT_EQ(specs[0].block_granularity, 256);
-    EXPECT_EQ(specs[1].block_granularity, 4);
+    REQUIRE(specs.size() == 2u);
+    CHECK(specs[0].block_granularity == 256);
+    CHECK(specs[1].block_granularity == 4);
 }
 
 // A configuration SchedulerConfig::Validate() accepts, so that each rejection
@@ -494,31 +522,34 @@ SchedulerConfig MakeValidConfig() {
 void ExpectRejectedNamingGroup(const SchedulerConfig& config, const std::string& group_id) {
     try {
         WithHostPackingFromDevice(config).Validate();
-        FAIL() << "invalid config was accepted";
+        FAIL("invalid config was accepted");
     } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string{error.what()}.find(group_id), std::string::npos) << error.what();
+        {
+            INFO(error.what());
+            CHECK(std::string{error.what()}.find(group_id) != std::string::npos);
+        }
     }
 }
 
-TEST(SchedulerConfigValidateTest, AcceptsAValidConfig) {
-    EXPECT_NO_THROW(WithHostPackingFromDevice(MakeValidConfig()).Validate());
+TEST_CASE("SchedulerConfigValidateTest.AcceptsAValidConfig") {
+    CHECK_NOTHROW(WithHostPackingFromDevice(MakeValidConfig()).Validate());
 }
 
-TEST(SchedulerConfigValidateTest, HostPackingIsExplicitAndMayDifferFromDevicePacking) {
+TEST_CASE("SchedulerConfigValidateTest.HostPackingIsExplicitAndMayDifferFromDevicePacking") {
     auto config = MakeValidConfig();
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.host_group_packing = {3};
-    EXPECT_NO_THROW(config.Validate());
+    CHECK_NOTHROW(config.Validate());
     config.host_group_packing = {0};
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.host_group_packing = {3, 1};
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.cache_groups.front().shard_count = 2;
     config.cache_groups.front().cache_blocks_per_lcm_block = 2;
     config.host_group_packing = {3};
-    EXPECT_THROW(config.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
     config.host_group_packing = {6};
-    EXPECT_NO_THROW(config.Validate());
+    CHECK_NOTHROW(config.Validate());
 }
 
 // The Host store hold caps are required where pinned Host stores exist --
@@ -526,119 +557,175 @@ TEST(SchedulerConfigValidateTest, HostPackingIsExplicitAndMayDifferFromDevicePac
 // or both positive, and positive on the fused role only. Anywhere else they
 // may be unset or both 0 (no hold), and positive caps are refused. Negative
 // caps are refused everywhere.
-TEST(SchedulerConfigValidateTest, HostStoreHoldCapsAreExplicitWhereStoresArePinned) {
+TEST_CASE("SchedulerConfigValidateTest.HostStoreHoldCapsAreExplicitWhereStoresArePinned") {
     SchedulerConfig config = MakeValidConfig();
     config.host_allocator.total_pages = 32;
     config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
     config.host_group_packing = {1};
-    ASSERT_TRUE(config.HoldsPinnedHostStores());
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "missing caps";
+    REQUIRE(config.HoldsPinnedHostStores());
+    {
+        INFO("missing caps");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
     config.host_store_hold_max_plans = 32;
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "only one cap";
+    {
+        INFO("only one cap");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
     config.host_store_hold_max_blocks = 2048;
-    EXPECT_NO_THROW(config.Validate());
+    CHECK_NOTHROW(config.Validate());
     config.host_store_hold_max_plans = 0;
     config.host_store_hold_max_blocks = 0;
-    EXPECT_NO_THROW(config.Validate()) << "both 0 emits every store at once";
+    {
+        INFO("both 0 emits every store at once");
+        CHECK_NOTHROW(config.Validate());
+    }
     config.host_store_hold_max_blocks = 2048;
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "0 plans with a block cap";
+    {
+        INFO("0 plans with a block cap");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
     config.host_store_hold_max_plans = 32;
     config.host_store_hold_max_blocks = 0;
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "a hold with a zero block cap";
+    {
+        INFO("a hold with a zero block cap");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
     config.host_store_hold_max_plans = -1;
     config.host_store_hold_max_blocks = -1;
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "negative caps";
+    {
+        INFO("negative caps");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
     config.host_store_hold_max_plans = 32;
     config.host_store_hold_max_blocks = -1;
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "a negative block cap";
+    {
+        INFO("a negative block cap");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
 
     config.host_store_hold_max_plans = 32;
     config.host_store_hold_max_blocks = 2048;
     SchedulerConfig write_back = config;
     write_back.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
-    EXPECT_THROW(write_back.Validate(), std::invalid_argument) << "write-back pins no publication store";
+    {
+        INFO("write-back pins no publication store");
+        CHECK_THROWS_AS(write_back.Validate(), std::invalid_argument);
+    }
     write_back.host_store_hold_max_plans = 0;
     write_back.host_store_hold_max_blocks = 0;
-    EXPECT_NO_THROW(write_back.Validate()) << "0 and 0 (no hold) is valid under write-back";
+    {
+        INFO("0 and 0 (no hold) is valid under write-back");
+        CHECK_NOTHROW(write_back.Validate());
+    }
     write_back.host_store_hold_max_blocks = 2048;
-    EXPECT_THROW(write_back.Validate(), std::invalid_argument) << "a positive block cap under write-back";
+    {
+        INFO("a positive block cap under write-back");
+        CHECK_THROWS_AS(write_back.Validate(), std::invalid_argument);
+    }
     write_back.host_store_hold_max_plans.reset();
     write_back.host_store_hold_max_blocks.reset();
-    EXPECT_NO_THROW(write_back.Validate());
+    CHECK_NOTHROW(write_back.Validate());
 
     SchedulerConfig no_host = config;
     no_host.disable_l2_cache = true;
-    EXPECT_THROW(no_host.Validate(), std::invalid_argument) << "no Host L2";
+    {
+        INFO("no Host L2");
+        CHECK_THROWS_AS(no_host.Validate(), std::invalid_argument);
+    }
     no_host.host_store_hold_max_plans = 0;
     no_host.host_store_hold_max_blocks = 0;
-    EXPECT_NO_THROW(no_host.Validate()) << "0 and 0 (no hold) is valid without a Host L2";
+    {
+        INFO("0 and 0 (no hold) is valid without a Host L2");
+        CHECK_NOTHROW(no_host.Validate());
+    }
 
     SchedulerConfig prefill = config;
     prefill.role = Role::kP;
     prefill.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
     SetTestSnapshotPool(prefill);
-    ASSERT_TRUE(prefill.HoldsPinnedHostStores());
-    EXPECT_THROW(prefill.Validate(), std::invalid_argument)
-        << "every P-role plan extends or has no forward, so it holds nothing";
+    REQUIRE(prefill.HoldsPinnedHostStores());
+    {
+        INFO("every P-role plan extends or has no forward, so it holds nothing");
+        CHECK_THROWS_AS(prefill.Validate(), std::invalid_argument);
+    }
     prefill.host_store_hold_max_plans = 0;
     prefill.host_store_hold_max_blocks = 0;
-    EXPECT_NO_THROW(prefill.Validate()) << "the P role states 0 and 0 (no hold)";
+    {
+        INFO("the P role states 0 and 0 (no hold)");
+        CHECK_NOTHROW(prefill.Validate());
+    }
     prefill.host_store_hold_max_plans.reset();
     prefill.host_store_hold_max_blocks.reset();
-    EXPECT_THROW(prefill.Validate(), std::invalid_argument) << "the P role still states its caps";
+    {
+        INFO("the P role still states its caps");
+        CHECK_THROWS_AS(prefill.Validate(), std::invalid_argument);
+    }
 
     SchedulerConfig no_host_negative = config;
     no_host_negative.disable_l2_cache = true;
     no_host_negative.host_store_hold_max_plans = -1;
     no_host_negative.host_store_hold_max_blocks = 0;
-    EXPECT_THROW(no_host_negative.Validate(), std::invalid_argument) << "negative caps without a Host L2";
+    {
+        INFO("negative caps without a Host L2");
+        CHECK_THROWS_AS(no_host_negative.Validate(), std::invalid_argument);
+    }
 
     SchedulerConfig decode = config;
     decode.role = Role::kD;
     decode.snapshot_allocator.total_pages = 1;
     decode.max_retracted_requests = 0;
     decode.cache_groups.front().transfer_policy = CacheTransferPolicy::FullSuffix;
-    EXPECT_THROW(decode.Validate(), std::invalid_argument) << "the D role streams nothing to Host";
+    {
+        INFO("the D role streams nothing to Host");
+        CHECK_THROWS_AS(decode.Validate(), std::invalid_argument);
+    }
     decode.host_store_hold_max_plans = 0;
     decode.host_store_hold_max_blocks = 0;
-    EXPECT_NO_THROW(decode.Validate()) << "0 and 0 (no hold) is valid on the D role";
+    {
+        INFO("0 and 0 (no hold) is valid on the D role");
+        CHECK_NOTHROW(decode.Validate());
+    }
     decode.host_store_hold_max_plans = 32;
-    EXPECT_THROW(decode.Validate(), std::invalid_argument) << "a positive plan cap on the D role";
+    {
+        INFO("a positive plan cap on the D role");
+        CHECK_THROWS_AS(decode.Validate(), std::invalid_argument);
+    }
     decode.host_store_hold_max_plans.reset();
     decode.host_store_hold_max_blocks.reset();
-    EXPECT_NO_THROW(decode.Validate());
+    CHECK_NOTHROW(decode.Validate());
 }
 
-TEST(SchedulerConfigValidateTest, CheckpointRetentionStaysInRange) {
+TEST_CASE("SchedulerConfigValidateTest.CheckpointRetentionStaysInRange") {
     SchedulerConfig config = MakeValidConfig();
     for (const std::int64_t requests : {std::int64_t{0}, kMaxCheckpointRetentionRequests}) {
         config.checkpoint_retention_requests = requests;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     }
     for (const std::int64_t requests : {std::int64_t{-1}, kMaxCheckpointRetentionRequests + 1}) {
         config.checkpoint_retention_requests = requests;
-        EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
     }
     config.checkpoint_retention_requests.reset();
     for (const std::int32_t leaf_distance : {0, kMaxCheckpointDistance - 1}) {
         config.checkpoint_retention_leaf_distance = leaf_distance;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     }
     for (const std::int32_t leaf_distance : {-1, kMaxCheckpointDistance}) {
         config.checkpoint_retention_leaf_distance = leaf_distance;
-        EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
     }
 }
 
-TEST(SchedulerConfigValidateTest, RejectsNonPositiveGlobalP) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsNonPositiveGlobalP") {
     SchedulerConfig config = MakeValidConfig();
     for (const std::int32_t prefix_granularity : {0, -1}) {
         config.prefix_granularity = prefix_granularity;
-        EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
     }
 }
 
-TEST(SchedulerConfigValidateTest, RejectsNonPositivePerGroupPacking) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsNonPositivePerGroupPacking") {
     SchedulerConfig config = MakeValidConfig();
     for (const std::int32_t packing : {0, -1}) {
         config.cache_groups[0].cache_blocks_per_lcm_block = packing;
@@ -646,7 +733,7 @@ TEST(SchedulerConfigValidateTest, RejectsNonPositivePerGroupPacking) {
     }
 }
 
-TEST(SchedulerConfigValidateTest, RejectsNonPositiveBlockGranularity) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsNonPositiveBlockGranularity") {
     SchedulerConfig config = MakeValidConfig();
     for (const std::int32_t block_granularity : {0, -1}) {
         config.cache_groups[0].block_granularity = block_granularity;
@@ -654,20 +741,20 @@ TEST(SchedulerConfigValidateTest, RejectsNonPositiveBlockGranularity) {
     }
 }
 
-TEST(SchedulerConfigValidateTest, RejectsBlockGranularityThatDoesNotDivideP) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsBlockGranularityThatDoesNotDivideP") {
     SchedulerConfig config = MakeValidConfig();
     config.cache_groups[0].block_granularity = 48;
     ExpectRejectedNamingGroup(config, config.cache_groups[0].group_id);
 }
 
-TEST(SchedulerConfigValidateTest, RejectsMissingSlidingWindowWithGroupId) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsMissingSlidingWindowWithGroupId") {
     SchedulerConfig config = MakeValidConfig();
     config.cache_groups[0].group_id = "missing_window";
     config.cache_groups[0].attn_kind = AttnKind::kSlidingWindow;
     ExpectRejectedNamingGroup(config, "missing_window");
 }
 
-TEST(SchedulerConfigValidateTest, RejectsNonPositiveSlidingWindowWithGroupId) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsNonPositiveSlidingWindowWithGroupId") {
     SchedulerConfig config = MakeValidConfig();
     config.cache_groups[0].group_id = "nonpositive_window";
     config.cache_groups[0].attn_kind = AttnKind::kSlidingWindow;
@@ -677,7 +764,7 @@ TEST(SchedulerConfigValidateTest, RejectsNonPositiveSlidingWindowWithGroupId) {
     }
 }
 
-TEST(SchedulerConfigValidateTest, RejectsWindowOnNonSlidingGroupWithGroupId) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsWindowOnNonSlidingGroupWithGroupId") {
     // Only a sliding-window group slides rows out, so only it carries a
     // window: a State group holds checkpoints and a full group every row.
     SchedulerConfig config = MakeValidConfig();
@@ -692,10 +779,10 @@ TEST(SchedulerConfigValidateTest, RejectsWindowOnNonSlidingGroupWithGroupId) {
     ExpectRejectedNamingGroup(config, "windowed");
 
     group.attn_kind = AttnKind::kSlidingWindow;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 }
 
-TEST(SchedulerConfigValidateTest, StateGroupHasNoTokenSpanAndNoChunkAlignmentRule) {
+TEST_CASE("SchedulerConfigValidateTest.StateGroupHasNoTokenSpanAndNoChunkAlignmentRule") {
     // A State group's two slots hold whole states: it declares no span, and
     // the chunk budget owes it nothing (a chunk may be any length).
     SchedulerConfig config = MakeValidConfig();
@@ -703,15 +790,15 @@ TEST(SchedulerConfigValidateTest, StateGroupHasNoTokenSpanAndNoChunkAlignmentRul
     config.cache_groups[0].attn_kind = AttnKind::kState;
     ExpectRejectedNamingGroup(config, "state");
     config.cache_groups[0].block_granularity = 0;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     config.max_scheduled_tokens = 1;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     // A full group still declares a positive span that divides P.
     config.cache_groups[0].attn_kind = AttnKind::kFull;
     ExpectRejectedNamingGroup(config, "state");
 }
 
-TEST(SchedulerConfigValidateTest, RejectsPdTransferPolicyMismatch) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsPdTransferPolicyMismatch") {
     SchedulerConfig config = MakeValidConfig();
     // A P or D role IS the cache-transfer PD protocol, so it demands an
     // explicit transfer_policy; the fused role (MakeValidConfig's default)
@@ -725,24 +812,24 @@ TEST(SchedulerConfigValidateTest, RejectsPdTransferPolicyMismatch) {
     history.transfer_policy = CacheTransferPolicy::LatestSnapshot;
     ExpectRejectedNamingGroup(config, history.group_id);
     history.transfer_policy = CacheTransferPolicy::FullSuffix;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 
     // A State group is the mirror image.
     history.attn_kind = AttnKind::kState;
     history.block_granularity = 0;
     ExpectRejectedNamingGroup(config, history.group_id);
     history.transfer_policy = CacheTransferPolicy::LatestSnapshot;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 }
 
-TEST(SchedulerConfigValidateTest, ReplayableRequiresASlidingWindowGroup) {
+TEST_CASE("SchedulerConfigValidateTest.ReplayableRequiresASlidingWindowGroup") {
     SchedulerConfig config = MakeValidConfig();
     CacheGroupConfig& group = config.cache_groups[0];
     group.group_id = "swa";
     group.attn_kind = AttnKind::kSlidingWindow;
     group.sliding_window_tokens = 256;
     group.replayable = true;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 
     // Only a sliding-window group can be regenerated: a full group is
     // prefix-closed and shared, and a State group cannot slide at all.
@@ -755,18 +842,18 @@ TEST(SchedulerConfigValidateTest, ReplayableRequiresASlidingWindowGroup) {
     ExpectRejectedNamingGroup(config, "swa");
 }
 
-TEST(SchedulerConfigValidateTest, RejectsASlidingWindowThatABlockTakesPastInt32) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsASlidingWindowThatABlockTakesPastInt32") {
     SchedulerConfig config = MakeValidConfig();
     CacheGroupConfig& group = config.cache_groups[0];
     group.group_id = "long_window";
     group.attn_kind = AttnKind::kSlidingWindow;
     group.sliding_window_tokens = std::numeric_limits<std::int32_t>::max() - group.block_granularity;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     group.sliding_window_tokens = std::numeric_limits<std::int32_t>::max() - group.block_granularity + 1;
     ExpectRejectedNamingGroup(config, "long_window");
 }
 
-TEST(SchedulerConfigValidateTest, ReplayBudgetPastInt32IsRejected) {
+TEST_CASE("SchedulerConfigValidateTest.ReplayBudgetPastInt32IsRejected") {
     // A replayable window of 1.5 * 2^30 tokens: a hit chunk needs replay plus
     // a window, 3 * 2^30 tokens, which no int32 budget holds.
     SchedulerConfig config = MakeValidConfig();
@@ -779,10 +866,10 @@ TEST(SchedulerConfigValidateTest, ReplayBudgetPastInt32IsRejected) {
     swa.replayable = true;
     config.cache_groups.push_back(swa);
     config.max_scheduled_tokens = std::numeric_limits<std::int32_t>::max();
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
 }
 
-TEST(SchedulerConfigValidateTest, ReplayNeedsBudgetForAWindowOnEveryRole) {
+TEST_CASE("SchedulerConfigValidateTest.ReplayNeedsBudgetForAWindowOnEveryRole") {
     SchedulerConfig config = MakeValidConfig();
     CacheGroupConfig swa;
     swa.group_id = "swa";
@@ -794,18 +881,20 @@ TEST(SchedulerConfigValidateTest, ReplayNeedsBudgetForAWindowOnEveryRole) {
     config.cache_groups.push_back(swa);
     // P = 128 = W: the hit chunk needs W plus max(W, P) = 256 tokens of budget.
     config.max_scheduled_tokens = 255;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument)
-        << "a hit chunk needs replay plus a window or page";
+    {
+        INFO("a hit chunk needs replay plus a window or page");
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    }
     config.max_scheduled_tokens = 256;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     // A window smaller than the prefix page still needs replay plus a page:
     // W = 2 leaves 6 of an 8-token budget, which no page-aligned chunk fits.
     SchedulerConfig small = config;
     small.cache_groups[1].sliding_window_tokens = 2;
     small.max_scheduled_tokens = 129;
-    EXPECT_THROW(WithHostPackingFromDevice(small).Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(WithHostPackingFromDevice(small).Validate(), std::invalid_argument);
     small.max_scheduled_tokens = 130;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(small).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(small).Validate());
 
     // A State group beside a replayable one adds no rule of its own: chunks
     // are cut by budget and the replay window alone.
@@ -816,7 +905,7 @@ TEST(SchedulerConfigValidateTest, ReplayNeedsBudgetForAWindowOnEveryRole) {
     state.total_pages = config.device_allocator.total_pages;
     state.attn_kind = AttnKind::kState;
     with_state.cache_groups.push_back(state);
-    EXPECT_NO_THROW(WithHostPackingFromDevice(with_state).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(with_state).Validate());
 
     // PD roles transfer a replayable group as any sliding window's retained
     // tail; the prefill role replays locally, the decode role never does.
@@ -827,20 +916,20 @@ TEST(SchedulerConfigValidateTest, ReplayNeedsBudgetForAWindowOnEveryRole) {
             group.transfer_policy = CacheTransferPolicy::FullSuffix;
         }
         SetTestSnapshotPool(pd);
-        EXPECT_NO_THROW(WithHostPackingFromDevice(pd).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(pd).Validate());
     }
 }
 
-TEST(SchedulerConfigValidateTest, StateCheckpointInForwardRequiresPrefixCaching) {
+TEST_CASE("SchedulerConfigValidateTest.StateCheckpointInForwardRequiresPrefixCaching") {
     // The checkpoint only pays off through a prefix hit on it; without prefix
     // caching it would hold a State block for nothing.
     SchedulerConfig config = MakeValidConfig();
     config.state_checkpoint_in_forward = true;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     config.disable_prefix_cache = true;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
     config.state_checkpoint_in_forward = false;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 
     // The D role computes no prompt, so it takes the flag without prefix
     // caching (PD launchers share one argument list between the roles); the
@@ -853,21 +942,21 @@ TEST(SchedulerConfigValidateTest, StateCheckpointInForwardRequiresPrefixCaching)
         }
         SetTestSnapshotPool(pd);
         pd.disable_prefix_cache = true;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(pd).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(pd).Validate());
         pd.state_checkpoint_in_forward = true;
         if (role == Role::kD) {
-            EXPECT_NO_THROW(WithHostPackingFromDevice(pd).Validate());
+            CHECK_NOTHROW(WithHostPackingFromDevice(pd).Validate());
         } else {
-            EXPECT_THROW(WithHostPackingFromDevice(pd).Validate(), std::invalid_argument);
+            CHECK_THROWS_AS(WithHostPackingFromDevice(pd).Validate(), std::invalid_argument);
         }
     }
 }
 
-TEST(SchedulerConfigValidateTest, DroppingShortPromptEndsTakesThePRoleAndTheInForwardCheckpoint) {
+TEST_CASE("SchedulerConfigValidateTest.DroppingShortPromptEndsTakesThePRoleAndTheInForwardCheckpoint") {
     // The drop extends the dead checkpoints the in-forward checkpoint skips,
     // at the P role's finish; the other roles refuse it instead of ignoring it.
     for (const Role role : {Role::kFused, Role::kP, Role::kD}) {
-        SCOPED_TRACE(static_cast<int>(role));
+        INFO(static_cast<int>(role));
         SchedulerConfig config = MakeValidConfig();
         config.role = role;
         if (role != Role::kFused) {
@@ -877,46 +966,57 @@ TEST(SchedulerConfigValidateTest, DroppingShortPromptEndsTakesThePRoleAndTheInFo
         }
         SetTestSnapshotPool(config);
         config.drop_short_prompt_end_checkpoints = true;
-        EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument)
-            << "without the in-forward checkpoint";
+        {
+            INFO("without the in-forward checkpoint");
+            CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+        }
         config.state_checkpoint_in_forward = true;
         if (role == Role::kP) {
-            EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+            CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
         } else {
-            EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+            CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
         }
     }
 }
 
-TEST(SchedulerConfigValidateTest, SnapshotPoolAndRetractedSlotsAreStatedTogether) {
+TEST_CASE("SchedulerConfigValidateTest.SnapshotPoolAndRetractedSlotsAreStatedTogether") {
     // The pool is explicit on every role: 0 pages says nothing, the null page
     // alone says "never retract" (and takes no blob slots), anything above it
     // needs blob slots -- and the P role, which never retracts, takes neither.
     SchedulerConfig config = MakeValidConfig();
     config.snapshot_allocator.total_pages = 0;
     config.max_retracted_requests = 0;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
     config.snapshot_allocator.total_pages = 1;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     config.max_retracted_requests = 4;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument) << "slots without a pool";
+    {
+        INFO("slots without a pool");
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    }
     config.snapshot_allocator.total_pages = 16;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     config.max_retracted_requests = 0;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument) << "a pool without slots";
+    {
+        INFO("a pool without slots");
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    }
     config.max_retracted_requests = -1;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
 
     config.max_retracted_requests = 4;
     config.role = Role::kP;
     config.cache_groups[0].transfer_policy = CacheTransferPolicy::FullSuffix;
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument) << "the P role never retracts";
+    {
+        INFO("the P role never retracts");
+        CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    }
     config.snapshot_allocator.total_pages = 1;
     config.max_retracted_requests = 0;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 }
 
-TEST(SchedulerConfigValidateTest, ForcedRetractionRequiresASnapshotPool) {
+TEST_CASE("SchedulerConfigValidateTest.ForcedRetractionRequiresASnapshotPool") {
     // The knob retracts through the capacity path, which images the victim:
     // with the null page alone there is nowhere to put the image.
     SchedulerConfig config = MakeValidConfig();
@@ -924,42 +1024,53 @@ TEST(SchedulerConfigValidateTest, ForcedRetractionRequiresASnapshotPool) {
     config.max_retracted_requests = 0;
     for (const std::int32_t interval : {3, -3}) {
         config.debug_force_retraction_interval = interval;
-        EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument)
-            << "interval " << interval << " without a pool";
+        {
+            INFO("interval " << interval << " without a pool");
+            CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+        }
     }
     config.snapshot_allocator.total_pages = 16;
     config.max_retracted_requests = 4;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     config.debug_force_retraction_interval = 0;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 }
 
-TEST(SchedulerConfigValidateTest, ForcedRetractionIntervalHasAnInt32Magnitude) {
+TEST_CASE("SchedulerConfigValidateTest.ForcedRetractionIntervalHasAnInt32Magnitude") {
     // Its magnitude is the period in plans; INT32_MIN has none in int32.
     SchedulerConfig config = MakeValidConfig();
     for (const std::int32_t interval :
          {std::numeric_limits<std::int32_t>::max(), -std::numeric_limits<std::int32_t>::max()}) {
         config.debug_force_retraction_interval = interval;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate()) << interval;
+        {
+            INFO(interval);
+            CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
+        }
     }
     config.debug_force_retraction_interval = std::numeric_limits<std::int32_t>::min();
-    EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
 }
 
-TEST(SchedulerConfigValidateTest, RejectsANegativeHostPageCount) {
+TEST_CASE("SchedulerConfigValidateTest.RejectsANegativeHostPageCount") {
     // 0 and the null page alone both mean no Host pool.
     SchedulerConfig config = MakeValidConfig();
     for (const std::int32_t pages : {0, 1}) {
         config.host_allocator.total_pages = pages;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate()) << pages;
+        {
+            INFO(pages);
+            CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
+        }
     }
     for (const std::int32_t pages : {-1, std::numeric_limits<std::int32_t>::min()}) {
         config.host_allocator.total_pages = pages;
-        EXPECT_THROW(WithHostPackingFromDevice(config).Validate(), std::invalid_argument) << pages;
+        {
+            INFO(pages);
+            CHECK_THROWS_AS(WithHostPackingFromDevice(config).Validate(), std::invalid_argument);
+        }
     }
 }
 
-TEST(SchedulerConfigValidateTest, RetractionDiagnosticsNameTheServerArgs) {
+TEST_CASE("SchedulerConfigValidateTest.RetractionDiagnosticsNameTheServerArgs") {
     // The runtime surfaces these messages verbatim at startup, so each one
     // names the server arg the operator has to change.
     SchedulerConfig config = MakeValidConfig();
@@ -967,24 +1078,31 @@ TEST(SchedulerConfigValidateTest, RetractionDiagnosticsNameTheServerArgs) {
     config.max_retracted_requests = 0;
     try {
         WithHostPackingFromDevice(config).Validate();
-        FAIL() << "a pool without slots must be rejected";
+        FAIL("a pool without slots must be rejected");
     } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string(error.what()).find("--retraction-snapshot-max-requests"), std::string::npos)
-            << error.what();
-        EXPECT_NE(std::string(error.what()).find("--retraction-snapshot-host-gb"), std::string::npos) << error.what();
+        {
+            INFO(error.what());
+            CHECK(std::string(error.what()).find("--retraction-snapshot-max-requests") != std::string::npos);
+        }
+        {
+            INFO(error.what());
+            CHECK(std::string(error.what()).find("--retraction-snapshot-host-gb") != std::string::npos);
+        }
     }
     config.snapshot_allocator.total_pages = 1;
     config.debug_force_retraction_interval = 2;
     try {
         WithHostPackingFromDevice(config).Validate();
-        FAIL() << "the knob without a pool must be rejected";
+        FAIL("the knob without a pool must be rejected");
     } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string(error.what()).find("--debug-force-retraction-interval"), std::string::npos)
-            << error.what();
+        {
+            INFO(error.what());
+            CHECK(std::string(error.what()).find("--debug-force-retraction-interval") != std::string::npos);
+        }
     }
 }
 
-TEST(SchedulerConfigValidateTest, L3StorageAcceptsCyclicOwnerGroups) {
+TEST_CASE("SchedulerConfigValidateTest.L3StorageAcceptsCyclicOwnerGroups") {
     SchedulerConfig config = MakeValidConfig();
     config.host_allocator.total_pages = 32;
     config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
@@ -993,37 +1111,43 @@ TEST(SchedulerConfigValidateTest, L3StorageAcceptsCyclicOwnerGroups) {
         8, 32, 4, 32, 16, 2, 100, 100, StoragePressure{8, 1048576, 1000}, StoragePressure{4, 524288, 500}};
     config.cache_groups[0].cache_blocks_per_lcm_block = 2;
     config.cache_groups[0].shard_count = 2;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     config.cache_groups[0].shard_count = 1;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
 }
 
 // Credits count Host blocks in any group, up to the parents times the densest
 // packing: a hybrid model's GET holds every KV page under its checkpoint.
-TEST(SchedulerConfigValidateTest, L3HostCreditsCountBlocksOfTheDensestGroup) {
+TEST_CASE("SchedulerConfigValidateTest.L3HostCreditsCountBlocksOfTheDensestGroup") {
     SchedulerConfig config = MakeValidConfig();
     config.host_allocator.total_pages = 9;
     config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
     config.enable_l3_storage = true;
     config.cache_groups[0].cache_blocks_per_lcm_block = 4;
     config = WithHostPackingFromDevice(config);
-    ASSERT_EQ(config.HostBlockCapacity(), 8 * 4);
+    REQUIRE(config.HostBlockCapacity() == 8 * 4);
     const auto credits = [](std::int32_t blocks) {
         return StorageConfig{
             8, 32, blocks, 32, 16, 2, 100, 100, StoragePressure{8, 1048576, 1000}, StoragePressure{4, 524288, 500}};
     };
     config.storage_config = credits(32);
-    EXPECT_NO_THROW(config.Validate()) << "more credits than parents";
+    {
+        INFO("more credits than parents");
+        CHECK_NOTHROW(config.Validate());
+    }
     config.storage_config = credits(33);
-    EXPECT_THROW(config.Validate(), std::invalid_argument) << "more credits than Host blocks";
+    {
+        INFO("more credits than Host blocks");
+        CHECK_THROWS_AS(config.Validate(), std::invalid_argument);
+    }
 }
 
-TEST(SchedulerConfigValidateTest, AHostCacheRequiresAnExplicitWritePolicy) {
+TEST_CASE("SchedulerConfigValidateTest.AHostCacheRequiresAnExplicitWritePolicy") {
     // What feeds Host L2 is a cache policy, so a Host tier states it on every
     // role; without a Host tier (the null page alone, or disabled) there is
     // nothing to feed and the policy may stay unspecified.
     for (const Role role : {Role::kFused, Role::kP, Role::kD}) {
-        SCOPED_TRACE(static_cast<int>(role));
+        INFO(static_cast<int>(role));
         SchedulerConfig config = MakeValidConfig();
         config.role = role;
         if (role != Role::kFused) {
@@ -1031,14 +1155,14 @@ TEST(SchedulerConfigValidateTest, AHostCacheRequiresAnExplicitWritePolicy) {
         }
         SetTestSnapshotPool(config);
         config.host_allocator.total_pages = 1;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
         config.host_allocator.total_pages = 2;
         ExpectRejectedNamingGroup(config, "explicit host_write_policy");
         config.disable_l2_cache = true;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
         config.disable_l2_cache = false;
         config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(config).Validate());
+        CHECK_NOTHROW(WithHostPackingFromDevice(config).Validate());
     }
 }
 
@@ -1047,7 +1171,7 @@ TEST(SchedulerConfigValidateTest, AHostCacheRequiresAnExplicitWritePolicy) {
 // fused role's snapshot pool, and supports cached and replayable windows.
 // It refuses L3 and more groups than the 64 bits that mark a
 // hash's written-back groups.
-TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
+TEST_CASE("SchedulerConfigValidateTest.WriteBackOnEveryRole") {
     const auto prefill = [] {
         SchedulerConfig config = MakeValidConfig();
         config.role = Role::kP;
@@ -1057,7 +1181,7 @@ TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
         config.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
         return config;
     };
-    EXPECT_NO_THROW(WithHostPackingFromDevice(prefill()).Validate());
+    CHECK_NOTHROW(WithHostPackingFromDevice(prefill()).Validate());
     SchedulerConfig no_host = prefill();
     no_host.host_allocator.total_pages = 1;
     ExpectRejectedNamingGroup(no_host, "requires a Host L2 cache");
@@ -1067,14 +1191,14 @@ TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
     SchedulerConfig fused = prefill();
     fused.role = Role::kFused;
     SetTestSnapshotPool(fused);
-    ASSERT_TRUE(fused.HasSnapshotPool());
-    EXPECT_NO_THROW(WithHostPackingFromDevice(fused).Validate());
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(fused)});
+    REQUIRE(fused.HasSnapshotPool());
+    CHECK_NOTHROW(WithHostPackingFromDevice(fused).Validate());
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(fused)});
     SchedulerConfig decode = prefill();
     decode.role = Role::kD;
     SetTestSnapshotPool(decode);
-    EXPECT_NO_THROW(WithHostPackingFromDevice(decode).Validate());
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(decode)});
+    CHECK_NOTHROW(WithHostPackingFromDevice(decode).Validate());
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(decode)});
     SchedulerConfig l3 = prefill();
     l3.enable_l3_storage = true;
     l3.storage_config = StorageConfig{4, 16, 1, 16, 32, 2, 100, 100, {8, 1048576, 1000}, {4, 524288, 500}};
@@ -1082,12 +1206,12 @@ TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
     SchedulerConfig sharded = prefill();
     sharded.cache_groups[0].cache_blocks_per_lcm_block = 2;
     sharded.cache_groups[0].shard_count = 2;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(sharded).Validate());
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(sharded)});
+    CHECK_NOTHROW(WithHostPackingFromDevice(sharded).Validate());
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(sharded)});
 
     // Both cached and replayable sliding windows share the write-back path.
     for (const bool replayable : {false, true}) {
-        SCOPED_TRACE(replayable);
+        INFO(replayable);
         SchedulerConfig sliding = prefill();
         CacheGroupConfig swa = sliding.cache_groups[0];
         swa.group_id = "swa";
@@ -1097,9 +1221,12 @@ TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
         sliding.cache_groups.push_back(swa);
         sliding.max_scheduled_tokens = 256;
         sliding.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
-        EXPECT_NO_THROW(WithHostPackingFromDevice(sliding).Validate()) << "write-through takes it";
+        {
+            INFO("write-through takes it");
+            CHECK_NOTHROW(WithHostPackingFromDevice(sliding).Validate());
+        }
         sliding.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteBack;
-        EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(sliding)});
+        CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(sliding)});
     }
 
     // 64 groups construct a write-back scheduler; a 65th is refused before
@@ -1110,75 +1237,90 @@ TEST(SchedulerConfigValidateTest, WriteBackOnEveryRole) {
         group.group_id = "full" + std::to_string(i);
         wide.cache_groups.push_back(group);
     }
-    EXPECT_NO_THROW(Scheduler{WithHostPackingFromDevice(wide)});
+    CHECK_NOTHROW(Scheduler{WithHostPackingFromDevice(wide)});
     CacheGroupConfig last = wide.cache_groups[0];
     last.group_id = "full64";
     wide.cache_groups.push_back(last);
     ExpectRejectedNamingGroup(wide, "at most 64 cache groups");
-    EXPECT_THROW(Scheduler{WithHostPackingFromDevice(wide)}, std::invalid_argument);
+    CHECK_THROWS_AS(Scheduler{WithHostPackingFromDevice(wide)}, std::invalid_argument);
     wide.host_write_policy = SchedulerConfig::HostWritePolicy::kWriteThrough;
-    EXPECT_NO_THROW(WithHostPackingFromDevice(wide).Validate()) << "write-through keeps no bit per group";
+    {
+        INFO("write-through keeps no bit per group");
+        CHECK_NOTHROW(WithHostPackingFromDevice(wide).Validate());
+    }
 }
 
-TEST(SchedulerConfigValidateTest, CacheGroupConfigRejectsNonPositivePacking) {
+TEST_CASE("SchedulerConfigValidateTest.CacheGroupConfigRejectsNonPositivePacking") {
     CacheGroupConfig group;
     group.group_id = "full";
     group.block_granularity = 1;
     group.total_pages = 2;
 
     group.cache_blocks_per_lcm_block = 0;
-    EXPECT_THROW(group.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(group.Validate(), std::invalid_argument);
 
     group.cache_blocks_per_lcm_block = -1;
-    EXPECT_THROW(group.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(group.Validate(), std::invalid_argument);
 }
 
 // The page ids a forward batch exports for a request's tables
 // (GroupAllocator::BlockTablePageIds): one per slot, in slot order.
 
-TEST(BlockTablePageIdsExport, EveryLiveSlotGetsAPositiveId) {
+TEST_CASE("BlockTablePageIdsExport.EveryLiveSlotGetsAPositiveId") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);
     std::vector<BlockTable> tables(coordinator.NumGroups());
     // 6 tokens, prefix_granularity 2 -> 3 pages per group.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/6));
 
     for (std::int32_t group = 0; group < coordinator.NumGroups(); ++group) {
         const std::vector<std::int32_t> ids = coordinator.Allocator(group).BlockTablePageIds(tables[group]);
-        ASSERT_EQ(ids.size(), 3u) << group;
+        {
+            INFO(group);
+            REQUIRE(ids.size() == 3u);
+        }
         for (const std::int32_t id : ids) {
-            EXPECT_GT(id, 0) << group;
+            {
+                INFO(group);
+                CHECK(id > 0);
+            }
         }
     }
 }
 
-TEST(BlockTablePageIdsExport, ASlidOutSlotExportsAsANullHole) {
+TEST_CASE("BlockTablePageIdsExport.ASlidOutSlotExportsAsANullHole") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);
     std::vector<BlockTable> tables(coordinator.NumGroups());
     // Window = 4 tokens = 2 pages, so 8 tokens leave earlier pages out of window.
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));  // 4 pages/group
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/8));  // 4 pages/group
     coordinator.ReclaimExpired(tables, /*num_computed_tokens=*/8);
 
     for (const std::int32_t id : coordinator.Allocator(0).BlockTablePageIds(tables[0])) {
-        EXPECT_GT(id, 0);
+        CHECK(id > 0);
     }
     const std::vector<std::int32_t> swa = coordinator.Allocator(1).BlockTablePageIds(tables[1]);
-    ASSERT_EQ(swa.size(), 4u) << "the table never shrinks";
-    EXPECT_EQ(swa.front(), 0) << "a reclaimed slot keeps its place as a null hole";
-    EXPECT_GT(swa.back(), 0);
+    {
+        INFO("the table never shrinks");
+        REQUIRE(swa.size() == 4u);
+    }
+    {
+        INFO("a reclaimed slot keeps its place as a null hole");
+        CHECK(swa.front() == 0);
+    }
+    CHECK(swa.back() > 0);
 }
 
-TEST(BlockTablePageIdsExport, AFreshTableExportsNothing) {
+TEST_CASE("BlockTablePageIdsExport.AFreshTableExportsNothing") {
     BlockPool pool(/*num_lcm_blocks=*/32, {1, 1});
     CacheCoordinator coordinator = MakeTwoGroup(pool);
     std::vector<BlockTable> tables(coordinator.NumGroups());
 
-    EXPECT_TRUE(coordinator.Allocator(0).BlockTablePageIds(tables[0]).empty());
-    EXPECT_TRUE(coordinator.Allocator(1).BlockTablePageIds(tables[1]).empty());
+    CHECK(coordinator.Allocator(0).BlockTablePageIds(tables[0]).empty());
+    CHECK(coordinator.Allocator(1).BlockTablePageIds(tables[1]).empty());
 }
 
-TEST(BlockTablePageIdsExport, ChildSlotsWithinOneParentHaveDistinctKernelPageIds) {
+TEST_CASE("BlockTablePageIdsExport.ChildSlotsWithinOneParentHaveDistinctKernelPageIds") {
     BlockPool pool(/*num_lcm_blocks=*/4, {2});
     const std::vector<CacheGroupSpec> specs{
         {.attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
@@ -1188,45 +1330,47 @@ TEST(BlockTablePageIdsExport, ChildSlotsWithinOneParentHaveDistinctKernelPageIds
                                                    /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
 
     const std::vector<std::int32_t> parent_ids = BlockTableLcmBlockIds(tables[0]);
-    ASSERT_EQ(parent_ids.size(), 2u);
-    EXPECT_EQ(parent_ids[0], parent_ids[1]);
+    REQUIRE(parent_ids.size() == 2u);
+    CHECK(parent_ids[0] == parent_ids[1]);
 
     const std::vector<std::int32_t> ids = coordinator.Allocator(0).BlockTablePageIds(tables[0]);
-    EXPECT_EQ(ids, (std::vector<std::int32_t>{1, 2}));
-    EXPECT_NE(ids, parent_ids);
+    CHECK(ids == (std::vector<std::int32_t>{1, 2}));
+    CHECK(ids != parent_ids);
 }
 
 // A table resolves a block's page id when the block enters a slot; the
 // export copies those ids, so every write must leave them current.
 
-TEST(BlockTablePageIdsExport, AStateTableExportsTheBlocksOfEachStep) {
+TEST_CASE("BlockTablePageIdsExport.AStateTableExportsTheBlocksOfEachStep") {
     BlockPool pool(/*num_lcm_blocks=*/4, {1});
     GroupAllocator allocator(/*cache_blocks_per_lcm_block=*/1, /*group_id=*/0, /*shard_count=*/1,
                              /*kept_head_blocks=*/0);
     BlockTable table;
     allocator.ShapeStateTable(table, CacheBlockRef{});
-    EXPECT_EQ(allocator.BlockTablePageIds(table), (std::vector<std::int32_t>{0, 0}));
+    CHECK(allocator.BlockTablePageIds(table) == (std::vector<std::int32_t>{0, 0}));
     CacheBlockRef input = pool.AcquireBlock(0);
-    ASSERT_TRUE(static_cast<bool>(input));
+    REQUIRE(static_cast<bool>(input));
     allocator.InstallStateInput(table, std::move(input));
-    ASSERT_TRUE(allocator.AcquireStateLive(pool, table));
+    REQUIRE(allocator.AcquireStateLive(pool, table));
     const std::vector<std::int32_t> first = allocator.BlockTablePageIds(table);
-    EXPECT_EQ(first, (std::vector<std::int32_t>{allocator.ResolveCacheBlockId(*table.Blocks()[0]),
-                                                allocator.ResolveCacheBlockId(*table.Blocks()[1])}));
+    CHECK(first == (std::vector<std::int32_t>{allocator.ResolveCacheBlockId(*table.Blocks()[0]),
+                                              allocator.ResolveCacheBlockId(*table.Blocks()[1])}));
 
     allocator.ReleaseStateInput(table);
     allocator.RotateState(table);
-    EXPECT_EQ(allocator.BlockTablePageIds(table), (std::vector<std::int32_t>{first[1], 0}))
-        << "the block the last step wrote is the next step's input";
-    ASSERT_TRUE(allocator.AcquireStateLive(pool, table));
-    EXPECT_EQ(allocator.BlockTablePageIds(table),
-              (std::vector<std::int32_t>{first[1], allocator.ResolveCacheBlockId(*table.Blocks()[1])}));
+    {
+        INFO("the block the last step wrote is the next step's input");
+        CHECK(allocator.BlockTablePageIds(table) == (std::vector<std::int32_t>{first[1], 0}));
+    }
+    REQUIRE(allocator.AcquireStateLive(pool, table));
+    CHECK(allocator.BlockTablePageIds(table) ==
+          (std::vector<std::int32_t>{first[1], allocator.ResolveCacheBlockId(*table.Blocks()[1])}));
 }
 
-TEST(BlockTablePageIdsExport, ASwappedSlotExportsTheFreshBlock) {
+TEST_CASE("BlockTablePageIdsExport.ASwappedSlotExportsTheFreshBlock") {
     BlockPool pool(/*num_lcm_blocks=*/4, {1});
     GroupAllocator allocator(/*cache_blocks_per_lcm_block=*/1, /*group_id=*/0, /*shard_count=*/1,
                              /*kept_head_blocks=*/0);
@@ -1236,17 +1380,17 @@ TEST(BlockTablePageIdsExport, ASwappedSlotExportsTheFreshBlock) {
     const CacheBlockRef replaced =
         allocator.SwapInFreshBlock(pool, table, /*slot=*/1, /*available_tokens=*/0, /*destination=*/std::nullopt);
 
-    ASSERT_TRUE(replaced);
-    EXPECT_EQ(allocator.ResolveCacheBlockId(*replaced), before[1]);
+    REQUIRE(replaced);
+    CHECK(allocator.ResolveCacheBlockId(*replaced) == before[1]);
     const std::vector<std::int32_t> after = allocator.BlockTablePageIds(table);
-    EXPECT_EQ(after, (std::vector<std::int32_t>{before[0], allocator.ResolveCacheBlockId(*table.Blocks()[1])}));
-    EXPECT_NE(after[1], before[1]);
+    CHECK(after == (std::vector<std::int32_t>{before[0], allocator.ResolveCacheBlockId(*table.Blocks()[1])}));
+    CHECK(after[1] != before[1]);
 }
 
 // The decode role's probe leaves a tail inside the first block unclaimed: the
 // claimed table opens with a hole, which counts as released until the
 // admission fills it with the block the peer writes the tail into.
-TEST(BlockTablePageIdsExport, AFilledLeadingHoleExportsItsBlock) {
+TEST_CASE("BlockTablePageIdsExport.AFilledLeadingHoleExportsItsBlock") {
     BlockPool pool(/*num_lcm_blocks=*/4, {1});
     GroupAllocator allocator(/*cache_blocks_per_lcm_block=*/1, /*group_id=*/0, /*shard_count=*/1,
                              /*kept_head_blocks=*/0);
@@ -1254,18 +1398,18 @@ TEST(BlockTablePageIdsExport, AFilledLeadingHoleExportsItsBlock) {
     PrefixMatch hit;
     hit.blocks.emplace_back();
     allocator.ClaimHitBlocks(table, std::move(hit));
-    ASSERT_EQ(allocator.BlockTablePageIds(table), (std::vector<std::int32_t>{0}));
+    REQUIRE(allocator.BlockTablePageIds(table) == (std::vector<std::int32_t>{0}));
 
     const CacheBlockRef replaced =
         allocator.SwapInFreshBlock(pool, table, /*slot=*/0, /*available_tokens=*/2, /*destination=*/std::nullopt);
 
-    EXPECT_FALSE(replaced);
-    EXPECT_EQ(table.ReclaimedPrefixBlocks(), 0);
-    EXPECT_EQ(allocator.BlockTablePageIds(table),
-              (std::vector<std::int32_t>{allocator.ResolveCacheBlockId(*table.Blocks()[0])}));
+    CHECK_FALSE(replaced);
+    CHECK(table.ReclaimedPrefixBlocks() == 0);
+    CHECK(allocator.BlockTablePageIds(table) ==
+          (std::vector<std::int32_t>{allocator.ResolveCacheBlockId(*table.Blocks()[0])}));
 }
 
-TEST(BlockTablePageIdsExport, AHostExtensionExportsItsDeviceDestinations) {
+TEST_CASE("BlockTablePageIdsExport.AHostExtensionExportsItsDeviceDestinations") {
     BlockPool device(/*num_lcm_blocks=*/4, {1});
     BlockPool host(/*num_lcm_blocks=*/4, {1});
     GroupAllocator allocator(/*cache_blocks_per_lcm_block=*/1, /*group_id=*/0, /*shard_count=*/1,
@@ -1278,14 +1422,16 @@ TEST(BlockTablePageIdsExport, AHostExtensionExportsItsDeviceDestinations) {
 
     allocator.AppendHostExtension(device, table, std::move(host_blocks), loads, /*tail_available_tokens=*/0);
 
-    ASSERT_EQ(loads.size(), 1u);
-    EXPECT_EQ(allocator.BlockTablePageIds(table),
+    REQUIRE(loads.size() == 1u);
+    {
+        INFO("a Host hit's slot names its Device destination, a hole stays page 0");
+        CHECK(allocator.BlockTablePageIds(table) ==
               (std::vector<std::int32_t>{allocator.ResolveCacheBlockId(*table.Blocks()[0]),
-                                         allocator.ResolveCacheBlockId(*loads[0].destination), 0}))
-        << "a Host hit's slot names its Device destination, a hole stays page 0";
+                                         allocator.ResolveCacheBlockId(*loads[0].destination), 0}));
+    }
 }
 
-TEST(BlockTablePageIdsExport, ResolvesEachGroupsPackingRecipe) {
+TEST_CASE("BlockTablePageIdsExport.ResolvesEachGroupsPackingRecipe") {
     BlockPool pool(/*num_lcm_blocks=*/16, {2, 1});
     const std::vector<CacheGroupSpec> specs{
         {.attn_kind = AttnKind::kFull, .sliding_window = 0, .cache_blocks_per_lcm_block = 2, .block_granularity = 2},
@@ -1296,20 +1442,20 @@ TEST(BlockTablePageIdsExport, ResolvesEachGroupsPackingRecipe) {
                                                    /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
                                                    /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
     std::vector<BlockTable> tables(coordinator.NumGroups());
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
+    REQUIRE(AdmitForTest(coordinator, tables, /*num_tokens=*/4));
 
-    ASSERT_EQ(tables[0].NumBlocks(), 2);
-    ASSERT_EQ(tables[1].NumBlocks(), 2);
-    EXPECT_EQ(coordinator.Allocator(0).BlockTablePageIds(tables[0]),
-              (std::vector<std::int32_t>{
-                  coordinator.Allocator(0).ResolveDeviceCacheBlockId(tables[0].Blocks()[0]->Location()),
-                  coordinator.Allocator(0).ResolveDeviceCacheBlockId(tables[0].Blocks()[1]->Location()),
-              }));
-    EXPECT_EQ(coordinator.Allocator(1).BlockTablePageIds(tables[1]),
-              (std::vector<std::int32_t>{
-                  coordinator.Allocator(1).ResolveDeviceCacheBlockId(tables[1].Blocks()[0]->Location()),
-                  coordinator.Allocator(1).ResolveDeviceCacheBlockId(tables[1].Blocks()[1]->Location()),
-              }));
+    REQUIRE(tables[0].NumBlocks() == 2);
+    REQUIRE(tables[1].NumBlocks() == 2);
+    CHECK(coordinator.Allocator(0).BlockTablePageIds(tables[0]) ==
+          (std::vector<std::int32_t>{
+              coordinator.Allocator(0).ResolveDeviceCacheBlockId(tables[0].Blocks()[0]->Location()),
+              coordinator.Allocator(0).ResolveDeviceCacheBlockId(tables[0].Blocks()[1]->Location()),
+          }));
+    CHECK(coordinator.Allocator(1).BlockTablePageIds(tables[1]) ==
+          (std::vector<std::int32_t>{
+              coordinator.Allocator(1).ResolveDeviceCacheBlockId(tables[1].Blocks()[0]->Location()),
+              coordinator.Allocator(1).ResolveDeviceCacheBlockId(tables[1].Blocks()[1]->Location()),
+          }));
 }
 
 }  // namespace

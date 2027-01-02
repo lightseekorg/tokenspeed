@@ -20,12 +20,15 @@
 
 """DeepSeek V4.1 decode monokernels (``docs/design/monokernel.md``).
 
-The FFN launch runs a decoder layer's FFN half as one persistent launch a
-tensor-parallel rank: the attention output's all-reduce, the attention
+The layer launch runs a decoder layer as one persistent launch a
+tensor-parallel rank: the attention front (projections, norms, RoPE, the
+step's SWA rows, an index source's selection), the attention core, the
+output projections, the attention output's all-reduce, the attention
 sublayer's mHC post, the FFN sublayer's mixes and norm, the router, the
-shared and routed experts and the MoE output's all-reduce. The runtime packs
+shared and routed experts and the MoE output's all-reduce. The FFN launch
+runs only the FFN half, from the attention output partial. The runtime packs
 a layer once after loading (:func:`prepare_deepseek_v41_ffn`) and runs it each
-decode step (:func:`deepseek_v41_ffn_decode`).
+decode step (:func:`deepseek_v41_layer_decode`, :func:`deepseek_v41_ffn_decode`).
 """
 
 from __future__ import annotations
@@ -39,13 +42,22 @@ from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = [
     "CompressorWrite",
+    "DraftContext",
+    "DraftWalk",
     "FusedFfnLayer",
     "IndexSelection",
+    "deepseek_v41_draft_context",
+    "deepseek_v41_draft_walk",
     "deepseek_v41_ffn_compile",
     "deepseek_v41_ffn_decode",
-    "deepseek_v41_front_compile",
-    "deepseek_v41_front_decode",
+    "deepseek_v41_layer_compile",
+    "deepseek_v41_layer_decode",
+    "deepseek_v41_peer_embed",
+    "deepseek_v41_woa_codes",
+    "prepare_deepseek_v41_draft_context",
+    "prepare_deepseek_v41_draft_walk",
     "prepare_deepseek_v41_ffn",
+    "prepare_deepseek_v41_peer_embed",
 ]
 
 
@@ -54,19 +66,17 @@ class FusedFfnLayer:
     """A decoder layer's FFN half packed for its monokernel.
 
     Attributes:
-        decode: The selected launch kernel.
-        compile: The selected compile-only kernel. It takes the packed
-            weights, the row count, the device and the rank, not decode's
-            arguments.
+        decode: The selected FFN launch kernel.
+        compile: The selected compile-only kernel of the FFN launch. It takes
+            the packed weights, the row count, the device and the rank, not
+            decode's arguments.
         weights: The kernel's packed operands (opaque to the caller).
         scratch_pairs: int64 mailbox pairs the widest launch needs, on the
             TP group's symmetric heap. One buffer serves every layer.
         max_rows: The most token rows a launch serves.
-        front: The selected attention front kernel (a layer packed with
-            ``front``), else None.
-        front_compile: Its compile-only kernel.
-        front_pairs: int64 mailbox pairs the widest front needs (ordinary
-            device memory; one buffer serves every layer), else 0.
+        layer: The selected layer launch kernel (a layer packed with
+            ``front`` and ``head``), else None.
+        layer_compile: Its compile-only kernel, else None.
         engram_max_rows: The most token rows of a launch that writes the next
             layer's Engram (``engram_tail``).
     """
@@ -76,9 +86,8 @@ class FusedFfnLayer:
     weights: Any
     scratch_pairs: int
     max_rows: int
-    front: Any
-    front_compile: Any
-    front_pairs: int
+    layer: Any
+    layer_compile: Any
     engram_max_rows: int
 
 
@@ -109,6 +118,10 @@ class IndexSelection:
             ``[rows]`` (unused but for ``"produce"``).
         group: Consecutive rows of one request (a decode step's tokens a
             request), whose Full scores read the same keys.
+        split: Whether ``rows_out``, ``lens_out`` and ``slots_out`` sit at
+            one offset of the group's symmetric heap on every rank, so the
+            ranks may split the selection's requests (each writes its own to
+            every rank).
     """
 
     kind: str
@@ -127,6 +140,7 @@ class IndexSelection:
     blocks_out: torch.Tensor
     block_lens: torch.Tensor
     group: int
+    split: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,9 +183,66 @@ class CompressorWrite:
     idx: torch.Tensor
 
 
+@dataclass(frozen=True)
+class DraftWalk:
+    """The DSpark draft's greedy block walk, packed for its kernel.
+
+    Attributes:
+        launch: The selected walk kernel.
+        scratch_pairs: The int64 mailbox pairs its widest walk needs.
+        max_requests: The most requests a walk serves.
+    """
+
+    launch: Any
+    scratch_pairs: int
+    max_requests: int
+
+
+@dataclass(frozen=True)
+class DraftContext:
+    """The DSpark draft's context KV write, packed for its kernel.
+
+    Attributes:
+        launch: The selected kernel.
+        scratch_pairs: The int64 mailbox pairs its widest launch needs.
+        max_rows: The most rows a launch serves.
+    """
+
+    launch: Any
+    scratch_pairs: int
+    max_rows: int
+
+
 def _select(mode: str, max_rows: int):
     signature = format_signature(h=dense_tensor_format(torch.bfloat16))
     return select_kernel("monokernel", mode, signature, traits={"rows": max_rows})
+
+
+def deepseek_v41_woa_codes(
+    woa: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Encode a BF16 wo_a as the layer launch reads it.
+
+    Args:
+        woa: BF16 ``[groups, 1024, 4096]``.
+
+    Returns:
+        The group-32 E4M3 codes ``[groups, 1024, 4096]`` and UE8M0
+        exponents ``[groups, 1024, 128]`` that dequantize to ``woa``
+        exactly (a group's exponent is the smallest whose scale brings its
+        largest magnitude within 448), as a dequantized FP8 checkpoint holds
+        it; None when no such codes exist.
+    """
+    x = woa.float().view(*woa.shape[:-1], woa.shape[-1] // 32, 32)
+    amax = x.abs().amax(dim=-1)
+    bits = (amax / 448.0).view(torch.int32)
+    e = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
+    e = torch.where(amax > 0, e, torch.full_like(e, 127))
+    scale = (e << 23).view(torch.float32)
+    codes = (x / scale[..., None]).to(torch.float8_e4m3fn)
+    if not torch.equal((codes.float() * scale[..., None]).bfloat16(), woa.view_as(x)):
+        return None
+    return codes.view(woa.shape).contiguous(), e.to(torch.uint8).contiguous()
 
 
 def prepare_deepseek_v41_ffn(
@@ -202,7 +273,7 @@ def prepare_deepseek_v41_ffn(
               (as above), its attention norm's BF16 weight ``norm`` and
               ``rms_eps``;
             * ``front`` (optional): the layer's attention front for
-              :func:`deepseek_v41_front_decode`: ``wqkv`` E4M3 ``[1792, H]``
+              :func:`deepseek_v41_layer_decode`: ``wqkv`` E4M3 ``[1792, H]``
               (wq_a's rows, then wkv's) and ``wqkv_s`` UE8M0 ``[1792, H /
               32]``, ``q_norm`` BF16 ``[1280]`` and ``kv_norm`` BF16
               ``[512]`` with their epsilons ``q_eps`` and ``kv_eps``, ``wqb``
@@ -227,21 +298,24 @@ def prepare_deepseek_v41_ffn(
               E4M3 ``[5 H, 6144]`` and ``wkv_s`` ``[5 H, 192]``, ``qw`` and
               ``kw`` BF16 ``[4, H]`` and ``eps``;
             * ``head`` (optional): the output projections that a launch from
-              the attention output runs first (``proj``): ``woa`` BF16
-              ``[groups, 1024, 4096]``, ``wob`` E4M3 ``[H, groups 1024]`` and
-              ``wob_s`` UE8M0 ``[H, groups 32]``.
+              the attention output runs first (``proj``): ``woa`` E4M3
+              ``[groups, 1024, 4096]`` and ``woa_s`` UE8M0 ``[groups, 1024,
+              128]`` (:func:`deepseek_v41_woa_codes`; the launch runs wo_a in
+              E4M3 on the E4M3-rounded attention output), or ``woa`` BF16
+              without ``woa_s``, which packing encodes (a copy), ``wob`` E4M3
+              ``[H, groups 1024]`` and ``wob_s`` UE8M0 ``[H, groups 32]``.
         world: Ranks of the tensor-parallel group.
 
     Returns:
-        The packed layer: the selected decode and compile-only kernels, the
-        packed weights, the int64 mailbox pairs (``scratch_pairs``) its
+        The packed layer: the selected FFN decode and compile-only kernels,
+        the packed weights, the int64 mailbox pairs (``scratch_pairs``) its
         widest launch needs and ``max_rows``, the most rows a launch serves;
-        for a layer packed with ``front``, ``front`` and ``front_compile``,
-        the selected attention front launch and its compile-only kernel
-        (:func:`deepseek_v41_front_decode`, :func:`deepseek_v41_front_compile`),
-        else None, ``front_pairs``, the int64 mailbox pairs the widest
-        front launch needs (0 without ``front``), and ``engram_max_rows``, the
-        most rows of a launch that writes the next layer's Engram.
+        for a layer packed with ``front`` and ``head``, ``layer`` and
+        ``layer_compile``, the selected layer launch and its compile-only
+        kernel (:func:`deepseek_v41_layer_decode`,
+        :func:`deepseek_v41_layer_compile`), else None, and
+        ``engram_max_rows``, the most rows of a launch that writes the next
+        layer's Engram.
 
     Raises:
         NoKernelFoundError: No registered kernel serves this platform or
@@ -250,21 +324,20 @@ def prepare_deepseek_v41_ffn(
             is not the one the kernel supports.
     """
     prepare = _select("deepseek_v41_ffn_prepare", max_rows)
-    weights, scratch_pairs, front_pairs, engram_max_rows = prepare(
+    weights, scratch_pairs, engram_max_rows = prepare(
         tensors=tensors, max_rows=max_rows, world=world
     )
-    front = "front" in tensors
+    fused = "front" in tensors and "head" in tensors
     return FusedFfnLayer(
         decode=_select("deepseek_v41_ffn_decode", max_rows),
         compile=_select("deepseek_v41_ffn_compile", max_rows),
         weights=weights,
         scratch_pairs=scratch_pairs,
         max_rows=max_rows,
-        front=_select("deepseek_v41_front_decode", max_rows) if front else None,
-        front_compile=(
-            _select("deepseek_v41_front_compile", max_rows) if front else None
+        layer=_select("deepseek_v41_layer_decode", max_rows) if fused else None,
+        layer_compile=(
+            _select("deepseek_v41_layer_compile", max_rows) if fused else None
         ),
-        front_pairs=front_pairs,
         engram_max_rows=engram_max_rows,
     )
 
@@ -375,12 +448,11 @@ def deepseek_v41_ffn_compile(
     device: torch.device,
     rank: int,
     tail: bool,
-    proj: bool,
-    core_widths: tuple[int, int] | None,
     engram_tail: bool,
 ) -> None:
-    """Compile a launch without running it, so every rank holds its binary
-    before the first launch that waits on the others.
+    """Compile an FFN launch from the attention output partial without
+    running it, so every rank holds its binary before the first launch that
+    waits on the others.
 
     Args:
         layer: A packed layer from :func:`prepare_deepseek_v41_ffn`; every
@@ -391,9 +463,6 @@ def deepseek_v41_ffn_compile(
             binary).
         tail: Whether the launch ends with the next layer's attention
             boundary.
-        proj: Whether the launch starts from the attention output.
-        core_widths: The attention core's (window, top-k) widths for a launch
-            that starts from the rotated query, else None.
         engram_tail: Whether the launch writes the next layer's Engram
             before its boundary (needs ``tail``, a layer packed with
             ``engram`` and at most ``layer.engram_max_rows`` rows).
@@ -404,13 +473,11 @@ def deepseek_v41_ffn_compile(
         device=device,
         rank=rank,
         tail=tail,
-        proj=proj,
-        core_widths=core_widths,
         engram_tail=engram_tail,
     )
 
 
-def deepseek_v41_front_decode(
+def deepseek_v41_layer_decode(
     layer: FusedFfnLayer,
     x8: torch.Tensor,
     x8s: torch.Tensor,
@@ -420,38 +487,57 @@ def deepseek_v41_front_decode(
     q_out: torch.Tensor,
     qc_out: torch.Tensor,
     qs_out: torch.Tensor,
-    scratch: torch.Tensor,
-    step: torch.Tensor,
-    layer_index: int,
     x: torch.Tensor | None,
     index_out: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
     select: IndexSelection | None,
     compress: CompressorWrite | None,
     entry: tuple | None,
     mixes: tuple[torch.Tensor, ...] | None,
-) -> None:
-    """Run one decode step of a packed layer's attention front.
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre: torch.Tensor,
+    residual_out: torch.Tensor,
+    pre_out: torch.Tensor,
+    post_out: torch.Tensor,
+    comb_out: torch.Tensor,
+    out: torch.Tensor,
+    core: tuple,
+    scratch: torch.Tensor,
+    step: torch.Tensor,
+    layer_index: int,
+    parity: int,
+    bases: torch.Tensor,
+    rank: int,
+    tail_outputs: tuple[torch.Tensor, ...] | None = None,
+    engram: tuple[torch.Tensor, torch.Tensor] | None = None,
+    fold: tuple[bool, bool] = (False, False),
+    swa_null_page: bool = True,
+    token: tuple[bool, bool, int] = (False, False, 0),
+    advance: bool = False,
+) -> bool:
+    """One decode step of a packed decoder layer as one launch (every rank
+    of the TP group runs it at once).
 
-    One decode step of a packed layer's attention front: wq_a_wkv, the q
-    and kv norms, wq_b and the RoPE of the query and of the SWA rows, as one
-    launch; for an index source also the indexer's query and its top-k
-    selection. It exchanges nothing with other ranks.
+    The attention front (wq_a_wkv, the q and kv norms, wq_b and the RoPE of
+    the query and of the SWA rows; for an index source also the indexer's
+    query and its top-k selection, after a KV source's compressor), then
+    the FFN launch's stages from the rotated query (the attention core, the
+    output projections and the FFN half).
 
     Args:
-        layer: From :func:`prepare_deepseek_v41_ffn`, packed with ``front``.
+        layer: From :func:`prepare_deepseek_v41_ffn`, packed with ``front``
+            and ``head``.
         x8, x8s: The attention input's group-32 E4M3 codes ``[rows, H]`` and
             uint8 UE8M0 exponents ``[rows, H / 32]``.
         positions: int64 ``[rows]`` token positions.
         slots: int64 ``[rows]`` the rows' SWA slots (a slot of page 0, or
             past the cache, writes nothing).
         swa: The layer's page-planar SWA cache, uint8 ``[pages, 64, 528]``.
-        q_out: BF16 ``[rows, heads, 512]``: the rotated query.
+        q_out: BF16 ``[rows, heads, 512]``: the rotated query (also
+            ``core``'s first operand).
         qc_out, qs_out: The normed q latent's E4M3 codes ``[rows, 1280]``
-            and uint8 exponents ``[rows, 40]`` (no later stage reads them:
-            the q norm's observable output).
-        scratch: int64 mailbox pairs, at least ``layer.front_pairs``.
-        step: int32 ``[1]`` device step counter.
-        layer_index: The layer's launch slot, below 64.
+            and uint8 exponents ``[rows, 40]``.
         x: The attention input, BF16 ``[rows, H]``, with ``index_out``.
         index_out: For a layer packed with ``front``'s ``index``, the
             indexer's query as the gfx950 scorer reads it: E2M1 codes uint8
@@ -474,8 +560,36 @@ def deepseek_v41_front_decode(
             ``[3]`` and ``hc_attn_base`` ``[24]``, the FP32 pre, post and comb
             outputs ``[rows, 4]``, ``[rows, 4]``, ``[rows, 4, 4]`` and that
             launch's join partials (its ``tail_outputs``' last). Else None.
+        residual, post, comb, pre, residual_out, pre_out, post_out,
+            comb_out, out: As :func:`deepseek_v41_ffn_decode`'s; ``post``,
+            ``comb`` and ``pre`` are the front's mix outputs with ``entry``
+            or ``mixes`` (the launch hands them over itself).
+        core: The attention core's operands, as
+            :func:`deepseek_v41_ffn_decode`'s, the query first.
+        scratch, step, layer_index, parity, bases, rank, tail_outputs,
+            engram: As :func:`deepseek_v41_ffn_decode`'s.
+        fold: For a plain layer (no selection, compressor, entry or Engram
+            write, with the next boundary): (fold_in, fold_out). With
+            fold_out the launch leaves the next layer's input codes
+            unnormalized (no xa); with fold_in its front applies the last
+            launch's join's rsqrt (that launch had fold_out).
+        swa_null_page: Whether ``swa``'s page 0 is the null page, which
+            the front does not write (a slot in it writes nothing). Without
+            it, ``slots`` may address page 0 (a DSpark draft window's block
+            rows).
+        token: ``(token_parallel, token_input, token_exit)``: the per-row
+            stages run on the rank's own rows of ``rows / TP``; the front's
+            input comes from the last (token-parallel) launch's owners; the
+            launch ends with the peers' rows of its boundary (2) or of its
+            tap (1) copied into this rank's ``tail_outputs`` (which then sit
+            at one offset of the symmetric heap on every rank).
+        advance: Whether the launch is the forward's last: a plain layer's
+            launch then also moves ``step`` on as it ends.
+
+    Returns:
+        Whether the launch moved ``step`` on (the caller then does not).
     """
-    layer.front(
+    return layer.layer(
         weights=layer.weights,
         x8=x8,
         x8s=x8s,
@@ -485,53 +599,311 @@ def deepseek_v41_front_decode(
         q_out=q_out,
         qc_out=qc_out,
         qs_out=qs_out,
-        scratch=scratch,
-        step=step,
-        layer_index=layer_index,
         x=x,
         index_out=index_out,
         select=select,
         compress=compress,
         entry=entry,
         mixes=mixes,
+        residual=residual,
+        post=post,
+        comb=comb,
+        pre=pre,
+        residual_out=residual_out,
+        pre_out=pre_out,
+        post_out=post_out,
+        comb_out=comb_out,
+        out=out,
+        core=core,
+        scratch=scratch,
+        step=step,
+        layer_index=layer_index,
+        parity=parity,
+        bases=bases,
+        rank=rank,
+        tail_outputs=tail_outputs,
+        engram=engram,
+        fold=fold,
+        swa_null_page=swa_null_page,
+        token=token,
+        advance=advance,
     )
 
 
-def deepseek_v41_front_compile(
+def deepseek_v41_layer_compile(
     layer: FusedFfnLayer,
     rows: int,
     device: torch.device,
+    rank: int,
     select: str | None,
     select_shapes: tuple[int, ...],
     entered: bool,
     mixes: bool,
+    tail: bool,
+    core_widths: tuple[int, int],
+    engram_tail: bool,
+    fold: tuple[bool, bool] = (False, False),
+    token: tuple[bool, bool, int] = (False, False, 0),
+    advance: bool = False,
 ) -> None:
-    """Compile the attention front for ``rows`` rows without running it.
+    """Compile a layer launch for ``rows`` rows without running it.
 
     Args:
-        layer: A layer packed with ``front`` (with its ``index`` for a
-            ``select``); every layer shares its binaries.
+        layer: A layer packed with ``front`` and ``head`` (with its
+            ``index`` for a ``select``); every layer shares its binaries.
         rows: The launch's token rows (at most ``layer.max_rows``).
         device: The device to compile for.
+        rank: This rank in the tensor-parallel group.
         select: None, or the :class:`IndexSelection` ``kind`` the front runs.
         select_shapes: With ``select``, the index table's pages, the
             candidate blocks a Reindex row, the candidate capacity, the
-            global cache's ratio and the rows of a request; else (). A
+            global cache's ratio and the rows of a request, optionally
+            :attr:`IndexSelection.split`; else (). A
             ``select`` of a layer packed with ``compress`` compiles its front
             with the compressor.
         entered: Whether the front starts from the residual streams (its
             ``entry``).
         mixes: Whether the front first computes the layer's attention mixes
             from the previous launch's join partials (its ``mixes``).
+        tail: Whether the launch ends with the next layer's attention
+            boundary.
+        core_widths: The attention core's (window, top-k) widths.
+        engram_tail: Whether the launch writes the next layer's Engram
+            before its boundary.
+        fold: As :func:`deepseek_v41_layer_decode`'s.
+        token: As :func:`deepseek_v41_layer_decode`'s.
+        advance: As :func:`deepseek_v41_layer_decode`'s.
     """
-    layer.front_compile(
+    layer.layer_compile(
         weights=layer.weights,
         rows=rows,
         device=device,
+        rank=rank,
         select=select,
         select_shapes=select_shapes,
         entered=entered,
         mixes=mixes,
+        tail=tail,
+        core_widths=core_widths,
+        engram_tail=engram_tail,
+        fold=fold,
+        token=token,
+        advance=advance,
+    )
+
+
+def prepare_deepseek_v41_draft_walk(
+    max_requests: int, local_vocab: int, block: int, world: int
+) -> DraftWalk:
+    """Select the DSpark draft's greedy block walk for walks of up to
+    ``max_requests`` requests over shards of ``local_vocab`` ids, ``block``
+    positions and ``world`` ranks.
+
+    Raises:
+        NoKernelFoundError: No registered kernel serves this platform or
+            max_requests.
+    """
+    prepare = _select("deepseek_v41_draft_walk_prepare", max_requests)
+    return DraftWalk(
+        launch=_select("deepseek_v41_draft_walk", max_requests),
+        scratch_pairs=prepare(
+            max_requests=max_requests,
+            local_vocab=local_vocab,
+            block=block,
+            world=world,
+        ),
+        max_requests=max_requests,
+    )
+
+
+def prepare_deepseek_v41_draft_context(
+    max_rows: int, hidden: int, taps: int, world: int = 1
+) -> DraftContext:
+    """Select the DSpark draft's context KV write for launches of up to
+    ``max_rows`` rows of ``taps`` captured ``hidden``-wide states, on a group
+    of ``world`` ranks.
+
+    Raises:
+        NoKernelFoundError: No registered kernel serves this platform or
+            max_rows.
+    """
+    prepare = _select("deepseek_v41_draft_context_prepare", max_rows)
+    return DraftContext(
+        launch=_select("deepseek_v41_draft_context", max_rows),
+        scratch_pairs=prepare(max_rows=max_rows, hidden=hidden, taps=taps, world=world),
+        max_rows=max_rows,
+    )
+
+
+def deepseek_v41_draft_context(
+    context: DraftContext,
+    taps: torch.Tensor,
+    main_proj: tuple[torch.Tensor, torch.Tensor],
+    main_norm: tuple[torch.Tensor, float],
+    context_wkv: tuple[torch.Tensor, torch.Tensor],
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    kv_norms: tuple[torch.Tensor, ...],
+    kv_eps: float,
+    cos_sins: tuple[torch.Tensor, ...],
+    windows: tuple[torch.Tensor, ...],
+    scratch: torch.Tensor,
+    counter: torch.Tensor,
+    warmup: bool = False,
+    bases: torch.Tensor | None = None,
+    rank: int = 0,
+    world: int = 1,
+) -> None:
+    """Write every DSpark stage's SWA record of the captured rows in one
+    launch: ``kv = context_wkv(main_norm(main_proj(taps)))``, stage ``s``'s
+    record of ``kv[:, 512 s ..]`` (its kv_norm, RoPE, E4M3) at each row's
+    slot of window ``s``. Past one rank each rank projects its rows of
+    main_proj and puts them to every rank.
+
+    Args:
+        context: The packed write (:func:`prepare_deepseek_v41_draft_context`).
+        taps: ``[rows, taps x hidden]`` BF16 captured states.
+        main_proj: E4M3 weight ``[hidden, taps x hidden]`` and its UE8M0
+            scales; past one rank this rank's ``hidden / world`` rows.
+        main_norm: Its weight and epsilon.
+        context_wkv: E4M3 weight ``[3 x 512, hidden]`` and its UE8M0 scales.
+        positions: ``[rows]`` positions.
+        slots: ``[rows]`` SWA slots; a slot in the null page writes nothing.
+        kv_norms: Each stage's kv_norm weight.
+        kv_eps: kv_norm's epsilon.
+        cos_sins: Each stage's FP32 RoPE table ``[positions, 64]``.
+        windows: Each stage's uint8 ``[pages, 64, 528]`` SWA-record view.
+        scratch: int64 mailbox pairs (``context.scratch_pairs``); past one
+            rank on the group's symmetric heap.
+        counter: int32 ``[2]`` device counter, zeroed once.
+        warmup: Compile and load the kernel without launching it.
+        bases: Past one rank, the int64 ``[world]`` heap bases of the group.
+        rank: This rank in the group.
+        world: The group's ranks (the context's ``world``).
+    """
+    context.launch(
+        taps=taps,
+        main_proj=main_proj,
+        main_norm=main_norm,
+        context_wkv=context_wkv,
+        positions=positions,
+        slots=slots,
+        kv_norms=kv_norms,
+        kv_eps=kv_eps,
+        cos_sins=cos_sins,
+        windows=windows,
+        scratch=scratch,
+        counter=counter,
+        warmup=warmup,
+        bases=bases,
+        rank=rank,
+        world=world,
+    )
+
+
+def prepare_deepseek_v41_peer_embed(max_rows: int) -> Any:
+    """Select the embedding read from the owner's shard for lookups of up to
+    ``max_rows`` rows.
+
+    Raises:
+        NoKernelFoundError: No registered kernel serves this platform or
+            max_rows.
+    """
+    return _select("deepseek_v41_peer_embed", max_rows)
+
+
+def deepseek_v41_peer_embed(
+    launch: Any,
+    ids: torch.Tensor,
+    out: torch.Tensor,
+    weight: torch.Tensor,
+    bases: torch.Tensor | None,
+    rank: int,
+    world: int,
+    vocab: int,
+    warmup: bool = False,
+) -> None:
+    """``out[r, k] = table[ids[r]]`` for every ``k``, each rank reading every
+    row from its owner's shard of a vocabulary-sharded table on the group's
+    symmetric heap (no all-reduce).
+
+    Args:
+        launch: The selected kernel (:func:`prepare_deepseek_v41_peer_embed`).
+        ids: ``[rows]`` token ids.
+        out: ``[rows, copies, hidden]`` BF16, contiguous.
+        weight: This rank's ``[per, hidden]`` BF16 shard (ids ``per rank``
+            ..) on the symmetric heap, at the same offset on every rank.
+        bases: int64 ``[world]`` heap bases; None at world 1.
+        rank: This rank in the group.
+        world: Ranks of the group.
+        vocab: Real ids.
+        warmup: Compile and load the kernel without launching it.
+    """
+    launch(
+        ids=ids,
+        out=out,
+        weight=weight,
+        bases=bases,
+        rank=rank,
+        world=world,
+        vocab=vocab,
+        warmup=warmup,
+    )
+
+
+def deepseek_v41_draft_walk(
+    walk: DraftWalk,
+    logits: torch.Tensor,
+    anchors: torch.Tensor,
+    embedding: torch.Tensor,
+    projection: torch.Tensor,
+    vocab_start: int,
+    num_valid: int,
+    out: torch.Tensor,
+    scratch: torch.Tensor,
+    counter: torch.Tensor,
+    bases: torch.Tensor | None,
+    rank: int,
+    world: int,
+    warmup: bool = False,
+) -> None:
+    """Sample a DSpark block greedily in one launch on every rank:
+    ``out[b, j] = argmax_v (logits[b, j, v] + embedding[x_{j-1}] .
+    projection[v])`` over every rank's shard, ``x_{-1}`` the anchor
+    ``anchors[b]`` (``dspark_block_greedy_step``'s walk).
+
+    Args:
+        walk: The packed walk (:func:`prepare_deepseek_v41_draft_walk`).
+        logits: ``[requests, block, local_vocab]`` FP32 base logits of this
+            rank's shard, contiguous.
+        anchors: ``[requests]`` int32 tokens before the block.
+        embedding: ``[vocab, r]`` BF16 bigram table.
+        projection: ``[>= num_valid, r]`` BF16 projection shard.
+        vocab_start: First id of this rank's shard.
+        num_valid: Shard columns that are real ids.
+        out: ``[requests, block]`` int32 ids, unit column stride.
+        scratch: int64 mailbox pairs (``walk.scratch_pairs``) on the
+            group's symmetric heap, at the same offset on every rank.
+        counter: int32 ``[1]`` device walk counter (the launch's tags).
+        bases: int64 ``[world]`` heap bases; None at world 1.
+        rank: This rank in the group.
+        world: Ranks of the group.
+        warmup: Compile and load the kernel without launching it.
+    """
+    walk.launch(
+        logits=logits,
+        anchors=anchors,
+        embedding=embedding,
+        projection=projection,
+        vocab_start=vocab_start,
+        num_valid=num_valid,
+        out=out,
+        scratch=scratch,
+        counter=counter,
+        bases=bases,
+        rank=rank,
+        world=world,
+        warmup=warmup,
     )
 
 

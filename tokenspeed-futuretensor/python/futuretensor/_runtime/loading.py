@@ -1,4 +1,4 @@
-"""Coordinate safetensors loading and delivery across CUDA ranks."""
+"""Coordinate safetensors loading and delivery across CUDA or NPU ranks."""
 
 import atexit
 import enum
@@ -20,9 +20,15 @@ import torch.distributed as dist
 
 import futuretensor._C as _C
 from futuretensor._runtime import buffer_sizing
+from futuretensor._runtime import npu_shmem
 from futuretensor._runtime.budget_plan import collect_records
 from futuretensor._runtime.budget_plan import settle_resources
+from futuretensor._runtime.control_link import communicator_address
 from futuretensor._runtime.control_link import ControlChannel
+from futuretensor._runtime.devices import device_module
+from futuretensor._runtime.devices import fallback_device
+from futuretensor._runtime.devices import usable_device
+from futuretensor._runtime.mooncake import MooncakeBackend
 
 DeviceLike = Union[int, str, torch.device]
 TensorSpec = tuple[torch.dtype, torch.Size]
@@ -41,6 +47,8 @@ MAX_CHUNK_SIZE = int(_C.MAX_CHUNK_SIZE)
 DEFAULT_FREE_MEMORY_FRACTION = 0.5
 MIB = 1 << 20
 ROW_RANGE_PART_SIZE = 256 * MIB
+# Copy half a typical buffer at a time, plus the entry that crosses the target.
+COPY_BATCH_BYTES = buffer_sizing.ENTRIES_PER_BUFFER * buffer_sizing.MAX_ENTRY_SIZE // 2
 
 
 def _page_bytes():
@@ -146,20 +154,6 @@ def _checked_row_ranges(row_ranges):
     return dict(row_ranges)
 
 
-def _usable_cuda_device(device) -> torch.device:
-    device = torch.device(device)
-    if device.type != "cuda":
-        raise ValueError(f"Unsupported device='{device}', only CUDA devices are supported")
-    if device.index is None:
-        device = torch.device(f"cuda:{torch.cuda.current_device()}")
-    try:
-        with torch.cuda.device(device):
-            pass
-    except Exception as error:
-        raise ValueError(f"Invalid device='{device}': {str(error).splitlines()[0]}") from error
-    return device
-
-
 def _explicit_buffer_size(name, size):
     if size is None:
         return None
@@ -204,7 +198,8 @@ def on_loader_device(method):
 
     @functools.wraps(method)
     def invoke_with_device(self, *args, **kwargs):
-        with torch.cuda.device(self._device):  # pylint: disable=protected-access
+        device = self._device  # pylint: disable=protected-access
+        with device_module(device).device(device):
             return method(self, *args, **kwargs)
 
     return invoke_with_device
@@ -219,13 +214,23 @@ class safe_open:  # pylint: disable=invalid-name
         paths: Path of a safetensors file, or several, loaded in sorted order.
         process_group: Its members all enter with identical files and configuration, except for tensor
             selections and GPU indices. Its NCCL communicator (2.29 or newer, with symmetric windows and host
-            RMA) is borrowed until close; a failed load aborts it and so invalidates the group.
+            RMA) is borrowed until close; a failed load aborts it and so invalidates the group. On Ascend NPUs
+            the group is torch_npu's HCCL group and the ranks share reads through ACLSHMEM, which needs the
+            cann-shmem package. The first transfer load initializes it for the process, with a heap that fits the
+            device buffer. Set ``FUTURETENSOR_SHMEM_HEAP_BYTES`` for later loads that need a larger one.
         staging_buffer_size: Bytes of pinned host staging, a multiple of the page size.
         device_buffer_size: Bytes of device buffer: a multiple of 16 that fits the largest tensor twice.
+            Distributed Mooncake loads with identical whole-tensor selections can grow the default up to
+            32 GiB within the shared budget unless keeping the window or loading onto Ascend NPUs, whose
+            ACLSHMEM heap is never released. Once ACLSHMEM is initialized, later shared NPU loads size the
+            device buffer within the existing symmetric buffer without charging free memory, capping a
+            default size to that buffer and failing only when an explicit size or twice the largest tensor
+            exceeds it. An explicit size overrides the default policy.
         chunk_size: Largest storage read in bytes, rounded up to a page, at most 1 GiB.
         io_depth: Maximum outstanding storage reads on this rank, at most 1024; the worker count for MMAP.
         free_memory_fraction: Fraction of the free host and device memory the buffers may use (default 0.5).
-            Of cgroup limits only those of cgroup v2 are seen.
+            Of cgroup limits only those of cgroup v2 are seen. On Ascend NPUs, later shared loads reuse the
+            initialized ACLSHMEM symmetric buffer instead of charging free device memory again.
         load_now: False defers loading to context entry.
         copy: True returns tensors of their own memory; small neighbours in a file share one allocation of up to
             64 MiB, which lives as long as any of them. False returns read-only views into the loader's buffer,
@@ -235,11 +240,12 @@ class safe_open:  # pylint: disable=invalid-name
             says of it. The names are the same on every rank, the rows may differ and may be none. ``parts()``
             yields parts of up to 256 MiB unless a single row is larger. Rows are never split.
         backend: Defaults to URING, or to MMAP for files in memory or mostly in the page cache on every rank and,
-            with a warning, where io_uring is unavailable.
+            with a warning, where io_uring is unavailable. Pass an open MooncakeBackend for Store reads.
         keep_transfer_window: After a load that did not fail, leaves the device buffer and its registered window
             allocated for the next safe_open on the same process group and device, which adopts them if its
             tensors fit and so skips the collective registration. The same on every rank. A load without it
-            releases what it adopted; that has to happen before the process group is destroyed.
+            releases what it adopted; that has to happen before the process group is destroyed. NPU transfers
+            always reuse the process-wide symmetric buffer, independent of this setting.
 
     The attributes ``backend``, ``chunk_size``, ``io_depth``, ``staging_buffer_size`` and ``device_buffer_size``
     hold the settings in effect, ``selected_tensor_size`` the total bytes this rank selected.
@@ -255,7 +261,7 @@ class safe_open:  # pylint: disable=invalid-name
                  *,
                  tensor_filter: Optional[list[str]] = None,
                  row_ranges: Optional[dict[str, tuple[int, int]]] = None,
-                 backend: Optional[Backend] = None,
+                 backend: Optional[Union[Backend, MooncakeBackend]] = None,
                  load_now: bool = True,
                  copy: bool = True,
                  io_depth: Optional[int] = None,
@@ -265,7 +271,7 @@ class safe_open:  # pylint: disable=invalid-name
                  device_buffer_size: Optional[int] = None,
                  keep_transfer_window: bool = False):
         self._native_loader = None
-        self._transport = None
+        self._transport = self._reader = None
         self._closed = self._iteration_started = False
         self._borrowed_stream = None
         self._keep_transfer_window = bool(keep_transfer_window)
@@ -273,6 +279,8 @@ class safe_open:  # pylint: disable=invalid-name
         self._kept_window_size = 0
         self._load_stats = None
         self._copy = copy
+        self._mooncake_records = None
+        self._pending_copies = None
         self._world_size = 1 if process_group is None else dist.get_world_size(process_group)
         self._process_group = None if self._world_size == 1 else process_group
         self._rank = 0 if self._process_group is None else dist.get_rank(self._process_group)
@@ -282,7 +290,7 @@ class safe_open:  # pylint: disable=invalid-name
 
         local_error = matches_tensor = None
         try:
-            self._device = _usable_cuda_device(device)
+            self._device = usable_device(device)
             matches_tensor = compile_name_matcher(tensor_filter)
             self._row_ranges = _checked_row_ranges(row_ranges)
             self._paths = sorted(map(os.fspath, [paths] if isinstance(paths, (str, os.PathLike)) else paths))
@@ -296,7 +304,7 @@ class safe_open:  # pylint: disable=invalid-name
             # Report local validation failures in the first collective so peers can exit.
             local_error = error
             if self._device is None:
-                self._device = torch.device(f"cuda:{torch.cuda.current_device()}")
+                self._device = fallback_device(device)
 
         self._prepare(matches_tensor, local_error, chunk_size, io_depth, free_memory_fraction, backend,
                       staging_buffer_size, device_buffer_size)
@@ -306,12 +314,12 @@ class safe_open:  # pylint: disable=invalid-name
     @on_loader_device
     def _prepare(self, matches_tensor, local_error, chunk_size, io_depth, free_memory_fraction, backend,
                  requested_staging_buffer_size, requested_device_buffer_size):
-        budget = self._negotiate_io_settings(chunk_size, io_depth, free_memory_fraction, backend, local_error)
+        budget, memory_fraction = self._negotiate_io_settings(chunk_size, io_depth, free_memory_fraction, backend,
+                                                              local_error)
         kept = None
         if self._process_group is not None:
             # The negotiation collectives create the communicator.
-            # pylint: disable-next=protected-access
-            self._communicator_address = self._process_group._get_backend(self._device)._comm_ptr()
+            self._communicator_address = communicator_address(self._process_group, self._device)
             kept = _kept_transfer_windows.get(self._communicator_address)
             self._kept_window_size = 0 if kept is None else kept.size
 
@@ -324,13 +332,19 @@ class safe_open:  # pylint: disable=invalid-name
         # Selection records have equal lengths only after ranks agree on the tensor index.
         self.staging_buffer_size = -1 if requested_staging_buffer_size is None else requested_staging_buffer_size
         self.device_buffer_size = -1 if requested_device_buffer_size is None else requested_device_buffer_size
-        if self._check_open_params_match_across_ranks(selection):
+        same_selection = self._check_open_params_match_across_ranks(selection)
+        if same_selection:
             selections = selection * self._world_size
         else:
             selections = b"".join(collect_records(selection, self._process_group, self._device))
         self._plan = _C.LoadPlan(self._index, selections, self._world_size)
 
         page_bytes = _page_bytes()
+        mooncake = isinstance(self.backend, MooncakeBackend)
+        # On NPU the window is part of the ACLSHMEM heap, which the process keeps until it exits: only an explicit
+        # device_buffer_size makes it larger than the default.
+        grow_window = (mooncake and same_selection and not self._keep_transfer_window and not self._row_ranges and
+                       self._device.type != "npu")
         resolve = functools.partial(buffer_sizing.resolve_buffer_sizes,
                                     self._plan.targeted_sizes(),
                                     self._plan.largest_span(page_bytes),
@@ -338,12 +352,17 @@ class safe_open:  # pylint: disable=invalid-name
                                     chunk_size=self.chunk_size,
                                     io_depth=self.io_depth,
                                     max_local_world_size=budget.local_ranks,
+                                    mooncake_ranks=self._world_size if grow_window else 0,
+                                    memory_fraction=memory_fraction,
                                     staging_budget=budget.allow_host,
                                     staging_buffer_size=requested_staging_buffer_size)
+        shmem_capacity = 0
+        if self._process_group is not None and self._device.type == "npu" and self._plan.needs_transfers:
+            shmem_capacity = npu_shmem.reusable_buffer_bytes(self._process_group, self._device, self._rank,
+                                                             self._world_size)
         sizes = None
         if kept is not None:
             # Release is collective, so all ranks must make the same adoption decision.
-            del _kept_transfer_windows[self._communicator_address]
             if requested_device_buffer_size in (None, kept.size):
                 try:
                     # The retained window is already charged to this rank.
@@ -352,7 +371,14 @@ class safe_open:  # pylint: disable=invalid-name
                 except ValueError:
                     pass
             if self._adopted_window is None:
+                del _kept_transfer_windows[self._communicator_address]
                 kept.release()
+        elif shmem_capacity:
+            try:
+                # The symmetric buffer is already allocated in the ACLSHMEM heap, so reuse does not take free memory.
+                sizes = resolve(device_budget=shmem_capacity, device_buffer_size=requested_device_buffer_size)
+            except ValueError:
+                pass
         if sizes is None:
             sizes = resolve(device_budget=budget.allow_gpu, device_buffer_size=requested_device_buffer_size)
         self.staging_buffer_size, self.device_buffer_size, self._aligned_maximum_tensor_size = sizes
@@ -362,6 +388,10 @@ class safe_open:  # pylint: disable=invalid-name
         self._aligned_maximum_tensor_size = max(
             self._aligned_maximum_tensor_size,
             buffer_sizing.align_up(self._plan.largest_targeted_size, _C.TENSOR_ALIGNMENT))
+
+        if (mooncake and self._copy and not self._row_ranges and
+                budget.allow_gpu - self.device_buffer_size >= COPY_BATCH_BYTES + self._aligned_maximum_tensor_size):
+            self._pending_copies = []
 
     def _negotiate_io_settings(self, chunk_size, io_depth, free_memory_fraction, backend, local_error):
         """Set the IO settings and return the resource budget all ranks use.
@@ -374,7 +404,9 @@ class safe_open:  # pylint: disable=invalid-name
         try:
             if local_error is not None:
                 raise local_error
-            if backend is not None and not isinstance(backend, Backend):
+            if isinstance(backend, MooncakeBackend):
+                self._mooncake_records = backend.records(self._paths, self._device)
+            elif backend is not None and not isinstance(backend, Backend):
                 raise TypeError(f"backend must be a Backend, got {type(backend).__name__}")
             if chunk_size is not None:
                 _check_positive_int("chunk_size", chunk_size)
@@ -387,13 +419,14 @@ class safe_open:  # pylint: disable=invalid-name
                 _check_positive_int("io_depth", io_depth)
                 if io_depth > MAX_IO_DEPTH:
                     raise ValueError(f"Invalid io_depth={io_depth}, must be at most {MAX_IO_DEPTH}")
-            in_memory = _all_in_memory(self._paths)
+            in_memory = self._mooncake_records is None and _all_in_memory(self._paths)
             ask_page_cache = backend is None and not in_memory
             in_page_cache = ask_page_cache and _mostly_in_page_cache(self._paths)
             if free_memory_fraction is None:
                 free_memory_fraction = DEFAULT_FREE_MEMORY_FRACTION
             free_memory_fraction = float(free_memory_fraction)
-            uring_unavailable = _C.uring_unavailable_reason()
+            if self._mooncake_records is None:
+                uring_unavailable = _C.uring_unavailable_reason()
         except Exception as error:  # pylint: disable=broad-exception-caught
             if self._process_group is None:
                 raise
@@ -409,19 +442,27 @@ class safe_open:  # pylint: disable=invalid-name
         if ask_page_cache:
             in_memory = budget.in_memory_files
 
-        self.backend = select_io_backend(backend, in_memory, uring_unavailable, budget)
+        if self._mooncake_records is not None:
+            self.backend = backend
+        else:
+            self.backend = select_io_backend(backend, in_memory, uring_unavailable, budget)
         uses_mmap = self.backend is Backend.MMAP
         if chunk_size is None:
             chunk_size = 2 * MIB if uses_mmap else 8 * MIB
         if io_depth is None and uses_mmap:
-            # Leave four CPUs for busy polling when possible. In-memory readers can use up to two thirds of the CPUs.
-            reader_cpus = budget.allow_cpus * 2 // 3 if in_memory else budget.allow_cpus
-            io_depth = max(min(32, budget.allow_cpus - 4, reader_cpus), 1)
+            # Reserve four CPUs for polling. Disk-backed MMAP readers block on page faults, so on
+            # multi-rank Ascend loads a second reader per remaining CPU keeps more reads in flight.
+            readers = budget.allow_cpus - 4
+            if budget.in_memory_files:
+                readers = min(readers, budget.allow_cpus * 2 // 3)
+            elif self._device.type == "npu" and self._world_size > 1:
+                readers *= 2
+            io_depth = max(min(32, readers), 1)
         elif io_depth is None:
             io_depth = max(512 // budget.local_ranks, 3)
         self.chunk_size = chunk_size
         self.io_depth = io_depth
-        return budget
+        return budget, free_memory_fraction
 
     def _index_tensors(self):
         self._index = _C.TensorIndex(self._paths, [(name, *rows) for name, rows in self._row_ranges.items()],
@@ -444,12 +485,17 @@ class safe_open:  # pylint: disable=invalid-name
         """Raise unless the ranks have the same settings and tensors; return whether they select the same."""
         if self._world_size == 1:
             return True
+        backend_id = self.backend.value
+        if isinstance(self.backend, MooncakeBackend):
+            # Include the ordered Store keys in the existing backend agreement word.
+            digests = "".join(digest for _, digest in self._mooncake_records)
+            backend_id = int.from_bytes(hashlib.sha256(digests.encode()).digest()[:8], "big", signed=True)
         params = [
             ("page_size", _page_bytes()),
             ("device_buffer_size", self.device_buffer_size),
             ("chunk_size", self.chunk_size),
             ("io_depth", self.io_depth),
-            ("backend", self.backend.value),
+            ("backend", backend_id),
             *(("tensors", word) for word in self._index.fingerprint),
             ("max_entry_size", buffer_sizing.MAX_ENTRY_SIZE),
             ("staging_buffer_size", self.staging_buffer_size),
@@ -471,8 +517,19 @@ class safe_open:  # pylint: disable=invalid-name
     @on_loader_device
     def _open(self):
         """Start loading. A rank that fails says so in each collective, so that all ranks leave it and fail."""
+        handed_over = None
         try:
+            error = _failure_of(self._connect)
+            if self._process_group is not None and self._device.type == "npu":
+                self._raise_if_any_rank_failed(error, "Fail to init distributed loader")
+            elif self._process_group is not None:
+                # The kept window leaves the cache only once every rank's control channel and reader are ready.
+                handed_over = self._adopted_window = self._claim_kept_window(error)
+            elif error is not None:
+                raise error
             self._raise_if_any_rank_failed(_failure_of(self._create_native_loader), "Fail to init distributed loader")
+            # Every rank's native loader now owns the window.
+            handed_over = None
             if self._transport is None:
                 return
             try:
@@ -482,13 +539,20 @@ class safe_open:  # pylint: disable=invalid-name
                 # Window registration is collective even if transport startup fails.
                 self._native_loader.start_transfers()
         except BaseException as open_error:
+            returned = handed_over if self._native_loader is None else None
             try:
                 if self._native_loader is not None:
                     self._native_loader.cancel_open()
+                    if handed_over is not None:
+                        # A cancelled open gives the adopted window back.
+                        returned = self._native_loader.take_kept_window()
             except BaseException as error:  # pylint: disable=broad-exception-caught
                 open_error.add_note(f"Fail to cancel the native loader: {error}")
             finally:
                 self._native_loader = None
+                if returned is not None:
+                    # No rank's loader took the window for good, so every rank caches it again.
+                    _kept_transfer_windows[self._communicator_address] = returned
                 if self._transport is not None:
                     try:
                         self._transport.close()
@@ -496,12 +560,47 @@ class safe_open:  # pylint: disable=invalid-name
                         open_error.add_note(f"Fail to close the transport: {error}")
             raise
 
-    def _create_native_loader(self):
-        communicator = 0
+    def _connect(self):
+        """Set up this rank's control channel and Store reader, which the native loader takes."""
         if self._world_size > 1:
             self._transport = ControlChannel(self._process_group, self._device)
+        if isinstance(self.backend, MooncakeBackend):
+            self._reader = self.backend.reader(self._paths, self._mooncake_records)
+        if self._transport is not None or self._reader is not None:
             _open_distributed_loaders.add(self)
-            communicator = self._transport.communicator
+
+    def _claim_kept_window(self, error):
+        """Agree on every rank's setup and kept window; take it at the device buffer size, else release it."""
+        kept = _kept_transfer_windows.get(self._communicator_address)
+        words = struct.Struct("!qq")
+        record = words.pack(int(error is None), 0 if kept is None else kept.size)
+        ready, sizes = zip(*map(words.unpack, collect_records(record, self._process_group, self._device)))
+        if error is not None:
+            raise error
+        if not all(ready):
+            raise RuntimeError("Fail to init distributed loader on another rank")
+        if len(set(sizes)) > 1:
+            raise ValueError("Kept transfer window sizes differ across ranks")
+        if kept is None:
+            return None
+        del _kept_transfer_windows[self._communicator_address]
+        if kept.size == self.device_buffer_size:
+            return kept
+        # Every rank holds a window of this size, so all of them release it together.
+        self._raise_if_any_rank_failed(_failure_of(kept.release), "Fail to release the kept transfer window")
+        return None
+
+    def _create_native_loader(self):
+        shmem = None
+        if self._device.type == "npu":
+            runtime = _C.Runtime.ASCEND
+            communicator = 0
+            if self._plan.needs_transfers:
+                shmem = npu_shmem.ensure_initialized(self._process_group, self._device, self._rank, self._world_size,
+                                                     self.device_buffer_size)
+        else:
+            runtime = _C.Runtime.HIP if torch.version.hip else _C.Runtime.CUDA
+            communicator = 0 if self._transport is None else self._transport.communicator
         self._native_loader = _C.Loader(self._plan,
                                         self._device.index,
                                         self._rank,
@@ -513,9 +612,13 @@ class safe_open:  # pylint: disable=invalid-name
                                         self.chunk_size,
                                         self.io_depth,
                                         self.backend.value,
+                                        runtime=runtime,
+                                        shmem=shmem,
                                         adopted_window=self._adopted_window,
-                                        keep_window=self._keep_transfer_window and self._world_size > 1)
-        self._adopted_window = None
+                                        keep_window=self._keep_transfer_window and
+                                        self._communicator_address is not None,
+                                        mooncake_reader=self._reader)
+        self._adopted_window = self._reader = None
 
     def __enter__(self) -> "safe_open":
         if self._native_loader is None:
@@ -541,10 +644,11 @@ class safe_open:  # pylint: disable=invalid-name
         if self._closed:
             return
         self._closed = True
+        self._pending_copies = None
         _open_distributed_loaders.discard(self)
         try:
             # Reads of a borrowed view end before its memory is released.
-            current_stream = torch.cuda.current_stream(self._device)
+            current_stream = device_module(self._device).current_stream(self._device)
             if self._borrowed_stream is not None and self._borrowed_stream != current_stream:
                 self._borrowed_stream.synchronize()
             current_stream.synchronize()
@@ -555,6 +659,10 @@ class safe_open:  # pylint: disable=invalid-name
                 if self._keep_transfer_window and self._communicator_address is not None:
                     kept = self._native_loader.take_kept_window()
                     if kept is not None:
+                        # A loader that opened after this one may have kept its window first.
+                        replaced = _kept_transfer_windows.pop(self._communicator_address, None)
+                        if replaced is not None:
+                            replaced.release()
                         _kept_transfer_windows[self._communicator_address] = kept
             except BaseException as close_error:
                 self._finish_close(close_error)
@@ -598,7 +706,7 @@ class safe_open:  # pylint: disable=invalid-name
         order, which can differ between ranks and between runs. Callable once,
         and not with ``row_ranges``, whose parts ``parts()`` yields.
 
-        With ``copy=False`` the loader synchronizes only the CUDA stream current
+        With ``copy=False`` the loader synchronizes only the device stream current
         at delivery before reusing the buffer: finish reads on other streams
         before taking the next tensor or leaving the context.
         """
@@ -606,6 +714,28 @@ class safe_open:  # pylint: disable=invalid-name
             raise RuntimeError("Unsupported row_ranges in tensors(), use parts() to get row offsets")
         for name, _, tensor in self.parts():
             yield name, tensor
+
+    def _next_copy(self):
+        module = device_module(self._device)
+        stream = module.current_stream(self._device)
+        if not self._pending_copies:
+            # A consumer can retain outputs after the initial memory negotiation.
+            free, _ = module.mem_get_info(self._device)
+            fits = free >= COPY_BATCH_BYTES + self._aligned_maximum_tensor_size
+            limit = buffer_sizing.ENTRIES_PER_BUFFER if fits else 1
+            batch = self._native_loader.next_batch(self._plan, limit, COPY_BATCH_BYTES)
+            self._borrowed_stream = stream
+            copies = [(torch.from_dlpack(capsule).clone(), parts, stream) for _, capsule, parts in batch]
+            stream.synchronize()
+            for index, _, _ in batch:
+                self._native_loader.release(index)
+            self._borrowed_stream = None
+            copies.reverse()
+            self._pending_copies = copies
+        entry, parts, copy_stream = self._pending_copies.pop()
+        if stream != copy_stream:
+            entry.record_stream(stream)
+        return entry, parts
 
     def parts(self) -> Iterator[tuple[str, int, torch.Tensor]]:
         """Yield ``(name, first_row, tensor)`` like ``tensors()``, in its place.
@@ -620,22 +750,25 @@ class safe_open:  # pylint: disable=invalid-name
             raise RuntimeError("tensors() may be iterated only once")
         self._iteration_started = True
         while self._remaining_tensors:
-            entry_index, capsule, parts = self._native_loader.next(self._plan)
-            entry = torch.from_dlpack(capsule)
-            # A part can extend beyond this rank's row range.
             skipped = 0
-            if len(parts) == 1:
-                _, _, begin, end, _, _ = parts[0]
-                if end - begin != entry.shape[0]:
-                    entry, skipped = entry[begin:end], begin
-            delivery_stream = torch.cuda.current_stream(self._device)
-            if self._copy:
-                # Copy the whole entry once to amortize the cost across tensors.
-                entry = entry.clone()
-                delivery_stream.synchronize()
-                self._native_loader.release(entry_index)
+            if self._pending_copies is not None:
+                entry, parts = self._next_copy()
             else:
-                self._borrowed_stream = delivery_stream
+                entry_index, capsule, parts = self._native_loader.next(self._plan)
+                entry = torch.from_dlpack(capsule)
+                # A part can extend beyond this rank's row range.
+                if len(parts) == 1:
+                    _, _, begin, end, _, _ = parts[0]
+                    if end - begin != entry.shape[0]:
+                        entry, skipped = entry[begin:end], begin
+                delivery_stream = device_module(self._device).current_stream(self._device)
+                if self._copy:
+                    # Copy the whole entry once to amortize the cost across tensors.
+                    entry = entry.clone()
+                    delivery_stream.synchronize()
+                    self._native_loader.release(entry_index)
+                else:
+                    self._borrowed_stream = delivery_stream
             typed = {}
             for tensor_index, first_row, begin, _, shape, strides in parts:
                 dtype = self._dtypes[tensor_index]
@@ -666,6 +799,17 @@ class safe_open:  # pylint: disable=invalid-name
     def keys(self) -> list[str]:
         """All tensor names in file-offset order, independent of ``tensor_filter``."""
         return list(self._names)
+
+    def checkpoint_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Return the logical shapes in the file headers before filtering, row selection or F4 packing."""
+        packed = SAFETENSORS_TO_TORCH_DTYPE.get("F4")
+        shapes = {}
+        for index, name in enumerate(self._names):
+            shape = self._index.shape(index)
+            if self._dtypes[index] is packed:
+                shape[-1] *= 2
+            shapes[name] = tuple(shape)
+        return shapes
 
     def get_tensor_metadata(self, tensor_name: str) -> TensorSpec:
         """Return the dtype and shape of one tensor."""

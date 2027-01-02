@@ -1371,11 +1371,19 @@ y_shared_sf_out=..., shared_sf_block_m=...)`, when the installed DeepGEMM
 `mega_mhc` takes these targets) and the fused router (`moe_topk(..., out=...)`
 with `deep_gemm_bf16_mega_gate`). The apply then takes `x_quantized` and stages
 only the routing (`stage_mega_moe_routing_inputs`, the staging kernel without
-its activation tiles), or nothing with `routing_staged=True`. Routing staging
-still maps EPLB's logical ids and counts their loads (`routing_prepared`), so
-staged routing excludes EPLB. Only uncaptured forwards stage directly: a padded
-graph replay needs the staging kernel to mask its filler rows. Warmup compiles
-the routing-only staging at every tile size.
+its activation tiles), or nothing with `routing_staged=True`. Across unplaced, static
+placement, and online EPLB forwards, `deep_gemm_bf16_mega_gate` accepts
+`expert_dispatch=(dispatch, ep_rank)` (physical replica mapping) and
+`token_mask` (live-row masking for padded CUDA-graph replays) and writes
+directly into `out`, skipping `stage_mega_moe_routing_inputs`. Under online
+EPLB, load recording then runs via `record_expert_load` (skipped on host when
+the sampling window is closed on uncaptured forwards, and gated on device by
+`recording_enabled` inside captured graphs). When a capture does not supply
+`token_mask` (for example prefill graphs or small decode batches), routing
+stays unstaged so `stage_mega_moe_routing_inputs` masks padded filler rows via
+`mega_moe_live_requests`. Warmup compiles the routing-only staging at every
+tile size and compiles logical, `expert_dispatch`, and `token_mask` variants
+of `deep_gemm_bf16_mega_gate`.
 
 A plan can advertise `routed_fp8_input_buffers` to let the producer write
 quantized activations directly to the expert buffers. Plans that omit the
@@ -1390,8 +1398,14 @@ for contiguous BF16 inputs with `hidden % 256 == 0`, up to 512 experts in
 multiples of four, `top_k <= 32` and normalized weights. One DeepGEMM launch
 computes the router GEMM, selects with the correction bias (or `image_bias` on
 the rows `image_token_mask` marks), and normalizes and scales the unbiased
-`sqrt(softplus(logit))` scores. It writes FP32 weights and INT64 logical ids,
-into `out` when given; expert placement maps the ids afterwards.
+`sqrt(softplus(logit))` scores. It writes FP32 weights and INT64 ids, into
+`out` when given. When `expert_dispatch=(dispatch, ep_rank)` is supplied
+(feature `expert_dispatch`), it maps each selected logical expert `e` for token
+`t` to `dispatch.replicas[e, (ep_rank + t * 23333) % dispatch.num_replicas[e]]`
+directly inside the launch; otherwise it emits logical ids for downstream
+placement mapping. When `token_mask` is supplied (feature `token_mask`), rows
+marked False receive expert ID `-1` and weight `0.0` directly inside the
+launch.
 
 DeepGEMM caches one zeroed barrier per CUDA stream at the stream's first
 launch. That launch runs inside the runtime's persistent workspace region
@@ -1514,10 +1528,14 @@ input, and an output gate on MLA; `attention_supports()` in
    with the block snapshots (AttnRes), reading a MoE layer's output row
    straight from the tail's ring.
 2. Run the packed input projection as a split-K GEMM with per-batch tactics:
-   up to 16 rows a warp split-K (many small CTAs whose four compute warps
-   each sum a quarter of K, reduced in shared memory), above 16 rows a cluster
-   split-K (each CTA of a cluster sums a K slice, reduced over distributed
-   shared memory). A weight that is not contiguous and 32-byte aligned, or
+   a warp split-K (many small CTAs whose four compute warps
+   each sum a quarter of K, reduced in shared memory) while its activation
+   re-reads, one per output tile, stay within half its weight bytes (up to 8
+   rows for KDA's 16-row tiles, 16 for MLA's and DSA's 32-row tiles), else a
+   cluster split-K (each CTA of a cluster sums a K slice, reduced over
+   distributed shared memory) where that splits K; where its grid cannot split
+   K, the warp split-K keeps up to 16 rows. A weight that is not contiguous
+   and 32-byte aligned, or
    strided or misaligned activations or outputs, take the cluster split-K at
    every row count. Both multiply BF16, accumulate in FP32, and round the
    output once to BF16; only the order in which they sum the K partials

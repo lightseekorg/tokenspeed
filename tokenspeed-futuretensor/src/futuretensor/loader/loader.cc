@@ -33,16 +33,17 @@ Result<std::unique_ptr<Loader>> Loader::Create(LoaderConfig config) {
 
 Result<> Loader::Open() {
   stats_.created_ns = MonotonicNanoseconds();
-  co_await cuda::Init();
-  if (config_.world_size > 1 && (config_.communicator == nullptr || !nccl::Init().ok())) {
-    co_return InvalidArgument("Distributed loading requires NCCL or RCCL and a valid communicator");
-  }
-  if (config_.world_size > 1 && !nccl::GetApi().HasHostRma()) {
-    co_return Unavailable("Distributed loading requires NCCL or RCCL 2.29 or newer (host RMA API)");
+  co_await cuda::Init(config_.runtime);
+  if (config_.world_size > 1 && config_.runtime != cuda::Runtime::kAscend) {
+    co_await nccl::Init();
+    if (config_.communicator == nullptr || !nccl::GetApi().HasHostRma()) {
+      co_return Unavailable("Distributed loading requires a valid NCCL or RCCL communicator with host RMA");
+    }
   }
   io_context_.read_requests.resize(config_.io_depth);
   std::ranges::transform(config_.filenames, std::back_inserter(io_context_.files),
                          [](const std::string& name) { return SourceFile{.filename = name}; });
+  io_context_.mooncake_reader = std::move(config_.mooncake_reader);
   io_backend_ = MakeIoBackend(config_.backend, io_context_);
   const std::int64_t files_opening = MonotonicNanoseconds();
   co_await OpenFiles();
@@ -102,6 +103,12 @@ Result<> Loader::UseFileMappings() {
 
 // Failed releases retain ownership for a later Close retry.
 Result<> Loader::DestroyBuffers() {
+  if (shmem_acquired_) {
+    // All workers have joined. The process owns the allocation even when a load fails.
+    device_buffer_ = nullptr;
+    shmem_acquired_ = false;
+    aclshmem::Release(outcome_.PipelineFailed());
+  }
   if (!reads_drained_ || !staging_drained_) {
     // Closing the ring need not finish accepted reads. Keep staging alive if either side may still use it.
     io_context_.staging_buffer.Abandon();
@@ -132,6 +139,17 @@ Result<> Loader::CancelOpen() {
   return Close();
 }
 
+std::optional<ReadyEntry> Loader::TryNextReady() {
+  if (outcome_.PipelineFailed() || user_close_requested_) {
+    return std::nullopt;
+  }
+  auto entry = ready_entries_.TryPop();
+  if (entry) {
+    CountTakenEntry();
+  }
+  return entry;
+}
+
 Result<std::optional<ReadyEntry>> Loader::Next() {
   std::int64_t now_ns = 0;
   if (next_called_ns_ == 0) {
@@ -146,7 +164,7 @@ Result<std::optional<ReadyEntry>> Loader::Next() {
       return outcome_.CheckError();
     }
     if (std::optional<ReadyEntry> entry = ready_entries_.TryPop()) {
-      taken_tensor_count_.store(taken_tensor_count_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+      CountTakenEntry();
       if (empty_polls > 1 || now_ns == 0) {
         now_ns = MonotonicNanoseconds();
       }
@@ -207,7 +225,7 @@ Result<> Loader::Close() {
     JoinWorkers();
     const std::int64_t joined = MonotonicNanoseconds();
     stats_.join_ns = joined - closing;
-    // A successful abort removes the registration. Workers have stopped using the handle.
+    // A successful NCCL or RCCL abort removes the registration.
     if (communicator_aborted_) {
       transfer_window_ = nullptr;
     }

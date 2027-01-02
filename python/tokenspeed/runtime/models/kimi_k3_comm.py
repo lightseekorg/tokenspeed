@@ -54,6 +54,7 @@ from tokenspeed_kernel.ops.moe._cute_dsl.latent_tail import (
     build_attn_reduce_collective,
     multicast_backend_available,
 )
+from tokenspeed_kernel.ops.residual import column_block_add_
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.thirdparty.cuda.attn_res import (
     AttnResJunction,
@@ -70,6 +71,9 @@ from tokenspeed.runtime.distributed.comm_ops import (
     prepare_all_reduce_lane,
 )
 from tokenspeed.runtime.distributed.utils import in_kernel_wait_timeout_ns
+from tokenspeed.runtime.layers.attention.prefill_head_exchange import (
+    lend_head_row_workspace,
+)
 from tokenspeed.runtime.layers.layernorm import RMSNorm, _get_process_group
 from tokenspeed.runtime.utils.env import global_server_args_dict
 from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -463,6 +467,14 @@ class K3AttnComm:
                 timeout_ns=in_kernel_wait_timeout_ns(
                     global_server_args_dict["distributed_timeout_seconds"]
                 ),
+            )
+            # Its gather buffer is idle from a DSA core's output to the value projection that reads the exchanged rows.
+            junction = K3AttnComm.row_junction
+            lend_head_row_workspace(
+                tuple(self.mapping.attn.tp_group),
+                junction.gathered,
+                junction.gathered_peers,
+                junction.gathered_handle,
             )
         logger.info(f"K3 AttnRes row junctions prepared through M={staged[1]}")
         return True
@@ -1596,9 +1608,10 @@ class K3MoeTailComm:
         num_tokens = shared_partial.shape[0]
         start, width = self.up_proj.shard_slice
         target = shared_partial.view(num_tokens, self.hidden_size)
-        target[:, start : start + width] += prefix_sum.view(
-            num_tokens, self.hidden_size
-        )[:, start : start + width]
+        column_block_add_(
+            target[:, start : start + width],
+            prefix_sum.view(num_tokens, self.hidden_size)[:, start : start + width],
+        )
 
     def row_columns_ready(self, num_tokens: int) -> bool:
         """Whether a row-sharded residual's columns wait in a junction (NVIDIA)."""
@@ -1620,7 +1633,7 @@ class K3MoeTailComm:
                 "The junction scatters other columns than this rank's block"
             )
         target = shared_partial.view(num_tokens, self.hidden_size)
-        target[:, start : start + width] += columns[:num_tokens]
+        column_block_add_(target[:, start : start + width], columns[:num_tokens])
 
     def acquire_shared_output(self, num_tokens: int) -> torch.Tensor | None:
         """Return the staging view the shared experts write their partial into.

@@ -34,6 +34,7 @@ from typing_extensions import override
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.layers.attention.configs.base import SoftmaxAttnConfig
+from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     QWEN4_EXP_QSA_CACHE_GROUP,
@@ -293,8 +294,14 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
         ):
             raise ValueError("QSA sparse attention does not support MXFP8 KV cache")
         ratio = self._qsa_compress_ratio
-        fp8_index = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
-        if fp8_index and (
+        fp8_all = envs.TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX.get()
+        fp8_target_only = envs.TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX.get()
+        if fp8_all and fp8_target_only:
+            raise ValueError(
+                "TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX and "
+                "TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX are mutually exclusive"
+            )
+        if (fp8_all or fp8_target_only) and (
             not self.uses_flat_kv
             or self.server_args.decode_monokernel
             or self.server_args.numerics in BITWISE_ENVELOPES
@@ -302,7 +309,6 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
             raise ValueError(
                 "FP8 QSA indexing requires FlatKV, ordinary decode and non-bitwise numerics"
             )
-        compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
         compressed_fields = []
         recent_fields = []
         for unit, (layer_id, index_dim) in enumerate(self._qsa_layers):
@@ -327,6 +333,11 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
                     ),
                 )
             )
+            # Each view has its own atom page table over the shared block stride.
+            fp8_index = fp8_all or (
+                fp8_target_only and layer_id < self.num_target_layers
+            )
+            compressed_dtype = torch.float8_e4m3fn if fp8_index else torch.bfloat16
             compressed_fields.append(
                 CacheFieldSpec(
                     qsa_compressed_field(layer_id),
@@ -340,56 +351,84 @@ class Qwen4ExpRecipe(QwenGDNRecipe):
     @cached_property
     @override
     def qsa_bf16_scratch_plan(self) -> QSABf16ScratchPlan | None:
-        """The QSA BF16 prefill scratch this engine reserves, or None.
-
-        ``--enable-qsa-prefill-bf16-scratch`` reserves it for the target's
-        QSA layers over an FP8 cache, sized by the prefill chunk; where large
-        prefill calls read the FP8 cache directly (SM107), only the output is
-        reserved. The decode role, whose prompts arrive by transfer, runs no
-        prefill and reserves nothing.
-        """
+        """Automatic selection permits direct reads only. A KV copy needs opt-in."""
         server_args = self.server_args
-        if (
-            not server_args.enable_qsa_prefill_bf16_scratch
-            or server_args.disaggregation_mode == "decode"
-        ):
+        enabled = server_args.enable_qsa_prefill_bf16_scratch
+        if enabled is False or server_args.disaggregation_mode == "decode":
             return None
+        automatic = enabled is None
+        # P/D transfers carry no prefill policy. A decode holder cannot infer
+        # the producer's L3 or peer identity from its own GPU.
+        if automatic and server_args.disaggregation_mode != "null":
+            return None
+        config = self.attn_config
+        if not self._qsa_target_layers:
+            if automatic:
+                return None
+            raise ValueError(
+                "--enable-qsa-prefill-bf16-scratch needs a model with QSA layers"
+            )
+        if config.kv_cache_dtype is not torch.float8_e4m3fn or config.kv_cache_mxfp8:
+            if automatic:
+                return None
+            raise ValueError(
+                "--enable-qsa-prefill-bf16-scratch needs --kv-cache-dtype fp8_e4m3"
+            )
+
         # Imported here: the QSA package imports the attention backends.
-        from tokenspeed_kernel.ops.attention.qsa import qsa_prefill_reads_fp8_cache
+        from tokenspeed_kernel.ops.attention.qsa import (
+            prefer_qsa_block_prefill,
+            qsa_prefill_reads_fp8_cache,
+        )
 
         from tokenspeed.runtime.layers.attention.qsa.bf16_scratch import (
             MIN_ROWS,
             plan_qsa_bf16_scratch,
         )
 
-        config = self.attn_config
-        if not self._qsa_target_layers:
-            raise ValueError(
-                "--enable-qsa-prefill-bf16-scratch needs a model with QSA layers"
-            )
-        if config.kv_cache_dtype is not torch.float8_e4m3fn or config.kv_cache_mxfp8:
-            raise ValueError(
-                "--enable-qsa-prefill-bf16-scratch needs --kv-cache-dtype fp8_e4m3"
-            )
-        chunk = int(server_args.chunked_prefill_size)
-        if chunk <= 0:
-            # The scratch holds the rows of one prefill chunk.
+        chunk = int(server_args.chunked_prefill_size or 0)
+        if enabled and chunk <= 0:
             raise ValueError(
                 "--enable-qsa-prefill-bf16-scratch needs chunked prefill: set "
                 f"--chunked-prefill-size to at least {MIN_ROWS}"
             )
+
         spec = config.component(SoftmaxAttnConfig)
         kv_heads = max(spec.num_kv_heads // spec.attn_tp_size, 1)
         q_heads = spec.num_attention_heads // spec.attn_tp_size
+        page_size = config.kernel_page_size or self.prefix_granularity
+        if automatic:
+            # Grouped reductions can change rounding with the batch shape.
+            if (
+                server_args.numerics in BITWISE_ENVELOPES
+                or server_args.batch_invariant_collectives
+            ):
+                return None
+            qsa = config.component(QSAConfig)
+            if qsa is None or chunk < MIN_ROWS:
+                return None
+            direct = prefer_qsa_block_prefill(
+                q_heads=q_heads,
+                kv_heads=kv_heads,
+                head_dim=spec.head_dim,
+                q_dtype=config.dtype,
+                page_size=page_size,
+                block_size=self._qsa_compress_ratio,
+                block_topk=qsa.block_topk,
+            )
+            if not direct:
+                return None
+        else:
+            direct = qsa_prefill_reads_fp8_cache(q_heads, kv_heads)
+
         return plan_qsa_bf16_scratch(
             context_len=config.context_len,
             max_rows=chunk,
-            # The full-attention group's block span, which its leaf runs at.
-            page_size=config.kernel_page_size or self.prefix_granularity,
+            page_size=page_size,
             kv_heads=kv_heads,
             head_dim=spec.head_dim,
             q_heads=q_heads,
-            reads_fp8_cache=qsa_prefill_reads_fp8_cache(q_heads, kv_heads),
+            reads_fp8_cache=direct,
         )
 
     @override

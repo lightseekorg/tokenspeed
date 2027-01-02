@@ -26,10 +26,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import torch
-from tokenspeed_kernel.ops.attention._signature import (
-    attention_format_signature,
-    mxfp8_attention_format_signature,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.qsa.metadata import QSASparseMetadata, QSAWorkspace
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
@@ -44,31 +41,6 @@ from tokenspeed_kernel.signature import (
 )
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -117,6 +89,7 @@ def select_qsa_sparse_attention_kernel(
 
     from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
         can_use_cute_dsl_fp8_prefill_layout,
+        can_use_cute_dsl_nvfp4_prefill_layout,
     )
     from tokenspeed_kernel.ops.attention.qsa.flashinfer_prims import (
         can_use_primts_fp4_layout,
@@ -188,6 +161,15 @@ def select_qsa_sparse_attention_kernel(
         ),
     }
     if fp4_kv:
+        traits["supported_nvfp4_prefill_layout"] = (
+            max_seqlen_q is None
+            and k_scale is None
+            and v_scale is None
+            and (scale is None or (math.isfinite(scale) and scale > 0))
+            and can_use_cute_dsl_nvfp4_prefill_layout(
+                q, k_cache, v_cache, selected_slots, sparse_metadata
+            )
+        )
         signature = format_signature(
             q=dense_tensor_format(q.dtype),
             k_cache=tensor_format("nvfp4", torch.uint8, scale=NVFP4_BLOCK_SCALE),
@@ -399,6 +381,42 @@ def qsa_prefill_reads_fp8_cache(q_heads: int, kv_heads: int) -> bool:
         and platform.arch_version == ArchVersion(10, 7)
         and kv_heads == 2
         and q_heads in (16, 24)
+    )
+
+
+def prefer_qsa_block_prefill(
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    q_dtype: torch.dtype,
+    page_size: int,
+    block_size: int,
+    block_topk: int,
+) -> bool:
+    """Decide at startup whether to prefer grouped prefill over E4M3 KV.
+
+    Head counts are per rank, head_dim is the shared Q/K/V width, and
+    q_dtype is the query dtype. Page and block sizes count tokens and
+    block_topk counts selected blocks per query.
+
+    Return True to reserve the direct reader's output. Actual tensor
+    layouts and visible context are checked again at dispatch.
+    """
+    if not qsa_prefill_reads_fp8_cache(q_heads, kv_heads) or q_dtype != torch.bfloat16:
+        return False
+    # Grouped prefill bypasses ordinary sparse attention and its overrides.
+    if resolve_kernel_override("attention", "qsa_sparse_attention", None) is not None:
+        return False
+    from tokenspeed_kernel.ops.attention.qsa.cute_dsl import (
+        can_use_cute_dsl_qsa_byte_union_geometry,
+    )
+
+    return can_use_cute_dsl_qsa_byte_union_geometry(
+        head_dim=head_dim,
+        page_size=page_size,
+        block_size=block_size,
+        block_topk=block_topk,
     )
 
 
@@ -1209,6 +1227,7 @@ import tokenspeed_kernel.ops.attention.qsa.gluon  # noqa: E402,F401
 
 
 __all__ = [
+    "prefer_qsa_block_prefill",
     "qsa_bf16_kv_scratch",
     "qsa_bf16_scratch_pages",
     "qsa_block_prefill_if_supported",

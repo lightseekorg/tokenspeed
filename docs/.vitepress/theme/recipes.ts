@@ -154,7 +154,7 @@ const kimiK3Verify = (model: string) =>
   ].join("\n");
 
 const kimiK31NvidiaArgs = [
-  "--served-model-name kimi-k3.1",
+  "--served-model-name moonshotai/Kimi-K3.1-Pro",
   "--trust-remote-code",
   "--kv-cache-dtype fp8",
   "--tensor-parallel-size 8",
@@ -414,12 +414,11 @@ const kimiK31Amd = (dflash: boolean): Variant => {
     env: amdAgenticEnv,
     model: "moonshotai/Kimi-K3.1-Pro",
     args: [
-      "--served-model-name kimi-k3.1",
+      "--served-model-name moonshotai/Kimi-K3.1-Pro",
       "--trust-remote-code",
       "--attn-tp-size 8",
       "--kv-cache-dtype fp8",
       "--dsa-index-k-format mxfp4",
-      "--language-model-only",
       "--max-model-len 1048560",
       "--chunked-prefill-size 8192",
       `--gpu-memory-utilization ${dflash ? "0.92" : "0.95"}`,
@@ -487,11 +486,24 @@ const kimiK31Amd = (dflash: boolean): Variant => {
             ...draftSteps(5)
           ]
         }
-      ])
+      ]),
+      {
+        id: "mm",
+        label: "Multimodal requests",
+        help: "On loads the vision encoder at TP1 on each rank. Off serves text-only requests. Video and some audio formats require ffmpeg; static images do not.",
+        default: "on",
+        choices: [
+          {
+            id: "on",
+            label: "On",
+            set: ["--mm-encoder-tp-mode data"]
+          },
+          { id: "off", label: "Off", set: ["--language-model-only"] }
+        ]
+      }
     ],
     verify: readiness,
     notes: [
-      "--language-model-only serves text requests; remove it to load the vision encoder.",
       "The eight GPUs' --kvstore-size must fit the node's amdgpu GTT pool, about half of host memory."
     ]
   };
@@ -574,7 +586,7 @@ const kimiK31AmdPd: Variant = {
   model: "moonshotai/Kimi-K3.1-Pro",
   modelFlag: true,
   args: [
-    "--served-model-name kimi-k3.1",
+    "--served-model-name moonshotai/Kimi-K3.1-Pro",
     "--trust-remote-code",
     "--attn-tp-size 8",
     "--kv-cache-dtype fp8",
@@ -986,7 +998,7 @@ const dsv41FlashAgg: Variant = {
     "--prefill-decode-interval 192",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--sampling-backend flashinfer",
+    "--sampling-backend deepinfer",
     "--stream-interval 20",
     "--max-concurrent-requests 2",
     "--disable-worker-overload-protection",
@@ -1088,7 +1100,7 @@ const dsv41FlashVeraRubin: Variant = {
       label: "Sampling parameters",
       help: "Samples with each request's temperature, top_p, and top_k instead of greedily.",
       default: "off",
-      on: { set: ["--sampling-backend flashinfer"] }
+      on: { set: ["--sampling-backend deepinfer"] }
     }
   ],
   verify: readiness
@@ -1150,7 +1162,7 @@ const dsv41FlashPd: Variant = {
     "--kvstore-write-policy write_back",
     "--speculative-algorithm DSPARK",
     ...draftSteps(5),
-    "--sampling-backend flashinfer",
+    "--sampling-backend deepinfer",
     "--stream-interval 20",
     ...pdEngine("prefill")
   ],
@@ -1274,7 +1286,7 @@ const kimiK31Gb300Pd: Variant = {
   model: "moonshotai/Kimi-K3.1-Pro",
   modelFlag: true,
   args: [
-    "--served-model-name kimi-k3.1",
+    "--served-model-name moonshotai/Kimi-K3.1-Pro",
     "--trust-remote-code",
     "--language-model-only",
     "--attn-tp-size 8",
@@ -1351,7 +1363,7 @@ const kimiK31Gb300Pd: Variant = {
 };
 
 const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
-  "--served-model-name kimi-k3.1",
+  "--served-model-name moonshotai/Kimi-K3.1-Pro",
   "--trust-remote-code",
   "--language-model-only",
   "--attn-tp-size 1",
@@ -2736,7 +2748,7 @@ export const recipes: Recipe[] = [
           "--kv-cache-dtype bfloat16",
           "--attention-backend mha",
           "--moe-backend gluon",
-          "--sampling-backend triton_full",
+          "--sampling-backend deepinfer",
           "--grammar-backend xgrammar",
           "--disable-tf32",
           "--layer-boundary-norm unfused",
