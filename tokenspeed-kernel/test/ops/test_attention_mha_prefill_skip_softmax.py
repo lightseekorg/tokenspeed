@@ -29,10 +29,8 @@ from __future__ import annotations
 
 import pytest
 import torch
-from tokenspeed_kernel.ops.attention.mha import (
-    _attention_format_signature,
-    mha_prefill,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
+from tokenspeed_kernel.ops.attention.mha import mha_prefill
 from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
 from utils import is_cdna4
 
@@ -86,7 +84,7 @@ def test_mha_prefill_nonzero_threshold_routes_to_gfx950_gluon(
 ) -> None:
     if not is_cdna4():
         pytest.skip("gluon_mha_prefill_gfx950 is only registered on AMD CDNA4 hosts")
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         q=torch.empty((1, _NUM_Q_HEADS, _HEAD_DIM), dtype=_DTYPE),
         k=torch.empty((1, _NUM_KV_HEADS, _HEAD_DIM), dtype=_DTYPE),
         v=torch.empty((1, _NUM_KV_HEADS, _HEAD_DIM), dtype=_DTYPE),

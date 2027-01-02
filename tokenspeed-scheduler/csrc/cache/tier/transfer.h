@@ -49,6 +49,8 @@ struct CacheTransfer {
 };
 
 struct CacheTransferHash {
+    // Already finalizes with detail::MixHashBits.
+    struct is_avalanching {};
     std::size_t operator()(const CacheTransfer& transfer) const {
         std::size_t seed = std::hash<std::uint32_t>{}(transfer.group_id);
         const auto combine = [&seed](std::int32_t value) {
@@ -61,6 +63,7 @@ struct CacheTransferHash {
         return detail::MixHashBits(seed);
     }
 };
+static_assert(kIsAvalanchingHash<CacheTransferHash>);
 
 // How a store's Device source is protected while its D2H copy is in flight.
 enum class StoreSourceGuard : std::uint8_t {

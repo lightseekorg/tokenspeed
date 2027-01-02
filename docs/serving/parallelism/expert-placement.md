@@ -180,9 +180,21 @@ batches), balancing the rows changes little.
 With online EPLB, V4.1 hashes each local token row and its EP rank to a
 replica and counts live routes. When you use its DSpark draft, choose
 explicitly whether to rebalance it. `--eplb-balance-draft` starts the draft
-with a trivial placement and gives it its own redundant slots, staging
-buffer, and apply chunks. `--no-eplb-balance-draft` keeps the draft on its
-ordinary layout. Offline `EXPERT_LOAD` profiles record the target.
+with a trivial placement and gives it its own redundant slots and apply
+chunks. `--no-eplb-balance-draft` skips online draft
+rebalancing and load recording; without `--draft-ep-num-redundant-experts`,
+the draft stays on its ordinary layout.
+
+When target and draft MoE layers have different routed expert counts (for
+example, 384 target experts and 128 draft experts at EP24), a single
+`--ep-num-redundant-experts` value may not make both physical slot counts
+divisible by `ep_size`. Pass `--draft-ep-num-redundant-experts` to size the
+draft's redundant slots independently (such as 96 target and 64 draft at
+EP24). When omitted, the draft inherits `--ep-num-redundant-experts` only
+under `--eplb-balance-draft` and otherwise gets no redundant slots. Passing a
+positive `--draft-ep-num-redundant-experts` without online draft EPLB gives
+the draft a static trivial placement without enabling target placement or
+draft load recording. Offline `EXPERT_LOAD` profiles record the target.
 
 ## Dynamic expert rebalancing
 
@@ -256,17 +268,25 @@ Each rebalance proceeds through the following stages:
    group, and every rank plans the same slot moves from the old and new rows.
    Only the `[layers, slots]` map crosses the wire. Each rank rebuilds the
    inverse tables locally.
-3. **Apply, one chunk per round.** Each rank receives every incoming slot
-   into a staging buffer reserved at startup and sends every outgoing slot
-   from its live tensor in one batched peer-to-peer (P2P) operation over the
-   EP group. The buffer holds one layer per participating model and is
-   reserved before startup sizes the key-value (KV) arena. A same-GPU move
-   goes through staging too, and a slot that needs an expert an earlier local
-   slot just received copies it from there. Both ends order the P2P operation
-   by logical expert ID, so the pairs match on every rank by construction.
-   The rebalance prefers a same-node source and spreads destinations evenly
-   over the sources. The processed parameters move as bytes, including
-   quantized weights and scales, so the rebalance re-derives nothing.
+3. **Apply, one chunk per round.** Each layer stages the processed weights
+   and scales before overwriting live slots, then switches its routing
+   tables in place. The plan prefers same-node sources and spreads the
+   remaining destinations across sources. When a rank needs several copies
+   of an incoming expert, all of them read from the same staging slot.
+   TokenSpeed reserves staging before sizing the KV arena.
+
+### Transfer over NVLink
+
+At startup, TokenSpeed automatically selects and logs the transfer method
+for each model. If all EP ranks can map each other's CUDA fabric buffers
+and agree on a compatible slot layout, each sender writes directly into
+its peers' staging slots. Otherwise, the group uses batched peer-to-peer
+(P2P) transfers with separate staging per model. With direct writes, the
+draft reuses the target buffer when it fits.
+
+The transfer method leaves expert placement, replica order, and the forward
+path unchanged. Errors during a live transfer propagate to the caller
+because switching protocols midway could mix two placements.
 
 ### Coordination and numerical invariants
 

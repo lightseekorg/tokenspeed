@@ -51,7 +51,7 @@ use ts_control::{
     eplb::{Algorithm, Controller, EplbConfig, EplbSpecs, SlotMoves},
     event_loop::{
         DataPlane, DataPlaneError, Dispatch, DpRound, EventLoop, Frontend, Load, LoopConfig,
-        LoopError, PrefillDelay, Ranks, SpeculativeLanding, Subsystems,
+        LoopError, PrefillDelay, Ranks, ResumeWatch, SpeculativeLanding, Subsystems,
     },
     grammar::{GrammarConfig, GrammarKey, Grammars, ReasoningGrammar},
     ingress::{Admission, IngressLimits, LogprobServability},
@@ -167,6 +167,7 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
     let resident_requests = setup.resident_requests.unwrap_or(8);
     let host_blocks = setup.l3_host_blocks.unwrap_or(1024);
     let forced_interval = setup.debug_force_retraction_interval.unwrap_or(3);
+    let (hold_plans, hold_blocks) = setup.store_hold.unwrap_or((0, 0));
     let policy = if setup.deferred_allocation {
         "Deferred"
     } else {
@@ -187,7 +188,9 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
         Tiers::HostL2 => {
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
-             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough"
+             cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks = (\n\
+                 (None, None) if cfg.role == ts.SchedulerConfig.Role.D else (hold_plans, hold_blocks))"
         }
         Tiers::HostL2WriteBack => {
             "cfg.disable_l2_cache = False\n\
@@ -217,6 +220,8 @@ fn new_scheduler(tiers: Tiers, role: Role, kv_shard_count: usize, setup: &Setup)
             "cfg.disable_l2_cache = False\n\
              cfg.num_host_pages = 1025\n\
              cfg.host_write_policy = ts.SchedulerConfig.HostWritePolicy.WriteThrough\n\
+             cfg.host_store_hold_max_plans, cfg.host_store_hold_max_blocks = (\n\
+                 (None, None) if cfg.role == ts.SchedulerConfig.Role.D else (hold_plans, hold_blocks))\n\
              cfg.enable_l3_storage = True\n\
              cfg.storage_config = ts.StorageConfig(\n\
                  8, 8, storage_host_credits, 64, 1024, 1, 10**9, 10**9,\n\
@@ -259,6 +264,7 @@ cfg.num_device_pages = ({device_pages} - 1) // {kv_shard_count} + 1
 cfg.num_snapshot_pages = 1
 cfg.enable_kv_cache_events = {kv_events}
 forced_interval = {forced_interval}
+hold_plans, hold_blocks = {hold_plans}, {hold_blocks}
 cfg.cache_groups = [ts.CacheGroupConfig(group_id="full_attention", block_granularity=16,
                                         total_pages={device_pages}, attn_kind=ts.AttnKind.Full,
                                         cache_blocks_per_lcm_block={kv_shard_count},
@@ -298,6 +304,12 @@ fn fake_prompt_logprob(p: i64) -> f64 {
     -(p as f64 + 1.0) / 10.0
 }
 
+/// The logprob the fake device reports for token `id` at prompt position
+/// `p`: the row's own for its next token (`p + 2`), lower for any other.
+fn fake_token_id_logprob(p: i64, id: i32) -> f64 {
+    fake_prompt_logprob(p) - f64::from((id - (p as i32 + 2)).abs())
+}
+
 fn fake_alternatives(logprob: f64, id: i32, k: usize) -> (Vec<f64>, Vec<i32>) {
     (0..k)
         .map(|r| {
@@ -311,12 +323,15 @@ fn fake_alternatives(logprob: f64, id: i32, k: usize) -> (Vec<f64>, Vec<i32>) {
 }
 
 /// What the device computes for a forward's logprob plan: the planned prompt
-/// rows (the prompt is `1..=n`, so the token after position `p` is `p + 2`)
-/// and the prefill rows' sampled-token alternatives.
+/// rows (the prompt is `1..=n`, so the token after position `p` is `p + 2`),
+/// the token ids the plan names for them, and the prefill rows'
+/// sampled-token alternatives.
 fn fake_logprobs(plan: &LogprobPlan, result: &mut ForwardResult) {
     if let Some(input) = &plan.input {
         let mut values = Vec::new();
         let mut tops = (Vec::new(), Vec::new());
+        let (mut id_counts, mut ids) = (input.token_id_counts.iter(), input.token_ids.iter());
+        let mut id_values = Vec::new();
         for (&count, &start) in input.counts.iter().zip(&input.position_starts) {
             for p in start..start + count {
                 values.push(fake_prompt_logprob(p));
@@ -324,11 +339,20 @@ fn fake_logprobs(plan: &LogprobPlan, result: &mut ForwardResult) {
                     fake_alternatives(fake_prompt_logprob(p), p as i32 + 2, input.top_k);
                 tops.0.push(top_values);
                 tops.1.push(top_ids);
+                let named = id_counts.next().copied().unwrap_or(0) as usize;
+                id_values.extend(
+                    ids.by_ref()
+                        .take(named)
+                        .map(|&id| fake_token_id_logprob(p, id)),
+                );
             }
         }
         result.input_token_logprobs = Some(values);
         if input.top_k > 0 {
             result.input_top_logprobs = Some(tops);
+        }
+        if !id_values.is_empty() {
+            result.input_token_ids_logprobs = Some(id_values);
         }
     }
     if plan.sampled_top_k > 0 {
@@ -360,6 +384,8 @@ type ExecutedPlan = (usize, Vec<String>, Vec<CacheOpView>);
 /// One prefill row as a rank ran it: its plan's index, its request and the
 /// prefix it started behind.
 type PrefillRow = (usize, String, i32);
+type ResumeObservations =
+    std::sync::mpsc::Sender<(usize, std::sync::mpsc::Receiver<Option<&'static str>>)>;
 
 /// Stands in for the device: results are ready when the forward returns,
 /// and a cache op is acknowledged once, on the first poll after it ran or
@@ -434,6 +460,7 @@ struct FakeDevice {
     fail_memory_release: bool,
     /// Inject a device error after wake was admitted.
     fail_memory_resume: bool,
+    resume_observations: Option<ResumeObservations>,
     /// Count prerequisite checks while a queued load yields to cache I/O.
     weight_load_checks: Arc<AtomicUsize>,
     /// EPLB: this rank's EP rank, which skews the load it counts.
@@ -473,8 +500,8 @@ enum EpdCall {
         rid: String,
         indices: Vec<usize>,
     },
-    /// A round with nothing landed still publishes, to settle the pending
-    /// draft round at the same point on every rank.
+    /// Only a peer landed an item this round. Publish locally too so all
+    /// ranks settle the pending draft round together.
     PublishNothing,
     Rebuild {
         rid: String,
@@ -1366,6 +1393,13 @@ impl DataPlane for FakeDevice {
         Ok((!self.fail_weight_update, "reloaded".to_owned()))
     }
 
+    fn watch_memory_resume(&self, rank: usize) -> Option<ResumeWatch> {
+        let observations = self.resume_observations.as_ref()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        observations.send((rank, rx)).unwrap();
+        Some(tx)
+    }
+
     fn resume_memory(&mut self, tags: &[String]) -> Result<(), DataPlaneError> {
         self.device_ops
             .lock()
@@ -2164,6 +2198,10 @@ struct Setup {
     cache_ack_polls: Option<fn(usize) -> usize>,
     /// The devices acknowledge no cache op until the test opens their gates.
     held_cache_acks: bool,
+    /// Write-through to the local Host L2 (`Tiers::HostL2`, `Tiers::L3`):
+    /// the Host store hold's caps, (max plans, max blocks); both 0, no hold,
+    /// when unset.
+    store_hold: Option<(i32, i32)>,
     /// Give only this rank a write-through Host cache to exercise a
     /// rank-local finish store with a real scheduler.
     host_l2_rank: Option<usize>,
@@ -2190,6 +2228,7 @@ struct Setup {
     memory_release_failure_rank: Option<usize>,
     /// A rank that fails after memory resume begins.
     memory_resume_failure_rank: Option<usize>,
+    resume_observations: Option<ResumeObservations>,
     /// The requests each engine serves itself before its frontend attaches,
     /// [`STARTUP_OUTPUT_TOKENS`] each.
     startup: Vec<startup::Phase>,
@@ -2657,6 +2696,7 @@ fn fake_device(layout: Layout, rank: usize, setup: &Setup) -> FakeDevice {
         discard_memory: setup.discard_memory_rank == Some(rank),
         fail_memory_release: setup.memory_release_failure_rank == Some(rank),
         fail_memory_resume: setup.memory_resume_failure_rank == Some(rank),
+        resume_observations: setup.resume_observations.clone(),
         // The trivial initial placement: slot p holds expert p % 4.
         placement: Arc::new(Mutex::new(vec![vec![0, 1, 2, 3, 0, 1]; 2])),
         ..Default::default()
@@ -4549,6 +4589,17 @@ async fn eager_grammar_waits_for_prefill_before_reading_new_requests() {
     warmup_req.sampling_params.regex = Some("a(b|x)".to_owned());
     let warmup = engine.client.generate(warmup_req).await.unwrap();
     assert_eq!(tokens(&collect(warmup).await), [0]);
+    // The warmup's last token arrives while its overlapped decode is still
+    // in flight. Closing the gate on that decode would hold back the next
+    // prefill, whose grammar needs every earlier forward committed.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *engine.ranks[0].commits.lock().unwrap() < engine.ranks[0].plans.lock().unwrap().len()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("warmup forwards never committed");
     let plans_before = engine.ranks[0].plans.lock().unwrap().len();
     let commits_before = *engine.ranks[0].commits.lock().unwrap();
 
@@ -4800,11 +4851,19 @@ async fn prompt_logprobs_and_alternatives_reach_the_frontend() {
             return_logprob: true,
             ..request("sampled", 5, budget(3))
         };
-        let results = run_all(
-            &engine.client,
-            vec![scored("scored", 2), sampled, scored("again", 0)],
-        )
-        .await;
+        // One more also asks for its own token ids at every 97th scored
+        // position: the position's next token and one other.
+        let lists: Vec<Vec<i32>> = (100..prompt_len as i32 - 1)
+            .map(|p| match (p - 100) % 97 {
+                0 => vec![p + 2, 5],
+                _ => Vec::new(),
+            })
+            .collect();
+        let again = TokenizedGenerateReqInput {
+            token_ids_logprob_rows: Some(lists.clone()),
+            ..scored("again", 0)
+        };
+        let results = run_all(&engine.client, vec![scored("scored", 2), sampled, again]).await;
 
         let chunks = &results[0];
         let with_prompt: Vec<_> = chunks
@@ -4867,6 +4926,23 @@ async fn prompt_logprobs_and_alternatives_reach_the_frontend() {
             cached <= 100,
             "{layout:?} depth {depth}: {cached} cached tokens"
         );
+        // Its token ids come back per position, in each list's order, with
+        // the prompt logprobs; a request without lists gets none.
+        let token_ids = again
+            .iter()
+            .find_map(|chunk| chunk.input_token_ids_logprobs.clone())
+            .unwrap();
+        let named = |(p, ids): (i64, &Vec<i32>)| {
+            (!ids.is_empty()).then(|| ids.iter().map(|&id| fake_token_id_logprob(p, id)).collect())
+        };
+        let expected_ids: Vec<Option<Vec<f64>>> = std::iter::once(None)
+            .chain((100..).zip(&lists).map(named))
+            .collect();
+        assert_eq!(token_ids, expected_ids, "{layout:?} depth {depth}");
+        assert_eq!(token_ids[1].as_ref().unwrap()[0], expected[1].unwrap());
+        assert!(results[0]
+            .iter()
+            .all(|chunk| chunk.input_token_ids_logprobs.is_none()));
         drop(engine);
     }
 }
@@ -6127,22 +6203,20 @@ async fn an_epd_request_that_lands_while_paused_rebuilds_on_resume() {
         [("PauseSchedulerReqOutput", true)]
     );
     let running = engine.client.generate(epd_request("img-0")).await.unwrap();
-    // The receive settles while paused: the rows are copied out on every
-    // rank (so the replica agrees the request landed), but the request stays
-    // withheld until the resume.
-    let published = |rank: usize| {
-        engine.ranks[rank]
-            .epd_log
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|call| matches!(call, EpdCall::Publish { rid, .. } if rid == "img-0"))
+    // The fake receivers land one round apart. Rank 1 can log its item
+    // before rank 0 logs the empty publish for that same round.
+    let published_both_rounds = |rank: usize| {
+        let log = engine.ranks[rank].epd_log.lock().unwrap();
+        log.contains(&EpdCall::PublishNothing)
+            && log
+                .iter()
+                .any(|call| matches!(call, EpdCall::Publish { rid, .. } if rid == "img-0"))
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !(published(0) && published(1)) {
+    while !(published_both_rounds(0) && published_both_rounds(1)) {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the request never landed on every rank while paused"
+            "expected both the image and the empty publish on each rank while paused"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -6150,17 +6224,6 @@ async fn an_epd_request_that_lands_while_paused_rebuilds_on_resume() {
         assert!(
             state.epd_admitted.lock().unwrap().is_empty(),
             "rank {rank}: a paused request was admitted"
-        );
-        // Every round with a staged request publishes, even with nothing
-        // landed, so the draft settlement stays aligned across the ranks.
-        assert!(
-            state
-                .epd_log
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|call| matches!(call, EpdCall::PublishNothing)),
-            "rank {rank}: no empty publish while the request waited"
         );
     }
     assert_eq!(
@@ -11155,11 +11218,13 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             3,
             budget(40),
         ))));
+        let (tx, watches) = std::sync::mpsc::channel();
         let ranks = run_scripted(
             Layout::Dp(2),
             0,
             Tiers::DeviceOnly,
             Setup {
+                resume_observations: Some(tx),
                 nccl_suspendable: nccl,
                 ..Setup::default()
             },
@@ -11170,7 +11235,29 @@ fn dp_memory_resume_waits_for_every_rank_and_region_before_forwarding() {
             assert!(rank.outcome.is_ok(), "{:?}", rank.outcome);
             assert!(outcome(rank.replies.clone()).iter().all(|(_, ok)| *ok));
         }
+        // A staggered peer may stay asleep indefinitely. Suspend the timer
+        // at the gate and rearm it only for the actual rebuild.
+        let mut observed = [Vec::new(), Vec::new()];
+        for (rank, rx) in watches.try_iter() {
+            observed[rank].push(rx.try_iter().collect::<Vec<_>>());
+            assert_eq!(
+                rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            );
+        }
         for (rank, result) in ranks.iter().enumerate() {
+            let mut phases = vec![vec![]; 1 + usize::from(nccl)];
+            if rank == 0 || wake_peer {
+                let mut last = vec![];
+                if nccl {
+                    last.push(None);
+                    if wake_peer {
+                        last.push(Some("finish_memory_resume"));
+                    }
+                }
+                phases.push(last);
+            }
+            assert_eq!(observed[rank], phases);
             let mut expected = if nccl {
                 vec!["release kv_cache,weights,nccl", "resume nccl"]
             } else {
@@ -11206,22 +11293,27 @@ async fn memory_release_waits_for_the_host_stores_in_flight() {
     // late. Under write-through a finished request's prefix is stored to the
     // Host; under write-back, what the third of three 3000-token prompts
     // evicts of the first one. Either way the KV cache cannot be cleared, nor
-    // released, until the stores land.
+    // released, until the stores land. Under write-through with the Host
+    // store hold, the decode-only plans and the finish hold the stores in the
+    // scheduler: the loop keeps planning until a plan emits them, and the
+    // release waits for them as for any store in flight.
     for layout in [
         Layout::Single,
         Layout::Tp(2),
         Layout::TpKvp(2, 2),
         Layout::Dp(2),
     ] {
-        for (tiers, prompts) in [
-            (Tiers::HostL2, &[("r1", 0, 65)][..]),
+        for (tiers, prompts, store_hold) in [
+            (Tiers::HostL2, &[("r1", 0, 65)][..], None),
+            (Tiers::HostL2, &[("r1", 0, 65)][..], Some((4, 64))),
             (
                 Tiers::HostL2WriteBack,
                 &[("a", 0, 3000), ("b", 10_000, 3000), ("c", 20_000, 3000)][..],
+                None,
             ),
         ] {
             let write_back = matches!(tiers, Tiers::HostL2WriteBack);
-            let case = format!("{layout:?}, write-back {write_back}");
+            let case = format!("{layout:?}, write-back {write_back}, store hold {store_hold:?}");
             let num_engines = layout.sizes().2;
             let engine = start_ranks_with(
                 layout,
@@ -11230,6 +11322,7 @@ async fn memory_release_waits_for_the_host_stores_in_flight() {
                 Setup {
                     cache_ack_polls: Some(|rank| 3 * (rank % 2)),
                     held_cache_acks: true,
+                    store_hold,
                     ..Setup::default()
                 },
             )

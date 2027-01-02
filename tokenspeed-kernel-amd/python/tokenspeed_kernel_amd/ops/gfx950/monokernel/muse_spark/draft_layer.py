@@ -143,32 +143,41 @@ _ATTN_NAMES = (
 _MLP_NAMES = ("sum", "coef", "conv0", "gu", "act", "down", "fin")
 
 
-# Placement: the attention half (draft_attn) then the MLP half (draft_mlp).
-# isum and sum share CTAs, so sum takes isum's residual from registers.
-BASES = {
-    "iscat": 0,
-    "isum": 128,
-    "acoef": 0,
-    "aconv0": 128,
-    "qkv": 0,
-    "head": 160,
-    "attn": 240,
-    "merge": 0,
-    "oproj": 64,
-    "afin": 0,
-    "sum": 128,
-    # One CTA past acoef, so no CTA runs the same proj_task task in both
-    # stages: the compiler would otherwise keep acoef's weight-tile offsets
-    # and poll indices live across the attention half for coef, which
-    # spills registers.
-    "coef": 1,
-    "conv0": 128,
-    "gu": 0,
-    "act": 144,
-    "down": 0,
-    "fin": 0,
-    "fout": 192,
-}
+def _bases(rows: int) -> dict[str, int]:
+    # Both sums use the same CTAs, the ones up to 191, to keep the residual
+    # in registers. The coefficient stages lie past them, so both can load
+    # early.
+    start = 192 - rows * int(draft_mlp.SUM_TASKS)
+    # The attention's splits have CTAs that run nothing before them, so the
+    # cached keys and values load early: 192 .. 207 at one request, 192 .. 223
+    # at two. acoef (32 CTAs) runs before the splits and stays off them. coef
+    # (32 CTAs) runs after them and may share.
+    acoef, coef = (208, 224) if rows == BLOCK_ROWS else (224, 208)
+    return {
+        "iscat": 0,
+        "isum": start,
+        "acoef": acoef,
+        "aconv0": 128,
+        # 224 .. 255 and 0 .. 127: a CTA that ran aconv0 first would start
+        # its weight loads when the others already have their input.
+        "qkv": 224,
+        "head": 192 - rows * int(draft_attn.HEAD_TASKS),
+        "attn": 192,
+        "merge": 0,
+        "oproj": 64,
+        "afin": 0,
+        "sum": start,
+        # The offset keeps each CTA from running the same task in both
+        # projections. Otherwise the compiler reuses tile offsets and poll
+        # indices across the attention half, spilling registers.
+        "coef": coef,
+        "conv0": 128,
+        "gu": 0,
+        "act": 192,
+        "down": 0,
+        "fin": 0,
+        "fout": 192,
+    }
 
 
 @functools.lru_cache(maxsize=None)
@@ -177,14 +186,16 @@ def layer_plan(rows: int, last: bool) -> Plan:
     requests' blocks); the ``last`` layer's launch ends in the draft's final
     norm."""
     splits = int(SPLITS)
+    bases = _bases(rows)
     return Plan(
         grid=256,
-        stages=(Stage("code", CODE_TASKS, 0),) + stages(BASES, splits, rows, last),
+        stages=(Stage("code", CODE_TASKS, 0),) + stages(bases, splits, rows, last),
         regions=regions(splits),
         rows=rows,
         chain=min(rows, BLOCK_ROWS),
         world=int(WORLD),
         peers=PEERS,
+        words=draft_attn.WORDS + ("gpart",),
     )
 
 
@@ -217,7 +228,8 @@ def pack_draft_layer(tensors: dict[str, torch.Tensor], rank: int) -> DraftLayerW
     Args:
         tensors: BF16 by role: ``input_norm`` and ``post_norm`` ``[8192]``;
             ``attn_coef`` and ``mlp_coef`` ``[2048, 8192]`` (the replicated
-            convolution coefficient projections); ``attn_base`` and
+            convolution coefficient projections; the rank keeps its eighth of
+            the rows); ``attn_base`` and
             ``mlp_base`` ``[2, 2, 8192]`` (``base_kernel``); ``qkv``
             ``[1280, 8192]`` (the rank's q, k, v rows); ``q_norm`` and
             ``k_norm`` ``[128]``; ``o_proj`` ``[8192, 1024]`` (the rank's
@@ -247,17 +259,19 @@ def pack_draft_layer(tensors: dict[str, torch.Tensor], rank: int) -> DraftLayerW
         if t.dtype != torch.bfloat16 or tuple(t.shape) != shape:
             raise ValueError(f"{name}: BF16 {shape}, got {t.dtype} {tuple(t.shape)}")
     own = slice(rank * int(OWNED), (rank + 1) * int(OWNED))
+    share = int(draft_mlp.OWNED_COEFS)
+    own_coefs = slice(rank * share, (rank + 1) * share)
     return DraftLayerWeights(
         rank=rank,
         in_gain=tensors["input_norm"][own].float().contiguous(),
-        a_coef=bf16_tiles(tensors["attn_coef"]),
+        a_coef=bf16_tiles(tensors["attn_coef"][own_coefs]),
         a_base=tensors["attn_base"].contiguous(),
         qkv=bf16_tiles(tensors["qkv"]),
         q_norm=tensors["q_norm"].contiguous(),
         k_norm=tensors["k_norm"].contiguous(),
         o=bf16_tiles(tensors["o_proj"].contiguous()),
         post_gain=tensors["post_norm"][own].float().contiguous(),
-        m_coef=bf16_tiles(tensors["mlp_coef"]),
+        m_coef=bf16_tiles(tensors["mlp_coef"][own_coefs]),
         m_base=tensors["mlp_base"].contiguous(),
         gu=bf16_tiles(tensors["gate_up"]),
         down=bf16_tiles(tensors["down"].contiguous()),
@@ -319,6 +333,7 @@ def gluon_muse_spark_draft_layer_gfx950(
     PLAN: gl.constexpr,
     RANK: gl.constexpr,
     LAST: gl.constexpr,
+    CHAINED: gl.constexpr,
 ):
     """One step of draft layer ``layer`` on rank ``RANK`` (see the module
     docstring and :func:`launch_gluon_muse_spark_draft_layer_gfx950`).
@@ -344,7 +359,7 @@ def gluon_muse_spark_draft_layer_gfx950(
     G: gl.constexpr = schedule.grid(PLAN)
     # The attention half.
     task, active = schedule.stage_task(PLAN, "iscat")
-    if active:
+    if active and (not CHAINED or layer == 0):
         draft_mlp.scat_stage(mb, task, x, RANK, "ared", "iscat")
     r_lo = draft_mlp.residual_zeros()
     r_hi = draft_mlp.residual_zeros()
@@ -364,20 +379,12 @@ def gluon_muse_spark_draft_layer_gfx950(
             "inorm",
             False,
         )
+    gl.static_assert(not schedule.share_ctas(PLAN, "acoef", "isum1"))
+    gl.static_assert(not schedule.share_ctas(PLAN, "acoef", "attn"))
     task, active = schedule.stage_task(PLAN, "acoef")
     if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            a_coef,
-            "ahin",
-            "acpart",
-            draft_mlp.COEFS,
-            H,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "acoef",
-        )
+        tiles = draft_mlp.coef_issue(task, a_coef)
+        draft_mlp.coef_task(mb, task, tiles, "ahin", "acpart", RANK, "acoef")
     task, active = schedule.stage_task(PLAN, "aconv0")
     if active:
         draft_mlp.conv0_stage(mb, task, a_base, "ahin", "acpart", "ahc", "aconv0")
@@ -409,6 +416,18 @@ def gluon_muse_spark_draft_layer_gfx950(
             v_cache,
             "head",
         )
+    # Each CTA's first gate/up tile streams during the attention half, which
+    # reads few weights. The polls of qkv and head must not wait for it (loads
+    # return in order), so it starts after them; the stages that follow on a
+    # CTA wait longer than the tile takes.
+    # A CTA advances by G tasks each round, a multiple of the number of
+    # K parts. Only the output columns change. Keep the same input in LDS.
+    gl.static_assert(G % draft_mlp.GU_KPARTS == 0)
+    gl.static_assert(schedule.stage_tasks(PLAN, "gu") >= 3 * G)
+    gu_task, rounds = schedule.stage_rounds(PLAN, "gu")
+    nr: gl.constexpr = draft_mlp.GU_ROWS
+    ks: gl.constexpr = draft_mlp.GU_KS
+    first = draft_mlp.proj_issue(gu_task, gu_w, H, nr, ks)
     task, active = schedule.stage_task(PLAN, "attn")
     if active:
         draft_attn.attn_stage(
@@ -431,8 +450,30 @@ def gluon_muse_spark_draft_layer_gfx950(
             draft_attn.OPROJ_KS,
             "oproj",
         )
+    # Issue coefficient weights before afin so they stream during the
+    # exchange. The subsequent norm poll must never block a sum producer.
+    # Keep the tiles and their consumer in the same branch.
+    gl.static_assert(not schedule.share_ctas(PLAN, "coef", "sum1"))
+    # Every CTA hosts an afin task, so a coef host runs its own below.
+    gl.static_assert(schedule.stage_tasks(PLAN, "afin") == G)
+    coef, has_coef = schedule.stage_task(PLAN, "coef")
     task, active = schedule.stage_task(PLAN, "afin")
-    if active:
+    if has_coef:
+        tiles = draft_mlp.coef_issue(coef, m_coef)
+        draft_mlp.fin_to_owners(
+            mb,
+            task,
+            a_base,
+            "opart",
+            draft_attn.OPROJ_KPARTS,
+            "acpart",
+            draft_attn.AFIN_COLS,
+            RANK,
+            "red",
+            "afin",
+        )
+        draft_mlp.coef_task(mb, coef, tiles, "hin", "cpart", RANK, "coef")
+    elif active:
         draft_mlp.fin_to_owners(
             mb,
             task,
@@ -462,90 +503,52 @@ def gluon_muse_spark_draft_layer_gfx950(
             "norm",
             True,
         )
-    task, active = schedule.stage_task(PLAN, "coef")
-    if active:
-        draft_mlp.proj_task(
-            mb,
-            task,
-            m_coef,
-            "hin",
-            "cpart",
-            draft_mlp.COEFS,
-            H,
-            draft_mlp.COEF_ROWS,
-            draft_mlp.COEF_KS,
-            "coef",
-        )
-    # The CTAs that host no conv0 task start their first gate/up task (its
-    # weight loads) right after coef. vmcnt counts loads in order, so on the
-    # CTAs that do host one, conv0's polls run first, with no weight loads in
-    # flight.
-    gu_task, rounds = schedule.stage_rounds(PLAN, "gu")
-    _, has_conv0 = schedule.stage_task(PLAN, "conv0")
-    free = not has_conv0
-    if free:
-        draft_mlp.proj_task(
-            mb,
-            gu_task,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            H,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
     task, active = schedule.stage_task(PLAN, "conv0")
     if active:
         draft_mlp.conv0_stage(mb, task, m_base, "hin", "cpart", "hc", "conv0")
-    for i in range(gl.where(free, 1, 0), rounds):
-        draft_mlp.proj_task(
-            mb,
-            gu_task + i * G,
-            gu_w,
-            "hc",
-            "gpart",
-            draft_mlp.GU,
-            H,
-            draft_mlp.GU_ROWS,
-            draft_mlp.GU_KS,
-            "gu",
-        )
-    d_task, d_rounds = schedule.stage_rounds(PLAN, "down")
+    # The next two tiles stream while the convolution runs.
+    second = draft_mlp.proj_issue(gu_task + G, gu_w, H, nr, ks)
+    third = draft_mlp.proj_issue(gu_task + 2 * G, gu_w, H, nr, ks)
+    gu_x = draft_mlp.proj_poll(mb, gu_task, "hc", H, ks, "gu")
+    draft_mlp.gu_compute(mb, gu_task, first, gu_x, "gu")
+    draft_mlp.gu_compute(mb, gu_task + G, second, gu_x, "gu")
+    draft_mlp.gu_compute(mb, gu_task + 2 * G, third, gu_x, "gu")
+    for i in range(3, rounds):
+        task = gu_task + i * G
+        tiles = draft_mlp.proj_issue(task, gu_w, H, nr, ks)
+        draft_mlp.gu_compute(mb, task, tiles, gu_x, "gu")
+    # Rotate the first round by four tasks. The 192 two-round CTAs
+    # then start at 4..195 and finish at 256..447, advancing by 252
+    # (36 groups of seven K parts). Reuse their activation tile in LDS.
+    down, d_rounds = schedule.stage_rounds(PLAN, "down")
+    shift: gl.constexpr = G % draft_mlp.DOWN_KPARTS
+    stride: gl.constexpr = G - shift
+    gl.static_assert(G <= schedule.stage_tasks(PLAN, "down"))
+    gl.static_assert(schedule.stage_tasks(PLAN, "down") <= G + stride)
+    d_task = (down + shift) % G
     a_task, has_act = schedule.stage_task(PLAN, "act")
-    I: gl.constexpr = draft_mlp.INTER
-    if has_act:
-        tiles = draft_mlp.proj_issue(
-            d_task, down_w, H, I, draft_mlp.DOWN_ROWS, draft_mlp.DOWN_KS
-        )
-        draft_mlp.act_stage(mb, a_task, "act")
-        xs = draft_mlp.proj_poll(mb, d_task, "act", I, draft_mlp.DOWN_KS, "down")
+    inter: gl.constexpr = draft_mlp.INTER
+    dn: gl.constexpr = draft_mlp.DOWN_ROWS
+    dk: gl.constexpr = draft_mlp.DOWN_KS
+    if d_rounds == 2:
+        # Both tiles stream while the one-round CTAs run act.
+        gl.static_assert(not schedule.share_rounds(PLAN, "act", "down"))
+        d_first = draft_mlp.proj_issue(d_task, down_w, inter, dn, dk)
+        d_second = draft_mlp.proj_issue(d_task + stride, down_w, inter, dn, dk)
+        d_xs = draft_mlp.proj_poll(mb, d_task, "act", inter, dk, "down")
         draft_mlp.proj_compute(
-            mb,
-            d_task,
-            tiles,
-            xs,
-            "dpart",
-            H,
-            I,
-            draft_mlp.DOWN_ROWS,
-            draft_mlp.DOWN_KS,
-            "down",
+            mb, d_task, d_first, d_xs, "dpart", H, inter, dn, dk, "down"
         )
-    for i in range(gl.where(has_act, 1, 0), d_rounds):
-        draft_mlp.proj_task(
-            mb,
-            d_task + i * G,
-            down_w,
-            "act",
-            "dpart",
-            H,
-            I,
-            draft_mlp.DOWN_ROWS,
-            draft_mlp.DOWN_KS,
-            "down",
+        draft_mlp.proj_compute(
+            mb, d_task + stride, d_second, d_xs, "dpart", H, inter, dn, dk, "down"
         )
+    else:
+        # The act poll must not wait for the CTA's own weights.
+        if has_act:
+            draft_mlp.act_stage(mb, a_task, "act")
+        tiles = draft_mlp.proj_issue(d_task, down_w, inter, dn, dk)
+        xs = draft_mlp.proj_poll(mb, d_task, "act", inter, dk, "down")
+        draft_mlp.proj_compute(mb, d_task, tiles, xs, "dpart", H, inter, dn, dk, "down")
     task, active = schedule.stage_task(PLAN, "fin")
     if LAST:
         # The draft's final norm: the MLP partial goes to its owners, and
@@ -583,6 +586,23 @@ def gluon_muse_spark_draft_layer_gfx950(
         task, active = schedule.stage_task(PLAN, "fout")
         if active:
             fout_stage(mb, task, normed)
+    elif CHAINED and active:
+        cols: gl.constexpr = draft_mlp.FIN_COLS
+        r, c, y = draft_mlp.fin_values(
+            mb, task, m_base, "dpart", draft_mlp.DOWN_KPARTS, "cpart", cols, "fin"
+        )
+        # The layouts agree across layers, including the last. A put for
+        # layer i+1 reuses i-1's copy. To reach fin in i this rank needed
+        # every rank's sum of squares from i, so every rank has already
+        # finished i-1. The next launch consumes this put in its input sum.
+        dst_peers = mailbox.Peers(peers.deltas, parity ^ 1)
+        dst = mailbox.Mailbox(scratch, mb.tag + 1, PLAN, table_, dst_peers)
+        draft_mlp.put_owner(dst, task, y, cols, RANK, "ared")
+        # No later launch reads out: it stays an output of the launch, equal
+        # to the unchained one's. The tile holds no padding rows to mask.
+        gl.static_assert(y.shape[0] == schedule.rows(PLAN))
+        gl.store(out + r * H + c, y.to(gl.bfloat16))
+        mb.stamp("fin", trace.END)
     elif active:
         draft_mlp.fin_stage(
             mb,
@@ -638,17 +658,24 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
     layer: int,
     trace_buf,
     compile_only: bool,
+    chained: bool = False,
 ) -> None:
     """One step of a packed draft layer for the blocks of one or two
     requests (8 rows each, request by request), on every rank of the TP8
     group at once (the launches exchange values).
 
     Args:
+        chained: True only for all ``DRAFT_LAYERS`` in order, sharing one step,
+            scratch, peer group and width. Only layer 0 reads x. Later
+            layers consume the partials published by the preceding launch,
+            so the caller must not transform them between layers. False (the
+            default): the layer runs on its own and reads x.
         weights: From :func:`pack_draft_layer`.
         x: BF16 ``[rows, 8192]``: this rank's partial of the layer input
             (the previous layer's MLP partial, or the embedding's).
         residual: BF16 ``[rows, 8192]``: the residual before the layer (the
-            same on every rank).
+            same on every rank). The launch only reads it, so the caller may
+            pass one shared buffer of zeros to layer 0.
         residual_out: BF16 ``[rows, 8192]``: this rank stores its owned
             columns (``1024 rank ..``) of the residual after the attention
             sublayer.
@@ -661,7 +688,7 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
             norm's output, the whole rows on every rank.
         seq_len: int32 ``[requests]``: each request's length after its
             block.
-        positions: int32 ``[rows]``: the block rows' positions.
+        positions: int32 or int64 ``[rows]`` giving each block row's position.
         slots: int32 or int64 ``[rows]``: the block rows' cache slots.
         page_table: int32 ``[>= requests, pages]``: row ``q`` is request
             ``q``'s page table (64 tokens a page).
@@ -692,6 +719,8 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
     ):
         raise ValueError(f"page_table: int32 [>= {requests}, pages], rows contiguous")
     last = normed is not None
+    if chained and last != (layer == int(DRAFT_LAYERS) - 1):
+        raise ValueError("only layer 4 runs the final norm in a chained draft")
     if (out is None) != last or (final_gain is not None) != last:
         raise ValueError("either out, or (the last layer) final_gain and normed")
     owned, hidden = int(OWNED), int(HIDDEN)
@@ -725,11 +754,11 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
         if c.dtype != torch.bfloat16 or c.shape[-1] != head or not c.is_contiguous():
             raise ValueError(f"k_cache, v_cache: contiguous BF16 [slots, 1, {head}]")
     if (
-        positions.dtype != torch.int32
+        positions.dtype not in (torch.int32, torch.int64)
         or tuple(positions.shape) != (rows,)
         or not positions.is_contiguous()
     ):
-        raise ValueError(f"positions: contiguous int32 [{rows}]")
+        raise ValueError(f"positions: contiguous int32 or int64 [{rows}]")
     if (
         slots.dtype not in (torch.int32, torch.int64)
         or tuple(slots.shape) != (rows,)
@@ -779,6 +808,7 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
             plan.key,
             w.rank,
             last,
+            chained,
         )
 
     kernel = gluon_muse_spark_draft_layer_gfx950.warmup(
@@ -799,7 +829,6 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
 
 __all__ = [
     "BLOCK_ROWS",
-    "BASES",
     "DraftLayerWeights",
     "MAX_ROWS",
     "SPLITS",

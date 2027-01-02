@@ -60,6 +60,9 @@ def qwen4_exp_backend(attn_backend: AttentionBackend) -> Qwen4ExpBackend:
 class Qwen4ExpBackend(AttentionBackend):
     """Broadcast cache lifecycle calls; model layers retain their compute order."""
 
+    # QSA and PLE side state still require a uniform verify window.
+    supports_packed_verify = False
+
     def __init__(
         self,
         config: AttnConfig,
@@ -71,7 +74,7 @@ class Qwen4ExpBackend(AttentionBackend):
         self.attention_backend = attention_backend
         self.ple_backend = ple_backend
         self.indexer_backend = indexer_backend
-        self.uses_logical_qsa_prefill = False
+        self._logical_qsa_prefill_plan: QSABf16ScratchPlan | None = None
 
     @classmethod
     def from_cache_view(
@@ -228,8 +231,13 @@ class Qwen4ExpBackend(AttentionBackend):
                 f"found {len(leaves)}"
             )
         allocated = leaves[0].preallocate_bf16_scratch(plan)
-        self.uses_logical_qsa_prefill = plan.reads_fp8_cache
+        self._logical_qsa_prefill_plan = plan if plan.reads_fp8_cache else None
         return allocated
+
+    def uses_logical_qsa_prefill(self, rows: int) -> bool:
+        """Whether direct prefill can consume logical blocks for this row count."""
+        plan = self._logical_qsa_prefill_plan
+        return plan is not None and plan.supports_rows(rows)
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
         for backend in self.child_backends():
@@ -246,6 +254,14 @@ class Qwen4ExpBackend(AttentionBackend):
     def refresh_decode_metadata(self, *args, **kwargs) -> None:
         for backend in self.child_backends():
             backend.refresh_decode_metadata(*args, **kwargs)
+
+    def arm_async_decode_prep(self) -> None:
+        for backend in self.child_backends():
+            backend.arm_async_decode_prep()
+
+    def wait_pending_decode_prep(self) -> None:
+        for backend in self.child_backends():
+            backend.wait_pending_decode_prep()
 
     def configure_runtime(self, **kwargs) -> None:
         self._full_attn_backend.configure_runtime(**kwargs)

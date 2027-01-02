@@ -65,6 +65,7 @@ __all__ = [
     "eagle_harness_policy_decide_chain",
     "eagle_harness_policy_select_verify",
     "eagle_harness_policy_max_rows",
+    "eagle_harness_policy_verify_cap_supported",
     "eagle_harness_chain_load",
     "eagle_harness_chain_instantiate",
     "eagle_harness_chain_destroy",
@@ -466,9 +467,13 @@ def eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """Publishes a tree round's cumulative ranked scores and sizes its verify
-    width."""
+    width; with ``verify_host`` (int64 ``[1]`` in pinned host memory, AMD
+    only) also mirrors the width there for the host, tagged as the go flags
+    with the round count ``seq``: ``(seq[0] << 8) | width``."""
     return _kernel("eagle_harness_policy_select_verify")(
         state,
         recent,
@@ -481,6 +486,8 @@ def eagle_harness_policy_select_verify(
         verify_f64,
         tree_depth,
         exec_mode,
+        seq,
+        verify_host,
     )
 
 
@@ -490,6 +497,21 @@ def eagle_harness_policy_max_rows() -> int:
     for the Triton build on 64-wide wavefronts (CDNA), 32 on 32-wide ones
     and for the CUDA build."""
     return _kernel("eagle_harness_policy_select_verify").impl.max_rows()
+
+
+def eagle_harness_policy_verify_cap_supported() -> bool:
+    """Whether the tree-round policy ops bound a round's verify width by the
+    state's verify cap word, as their implementations declare
+    (``verify_cap``): the Triton build does; the CUDA build ignores it."""
+    ops = (
+        "eagle_harness_policy_begin_round",
+        "eagle_harness_policy_decide_tree",
+        "eagle_harness_policy_select_verify",
+    )
+    try:
+        return all(_kernel(op).impl.verify_cap for op in ops)
+    except NoKernelFoundError:
+        return False
 
 
 def eagle_harness_chain_load() -> None:

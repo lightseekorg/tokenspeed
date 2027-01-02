@@ -28,9 +28,12 @@ failed case, starts new ranks: after a failure a peer may still wait in a
 collective.
 """
 
+import atexit
 import gc
 import pickle
 import queue
+import shutil
+import tempfile
 import time
 import traceback
 from collections.abc import Callable
@@ -39,6 +42,17 @@ from typing import Any
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+
+def file_rendezvous() -> str:
+    """Returns a fresh ``file://`` init method for one group of spawned ranks.
+
+    A TCP port probed and released before the ranks start can be taken by
+    another process first; a new file cannot.
+    """
+    path = tempfile.mkdtemp(prefix="rendezvous-")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return f"file://{path}/store"
 
 
 def _serve(

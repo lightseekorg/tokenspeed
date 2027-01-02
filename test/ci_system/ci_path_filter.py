@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Classify changed files for AMD and NVIDIA GPU CI."""
 
 import argparse
@@ -84,16 +104,19 @@ VENDOR_PATHS = {
         "test/ci_system/cuda_coredump.py",
         "test/ci_system/diagnose_nvidia_state.sh",
         "test/ci_system/flashinfer_jit_cache_installer.py",
+        "test/ci_system/install_cuda_deps.sh",
         "test/ci_system/install_deps_cu129.py",
         "tokenspeed-mla",
+        "tokenspeed-kernel/benchmarks/nvidia",
         "tokenspeed-kernel/python/requirements/cuda.txt",
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
         "tokenspeed-kernel/test/nvidia",
     ),
 }
 
-# Paths used by only some runner groups' workflows. DeepSWE runs only from its
-# manual B300 workflow, so it requires no per-commit group.
+# Paths used by only some runner groups' workflows. DeepSWE and the NVIDIA
+# kernel benchmark run only from their manual workflows, so they require no
+# per-commit group.
 RUNNER_GROUP_PATHS = {
     **{
         f"test/ci_system/{name}": frozenset({"amd-mi450"})
@@ -106,6 +129,7 @@ RUNNER_GROUP_PATHS = {
         )
     },
     "test/ci/deepswe": frozenset(),
+    ".github/workflows/nvidia-kernel-benchmark.yml": frozenset(),
     # GPU jobs install the scheduler wheel, which is built without its tests.
     "tokenspeed-scheduler/tests": frozenset(),
     "tokenspeed-scheduler/python/tests": frozenset(),

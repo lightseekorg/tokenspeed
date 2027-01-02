@@ -69,8 +69,8 @@ from tokenspeed.runtime.layers.rotary_embedding import (
     Phi3LongRoPEScaledRotaryEmbedding,
     RopeScaling,
     RotaryEmbedding,
-    deepseek_yarn_native_positions,
     get_rope,
+    yarn_native_positions,
 )
 from tokenspeed.runtime.model_loader.weight_utils import default_weight_loader
 from tokenspeed.runtime.models.kimi_k3_comm import draft_all_reduce
@@ -104,7 +104,7 @@ def _draft_rope_cache_positions(
     verify_width = global_server_args_dict.get("speculative_num_draft_tokens")
     if context is None or context <= 0 or verify_width is None or verify_width <= 0:
         return None
-    native_rows = deepseek_yarn_native_positions(rope_scaling)
+    native_rows = yarn_native_positions(rope_scaling)
     if native_rows is None or native_rows < context:
         return None
     # Raw draft positions can extend past the last admitted token.
@@ -817,6 +817,12 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
         residual.zero_()
         return residual
 
+    def _first_residual(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor:
+        """The zeros that the first layer adds to. A layer may write them."""
+        return self._zeroed_residual(hidden_states)
+
     @torch.no_grad()
     def forward(
         self,
@@ -838,7 +844,7 @@ class DFlashDraftModel(nn.Module, TargetCaptureConfigurator):
             # decoder and its residual stream use BF16.
             hidden_states = input_embeds.to(self.norm.weight.dtype)
             if residual is None:
-                residual = self._zeroed_residual(hidden_states)
+                residual = self._first_residual(hidden_states, ctx)
             elif (
                 residual.shape != hidden_states.shape
                 or residual.dtype != hidden_states.dtype

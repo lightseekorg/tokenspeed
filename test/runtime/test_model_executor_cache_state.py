@@ -20,18 +20,21 @@
 
 from contextlib import contextmanager, nullcontext
 from test.ci_system.ci_register import register_cuda_ci
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+from tokenspeed.runtime.execution.drafter.deepseek_v41_dspark import DeepseekV41DSpark
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
+from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
+from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
 
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
@@ -47,6 +50,20 @@ class _RuntimeStates:
 class _ExecutionStream:
     def wait_stream(self, _):
         return None
+
+
+class _TracedStream:
+    """A stream that records whom it waits for, with or without pending work."""
+
+    def __init__(self, trace, *, idle):
+        self._trace = trace
+        self._idle = idle
+
+    def query(self):
+        return self._idle
+
+    def wait_stream(self, stream):
+        self._trace.append(("wait", self, stream))
 
 
 def test_mixed_batch_resets_only_prefill_lengths(monkeypatch):
@@ -95,6 +112,7 @@ def test_remote_prefill_seeds_the_complete_prompt_length(monkeypatch):
     executor.default_stream = object()
     executor.execution_stream = _ExecutionStream()
     executor.runtime_states = _RuntimeStates()
+    executor.drafter = None
 
     forward_op = SimpleNamespace(
         request_pool_indices=[7, 11, 13],
@@ -144,6 +162,7 @@ def test_a_landing_clears_the_working_state_its_slot_kept(monkeypatch):
     executor.default_stream = object()
     executor.execution_stream = _ExecutionStream()
     executor.runtime_states = _RuntimeStates()
+    executor.drafter = None
 
     forward_op = SimpleNamespace(
         request_pool_indices=[7, 11, 13],
@@ -191,6 +210,7 @@ def test_remote_slot_preparation_orders_behind_the_default_stream(monkeypatch):
     executor.default_stream = "default"
     executor.execution_stream = _Stream()
     executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
     monkeypatch.setattr(
         torch.cuda,
         "stream",
@@ -348,6 +368,70 @@ def test_graph_commit_uses_stopped_lengths_and_joins_before_publication():
     assert states.spec_candidates_ready.tolist() == [True, True, False]
 
 
+@pytest.mark.parametrize("form", ["logits", "vocab_shard", "token_ids"])
+def test_packed_grammar_masks_follow_the_sampled_rows(form):
+    """The executor packs grammar rows for as many rows as the target head
+    returned, also when it left them vocab-sharded or as argmax ids."""
+    executor = _draft_executor([])
+    rows = 5
+    logits = torch.zeros((rows, 32))
+    outputs = {
+        "logits": LogitsProcessorOutput(next_token_logits=logits),
+        "vocab_shard": LogitsProcessorOutput(
+            next_token_logits=None,
+            vocab_shard=SampledVocabShard(
+                logits=logits[:, :16],
+                columns=16,
+                vocab_start=16,
+                logit_scale=None,
+                softcap=None,
+                softcap_form=None,
+                tp_size=2,
+                tp_group=(0, 1),
+                gather_full=lambda _: pytest.fail("gathered whole rows"),
+            ),
+        ),
+        "token_ids": LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_ids=torch.zeros(rows, dtype=torch.int64),
+        ),
+    }
+    executor._run_target_forward = lambda *_args: outputs[form]
+    # Request 0 verifies two of its four rows and request 1 three; the packed
+    # row map has room for the full window.
+    executor.drafter._verify_rows = torch.tensor([0, 1, 4, 5, 6, 0, 0, 0])
+    executor.drafter.pack_grammar_vocab_mask = MethodType(
+        DeepseekV41DSpark.pack_grammar_vocab_mask, executor.drafter
+    )
+    executor._decode_candidates = lambda _ctx: None
+
+    class _Sampled(Exception):
+        pass
+
+    def sample(logits_output, sampling_info, ctx, candidates):
+        assert logits_output is outputs[form]
+        raise _Sampled(sampling_info.vocab_mask)
+
+    executor._run_sampling = sample
+    vocab_mask = torch.arange(8, dtype=torch.int32)[:, None]
+    ctx = ForwardContext(
+        attn_backend=None,
+        token_to_kv_pool=None,
+        bs=2,
+        num_extends=0,
+        output_layout=ForwardOutputLayout(0, 0, 2, 4),
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.DECODE,
+        decode_query_indptr=torch.tensor([0, 2, 5]),
+    )
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(2), vocab_mask=vocab_mask, device="cpu"
+    )
+    with pytest.raises(_Sampled) as sampled:
+        executor._forward_step(bs=2, ctx=ctx, sampling_info=info)
+    assert sampled.value.args[0].view(-1).tolist() == [0, 1, 4, 5, 6]
+
+
 def test_non_spec_decode_routes_through_verify():
     """The unified sampling rule: decode rows verify even without a drafter.
 
@@ -484,7 +568,10 @@ def test_input_allocation_covers_decode(
         )
 
 
-def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatch):
+@pytest.mark.parametrize("default_idle", [True, False])
+def test_rebound_slots_invalidate_cache_residency_on_execution_stream(
+    monkeypatch, default_idle
+):
     import tokenspeed.runtime.execution.model_executor as module
     from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
 
@@ -503,12 +590,13 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.device = "cpu"
     executor.device_module = SimpleNamespace(stream=lambda _s: nullcontext())
-    executor.default_stream = object()
-    executor.execution_stream = _ExecutionStream()
+    executor.default_stream = _TracedStream(calls, idle=default_idle)
+    executor.execution_stream = _TracedStream(calls, idle=False)
     executor.log_step = 0
     executor.forward_step = SimpleNamespace(draft_overlap=None)
     executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
     executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
     executor.runtime_states = SimpleNamespace(
         bind_stop_criteria=lambda *_a: torch.tensor([3, 5], dtype=torch.int64)
     )
@@ -539,7 +627,10 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(monkeypatc
             stop_criteria=(),
             admission_ids=(1, 2),
         )
+    # The prologue waits only for work that is pending on the default stream.
+    waits = [("wait", executor.execution_stream, executor.default_stream)]
     assert calls == [
+        *([] if default_idle else waits),
         ("reset_workspace", [3, 5], executor.execution_stream),
         ("invalidate_residency", [3, 5], executor.execution_stream),
     ]

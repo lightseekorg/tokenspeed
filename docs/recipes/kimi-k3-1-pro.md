@@ -139,9 +139,10 @@ Kimi K3.1 Pro MI355X recipes for
 [one node](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4)
 and
 [prefill/decode disaggregation](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4/agentx).
-Every command serves text requests (`--language-model-only`) on eight GPUs
-per node with attention and MoE TP8 and EP1, so every GPU holds all experts.
-The context is 1,048,560 tokens, the KV cache is FP8, and speculative
+Single-node commands enable multimodal requests by default; prefill/decode
+commands serve text requests (`--language-model-only`). All commands use eight
+GPUs per node with attention and MoE TP8 and EP1, so every GPU holds all
+experts. The context is 1,048,560 tokens, the KV cache is FP8, and speculative
 sampling verifies drafts with block verification. Every command also sets the
 following:
 
@@ -163,8 +164,13 @@ following:
 ### Serve on one node
 
 Select the **DSpark draft** or **DFlash2 draft** configuration, and then your
-**Agentic concurrency**. Both use 8,192-token prefill chunks. The option
-applies the rows of the following table:
+**Agentic concurrency**. Both use 8,192-token prefill chunks.
+**Multimodal requests** defaults to **On**, which adds
+`--mm-encoder-tp-mode data` to run the vision encoder at TP1 on each rank while
+the language model stays at TP8. Select **Off** for text-only serving with
+`--language-model-only`. Static images need no `ffmpeg`; video and some audio
+formats require it. The concurrency option applies the rows of the following
+table:
 
 | Concurrency | KVP / DCP | `--max-num-seqs` | DSpark drafts | DFlash2 drafts | `--prefill-decode-interval` | `--prefill-decode-min-interval` | Other |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -181,6 +187,13 @@ applies the rows of the following table:
   holds the sessions' prefixes, so the commands pass `--disable-kvstore`.
 - The DFlash2 commands use `--gpu-memory-utilization 0.92`, and 0.95 at a
   concurrency of 1 or 4.
+- Consider adding `--enable-eager-prefill-padding`. It pads an eager prefill
+  chunk to the next multiple of 256 tokens from 4,096 tokens (of 2,048 below),
+  when the filler stays within an eighth of the chunk, so the chunk keeps the
+  row-sharded MoE and the KDA projection that overlaps the TP gather. Agentic
+  chunks rarely land on such a multiple, so this shortens the time to first
+  token of such chunks over a cached prefix. Mixed prefill and decode batches
+  (`--enable-mixed-batch`) are not padded.
 
 ### Serve with prefill/decode disaggregation
 
@@ -213,7 +226,7 @@ table:
   `--gpu-memory-utilization 0.88`, and keeps a host KV cache of 176 GB per GPU
   that takes only the pages the GPU evicts (`--kvstore-write-policy
   write_back`). `--enable-eager-prefill-padding` pads eager prefill steps to
-  whole 2,048-row tiles.
+  whole 256-row tiles from 4,096 rows (2,048-row tiles below).
 - **Prefill scheduling**: `--prefill-scheduling-policy short-prefill-first`
   admits short prompts first, and a long prompt yields to waiting short ones
   every `--prefill-chunk-yield-tokens` tokens. From a concurrency of 64,

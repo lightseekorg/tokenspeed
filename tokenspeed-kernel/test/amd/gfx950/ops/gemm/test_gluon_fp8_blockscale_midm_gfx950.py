@@ -26,7 +26,7 @@ import importlib
 
 import pytest
 import torch
-from utils import assert_no_triton_compile, is_cdna4
+from utils import assert_no_triton_compile, is_cdna4, recorded_triton_launches
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -34,7 +34,6 @@ if not is_cdna4():
 from tokenspeed_kernel.ops.gemm import mm as kernel_mm
 from tokenspeed_kernel.ops.quantization import quantize_fp8
 from tokenspeed_kernel.workspace import capture_session, zeroed_state
-from torch.profiler import ProfilerActivity, profile
 
 midm = importlib.import_module(
     "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm"
@@ -230,10 +229,8 @@ def test_mm_selects_the_kernel_for_tuned_shapes(m, n, k, bf16_activations):
         )
 
     run()
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with recorded_triton_launches() as launched:
         actual = run()
-        torch.cuda.synchronize()
-    launched = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     assert actual is out
     assert any("gluon_mm_fp8_blockscale_midm_gfx950" in name for name in launched)
     if bf16_activations:

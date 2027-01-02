@@ -275,6 +275,96 @@ def verify_chain_target_sampled(
     )
 
 
+@triton.jit
+def _verify_chain_greedy_finish_kernel(
+    predicts_ptr,
+    accept_index_ptr,
+    accept_length_ptr,
+    candidates_ptr,
+    targets_ptr,
+    force_ptr,
+    candidates_stride,
+    targets_stride,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FORCE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, BLOCK)
+    live = col < WIDTH
+    base = row * WIDTH
+    # verify_chain_target_sampled (rejected targets written): every target in
+    # place, the longest matching draft prefix accepted.
+    token = tl.load(targets_ptr + row * targets_stride + col, live, 0).to(tl.int32)
+    chained = col < WIDTH - 1
+    draft = tl.load(candidates_ptr + row * candidates_stride + col + 1, chained, 0)
+    miss = chained & (draft != token)
+    accepted = tl.min(tl.where(miss, col, WIDTH - 1), axis=0) + 1
+    index = tl.where(col < accepted, base + col, -1)
+    tl.store(predicts_ptr + base + col, token.to(predicts_ptr.dtype.element_ty), live)
+    tl.store(
+        accept_index_ptr + base + col,
+        index.to(accept_index_ptr.dtype.element_ty),
+        live,
+    )
+    if FORCE:
+        accepted = tl.where(tl.load(force_ptr + row) != 0, 1, accepted)
+    tl.store(accept_length_ptr + row, accepted.to(accept_length_ptr.dtype.element_ty))
+
+
+def verify_chain_greedy_finish(
+    predicts: torch.Tensor,
+    accept_index: torch.Tensor,
+    accept_length: torch.Tensor,
+    candidates: torch.Tensor,
+    target_predict: torch.Tensor,
+    force_single: torch.Tensor | None = None,
+) -> None:
+    """A greedy chain's verify outputs with the bonus counted, in one launch.
+
+    What :func:`verify_chain_target_sampled` (rejected targets written) and
+    then ``accept_length += 1`` write.
+
+    Args:
+        predicts: int32 ``[>= bs x N]`` flat outputs.
+        accept_index: int32 ``[bs, N]`` contiguous.
+        accept_length: int32 ``[>= bs]``: accepted drafts plus the bonus.
+        candidates: int32 ``[bs, N]``, unit column stride: the anchor, then
+            the drafts.
+        target_predict: int32 or int64 ``[bs, N]``, unit column stride.
+        force_single: Optional bool ``[bs]``: rows whose accept length is 1.
+    """
+    _check_chain_inputs(
+        predicts, accept_index, accept_length, candidates, target_predict
+    )
+    bs, width = candidates.shape
+    if bs == 0:
+        return
+    targets = target_predict.reshape(bs, width)
+    if (
+        not accept_index.is_contiguous()
+        or candidates.stride(1) != 1
+        or targets.stride(1) != 1
+        or predicts.stride(0) != 1
+        or accept_length.stride(0) != 1
+    ):
+        raise ValueError("fused chain verify needs unit inner strides")
+    _verify_chain_greedy_finish_kernel[(bs,)](
+        predicts,
+        accept_index,
+        accept_length,
+        candidates,
+        targets,
+        force_single,
+        candidates.stride(0),
+        targets.stride(0),
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        FORCE=force_single is not None,
+        num_warps=1,
+    )
+
+
 def verify_chain_row_decisions(
     *,
     predicts: torch.Tensor,

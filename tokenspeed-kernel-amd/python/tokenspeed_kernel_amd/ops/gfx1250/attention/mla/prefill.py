@@ -185,7 +185,6 @@ class AttentionProgram:
     lse_ptr: gl.tensor
     seq_base_q: gl.tensor
     q_len: gl.tensor
-    seq_base_kv: gl.tensor
     kv_len: gl.tensor
     q_start: gl.tensor
     q_head: gl.tensor
@@ -208,7 +207,6 @@ class AttentionProgram:
         lse_ptr,
         seq_base_q,
         q_len,
-        seq_base_kv,
         kv_len,
         q_start,
         q_head,
@@ -228,7 +226,6 @@ class AttentionProgram:
         self.lse_ptr = lse_ptr
         self.seq_base_q = seq_base_q
         self.q_len = q_len
-        self.seq_base_kv = seq_base_kv
         self.kv_len = kv_len
         self.q_start = q_start
         self.q_head = q_head
@@ -306,7 +303,6 @@ class AttentionProgram:
             lse_ptr,
             seq_base_q,
             q_len,
-            seq_base_kv,
             kv_len,
             q_start,
             q_head,

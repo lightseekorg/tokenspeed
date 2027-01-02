@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Regression test: EAGLE3 ``d2t`` loading follows the weight's device.
 
 The draft vocabulary map is built as ``loaded_weight + torch.arange(n)``.
@@ -54,7 +74,12 @@ class TestEagle3D2TDevice:
         # class -- which consumes the remaining (here empty) list and needs a
         # real module tree -- is stubbed out.
         model = object.__new__(Eagle3DeepseekV2ForCausalLM)
-        with mock.patch.object(DeepseekV3ForCausalLM, "load_weights"):
+        # The stub drains the stream, as the base class does.
+        with mock.patch.object(
+            DeepseekV3ForCausalLM,
+            "load_weights",
+            side_effect=lambda weights: list(weights),
+        ):
             Eagle3DeepseekV2ForCausalLM.load_weights(
                 model, [("d2t", self.D2T.to("cuda"))]
             )

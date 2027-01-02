@@ -37,11 +37,13 @@ from tokenspeed_kernel.ops.quantization import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_num_counters_gfx950,
+    gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     layer,
     moe_input,
+    seam,
     shared,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
@@ -112,6 +114,7 @@ def _regular_mm(a, a_scales, b, b_scales):
         counters=counters,
         out=None,
         B_preshuffled=None,
+        allocate_partials=gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     )
 
 
@@ -178,9 +181,22 @@ def test_shared_expert_matches_regular_kernels(rows):
     want = _regular_mm(
         got_codes.view(torch.float8_e4m3fn), got_scales.contiguous(), w2, w2_s
     )
-    # Rank 0's partial in spart (every peer is this rank here).
+    # The rank's partial in sloc (seam.shared_local), else rank 0's in spart
+    # (every peer is this rank here): tagged pairs up to the seam's pair
+    # rows, else words.
     sd = torch.stack(
-        [words(scratch, plan, "spart", H // 2, row=r) for r in range(rows)]
+        [
+            (
+                payloads(scratch, plan, "sloc", H // 2, tag, row=r)
+                if seam.shared_local(rows)
+                else (
+                    payloads(scratch, plan, "spart", H // 2, tag, row=r)
+                    if rows <= seam.PAIR_ROWS
+                    else words(scratch, plan, "spart", H // 2, row=r)
+                )
+            )
+            for r in range(rows)
+        ]
     ).view(torch.bfloat16)
     torch.testing.assert_close(
         sd.float(),

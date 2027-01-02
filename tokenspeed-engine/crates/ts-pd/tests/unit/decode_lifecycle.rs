@@ -912,6 +912,212 @@ fn cancellation_ack_prevents_retirement_timeout_and_next_request_can_start() {
     );
 }
 
+/// Poll `peer` for `span`, every few milliseconds, running `beat` before
+/// each poll; returns every event seen.
+fn poll_for(
+    peer: &mut DecodePeer,
+    mesh: &mut Mesh,
+    group: &Group,
+    span: Duration,
+    mut beat: impl FnMut(),
+) -> Vec<PdEvent> {
+    let deadline = Instant::now() + span;
+    let mut events = Vec::new();
+    while Instant::now() < deadline {
+        beat();
+        events.extend(peer.poll(mesh, group).unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+    events
+}
+
+/// A Prefill rank's progress reports on `room`, at most every 100 ms.
+fn progress_beat(prefill: &Sockets, decode_port: u16, room: u64) -> impl FnMut() + '_ {
+    let mut sent: Option<Instant> = None;
+    move || {
+        if sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+            sent = Some(Instant::now());
+            prefill
+                .send(
+                    "127.0.0.1",
+                    decode_port,
+                    wire::prefill_progress_frames(0, &[room]),
+                )
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_prefill_that_reports_progress_keeps_an_announced_room_waiting_past_the_timeout() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (prefill, _received, server) = prefill_node(Some("deferred"));
+    peer.register("long", &bootstrap(server.port(), 5)).unwrap();
+    // A long queue or prompt on the Prefill node: no notice for three
+    // timeouts, but a progress report every 100 ms.
+    let port = peer.port();
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1800),
+        progress_beat(&prefill, port, 5),
+    );
+    assert_eq!(events, []);
+    // The reports stop (the Prefill node stopped or forgot the request):
+    // the room fails one timeout after the last.
+    let silent = Instant::now();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("long".to_owned()),
+    );
+    assert!(silent.elapsed() >= Duration::from_millis(400));
+}
+
+#[test]
+fn progress_reports_keep_a_published_room_waiting_for_its_kv_only_from_its_own_prefill_ranks() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_millis(600));
+    let (prefill, _received, server) = prefill_node(None);
+    for (rid, room) in [("reported", 6), ("stranger", 7)] {
+        peer.register(rid, &bootstrap(server.port(), room)).unwrap();
+        event(
+            &mut peer,
+            &mut mesh,
+            &group,
+            PdEvent::Bootstrapped(rid.to_owned()),
+        );
+        receive_manifest(&peer.shared, rid, room, 1, b"{}");
+        assert_eq!(
+            peer.shared.state().rooms.get(room),
+            Some(TransferPoll::WaitingForInput)
+        );
+    }
+    // Room 6 hears from its Prefill rank (0); room 7 only from a rank that
+    // is not one of its own, which does not count.
+    let port = peer.port();
+    let mut own = progress_beat(&prefill, port, 6);
+    let mut stranger_sent: Option<Instant> = None;
+    let events = poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1800),
+        || {
+            own();
+            if stranger_sent.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+                stranger_sent = Some(Instant::now());
+                prefill
+                    .send("127.0.0.1", port, wire::prefill_progress_frames(9, &[7]))
+                    .unwrap();
+            }
+        },
+    );
+    assert!(events.contains(&PdEvent::Failed("stranger".to_owned())));
+    assert!(!events.contains(&PdEvent::Failed("reported".to_owned())));
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Failed("reported".to_owned()),
+    );
+}
+
+/// The rooms of the decode waiting reports in `frames`, with the cache they name.
+fn waiting_reports(frames: impl IntoIterator<Item = Vec<bytes::Bytes>>) -> Vec<(String, Vec<u64>)> {
+    frames
+        .into_iter()
+        .filter(|frames| wire::is_decode_waiting(frames))
+        .map(|frames| wire::decode_waiting(&frames).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_room_waiting_for_admission_is_reported_to_its_prefill_until_its_manifest_goes_out() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_secs(60), Duration::from_secs(60));
+    let (_prefill, received, server) = prefill_node(None);
+    peer.register("queued", &bootstrap(server.port(), 8))
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Bootstrapped("queued".to_owned()),
+    );
+    // Connected and not admitted: reported about once a second.
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(2300),
+        || {},
+    );
+    let reports = waiting_reports(received.try_iter());
+    assert!(reports.len() >= 2, "{reports:?}");
+    assert!(reports
+        .iter()
+        .all(|report| *report == (peer.cache_id(), vec![8])));
+    // Its manifest went out: it waits for the Prefill node now, not for this one.
+    receive_manifest(&peer.shared, "queued", 8, 1, b"{}");
+    thread::sleep(Duration::from_millis(100));
+    while received.try_recv().is_ok() {}
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        || {},
+    );
+    assert_eq!(waiting_reports(received.try_iter()), []);
+}
+
+#[test]
+fn an_announced_room_is_reported_waiting_only_once_its_prefill_noticed_it() {
+    let native = NativeLibrary::new();
+    let (mut peer, _outbox, mut mesh, group) =
+        setup(&native, Duration::from_millis(100), Duration::from_secs(60));
+    let (prefill, received, server) = prefill_node(Some("deferred"));
+    peer.register("announced", &bootstrap(server.port(), 9))
+        .unwrap();
+    // Before its notice the Prefill node waits for nothing from here.
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        || {},
+    );
+    assert_eq!(waiting_reports(received.try_iter()), []);
+    prefill
+        .send(
+            "127.0.0.1",
+            peer.port(),
+            StatusMessage::bare(9, TransferPoll::Bootstrapped, 0).to_frames(),
+        )
+        .unwrap();
+    event(
+        &mut peer,
+        &mut mesh,
+        &group,
+        PdEvent::Bootstrapped("announced".to_owned()),
+    );
+    poll_for(
+        &mut peer,
+        &mut mesh,
+        &group,
+        Duration::from_millis(1300),
+        || {},
+    );
+    assert!(waiting_reports(received.try_iter()).contains(&(peer.cache_id(), vec![9])));
+}
+
 #[test]
 fn timed_out_receive_retries_only_missing_targets_until_their_ack() {
     let native = NativeLibrary::new();

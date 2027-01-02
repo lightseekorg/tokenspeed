@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Compact Host cache executor tests."""
 
 from __future__ import annotations
@@ -20,7 +40,7 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=30, suite="runtime-1gpu", exclusive_group="process-groups")
 
 from tokenspeed.runtime.cache.host_storage import (  # noqa: E402
-    compute_host_group_packing,
+    HostCachePlan,
     validate_host_group_packing,
 )
 
@@ -88,6 +108,234 @@ class _SyntheticPool:
 
     def register_layerwise_load_tracker(self, tracker):
         self.load_tracker = tracker
+
+
+def _external_l2_rank(rank, rendezvous):
+    import torch
+    import torch.distributed as dist
+
+    from tokenspeed.runtime.cache.host_allocation import (
+        HOST_BUFFER_ALIGNMENT_BYTES,
+        allocate_host_buffer,
+    )
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+
+    size = 32 << rank
+    field = CacheField("k", 0, 0, size, size)
+    layout = CacheTransferLayout(
+        5,
+        (CacheGroupLayout("kv", 1, (field,)),),
+        (torch.empty(6 * size, dtype=torch.uint8),),
+        (("k",),),
+    )
+
+    class Pool:
+        def available_bytes(self, ranks):
+            assert ranks == 2
+            if unavailable and rank == 1:
+                raise OSError("pool unavailable")
+            return capacity
+
+        def allocate(self, nbytes):
+            assert nbytes <= capacity
+            return allocate_host_buffer(
+                nbytes,
+                align=True,
+                register_chunk_bytes=0,
+                serialize=False,
+                numa_node=None,
+            )
+
+    def build(pool_layout, host_size_gb):
+        return HostCacheExecutor(
+            _SyntheticPool(pool_layout),
+            l2_tier=True,
+            host_ratio=2,
+            host_size_gb=host_size_gb,
+            host_l2_allocator=Pool(),
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            snapshot_pool=NO_POOL,
+            slot_state_exporters=None,
+            io_backend="direct",
+            huffman_config=None,
+            block_alignment=1,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=2,
+            world_cpu_group=dist.group.WORLD,
+        )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        uniform_layout = CacheTransferLayout(
+            5,
+            (CacheGroupLayout("kv", 1, (CacheField("k", 0, 0, 32, 32),)),),
+            (torch.empty(6 * 32, dtype=torch.uint8),),
+            (("k",),),
+        )
+        # Uneven stages must report missing or sub-block capacity on both ranks
+        # before comparing the different counts requested by an explicit size.
+        for gb in (0, 320 / 1e9):
+            capacity = 256
+            unavailable = True
+            with pytest.raises(
+                MemoryError, match="capacity unavailable on at least one rank"
+            ):
+                build(layout, gb)
+            unavailable = False
+            for tight_capacity in (0, 63):
+                capacity = tight_capacity if rank == 1 else 256
+                with pytest.raises(
+                    MemoryError, match="need .* blocks per rank, tightest rank fits 0"
+                ):
+                    build(layout, gb)
+
+        # Different block sizes fit 8 and 4 parents at 256 bytes. Either size
+        # mode caps to 4. An explicit size may itself resolve different counts,
+        # so no rank may be expanded beyond the smaller request.
+        for pool_layout, capacity, gb, expected in (
+            (layout, 256, 0, 4),
+            (layout, 640, 0, 10),
+            (layout, 256, 320 / 1e9, 4),
+            (layout, 640, 320 / 1e9, 5),
+            (uniform_layout, 192, 320 / 1e9, 6),
+            (uniform_layout, 640, 320 / 1e9, 10),
+            (uniform_layout, 640, 256 / 1e9, 8),
+            (layout, 64, 320 / 1e9, 1),
+        ):
+            executor = build(pool_layout, gb)
+            try:
+                assert executor.num_host_pages == expected + 1
+                storage = executor.host_storage
+                assert storage.num_host_lcm_blocks == expected
+                buffer = storage.host_buffer
+                assert buffer.numel() == expected * storage.host_lcm_block_bytes
+                assert buffer.is_pinned()
+                assert buffer.data_ptr() % HOST_BUFFER_ALIGNMENT_BYTES == 0
+                buffer.fill_(rank + 23)
+                assert buffer.tolist() == [rank + 23] * buffer.numel()
+            finally:
+                executor.shutdown()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_external_l2_ranks_agree_on_capacity(tmp_path):
+    import torch
+
+    torch.multiprocessing.spawn(
+        _external_l2_rank, args=(str(tmp_path / "external-l2"),), nprocs=2
+    )
+
+
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("snapshot", [False, True])
+@pytest.mark.parametrize("free_gib", [8, 64])
+def test_external_l2_ordinary_memory_budget(
+    monkeypatch, request, external, snapshot, free_gib
+):
+    import torch
+
+    from tokenspeed.runtime.utils import is_pin_memory_available
+
+    if not is_pin_memory_available():
+        pytest.skip("needs an accelerator with pinned memory")
+
+    from tokenspeed.runtime.cache.host_allocation import allocate_host_buffer
+    from tokenspeed.runtime.cache.l2.executor import HostCacheExecutor
+    from tokenspeed.runtime.cache.transfer import lanes
+    from tokenspeed.runtime.cache.transfer.layout import (
+        CacheField,
+        CacheGroupLayout,
+        CacheTransferLayout,
+    )
+
+    # Model low ordinary RAM without consuming the test host's memory.
+    memory = lanes.psutil.virtual_memory()._replace(available=free_gib << 30)
+    monkeypatch.setattr(lanes.psutil, "virtual_memory", lambda: memory)
+    monkeypatch.setattr(lanes, "cgroup_memory_headroom", lambda: None)
+
+    class Pool:
+        def available_bytes(self, ranks):
+            return 4096 // ranks
+
+        def allocate(self, nbytes):
+            return allocate_host_buffer(
+                nbytes,
+                align=True,
+                register_chunk_bytes=0,
+                serialize=False,
+                numa_node=None,
+            )
+
+    field = CacheField("k", 0, 0, 32, 32)
+    layout = CacheTransferLayout(
+        5,
+        (CacheGroupLayout("kv", 1, (field,)),),
+        (torch.empty(6 * 32, dtype=torch.uint8),),
+        (("k",),),
+    )
+    snapshot_pool = (
+        RetractionPoolRequest(
+            host_gb=0,
+            ratio=1,
+            max_retracted_requests=1,
+            tail_lcm_blocks_per_request=1,
+        )
+        if snapshot
+        else NO_POOL
+    )
+    refused = free_gib == 8 and (not external or snapshot)
+    with (
+        pytest.raises(ValueError, match="Not enough Host memory")
+        if refused
+        else nullcontext()
+    ):
+        executor = HostCacheExecutor(
+            _SyntheticPool(layout),
+            l2_tier=True,
+            host_ratio=2,
+            host_size_gb=0,
+            host_l2_allocator=Pool() if external else None,
+            host_register_chunk_bytes=0,
+            host_register_serialize=False,
+            release_host_cache_on_sleep=False,
+            release_snapshot_on_sleep=False,
+            snapshot_pool=snapshot_pool,
+            slot_state_exporters=() if snapshot else None,
+            io_backend="direct",
+            huffman_config=None,
+            block_alignment=1,
+            attn_tp_rank=0,
+            kvp_rank=0,
+            nprocs_per_node=1,
+            world_cpu_group=None,
+        )
+        request.addfinalizer(executor.shutdown)
+    if not refused:
+        assert executor.num_host_pages == 11
+        buffer = executor.host_storage.host_buffer
+        assert buffer.numel() == 320 and buffer.is_pinned()
+        buffer.fill_(23)
+        assert buffer.tolist() == [23] * 320
+        assert (executor.snapshot_storage is not None) == snapshot
+        if snapshot:
+            assert executor.snapshot_storage.host_buffer.is_pinned()
 
 
 def _ratio_alignment_rank(rank, rendezvous):
@@ -297,8 +545,7 @@ def _load_executor_module_without_triton(*, force_isolated=False):
     layerwise_load.LayerwiseLoadTracker = Mock
     storage = ModuleType("tokenspeed.runtime.cache.host_storage")
     storage.HostCacheStorage = Mock
-    storage.compute_host_lcm_block_bytes = Mock(return_value=1)
-    storage.compute_host_group_packing = compute_host_group_packing
+    storage.HostCachePlan = HostCachePlan
     storage.validate_host_group_packing = validate_host_group_packing
     layout = ModuleType("tokenspeed.runtime.cache.transfer.layout")
     layout.combine_cache_transfer_layouts = lambda target, draft, group_ids=None: (
@@ -408,13 +655,23 @@ class TestGroupAwareWireTest:
             num_field_rows=sum(count for _, count in layer_slices),
         )
         executor._transfer_geometry = geometry
-        workspace = MagicMock()
+        lanes_module = _lanes_module()
+        with patch.object(lanes_module, "HostTransferWorkspace", MagicMock):
+            lane = lanes_module.HostTransferLane(executor._memory_saver_adapter)
+        workspace = lane.workspace
         workspace.load_block_transfers.return_value = (1, (0, 1))
         workspace.prepare_backend.return_value = SimpleNamespace(
+            backend="triton" if device_rows is not None else "dma",
             uses_device_tables=device_rows is not None,
             layer_ready=device_rows is not None,
         )
-        executor._load_workspaces = (workspace,)
+        executor._load_lanes = (lane,)
+        executor._prefix = executor_module.RawPrefix(
+            executor.layout,
+            executor.host_storage,
+            geometry=geometry,
+            backend=backend,
+        )
         return executor_module, executor, device, geometry, workspace
 
     def test_hybrid_state_access_waits_for_layer_load(self, subtests):
@@ -635,6 +892,12 @@ class TestGroupAwareWireTest:
             device_rows=object(),
             layer_slices=((0, 2), (2, 1)),
             num_field_rows=3,
+        )
+        executor._prefix = executor_module.RawPrefix(
+            executor.layout,
+            executor.host_storage,
+            geometry=executor._transfer_geometry,
+            backend=executor.transfer_backend,
         )
         return executor, device
 
@@ -983,7 +1246,9 @@ class TestGroupAwareWireTest:
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
             patch.object(executor_module.device_module, "Event", return_value=finish),
-            patch.object(executor_module, "transfer_cache_blocks") as transfer,
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks"
+            ) as transfer,
             patch.object(executor_module.logger, "info") as log_info,
         ):
             executor._start_loading(
@@ -1016,7 +1281,9 @@ class TestGroupAwareWireTest:
                     device_rows="bound geometry",
                 )
                 workspace.prepare_backend.return_value = SimpleNamespace(
-                    uses_device_tables=uses_device_tables, layer_ready=False
+                    backend="staged_dma" if uses_device_tables else "dma",
+                    uses_device_tables=uses_device_tables,
+                    layer_ready=False,
                 )
                 events = _LoadEvents(start_event=Mock(), layer_done_events=[None, None])
                 tracker = Mock()
@@ -1031,7 +1298,9 @@ class TestGroupAwareWireTest:
                     patch.object(
                         module.device_module, "Event", side_effect=[Mock(), Mock()]
                     ),
-                    patch.object(module, "transfer_cache_blocks") as transfer,
+                    patch(
+                        "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks"
+                    ) as transfer,
                 ):
                     executor._start_loading(
                         [9], [(0, 1, 1)], prerequisite_stream=object()
@@ -1136,11 +1405,6 @@ class TestGroupAwareWireTest:
                 "combine_cache_transfer_layouts",
                 return_value=combined_layout,
             ),
-            patch.object(
-                executor_module,
-                "compute_host_lcm_block_bytes",
-                return_value=storage.host_lcm_block_bytes,
-            ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
             patch.object(
                 lanes_module.psutil,
@@ -1159,7 +1423,6 @@ class TestGroupAwareWireTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(
                 executor_module.HostCacheExecutor, "_warmup_restore_transfers"
@@ -1174,6 +1437,7 @@ class TestGroupAwareWireTest:
                 target_pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=False,
                 release_snapshot_on_sleep=False,
                 draft_pool=draft_pool,
@@ -1183,6 +1447,7 @@ class TestGroupAwareWireTest:
                 snapshot_pool=NO_POOL,
                 slot_state_exporters=None,
                 io_backend="kernel",
+                huffman_config=None,
                 attn_tp_rank=0,
                 kvp_rank=0,
                 nprocs_per_node=1,
@@ -1248,11 +1513,6 @@ class TestGroupAwareWireTest:
             return unbound
 
         with (
-            patch.object(
-                executor_module,
-                "compute_host_lcm_block_bytes",
-                return_value=storage.host_lcm_block_bytes,
-            ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
             patch.object(
                 lanes_module.psutil,
@@ -1269,7 +1529,6 @@ class TestGroupAwareWireTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(executor_module, "StagingBuffer", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
@@ -1310,6 +1569,7 @@ class TestGroupAwareWireTest:
                         pool,
                         host_register_chunk_bytes=0,
                         host_register_serialize=False,
+                        host_l2_allocator=None,
                         release_host_cache_on_sleep=False,
                         release_snapshot_on_sleep=False,
                         l2_tier=True,
@@ -1318,6 +1578,7 @@ class TestGroupAwareWireTest:
                         snapshot_pool=NO_POOL,
                         slot_state_exporters=None,
                         io_backend=io_backend,
+                        huffman_config=None,
                         attn_tp_rank=0,
                         kvp_rank=0,
                         nprocs_per_node=1,
@@ -1401,7 +1662,9 @@ class TestGroupAwareWireTest:
                 return_value=nullcontext(),
             ),
             patch.object(executor_module.device_module, "Event", return_value=finish),
-            patch.object(executor_module, "transfer_cache_blocks") as transfer,
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks"
+            ) as transfer,
         ):
             executor._start_loading([9], [(0, 2, 1)], prerequisite_stream=object())
 
@@ -1475,9 +1738,8 @@ class TestGroupAwareWireTest:
                 "Event",
                 return_value=retirement,
             ),
-            patch.object(
-                executor_module,
-                "transfer_cache_blocks",
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
                 side_effect=RuntimeError("layer launch failed"),
             ) as transfer,
         ):
@@ -1526,9 +1788,8 @@ class TestGroupAwareWireTest:
                 "Event",
                 return_value=retirement,
             ),
-            patch.object(
-                executor_module,
-                "transfer_cache_blocks",
+            patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
                 side_effect=original_error,
             ),
         ):
@@ -1600,8 +1861,8 @@ class TestHostMemoryShareTest:
             field_id="field",
             device_buffer_index=0,
             device_block_zero_offset_bytes=0,
-            block_stride_bytes=16,
-            payload_bytes=16,
+            block_stride_bytes=host_lcm_block_bytes,
+            payload_bytes=host_lcm_block_bytes,
         )
         pool = Mock()
         pool.arena.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1648,11 +1909,6 @@ class TestHostMemoryShareTest:
                 "current_platform",
                 return_value=SimpleNamespace(is_nvidia=is_nvidia),
             ),
-            patch.object(
-                executor_module,
-                "compute_host_lcm_block_bytes",
-                return_value=host_lcm_block_bytes,
-            ),
             patch.object(executor_module, "HostCacheStorage", return_value=storage),
             # The slot-state arena also uses the simulated NUMA node.
             patch.object(executor_module, "pages_on_node", return_value=nullcontext()),
@@ -1670,7 +1926,6 @@ class TestHostMemoryShareTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(
                 lanes_module,
@@ -1683,6 +1938,7 @@ class TestHostMemoryShareTest:
                 pool,
                 host_register_chunk_bytes=host_register_chunk_bytes,
                 host_register_serialize=False,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=release_host_cache_on_sleep,
                 release_snapshot_on_sleep=release_snapshot_on_sleep,
                 host_headroom_bytes=host_headroom_bytes,
@@ -1692,6 +1948,7 @@ class TestHostMemoryShareTest:
                 snapshot_pool=snapshot_pool,
                 slot_state_exporters=None if snapshot_pool.disabled else (),
                 io_backend="direct",
+                huffman_config=None,
                 attn_tp_rank=0,
                 kvp_rank=0,
                 nprocs_per_node=nprocs_per_node,
@@ -2527,13 +2784,13 @@ class TestCompactHostParentTest:
             patch.object(
                 executor_module.device_module, "stream", return_value=nullcontext()
             ),
-            patch.object(executor_module, "HostTransferWorkspace", side_effect=Mock),
             patch.object(lanes_module, "HostTransferWorkspace", side_effect=Mock),
         ):
             executor = executor_module.HostCacheExecutor(
                 pool,
                 host_register_chunk_bytes=0,
                 host_register_serialize=False,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=False,
                 release_snapshot_on_sleep=False,
                 l2_tier=True,
@@ -2549,6 +2806,7 @@ class TestCompactHostParentTest:
                 ),
                 slot_state_exporters=(),
                 io_backend="direct",
+                huffman_config=None,
                 attn_tp_rank=0,
                 kvp_rank=0,
                 nprocs_per_node=1,
@@ -2743,6 +3001,7 @@ class TestCompactLayoutRoundTripTest:
                 pool,
                 host_register_chunk_bytes=register_chunk_bytes,
                 host_register_serialize=register_chunk_bytes > 0,
+                host_l2_allocator=None,
                 release_host_cache_on_sleep=release_host_cache_on_sleep,
                 release_snapshot_on_sleep=release_snapshot_on_sleep,
                 draft_pool=draft_pool,
@@ -2752,6 +3011,7 @@ class TestCompactLayoutRoundTripTest:
                 snapshot_pool=snapshot_pool,
                 slot_state_exporters=slot_state_exporters,
                 io_backend=io_backend,
+                huffman_config=None,
                 attn_tp_rank=0,
                 kvp_rank=kvp_rank,
                 nprocs_per_node=1,
@@ -3681,9 +3941,8 @@ class TestCompactLayoutRoundTripTest:
                 ),
                 transfers=(CacheTransfer(0, 1, 2, "h13", 0),),
             )
-            with patch.object(
-                self.executor_module,
-                "transfer_cache_blocks",
+            with patch(
+                "tokenspeed.runtime.cache.l2.prefix.transfer_cache_blocks",
                 side_effect=RuntimeError("h2d kernel failed"),
             ):
                 _hold_and_mark(executor.load_stream)

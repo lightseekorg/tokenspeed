@@ -47,6 +47,7 @@ def _run(x, conv_state, weight, bias, base, out_rows, parents):
         conv_state_indices=base,
         output_state_indices=out_rows,
         parent_indices=parents,
+        ready_history_row_step=None,
     )
 
 
@@ -122,6 +123,7 @@ def test_tree_update_is_bitwise_per_path_reference(width):
         conv_state_indices=base,
         output_state_indices=out_rows,
         parent_indices=torch.tensor(parents, device="cuda", dtype=torch.int32),
+        ready_history_row_step=None,
     )
 
     expected_state = conv_state.clone()
@@ -171,6 +173,7 @@ def test_tree_update_reads_a_row_strided_projection_view():
                 conv_state_indices=base,
                 output_state_indices=out_rows,
                 parent_indices=parents,
+                ready_history_row_step=None,
             )
         )
         states.append(state)
@@ -206,6 +209,7 @@ def test_tree_update_rejects_incomplete_index_state(broken):
             conv_state_indices=base,
             output_state_indices=out_rows,
             parent_indices=parents,
+            ready_history_row_step=None,
             **extra,
         )
 
@@ -230,6 +234,7 @@ def test_tree_update_rejects_unknown_activation():
             conv_state_indices=base,
             output_state_indices=out_rows,
             parent_indices=parents,
+            ready_history_row_step=None,
         )
 
 
@@ -256,6 +261,7 @@ def test_tree_update_skips_padded_entries():
         conv_state_indices=base,
         output_state_indices=out_rows,
         parent_indices=parents,
+        ready_history_row_step=None,
     )
     assert torch.equal(conv_state, before)
     assert bool(torch.isfinite(out[1].float()).all())
@@ -298,6 +304,7 @@ def test_tree_update_compiles_once_per_tile_across_batch_sizes():
             + 1
             + torch.arange(t, device="cuda", dtype=torch.int32),
             parent_indices=parents[rows].contiguous(),
+            ready_history_row_step=None,
         )
         return out, conv_state
 
@@ -345,6 +352,7 @@ def test_decode_update_compiles_once_across_batch_sizes():
             activation="silu",
             conv_state_indices=rows,
             parent_indices=None,
+            ready_history_row_step=None,
         )
         # Requests are independent: each row equals the same request decoded alone.
         alone_state = initial.clone()
@@ -356,6 +364,7 @@ def test_decode_update_compiles_once_across_batch_sizes():
             activation="silu",
             conv_state_indices=rows[-1:].clone(),
             parent_indices=None,
+            ready_history_row_step=None,
         )
         assert torch.equal(out[-1:], alone)
         assert torch.equal(conv_state[bs], alone_state[bs])
@@ -397,6 +406,7 @@ def test_decode_update_compiles_once_across_pool_sizes():
             activation="silu",
             conv_state_indices=rows,
             parent_indices=None,
+            ready_history_row_step=None,
         )
 
     expected = run(2822)
@@ -447,6 +457,7 @@ def test_chain_update_writes_the_split_payload(batch, width):
             conv_state_indices=base,
             output_state_indices=out_rows,
             parent_indices=None,
+            ready_history_row_step=None,
             **outputs,
         )
 
@@ -515,6 +526,7 @@ def test_chain_update_with_payload_compiles_once_across_batch_sizes():
                 1, bs + 1, dtype=torch.int32, device="cuda"
             ),
             parent_indices=None,
+            ready_history_row_step=None,
             out=torch.empty_like(projection[:rows, :dim])
             .view(bs, width, dim)
             .transpose(1, 2),

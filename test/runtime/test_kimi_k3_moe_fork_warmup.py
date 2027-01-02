@@ -38,6 +38,7 @@ import torch
 # CI Registration (parsed via AST, runtime no-op)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from ci_system.ci_register import register_cuda_ci
+from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.models import kimi_k3
 from tokenspeed.runtime.models.kimi_k3 import KimiLinearMoE
@@ -55,6 +56,7 @@ class _SpyFork:
         self.inside_branch = False
         self.router_at: list[tuple[bool, bool]] = []
         self._active = False
+        self.overlaps = False
 
     @contextmanager
     def scope(self, *, enable: bool, overlap: bool = True):
@@ -151,9 +153,13 @@ def _make_moe(fork: _SpyFork, *, num_tokens: int) -> SimpleNamespace:
         # enum; only is_standard() is consulted on this path.
         _routing_output_format=lambda ctx: SimpleNamespace(is_standard=lambda: True),
         gate=router,
-        topk=lambda hs, logits, output_format=None, num_token_non_padded=None: (
-            torch.zeros(num_tokens, 1),
-            torch.zeros(num_tokens, 1),
+        topk=mock.Mock(
+            side_effect=lambda hs, logits, output_format=None, num_token_non_padded=None: (
+                torch.zeros(num_tokens, 1),
+                torch.zeros(num_tokens, 1),
+            ),
+            # Whole logits: the partials path has its own test below.
+            topk_config=SimpleNamespace(takes_logit_partials=False),
         ),
         # None keeps this on the separate per-module projections, which is the
         # composition whose fork structure these tests pin.
@@ -215,6 +221,34 @@ def test_moe_overlaps_the_shared_branch_in_eager_warmup_and_capture(
     assert call == {"enable": True, "overlap": True}
 
 
+@pytest.mark.parametrize("mailbox", [False, True])
+@pytest.mark.parametrize("overlaps", [False, True])
+def test_shared_gemms_leave_half_the_sms_beside_the_mailbox_gather(mailbox, overlaps):
+    fork = _SpyFork()
+    fork.overlaps = overlaps
+    moe = _make_moe(fork, num_tokens=33)
+    moe.routed_expert_down_proj.publishes_to_mailbox = lambda num_tokens: mailbox
+    seen = []
+
+    def shared_experts(hs, down_out=None):
+        seen.append(torch._C._get_sm_carveout_experimental())
+        return hs
+
+    moe.shared_experts = shared_experts
+    KimiLinearMoE.forward(
+        moe,
+        torch.zeros(33, 4),
+        torch.zeros(33, 4),
+        num_global_tokens=33,
+        max_num_tokens_per_gpu=33,
+        prefix_is_sharded=False,
+    )
+    # Past the mailbox the gather and the quantize fill the GPU themselves.
+    budget = current_platform().sm_count // 2 if overlaps and mailbox else None
+    assert seen == [budget]
+    assert torch._C._get_sm_carveout_experimental() is None
+
+
 def test_one_rank_moe_adds_the_residual_after_the_join():
     fork = _SpyFork()
     moe = _make_moe(fork, num_tokens=33)
@@ -244,6 +278,42 @@ def test_one_rank_moe_adds_the_residual_after_the_join():
         "join",
         "up_proj_inject_ar",
     ]
+
+
+@pytest.mark.parametrize("sliced", [False, True])
+def test_sigmoid_bias_routing_takes_the_router_partials_on_main(sliced):
+    fork = _SpyFork()
+    moe = _make_moe(fork, num_tokens=64)
+    partials = object()
+    whole = moe.gate
+
+    def project_partials(hs):
+        fork.router_at.append((fork.inside_scope, fork.inside_branch))
+        return partials if sliced else None
+
+    moe.gate = mock.Mock(side_effect=whole, project_partials=project_partials)
+    moe.topk.topk_config.takes_logit_partials = True
+    with (
+        mock.patch(
+            "tokenspeed.runtime.models.kimi_k3.get_is_cuda_graph_phase",
+            return_value=True,
+        ),
+        mock.patch(
+            "tokenspeed.runtime.models.kimi_k3.get_is_capture_mode", return_value=True
+        ),
+    ):
+        KimiLinearMoE.forward(
+            moe,
+            torch.zeros(64, 4),
+            torch.zeros(64, 4),
+            num_global_tokens=64,
+            max_num_tokens_per_gpu=64,
+            prefix_is_sharded=False,
+        )
+    # Partials replace the whole projection; without them it runs as before, both on main.
+    assert fork.router_at == [(False, False)] * (1 if sliced else 2)
+    assert moe.gate.call_count == (0 if sliced else 1)
+    assert (moe.topk.call_args.args[1] is partials) == sliced
 
 
 @pytest.mark.parametrize("wide", [False, True])
@@ -1077,7 +1147,7 @@ def test_non_iris_moe_tail_materializes_a_sharded_residual(monkeypatch, rows):
     moe.comm.up_proj_ag = mock.Mock(side_effect=moe.comm.up_proj_ag)
     moe.comm.up_proj_inject_ar = mock.Mock(side_effect=moe.comm.up_proj_inject_ar)
     # Without the row junction's columns, the shard is gathered after the join.
-    moe.comm.row_columns_ready = False
+    moe.comm.row_columns_ready = lambda num_tokens: False
 
     result = KimiLinearMoE.forward(moe, full, shard, rows, rows, prefix_is_sharded=True)
 
@@ -1112,7 +1182,7 @@ def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
         fork.events.append("up_proj_inject_ar")
         return result
 
-    moe.comm.row_columns_ready = True
+    moe.comm.row_columns_ready = lambda num_tokens: True
     moe.comm.inject_row_residual = inject_row_residual
     moe.comm.up_proj_inject_ar = up_proj_inject_ar
     monkeypatch.setattr(mod, "all_gather", mock.Mock(side_effect=AssertionError))
@@ -1134,7 +1204,7 @@ def test_row_junction_residual_is_injected_in_the_shared_branch(monkeypatch):
         "up_proj_inject_ar",
     ]
     # More than an eighth of the rows, rounded up, is not this rank's share.
-    with pytest.raises(ValueError, match="an eighth of the token rows"):
+    with pytest.raises(ValueError, match="its share of the token rows"):
         KimiLinearMoE.forward(
             moe, hidden, torch.empty((257, 4)), rows, rows, prefix_is_sharded=True
         )

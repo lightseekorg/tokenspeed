@@ -8,20 +8,21 @@ the rules for writing a stage.
 
 ## Dimensions
 
-A plan carries its layer's dimensions (`Plan.dims`: `dims.DeltaDims` or
-`dims.QsaDims`), and every stage reads them at compile time
-(`schedule.dims(plan)`), so one source serves each checkpoint and each
-geometry compiles its own launches. `weights.delta_dims` / `weights.qsa_dims`
-read them from a layer's tensors (and the router's `top_k`); the task
-counts, mailbox regions and plans follow from them.
+A plan carries its layer's dimensions in `Plan.dims` as `dims.DeltaDims` or
+`dims.QsaDims`. Every stage reads these dimensions at compile time through
+`schedule.dims(plan)`, allowing one source implementation to serve both
+checkpoints while compiling separate launches for each geometry.
+`weights.delta_dims` and `weights.qsa_dims` derive the dimensions from a
+layer's tensors and the router's `top_k`. Task counts, mailbox regions, and
+plans all derive from these dimensions.
 
 | Dimension | Qwen3.8-Flash-Next | Qwen4-35B-A3B |
-|---|---|---|
+| --- | --- | --- |
 | `hidden` (a stream; 4 streams) | 2560 | 2048 |
 | hyper-connection low rank | 320 | 256 |
 | GDN key / value heads (of 128) | 16 / 48 | 16 / 32 |
 | attention query / KV heads (of 256) | 24 / 2 | 16 / 2 |
-| routed experts / top k | 512 / 10 | 256 / 8 |
+| routed experts / top-k | 512 / 10 | 256 / 8 |
 | expert (and shared expert) intermediate | 640 | 512 |
 
 The architecture's fixed dimensions stay constants of the stage modules and
@@ -33,7 +34,7 @@ with a top 512 of 4-token blocks, 16 n-gram heads of `hidden / 16` with a
 `hidden` a multiple of 256 up to 4096 (MXFP4 K cells, 16-column C1 / M5
 tasks in one round, a stream tile of at most 128 groups); a low rank of
 multiples of 32 up to 512 (16 LDS slots of the up projection); 128, 256 or
-512 experts (the routing's logit lanes, 9-bit expert keys); a top k of at
+512 experts (the routing's logit lanes, 9-bit expert keys); a top-k of at
 most 15 (16 rank lanes); an intermediate of multiples of 128 up to 1024
 (M5's LDS and scale runs); whole value-head groups and at most 256 B1 / Q1
 / M4 tasks; 2 KV heads with at most 16 query heads each (Q5's tasks, a KV
@@ -43,7 +44,7 @@ no kernel: the kernel boundary's `prepare_*` returns None.
 ## Kernels
 
 | Kernel | Layer |
-|---|---|
+| --- | --- |
 | `gluon_qwen4_exp_delta_layer_gfx950` | A Gated DeltaNet layer, with its PLE block when the layer has one. |
 | `gluon_qwen4_exp_qsa_layer_gfx950` | A QSA full-attention layer. The last layer's launch also runs the model's final mixer. |
 
@@ -114,7 +115,7 @@ monokernel classes `Qwen4ExpMonokernelLinearDecoderLayer` and
 
 ## Stages
 
-```
+```text
 Gated DeltaNet layer:  [p1 p2] a1 a2 | b1 b3             [w1] | c1 | m1 m2 m3 [m4s] m4 m5
 QSA attention layer:   a1 a2 | q1 q2 q3 q4 q5 q6              | c1 | m1 m2 m3 [m4s] m4 m5 [f1 f2]
 ```
@@ -125,7 +126,7 @@ once. The counts are Qwen3.8-Flash-Next's, then Qwen4-35B-A3B's (the plan
 functions derive them from the dimensions).
 
 | Stage | Module | Tasks | Base | Work |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `p1` | `ple.py` | 200; 160 | 0 | Hashes the token's n-gram ids, gathers the embedding row, and projects the PLE key and value (BF16 `kv_proj`). |
 | `p2` | `ple.py` | 40; 32 per row | 96 | The gate, the Gemma norms, and the dilated depthwise conv of 256 channels of one stream, in two passes. Writes the next conv state. |
 | `a1`, `m1`, `f1` | `hc.py` | 80; 64 + 8 per row | 0, 0 (28 with `w1`), 57 | Mixer reduce: the per-stream Gemma norm and the low-rank down projection of 16 low-rank columns of one stream, for every row; or one row's inject logit of one stream half. |
@@ -390,7 +391,7 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
 ## Files
 
 | File | Contents |
-|---|---|
+| --- | --- |
 | `layer.py` | The plans, the two layer kernels, and their launchers. |
 | `dims.py` | The layers' dimensions (`Plan.dims`) and their preconditions. |
 | `hc.py` | The hyper-connection mixer stages. |
@@ -407,7 +408,7 @@ dataclasses that the stages read (`DeltaLayerWeights`, `QsaLayerWeights`).
 Tests are in `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/`:
 
 | Test | Covers |
-|---|---|
+| --- | --- |
 | `test_qwen4_exp_hc_gfx950.py` | The mixer stages. |
 | `test_qwen4_exp_gdn_gfx950.py` | The Gated DeltaNet stages. |
 | `test_qwen4_exp_qsa_gfx950.py` | The QSA stages, and the top-k against TokenSpeed's block selection. |

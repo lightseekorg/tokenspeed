@@ -29,10 +29,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 from einops import rearrange
-from transformers.activations import ACT2FN
 
 from tokenspeed.runtime.configs.qwen3_vision_config import Qwen3VLVisionConfig
 from tokenspeed.runtime.distributed.mapping import Mapping
+from tokenspeed.runtime.layers.activation import get_activation
 from tokenspeed.runtime.layers.attention.mm_encoder_attention import (
     VIT_CUDNN_BATCH_BUCKETS,
     VIT_CUDNN_SEQLEN_BUCKETS,
@@ -109,7 +109,7 @@ class Qwen3VLVisionMLP(nn.Module):
             tp_group=vision.tp_group,
             reduce_results=True,
         )
-        self.act = ACT2FN[hidden_act]
+        self.act = get_activation(hidden_act)
 
     def forward(self, x: torch.Tensor):
         x_fc1, _ = self.linear_fc1(x)

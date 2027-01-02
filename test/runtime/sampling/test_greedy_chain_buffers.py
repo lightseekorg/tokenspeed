@@ -52,7 +52,7 @@ def test_verify_refreshes_complete_accepted_path(device, bs, width, point):
     backend = GreedySamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=bs,
             max_draft_tokens_per_req=width,
@@ -136,3 +136,28 @@ def test_verify_reports_mismatched_shapes(monkeypatch, candidate_shape, target_s
     assert f"target_predict {target_shape}" in str(error.value)
     for output in outputs:
         assert (output == -1).all()
+
+
+def test_sample_from_ids_without_a_logits_buffer():
+    backend = GreedySamplingBackend(
+        SamplingBackendConfig(
+            synthetic_acceptance_length=None,
+            sampling_stream="batch",
+            logprob_order="torch",
+            max_bs=8,
+            max_draft_tokens_per_req=8,
+            max_req_pool_size=9,
+            vocab_size=64,
+            device="cpu",
+            enable_packed_verify=False,
+        )
+    )
+    ids = torch.tensor([8, 6, 0, 1])
+    info = SamplingBatchInfo(
+        vocab_size=64, device="cpu", req_pool_indices=torch.arange(4)
+    )
+    tokens, counts = backend.sample(
+        LogitsProcessorOutput(next_token_logits=None, next_token_ids=ids), info
+    )
+    assert torch.equal(tokens, ids)
+    assert torch.equal(counts, torch.ones_like(ids))

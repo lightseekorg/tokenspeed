@@ -64,7 +64,7 @@ if current_platform().is_ascend_950 and has_optional_package("flash_mla"):
 
 _FUSED_DECODE_CAPABILITY = CapabilityRequirement(
     min_arch_version=ArchVersion(10, 0),
-    max_arch_version=ArchVersion(10, 3),
+    max_arch_version=ArchVersion(10, 7),
     vendors=frozenset({"nvidia"}),
 )
 _FUSED_FLASH_MLA_API: ModuleType | None = None
@@ -145,9 +145,16 @@ def _native_query(q, sink, *, strided_tokens):
             "attention sink must be FP32 [query heads] on the query device"
         )
     if padded == heads:
-        # Ascend fused attention reads q.stride(0). Joint main/index projections
-        # share each token's row while the main heads themselves are dense.
-        if not strided_tokens or q.stride()[1:] != (512, 1) or q.stride(0) >= 2**31:
+        # Fused decode reads q.stride(0). Joint main/index projections share
+        # each token's row while the main heads stay dense.
+        if (
+            not strided_tokens
+            or q.stride()[1:] != (512, 1)
+            or q.stride(0) < heads * 512
+            or q.stride(0) % 8 != 0
+            or q.data_ptr() % 16 != 0
+            or q.stride(0) >= 2**31
+        ):
             q = q.contiguous()
         return q, None if sink is None else sink.contiguous()
     q_native = torch.empty((q.shape[0], padded, 512), dtype=q.dtype, device=q.device)
@@ -348,7 +355,9 @@ def flashmla_selected_attention_fp8(
     page.
 
     Args:
-        q: Permuted BF16 [T, H, 512] query tensor.
+        q: Permuted BF16 [T, H, 512] query tensor. Paged decode
+            (``prefill_kv is None``) accepts 16-byte-aligned strided token
+            rows with dense ``[H, 512]`` heads.
         swa_cache: Page-planar SWA cache, or None with ``prefill_kv``.
         swa_slots: Physical SWA slots [T, capacity], or None with workspace.
         swa_lens: SWA selection lengths [T], or None with workspace.
@@ -422,7 +431,9 @@ def flashmla_selected_attention_fp8(
     ):
         raise ValueError("Fused decode RoPE table must be FP32 [max_positions,64]")
 
-    q, attn_sink = _native_query(q, attn_sink, strided_tokens=q.device.type == "npu")
+    q, attn_sink = _native_query(
+        q, attn_sink, strided_tokens=q.device.type == "npu" or prefill_kv is None
+    )
     if prefill_kv is not None:
         if any(tensor is not None for tensor in paged_inputs):
             raise ValueError("workspace attention does not take paged inputs")
@@ -540,7 +551,7 @@ def flashmla_selected_attention_fp8(
     # the floor is the two-reader feature set rather than any one layout.
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(9, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     signatures=frozenset({format_signature(x=dense_tensor_format(torch.bfloat16))}),

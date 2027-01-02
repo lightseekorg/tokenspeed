@@ -29,6 +29,7 @@ import torch
 from tokenspeed_kernel import selection as _selection
 from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.activation.triton import rmsnorm_gated_sigmoid
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.kda._prefill_capacity import KdaPrefillCapacity
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.registry import KernelRegistry
@@ -36,12 +37,6 @@ from tokenspeed_kernel.selection import (
     NoKernelFoundError,
     SelectedKernel,
     select_kernel,
-)
-from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
-    dense_tensor_format,
-    format_signature,
-    tensor_format,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.kda_plan import (
     KdaPrefillPlan,
@@ -57,51 +52,6 @@ AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 # A prefill scan that stores in-forward State checkpoints stores them at chunk
 # ends, so its intervals are multiples of this many tokens.
 KDA_STATE_CHECKPOINT_GRANULARITY = 64
-
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -145,6 +95,24 @@ class KdaPrefillConv:
     states: torch.Tensor
     blocks: torch.Tensor
     has_history: torch.Tensor
+
+
+@dataclass(frozen=True)
+class KdaPrefillGateProjection:
+    """The low-rank decay-gate projection a prefill kernel applies itself.
+
+    The raw gate is ``f_a @ f_b.T``, rounded to the activation dtype as a
+    separate projection would produce it.
+
+    Attributes:
+        f_a: ``[total_tokens, rank]`` low-rank gate activations; rows may be
+            strided (such as columns of a wider projection output), columns
+            contiguous.
+        f_b: ``[heads * key_dim, rank]`` contiguous up-projection weight.
+    """
+
+    f_a: torch.Tensor
+    f_b: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -459,11 +427,13 @@ def kda_paged_prefill(
     plan_layer: int,
     conv: KdaPrefillConv | None = None,
     state_checkpoints: GdnStateCheckpoints | None = None,
+    gate_projection: KdaPrefillGateProjection | None = None,
 ) -> KdaPrefillResult:
     """Run packed KDA prefill through capability-based kernel selection.
 
     Args:
-        q/k/g_raw: Packed tensors ``[1, total_tokens, heads, key_dim]``.
+        q/k/g_raw: Packed tensors ``[1, total_tokens, heads, key_dim]``;
+            ``g_raw`` is None with ``gate_projection``.
         v: Values ``[1, total_tokens, heads, value_dim]``.
         beta_logits: Raw beta logits ``[1, total_tokens, heads]``.
         A_log/dt_bias: FP32 gate parameters.
@@ -495,6 +465,9 @@ def kda_paged_prefill(
             describes, or None. Only kernels for which
             ``kda_paged_prefill_stores_state_checkpoints`` holds accept it;
             its interval is a multiple of ``KDA_STATE_CHECKPOINT_GRANULARITY``.
+        gate_projection: The low-rank projection whose output is the raw
+            gate, in place of ``g_raw``. Only kernels for which
+            ``kda_paged_prefill_projects_gate`` holds accept it.
 
     Returns:
         Packed output and FP32 final state, in the caller's
@@ -506,7 +479,9 @@ def kda_paged_prefill(
     # Prefill scans take and return FP32 state. A BF16 state pool is widened
     # here, and the caller narrows the final state when writing it back.
     initial_state = initial_state.float()
-    if k.shape != q.shape or g_raw.shape != q.shape:
+    if (g_raw is None) == (gate_projection is None):
+        raise ValueError("KDA prefill takes exactly one of g_raw and gate_projection")
+    if k.shape != q.shape or (g_raw is not None and g_raw.shape != q.shape):
         raise ValueError("KDA q, k, and g_raw must have identical shapes")
     if v.ndim != 4 or v.shape[:3] != q.shape[:3]:
         raise ValueError("KDA v must match q through the head dimension")
@@ -531,7 +506,7 @@ def kda_paged_prefill(
     kernel = select_kernel(
         "attention",
         "kda_paged_prefill",
-        _attention_format_signature(q=q, k=k, v=v),
+        attention_format_signature(q=q, k=k, v=v),
         solution=solution,
         override=override,
     )
@@ -552,6 +527,10 @@ def kda_paged_prefill(
         if spec is None or True not in spec.traits.get("prefill_conv", ()):
             raise ValueError("Selected KDA kernel does not apply a prefill conv")
         kernel_kwargs["conv"] = conv
+    if gate_projection is not None:
+        if spec is None or True not in spec.traits.get("prefill_gate_projection", ()):
+            raise ValueError("Selected KDA kernel does not project the gate")
+        kernel_kwargs["gate_projection"] = gate_projection
     stores_checkpoints = spec is not None and True in spec.traits.get(
         "state_checkpoints", ()
     )
@@ -599,7 +578,7 @@ def kda_prefill_takes_plan(dtype: torch.dtype, *, solution: str | None) -> bool:
         kernel = select_kernel(
             "attention",
             "kda_paged_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             solution=solution,
         )
     except NoKernelFoundError:
@@ -626,7 +605,7 @@ def kda_paged_prefill_fuses_conv(
         kernel = select_kernel(
             "attention",
             "kda_paged_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             solution=solution,
             override=override,
         )
@@ -634,6 +613,19 @@ def kda_paged_prefill_fuses_conv(
         return False
     spec = KernelRegistry.get().get_by_name(kernel.name)
     return spec is not None and True in spec.traits.get("prefill_conv", ())
+
+
+def kda_paged_prefill_projects_gate(
+    dtype: torch.dtype, *, solution: str | None
+) -> bool:
+    """Whether the kernel ``kda_paged_prefill`` selects accepts ``gate_projection``.
+
+    When it holds, the caller may pass the low-rank gate activations and the
+    up-projection weight instead of materializing the raw gate.
+    """
+    return _kda_paged_prefill_has_trait(
+        dtype, "prefill_gate_projection", solution=solution
+    )
 
 
 def _kda_paged_prefill_has_trait(
@@ -645,7 +637,7 @@ def _kda_paged_prefill_has_trait(
         kernel = select_kernel(
             "attention",
             "kda_paged_prefill",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             solution=solution,
         )
     except NoKernelFoundError:
@@ -758,7 +750,7 @@ def kda_fused_paged_verify(
     kernel = select_kernel(
         "attention",
         "kda_fused_paged_verify",
-        _attention_format_signature(q=mixed_qkv, k=mixed_qkv, v=mixed_qkv),
+        attention_format_signature(q=mixed_qkv, k=mixed_qkv, v=mixed_qkv),
         traits={
             "num_heads": num_heads,
             "head_dim": head_dim,
@@ -825,7 +817,7 @@ def kda_fused_paged_verify_uses_split_producers(
     kernel = select_kernel(
         "attention",
         "kda_fused_paged_verify",
-        _attention_format_signature(q=probe, k=probe, v=probe),
+        attention_format_signature(q=probe, k=probe, v=probe),
         traits={
             "paged_state": True,
             "recurrent_layout": recurrent_layout,
@@ -848,7 +840,7 @@ def _fuses_producers_query(
 ) -> tuple[object, dict[str, object]]:
     """The format signature and traits ``kda_fused_paged_verify_fuses_producers`` selects with."""
     probe = torch.empty(0, dtype=dtype, device="meta")
-    signature = _attention_format_signature(q=probe, k=probe, v=probe)
+    signature = attention_format_signature(q=probe, k=probe, v=probe)
     traits = {
         "num_heads": num_heads,
         "head_dim": head_dim,
@@ -1005,7 +997,7 @@ def kda_verify_conv_update(
     """Split verify convolution producer: reads 3 taps from ``qkv_ring``, computes
     causal depthwise conv1d + SiLU, and writes raw candidate rows back to the ring.
     """
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         q=mixed_qkv,
         k=mixed_qkv,
         v=mixed_qkv,
@@ -1149,7 +1141,7 @@ def _resolve_batched_retained(
         kernel = select_kernel(
             "attention",
             op,
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits={
                 "batched_layers": True,
                 "retained_history": True,
@@ -1198,7 +1190,7 @@ def kda_retained_supported(
         kernel = select_kernel(
             "attention",
             "kda_fused_paged_verify",
-            _attention_format_signature(q=probe, k=probe, v=probe),
+            attention_format_signature(q=probe, k=probe, v=probe),
             traits={
                 "paged_state": True,
                 "retained_history": True,
@@ -1232,6 +1224,7 @@ import tokenspeed_kernel.ops.attention.kda.gluon  # noqa: E402,F401
 __all__ = [
     "KdaOutputNorm",
     "KdaPrefillConv",
+    "KdaPrefillGateProjection",
     "KdaPrefillPlan",
     "KdaPrefillResult",
     "apply_kda_output_norm",
@@ -1254,6 +1247,7 @@ __all__ = [
     "kda_recurrent_layout",
     "kda_paged_prefill",
     "kda_paged_prefill_fuses_conv",
+    "kda_paged_prefill_projects_gate",
     "kda_paged_prefill_stores_state_checkpoints",
     "kda_paged_prefill_supports_capacity",
     "KDA_STATE_CHECKPOINT_GRANULARITY",

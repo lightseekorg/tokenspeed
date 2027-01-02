@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from __future__ import annotations
 
 import pytest
@@ -10,6 +30,44 @@ from utils import (
     int_specialization_class,
     warm_specialization_classes,
 )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_bf16_stage2_writes_route_beyond_int32_elements():
+    from tokenspeed_kernel.ops.moe._triton.bf16 import _stage2_kernel
+
+    hidden, intermediate = 4096, 32
+    last_route = 2**31 // hidden + 1
+    route_count = last_route + 1
+    routes = torch.tensor([last_route], device="cuda", dtype=torch.int32)
+    counts = torch.ones(1, device="cuda", dtype=torch.int32)
+    inter = torch.empty(
+        (route_count, intermediate), device="cuda", dtype=torch.bfloat16
+    )
+    weights = torch.ones((1, hidden, intermediate), device="cuda", dtype=torch.bfloat16)
+    output = torch.empty((route_count, hidden), device="cuda", dtype=torch.bfloat16)
+    inter[-1].fill_(1)
+    output[0].fill_(-7)
+    output[-1].fill_(-1)
+
+    _stage2_kernel[(1,)](
+        inter,
+        weights,
+        output,
+        routes,
+        counts,
+        route_count,
+        hidden,
+        intermediate,
+        num_experts=1,
+        top_k=1,
+        BLOCK_M=16,
+        BLOCK_N=64,
+        BLOCK_K=32,
+        num_warps=4,
+    )
+    assert output[0].eq(-7).all()
+    assert output[-1].eq(intermediate).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")

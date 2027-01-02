@@ -187,7 +187,7 @@ result is inconclusive. A wide spread alone does not void the verdict: noise
 grows with the size of the change, so a large regression that every round
 reproduces still fails.
 
-## Running a suite
+## Run a suite
 
 From the repository root and a prepared TokenSpeed kernel environment, run the
 revision-local worker:
@@ -225,14 +225,55 @@ round finds outside their budgets. It must be odd so that a median round
 exists; `1` reports first-round verdicts without re-measuring.
 
 The default comparison creates separate worktrees and virtual environments for
-the two revisions and installs each revision's ROCm kernel requirements. To
-reuse an already prepared environment during local development, use
-`--environment-mode current`.
+the two revisions, installs each revision's vendor-specific kernel requirements,
+and on NVIDIA builds `tokenspeed-kernel` in editable mode inside each worktree.
+To reuse an already prepared environment during local development, use
+`--environment-mode current` (on NVIDIA this skips the per-revision builds, so
+only cases that do not require prebuilt CUDA libraries can run; a full sm100
+comparison requires the default `venv` mode).
 
 The output directory contains revision-local JSON results and logs, setup logs,
 the structured comparison, and a Markdown summary. When the merge base does not
 contain the suite, the comparison degrades to a candidate-only bootstrap
 because no compatible baseline exists.
 
-See the [CI documentation](../../test/ci/README.md#registration-level-kernel-benchmarks)
-for GitHub Actions triggers, artifacts, pull request comments, and runner setup.
+For more information about GitHub Actions triggers, artifacts, pull request
+comments, and runner setup, see the
+[CI documentation](../../test/ci/README.md#registration-level-kernel-benchmarks).
+
+## NVIDIA SM100 suite
+
+`nvidia/sm100.json` targets B200 and GB200 (`vendor` `nvidia`, `arch` `10.0`).
+Its case IDs start with `nvidia.sm100.`, followed by the model, family, and
+mode. The cases keep the model shapes of the gfx950 suite without its Gluon
+registrations, IDs, and policies. A case belongs in this suite only when SM100
+resolves it to an NVIDIA-capable kernel; a case that would time a PyTorch
+reference stays out.
+
+The `NVIDIA Kernel Benchmark` workflow and `K8s Dispatch` run this suite
+manually. The base/candidate comparison prepares CUDA or ROCm environments
+according to the selected suite's vendor; in the default `venv` mode on NVIDIA,
+it compiles `tokenspeed-kernel` in editable mode inside both worktrees
+(requiring `nvcc` and adding build time). Because `--environment-mode current`
+leaves both worktrees without the compiled CUDA libraries, only cases that need
+no prebuilt CUDA library can run in that mode, and a full sm100 comparison
+requires the default `venv` mode. For a local run on a B200 or GB200 node, use
+an environment built for the checked-out revision:
+
+```bash
+python3 -m tokenspeed_kernel.benchmark.ci \
+  --suite tokenspeed-kernel/benchmarks/nvidia/sm100.json \
+  --revision "$(git rev-parse HEAD)" \
+  --case-filter '^nvidia\.sm100\.dsv41_flash\.' \
+  --output /tmp/tokenspeed-kernel-sm100-result.json
+```
+
+Omit `--case-filter` to run every group. For each case, check that `status` is
+`success`, that `registration_name` is the intended NVIDIA kernel, and that
+`correctness` passed where the case validates. On other hardware every case
+reports `environment_invalid` without timing.
+
+The regression limits in this suite are placeholders, not measurements. Before
+a pull request gate uses them, run the suite in several separate processes of
+one revision on the gating hardware, and set each case's limits and the suite's
+`min_regression_absolute_us` from the process-to-process spread of the medians.

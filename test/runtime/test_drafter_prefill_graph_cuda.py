@@ -124,7 +124,10 @@ def _capture(drafter: Eagle, backend: ToyBackend, buckets) -> None:
     from types import SimpleNamespace
 
     bind_greedy_backend(
-        drafter, SimpleNamespace(prefill_only=False, spec_draft_tree=None)
+        drafter,
+        SimpleNamespace(
+            prefill_only=False, spec_draft_tree=None, enable_adaptive_verify=False
+        ),
     )
     assert drafter.runtime_states.point_proposals
     capture = capture_input(

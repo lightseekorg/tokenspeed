@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import subprocess
 import sys
 import textwrap
@@ -11,7 +31,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from tokenspeed_kernel.ops.communication.iris import iris_all_reduce_max_bytes
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import ArchVersion, PlatformInfo, current_platform
 
 from tokenspeed.runtime.distributed.comm_backend import auto as auto_module
 from tokenspeed.runtime.distributed.comm_backend import iris as iris_module
@@ -112,6 +132,20 @@ def test_word_max_is_not_prepared_for_a_group_its_kernel_does_not_serve():
     backend = IrisBackend(Mock())
     assert not backend.prepare_word_max((0, 1), 1024)
     assert not backend.try_word_max(torch.zeros(4, dtype=torch.int64), (0, 1))
+
+
+def test_broadcast_past_one_round_keeps_rccl():
+    """A rank-zero broadcast that the Lamport mailboxes cannot send in one
+    round keeps RCCL, and nothing is allocated for it."""
+    from tokenspeed_kernel.ops.communication.iris import IRIS_BROADCAST_MAX_BYTES
+
+    backend = IrisBackend(Mock())
+    group = tuple(range(8))
+    assert not backend.prepare_broadcast(group, IRIS_BROADCAST_MAX_BYTES + 16)
+    assert not backend.prepare_broadcast((0, 1), 16)
+    assert not backend.broadcast_from_first_rank(
+        torch.zeros(4, dtype=torch.int32), group
+    )
 
 
 def test_iris_ordinary_all_reduce_serves_the_group_window(monkeypatch):
@@ -301,7 +335,7 @@ def test_public_preparation_preserves_capacities(backend, monkeypatch):
 
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setitem(global_server_args_dict, "mapping", None)
@@ -492,7 +526,7 @@ def test_amd_collection_past_iris_capacity_uses_grouped_rccl(
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     tensors = (
         torch.empty(384 * 1024, dtype=torch.bfloat16),
@@ -608,7 +642,7 @@ def test_acquire_all_reduce_outputs_preserves_trtllm(backend, monkeypatch):
 def test_symmetric_outputs_route_back_to_iris(backend, monkeypatch, num_outputs):
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     backend._iris.can_reduce_outputs.return_value = True
@@ -625,7 +659,7 @@ def test_prepared_symmetric_outputs_bypass_default_size_gate(backend, monkeypatc
     monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
     monkeypatch.setattr(
         "tokenspeed.runtime.distributed.comm_backend.auto.current_platform",
-        lambda: SimpleNamespace(is_amd=True),
+        lambda: SimpleNamespace(is_amd=True, arch_version=ArchVersion(9, 5)),
     )
     backend._iris.can_reduce_outputs.return_value = True
     outputs = (
@@ -637,6 +671,42 @@ def test_prepared_symmetric_outputs_bypass_default_size_gate(backend, monkeypatc
     assert backend.all_reduce(outputs, (0, 1)) is outputs
     backend._iris.all_reduce.assert_called_once_with(outputs, (0, 1), op=None)
     backend._nccl.all_reduce_two.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("arch", "reaches"),
+    [
+        (ArchVersion(9, 5), True),
+        (ArchVersion(12, 5), True),
+        (ArchVersion(12, 0), False),
+    ],
+    ids=["gfx950", "gfx1250", "gfx1201"],
+)
+def test_iris_all_reduce_needs_iris_kernels(backend, monkeypatch, arch, reaches):
+    # Without Iris kernels the runtime stays unprepared even where the heap
+    # maps the world.
+    platform = PlatformInfo(
+        vendor="amd",
+        arch_version=arch,
+        device_name="test",
+        device_count=2,
+        total_memory=32 << 30,
+        memory_bandwidth=0.0,
+        sm_count=1,
+        max_threads_per_sm=0,
+        max_shared_memory_per_sm=0,
+    )
+    monkeypatch.setattr(auto_module, "current_platform", lambda: platform)
+    # The verdict needs a process group; this single-node world is mapped.
+    monkeypatch.setattr(backend, "_iris_maps_world", lambda: True)
+    monkeypatch.setitem(global_server_args_dict, "force_deterministic_rsag", False)
+    monkeypatch.setitem(global_server_args_dict, "batch_invariant_collectives", False)
+    monkeypatch.setitem(global_server_args_dict, "mapping", None)
+    backend._trtllm_ar.has_trtllm_ar.return_value = False
+    backend._iris.prepare_all_reduce_runtime.return_value = True
+
+    assert backend.prepare_all_reduce_runtime((0, 1), torch.bfloat16) is reaches
+    assert backend._iris.prepare_all_reduce_runtime.called is reaches
 
 
 # ---- The one routing decision ----------------------------------------------

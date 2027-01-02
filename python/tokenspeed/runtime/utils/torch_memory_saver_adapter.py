@@ -27,10 +27,10 @@ import socket
 import time
 from abc import ABC
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from threading import RLock
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
 
@@ -200,7 +200,10 @@ _NAMED_REGION_POOLS = {
     "runtime_states": "persistent_buffers",
     "attention_state": "persistent_buffers",
     "workspace": "persistent_buffers",
+    "kernel_state": "persistent_buffers",
 }
+# Without a saver, retained kernel state keeps out of transient segments.
+_UNMANAGED_KERNEL_STATE_POOLS: dict[int, torch.cuda.MemPool] = {}
 
 # PTA uses a CPU Torch build. Keep its allocator independent of CUDA libraries.
 if not (
@@ -305,7 +308,7 @@ class TorchMemorySaverAdapter(ABC):
         if not has_device_regions:
             yield
             return
-        guard = nullcontext()
+        guard: AbstractContextManager[Any] = nullcontext()
         if torch.device(device).type == "cuda" and torch.cuda.is_available():
             guard = _non_expandable_allocation(empty_cache=True)
         with guard, self.region(tag="kv_cache", enable_cpu_backup=enable_cpu_backup):
@@ -515,10 +518,36 @@ class _TorchMemorySaverAdapterReal(TorchMemorySaverAdapter):
 class _TorchMemorySaverAdapterNoop(TorchMemorySaverAdapter):
     @contextmanager
     def named_region(self, name: str):
-        """Validate the owner name while leaving its allocations unmanaged."""
+        """Validate the owner name; only kernel state leaves the default pool.
+
+        Kernel state is allocated once, before capture, and never freed. Its
+        own pool keeps it out of segments that transients leave free, which
+        startup could otherwise not release. A capture keeps its allocations.
+        """
         if name not in _NAMED_REGION_POOLS:
             raise KeyError(name)
-        yield
+        # Ascend's CPU Torch build and CPU-only hosts have no CUDA pool to take.
+        if (
+            name != "kernel_state"
+            or not torch.cuda.is_available()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            yield
+            return
+        device = torch.cuda.current_device()
+        pool = _UNMANAGED_KERNEL_STATE_POOLS.get(device)
+        if pool is None:
+            pool = _UNMANAGED_KERNEL_STATE_POOLS[device] = torch.cuda.MemPool()
+        # Torch records to one pool once; nested kernel state already lands in it.
+        if _active_buffer_pool.get() is pool:
+            yield
+            return
+        token = _active_buffer_pool.set(pool)
+        try:
+            with torch.cuda.use_mem_pool(pool, device):
+                yield
+        finally:
+            _active_buffer_pool.reset(token)
 
     @contextmanager
     def kv_persistent_region(self):

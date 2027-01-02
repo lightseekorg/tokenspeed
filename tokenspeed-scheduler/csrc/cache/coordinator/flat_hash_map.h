@@ -90,19 +90,32 @@ public:
         rehash(capacity);
     }
 
+    // The empty key is never stored; Find and Erase report it absent without
+    // probing.
     Mapped* Find(const Key& key) {
-        if (size_ == 0) {
+        if (size_ == 0 || Traits::IsEmpty(key)) {
             return nullptr;
         }
         Slot& slot = slots_[position(key)];
         return Traits::IsEmpty(slot.key) ? nullptr : &slot.mapped;
     }
     const Mapped* Find(const Key& key) const {
-        if (size_ == 0) {
+        if (size_ == 0 || Traits::IsEmpty(key)) {
             return nullptr;
         }
         const Slot& slot = slots_[position(key)];
         return Traits::IsEmpty(slot.key) ? nullptr : &slot.mapped;
+    }
+    // The value at `key`, failing explicitly when absent (or empty).
+    Mapped& At(const Key& key) {
+        Mapped* found = Find(key);
+        _assert(found != nullptr, "key not present in FlatHashMap");
+        return *found;
+    }
+    const Mapped& At(const Key& key) const {
+        const Mapped* found = Find(key);
+        _assert(found != nullptr, "key not present in FlatHashMap");
+        return *found;
     }
     bool contains(const Key& key) const { return Find(key) != nullptr; }
 
@@ -129,7 +142,7 @@ public:
     Mapped& operator[](const Key& key) { return *TryEmplace(key, Mapped{}).first; }
 
     bool Erase(const Key& key) {
-        if (size_ == 0) {
+        if (size_ == 0 || Traits::IsEmpty(key)) {
             return false;
         }
         std::size_t hole = position(key);

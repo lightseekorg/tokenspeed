@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Tests for draft-to-target wiring.
 
 Model-to-model wiring (shared embed/head, EAGLE3 capture ids) happens in
@@ -489,7 +509,9 @@ def test_create_model_runner_builds_the_draft_where_it_is_used(
         is_last_pp_rank=is_last_pp_rank,
         attn=SimpleNamespace(world_group=STAGE_GROUP),
     )
-    server_args = SimpleNamespace(speculative_algorithm=spec_algo, mapping=mapping)
+    server_args = SimpleNamespace(
+        speculative_algorithm=spec_algo, mapping=mapping, enable_eplb=False
+    )
     with (
         mock.patch.object(factory, "ModelRunner", _RecordingRunner),
         mock.patch.object(
@@ -934,7 +956,9 @@ def _draft_locations() -> SimpleNamespace:
         return out
 
     return SimpleNamespace(
-        group_ids=("full_attention",), draft_write_locations_uniform=resolve
+        group_ids=("full_attention",),
+        decode_window_locations=lambda: torch.arange(100, 104),
+        draft_write_locations_uniform=resolve,
     )
 
 
@@ -977,7 +1001,7 @@ def _sink_dflash(
     drafter._sink_tokens = 0
     drafter.input_buffers = SimpleNamespace(positions_buf=torch.arange(16))
     drafter.attn_backend = _draft_locations()
-    drafter.spec_num_tokens = 2
+    drafter.spec_num_tokens = drafter.draft_query_width = 2
     drafter.context_starts_buf = torch.zeros(2, dtype=torch.int64)
     drafter.context_locs_buf = torch.zeros(4, dtype=torch.int64)
     return drafter
@@ -1137,7 +1161,7 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     monkeypatch.setattr(torch.cuda, "is_available", lambda: capturing)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     drafter = DFlash.__new__(DFlash)
-    drafter.spec_num_tokens = 4
+    drafter.spec_num_tokens = drafter.draft_query_width = 4
     drafter.input_buffers = SimpleNamespace(
         input_lengths_buf=torch.tensor([4]),
         req_pool_indices_buf=torch.tensor([0]),
@@ -1152,6 +1176,7 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     backend = SimpleNamespace(
         draft_write_locations_uniform=lambda out, starts, width: out.copy_(locations),
         extend_span_locations=lambda: locations,
+        decode_window_locations=lambda: locations,
     )
     # The write locations come from the DRAFT's own router: the pages belong
     # to the draft's cache group, which is a group of its own when its
@@ -1161,6 +1186,7 @@ def test_context_cache_ownership_preserves_prefix_lengths(
     drafter.attn_backend = object() if producer_owned else shared
     ctx = SimpleNamespace(
         dspark_context_producer=object() if producer_owned else None,
+        adaptive_verify_layout=None,
         bs=1,
         num_extends=num_extends,
         input_num_tokens=4,
@@ -1442,6 +1468,16 @@ def test_unsupported_stream_fails_before_installing_capture(dflash_model):
     with pytest.raises(ValueError, match="only supply 'prefix'"):
         dflash_model.configure_target(target, None)
     setter.assert_not_called()
+
+
+@pytest.mark.parametrize("rows", [slice(None), slice(0, 4), slice(-4, None)])
+def test_decode_continuation_owns_its_counts_even_when_all_are_positive(rows):
+    for counts in ([0, 3, 0, 2], [4, 3, 1, 2]):
+        accepted = torch.tensor(counts, dtype=torch.int32)
+        lengths = drafter_accept_lengths(accepted, rows)
+        assert lengths.tolist() == [max(1, count) for count in counts]
+        lengths.zero_()
+        assert accepted.tolist() == counts
 
 
 def test_the_drafter_continues_each_decode_request_from_at_least_one_token():

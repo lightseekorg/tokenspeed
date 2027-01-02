@@ -27,6 +27,7 @@ point (``execute``) rather than a hand-built dispatcher.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +44,8 @@ from tokenspeed.runtime.engine.scheduler_utils import cache_ops_from_plan
 from tokenspeed.runtime.execution.device import DeviceHandle, DeviceRole
 from tokenspeed.runtime.execution.model_executor import ModelExecutor
 from tokenspeed.runtime.execution.types import PlannedForward
+
+register_cuda_ci(est_time=5, suite="runtime-1gpu")
 
 
 def _execute(handle, plan, planned):
@@ -157,7 +160,7 @@ def test_decode_node_triggers_the_receive_from_the_plan_stream():
     executor.default_stream = SimpleNamespace(
         wait_stream=lambda stream: trace.append(("wait", stream))
     )
-    executor.zero_cache_pages = lambda pages: trace.append("zero")
+    executor.zero_cache_pages = lambda pages, *, stream: trace.append(("zero", stream))
     executor.device_module = SimpleNamespace(
         Event=lambda: SimpleNamespace(
             record=lambda stream: trace.append(("record", stream)),
@@ -175,7 +178,7 @@ def test_decode_node_triggers_the_receive_from_the_plan_stream():
     assert pending is None
     assert trace == [
         "settle",
-        "zero",
+        ("zero", executor.default_stream),
         ("wait", executor.execution_stream),
         ("record", executor.default_stream),
         ("slots", [3]),
@@ -343,11 +346,17 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         def prepare_request_state(self, *args) -> None:
             pass
 
+        def on_slots_reset(self, slots) -> None:
+            pass
+
         def prepare_round_sampling(self, *args) -> None:
             pass
 
         def finish_round(self, ctx, graph_bs) -> None:
             trace.append("finish_round")
+
+        def observe_round_outcomes(self, *args, **kwargs) -> None:
+            pass
 
         def complete_round(self) -> None:
             trace.append("complete_round")
@@ -385,9 +394,10 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         Event=_Event,
     )
     executor.execution_stream = SimpleNamespace(wait_stream=lambda _s: None)
-    executor.default_stream = object()
+    executor.default_stream = SimpleNamespace(query=lambda: True)
     executor.log_step = 0
     executor.config = SimpleNamespace(
+        enable_adaptive_verify=False,
         output_length=1,
         query_shard_size=1,
         query_shard_rank=0,
@@ -417,6 +427,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         skips_incomplete_prefill_outputs = False
 
     executor.attn_backend = _Backend()
+    executor.draft_attn_backend = None
     executor.model_runner = SimpleNamespace(
         mapping=SimpleNamespace(requires_forward_coordination=False)
     )

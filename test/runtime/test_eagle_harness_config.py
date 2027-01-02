@@ -131,7 +131,7 @@ class TestEagleHarnessConfig:
             ),
             (
                 ("EAGLE4", 1, 15, 16),
-                {**chain, **sampled, "sampling_backend": "triton_full"},
+                {**chain, **sampled, "sampling_backend": "deepinfer"},
                 "flashinfer or triton",
             ),
             (

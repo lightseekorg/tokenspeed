@@ -122,7 +122,7 @@ def test_fp8_kv_b_without_block_scales_is_refused():
     assert attn.w_kc is None and attn.w_vc is None
 
 
-def test_ue8m0_scaled_kv_b_is_refused():
+def test_mxfp8_kv_b_is_dequantized_with_its_exponent_scales():
     attn = _Attention(
         Mxfp8Config(
             is_checkpoint_fp8_serialized=True,
@@ -131,9 +131,19 @@ def test_ue8m0_scaled_kv_b_is_refused():
             scale_fmt="ue8m0",
         )
     )
+    gen = torch.Generator().manual_seed(0)
+    weight = torch.randn(HEADS * (NOPE + VDIM), LATENT, generator=gen)
+    attn.kv_b_proj.weight.data.copy_(weight.to(torch.float8_e4m3fn))
+    exponents = torch.randint(
+        120, 134, attn.kv_b_proj.weight_scale_inv.shape, generator=gen
+    )
+    attn.kv_b_proj.weight_scale_inv.data.copy_(exponents.to(torch.uint8))
 
-    with pytest.raises(NotImplementedError, match="float scales"):
-        absorb_mla_kv_b_proj(attn)
+    absorb_mla_kv_b_proj(attn)
+
+    scales = torch.exp2(exponents.float() - 127).repeat_interleave(32, 1)
+    dequantized = attn.kv_b_proj.weight.float() * scales
+    _assert_absorbed(attn, dequantized.to(torch.bfloat16))
 
 
 def test_deepseek_v3_post_load_refuses_a_per_tensor_fp8_kv_b():
@@ -178,6 +188,32 @@ def _glm5_post_load(attn: nn.Module) -> None:
     lm.model = nn.Module()
     lm.model.layers = nn.ModuleList([layer])
     lm.post_load_weights()
+
+
+def test_glm5_post_load_pads_the_fp8_qkv_projection():
+    """The block-scaled FP8 GEMM needs whole blocks of 128 output channels. The
+    loaders of a checkpoint and of dummy weights both come here before a decode
+    launch packs the projection."""
+    rows = 2624  # GLM-5's q, kv and rope channels: 20.5 blocks
+    attn = _dsa_attention(GlmMoeDsaAttention)
+    attn.kv_b_proj.weight.data.normal_()
+    attn.fused_qkv_a_proj_with_mqa = ReplicatedLinear(
+        LATENT,
+        rows,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=_fp8_config([BLOCK, BLOCK]),
+        prefix="fused_qkv_a_proj_with_mqa",
+    )
+    loaded = torch.randn(rows, LATENT).to(torch.float8_e4m3fn)
+    attn.fused_qkv_a_proj_with_mqa.weight.data.copy_(loaded)
+
+    _glm5_post_load(attn)
+
+    padded = attn.fused_qkv_a_proj_with_mqa.weight
+    assert padded.shape == (2688, LATENT)
+    assert torch.equal(padded[:rows], loaded)
+    assert not padded[rows:].float().any()
 
 
 @pytest.mark.parametrize(

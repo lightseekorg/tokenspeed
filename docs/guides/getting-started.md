@@ -154,7 +154,7 @@ To select a particular ROCm nightly, pin `tokenspeed`, `tokenspeed-kernel`, and
 versions are available there.
 
 For the nightly publication schedule, replacement behavior, and recovery
-instructions, see [Nightly releases](../operations/weekly-release.md#nightly-releases).
+instructions, see [Nightly releases](../operations/component-release.md#nightly-releases).
 
 ### From source
 
@@ -172,16 +172,27 @@ activated Python 3.11 or later environment:
    cd tokenspeed
    ```
 
-2. Install the Python runtime as an editable package:
+2. Install the build tools required by the non-isolated editable installs:
 
    ```bash
    export PIP_BREAK_SYSTEM_PACKAGES=1
-   pip install -e "./python" --no-build-isolation
+   pip install "setuptools==83.0.0" wheel
    ```
 
-3. Install the kernel package. Its Python package metadata installs the
+   For CUDA builds in any active environment that does not already have the
+   CUDA build dependencies installed (including a fresh virtual environment
+   inside the runner container), install them before the non-isolated editable
+   install, or omit `--no-build-isolation` so `pip` provisions them in an
+   isolated build environment:
+
+   ```bash
+   pip install -r tokenspeed-kernel/python/requirements/cuda.txt
+   ```
+
+3. Install the kernel package first. Its Python package metadata installs the
    selected backend dependencies automatically, including the backend's
-   Mooncake build:
+   Mooncake build. Installing the local package before the runtime also
+   satisfies the runtime's development-version dependency floor:
 
    ```bash
    pip install -e tokenspeed-kernel/python/ --no-build-isolation
@@ -192,6 +203,12 @@ activated Python 3.11 or later environment:
 
    ```bash
    pip install -e tokenspeed-engine/
+   ```
+
+5. Install the Python runtime as an editable package:
+
+   ```bash
+   pip install -e "./python" --no-build-isolation
    ```
 
 <a id="verify"></a>
@@ -216,13 +233,16 @@ readiness, and verify inference with an API request. For model-specific launch
 configurations, see [Model recipes](../recipes/models.md).
 
 <a id="amd-rdna4-gfx1201"></a>
-### Optional: Launch on AMD RDNA4 (`gfx1201`)
+<a id="amd-rdna3-gfx1100"></a>
+### Optional: Launch on AMD RDNA3 (`gfx1100`) or RDNA4 (`gfx1201`)
 
-`gfx1201` devices, including the Radeon AI PRO R9700, use the existing portable
-Triton kernels and ROCm library implementations. Install a ROCm PyTorch build
-that includes `gfx1201` device support. Dense BF16 inference is the initial
-supported path. TokenSpeed does not enable the `gfx950` and `gfx1250`
-specialized kernels for this architecture.
+`gfx1100` devices, including the Radeon PRO W7900, and `gfx1201` devices,
+including the Radeon AI PRO R9700, use the existing portable Triton kernels and
+ROCm library implementations. Install a ROCm PyTorch build that includes device
+support for your architecture. Dense BF16 inference is the initial supported
+path. TokenSpeed does not enable the `gfx950` and `gfx1250` specialized kernels
+for these architectures. `gfx1100` has no FP8 matrix instructions, and FP8
+checkpoints are untested there.
 
 For a small single-GPU model, start with Triton attention and eager execution:
 
@@ -238,9 +258,17 @@ tokenspeed serve Qwen/Qwen3-0.6B \
 
 Use `Qwen/Qwen3-0.6B` as the model name when verifying this server with the API
 request in [Launching a server](launching.md#minimal-launch). Architecture
-detection reports RDNA4 separately
-from CDNA4/CDNA5. CDNA-specific matrix and async-copy capabilities remain
-disabled for `gfx1201`.
+detection reports RDNA3 and RDNA4 separately from CDNA4/CDNA5. CDNA-specific
+matrix and async-copy capabilities remain disabled for `gfx1100` and `gfx1201`.
+
+On a 32 GB card, the CUDA graph reserve or the request limit can leave no
+room for the KV cache at startup. Try a lower `--max-num-seqs` or, if the
+reserve includes prefill graphs, `--disable-prefill-graph`. Shortening the
+context can require more requests for the same prefill token budget.
+Qwen4 models with a predictive latent embedding (PLE) table also need it in
+host memory on one card: pass
+`--hf-overrides '{"ple_offload_embedding": true}'` (see
+[Override the model configuration](../recipes/qwen3-8-flash-next.md#override-the-model-configuration)).
 
 <a id="ascend-npu"></a>
 ### Optional: Launch on Ascend NPU

@@ -90,6 +90,10 @@ def config(case):
         if case == 3
         else ts.SchedulerConfig.HostWritePolicy.WriteThrough
     )
+    if case == 2:
+        # Write-through streaming to Host states its store hold; 0 holds none.
+        cfg.host_store_hold_max_plans = 0
+        cfg.host_store_hold_max_blocks = 0
     packed = case in (1, 3, 4)
     groups = [
         ts.CacheGroupConfig(

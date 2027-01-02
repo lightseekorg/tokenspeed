@@ -57,7 +57,10 @@ from tokenspeed.runtime.distributed.comm_ops import (
     token_all_gather,
     token_all_gather_rows,
 )
-from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
+from tokenspeed.runtime.execution.breakable_cuda_graph import (
+    break_point,
+    slice_to_real_tokens,
+)
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
@@ -329,9 +332,13 @@ class PagedAttention(nn.Module):
         )
         if rmsnorm_output_gate is None or in_kernel:
             return output
+        # A padded prefill-graph replay holds the gate as a view of the whole
+        # captured bucket, while a backend that runs its kernel on the real
+        # tokens returns only those leading rows: narrow the gate to them.
+        (gate,) = slice_to_real_tokens(output.shape[0], rmsnorm_output_gate.gate)
         return weightless_rmsnorm_gated_sigmoid(
             output.contiguous(),
-            rmsnorm_output_gate.gate,
+            gate,
             self.tp_q_head_num,
             self.v_head_dim,
             rmsnorm_output_gate.eps,
@@ -346,6 +353,27 @@ class PagedAttention(nn.Module):
         if not ctx.forward_mode.is_decode():
             return None
         return ctx.attn_backend.decode_kv_view(self, ctx.token_to_kv_pool)
+
+    def fp8_extend_target(self, ctx: ForwardContext, rows: int) -> HeadKVCache | None:
+        """Expose the unscaled FP8 write target when every input row has a local slot."""
+        backend = ctx.attn_backend
+        if not backend.can_prepare_cached_extend(self):
+            return None
+        if self.fp8_kv_scales is not None or backend.cache_placement(self) is not None:
+            return None
+        slots = backend.forward_write_locations(self, ctx.forward_mode)
+        if slots.shape != (rows,) or not slots.is_contiguous():
+            return None
+        cache = self._local_target(slots, ctx)
+        if (
+            not isinstance(cache, HeadKVCache)
+            or cache.scales is not None
+            or cache.format is not KVCacheFormat.FP8
+            or not cache.k_cache.is_contiguous()
+            or not cache.v_cache.is_contiguous()
+        ):
+            return None
+        return cache
 
     def prologue(
         self,
@@ -364,15 +392,11 @@ class PagedAttention(nn.Module):
             The prepared query, and the key/value rows unless the forward
             decodes (decode attention reads the cache).
         """
-        norm, rotary = self._steps(positions)
         return gqa_prologue(
             q,
             k,
             v,
-            norm=norm,
-            rotary=rotary,
-            cache=self._write_target(q, ctx),
-            query_dtype=ctx.attn_backend.query_dtype(self, ctx.forward_mode, q.dtype),
+            **self.prologue_request(q, positions, ctx),
             return_kv=not ctx.forward_mode.is_decode(),
             solution=None,
             override=None,
@@ -388,7 +412,7 @@ class PagedAttention(nn.Module):
         ctx: ForwardContext,
     ) -> None:
         """The prologue's head steps, writing K/V to ``slots`` (0 for a padded row)."""
-        norm, rotary = self._steps(positions)
+        norm, rotary = self.head_steps(positions)
         gqa_prologue(
             q,
             k,
@@ -458,7 +482,26 @@ class PagedAttention(nn.Module):
             override=None,
         )
 
-    def _steps(
+    def prologue_request(
+        self, rows: torch.Tensor, positions: torch.Tensor | None, ctx: ForwardContext
+    ) -> dict[str, object]:
+        """This layer's head steps, cache target and query dtype for ``rows``.
+
+        The keywords ``gqa_prologue`` takes, for a kernel that folds another
+        step into the prologue; pass its query to :meth:`forward` without K
+        and V.
+        """
+        norm, rotary = self.head_steps(positions)
+        return {
+            "norm": norm,
+            "rotary": rotary,
+            "cache": self._write_target(rows, ctx),
+            "query_dtype": ctx.attn_backend.query_dtype(
+                self, ctx.forward_mode, rows.dtype
+            ),
+        }
+
+    def head_steps(
         self, positions: torch.Tensor | None
     ) -> tuple[HeadNorm | None, Rotary | None]:
         norm = self.qk_norm

@@ -33,6 +33,7 @@ from tokenspeed_kernel_amd._extern import (
     release_wait_vmem,
     wave_uniform_i32,
 )
+from tokenspeed_kernel_amd._scratch import warmed_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
 from tokenspeed_kernel_amd.ops.gfx950._xcd import _remap_xcd
 from tokenspeed_kernel_amd.ops.gfx950.attention._common import (
@@ -82,7 +83,6 @@ _DECODE_MAX_BLOCK_M = 64
 # Sliding windows, or contexts, of at most this many pages are short: their
 # rows take one-wave work-groups, and their split counts follow the pages.
 _SHORT_WINDOW_PAGES = 16
-_SLIDING_SPLIT_COUNTERS: dict[tuple[int, int, int, int], torch.Tensor] = {}
 
 
 # ===-----------------------------------------------------------------------===#
@@ -268,7 +268,6 @@ class AttentionProgram:
     k_cache_ptr: gl.tensor
     v_cache_ptr: gl.tensor
     page_table_ptr: gl.tensor
-    cache_seqlens_ptr: gl.tensor
     mid_o_ptr: gl.tensor
     mid_lse_ptr: gl.tensor
     batch: gl.tensor
@@ -291,7 +290,6 @@ class AttentionProgram:
         k_cache_ptr,
         v_cache_ptr,
         page_table_ptr,
-        cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
         batch,
@@ -311,7 +309,6 @@ class AttentionProgram:
         self.k_cache_ptr = k_cache_ptr
         self.v_cache_ptr = v_cache_ptr
         self.page_table_ptr = page_table_ptr
-        self.cache_seqlens_ptr = cache_seqlens_ptr
         self.mid_o_ptr = mid_o_ptr
         self.mid_lse_ptr = mid_lse_ptr
         self.batch = batch
@@ -400,7 +397,6 @@ class AttentionProgram:
             k_cache_ptr,
             v_cache_ptr,
             page_table_ptr,
-            cache_seqlens_ptr,
             mid_o_ptr,
             mid_lse_ptr,
             batch,
@@ -1732,22 +1728,16 @@ def _sliding_split_counters(
     Reusing that warmed allocation keeps the otherwise redundant ``zeros``
     launch out of every replay; the last-arriving split resets every counter.
     Batch size is part of the key, so independently captured graph shapes do
-    not alias one another.
+    not alias one another. A capture without that warmup zeroes its own
+    counters inside the graph.
     """
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
-    stream_id = int(torch.cuda.current_stream(device_index).cuda_stream)
-    key = (device_index, stream_id, num_requests, head_blocks)
-    counters = _SLIDING_SPLIT_COUNTERS.get(key)
-    if counters is None:
-        counters = torch.zeros(
-            (num_requests, head_blocks),
-            device=q.device,
-            dtype=torch.int32,
-        )
-        _SLIDING_SPLIT_COUNTERS[key] = counters
-    return counters
+    return warmed_stream_scratch(
+        ("mha_sliding_split_counters", num_requests, head_blocks),
+        q.device,
+        lambda: torch.zeros(
+            (num_requests, head_blocks), device=q.device, dtype=torch.int32
+        ),
+    )
 
 
 def _full_decode_stages(
@@ -2409,7 +2399,6 @@ def _locate_balanced(
         k_cache_ptr,
         v_cache_ptr,
         page_table_ptr,
-        cache_seqlens_ptr,
         mid_o_ptr,
         mid_lse_ptr,
         request,

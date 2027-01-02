@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import compile_ahead, gl, gluon, tl
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 cdna4 = gl.amd.cdna4
 _BLOCK_H = gl.constexpr(8192)
@@ -322,6 +323,7 @@ def _attn_res_launch_metadata(grid, kernel, args):
     return {"name": kernel.name, "bytes": grid[0] * args["H"] * tensors_per_element * 2}
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_attn_res_launch_metadata)
 def gluon_attn_res_fwd_gfx950(
     layer_residual,
@@ -535,18 +537,46 @@ def attn_res_rmsnorm_gfx950(
     if warmup:
         # Graph capture can fuse this layer, so it need not visit the ordinary
         # small-batch kernel that an eager serving tail reaches later.
-        variants = [(1, 4)] if num_valid_blocks <= 1 else [(1, 4), (1, 8)]
-        if num_valid_blocks >= _DECODE_CHUNK_MIN_BLOCKS:
-            variants.append((_DECODE_CHUNK, _DECODE_CHUNK_WARPS))
-        for variant_chunk, warps in variants:
-            compile_ahead(
-                gluon_attn_res_fwd_gfx950,
-                *launch_args,
-                **(
+        def prepare(valid_blocks, options):
+            variants = [(1, 4)] if valid_blocks <= 1 else [(1, 4), (1, 8)]
+            if valid_blocks >= _DECODE_CHUNK_MIN_BLOCKS:
+                variants.append((_DECODE_CHUNK, _DECODE_CHUNK_WARPS))
+            for variant_chunk, warps in variants:
+                compile_ahead(
+                    gluon_attn_res_fwd_gfx950,
+                    *launch_args,
+                    **(
+                        options
+                        | {
+                            "NUM_WARPS": warps,
+                            "num_warps": warps,
+                            "CHUNK": variant_chunk,
+                        }
+                    ),
+                )
+
+        prepare(num_valid_blocks, launch_kwargs)
+        if (
+            block_write_idx >= 0
+            and num_valid_blocks < 11
+            and output_rms_weight is not None
+            and delta is None
+        ):
+            # A large prefill can fuse every mix between snapshot writes.
+            # A short final chunk reads the newly appended bank directly,
+            # with or without a pending attention delta. The prefix serves
+            # as the delta's layout here. No extra updates are launched.
+            for has_delta in (False, True):
+                prepare(
+                    num_valid_blocks + 1,
                     launch_kwargs
-                    | {"NUM_WARPS": warps, "num_warps": warps, "CHUNK": variant_chunk}
-                ),
-            )
+                    | {
+                        "N": num_valid_blocks + 2,
+                        "BLOCK_WRITE_IDX": 0,
+                        "WRITE_BLOCK": False,
+                        "HAS_DELTA": has_delta,
+                    },
+                )
     gluon_attn_res_fwd_gfx950[(tokens,)](*launch_args, **launch_kwargs)
     return output
 

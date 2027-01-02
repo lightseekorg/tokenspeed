@@ -136,7 +136,6 @@ SCORE_CHUNK = gl.constexpr(128)  # blocks a Q3 task scores per pass
 # fill the 16 rows of one MFMA, which reads each key tile once for them.
 SCORE_ROWS = gl.constexpr(4)
 SPLITS = gl.constexpr(32)
-TILE = gl.constexpr(16)
 # The tokens of a split. 17 splits hold the most attended tokens,
 # COMPRESS * TOPK_BLOCKS + COMPRESS - 1. A split that holds every token
 # it can makes few splits to publish and merge: a merge task polls 1 KiB

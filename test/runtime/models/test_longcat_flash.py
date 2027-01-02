@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Cheap LongCat-Flash model wiring tests."""
 
 import sys
@@ -582,6 +602,17 @@ class TestLongcatRowLayout:
         )
         return ctx, torch.randn(input_rows, self.HIDDEN), torch.arange(local_tokens)
 
+    @staticmethod
+    def _backbone(**attrs):
+        """A LongCat backbone without its modules: the forward reads only ``attrs``."""
+        from tokenspeed.runtime.models.longcat_flash import _RuntimeLongcatModel
+
+        model = object.__new__(_RuntimeLongcatModel)
+        torch.nn.Module.__init__(model)
+        for name, value in attrs.items():
+            setattr(model, name, value)
+        return model
+
     def _run(self, *, mapping, local_tokens: int):
         from tokenspeed.runtime.distributed import comm_manager as comm_module
 
@@ -595,7 +626,6 @@ class TestLongcatRowLayout:
     def test_final_tap_gathers_the_scattered_last_layer_rows(self):
         from tokenspeed.runtime.distributed import comm_manager as comm_module
         from tokenspeed.runtime.distributed.mapping import Mapping
-        from tokenspeed.runtime.models.longcat_flash import _RuntimeLongcatModel
 
         # attention TP 2 x DP 2, dense TP 4 and MoE EP 4: the layer output is scattered.
         mapping = Mapping(
@@ -615,13 +645,11 @@ class TestLongcatRowLayout:
             return hidden, residual
 
         # Capture index num_layers + 1 is the last layer's output, at the final norm.
-        model = SimpleNamespace(
+        model = self._backbone(
             layers=[layer], layers_to_capture=[2], _dflash_capture_idx_map={}, norm=norm
         )
         with mock.patch.multiple(comm_module, **_fake_comm_ops(mapping.rank)):
-            _, aux = _RuntimeLongcatModel.forward(
-                model, None, positions, ctx, input_embeds=hidden
-            )
+            _, aux = model.forward(None, positions, ctx, input_embeds=hidden)
 
         # This rank's two rows land in its slot of the attention-TP group's four.
         (residual,) = final_residuals
@@ -632,7 +660,6 @@ class TestLongcatRowLayout:
     def test_a_query_sharded_forward_embeds_only_its_rows(self, monkeypatch):
         from tokenspeed.runtime.execution.query_shard import QueryShardPlan
         from tokenspeed.runtime.layers import vocab_parallel_embedding as vocab_module
-        from tokenspeed.runtime.models.longcat_flash import _RuntimeLongcatModel
 
         plan = QueryShardPlan.from_forward(
             total_tokens=6, input_lengths=[6], size=2, rank=0, device="cpu"
@@ -658,10 +685,10 @@ class TestLongcatRowLayout:
             return hidden_states, hidden_states
 
         layer.comm_manager = SimpleNamespace(
-            should_fuse_input=lambda num_tokens: False,
+            should_fuse_input=lambda num_tokens, ctx: False,
             final_norm=lambda hidden, residual, ctx, norm: (hidden, None),
         )
-        model = SimpleNamespace(
+        model = self._backbone(
             embed_tokens=embedding,
             layers=[layer],
             layers_to_capture=[],
@@ -674,7 +701,7 @@ class TestLongcatRowLayout:
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
 
-        _RuntimeLongcatModel.forward(model, local_ids, None, ctx)
+        model.forward(local_ids, None, ctx)
 
         # Rank 0's vocab shard holds every id of the span.
         torch.testing.assert_close(seen[0], embedding.weight[local_ids], rtol=0, atol=0)

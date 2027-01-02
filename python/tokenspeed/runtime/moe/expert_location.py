@@ -63,6 +63,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import torch
 
 from tokenspeed.runtime.configs.model_config import ModelConfig
@@ -278,20 +279,18 @@ class ExpertLocationMetadata:
                 raise ValueError(
                     f"layer {layer_id} is outside the placement's {self.num_layers}"
                 )
-        replicas = pad_replica_table(
-            _compute_logical_to_all_physical_map(
-                new_rows, num_logical_experts=self.num_logical_experts
-            ),
+        replicas, num_valid, used = _replica_tables(
+            new_rows,
+            self.num_logical_experts,
             self.logical_to_all_physical_map.shape[-1],
         )
-        num_valid = torch.count_nonzero(replicas != -1, dim=-1).to(torch.int32)
         rank_dispatch = None
         if self._rank_dispatch_map is not None:
             # Each (layer, expert) choice depends only on that layer's
             # replicas, so only the chunk's rows are derived; every rank runs
             # the same computation on the same rows.
             rank_dispatch = compute_logical_to_rank_dispatch_physical_map(
-                logical_to_all_physical_map=replicas,
+                logical_to_all_physical_map=replicas[..., :used],
                 num_physical_experts=self.num_physical_experts,
                 ep_rank_nodes=self.ep_rank_nodes,
                 ep_rank=self.ep_rank,
@@ -497,9 +496,23 @@ class ExpertLocationMetadata:
     # -------------------------------- construction ------------------------------------
 
     @staticmethod
-    def init_trivial(server_args: ServerArgs, model_config: ModelConfig):
-        """Trivial location - logical expert i corresponds to physical expert i"""
-        common = ExpertLocationMetadata._init_common(server_args, model_config)
+    def init_trivial(
+        server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
+    ):
+        """Build trivial placement where slot i holds logical expert i % n.
+
+        Args:
+            server_args: Serving options specifying EP size and redundancy.
+            model_config: Configuration of the model whose placement is built.
+            draft: Whether this placement belongs to the draft model, selecting
+                ``draft_ep_num_redundant_experts`` when configured.
+
+        Returns:
+            A new ``ExpertLocationMetadata`` with trivial round-robin slots.
+        """
+        common = ExpertLocationMetadata._init_common(
+            server_args, model_config, draft=draft
+        )
         num_physical_experts = common["num_physical_experts"]
         model_config_for_expert_location = common["model_config_for_expert_location"]
         num_layers = model_config_for_expert_location.num_layers
@@ -514,6 +527,7 @@ class ExpertLocationMetadata:
             server_args,
             model_config,
             physical_to_logical_map=physical_to_logical_map,
+            draft=draft,
         )
 
     @staticmethod
@@ -521,22 +535,40 @@ class ExpertLocationMetadata:
         server_args: ServerArgs,
         model_config: ModelConfig,
         physical_to_logical_map,
+        *,
+        draft: bool,
     ):
+        """Build an expert placement from an explicit physical-to-logical map.
+
+        Args:
+            server_args: Serving options specifying EP size and redundancy.
+            model_config: Configuration of the model whose placement is built.
+            physical_to_logical_map: ``[layers, physical]`` tensor or array
+                mapping each physical slot to its logical expert id.
+            draft: Whether this placement belongs to the draft model, selecting
+                ``draft_ep_num_redundant_experts`` when configured.
+
+        Returns:
+            A new ``ExpertLocationMetadata`` populated from the mapping.
+        """
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
 
-        common = ExpertLocationMetadata._init_common(server_args, model_config)
+        common = ExpertLocationMetadata._init_common(
+            server_args, model_config, draft=draft
+        )
         model_config_for_expert_location = common["model_config_for_expert_location"]
         if tuple(physical_to_logical_map.shape) != (
             model_config_for_expert_location.num_layers,
             common["num_physical_experts"],
         ):
+            redundant = common["num_redundant_experts"]
             raise ValueError(
                 f"physical_to_logical_map has shape "
                 f"{tuple(physical_to_logical_map.shape)}, expected "
                 f"({model_config_for_expert_location.num_layers}, "
                 f"{common['num_physical_experts']}) for this model and "
-                f"--ep-num-redundant-experts {server_args.ep_num_redundant_experts}."
+                f"redundant experts {redundant}."
             )
         # The inverse map is built on the host and moved once with the map.
         logical_to_all_physical_map = _compute_logical_to_all_physical_map(
@@ -565,7 +597,9 @@ class ExpertLocationMetadata:
             logical_count = logical_count.sum(dim=0)
         logical_count = logical_count.cpu()
 
-        common = ExpertLocationMetadata._init_common(server_args, model_config)
+        common = ExpertLocationMetadata._init_common(
+            server_args, model_config, draft=False
+        )
         model_config_for_expert_location = common["model_config_for_expert_location"]
         num_physical_experts = common["num_physical_experts"]
         num_groups = model_config_for_expert_location.num_groups
@@ -603,21 +637,27 @@ class ExpertLocationMetadata:
         )
 
     @staticmethod
-    def _init_common(server_args: ServerArgs, model_config: ModelConfig):
+    def _init_common(
+        server_args: ServerArgs, model_config: ModelConfig, *, draft: bool
+    ):
         model_config_for_expert_location = (
             ModelConfigForExpertLocation.from_model_config(model_config)
         )
 
+        num_redundant_experts = (
+            server_args.draft_ep_num_redundant_experts
+            if draft and server_args.draft_ep_num_redundant_experts is not None
+            else server_args.ep_num_redundant_experts
+        )
         num_physical_experts = (
-            model_config_for_expert_location.num_logical_experts
-            + server_args.ep_num_redundant_experts
+            model_config_for_expert_location.num_logical_experts + num_redundant_experts
         )
         ep_size = server_args.mapping.moe.ep_size
         if ep_size <= 0 or num_physical_experts % ep_size != 0:
             raise ValueError(
                 f"{num_physical_experts} physical experts "
                 f"({model_config_for_expert_location.num_logical_experts} routed + "
-                f"{server_args.ep_num_redundant_experts} redundant) do not divide "
+                f"{num_redundant_experts} redundant) do not divide "
                 f"over ep_size={ep_size}."
             )
         num_local_physical_experts = num_physical_experts // ep_size
@@ -626,6 +666,7 @@ class ExpertLocationMetadata:
             model_config_for_expert_location=model_config_for_expert_location,
             num_physical_experts=num_physical_experts,
             num_local_physical_experts=num_local_physical_experts,
+            num_redundant_experts=num_redundant_experts,
             ep_size=ep_size,
         )
 
@@ -758,47 +799,52 @@ def _compute_logical_to_all_physical_map(
     physical_to_logical_map: torch.Tensor, num_logical_experts: int
 ) -> torch.Tensor:
     """Invert a host ``[layers, physical]`` map into ``[layers, logical, X]`` (-1 padded)."""
+    return _replica_tables(physical_to_logical_map, num_logical_experts, None)[0]
+
+
+def _replica_tables(
+    physical_to_logical_map: torch.Tensor, num_logical_experts: int, columns: int | None
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Return host replica lists, counts and the occupied column width."""
     if physical_to_logical_map.device.type != "cpu":
         raise ValueError("the inverse map is built from a host tensor")
     num_layers, num_physical_experts = physical_to_logical_map.shape
-    rows = physical_to_logical_map.tolist()
+    logical = physical_to_logical_map.numpy()
+    invalid = (logical < 0) | (logical >= num_logical_experts)
+    if invalid.any():
+        layer, slot = np.unravel_index(invalid.argmax(), logical.shape)
+        raise ValueError(
+            f"physical_to_logical_map[{layer}, {slot}] = "
+            f"{logical[layer, slot]} is not a logical expert in [0, {num_logical_experts})."
+        )
+    layers = np.arange(num_layers)[:, None]
+    counts = np.bincount(
+        (logical + layers * num_logical_experts).ravel(),
+        minlength=num_layers * num_logical_experts,
+    ).reshape(num_layers, num_logical_experts)
+    if not counts.all():
+        layer = int((counts == 0).argmax() // num_logical_experts)
+        missing = np.flatnonzero(counts[layer] == 0).tolist()
+        raise ValueError(
+            f"Layer {layer}: logical experts {missing[:8]}"
+            f"{'...' if len(missing) > 8 else ''} have no physical slot."
+        )
 
-    logical_to_all_physical_map = [
-        [[] for _ in range(num_logical_experts)] for _ in range(num_layers)
-    ]
-    for layer_id, row in enumerate(rows):
-        for physical_expert_id, logical_expert_id in enumerate(row):
-            if not 0 <= logical_expert_id < num_logical_experts:
-                raise ValueError(
-                    f"physical_to_logical_map[{layer_id}, {physical_expert_id}] = "
-                    f"{logical_expert_id} is not a logical expert in "
-                    f"[0, {num_logical_experts})."
-                )
-            logical_to_all_physical_map[layer_id][logical_expert_id].append(
-                physical_expert_id
-            )
-
-    for layer_id, layer_map in enumerate(logical_to_all_physical_map):
-        missing = [e for e, slots in enumerate(layer_map) if not slots]
-        if missing:
-            raise ValueError(
-                f"Layer {layer_id}: logical experts {missing[:8]}"
-                f"{'...' if len(missing) > 8 else ''} have no physical slot."
-            )
-
-    return torch.tensor(
-        _pad_nested_array(logical_to_all_physical_map, pad_value=-1),
-        dtype=torch.int32,
+    width = int(counts.max())
+    slots = np.empty(
+        (*counts.shape, width if columns is None else columns), dtype=np.int32
     )
-
-
-def _pad_nested_array(arr, pad_value):
-    max_len = max(len(inner) for outer in arr for inner in outer)
-    padded = [
-        [inner + [pad_value] * (max_len - len(inner)) for inner in outer]
-        for outer in arr
-    ]
-    return padded
+    if width == 1:
+        slots[..., 1:] = -1
+        slots[layers, logical, 0] = np.arange(num_physical_experts)
+    else:
+        # Stable grouping preserves physical slot order within each replica list.
+        slots.fill(-1)
+        occupied = slots[..., :width]
+        occupied[np.arange(width) < counts[..., None]] = np.argsort(
+            logical, kind="stable"
+        ).ravel()
+    return torch.from_numpy(slots), torch.from_numpy(counts.astype(np.int32)), width
 
 
 def compute_logical_to_rank_dispatch_physical_map(
@@ -808,13 +854,12 @@ def compute_logical_to_rank_dispatch_physical_map(
     ep_rank: int,
     seed: int = 42,
 ) -> torch.Tensor:
-    """Pick, for every rank, the replica it dispatches each logical expert to.
+    """Pick the replica this rank dispatches each logical expert to.
 
     Nearest first: a replica on the same GPU, then one on the same node, else a
-    seeded fair draw over all replicas so the remote ranks spread evenly. The
-    tiers are vectorized over the whole table; only the draws loop, over the
-    (layer, expert) pairs that need one, in a fixed order so every rank
-    derives the same map.
+    seeded fair draw over all replicas so the remote ranks spread evenly. Each
+    rank consumes the same draws in (layer, expert) order, including for
+    experts it can serve locally.
 
     Args:
         logical_to_all_physical_map: ``[layers, logical, X]`` replicas, -1 padded.
@@ -835,68 +880,45 @@ def compute_logical_to_rank_dispatch_physical_map(
     if not 0 <= ep_rank < num_gpus:
         raise ValueError(f"ep_rank={ep_rank} is outside the {num_gpus} EP ranks")
     num_local = num_physical_experts // num_gpus
-    # Host-side table: explicit devices, since model construction may run under a
-    # CUDA default-device context.
-    nodes = torch.tensor(list(ep_rank_nodes), dtype=torch.int64, device="cpu")
-    num_nodes = int(nodes.max().item()) + 1
-
-    replicas = logical_to_all_physical_map.cpu().to(torch.int64)
-    num_layers, num_logical_experts, max_replicas = replicas.shape
-    valid = replicas >= 0
-    gpu_of = torch.where(valid, replicas // num_local, -1)
-    node_of = torch.where(valid, nodes[gpu_of.clamp_min(0)], -1)
-
-    # For every (layer, expert): the column of the FIRST replica on each GPU
-    # and on each node, -1 if none. Built by scattering the columns from last
-    # to first, so the lowest column wins; max_replicas scatters over
-    # [layers, experts, gpus] instead of a loop over the gpus.
-    def first_replica_on(owner: torch.Tensor, count: int) -> torch.Tensor:
-        first = torch.full(
-            (num_layers, num_logical_experts, count),
-            -1,
-            dtype=torch.int64,
-            device="cpu",
-        )
-        for column in reversed(range(max_replicas)):
-            index = owner[..., column].clamp_min(0).unsqueeze(-1)
-            kept = first.gather(-1, index)
-            first.scatter_(
-                -1, index, torch.where(valid[..., column : column + 1], column, kept)
-            )
-        return first
-
-    first_on_gpu = first_replica_on(gpu_of, num_gpus)  # [L, E, G]
-    first_on_node = first_replica_on(node_of, num_nodes)[..., nodes]  # [L, E, G]
-    column = torch.where(first_on_gpu >= 0, first_on_gpu, first_on_node)
-    chosen = replicas.gather(-1, column.clamp_min(0))
-    # A single replica serves everyone; otherwise only the nearest tiers.
-    single = (valid.sum(-1) == 1).unsqueeze(-1)
-    chosen = torch.where(single, replicas[..., :1], chosen)
-    output = (
-        torch.where((column >= 0) | single, chosen, -1).permute(2, 0, 1).contiguous()
-    )
-
-    r = random.Random(seed)
-    # Pairs with a rank that has no same-node replica, in row-major order so
-    # the draws are identical on every rank.
-    for layer_id, logical_expert_id in (output == -1).any(0).nonzero().tolist():
-        column = output[:, layer_id, logical_expert_id]
-        unassigned = column == -1
-        candidates = replicas[layer_id, logical_expert_id][
-            valid[layer_id, logical_expert_id]
-        ].tolist()
-        column[unassigned] = torch.tensor(
-            _fair_choices(candidates, k=int(unassigned.sum().item()), r=r),
-            dtype=torch.int64,
-            device="cpu",
-        )
-
-    return (
-        output[ep_rank]
-        .to(torch.int32)
-        .contiguous()
-        .to(logical_to_all_physical_map.device)
-    )
+    replicas = logical_to_all_physical_map.to(device="cpu", dtype=torch.int64).numpy()
+    if replicas.max(initial=0) >= num_physical_experts:
+        raise IndexError("Replica points outside the physical expert slots")
+    chosen = replicas[..., 0].astype(np.int32, copy=True, order="C")
+    repeated = (replicas[..., 1:] >= 0).any(axis=-1)
+    if repeated.any():
+        # Restrict the nearest-owner search to replicated experts, in row-major order.
+        slots = replicas[repeated]
+        valid = slots >= 0
+        owners = np.where(valid, slots, 0) // num_local
+        _, nodes = np.unique(ep_rank_nodes, return_inverse=True)
+        locations = nodes[owners]
+        score = (locations == nodes[ep_rank]).astype(np.int8)
+        score[owners == ep_rank] = 2
+        score[~valid] = -1
+        rows = np.arange(len(slots))
+        selected = slots[rows, score.argmax(axis=1)]
+        if (nodes != nodes[ep_rank]).any():
+            # A node contributes all its ranks to a draw or none of them.
+            total = np.bincount(nodes)
+            earlier = np.bincount(nodes[:ep_rank], minlength=len(total))
+            remote = np.ones((len(slots), len(total)), dtype=bool)
+            row, col = np.nonzero(valid)
+            remote[row, locations[row, col]] = False
+            # A lone replica outside column zero is assigned by the fair draw.
+            remote[valid.sum(axis=1) == 1] = True
+            counts = remote @ total
+            indices = remote @ earlier
+            rng = random.Random(seed)
+            for i in np.flatnonzero(counts).tolist():
+                # Local owners also consume the draw so later choices stay in sync.
+                candidates = slots[i, valid[i]].tolist()
+                picks = _fair_choices(candidates, k=int(counts[i]), r=rng)
+                if remote[i, nodes[ep_rank]]:
+                    selected[i] = picks[indices[i]]
+        chosen[repeated] = selected
+    if (chosen < 0).any():
+        raise ValueError("every logical expert needs at least one physical slot")
+    return torch.from_numpy(chosen).to(logical_to_all_physical_map.device)
 
 
 def _fair_choices(arr: list, k: int, r: random.Random) -> list:
@@ -966,14 +988,37 @@ def build_expert_placement(
     Args:
         server_args: Serving options that control placement and load recording.
         model_config: Configuration for the runner whose placement is built.
-        draft: Build a separate trivial placement for a supported draft with
-            online draft EPLB enabled, or return None if that path is disabled
-            or unsupported. When false, use the target's configured placement.
+        draft: Build a separate trivial placement for a supported draft when
+            online draft EPLB or explicit draft redundancy
+            (``--draft-ep-num-redundant-experts > 0``) is enabled, or return
+            None if neither applies or the draft does not support placement.
+            When false, build the target's configured placement only when a
+            target placement option is requested.
+
+    Returns:
+        An ``ExpertLocationMetadata`` instance, or None when routing stays
+        untouched for this runner.
     """
-    if not expert_placement_requested(server_args) or (
+    draft_redundant_requested = (
         draft
-        and (not server_args.enable_eplb or server_args.eplb_balance_draft is False)
-    ):
+        and server_args.draft_ep_num_redundant_experts is not None
+        and server_args.draft_ep_num_redundant_experts > 0
+    )
+    draft_eplb_enabled = (
+        draft
+        and server_args.enable_eplb
+        and server_args.eplb_balance_draft is not False
+    )
+    target_placement_requested = (
+        server_args.ep_num_redundant_experts > 0
+        or server_args.init_expert_location != "trivial"
+        or server_args.expert_distribution_recorder_mode is not None
+        or server_args.enable_eplb
+    )
+    if draft:
+        if not (draft_eplb_enabled or draft_redundant_requested):
+            return None
+    elif not target_placement_requested:
         return None
     # Deferred: the model base imports the MoE layers, whose router imports
     # this module for its placement view.
@@ -984,7 +1029,7 @@ def build_expert_placement(
     if draft:
         if not (is_causal_lm and model_class.supports_draft_eplb):
             return None
-        if server_args.eplb_balance_draft is None:
+        if server_args.enable_eplb and server_args.eplb_balance_draft is None:
             raise ValueError(
                 f"{architecture} supports draft EPLB. With --enable-eplb, pass "
                 "--eplb-balance-draft or --no-eplb-balance-draft explicitly."
@@ -999,9 +1044,10 @@ def build_expert_placement(
     if opted_in is not True:
         raise ValueError(
             f"{architecture} does not route through an expert placement; "
-            "--ep-num-redundant-experts, --init-expert-location, "
-            "--ep-dispatch-algorithm and --expert-distribution-recorder-mode "
-            "apply only to models that opt in (supports_expert_placement)."
+            "--ep-num-redundant-experts, --draft-ep-num-redundant-experts, "
+            "--init-expert-location, --ep-dispatch-algorithm and "
+            "--expert-distribution-recorder-mode apply only to models that "
+            "opt in (supports_expert_placement)."
         )
     geometry = ModelConfigForExpertLocation.from_model_config(model_config)
     if geometry.num_logical_experts <= 1:
@@ -1011,11 +1057,13 @@ def build_expert_placement(
     # A target profile contains target logical ids. The draft starts with its
     # own trivial rows and learns its placement from its own online samples.
     placement = (
-        ExpertLocationMetadata.init_trivial(server_args, model_config)
+        ExpertLocationMetadata.init_trivial(server_args, model_config, draft=True)
         if draft
         else compute_initial_expert_location_metadata(server_args, model_config)
     )
-    if server_args.expert_distribution_recorder_mode is not None:
+    if server_args.expert_distribution_recorder_mode is not None and (
+        not draft or draft_eplb_enabled
+    ):
         windowed = (
             server_args.enable_eplb
             and server_args.eplb_window_size is not None
@@ -1175,7 +1223,9 @@ def compute_initial_expert_location_metadata(
     data = server_args.init_expert_location
     form = init_expert_location_form(data)
     if form == "trivial":
-        return ExpertLocationMetadata.init_trivial(server_args, model_config)
+        return ExpertLocationMetadata.init_trivial(
+            server_args, model_config, draft=False
+        )
 
     if form in ("directory", "glob"):
         record_paths = _expert_load_record_paths(data, form)
@@ -1220,6 +1270,7 @@ def compute_initial_expert_location_metadata(
             server_args,
             model_config,
             physical_to_logical_map=data_dict["physical_to_logical_map"],
+            draft=False,
         )
     else:
         raise NotImplementedError(

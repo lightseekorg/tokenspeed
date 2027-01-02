@@ -56,9 +56,11 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
 class CPUProvider:
     def __init__(self):
         self.capacity = None
+        self.actual_bs = None
 
-    def allocate(self, packet, *, graph_bs, query_capacity):
+    def allocate(self, packet, *, graph_bs, query_capacity, actual_bs):
         self.capacity = query_capacity
+        self.actual_bs = actual_bs
 
 
 @dataclass
@@ -75,7 +77,7 @@ class CPUCopy:
 
 def controller():
     c = AdaptiveVerifyController(
-        policy=VerifyBudgetPolicy(True, 1, 4, 0.02),
+        policy=VerifyBudgetPolicy(True, 1, 4, 0.02, reserve_padding_anchors=True),
         feedback=VerifyFeedback(draft_width=3),
         costs=VerifyCostTable(),
     )
@@ -186,6 +188,7 @@ def dspark_class():
 def host_drafter(dspark_class):
     d = dspark_class.__new__(dspark_class)
     d.device = "cpu"
+    d._verify_live_rows = None
     d.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False, device="cpu")
     return d
 
@@ -211,7 +214,9 @@ def test_cold_startup_restores_costs_across_context_intervals(
 
     d = host_drafter(dspark_class)
     d.spec_num_tokens, d.block_size = 4, 3
-    d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 1, 4, 0.02))
+    d.adaptive_verify = d._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 1, 4, 0.02, reserve_padding_anchors=True)
+    )
     old_feedback = d.adaptive_verify.feedback
     d.tp_group = (0,)
     d.draft_model = SimpleNamespace(
@@ -305,7 +310,9 @@ def test_restore_calibration_is_idempotent_and_preserves_other_regions(
 ):
     d = host_drafter(dspark_class)
     d.block_size, d.spec_num_tokens = 5, 6
-    d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 1, 6, 0.02))
+    d.adaptive_verify = d._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 1, 6, 0.02, reserve_padding_anchors=True)
+    )
     d._verify_cache_initialized = True
     d._verify_budget_buffers = {}
     d.decode_graph_query_capacities = lambda bs: (12, 24)
@@ -330,9 +337,13 @@ def test_restore_calibration_is_idempotent_and_preserves_other_regions(
 def test_local_padded_budget_uses_current_policy(dspark_class):
     d = host_drafter(dspark_class)
     d.block_size, d.spec_num_tokens = 5, 6
-    d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 4, 6, 0.02))
+    d.adaptive_verify = d._new_adaptive_verify(
+        VerifyBudgetPolicy(True, 4, 6, 0.02, reserve_padding_anchors=True)
+    )
     d.dp_local_graph, d.adaptive_min_batch_size = True, 1
-    d.adaptive_verify.policy = VerifyBudgetPolicy(True, 1, 6, 0.02)
+    d.adaptive_verify.policy = VerifyBudgetPolicy(
+        True, 1, 6, 0.02, reserve_padding_anchors=True
+    )
     d.draft_model = SimpleNamespace(
         mapping=SimpleNamespace(attn=SimpleNamespace(dp_size=2, tp_size=1, tp_rank=0))
     )
@@ -360,8 +371,11 @@ def test_local_padded_budget_uses_current_policy(dspark_class):
         d.adaptive_verify.feedback.prepare(ids, ids, num_extends=0)
     assert d.prepare_decode_graph_token_layout(ctx, actual_bs=3, padded_bs=4) == 12
     assert allocation.capacity == 12
+    assert allocation.actual_bs == 3
     # The next decision reads the current controller policy.
-    d.adaptive_verify.policy = VerifyBudgetPolicy(True, 4, 6, 0.02)
+    d.adaptive_verify.policy = VerifyBudgetPolicy(
+        True, 4, 6, 0.02, reserve_padding_anchors=True
+    )
     assert d.prepare_decode_graph_token_layout(ctx, actual_bs=3, padded_bs=4) == 24
 
 
@@ -496,7 +510,9 @@ def test_dspark_refcount_teardown_without_gc(dspark_class, pending, release):
     try:
         d = host_drafter(dspark_class)
         d.block_size = 3
-        d.adaptive_verify = d._new_adaptive_verify(VerifyBudgetPolicy(True, 1, 4, 0.02))
+        d.adaptive_verify = d._new_adaptive_verify(
+            VerifyBudgetPolicy(True, 1, 4, 0.02, reserve_padding_anchors=True)
+        )
         d._verify_budget_buffers = {
             2: _VerifyBudgetBuffers(
                 scores=torch.empty(2, 3),
@@ -507,6 +523,8 @@ def test_dspark_refcount_teardown_without_gc(dspark_class, pending, release):
                 free_device_slots=deque(),
             )
         }
+        d._verify_indptr = torch.tensor([0, 2, 4], dtype=torch.int64)
+        d._verify_live_rows = torch.empty(4, dtype=torch.bool)
         d._verify_budget_graphs = {(2, 4): CPUCapturedGraph()}
         # Exercise the real upload and replay path, substituting only the GPU handle.
         d.prepare_verify_budget_layout(
@@ -516,6 +534,7 @@ def test_dspark_refcount_teardown_without_gc(dspark_class, pending, release):
         )
         assert d._verify_budget_graphs[(2, 4)].replays == 1
         assert d._verify_budget_buffers[2].scores.tolist() == [[3, 4, 5], [6, 7, 8]]
+        assert d._verify_live_rows.tolist() == [True, True, True, True]
         if pending:
             d.adaptive_verify.enqueue(
                 (),

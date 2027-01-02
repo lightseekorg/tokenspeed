@@ -22,8 +22,8 @@
 its share of the tokens through multicast buffers and every rank then holds
 the whole mix, with the bits of an unshared run."""
 
-import socket
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 
 import pytest
 import torch
@@ -33,25 +33,19 @@ import torch.multiprocessing as mp
 WORLD_SIZE = 4
 
 
-def get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def worker_fn(rank, port, error_dict):
+def worker_fn(rank, rendezvous, error_dict):
     try:
-        worker_main(rank, port)
+        worker_main(rank, rendezvous)
     except Exception:
         error_dict[rank] = traceback.format_exc()
 
 
-def worker_main(rank: int, port: int) -> None:
+def worker_main(rank: int, rendezvous: str) -> None:
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=rendezvous,
         rank=rank,
         world_size=WORLD_SIZE,
     )
@@ -133,8 +127,8 @@ def worker_main(rank: int, port: int) -> None:
     reason=f"needs {WORLD_SIZE} GPUs",
 )
 def test_shared_mixes_carry_the_bits_of_an_unshared_run():
-    port = get_open_port()
+    rendezvous = file_rendezvous()
     error_dict = mp.Manager().dict()
-    mp.spawn(worker_fn, args=(port, error_dict), nprocs=WORLD_SIZE, join=True)
+    mp.spawn(worker_fn, args=(rendezvous, error_dict), nprocs=WORLD_SIZE, join=True)
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))

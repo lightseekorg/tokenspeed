@@ -60,6 +60,12 @@ from tokenspeed_kernel.ops.sampling.triton import (
     verify_rows_top_k_top_p_from_candidates,
     verify_rows_top_k_top_p_from_pools,
 )
+from tokenspeed_kernel.ops.sampling.triton.packed_rejection import (
+    verify_rows_no_filter_from_pools as packed_verify_rows_no_filter_from_pools,
+)
+from tokenspeed_kernel.ops.sampling.triton.packed_topk_topp import (
+    verify_rows_top_k_top_p_from_pools as packed_verify_rows_top_k_top_p_from_pools,
+)
 from tokenspeed_kernel.ops.tuning import is_warming_up
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.tree_verify import (
@@ -131,6 +137,22 @@ _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES = {
 }
 
 
+# Rows per pass of block_target_probs. A pass holds about eight fp32 / int64
+# [rows, V] temporaries: over the widest verify (256 requests x 16 rows,
+# V 248320) a single pass would take ~32 GB of the CUDA-graph memory pool,
+# which is carved out of the KV cache. Rows are independent, so 256-row passes
+# build the same law with ~2 GB of temporaries, and a verify of at most 256
+# rows (one row per request, or 16 requests at window 16) still takes one pass.
+# On the GPU a whole-row top-p cut is the same only up to fp32 rounding:
+# torch.cumsum picks its thread layout from the row count, so the cut can move
+# with the pass size, as it already does with the batch size.
+# A pass must also stay below 3000 rows: on ROCm, torch.sort over [rows, V]
+# runs rocPRIM's segmented radix sort, which from 3000 segments on reads
+# partition counts back on the host (a stream synchronization), so a CUDA graph
+# capture of the whole-row sort would fail with hipErrorStreamCaptureUnsupported.
+_TARGET_PROBS_CHUNK_ROWS = 256
+
+
 def block_target_probs(
     logits: torch.Tensor,
     temperature: torch.Tensor,
@@ -139,6 +161,7 @@ def block_target_probs(
     *,
     sample_route: int,
     top_k_pad: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Each verify row's normalized target law for block verification.
 
@@ -149,8 +172,10 @@ def block_target_probs(
     lowest-index argmax, the token whose one-hot q a greedy draft records,
     so their verify stays exactly greedy. On the top-k routes every row's
     top_k is finite and at most ``top_k_pad``, so only that many candidates are
-    ranked; the other filtering routes sort whole rows. Tensor-only, so it
-    captures in a graph.
+    ranked; the other filtering routes sort whole rows. The rows are built in
+    passes of ``_TARGET_PROBS_CHUNK_ROWS``, so the temporaries are one pass's
+    and each whole-row sort stays small enough to capture on ROCm.
+    Tensor-only, so it captures in a graph.
 
     Args:
         logits: ``[rows, V]`` target logits, vocabulary mask applied.
@@ -159,13 +184,69 @@ def block_target_probs(
         top_p: ``[rows]`` top-p.
         sample_route: The batch's sampling route (which filters it uses).
         top_k_pad: Bound on every finite top_k on the top-k routes.
+        out: ``[rows, V]`` contiguous fp32 to write the law into, or None.
 
     Returns:
-        ``[rows, V]`` contiguous fp32 probabilities.
+        ``[rows, V]`` contiguous fp32 probabilities (``out`` when given).
+
+    Raises:
+        ValueError: ``out`` is not a contiguous fp32 tensor of ``logits``' shape.
     """
-    probs = torch.softmax(torch.div(logits.float(), temperature.view(-1, 1)), dim=-1)
+    if out is not None and (
+        out.shape != logits.shape
+        or out.dtype != torch.float32
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            f"block_target_probs: out must be contiguous fp32 {tuple(logits.shape)}, "
+            f"got {out.dtype} {tuple(out.shape)}"
+        )
+    rows = logits.shape[0]
+    if out is None and rows <= _TARGET_PROBS_CHUNK_ROWS:
+        return _target_probs_pass(
+            logits,
+            temperature,
+            top_k,
+            top_p,
+            sample_route=sample_route,
+            top_k_pad=top_k_pad,
+        )
+    if out is None:
+        out = torch.empty(
+            (rows, logits.shape[1]), dtype=torch.float32, device=logits.device
+        )
+    for start in range(0, rows, _TARGET_PROBS_CHUNK_ROWS):
+        stop = min(start + _TARGET_PROBS_CHUNK_ROWS, rows)
+        _target_probs_pass(
+            logits[start:stop],
+            temperature[start:stop],
+            top_k[start:stop],
+            top_p[start:stop],
+            sample_route=sample_route,
+            top_k_pad=top_k_pad,
+            out=out[start:stop],
+        )
+    return out
+
+
+def _target_probs_pass(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    *,
+    sample_route: int,
+    top_k_pad: int,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """One pass of ``block_target_probs`` over all of ``logits``' rows,
+    written into ``out`` (a new tensor when None)."""
+    scaled = torch.div(logits.float(), temperature.view(-1, 1))
     if sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
-        return probs
+        # The law is the softmax itself: straight into out, with no copy.
+        return torch.softmax(scaled, dim=-1, out=out)
+    probs = torch.softmax(scaled, dim=-1)
+    del scaled
     if sample_route in (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P):
         ranked, ids = torch.topk(probs, min(top_k_pad, probs.shape[1]), dim=-1)
     else:
@@ -177,7 +258,8 @@ def block_target_probs(
     top_p = top_p.view(-1, 1)
     keep &= (ranked.cumsum(dim=-1) - ranked < top_p) | (top_p >= 1.0 - _SAMPLING_EPS)
     kept = torch.zeros_like(probs).scatter_(1, ids, ranked.masked_fill(~keep, 0.0))
-    kept = kept / kept.sum(dim=-1, keepdim=True)
+    del probs, ranked, ids, keep
+    kept = torch.div(kept, kept.sum(dim=-1, keepdim=True), out=out)
     greedy = (top_k == 1).view(-1, 1)
     canonical = sampling_argmax(logits).to(torch.int64).clamp_min_(0).view(-1, 1)
     kept.masked_fill_(greedy, 0.0)
@@ -189,6 +271,7 @@ class TritonSamplingBackend(SamplingBackend):
     """TokenSpeed pool-state backend using Triton Gumbel-Max kernels."""
 
     _HAS_POOL_STATE = True
+    _USES_OFFSET_POOL = True
     supports_tree_verify = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
 
@@ -313,7 +396,8 @@ class TritonSamplingBackend(SamplingBackend):
         the top-k routes at 128 candidates only, but an eager step whose
         finite top_k all fit in 64 selects 64 (``_select_top_k_top_p_pad``).
         The warmup samples and verifies the padding slot at each count, with
-        and without a vocabulary mask when the server applies one.
+        and without a vocabulary mask when the server applies one. It then
+        samples one gathered row on each route that reads whole rows.
         """
         device = shard.logits.device
         num_tokens_per_req = candidates.shape[1]
@@ -376,6 +460,13 @@ class TritonSamplingBackend(SamplingBackend):
                         candidates,
                         tree=None,
                     )
+            self._warm_whole_row_samples(
+                LogitsProcessorOutput(
+                    next_token_logits=None,
+                    vocab_shard=shard.rows(slice(0, 1)),
+                ),
+                info(None, 1),
+            )
         finally:
             self._sample_route, self._top_k_top_p_pad = saved
 
@@ -424,6 +515,7 @@ class TritonSamplingBackend(SamplingBackend):
             ids,
             values,
             logprob_values,
+            skip_nan=False,
         )
         return ids, values, logprob_values
 
@@ -1045,6 +1137,72 @@ class TritonSamplingBackend(SamplingBackend):
             )
         return row_accept, row_token
 
+    def _verify_packed_rows_with_draft_q(
+        self,
+        logits: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        offsets_pool: torch.Tensor,
+        candidates: torch.Tensor,
+        draft_q: DraftTreeQ,
+        *,
+        row_owners,
+        query_start_loc,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Verify compact target rows against the recorded sparse walk."""
+        rows = logits.shape[0]
+        num_tokens_per_req = candidates.shape[1]
+        if self._row_accept is None or self._row_token is None:
+            raise RuntimeError("packed rejection requires multi-token verify buffers")
+        row_accept = self._row_accept[:rows]
+        row_token = self._row_token[:rows]
+        if self._sample_route == _SAMPLE_ROUTE_GUMBEL_NO_FILTER:
+            assert self._no_filter_verify_scores is not None
+            assert self._no_filter_verify_ids is not None
+            packed_verify_rows_no_filter_from_pools(
+                logits,
+                req_pool_indices,
+                self._temperature_pool,
+                self._seed_pool,
+                offsets_pool,
+                candidates,
+                draft_q.q,
+                draft_q.q_ids,
+                draft_q.slot,
+                draft_q.pos,
+                self._no_filter_verify_scores[:rows],
+                self._no_filter_verify_ids[:rows],
+                row_accept,
+                row_token,
+                num_tokens_per_req=num_tokens_per_req,
+                row_owners=row_owners,
+                query_start_loc=query_start_loc,
+            )
+        else:
+            packed_verify_rows_top_k_top_p_from_pools(
+                logits,
+                req_pool_indices,
+                self._temperature_pool,
+                self._top_k_pool,
+                self._top_p_pool,
+                self._seed_pool,
+                offsets_pool,
+                self._topk_verify_candidate_ids[:rows],
+                self._topk_verify_candidate_logits[:rows],
+                candidates,
+                draft_q.q,
+                draft_q.q_ids,
+                draft_q.slot,
+                draft_q.pos,
+                row_accept,
+                row_token,
+                block_size=_TOP_K_TOP_P_SMALL_BLOCK_SIZE,
+                top_k_pad=self._top_k_top_p_pad,
+                num_tokens_per_req=num_tokens_per_req,
+                row_owners=row_owners,
+                query_start_loc=query_start_loc,
+            )
+        return row_accept, row_token
+
     def _verify_block(
         self,
         logits: torch.Tensor,
@@ -1111,30 +1269,90 @@ class TritonSamplingBackend(SamplingBackend):
         *,
         tree: TreeVerifyBatch | None,
     ) -> None:
-        """Compile the eager top-k routes during the startup warm-up.
+        """Compile the eager sampling routes during the startup warm-up.
 
         The warm decode and graph capture verify at 128 candidates only. An
         eager step whose finite top_k all fit in 64 selects 64
         (``_select_top_k_top_p_pad``), and the first token after a prefill is
         a one-row ``sample``; both compile their own top-k kernels. Sampling
         and verifying this step's logits at each count, with the same dtype
-        and window as serving, compiles them before serving starts.
+        and window as serving, compiles them before serving starts. The first
+        token's sample on the other routes is ``_warm_whole_row_samples``.
         """
         logits = logits_output.next_token_logits
         saved = (self._sample_route, self._top_k_top_p_pad)
         self._warming_sampling_variants = True
         try:
             self._sample_route = _SAMPLE_ROUTE_GUMBEL_TOP_K
+            first_row = dataclasses.replace(logits_output, next_token_logits=logits[:1])
             for pad in (_TOP_K_TOP_P_SMALL_PAD, _TOP_K_TOP_P_PAD):
                 self._top_k_top_p_pad = pad
-                self.sample(
-                    dataclasses.replace(logits_output, next_token_logits=logits[:1]),
-                    sampling_info[:1],
-                )
+                self.sample(first_row, sampling_info[:1])
                 self.verify(logits_output, sampling_info, candidates, tree=tree)
+            self._warm_whole_row_samples(first_row, sampling_info[:1])
         finally:
             self._sample_route, self._top_k_top_p_pad = saved
             self._warming_sampling_variants = False
+
+    def _warm_whole_row_samples(
+        self, first_row: LogitsProcessorOutput, sampling_info: SamplingBatchInfo
+    ) -> None:
+        """Compile the one-row ``sample`` of the routes without a finite top-k.
+
+        A request's first token is such a sample. With a draft, every decode
+        step verifies instead, so graph capture compiles none of these kernels.
+        The caller restores the sample route.
+        """
+        for route in (
+            _SAMPLE_ROUTE_GUMBEL_NO_FILTER,
+            _SAMPLE_ROUTE_GUMBEL_TOP_P,
+            _SAMPLE_ROUTE_GUMBEL_GENERIC,
+        ):
+            self._sample_route = route
+            self.sample(first_row, sampling_info)
+
+    supports_packed_verify = True
+    supports_packed_verify_filters = True
+
+    def packed_profile_variants(self, verify_width: int) -> tuple[str, ...]:
+        variants = super().packed_profile_variants(verify_width)
+        if verify_width > 1:
+            variants = tuple(
+                v for v in variants if v != CUDA_GRAPH_VARIANT_TRITON_NO_FILTER
+            )
+        # Only these routes have an exact sparse row rejection kernel.
+        variants = tuple(
+            v
+            for v in variants
+            if _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(v) in _POOL_TARGET_ROUTES
+        )
+        return variants
+
+    def packed_profile_sampling_parameters(self, variant):
+        route = _CUDA_GRAPH_VARIANT_SAMPLE_ROUTES.get(
+            variant, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P
+        )
+        top_k = (
+            20
+            if route in (_SAMPLE_ROUTE_GUMBEL_TOP_K, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
+            else 1 << 30
+        )
+        top_p = (
+            0.95
+            if route in (_SAMPLE_ROUTE_GUMBEL_TOP_P, _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P)
+            else 1.0
+        )
+        return top_k, top_p
+
+    def packed_verify_kinds(self):
+        return frozenset(("sparse",))
+
+    def _verify_packed(self, logits_output, info, candidates, indptr, *, tree):
+        from tokenspeed.runtime.sampling.packed_verify import verify_packed_rows
+
+        return verify_packed_rows(
+            self, logits_output, info, candidates, indptr, tree=tree
+        )
 
     def _verify_target_probs(
         self,
@@ -1160,6 +1378,7 @@ class TritonSamplingBackend(SamplingBackend):
                 self._top_p_pool[slots],
                 sample_route=self._sample_route,
                 top_k_pad=self._top_k_top_p_pad,
+                out=self._target_probs[: logits.shape[0]],
             )
         rows = logits.shape[0]
         return target_probs_from_pools(
@@ -1277,7 +1496,12 @@ class TritonSamplingBackend(SamplingBackend):
         candidates: torch.Tensor,
         *,
         tree: TreeVerifyBatch | None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query_start_loc is not None:
+            return self._verify_packed(
+                logits_output, sampling_info, candidates, query_start_loc, tree=tree
+            )
         if (
             is_warming_up()
             and not self._warming_sampling_variants

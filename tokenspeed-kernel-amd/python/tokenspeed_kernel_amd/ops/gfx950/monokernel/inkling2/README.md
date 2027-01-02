@@ -1,17 +1,19 @@
 # Inkling2 layer decode monokernel (gfx950)
 
-`layer.py` runs one decoder layer of an Inkling2 target, a local
-(sliding-window) one (a mid one or the first of an attention-residual block,
-layer 0 included) or a full attention one, with NVFP4 or MXFP8 experts, as
-one persistent launch a rank: attention TP4, experts EP4, the verify blocks
-of 8 rows of 1, 2, 4 or 8 requests
-(`plan.local_layer_plan(dims, rows, 8, experts, boundary, first)` or
-`plan.full_layer_plan(dims, rows, 8, experts, splits)`, one plan a row
-count, expert format and layer variant). `dims` (`dims.Dims`) are the
-rank's dimensions, which the packing reads from the weights' shapes;
-`plan.SERVED_DIMS` lists the geometries the stages implement. It uses the building blocks in [`../README.md`](../README.md).
+`layer.py` runs one Inkling2 decoder layer as one persistent launch per rank.
+It supports local sliding-window layers, including mid-block layers and the
+first layer of an attention-residual block, and full-attention layers. Experts
+can use NVFP4 or MXFP8. The launch configuration is attention TP4 and expert
+EP4, with 8-row verify blocks from 1, 2, 4, or 8 requests.
 
-## Which layers launch
+Use `plan.local_layer_plan(dims, rows, 8, experts, boundary, first)` for local
+layers or `plan.full_layer_plan(dims, rows, 8, experts, splits)` for full
+layers. Each plan specializes on the row count, expert format, and layer
+variant. `dims.Dims` contains the rank's dimensions, which packing reads from
+the weight shapes; `plan.SERVED_DIMS` lists the geometries implemented by the
+stages. The kernels use the building blocks in [`../README.md`](../README.md).
+
+## Layer selection
 
 Every layer: the mid local layers `6 k + 1 .. 6 k + 4`, the boundary local
 layers `6 k` (0, 6, .., 42) and the full attention layers `6 k + 5` (5, 11,
@@ -20,8 +22,9 @@ layers `6 k` (0, 6, .., 42) and the full attention layers `6 k + 5` (5, 11,
 RMSNorm (`norm_attn`), not a mix. A launch takes the residual state's
 pending terms and the set partials from the layer before it and returns the
 layer's terms
-`(P, A, M)`, as the regular layer's `finalize_layer` leaves them
-(`docs/design/monokernel.md`).
+`(P, A, M)`, as the regular layer's `finalize_layer` leaves them. For the
+shared invariants, see the
+[monokernel design](../../../../../../../docs/design/monokernel.md).
 
 ## Boundary layers
 
@@ -122,7 +125,7 @@ plan (`local_layer_plan(rows, chain, experts)`) and of the stages (`NVFP4`),
 so each format compiles its own launch. They differ only in the experts:
 
 | | NVFP4 | MXFP8 |
-|---|---|---|
+| --- | --- | --- |
 | `quant`, `swiglu` | group-16 E4M3 scales, targets 6 and 4, the row's amax (`xa`, `ha`) | group-32 UE8M0 exponents; `xa` and `ha` unused |
 | `ex1`, `ex2` weights | packed E2M1 `[N, K / 2]`, outer factors `wa`, `WD` (`experts.Bank`) | E4M3 `[N, K]` (`experts.Mxfp8Bank`) |
 | tile epilogue | `bf16(acc (xa wa) / (1536 WD))` | `bf16(acc)` |
@@ -139,7 +142,7 @@ copies, so a launch that starts while a peer still reads the previous one
 `mix_attn qkvr head attn merge wo | [fold_attn |] red_attn | mix_mlp router topk quant ex1 swiglu ex2 fold | red_moe`
 
 | Stage | Module | Work |
-|---|---|---|
+| --- | --- | --- |
 | `mix_attn`, `mix_mlp`, `norm_attn` | `mix.py` | Depth mix over the set partials, RMSNorm x gain. `mix_attn` writes `P`; layer 0's `norm_attn` normalizes the embedding instead. |
 | `qkvr`, `router`, `wo` | `projection.py` | BF16 GEMVs over every row (weights in `bf16_tiles` order), bit for bit the regular path's split-K projection (`gluon_mm_bf16_fp32_gfx950`): one MFMA chain per K split on its own wave slot, the splits' partials added in split order. `wo` reads the merge's `o` as plain words after each row's KV-head flags (half the bytes of tagged pairs: every `wo` task loads every row), stores its BF16 partial to every rank's peer region and raises a flag a task. |
 | `head` | `head.py` | Q / K clips, K / V short convs (ring and in-launch taps), V norm, KV cache write, relative logits; a wave a head, a task a group of a row's heads (`plan.HEAD_SHAPES`: past 16 rows the Q heads of a KV head (6, or 3 at half width), or the 4 K and V heads, so the stage runs in one round). |
@@ -202,11 +205,17 @@ continuations sit on near ties.
 
 ## Tests
 
-`tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_inkling2_*.py`: each
-stage against a torch reference of the regular math (`Plan.only` slices), and
-the stages that match a regular kernel bit for bit against that kernel, the
-exchanges on four ranks, and the whole layer of either expert format on four
-ranks, which must equal its one-stage slices bit for bit, and a launch of
-several requests (one of them padded) equals one launch a request.
-`test_inkling2_mxfp8_gfx950.py` holds the MXFP8 variants of `quant`, `ex1`,
-`swiglu` and `ex2`.
+The `tokenspeed-kernel/test/amd/gfx950/ops/monokernel/test_inkling2_*.py`
+tests cover:
+
+- Each stage against a Torch reference of the regular math, using `Plan.only`
+  slices.
+- Stages that must match a regular kernel bit for bit against that kernel.
+- Exchanges across four ranks.
+- The whole layer with either expert format across four ranks, including
+  bit-identical results between the whole layer and its one-stage slices.
+- Multi-request launches, including a padded request, against one launch per
+  request.
+
+`test_inkling2_mxfp8_gfx950.py` contains the MXFP8 variants of `quant`, `ex1`,
+`swiglu`, and `ex2`.

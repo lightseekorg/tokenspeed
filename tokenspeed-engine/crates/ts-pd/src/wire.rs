@@ -249,6 +249,102 @@ pub fn announce_route(frames: &[Bytes]) -> Result<(u64, String), WireError> {
     cancellation_route(&request)
 }
 
+/// The most rooms one progress report carries; a peer with more sends
+/// several reports.
+pub const MAX_REPORT_ROOMS: usize = 512;
+
+/// The rooms after a progress report's header frames: each a canonical
+/// room number, at least one and at most [`MAX_REPORT_ROOMS`].
+fn report_rooms(frames: &[Bytes], name: &str) -> Result<Vec<u64>, WireError> {
+    if frames.is_empty() || frames.len() > MAX_REPORT_ROOMS {
+        return Err(WireError(format!(
+            "{name} must name between 1 and {MAX_REPORT_ROOMS} rooms"
+        )));
+    }
+    frames
+        .iter()
+        .map(|frame| {
+            parse_uint(frame, MAX_ROOM)
+                .ok_or_else(|| WireError(format!("{name} room must be canonical unsigned ASCII")))
+        })
+        .collect()
+}
+
+/// A Decode rank still holds `rooms`' requests and will allocate their
+/// destinations: they wait in its admission queue. A Prefill rank waiting
+/// for one of those destinations restarts its bootstrap clock at each
+/// report, so the wait fails only once its Decode rank stops reporting (it
+/// stopped, or forgot the request), not because the Decode node's queue is
+/// long. A room the Prefill rank already failed is answered `Failed`.
+pub fn decode_waiting_frames(cache_id: &str, rooms: &[u64]) -> Vec<Bytes> {
+    let mut frames = Vec::with_capacity(rooms.len() + 2);
+    frames.push(Bytes::from_static(b"DecodeWaiting"));
+    frames.push(ascii(cache_id));
+    frames.extend(rooms.iter().map(ascii));
+    frames
+}
+
+pub fn is_decode_waiting(frames: &[Bytes]) -> bool {
+    frames
+        .first()
+        .is_some_and(|frame| frame.as_ref() == b"DecodeWaiting")
+}
+
+/// A Decode waiting report's cache identity and rooms.
+pub fn decode_waiting(frames: &[Bytes]) -> Result<(String, Vec<u64>), WireError> {
+    if frames.len() < 3 || !is_decode_waiting(frames) {
+        return Err(error(
+            "a CachePD decode waiting report requires a cache identity and rooms",
+        ));
+    }
+    let cache_id = text(&frames[1], "CachePD cache identity")?;
+    if cache_id.is_empty() || cache_id.len() > 512 {
+        return Err(error(
+            "a CachePD decode waiting report requires a Decode cache identity",
+        ));
+    }
+    Ok((
+        cache_id,
+        report_rooms(&frames[2..], "a decode waiting report")?,
+    ))
+}
+
+/// A Prefill rank still holds `rooms`' requests and works toward their KV:
+/// each is queued or computing there and its transfer has not started. A
+/// Decode rank waiting for one of those rooms restarts its clock at each
+/// report, so the wait fails only once the Prefill rank stops reporting
+/// (its scheduling loop stopped, or it forgot the request), not because its
+/// queue is long or its prompt is.
+pub fn prefill_progress_frames(prefill_rank: i64, rooms: &[u64]) -> Vec<Bytes> {
+    let mut frames = Vec::with_capacity(rooms.len() + 2);
+    frames.push(Bytes::from_static(b"PrefillProgress"));
+    frames.push(ascii(prefill_rank));
+    frames.extend(rooms.iter().map(ascii));
+    frames
+}
+
+pub fn is_prefill_progress(frames: &[Bytes]) -> bool {
+    frames
+        .first()
+        .is_some_and(|frame| frame.as_ref() == b"PrefillProgress")
+}
+
+/// A Prefill progress report's rank (in Decode's completion-tracking rank
+/// space) and rooms.
+pub fn prefill_progress(frames: &[Bytes]) -> Result<(i64, Vec<u64>), WireError> {
+    if frames.len() < 3 || !is_prefill_progress(frames) {
+        return Err(error(
+            "a CachePD prefill progress report requires a rank and rooms",
+        ));
+    }
+    let rank = parse_uint(&frames[1], i64::MAX as u64)
+        .ok_or_else(|| error("a CachePD prefill progress report's rank is invalid"))?;
+    Ok((
+        rank as i64,
+        report_rooms(&frames[2..], "a prefill progress report")?,
+    ))
+}
+
 /// Explicit cancellation is distinct from a failure report: only its ACK
 /// proves that this Prefill rank can no longer write the room's pages.
 pub fn cancellation_frames(room: u64, cache_id: &str) -> Vec<Bytes> {
@@ -565,6 +661,34 @@ mod tests {
         assert_eq!(parsed.bootstrap_token, -1);
         assert_eq!(parsed.cached_tokens, 0);
         assert_eq!(parsed.bootstrap_topk_row, None);
+    }
+
+    #[test]
+    fn progress_reports_round_trip_and_reject_malformed_frames() {
+        let frames = decode_waiting_frames("cache-a", &[7, 9]);
+        assert!(is_decode_waiting(&frames) && !is_prefill_progress(&frames));
+        assert_eq!(
+            decode_waiting(&frames),
+            Ok(("cache-a".to_owned(), vec![7, 9]))
+        );
+        let frames = prefill_progress_frames(3, &[MAX_ROOM]);
+        assert!(is_prefill_progress(&frames) && !is_decode_waiting(&frames));
+        assert_eq!(prefill_progress(&frames), Ok((3, vec![MAX_ROOM])));
+
+        // A report names at least one room, each canonical and in range.
+        assert!(decode_waiting(&decode_waiting_frames("cache-a", &[])).is_err());
+        assert!(prefill_progress(&prefill_progress_frames(0, &[])).is_err());
+        let mut bad = prefill_progress_frames(0, &[1]);
+        bad[2] = ascii("01");
+        assert!(prefill_progress(&bad).is_err());
+        bad[2] = ascii(MAX_ROOM + 1);
+        assert!(prefill_progress(&bad).is_err());
+        let rooms: Vec<u64> = (0..=MAX_REPORT_ROOMS as u64).collect();
+        assert!(decode_waiting(&decode_waiting_frames("cache-a", &rooms)).is_err());
+        assert!(decode_waiting(&decode_waiting_frames("", &[1])).is_err());
+        let mut bad = prefill_progress_frames(0, &[1]);
+        bad[1] = ascii(-1);
+        assert!(prefill_progress(&bad).is_err());
     }
 
     #[test]

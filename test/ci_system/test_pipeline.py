@@ -1,9 +1,34 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import json
+import os
 import re
 import runpy
 import shlex
+import shutil
 import subprocess
+import sys
 import textwrap
+import time
+import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +68,109 @@ from pipeline import (
     validate_task,
     wrap_command_with_log,
 )
+
+
+@pytest.mark.parametrize(
+    ("runner", "actions", "eligible"),
+    [
+        (None, "true", False),  # First setup or teardown
+        ("amd-mi350-8gpu", "true", False),
+        ("gb200-4gpu", "true", False),
+        ("b200-4gpu", "false", False),
+        ("b200-4gpu", "true", True),
+        ("b200v2-1gpu", "true", True),
+    ],
+)
+def test_stale_grace_policy(runner, actions, eligible):
+    assert (
+        pipeline._can_shorten_stale_grace(runner, {"GITHUB_ACTIONS": actions})
+        is eligible
+    )
+
+
+def test_stale_exit_unknown_when_no_probe(tmp_path):
+    assert not pipeline._wait_for_stale_exit(
+        ["missing"], {"PATH": str(tmp_path)}, tmp_path, time.monotonic() + 1
+    )
+
+
+def test_stale_exit_scan_diagnostic_is_not_an_empty_result(tmp_path):
+    tool = tmp_path / "pgrep"
+    tool.write_text("#!/bin/sh\necho 'cannot scan processes' >&2\nexit 1\n")
+    tool.chmod(0o700)
+    assert not pipeline._wait_for_stale_exit(
+        ["missing"], {"PATH": str(tmp_path)}, tmp_path, time.monotonic() + 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("scan_status", "wait_status", "empty"),
+    [
+        (1, None, True),  # No targets, even on images without pidwait.
+        (0, None, False),  # A target remains and pidwait is missing.
+        (0, 0, False),  # A match remains after an exit notification.
+    ],
+)
+def test_stale_exit_requires_empty_scan(tmp_path, scan_status, wait_status, empty):
+    for name, status in (("pgrep", scan_status), ("pidwait", wait_status)):
+        if status is not None:
+            tool = tmp_path / name
+            tool.write_text(f"#!/bin/sh\nexit {status}\n")
+            tool.chmod(0o700)
+    result = pipeline._wait_for_stale_exit(
+        ["worker"], {"PATH": str(tmp_path)}, tmp_path, time.monotonic() + 1
+    )
+    assert result is empty
+
+
+def test_stale_exit_stuck_probe_has_deadline(tmp_path):
+    # A subprocess that never produces a scan result must not hold up cleanup.
+    tool = tmp_path / "pgrep"
+    tool.write_text("#!/bin/sh\nexec /bin/sleep 10\n")
+    tool.chmod(0o700)
+    start = time.monotonic()
+    assert not pipeline._wait_for_stale_exit(
+        ["missing"], {"PATH": str(tmp_path)}, tmp_path, start + 0.2
+    )
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("pgrep"), reason="requires Linux procps"
+)
+def test_stale_exit_empty_and_invalid_patterns(tmp_path):
+    deadline = time.monotonic() + 5
+    assert pipeline._wait_for_stale_exit(
+        [uuid.uuid4().hex], os.environ.copy(), tmp_path, deadline
+    )
+    assert not pipeline._wait_for_stale_exit(
+        ["["], os.environ.copy(), tmp_path, deadline
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("pidwait"),
+    reason="requires Linux procps pidwait",
+)
+@pytest.mark.parametrize(("lifetime", "exited"), [(0.4, True), (15, False)])
+def test_stale_exit_observes_live_process(tmp_path, lifetime, exited):
+    marker = uuid.uuid4().hex
+    with subprocess.Popen(
+        [sys.executable, "-c", f"import time; time.sleep({lifetime})", marker]
+    ) as child:
+        try:
+            assert (
+                pipeline._wait_for_stale_exit(
+                    [uuid.uuid4().hex, marker],
+                    os.environ.copy(),
+                    tmp_path,
+                    time.monotonic() + 2,
+                )
+                is exited
+            )
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def test_stale_process_patterns_match_smg_router_proctitle():

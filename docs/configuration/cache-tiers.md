@@ -46,6 +46,19 @@ to Host L2:
   one, it copies them to the Host in the same scheduling step, and they can
   be reused from there once the copy completes.
 
+Under `write_through`, `--kvstore-store-hold-max-plans N` and
+`--kvstore-store-hold-max-blocks B` (which must be given together) let a
+copy to the Host wait for a scheduling step that already carries other cache
+work, so a decode-only step launches no copy: starting a copy costs a decode
+step a fixed amount whatever its size. A copy waits at most `N` steps, and the
+waiting copies at most `B` block transfers (GPU pages pinned); a step with a
+prefill chunk, a step without a forward, a step where a request waits for
+GPU memory, or one with another copy to or from the GPU takes every waiting
+copy. Both 0, the default, wait for nothing. Positive values are refused under
+`write_back`, without the local Host L2, and on a prefill or decode server,
+where both 0 is accepted: every prefill-server step carries a prefill chunk or
+no forward, so there is nothing to hold. Negative values are refused.
+
 `write_back` lets the two tiers cache more together: the GPU and the Host
 hold mostly different pages, up to about the sum of their capacities less
 pages in use or in transit, where under `write_through` the Host spends its
@@ -217,6 +230,68 @@ different page count wherever the ranks' LCM blocks differ in bytes, as
 they usually do on pipeline stages, which store different layers, so with
 `--pipeline-parallel-size > 1` size Host L2 with `--kvstore-ratio` rather
 than `--kvstore-size`.
+
+An external Host L2 allocator caps both `--kvstore-ratio` and `--kvstore-size`
+to the smallest requested or available whole-LCM block count across scheduler
+ranks, with the capped size logged. An unreadable external pool or a rank
+without capacity for one block still stops startup.
+
+### Lossless Host KV compression
+
+Use `--kvstore-huffman-config` to pack more full-history KV blocks into each
+Host L2 parent. It is off by default. This requires a single rank, local L2
+with kernel IO, prefix caching, LRU and `write_back`. Shared L2, L3, Disk and
+peer prefix sharing cannot participate in local overflow reservations.
+
+For a layout that normally fits two KV blocks per parent, one possible
+configuration is
+
+```sh
+--kvstore-write-policy write_back \
+--kvstore-huffman-config '{"packing":3,"online":{"target_pages":96,"groups_per_kind":16}}'
+```
+
+- `packing` is the requested number of KV blocks per parent. Choose a value
+  above the raw packing. The worker derives the aligned slot size from its
+  merged target and draft layout. If multiple full-history groups exist,
+  specify `group_id`. Each participating layer needs equal-size K and V fields
+  in a common byte arena.
+- The scheduler reserves one overflow slot per codec page of up to 64
+  tokens before write-back. Slots share the Host L2 pool with KV and state
+  blocks. The write acknowledgment frees unused slots. A raw page retains
+  its slot until the last reference to the KV block is released. Empty
+  parents return to the shared pool. A write must fit as a whole, including
+  its temporary reservations. The `Host Huffman L2` startup log reports
+  `tail_slots_per_parent`, the number of slots per overflow parent.
+- `chunk_blocks` optionally sets the maximum KV blocks processed together on
+  the GPU, up to the Device group's block count. By default each raw buffer
+  fits 32 MiB or one larger block, capped by that count. Larger chunks reduce
+  launches but increase GPU memory use. With 3.25 MiB blocks, raising
+  `"chunk_blocks"` from 9 to 64 adds about 358 MiB for reads, including slots
+  and tails. Online calibration or staged writes require the same amount
+  again for writes. A saved codebook with direct writes needs only the read
+  buffers. The `Host Huffman writer` startup log reports the selected writer
+  and whether staged buffers were allocated. The whole write still reserves
+  its tails up front.
+- Choose exactly one codebook source. `online` learns from the first
+  `target_pages` codec pages on each start. All pages written during calibration and
+  background table construction use raw storage and retain their tails.
+  A later write installs the finished table for subsequent encoding.
+  For reuse, replace
+  `"online":{...}` with `"table_path":"/path/to/table.npz"` on the worker.
+
+For offline calibration, save a representative sample as a `uint8` NumPy
+array with axes `[page, K/V, layer, token, byte channel]`, keys first.
+Use the serving model's consumer order and omit padding and unused rows.
+
+```sh
+python -m tokenspeed.runtime.cache.l2.calibrate_kv pages.npy tables.npz --groups-per-kind 16
+```
+
+Choose at most one group per layer-channel pair and at most 128 per kind.
+The saved table covers all 256 byte values, including unseen ones. Reuse it
+across starts with the same model and layout. A shape check cannot detect
+a change in field order.
 
 ### Requirements and deployment
 
@@ -626,6 +701,7 @@ The following table lists the peer prefix sharing flags and their defaults:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--peer-prefix-port` | off | One public peer control port per node, shared by its attention-DP ranks. |
+| `--peer-prefix-preconnect` | off | Warm reader links within one memory domain on KV resume before publishing the restored layout. Cross-engine links remain cold. Decode-only workers and workers without peer sharing or Memory Saver log a warning and skip warmup. |
 | `--peer-prefix-host` | detected | The host others reach the endpoint at. Rank zero is named `host:PORT` and rank `r > 0` is named `host:PORT/r`, and a holder hint must name it exactly so. |
 | `--peer-prefix-answer-timeout-ms` | 50 | How long a request waits for each of the holder's answers (lookup, pin, release). |
 | `--peer-prefix-min-fetch-tokens` | 256 | Minimum possible gain over the local prefix needed to issue a lookup. A valid reply can extend the prefix by fewer tokens. |
@@ -650,7 +726,15 @@ Peer sharing is refused with
 `--kvstore-storage-backend`, `--pipeline-parallel-size > 1`,
 `--query-context-parallel-size > 1`. KV-page sharding
 requires the [sharded peer protocol](../rfcs/0004-peer-prefix-sharing.md).
-RDMA devices come from `--disaggregation-ib-device`. Replicas read
+RDMA devices come from `--disaggregation-ib-device`.
+
+Each RDMA device registers the whole Host L2 pool and Device cache. If a large
+pool stops startup with
+`peer prefix sharing: registering N bytes at ADDRESS failed (-202)`, back it with
+2 MiB pages as described in
+[RDMA registration of the Host pool fails](../operations/host-memory-troubleshooting.md#rdma-registration-of-the-host-pool-fails).
+
+Replicas read
 each other within one namespace when their configured model and draft revisions,
 cache layout, and numerical settings are compatible. Deploy the same weights on
 all peers and identify each generation with the same `--weight-version`. At
@@ -726,10 +810,11 @@ defaults:
 | `queue_depth` | 32 | Requests in flight on the drive; with `psync`, threads. |
 | `write_queue_depth` | 8 | Of those, at most this many writes. |
 | `max_io_bytes` | 4194304 | Longer ranges are issued as several requests; a multiple of 4096. |
-| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations, and one operation is reserved for reads when `max_operations > 1`. |
+| `max_operations` | 16 | Disk operations in flight, reads and writes. Cleaning writes are capped at `max(1, max_operations / 4)` concurrent operations (or up to `max(1, max_operations / 2)` when `clean_reserve_fraction` is set, no read is in flight, and fewer than 10% of Host parents are empty), and one operation is reserved for reads when `max_operations > 1`. |
 | `max_blocks_per_operation` | 4096 | Blocks one operation moves. |
 | `host_blocks_fraction` | 0.25 | The share of Host L2 blocks Disk operations may hold at once. |
-| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the Host clean-reserve watermark (in whole LCM parents) below which background cleaning runs. |
+| `write_host_blocks_fraction` | 0.5 | Of those, the share writes may hold; also derives the default Host clean-reserve watermark (in whole LCM parents) when `clean_reserve_fraction` is unset. |
+| `clean_reserve_fraction` | `null` | Optional share of Host L2 blocks in `(0, 1]` to maintain as clean (Disk-backed or empty) reserve, decoupling the cleaning watermark from `write_host_blocks_fraction`. When unset (`null`), falls back to `host_blocks_fraction * write_host_blocks_fraction`. |
 | `max_queued_cleanings` | 65536 | Deprecated compatibility field (must remain positive); cleaning discovers dirty Host entries directly from residency under both GDS and LRU. |
 | `min_prefetch_tokens` | 256 | The fewest tokens past the local hit worth a read. |
 | `wait_timeout_ms` | 10000 | How long a prompt waits for its read before it runs from the local hit. |

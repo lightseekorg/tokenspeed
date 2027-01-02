@@ -23,63 +23,12 @@ from __future__ import annotations
 import math
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.selection import select_kernel
-from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
-    dense_tensor_format,
-    format_signature,
-    tensor_format,
-)
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-
-
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -144,7 +93,7 @@ def kpool_prefill_write(
         "index_k_format": "fp8_scaled",
         "rotate": True,
     }
-    signature = _attention_format_signature(slot_k=slot_k)
+    signature = attention_format_signature(slot_k=slot_k)
     kernel = select_kernel(
         "attention",
         "kpool_prefill_write",
@@ -214,7 +163,7 @@ def kpool_prefill_tail_write(
         "head_dim": int(head_dim),
         "pool_size": int(pool_size),
     }
-    signature = _attention_format_signature(k=k)
+    signature = attention_format_signature(k=k)
     kernel = select_kernel(
         "attention",
         "kpool_prefill_tail_write",
@@ -293,7 +242,7 @@ def kpool_decode_append(
         "index_k_format": "fp8_scaled",
         "rotate": True,
     }
-    signature = _attention_format_signature(k=k)
+    signature = attention_format_signature(k=k)
     kernel = select_kernel(
         "attention",
         "kpool_decode_append",
@@ -397,7 +346,7 @@ def kpool_decode_topk(
         "score_activation": "relu" if apply_relu else "none",
         "topk_layout": "global_slots",
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     kernel = select_kernel(
         "attention",
         "kpool_decode_topk",
@@ -537,7 +486,7 @@ def kpool_prefill_topk(
         "score_activation": "relu" if apply_relu else "none",
         "topk_layout": "global_slots",
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     kernel = select_kernel(
         "attention",
         "kpool_prefill_topk",
@@ -671,7 +620,7 @@ def kpool_prefill_select_pools(
         "score_activation": "relu" if apply_relu else "none",
         "topk_layout": "pool_ids",
     }
-    signature = _attention_format_signature(q=q)
+    signature = attention_format_signature(q=q)
     kernel = select_kernel(
         "attention",
         "kpool_prefill_select_pools",
@@ -757,7 +706,7 @@ def kpool_expand_pools(
     kernel = select_kernel(
         "attention",
         "kpool_expand_pools",
-        _attention_format_signature(pool_indices=pool_indices),
+        attention_format_signature(pool_indices=pool_indices),
         traits={"pool_size": int(pool_size), "topk_layout": "global_slots"},
     )
     shape_params = {
@@ -861,7 +810,7 @@ def kpool_decode_select_candidates(
     kernel = select_kernel(
         "attention",
         "kpool_decode_select_candidates",
-        _attention_format_signature(q=q),
+        attention_format_signature(q=q),
         traits=traits,
     )
     shape_params = {
@@ -942,7 +891,7 @@ def kpool_decode_expand_pools(
     kernel = select_kernel(
         "attention",
         "kpool_decode_expand_pools",
-        _attention_format_signature(pool_indices=pool_indices),
+        attention_format_signature(pool_indices=pool_indices),
         traits={"pool_size": int(pool_size), "topk_layout": "global_slots"},
     )
     shape_params = {

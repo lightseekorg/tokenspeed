@@ -35,7 +35,7 @@ jobs:
       model_test_has_tasks: ${{ steps.plan.outputs.model_test_has_tasks }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install plan dependency
         # pypi.org occasionally returns "Content-Type: Unknown" for the simple
@@ -69,7 +69,7 @@ jobs:
     timeout-minutes: 720
     steps:
       - name: Checkout dispatcher
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -100,7 +100,7 @@ jobs:
     timeout-minutes: 720
     steps:
       - name: Checkout dispatcher
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0

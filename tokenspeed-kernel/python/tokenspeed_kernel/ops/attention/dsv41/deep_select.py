@@ -133,7 +133,7 @@ def _candidate_picks(logits, valid_lengths, topk_blocks, block_size):
     input_alignment, _ = deep_select_alignment()
     # block_size=1 still needs newest pin, unlike ordinary token preparation.
     scores, ends = prepare_native_block_scores(
-        logits, valid_lengths, block_size, input_alignment // 4
+        logits, valid_lengths, block_size, input_alignment // logits.element_size()
     )
     return _native_indices(scores, ends, topk_blocks), scores, ends
 
@@ -150,7 +150,7 @@ def _candidate_picks(logits, valid_lengths, topk_blocks, block_size):
     traits={"deepselect_eligible": frozenset({True})},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.PERFORMANT,
@@ -209,7 +209,7 @@ def _topk_picks(logits, valid_lengths, candidate_blocks, topk, block_size):
     traits={"deepselect_eligible": frozenset({True})},
     capability=CapabilityRequirement(
         min_arch_version=ArchVersion(10, 0),
-        max_arch_version=ArchVersion(10, 3),
+        max_arch_version=ArchVersion(10, 7),
         vendors=frozenset({"nvidia"}),
     ),
     priority=Priority.PERFORMANT,

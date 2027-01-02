@@ -29,28 +29,6 @@ status `400`; the error message states how many other `stop_token_ids` the
 request can pass. With `ignore_eos`, the request has no stop token IDs, including
 its own `stop_token_ids`. Stop strings don't count toward the limit.
 
-## NPU top-p sampling
-
-The HF model config boolean `npu_sampling_top_p_top_k_cap` is `false` by
-default. Enable NPU sampling candidate truncation at startup with:
-
-```bash
---hf-overrides '{"npu_sampling_top_p_top_k_cap": true}'
-```
-
-On `ascend_full`, a request with `top_p < 1` and omitted `top_k` (or
-`top_k=-1`) then uses an effective `top_k=4096`: select the top 4096
-candidates, normalize their probabilities, then apply top-p filtering.
-This limits the candidate set and can change the distribution compared
-with whole-vocabulary top-p sampling. Set the field to `false` for
-whole-vocabulary top-p; the override affects the loaded configuration,
-without editing the checkpoint's `config.json`.
-
-The option does not affect GPU sampling backends, `top_p=1`, greedy
-requests, or explicit finite top-k values. Existing `ascend_full` behavior
-still caps explicit finite top-k above 4096 at 4096. The same per-request
-policy applies in eager execution, graph replay, and chain verification.
-
 ## Logprobs
 
 The following table lists the server parameters that control logprob collection and memory use:
@@ -92,9 +70,10 @@ prefix cache for positions `>= s`, so the engine recomputes those positions
 and always has logits for them. Positions before `s` reuse the cache as
 usual. Mixed prefill/decode batches (`--enable-mixed-batch`) are supported
 where the selected parallelism configuration permits them.
-A NaN or infinite prompt logprob terminates the request with a
-`NumericalError` exactly like NaN logits on a sampled token
-(`--enable-nan-detection`). The response never carries a non-finite value.
+With `--enable-nan-detection`, a NaN or infinite prompt logprob terminates
+the request with a `NumericalError` exactly like NaN logits on a sampled
+token. The same check applies to the logprobs of requested token ids, so
+the response never carries a non-finite value.
 
 The ingress returns an HTTP `400 Bad Request` status code for any request
 with `logprob_start_len >= 0` that asks for at least one prompt logprob when
@@ -145,7 +124,39 @@ sampled in its prefill (`max_new_tokens` 0 or 1, as an `echo` scoring request
 sends) and with `--logprob-order torch`. The ingress returns an HTTP
 `400 Bad Request` status code for requests with longer generation, pipeline
 parallelism, or disaggregated prefill and decode.
-`token_ids_logprob` is not supported yet.
+`token_ids_logprob` (one list for every position) is not supported yet; the
+per-position lists below are.
+
+### Logprobs of requested token ids
+
+`token_ids_logprob_rows` asks for the prompt logprobs of the request's own
+token ids, one list per scored prompt position. With `logprob_start_len=s`
+it holds `len(input_ids) - s - 1` lists, and list `k` is scored at the
+position that predicts `input_ids[s + k + 1]`. A list holds any token ids in
+any order, repeats included; an empty list skips its position. The values
+return in `input_token_ids_logprobs_val`, in the frame that carries the
+prompt logprobs: `null` for the first position and for an empty list,
+otherwise one value per requested id in the list's order. Only values
+return; the ids are the request's own.
+
+The values are read from the fp32 log-softmax tensor the position's prompt
+logprob is read from. So the value at the position's actual next token is
+its `input_token_logprobs_val` entry bit for bit, and a list that names
+every token id returns that position's whole distribution.
+
+One request may name at most 4,194,304 token ids in all, repeats counted;
+split a larger set across requests. The limit is per request, not per
+forward: the ids of all requests scored in one forward are on the device
+together, at a peak of about 33 bytes each. One request at the limit takes
+132 MiB and 64 of them take 8.25 GiB, so leave that much device memory free or
+send fewer large requests at a time. The ingress returns an HTTP
+`400 Bad Request` status code for a request over that limit, with
+`logprob_start_len` left at `-1`, with a number of lists other than
+`len(input_ids) - logprob_start_len - 1`, with an id outside the vocabulary,
+or without `return_logprob`. The lists are computed where the top
+candidates are, so they need `--logprob-order torch` and are refused under
+pipeline parallelism and with disaggregated prefill and decode. They work
+with attention data parallelism: each rank scores its own requests.
 
 ### Scheduler compatibility
 

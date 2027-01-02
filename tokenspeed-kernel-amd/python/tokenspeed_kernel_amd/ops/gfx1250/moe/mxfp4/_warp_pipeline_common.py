@@ -189,7 +189,6 @@ class WarpPipelineConfig:
     BLOCK_K_SCALE_PRESHUFFLED: gl.constexpr
     SCALE_KWIDTH: gl.constexpr
 
-    NUM_SUBTILES_M: gl.constexpr
     NUM_SUBTILES_N: gl.constexpr
     NUM_SUBTILES_K: gl.constexpr
     USE_GATHER: gl.constexpr
@@ -242,7 +241,6 @@ class WarpPipelineConfig:
         self.W_CACHE_MODIFIER = gl.constexpr(W_CACHE_MODIFIER or "")
         self.GATHER_PRODUCER_WARPS = gl.constexpr(GATHER_PRODUCER_WARPS)
         self.RESOLVE_PARTITION_CONFLICTS = gl.constexpr(RESOLVE_PARTITION_CONFLICTS)
-        self.NUM_SUBTILES_M = gl.constexpr(NUM_SUBTILES[0])
         self.NUM_SUBTILES_N = gl.constexpr(NUM_SUBTILES[1])
         self.NUM_SUBTILES_K = gl.constexpr(NUM_SUBTILES[2])
         self.USE_GATHER = gl.constexpr(USE_GATHER)

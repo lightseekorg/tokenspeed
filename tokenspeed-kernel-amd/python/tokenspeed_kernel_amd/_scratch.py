@@ -29,6 +29,10 @@ streams must not (their producer and reducer kernels run concurrently). A
 launch under HIP/CUDA graph capture allocates its scratch from the graph's own
 memory pool instead and is never cached.
 
+Scratch that must start filled, such as zeroed arrival counters, is the
+exception (:func:`warmed_stream_scratch`): a capture reuses the buffer an
+earlier eager launch on its stream made, so the graph carries no fill.
+
 A device constant is never written after its first fill, so all streams and
 graphs share one buffer per device and key (:func:`device_constant`). A
 capture reuses the constant an earlier eager launch made; only a capture that
@@ -65,6 +69,12 @@ def set_scratch_region(region: Callable[[], AbstractContextManager[object]]) -> 
     _REGION = region
 
 
+def scratch_region() -> AbstractContextManager[object]:
+    """Return the scope to allocate a persistent buffer in, for a kernel that
+    caches the buffer itself."""
+    return _REGION()
+
+
 def stream_scratch(
     key: tuple[Hashable, ...],
     device: torch.device,
@@ -91,6 +101,44 @@ def stream_scratch(
     full_key = (device_index, stream_id, *key)
     buffer = _buffers.get(full_key)
     if buffer is None:
+        with _REGION():
+            buffer = allocate()
+        _buffers[full_key] = buffer
+    return buffer
+
+
+def warmed_stream_scratch(
+    key: tuple[Hashable, ...],
+    device: torch.device,
+    allocate: Callable[[], torch.Tensor],
+) -> torch.Tensor:
+    """Return the current stream's scratch buffer for ``key``, which a launch
+    under graph capture shares with the stream's earlier eager launches.
+
+    For scratch that must start filled and that every launch leaves filled the
+    same way, such as arrival counters, and for partials used along with it: a
+    fresh buffer would add its fill to every graph replay. Graphs that share a
+    buffer must replay on one stream in order, like eager launches.
+
+    Args:
+        key: What distinguishes the buffer besides the device and stream,
+            such as its shape.
+        device: Device of the launch.
+        allocate: Allocates and fills a new buffer on ``device``.
+
+    Returns:
+        The buffer cached for (device, current stream, ``key``), allocated
+        inside the registered region on the first eager use. A capture that
+        comes first gets a fresh ``allocate()`` from the graph's pool, which is
+        not cached: its fill runs only when that graph replays.
+    """
+    device_index = torch.cuda.current_device() if device.index is None else device.index
+    stream_id = torch.cuda.current_stream(device_index).cuda_stream
+    full_key = (device_index, stream_id, "warmed", *key)
+    buffer = _buffers.get(full_key)
+    if buffer is None:
+        if torch.cuda.is_current_stream_capturing():
+            return allocate()
         with _REGION():
             buffer = allocate()
         _buffers[full_key] = buffer
@@ -179,6 +227,8 @@ def device_constant(
 __all__ = [
     "device_constant",
     "growing_stream_scratch",
+    "scratch_region",
     "set_scratch_region",
     "stream_scratch",
+    "warmed_stream_scratch",
 ]

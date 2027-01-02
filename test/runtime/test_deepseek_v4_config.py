@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import argparse
 import json
 import os
@@ -62,6 +82,7 @@ from tokenspeed.runtime.models.deepseek_v41_moe import (
     _deepseek_v4_mega_moe_max_num_tokens,
     _deepseek_v4_routed_expert_quant_config,
 )
+from tokenspeed.runtime.moe import expert_location
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
 from tokenspeed.runtime.utils.env import (
     global_server_args_dict,
@@ -272,6 +293,7 @@ class TestDeepseekV4Config:
             "_compute_topk_output",
             "_forward_routed_experts",
             "_forward_shared_experts",
+            "_normal_expert_rows",
             "forward_mega_moe",
             "forward_normal",
             "forward_normal_split",
@@ -322,6 +344,7 @@ class TestDeepseekV4Config:
             n_shared_experts=1,
             shared_experts=shared_experts,
             stream_fork=stream_fork,
+            load_stream_fork=StreamFork(None),
             routed_scaling_factor=2.0,
             config=SimpleNamespace(norm_topk_prob=norm_topk_prob),
             experts=routed_experts,
@@ -495,6 +518,92 @@ class TestDeepseekV4Config:
         assert (captured["routing_config"]["routed_scaling_factor"]) == (1.0)
         assert (topk_config["routed_scaling_factor"]) == (2.5)
         assert (topk_config["weights_dtype"]) == (torch.bfloat16)
+
+    def test_deepseek_v4_moe_static_placement_under_enable_eplb_without_counters(self):
+        """Use static_dispatch under EPLB when placement has no counters."""
+        captured = {}
+
+        class FakeExperts:
+            """Capture MoELayer construction kwargs."""
+
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+                self.topk_output_format = object()
+                self.topk_weights_dtype = torch.bfloat16
+
+        backend = SimpleNamespace(
+            is_mega_moe=lambda: True,
+            is_gluon_petit=lambda: False,
+            is_flashinfer_trtllm=lambda: False,
+        )
+        config = SimpleNamespace(
+            n_shared_experts=None,
+            routed_scaling_factor=1.0,
+            scoring_func="sqrtsoftplus",
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            hidden_size=256,
+            moe_intermediate_size=128,
+            hidden_act="silu",
+            norm_topk_prob=True,
+        )
+        mapping = SimpleNamespace(
+            attn=SimpleNamespace(tp_size=1),
+            moe=SimpleNamespace(
+                ep_size=2,
+                tp_size=1,
+                tp_ep_size=2,
+                tp_rank=0,
+                ep_rank=0,
+            ),
+        )
+        gate = SimpleNamespace(e_score_correction_bias=None, tid2eid=None)
+        placement = expert_location.ExpertLocationMetadata.from_physical_to_logical_map(
+            torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 0, 1]], dtype=torch.int32),
+            8,
+            ep_size=2,
+            ep_rank=0,
+            ep_rank_nodes=(0, 0),
+        )
+        assert placement.physical_load is None
+
+        expert_location.set_global_expert_location_metadata(placement)
+        try:
+            with (
+                patch.dict(
+                    global_server_args_dict,
+                    {
+                        "enable_eplb": True,
+                        "ep_dispatch_algorithm": "static",
+                        "moe_mxfp4_fp8_activation": False,
+                    },
+                ),
+                patch.object(
+                    deepseek_v4_model, "get_moe_backend", return_value=backend
+                ),
+                patch.object(deepseek_v4_model, "DeepseekV4MoEGate", return_value=gate),
+                patch.object(
+                    deepseek_v4_model,
+                    "_deepseek_v4_routed_expert_quant_config",
+                    return_value=(None, False),
+                ),
+                patch.object(
+                    deepseek_v4_model,
+                    "_deepseek_v4_mega_moe_max_num_tokens",
+                    return_value=128,
+                ),
+                patch.object(deepseek_v4_model, "MoELayer", FakeExperts),
+                patch.object(
+                    deepseek_v4_model, "DeepseekV4TopK", return_value=SimpleNamespace()
+                ),
+            ):
+                moe = DeepseekV4MoE(config, mapping, None, 0, "model.layers.0.ffn")
+        finally:
+            expert_location.set_global_expert_location_metadata(None)
+
+        assert moe.eplb_routing is None
+        assert moe.static_dispatch is not None
+        assert captured["num_experts"] == 10
 
     @staticmethod
     def _fake_deferred_moe(
@@ -700,6 +809,7 @@ class TestDeepseekV4Config:
             shared_experts=shared_experts,
             shared_expert_fused=False,
             stream_fork=StreamFork(None),
+            load_stream_fork=StreamFork(None),
             routed_scaling_factor=1.0,
             experts=routed_experts,
             topk=topk,
@@ -833,6 +943,12 @@ class TestDeepseekV4Config:
             query_sharded = False
             cache_consumer_attn_kinds = frozenset({"full_history", "sliding_window"})
 
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
+
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured["args"] = args
                 captured["kwargs"] = kwargs
@@ -875,6 +991,12 @@ class TestDeepseekV4Config:
 
             def __init__(self, key):
                 self.key = key
+
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
 
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured[self.key]["args"] = args
@@ -994,6 +1116,12 @@ class TestDeepseekV4Config:
             def init_forward_metadata(self, *args, **kwargs):
                 captured[self.key].append((args, kwargs))
 
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
+
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured[self.key].append((args, kwargs))
 
@@ -1051,6 +1179,12 @@ class TestDeepseekV4Config:
 
             def __init__(self, key):
                 self.key = key
+
+            def arm_async_decode_prep(self):
+                pass
+
+            def wait_pending_decode_prep(self):
+                pass
 
             def refresh_decode_metadata(self, *args, **kwargs):
                 captured[self.key].append((args, kwargs))

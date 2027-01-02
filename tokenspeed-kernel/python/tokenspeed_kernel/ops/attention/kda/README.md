@@ -19,7 +19,7 @@ Ongoing decode rounds never write page `conv_state`; the last 3 ring rows are
 materialized into the live page only on request end, retraction fold, or
 prefill continuation.
 
-## CuTe prefill (`cutedsl_kda`)
+## CuTe prefill
 
 On SM100, SM103 and SM107, the backend selects FlashInfer's ordinary or
 persistent CuTe KDA scan, reading token-strided Q/K/V directly from
@@ -96,8 +96,9 @@ with `qkv_ring=None`.
 With a verify window T and a history capacity C, a count H is fitting when
 `0 <= H <= C - T`, overflowing when `C - T < H <= C` and invalid when `H < 0`
 or `H > C`. Verify applies `eff` records to the live base: H when fitting, or
-0 when overflowing (the prepare, below, folded its records into the live
-base) or invalid. Each verify kernel derives `eff` itself, with one scalar select on its
+0 when overflowing (the [retained preparation](#retained-preparation) folded
+its records into the live base) or invalid. Each verify kernel derives `eff`
+itself, with one scalar select on its
 compile-time capacity and window. It writes candidate U/K/decay into the
 record slot after `eff` records and never changes the base or the count.
 Rejected candidate suffixes need no clearing.
@@ -180,6 +181,7 @@ recurrent base from the live page, writing neither pages nor counts nor ring
 states. Once per verify round before forward,
 `resolve_kda_batched_retained_prepare` runs one cross-layer launch that reads
 the shared count H and ring state:
+
 - `0 <= H <= C - T` (`eff = H`): copies the source dense base when `live != source`, else no-op.
 - `C - T < H <= C` (`eff = 0`): folds records `[0, H)` onto the source dense base into `live`.
 - `H < 0` or `H > C` (`eff = 0`): writes the source dense base into `live` with no records applied.
@@ -223,10 +225,10 @@ the L2 prefetch. On 64-row value tiles with packed records, the fused
 window kernel instead bulk-copies each record's key, decay and its tile's U
 into shared memory when the grid holds at most one CTA per SM and the CTA's
 footprint with the copy region fits the device's opt-in shared memory per
-block. Tiles that use neither early loads nor the bulk copy -- including 32-row
+block. Tiles that use neither early loads nor the bulk copy—including 32-row
 tiles, unpacked records, 64-row tiles on larger grids where the copy region
 could cost a CTA per SM, and 64-row tiles whose copy region exceeds the
-shared-memory limit -- prefetch the accepted records into L2 instead. Like the
+shared-memory limit—prefetch the accepted records into L2 instead. Like the
 one-token kernel, both cores project the history instead of replaying it:
 the base rows are scaled by the records' cumulative decay, each
 record's key, weighted by the later decays, becomes a row that a separate pass
@@ -267,7 +269,7 @@ while `FusedVerifyWindow` streams `f_b` via 3D 64B-swizzled TMA into
 `tcgen05.mma` interleaved with QKV convolution and passes raw gate outputs in
 registers. Odd-stride 8-byte aligned BF16 states (`stride % 8 == 4`), smaller
 windows (`window < 4`), and FP32 tiles outside `tensor_product` keep their
-previous staging paths.
+alternative staging paths.
 
 ## Output norm and prefill
 

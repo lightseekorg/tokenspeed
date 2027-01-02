@@ -28,11 +28,17 @@
 #include <unordered_map>
 #include <vector>
 
-#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/recovery_metadata.h"
+#include "cache/coordinator/warm_host_block.h"
+#include "cache/core/cache_block_ref.h"
+#include "cache/core/cache_types.h"
 #include "cache/tier/peer.h"
 #include "cache/tier/storage_lease.h"
 
 namespace tokenspeed {
+
+class CacheCoordinator;
+struct PromptPrefix;
 
 // A reader's peer landings into Host (PeerLandingTier::kHost,
 // docs/rfcs/0006-disk-tier.md): before its admission, a prompt the holder
@@ -61,9 +67,7 @@ public:
     // boundary within the credits: a partial landing is never kept.
     std::optional<Started> Start(const PromptPrefix& prompt, const std::string& request_id, const PeerLeaseId& lease,
                                  const std::string& holder, std::int32_t local_tokens, bool* retry = nullptr);
-    // Whether the landing finished; an unknown one counts as finished.
     bool ContainsRequest(const std::string& rid) const { return by_request_.contains(rid); }
-    bool Completed(std::uint64_t id) const;
     // Absolute prefix end published under this live lease, or zero if unavailable.
     std::int32_t PublishedPrefixTokens(const StorageLease& lease) const;
     const std::vector<CacheBlockRef>& Blocks(std::uint64_t id) const { return landings_.at(id).host_blocks; }
@@ -85,8 +89,8 @@ public:
     std::size_t NumLandings() const { return landings_.size(); }
     // Whether a landing is still in flight.
     bool HasProgressPending() const;
-    // The Host blocks landings hold (in-flight unpublished destinations and
-    // published Ready holds). A cache clear drains or detaches them
+    // Include the warm Host dependencies alongside the in-flight or ready
+    // destinations. A cache clear drains or detaches them
     // (CacheCoordinator::CacheIsClearableAfterStorageDrain).
     std::vector<const CacheBlockRef*> HeldHostBlockRefs() const;
 
@@ -97,13 +101,13 @@ private:
         std::int32_t end_tokens{0};
         std::vector<CacheKey> keys;
         std::vector<CacheBlockRef> host_blocks;
-        std::vector<std::int64_t> bytes_by_rank;
+        std::vector<WarmHostBlock> warm_host;
         std::vector<std::string> prefix_hashes;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;
         bool detached{false};
         bool completed{false};
-        CacheCoordinator::RecoveryMetadata recovery_metadata;
+        RecoveryMetadata recovery_metadata;
     };
 
     std::uint64_t nextId();

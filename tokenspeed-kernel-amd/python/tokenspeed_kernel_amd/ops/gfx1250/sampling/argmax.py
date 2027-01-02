@@ -25,6 +25,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 import torch
+from tokenspeed_kernel_amd._scratch import warmed_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 
 __all__ = [
@@ -37,9 +38,6 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_OUT_DTYPES = (torch.int32, torch.int64)
 _MIN_GLUON_VOCAB_SIZE = 4096
 _INT32_MAX = gl.constexpr(2**31 - 1)
-_scratch_cache: dict[
-    tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-] = {}
 
 
 @gluon.jit
@@ -56,9 +54,7 @@ def _normalize_argmax_sentinel(value, index):
 
 
 @gluon.constexpr_function
-def _argmax_layout(
-    BLOCK: gl.constexpr, NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr
-):
+def _argmax_layout(NUM_WARPS: gl.constexpr, LOAD_ELEMS: gl.constexpr):
     return gl.BlockedLayout([LOAD_ELEMS], [32], [NUM_WARPS], [0])
 
 
@@ -87,7 +83,7 @@ def gluon_argmax_gfx1250(
             logits, row, 0, stride_m, N, BLOCK, BLOCK, LOAD_ELEMS
         )
     else:
-        layout: gl.constexpr = _argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS)
+        layout: gl.constexpr = _argmax_layout(gl.num_warps(), LOAD_ELEMS)
         shared_layout: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
         buffers = gl.allocate_shared_memory(
             logits.dtype.element_ty, [2, BLOCK], shared_layout
@@ -144,7 +140,7 @@ def _argmax_tile(
     BLOCK: gl.constexpr,
     LOAD_ELEMS: gl.constexpr,
 ):
-    offs = gl.arange(0, BLOCK, layout=_argmax_layout(BLOCK, gl.num_warps(), LOAD_ELEMS))
+    offs = gl.arange(0, BLOCK, layout=_argmax_layout(gl.num_warps(), LOAD_ELEMS))
     cols = start + offs
     mask = (offs < CHUNK_SIZE) & (cols < N)
     vals = cdna5.buffer_load(
@@ -188,9 +184,7 @@ def gluon_argmax_split_gfx1250(
     # acquires all partials and resets the counter for the next invocation.
     old = gl.atomic_add(counters + row, 1, sem="acq_rel", scope="gpu")
     if old == NUM_SPLITS - 1:
-        offs = gl.arange(
-            0, REDUCE_BLOCK, layout=_argmax_layout(REDUCE_BLOCK, gl.num_warps(), 1)
-        )
+        offs = gl.arange(0, REDUCE_BLOCK, layout=_argmax_layout(gl.num_warps(), 1))
         base = row * NUM_SPLITS + offs
         mask = offs < NUM_SPLITS
         vals = gl.load(
@@ -247,20 +241,22 @@ def _supports_gluon(logits: torch.Tensor) -> bool:
 def _get_atomic_scratch(
     M: int, num_splits: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    stream = triton.runtime.driver.active.get_current_stream(device.index)
-    key = (device.index, stream, M, num_splits)
-    scratch = _scratch_cache.get(key)
-    if scratch is None:
-        partial_values = torch.empty(
-            (M, num_splits), dtype=torch.float32, device=device
-        )
-        partial_indices = torch.empty((M, num_splits), dtype=torch.int32, device=device)
-        counters = torch.zeros((M,), dtype=torch.int32, device=device)
-        scratch = (partial_values, partial_indices, counters)
-        # Never retain allocations from a graph-private pool for eager reuse.
-        if not torch.cuda.is_current_stream_capturing():
-            _scratch_cache[key] = scratch
-    return scratch
+    partial_values = warmed_stream_scratch(
+        ("argmax_partial_values", M, num_splits),
+        device,
+        lambda: torch.empty((M, num_splits), dtype=torch.float32, device=device),
+    )
+    partial_indices = warmed_stream_scratch(
+        ("argmax_partial_indices", M, num_splits),
+        device,
+        lambda: torch.empty((M, num_splits), dtype=torch.int32, device=device),
+    )
+    counters = warmed_stream_scratch(
+        ("argmax_counters", M, num_splits),
+        device,
+        lambda: torch.zeros((M,), dtype=torch.int32, device=device),
+    )
+    return partial_values, partial_indices, counters
 
 
 def _load_elements_per_thread(dtype: torch.dtype) -> int:

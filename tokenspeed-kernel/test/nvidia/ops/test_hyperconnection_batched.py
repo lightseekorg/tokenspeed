@@ -153,8 +153,9 @@ def test_batched_default_dispatch_respects_row_limit(
     check(result, reference(values, 0.25), dtype)
 
 
-def test_other_geometry_keeps_original_row_limit():
-    rows, hc_count, hidden_size, lowrank = 257, 4, 2048, 256
+@pytest.mark.parametrize("rows", [257, 576, 577])
+def test_h2048_default_row_limit(rows):
+    hc_count, hidden_size, lowrank = 4, 2048, 256
     generator = torch.Generator(device="cuda").manual_seed(2718)
     values = tuple(
         torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
@@ -179,7 +180,10 @@ def test_other_geometry_keeps_original_row_limit():
         override=None,
         solution=None,
     )
-    assert capture._records[-1].kernel_name == "triton_hyperconnection_mix"
+    fused = current_platform().arch_version == ArchVersion(10, 7) and rows <= 576
+    assert capture._records[-1].kernel_name == (
+        "cute_fused_hyperconnection_mix" if fused else "triton_hyperconnection_mix"
+    )
     expected = torch_hyperconnection_mix(
         *(value.cpu() for value in values), 4, 2048, 256, 260, 0.25, True
     )
@@ -407,7 +411,12 @@ def test_batched_fp64_and_changed_input_graph(rows):
         (64, True, False),
         (65, True, True),
         (256, True, True),
-        (257, True, False),
+        (257, True, True),
+        (288, True, True),
+        (289, True, True),
+        (319, True, True),
+        (320, True, True),
+        (321, True, False),
         (64, False, False),
         (65, False, True),
         (320, False, True),
@@ -426,13 +435,18 @@ def test_sm107_streaming_bounds_keep_fp64_error(rows, has_inject, streams, monke
     expected = reference(values, 0.25)
     pdl_enabled(True)
     selected = mix(values, 0.25, True)
-    kernel = list(cute_fused._PLANS.values())[-1][0]
-    assert (kernel.reduction_groups, kernel.counter_activation_ready) == (
-        (16, True) if streams else (1, False)
-    )
+    # The occupancy probe and the launch must agree on the streaming tactic.
+    assert cute_fused._PLANS
+    for kernel, _ in cute_fused._PLANS.values():
+        assert (kernel.reduction_groups, kernel.counter_activation_ready) == (
+            (16, True) if streams else (1, False)
+        )
+        if has_inject and 257 <= rows <= 320:
+            assert kernel.n == 96 and kernel.rounds == 1
+            assert kernel.full_tiles == (rows % 96 == 0)
     _keep_split_k(monkeypatch)
     split = mix(values, 0.25, True)
-    assert list(cute_fused._PLANS.values())[-1][0].reduction_groups == 1
+    assert any(kernel.reduction_groups == 1 for kernel, _ in cute_fused._PLANS.values())
     for result in (selected, split):
         check_within(result, expected, 0.002, 0.01)
 
@@ -448,7 +462,7 @@ def test_sm107_streaming_graph_replays_match_eager_bitwise(
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         streams = [
-            cute_fused._streams_in_one_round(rows, 4, 2560, 320, projection_rows)
+            cute_fused._streaming_tiles(rows, 4, 2560, 320, projection_rows) is not None
             for rows in (65, 128, 256)
         ]
     if not all(streams):
@@ -897,11 +911,15 @@ def test_exact_override_rejects_unvalidated_row_count():
         ((97, 111, 127), torch.bfloat16),
         ((193, 207, 223), torch.bfloat16),
         ((225, 239, 255), torch.bfloat16),
+        # N96 tails span three and four active workers on SM107.
+        pytest.param((257, 289, 319), torch.bfloat16, id="sm107-streaming-tail"),
         ((9, 13, 15), torch.float16),
         ((97, 111, 127), torch.float16),
     ],
 )
 def test_dynamic_rows_reuse_plan_in_eager_and_capture(row_counts, dtype, monkeypatch):
+    if max(row_counts) > cute_fused._automatic_token_limit(4, 2560, 320):
+        pytest.skip("requires all row counts in the automatic fused range")
     _reset_caches(monkeypatch)
     values = [inputs(rows, dtype, True) for rows in row_counts]
     pdl_enabled(True)

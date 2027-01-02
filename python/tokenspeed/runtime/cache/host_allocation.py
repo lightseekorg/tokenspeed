@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import logging
 import mmap
 import os
@@ -37,7 +38,18 @@ from time import sleep
 HOST_BUFFER_ALIGNMENT_BYTES = 4096
 logger = logging.getLogger(__name__)
 
+_KV_MEMORY_HINT = "lower host_gb in --kv-offload-config (remember host_gb is per rank)"
 _MPOL_BIND = 2
+_MADV_COLLAPSE = 25
+# MADV_COLLAPSE fails with EAGAIN or ENOMEM while no free huge page can be
+# made; the reclaim it starts can free one for a later attempt. It fails with
+# EINVAL when it meets a page that is not present, which a page being migrated
+# is until its migration ends.
+_RETRYABLE_COLLAPSE_ERRORS = (errno.EAGAIN, errno.ENOMEM, errno.EINVAL)
+_COLLAPSE_ATTEMPTS = 10
+_COLLAPSE_RETRY_SECONDS = 1.0
+# x86-64's PMD page, the transparent huge page the launcher's glibc tunable maps.
+_HUGE_PAGE_BYTES = 2 << 20
 # Node mask width passed to the memory-policy calls; covers any host's node ids.
 _NODE_MASK_BITS = 1024
 
@@ -220,8 +232,9 @@ def check_host_memory_available(
     required_bytes: int,
     *,
     numa_node: int | None,
+    config_hint: str = _KV_MEMORY_HINT,
 ) -> None:
-    """Reject a Host KV allocation before prefaulting can trigger Linux OOM.
+    """Reject a Host allocation before prefaulting can trigger Linux OOM.
 
     When ``numa_node`` is set, checks that node's local reclaimable memory
     (matching ``MPOL_BIND`` semantics) rather than aggregate cross-NUMA RAM.
@@ -242,8 +255,7 @@ def check_host_memory_available(
                 f"{scope} has {available_bytes / (1 << 30):.2f} GiB available "
                 f"(total {total_bytes / (1 << 30):.2f} GiB), which cannot safely "
                 f"pin {required_bytes / (1 << 30):.2f} GiB while keeping "
-                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; lower host_gb in "
-                "--kv-offload-config (remember host_gb is per rank)"
+                f"{reserve_bytes / (1 << 30):.2f} GiB headroom; {config_hint}"
             )
 
 
@@ -295,6 +307,125 @@ def host_register_enabled() -> bool:
     return torch.cuda.memory._snapshot()["allocator_settings"][
         "pinned_use_cuda_host_register"
     ]
+
+
+def pinned_pages_movable() -> bool:
+    """Whether the PyTorch pinned allocator's buffers are movable host pages.
+
+    True when the allocator page-locks by registration (the ROCm launcher's
+    default, ``ROCM_HOST_REGISTRATION_DEFAULT`` in
+    ``tokenspeed.runtime.utils.launcher``) on a platform whose registered
+    pages the kernel can still migrate.
+    """
+    import torch
+    from tokenspeed_kernel.platform import current_platform
+
+    if (
+        not current_platform().registered_host_pages_movable
+        or torch.cuda.get_allocator_backend() != "native"
+    ):
+        return False
+    settings = torch.cuda.memory._snapshot()["allocator_settings"]
+    return bool(
+        settings.get(
+            "pinned_use_cuda_host_register",
+            settings.get("pinned_use_hip_host_register", False),
+        )
+    )
+
+
+def _mapping_huge_page_bytes(address: int) -> tuple[int, int]:
+    """``(size, AnonHugePages)`` in bytes of the mapping that holds ``address``."""
+    inside, size, huge = False, 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            field = line.split()
+            if "-" in field[0] and not field[0].endswith(":"):
+                low, high = (int(bound, 16) for bound in field[0].split("-"))
+                if inside:
+                    break
+                inside, size = low <= address < high, high - low
+            elif inside and field[0] == "AnonHugePages:":
+                huge = int(field[1]) << 10
+    return size, huge
+
+
+def collapse_to_huge_pages(buffer, *, purpose: str) -> None:
+    """Back the 2 MiB-aligned interior of a movable pinned ``buffer`` with
+    transparent huge pages before it serves.
+
+    Compaction migrates movable 4 KiB pages but not huge pages, and each
+    migration of a registered page suspends the rank's GPU queues while the
+    driver revalidates the whole registration: seconds for a large Host
+    cache. The launcher already has glibc map such buffers with huge pages;
+    the pages faulted while the host had no free huge page stay 4 KiB, and
+    ``MADV_COLLAPSE`` (Linux 6.1+) replaces them now. It fails while no free
+    huge page can be made or while one of the pages is being migrated, and
+    both can pass, so it is retried a few times a second apart; a few hundred
+    MiB left in 4 KiB pages still cost their rank a multi-second stall each
+    time compaction moves one.
+
+    Args:
+        buffer: A pinned CPU tensor from the PyTorch allocator, whose pages
+            ``pinned_pages_movable`` says are movable.
+        purpose: Names the buffer in the log.
+
+    A kernel without ``MADV_COLLAPSE`` (before Linux 6.1) only warns: the
+    launcher's registration default needs it, so only an explicitly chosen
+    registration gets here, and its 4 KiB pages stay movable.
+
+    Raises:
+        OSError: ``MADV_COLLAPSE`` failed for a reason that a retry cannot
+            change, including an ``EINVAL`` that outlasts the retries in a
+            mapping with no huge page. The other errors in
+            ``_RETRYABLE_COLLAPSE_ERRORS`` that outlast them are logged
+            instead, with the coverage reached.
+    """
+    import time
+
+    # Imported here: tokenspeed.runtime.utils imports this module, so a
+    # module-level import would be circular.
+    from tokenspeed.runtime.utils import launcher
+
+    start = buffer.data_ptr()
+    stop = start + buffer.numel() * buffer.element_size()
+    begin = -(-start // _HUGE_PAGE_BYTES) * _HUGE_PAGE_BYTES
+    end = stop // _HUGE_PAGE_BYTES * _HUGE_PAGE_BYTES
+    if end <= begin:
+        return
+    if not launcher.kernel_supports_madv_collapse(launcher.KERNEL_OSRELEASE):
+        logger.warning(
+            f"{purpose}: this kernel has no MADV_COLLAPSE (Linux 6.1+), so the "
+            "pages faulted without a free huge page stay 4 KiB, and each "
+            "migration of one will stall this rank"
+        )
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    began = time.monotonic()
+    for attempt in range(1, _COLLAPSE_ATTEMPTS + 1):
+        failed = libc.madvise(
+            ctypes.c_void_p(begin), ctypes.c_size_t(end - begin), _MADV_COLLAPSE
+        )
+        error = ctypes.get_errno() if failed else 0
+        if error not in _RETRYABLE_COLLAPSE_ERRORS or attempt == _COLLAPSE_ATTEMPTS:
+            break
+        time.sleep(_COLLAPSE_RETRY_SECONDS)
+    size, huge = _mapping_huge_page_bytes(start)
+    coverage = (
+        f"{huge / (1 << 30):.1f} of {size / (1 << 30):.1f} GiB in huge pages "
+        f"after {attempt} MADV_COLLAPSE calls in {time.monotonic() - began:.1f} s"
+    )
+    # The kernel also returns EINVAL for a mapping that cannot take huge pages.
+    # One that already holds some can, so there EINVAL only means pages left over.
+    if error in (errno.EAGAIN, errno.ENOMEM) or (error == errno.EINVAL and huge):
+        logger.warning(
+            f"{purpose}: {coverage}; MADV_COLLAPSE left the rest in 4 KiB pages "
+            f"({os.strerror(error)}), whose migrations will stall this rank"
+        )
+    elif error:
+        raise OSError(error, f"MADV_COLLAPSE of {purpose} failed: {os.strerror(error)}")
+    else:
+        logger.info(f"{purpose}: {coverage}")
 
 
 class HostCacheSleep:
@@ -377,6 +508,10 @@ def allocate_host_buffer(
     padding = HOST_BUFFER_ALIGNMENT_BYTES - 1 if align else 0
     with pages_on_node(numa_node):
         backing = torch.empty(nbytes + padding, dtype=torch.uint8, pin_memory=True)
+        if pinned_pages_movable():
+            collapse_to_huge_pages(
+                backing, purpose=f"{nbytes / 1e9:.2f} GB pinned Host buffer"
+            )
     if not align:
         return backing
     offset = (-backing.data_ptr()) % HOST_BUFFER_ALIGNMENT_BYTES
@@ -392,6 +527,7 @@ def allocate_registered_host_buffer(
     chunk_alignment_bytes: int,
     min_chunk_bytes: int | None = None,
     prefault: bool = False,
+    config_hint: str = _KV_MEMORY_HINT,
 ) -> _RegisteredHostBuffer:
     """Allocate the page-aligned mapping retained by a registered Host tensor.
 
@@ -427,7 +563,9 @@ def allocate_registered_host_buffer(
         with lock:
             mapped_bytes = registered_host_bytes(nbytes)
             if prefault:
-                check_host_memory_available(mapped_bytes, numa_node=numa_node)
+                check_host_memory_available(
+                    mapped_bytes, numa_node=numa_node, config_hint=config_hint
+                )
             backing = _RegisteredHostBuffer(mapped_bytes)
             if prefault:
                 try:
@@ -762,8 +900,16 @@ def numa_binding_available() -> bool:
     the memory-policy calls are permitted, which a container's default seccomp
     profile denies without ``CAP_SYS_NICE``."""
     numa = _load_libnuma()
-    if numa is None:
-        return False
+    return numa is not None and _memory_policy_permitted(numa)
+
+
+def memory_policy_denied() -> bool:
+    """Whether libnuma is present but the memory-policy calls are not permitted."""
+    numa = _load_libnuma()
+    return numa is not None and not _memory_policy_permitted(numa)
+
+
+def _memory_policy_permitted(numa: ctypes.CDLL) -> bool:
     mode = ctypes.c_int()
     return numa.get_mempolicy(ctypes.byref(mode), None, 0, None, 0) == 0
 
@@ -832,9 +978,17 @@ def _host_register_lock(filename: str = "tokenspeed-host-register.lock"):
     import fcntl
 
     uid = os.getuid()
+    fallback_dir = f"/tmp/tokenspeed-host-register-{uid}"
     xdg = os.environ.get("XDG_RUNTIME_DIR")
-    directory = xdg or f"/tmp/tokenspeed-host-register-{uid}"
-    directory_fd = _open_private_lock_dir(directory, uid, allow_subdir=bool(xdg))
+    if xdg:
+        try:
+            directory_fd = _open_private_lock_dir(xdg, uid, allow_subdir=True)
+        except FileNotFoundError:
+            # Containers may inherit a host XDG_RUNTIME_DIR whose parent
+            # directory (for example /run/user) does not exist inside them.
+            directory_fd = _open_private_lock_dir(fallback_dir, uid, allow_subdir=False)
+    else:
+        directory_fd = _open_private_lock_dir(fallback_dir, uid, allow_subdir=False)
     try:
         fd = os.open(
             filename,

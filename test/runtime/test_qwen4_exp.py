@@ -1235,6 +1235,8 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
     layer = object.__new__(qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.enable_fp8_attn_proj = False
+    layer.prefill_input = None
+    layer.attn_tp_size = 1
     layer.qsa_fork = StreamFork(None)
     q = torch.arange(24, dtype=torch.float32).reshape(6, 4)
     k, v = q + 100, q + 200
@@ -2402,6 +2404,8 @@ def test_qwen4_exp_cache_recipe_adds_ple_and_qsa_groups() -> None:
         conv_kernel_size=4,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cpu",
@@ -2570,6 +2574,8 @@ def _fp8_kv_qwen4_exp_cache_setup(*, with_ple: bool):
         conv_kernel_size=4,
         layer_ids=(0,),
         tp_size=1,
+        num_householder=1,
+        decay_lower_bound=None,
     )
     attn_config = AttnConfig(
         device="cpu",

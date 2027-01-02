@@ -54,6 +54,8 @@ from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.triton import triton
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.dsa import DSADecodePlan
+
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
@@ -184,10 +186,9 @@ class TRTLLMMLADecodeMetadata:
     # Verify window width baked into the graph views (1 outside target verify).
     q_len_per_req: int = 1
     # DSA wrapper's per-token indexer rows (``[bs * spec_num_tokens, 1]``
-    # context lengths) and their opaque ``dsa_plan`` (None when the selected
-    # kernel needs none); the dense leaf itself never reads them.
+    # context lengths) and replicated decode plan. The dense leaf reads neither.
     _dsa_seq_lens_2d: torch.Tensor | None = None
-    _dsa_plan: object | None = None
+    _dsa_plan: DSADecodePlan | None = None
     # Per-token causal KV lengths ([bs * spec_num_tokens] int32) for sparse decode.
     _dsa_kv_seq_lens: torch.Tensor | None = None
 

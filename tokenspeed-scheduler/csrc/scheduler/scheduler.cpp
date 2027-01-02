@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -102,8 +103,8 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       decode_slots_{config_.role == Role::kD ? config_.max_batch_size : 0},
       snapshot_slots_{config_.max_retracted_requests},
       block_pool_{config_.device_allocator.NumUsableBlocks(), slotsPerParentByGroup(config_)},
-      host_pool_{hostPoolBlocks(config_), config_.host_group_packing},
-      snapshot_pool_{snapshotPoolBlocks(config_), config_.host_group_packing},
+      host_pool_{hostPoolBlocks(config_), config_.host_group_packing, config_.host_tails},
+      snapshot_pool_{snapshotPoolBlocks(config_), config_.SnapshotGroupPacking()},
       disk_pool_{diskPoolBlocks(config_), config_.host_group_packing},
       coordinator_{MakeCoordinator(
           MakeSpecsFromConfig(config_), config_.prefix_granularity, block_pool_, config_.enable_l3_storage,
@@ -111,7 +112,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
           snapshotPoolBlocks(config_) > 0 ? &snapshot_pool_ : nullptr, config_.StreamsDeviceCacheToHost(),
           config_.host_write_policy == SchedulerConfig::HostWritePolicy::kWriteBack,
           config_.CheckpointRetentionRequests(), config_.checkpoint_retention_leaf_distance,
-          /*reuse_device_pins=*/!config_.peer_config)},
+          /*use_pinned_entry_bound=*/!config_.peer_config)},
       tier_transfers_{coordinator_},
       storage_transfers_{config_.enable_l3_storage
                              ? std::make_unique<StorageTransferManager>(coordinator_, *config_.storage_config)
@@ -119,7 +120,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
       disk_transfers_{config_.HasDiskCache() ? std::make_unique<DiskTransferManager>(coordinator_, *config_.disk_config)
                                              : nullptr},
       shared_l2_proxy_{config_.shared_l2_config ? std::make_unique<SharedL2Proxy>(coordinator_) : nullptr},
-      peer_exports_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
+      peer_offer_tickets_{config_.peer_config ? std::make_unique<PeerExports>(*config_.peer_config) : nullptr},
       peer_host_landings_{config_.peer_config && config_.role != Role::kD
                               ? std::make_unique<PeerHostLandings>(coordinator_, *config_.peer_config)
                               : nullptr} {
@@ -142,28 +143,6 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
                                                 *config_.kv_cache_proactive_eviction_fraction);
     }
 
-    if (config_.enable_kv_cache_events) {
-        coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
-            _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
-            KvEventBoundary* boundary = kv_event_boundaries_.Find(key.content_hash);
-            // A Host or Disk block can arrive for a boundary no publication here
-            // ever described (for example, an L3 read): without its tokens there
-            // is no event yet, so track the undescribed lower-tier boundary until
-            // an admitting prompt supplies its tokens or its lower-tier residency
-            // disappears.
-            if (mutation == CacheMutation::kLowerTierResidency && boundary == nullptr) {
-                if (coordinator_.HasLowerTierBoundary(key.content_hash)) {
-                    kv_event_undescribed_lower_tier_.insert(key.content_hash);
-                } else {
-                    kv_event_undescribed_lower_tier_.erase(key.content_hash);
-                }
-                return;
-            }
-            FatalCheck(boundary != nullptr, "cache mutation on a KV event boundary with no token descriptor");
-            markKvEventBoundaryForReconcile(boundary);
-        });
-    }
-
     // Validate requires in-forward checkpoints, and with them prefix caching,
     // outside the D role, which computes no prompt; without a State group
     // there is no checkpoint to demote.
@@ -174,9 +153,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     if (checkpoints_.retention.demote_superseded && has_state_group) {
         checkpoint_lineage_.emplace();
     }
-    // A peer's complete read demotes the holder's copy (PeerExports::Release)
-    // through the same marks.
-    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value() || peer_exports_ != nullptr);
+    coordinator_.SetCheckpointDemotion(checkpoint_lineage_.has_value());
     if (config_.peer_config) {
         next_peer_lease_ = config_.peer_config->incarnation << 32;
     }
@@ -186,12 +163,7 @@ Scheduler::Scheduler(SchedulerConfig config, std::unique_ptr<PrefillPolicy> pref
     }
 }
 
-Scheduler::~Scheduler() {
-    // The sink reads kv_event_boundaries_, which is destroyed before the
-    // coordinator and the transfer managers whose in-flight segments release
-    // boundary holds (and so report mutations) on their way out.
-    coordinator_.SetCacheMutationSink(nullptr);
-}
+Scheduler::~Scheduler() = default;
 
 Request* Scheduler::findRequest(const std::string& request_id) {
     const auto it = requests_by_id_.find(request_id);
@@ -221,46 +193,7 @@ std::vector<KvCacheEvent> Scheduler::DrainKvEvents() {
 
 KvEventBatch Scheduler::DrainKvEventBatch() {
     ProfileSpan profile_span{"Scheduler::DrainKvEventBatch"};
-    if (!config_.enable_kv_cache_events) return {};
-    for (const auto& hash : coordinator_.RefreshBoundaryRoutes(!disk_transfers_ || !disk_transfers_->Disabled())) {
-        if (KvEventBoundary* boundary = kv_event_boundaries_.Find(hash)) {
-            markKvEventBoundaryForReconcile(boundary);
-        }
-    }
-    if (kv_event_boundaries_to_reconcile_.empty()) {
-        return {};
-    }
-    kv_event_mutations_.clear();
-    kv_event_mutations_.reserve(kv_event_boundaries_to_reconcile_.size());
-    // Sample final residency once per boundary after the round's mutations.
-    // Projection owns the only sort; its input need not put parents before children.
-    for (KvEventBoundary* event_boundary : kv_event_boundaries_to_reconcile_) {
-        event_boundary->needs_reconcile = false;
-        const auto descriptor_tokens = event_boundary->stored->token_ids.size();
-        const auto tail_tokens = descriptor_tokens < static_cast<std::size_t>(config_.prefix_granularity)
-                                     ? static_cast<std::int32_t>(descriptor_tokens)
-                                     : 0;
-        const CacheKey boundary_key{.content_hash = event_boundary->content_hash};
-        const auto status = coordinator_.BoundaryEventStatusFor(boundary_key, tail_tokens);
-        const std::array<bool, kNumKvEventMedia> publishable{status.device_publishable, status.host_publishable,
-                                                             status.disk_publishable};
-        if (publishable != event_boundary->published) {
-            const bool anywhere = status.device_publishable || status.host_publishable || status.disk_publishable;
-            kv_event_mutations_.push_back({.block_hash = event_boundary->stored->block_hash,
-                                           .stored = anywhere ? event_boundary->stored : KvEventDescriptorRef{},
-                                           .resident = publishable});
-        }
-        event_boundary->published = publishable;
-        if (!status.retains_descriptor) {
-            kv_event_boundaries_.ExtractObject(event_boundary->content_hash, *event_boundary);
-            releaseBoundarySlot(event_boundary);
-        }
-    }
-    kv_event_boundaries_to_reconcile_.clear();
-    KvEventBatch batch = kv_event_prefix_view_.ApplyMutations(kv_event_mutations_);
-    // Release descriptor shared_ptrs so evicted descriptors are not kept alive until the next drain.
-    kv_event_mutations_.clear();
-    return batch;
+    return kv_events_.DrainBatch(!disk_transfers_ || !disk_transfers_->Disabled());
 }
 
 bool Scheduler::ClearL1Cache() {
@@ -287,15 +220,10 @@ void Scheduler::CancelStorageForClear() {
             if (const auto* prefetch = request->GetIf<fsm::Prefetching>();
                 prefetch != nullptr && prefetch->lease.IssuedBy(*peer_host_landings_)) {
                 request->Apply(fsm::FinishPrefetchEvent{std::nullopt});
-                request->peer_local_reason = "landing_cache_cleared";
+                request->AdmissionResourcesPtr()->peer_local_reason = "landing_cache_cleared";
             }
-            if (auto* admission = request->AdmissionResourcesPtr();
-                admission != nullptr && admission->storage_hold &&
-                admission->storage_hold->lease.IssuedBy(*peer_host_landings_)) {
-                admission->storage_hold.reset();
-                if (admission->peer_landing) {
-                    admission->peer_landing->cache_cleared = true;
-                }
+            if (auto* admission = request->AdmissionResourcesPtr(); admission && admission->peer.Ready()) {
+                admission->peer.Clear();
             }
         }
     }
@@ -343,15 +271,14 @@ bool Scheduler::CanClearCacheRetainingStorage() const {
     std::vector<const CacheBlockRef*> retained;
     if (storage_transfers_) {
         std::vector<std::uint64_t> leases;
+        // Operation IDs are unique only within their issuing manager.
+        const auto collect_l3_lease = [&](const StorageLease& lease) {
+            if (lease.IssuedBy(*storage_transfers_)) leases.push_back(lease.OperationId());
+        };
         for (const auto& request : requests_) {
-            if (const auto* prefetch = request->GetIf<fsm::Prefetching>(); prefetch && prefetch->lease) {
-                leases.push_back(prefetch->lease.OperationId());
-            }
-            if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->storage_hold) {
-                leases.push_back(admission->storage_hold->lease.OperationId());
-            }
-            if (const auto* admission = request->AdmissionResourcesPtr(); admission && admission->storage_base_hold) {
-                leases.push_back(admission->storage_base_hold->lease.OperationId());
+            if (const auto* prefetch = request->GetIf<fsm::Prefetching>()) collect_l3_lease(prefetch->lease);
+            if (const auto* admission = request->AdmissionResourcesPtr()) {
+                if (const auto* ready = admission->storage.Ready()) collect_l3_lease(ready->lease);
             }
         }
         if (!storage_transfers_->CanRetainForClear(leases)) return false;
@@ -366,11 +293,11 @@ bool Scheduler::ClearCacheRetainingStorage() {
     if (storage_transfers_) storage_transfers_->RetainForClear();
     coordinator_.ClearCacheRetainingStorage();
     for (auto& request : requests_) {
-        if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
-            admission->peer_landing->cache_cleared = true;
+        if (auto* admission = request->AdmissionResourcesPtr()) {
+            admission->peer.Clear();
         }
     }
-    kv_event_undescribed_lower_tier_.clear();
+    kv_events_.ClearUndescribedLowerTier();
     ++plan_calls_;
     spdlog::info("[Scheduler] flush completed with old storage references retained; remaining L3 capacity available");
     return true;
@@ -414,247 +341,15 @@ bool Scheduler::clearCache(bool include_host) {
     ++plan_calls_;
     if (include_host) {
         for (auto& request : requests_) {
-            if (auto* admission = request->AdmissionResourcesPtr(); admission != nullptr && admission->peer_landing) {
-                admission->peer_landing->cache_cleared = true;
+            if (auto* admission = request->AdmissionResourcesPtr()) {
+                admission->peer.Clear();
             }
         }
-        kv_event_undescribed_lower_tier_.clear();
+        kv_events_.ClearUndescribedLowerTier();
         if (storage_transfers_) storage_transfers_->ClearMetadata();
     }
     spdlog::info("[Scheduler] flush {}cache completed", include_host ? "" : "L1 ");
     return true;
-}
-
-void Scheduler::registerKvEventPrefixPages(Request& request, std::span<const std::string> prefix_hashes,
-                                           std::int32_t first_page, std::int32_t past_end_page) {
-    if (!config_.enable_kv_cache_events) {
-        return;
-    }
-    _assert(first_page >= 0 && first_page <= past_end_page &&
-                static_cast<std::size_t>(past_end_page) <= prefix_hashes.size(),
-            "KV event page range is invalid");
-    if (first_page == past_end_page) {
-        return;
-    }
-    const auto begin = static_cast<std::size_t>(first_page);
-    const auto end = static_cast<std::size_t>(past_end_page);
-    kv_event_boundaries_.Reserve(kv_event_boundaries_.size() + (end - begin));
-
-    std::optional<std::uint64_t> prev_hash;
-    bool have_prev_hash = (begin == 0);
-    if (begin > 0) {
-        if (auto cached = request.CachedKvEventBlockHash(begin - 1)) {
-            prev_hash = cached;
-            have_prev_hash = true;
-        } else if (const KvEventBoundary* prev_boundary =
-                       kv_event_boundaries_.Find(ContentHash{prefix_hashes[begin - 1]})) {
-            FatalCheck(prev_boundary->depth == first_page - 1,
-                       "one cache content hash mapped to different KV event blocks");
-            prev_hash = prev_boundary->stored->block_hash;
-            have_prev_hash = true;
-            request.RememberKvEventBlockHash(begin - 1, *prev_hash);
-        }
-    }
-
-    for (std::size_t i = begin; i < end; ++i) {
-        const ContentHash content_hash{prefix_hashes[i]};
-        const auto [boundary, inserted] = kv_event_boundaries_.FindOrInsert(content_hash, [&]() -> KvEventBoundary* {
-            if (!have_prev_hash) {
-                prev_hash = request.KvEventBlockHashes(i).back();
-                have_prev_hash = true;
-            }
-            const std::span<const std::int32_t> tokens = request.TokenSlice(
-                static_cast<std::int32_t>(i) * config_.prefix_granularity, config_.prefix_granularity);
-            const std::uint64_t block_hash = HashKvBlock(tokens, prev_hash);
-            auto descriptor = std::make_shared<const KvEventDescriptor>(
-                KvEventDescriptor{.block_hash = block_hash,
-                                  .parent_block_hash = prev_hash,
-                                  .token_ids = std::vector<std::int32_t>(tokens.begin(), tokens.end()),
-                                  .block_size = config_.prefix_granularity});
-            return acquireBoundarySlot(content_hash, std::move(descriptor), static_cast<std::int32_t>(i));
-        });
-        // Deliberate fast path (skipping FNV-1a rehashing on already-registered
-        // boundaries): verify chain depth and parent block hash rather than
-        // recomputing the block hash over page tokens, relying on cache
-        // content-hash uniqueness.
-        FatalCheck(boundary->depth == static_cast<std::int32_t>(i) &&
-                       (!have_prev_hash || boundary->stored->parent_block_hash == prev_hash),
-                   "one cache content hash mapped to different KV event blocks");
-        prev_hash = boundary->stored->block_hash;
-        have_prev_hash = true;
-        request.RememberKvEventBlockHash(i, *prev_hash);
-        if (inserted) {
-            if (!kv_event_undescribed_lower_tier_.empty()) {
-                kv_event_undescribed_lower_tier_.erase(content_hash);
-            }
-            // The next drain drops the descriptor if the publication never lands.
-            markKvEventBoundaryForReconcile(boundary);
-        }
-    }
-}
-
-void Scheduler::registerUndescribedLowerTierKvEventPages(Request& request, std::span<const std::string> prefix_hashes) {
-    if (!config_.enable_kv_cache_events || kv_event_undescribed_lower_tier_.empty() || prefix_hashes.empty()) {
-        return;
-    }
-    std::size_t i = 0;
-    while (i < prefix_hashes.size()) {
-        if (!kv_event_undescribed_lower_tier_.contains(ContentHash{prefix_hashes[i]})) {
-            ++i;
-            continue;
-        }
-        const std::size_t run_start = i;
-        ++i;
-        while (i < prefix_hashes.size() && kv_event_undescribed_lower_tier_.contains(ContentHash{prefix_hashes[i]})) {
-            ++i;
-        }
-        registerKvEventPrefixPages(request, prefix_hashes, static_cast<std::int32_t>(run_start),
-                                   static_cast<std::int32_t>(i));
-    }
-}
-
-void Scheduler::registerKvEventPublication(Request& request, std::span<const std::string> prefix_hashes,
-                                           const CompletedPages& completed) {
-    if (!config_.enable_kv_cache_events) {
-        return;
-    }
-    // Pages below the new ones keep their descriptors while the request's own
-    // published blocks hold them on the Device -- not after a restore brought
-    // the request back on unpublished copies -- so the range starts at the
-    // first page the publication registers an entry under.
-    const auto num_pages = static_cast<std::int32_t>(prefix_hashes.size());
-    const std::int32_t first_page = coordinator_.FirstPublishedPage(completed);
-    registerKvEventPrefixPages(request, prefix_hashes, first_page, num_pages);
-    // A sliding group's sink blocks are registered again under the pages
-    // that hold them, below the window's.
-    registerKvEventPrefixPages(request, prefix_hashes, 0,
-                               std::min(coordinator_.PublishedSinkPages(completed), first_page));
-    if (completed.tail) {
-        registerKvEventTail(request, prefix_hashes, *completed.tail);
-    }
-}
-
-std::vector<std::int32_t> Scheduler::kvEventTailsOf(const RetractionImage& image) const {
-    std::vector<std::int32_t> tails;
-    if (!config_.enable_kv_cache_events) {
-        return tails;
-    }
-    for (const ImageTable& table : image.tables) {
-        for (const ImageSlot& slot : table.slots) {
-            if (!slot.InHostCache()) {
-                continue;
-            }
-            // A published slot's boundary is on the Device, so it has its
-            // descriptor; one with fewer tokens than a page is a tail's.
-            const KvEventBoundary* boundary = kv_event_boundaries_.Find(slot.key.content_hash);
-            FatalCheck(boundary != nullptr, "an imaged published slot has no KV event descriptor");
-            const auto tail_tokens = static_cast<std::int32_t>(boundary->stored->token_ids.size());
-            const std::int32_t boundary_pos = boundary->depth * config_.prefix_granularity + tail_tokens;
-            if (tail_tokens < config_.prefix_granularity && std::ranges::find(tails, boundary_pos) == tails.end()) {
-                tails.push_back(boundary_pos);
-            }
-        }
-    }
-    return tails;
-}
-
-void Scheduler::registerKvEventRestore(Request& request, std::span<const std::string> prefix_hashes,
-                                       std::span<const std::int32_t> tails) {
-    if (!config_.enable_kv_cache_events) {
-        return;
-    }
-    registerKvEventPrefixPages(request, prefix_hashes, 0, static_cast<std::int32_t>(prefix_hashes.size()));
-    for (const std::int32_t boundary : tails) {
-        const auto full_pages = static_cast<std::size_t>(boundary / config_.prefix_granularity);
-        _assert(full_pages <= prefix_hashes.size(), "an imaged tail lies inside the request's computed pages");
-        const std::span<const std::string> pages = prefix_hashes.first(full_pages);
-        const std::optional<TailPublication> tail =
-            request.TailPublicationAt(boundary, pages.empty() ? std::string{} : pages.back());
-        _assert(tail.has_value(), "an imaged tail lies strictly inside a page");
-        registerKvEventTail(request, pages, *tail);
-    }
-}
-
-void Scheduler::registerKvEventTail(Request& request, std::span<const std::string> prefix_hashes,
-                                    const TailPublication& tail) {
-    if (!config_.enable_kv_cache_events) {
-        return;
-    }
-    const auto full_pages = static_cast<std::int32_t>(prefix_hashes.size());
-    std::optional<std::uint64_t> parent_hash;
-    bool have_parent_hash = (full_pages == 0);
-    if (full_pages > 0) {
-        const auto parent_page = static_cast<std::size_t>(full_pages - 1);
-        if (auto cached = request.CachedKvEventBlockHash(parent_page)) {
-            parent_hash = cached;
-            have_parent_hash = true;
-        } else if (const KvEventBoundary* prev_boundary =
-                       kv_event_boundaries_.Find(ContentHash{prefix_hashes[parent_page]})) {
-            FatalCheck(prev_boundary->depth == full_pages - 1,
-                       "one cache content hash mapped to different KV event blocks");
-            parent_hash = prev_boundary->stored->block_hash;
-            have_parent_hash = true;
-            request.RememberKvEventBlockHash(parent_page, *parent_hash);
-        }
-    }
-    const auto [boundary, inserted] = kv_event_boundaries_.FindOrInsert(tail.hash, [&]() -> KvEventBoundary* {
-        if (!have_parent_hash) {
-            parent_hash = request.KvEventBlockHashes(static_cast<std::size_t>(full_pages)).back();
-            have_parent_hash = true;
-        }
-        const std::span<const std::int32_t> tail_tokens =
-            request.TokenSlice(full_pages * config_.prefix_granularity, tail.tail_tokens);
-        const auto hash = HashKvBlock(tail_tokens, parent_hash);
-        auto descriptor = std::make_shared<const KvEventDescriptor>(
-            KvEventDescriptor{.block_hash = hash,
-                              .parent_block_hash = parent_hash,
-                              .token_ids = std::vector<std::int32_t>(tail_tokens.begin(), tail_tokens.end()),
-                              .block_size = config_.prefix_granularity});
-        return acquireBoundarySlot(tail.hash, std::move(descriptor), full_pages);
-    });
-    // Deliberate fast path (skipping FNV-1a rehashing on already-registered
-    // tail boundaries): verify chain depth, tail length, and parent block hash
-    // rather than recomputing the block hash over tail tokens, relying on cache
-    // content-hash uniqueness.
-    FatalCheck(boundary->depth == full_pages &&
-                   boundary->stored->token_ids.size() == static_cast<std::size_t>(tail.tail_tokens) &&
-                   (!have_parent_hash || boundary->stored->parent_block_hash == parent_hash),
-               "one cache content hash mapped to different KV event blocks");
-    if (inserted) {
-        if (!kv_event_undescribed_lower_tier_.empty()) {
-            kv_event_undescribed_lower_tier_.erase(tail.hash);
-        }
-        markKvEventBoundaryForReconcile(boundary);
-    }
-}
-
-Scheduler::KvEventBoundary* Scheduler::acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored,
-                                                           std::int32_t depth) {
-    KvEventBoundary* slot = nullptr;
-    if (free_kv_event_boundaries_ != nullptr) {
-        slot = free_kv_event_boundaries_;
-        free_kv_event_boundaries_ = free_kv_event_boundaries_->next_free;
-        *slot = KvEventBoundary{};
-    } else {
-        slot = &kv_event_boundary_storage_.emplace_back();
-    }
-    slot->content_hash = content_hash;
-    slot->stored = std::move(stored);
-    slot->depth = depth;
-    return slot;
-}
-
-void Scheduler::releaseBoundarySlot(KvEventBoundary* boundary) {
-    boundary->stored.reset();
-    boundary->next_free = free_kv_event_boundaries_;
-    free_kv_event_boundaries_ = boundary;
-}
-
-void Scheduler::markKvEventBoundaryForReconcile(KvEventBoundary* boundary) {
-    if (!boundary->needs_reconcile) {
-        boundary->needs_reconcile = true;
-        kv_event_boundaries_to_reconcile_.push_back(boundary);
-    }
 }
 
 void Scheduler::SetCacheEventSink(std::shared_ptr<CacheEventSink> sink) {
@@ -747,7 +442,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     }
 
     submitted_requests_ = submitted_requests_ || !pending_requests.empty();
-    requests_.reserve(requests_.size() + pending_requests.size());
+    if (const std::size_t needed = requests_.size() + pending_requests.size(); needed > requests_.capacity()) {
+        requests_.reserve(std::max(needed, std::size_t{2} * requests_.capacity()));
+    }
     for (std::size_t i = 0; i < request_specs.size(); ++i) {
         const bool inserted = requests_by_id_.emplace(request_specs[i].request_id, pending_requests[i].get()).second;
         FatalCheck(inserted, "validated request id became duplicate before insertion");
@@ -935,7 +632,7 @@ std::int32_t Scheduler::EffectiveEmptyLcmBlocks() const {
 }
 
 HostCacheStats Scheduler::GetHostCacheStats() const {
-    auto policy_stats = coordinator_.GdsStats();
+    auto policy_stats = coordinator_.LatestGdsStats();
     policy_stats.checkpoint_planned = checkpoint_stats_->planned;
     policy_stats.checkpoint_allocated = checkpoint_stats_->allocated;
     policy_stats.checkpoint_materialized = checkpoint_stats_->materialized;
@@ -1081,8 +778,11 @@ bool Scheduler::belowPrefillWatermark() const {
 
 ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     ProfileSpan profile_span{"Scheduler::NextExecutionPlan"};
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
-    std::vector<WriteBackOperation> write_back_operations = std::exchange(pending_write_back_operations_, {});
+    const auto gds_round_guard = coordinator_.BeginPlanningRound(/*flush_on_end=*/true);
+    // The stream-ordered stores this plan makes (retraction images, eviction
+    // write-backs) go out in it; the pinned ones wait in HeldWriteBacks
+    // until a plan emits them (below).
+    std::vector<WriteBackOperation> write_back_operations;
     // Dropping a finished request drops what it still holds elsewhere -- its
     // session's registration under its access epoch -- with it.
     std::erase_if(requests_, [this](const auto& request) {
@@ -1110,8 +810,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // With a shared L2 pool a waiting prompt waits for its lookup to be
         // settled, so a prefix the pool holds is not recomputed.
         if (const auto* waiting = request->GetIf<fsm::Submitted>();
-            waiting != nullptr && shared_l2_proxy_ &&
-            waiting->admission.shared_l2_lookup_state != fsm::SharedL2LookupState::kSettled) {
+            waiting != nullptr && shared_l2_proxy_ && !waiting->admission.shared_l2.IsSettled()) {
             continue;
         }
         if (request->IsAnyOf<fsm::Submitted, fsm::Prefilling, fsm::RemotePrefilling, fsm::PrefillDone, fsm::Decoding,
@@ -1128,11 +827,22 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         plan.pages_to_copy[group_id];
     }
     BuiltOperations built;
+    // has_forward: the plan runs a forward of its own. builds_work also counts
+    // the PD transfers (remote_decode, remote_prefill) that ride beside it.
+    bool has_forward = false;
     bool builds_work = false;
+    bool builds_extends = false;
     if (forward_allowed_) {
         built = buildForwardOperations(plan, std::move(candidates), write_back_operations, options);
-        builds_work = !built.forward.empty() || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        has_forward = !built.forward.empty();
+        builds_work = has_forward || plan.remote_decode.has_value() || plan.remote_prefill.has_value();
+        builds_extends = std::ranges::any_of(built.forward, [](const ForwardOperation& operation) {
+            return std::holds_alternative<PrefillOperation>(operation);
+        });
         plan.With(ForwardBatch{std::move(built.forward)});
+    }
+    for (const auto& page : lone_requests_.CompactedCopyDestinations()) {
+        uncommitted_state_pages_.insert(page);
     }
     for (auto& [request, grant] : local_candidates) {
         if (request->Is<fsm::Submitted>()) {
@@ -1162,6 +872,7 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     coordinator_.CollectDeadEntries();
 
     std::vector<SharedL2Operation> shared_l2_operations;
+    std::optional<WriteBackOperation> publication_store;
     if (shared_l2_proxy_) {
         // What the build's Device hits used, and what its admissions no
         // longer hold: the lookups they consumed, and the load-backs that
@@ -1172,6 +883,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         for (SharedL2WriteOperation& write : TakeEarlySharedL2Writes()) {
             shared_l2_operations.emplace_back(std::move(write));
         }
+        // The writes the finishes started pin their sources already: every
+        // plan carries them, so a round without forwards does not hold them
+        // back. (The local Host L2's pinned stores may wait instead: below.)
         for (SharedL2WriteOperation& write : std::exchange(finish_shared_l2_writes_, {})) {
             shared_l2_operations.emplace_back(std::move(write));
         }
@@ -1186,11 +900,24 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
         // Boundary publications of live requests: their owners hold the pages,
         // and the ticket pins them until the ACK, so the copy stays off the
         // forward's critical path.
-        if (auto store =
-                tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication)) {
-            write_back_operations.push_back(std::move(*store));
-        }
+        publication_store =
+            tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
     }
+    // Emit held pinned stores when this plan already carries non-decode work
+    // or cache operations, has no forward, left an admission/restore blocked
+    // for capacity (so their ACK can land), or reached either hold cap. The
+    // decision reads deterministic plan and transfer counts only, so mirrored
+    // ranks agree.
+    write_back_operations = held_write_backs_.FlushIfReady(
+        std::move(write_back_operations), std::move(publication_store),
+        HeldWriteBacks::FlushContext{
+            .plan_calls = plan_calls_,
+            .has_forward = has_forward,
+            .has_extends = builds_extends,
+            .capacity_blocked = built.emit_held_write_backs,
+            .has_other_cache_work = !built.snapshot_stores.empty() || !built.load_backs.empty() ||
+                                    !built.snapshot_restores.empty() || !uncommitted_state_pages_.empty(),
+        });
 
     if (reclaim && stream_publications) coordinator_.ReclaimDeviceCapacity();
 
@@ -1204,8 +931,9 @@ ExecutionPlan Scheduler::NextExecutionPlan(PlanOptions options) {
     if (!built.snapshot_stores.empty()) {
         plan.With(CacheOperation{SnapshotStoreBatch{built.snapshot_stores}});
     }
-    // The endpoints this plan's retractions published wait for the runtime's
-    // commit, which it acknowledges under one fence for the whole plan.
+    // Published pages whose Device bytes are written asynchronously by this
+    // plan (retraction state folds and lone-request compaction copies) wait
+    // for the runtime's commit, acknowledged under one fence for the whole plan.
     if (!uncommitted_state_pages_.empty()) {
         plan.state_commit_fence = next_state_commit_fence_++;
         state_commit_fences_.emplace(*plan.state_commit_fence, std::exchange(uncommitted_state_pages_, {}));
@@ -1289,7 +1017,7 @@ void Scheduler::preparePrefetchStage(bool planning_forward) {
         ProfileSpan profile_span{"Scheduler::prepareDisk"};
         for (const auto& request : requests_) prepareDisk(*request);
     }
-    if (peer_exports_) {
+    if (config_.peer_config) {
         ProfileSpan profile_span{"Scheduler::preparePeer"};
         for (const auto& request : requests_) preparePeer(*request, planning_forward);
     }
@@ -1347,10 +1075,10 @@ bool Scheduler::collectPrefetchOperations(ExecutionPlan& plan, bool include_back
 ExecutionPlan Scheduler::PreparePrefetch() {
     ProfileSpan profile_span{"Scheduler::PreparePrefetch"};
     ExecutionPlan plan;
-    if (!storage_transfers_ && !disk_transfers_ && !peer_exports_) {
+    if (!storage_transfers_ && !disk_transfers_ && !config_.peer_config) {
         return plan;
     }
-    const auto gds_round_guard = coordinator_.Store().BeginGdsPlanningRound();
+    const auto gds_round_guard = coordinator_.BeginPlanningRound(/*flush_on_end=*/false);
     preparePrefetchStage(/*planning_forward=*/false);
     collectPrefetchOperations(plan, /*include_background_io=*/false);
     return plan;

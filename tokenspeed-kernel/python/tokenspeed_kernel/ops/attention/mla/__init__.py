@@ -24,6 +24,7 @@ import math
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
 from tokenspeed_kernel.ops.gemm.flashinfer import autotune_bf16_gemm
 from tokenspeed_kernel.platform import current_platform
@@ -36,12 +37,7 @@ from tokenspeed_kernel.selection import (
     select_kernel,
     spec_matches_traits,
 )
-from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
-    dense_tensor_format,
-    format_signature,
-    tensor_format,
-)
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 if TYPE_CHECKING:
     from tokenspeed_kernel.ops.embedding.triton import MLARopeSetKVBufferLaunch
@@ -100,52 +96,6 @@ def mla_prolog(*args, **kwargs) -> tuple[torch.Tensor, torch.Tensor] | None:
     from tokenspeed_kernel_npu.ops.mla_prolog import mla_prolog as npu_mla_prolog
 
     return npu_mla_prolog(*args, **kwargs)
-
-
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -460,7 +410,7 @@ def mla_project_value(
     ):
         raise ValueError(f"out must be contiguous and have shape {expected_output}")
 
-    signature = _attention_format_signature(
+    signature = attention_format_signature(
         attention=attention,
         weight=weight,
         out=out,
@@ -1104,7 +1054,7 @@ def mla_prefill(
         logit_cap=logit_cap,
         return_lse=return_lse,
     )
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "mla_prefill",
@@ -1287,7 +1237,7 @@ def mla_extend_with_kvcache(
         "logit_cap": logit_cap != 0.0,
         "return_lse": return_lse,
     }
-    signature = _attention_format_signature(q=q, kv_cache=kv_cache)
+    signature = attention_format_signature(q=q, kv_cache=kv_cache)
     if plan is not None:
         plan.validate(
             "attention",
@@ -1619,14 +1569,14 @@ def mla_decode_with_kvcache(
                 "gate_kind": "none" if gate is None else "sigmoid",
             }
         )
-        signature = _attention_format_signature(
+        signature = attention_format_signature(
             q=q,
             kv_cache=kv_cache,
             value_weight=value_weight,
             out=out,
         )
     else:
-        signature = _attention_format_signature(q=q, kv_cache=kv_cache)
+        signature = attention_format_signature(q=q, kv_cache=kv_cache)
     dispatch_mode = (
         "mla_decode_projected_value" if projected_value else "mla_decode_with_kvcache"
     )
@@ -1678,7 +1628,7 @@ def mla_decode_with_kvcache(
             if q.dtype == kv_cache.dtype:
                 raise
             q = q.to(kv_cache.dtype)
-            signature = _attention_format_signature(q=q, kv_cache=kv_cache)
+            signature = attention_format_signature(q=q, kv_cache=kv_cache)
             kernel = select_kernel(
                 "attention",
                 "mla_decode_with_kvcache",
@@ -1855,7 +1805,7 @@ def mla_decode_query_rows(
         qk_rope_head_dim=q.shape[-1] - kv_lora_rank,
         return_lse=return_lse,
     )
-    signature = _attention_format_signature(q=q, kv_cache=kv_cache)
+    signature = attention_format_signature(q=q, kv_cache=kv_cache)
     kernel = select_kernel(
         "attention",
         "mla_decode_query_rows",

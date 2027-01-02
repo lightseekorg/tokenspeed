@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention.kpool._triton.expand import (
     expand_kpool_to_flat_kv,
 )
@@ -99,7 +100,10 @@ def _select_prefill_pools(
     return pool_ids
 
 
-if current_platform().is_hopper_plus:
+# The scorer (ops/attention/dsa/deep_gemm.py) exists only with the optional
+# tokenspeed-deepgemm package. Without it nothing registers here, and selection
+# takes the Triton kernels.
+if current_platform().is_hopper_plus and has_optional_package("deep_gemm"):
 
     @register_kernel(
         "attention",

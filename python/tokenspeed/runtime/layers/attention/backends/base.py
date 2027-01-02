@@ -140,6 +140,23 @@ class DecodeKVView:
     max_seqlen_k: int
 
 
+@dataclass(frozen=True)
+class DraftStepTargets:
+    """Where one captured DFLASH block step's lengths and cache slots go.
+
+    ``dflash_prepare_decode`` writes them in its own launch. Each request's
+    block-end length is clamped to ``[min_seq_len, max_context_len]``.
+    """
+
+    decode_seq_lens: torch.Tensor  # int32, one length per block position
+    request_lens: torch.Tensor | None  # int32, one length per request
+    min_seq_len: int
+    max_context_len: int
+    decode_locs: torch.Tensor  # int64, one cache slot per block position
+    page_table: torch.Tensor  # int32 [requests, pages], batch-ordered
+    page_size: int
+
+
 @dataclass
 class SparseTopKShare:
     """The sparse indexer's selection shared across one forward's layers.
@@ -261,6 +278,36 @@ class CachePoolBinding:
                 stopped, frontier, allow_defer=allow_defer
             )
 
+    def set_verify_query_width(self, rows_per_request: int | None) -> None:
+        """The rows per request this round's verify graph forwards (``None``:
+        the full window), set after the decode metadata refresh; state
+        backends whose commit reads per-row verify outputs keep it."""
+        for backend in self.child_backends():
+            backend.set_verify_query_width(rows_per_request)
+
+    def root_verify_decode_supported(self) -> bool:
+        """Whether a one-row tree verify (each request verifies its root
+        alone: an EAGLE-Harness W=0 round) is exact on every node: a paged
+        leaf must decode the root over the committed prefix alone, not the
+        window keys past it (``PagedAttentionBackend._tree_root_seq_lens``).
+        A leaf supports it only where it says so."""
+        children = self.child_backends()
+        return bool(children) and all(
+            backend.root_verify_decode_supported() for backend in children
+        )
+
+    def packed_tree_verify_supported(self) -> bool:
+        """Whether a tree verify of several requests may forward each
+        request's leading ``R`` window rows, request-major (as EAGLE-Harness's
+        narrow verify gathers them), on every node: a leaf must read no
+        per-token decode input but the ids, positions (M-RoPE too), n-gram
+        inputs and the tree's mask words and parents, which the drafter
+        gathers. A leaf supports it only where it says so."""
+        children = self.child_backends()
+        return bool(children) and all(
+            backend.packed_tree_verify_supported() for backend in children
+        )
+
     def materialize_recurrent_state(self, slots: torch.Tensor | None) -> None:
         """Replay unique device slots, or all rows when slots is None."""
         for backend in self.child_backends():
@@ -296,6 +343,10 @@ class CachePoolBinding:
     def cache_placement(self, layer: PagedAttention) -> CachePlacement | None:
         """Return logical-slot ownership, or None for local/replicated storage."""
         return None
+
+    def can_prepare_cached_extend(self, layer: PagedAttention) -> bool:
+        """Whether to prepare a query-only cached extend, including its warmup."""
+        return False
 
     def decode_kv_view(
         self, layer: PagedAttention, token_to_kv_pool
@@ -442,6 +493,43 @@ class CachePoolBinding:
             *(child.deferred_decode_state_groups() for child in self.child_backends())
         )
 
+    def compact_decode_block_table_groups(self) -> frozenset[str]:
+        """Return cache groups refreshed directly from compact decode windows.
+
+        Groups listed here skip full-width expansion during pure decode; every
+        pure-decode consumer must read the persistent decode table populated by
+        ``refresh_decode_metadata`` rather than indexing ``block_tables[gid]``.
+        Default: none.
+        """
+        return frozenset()
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, object]:
+        """Upload per-slot page-table deltas for eligible pure-decode groups.
+
+        Args:
+            forward_op: Active scheduler forward operation.
+            admission_ids: Admission ID per request row in ``forward_op``.
+
+        Returns:
+            Mapping from cache group ID to its ``SlotBlockTable`` view; empty
+            when the backend uses dense or compact-window uploads only.
+        """
+        del forward_op, admission_ids
+        return {}
+
+    def adjust_profile_context(self, context: int, *, verify_width: int) -> int:
+        """Choose a representative context compatible with every cache owner."""
+        for backend in self.child_backends():
+            context = backend.adjust_profile_context(context, verify_width=verify_width)
+        return context
+
+    def prepare_profile_blocks(self, blocks, *, prefix_len: int) -> None:
+        """Seed recurrent headers outside each synthetic replay's timer."""
+        for backend in self.child_backends():
+            backend.prepare_profile_blocks(blocks, prefix_len=prefix_len)
+
     def slot_state_exporters(self) -> tuple[CachePoolBinding, ...]:
         """This node and every node below it, each imaging its own rows.
 
@@ -513,6 +601,12 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.prepare_kv_release()
 
+    def release_forward_caches(self) -> None:
+        """Drop host-side caches of ordinary device allocations built for past
+        forwards, before any memory release (weights-only included)."""
+        for child in self.child_backends():
+            child.release_forward_caches()
+
     def prefetch_sparse_kv(
         self,
         layer: PagedAttention,
@@ -564,6 +658,10 @@ class AttentionBackend(CachePoolBinding, ABC):
     # cannot attend a shard refuses one (``reject_query_shard``). A subclass that
     # skips ``__init__`` sets it from its config or the child it wraps.
     query_sharded: bool = False
+
+    supports_packed_verify = False
+    # ACLGraph backends with device-resident lengths can opt out.
+    requires_npu_graph_update = True
 
     @property
     def stores_in_forward_state_checkpoints(self) -> bool:
@@ -617,6 +715,12 @@ class AttentionBackend(CachePoolBinding, ABC):
         super()._init_pool_binding()
         self._sparse_topk = SparseTopKShare()
         self._prefill_request_layout: PrefillRequestLayout | None = None
+
+    def release_forward_caches(self) -> None:
+        # KVP-local write slots resolved by past rounds (and their ownership
+        # masks) would pin an ordinary allocator segment through the sleep.
+        self._sparse_topk.clear()
+        super().release_forward_caches()
 
     def prefill_request_layout(self) -> PrefillRequestLayout | None:
         """Return this forward's extend request layout, or None outside an extend.
@@ -860,6 +964,16 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement refresh_decode_metadata"
         )
 
+    def arm_async_decode_prep(self) -> None:
+        """Allow the next ``refresh_decode_metadata`` to overlap async prep work.
+
+        The caller must join the work with ``wait_pending_decode_prep`` before
+        launching the decode forward or starting a CUDA graph capture.
+        """
+
+    def wait_pending_decode_prep(self) -> None:
+        """Join any asynchronous decode metadata/state preparation onto the current stream."""
+
     def init_forward_metadata_capture_cuda_graph(
         self,
         bs: int,
@@ -897,6 +1011,15 @@ class AttentionBackend(CachePoolBinding, ABC):
 
     def update_draft_forward_metadata(self, frontier: torch.Tensor) -> None:
         """Vanilla MTP re-anchors the draft requests to the committed frontier."""
+
+    def draft_single_group_step_targets(
+        self, draft_query_width: int
+    ) -> DraftStepTargets | None:
+        """Fused draft length and write-location targets, if supported.
+
+        Composite backends retain their normal block metadata updates.
+        """
+        return None
 
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """DFLASH: broadcast block-end lengths to each request's materialized
@@ -1245,3 +1368,19 @@ def reject_bounded_replay(extend_replay_lens_cpu: torch.Tensor, node: str) -> No
             f"{node} cannot mask bounded-replay rows; its cache groups must not "
             "be replayable"
         )
+
+
+def tree_verify_query_width(bs: int, rows_per_request: int, window: int) -> int | None:
+    """The width a draft-tree verify of ``bs`` requests (a graph's padded
+    count), ``rows_per_request`` rows each, declares
+    (``CachePoolBinding.set_verify_query_width``).
+
+    ``None`` where its rows sit where the ``window``-node verify's do: the
+    window itself, or one request's narrower rows, which lead its window.
+    Else ``rows_per_request``: a batch's narrower rows, request-major, or
+    each request's root alone. The forward step declares it before a verify
+    replay; a state backend checks an eager verify's rows against it.
+    """
+    if rows_per_request == window or (bs == 1 and rows_per_request > 1):
+        return None
+    return rows_per_request

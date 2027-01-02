@@ -24,6 +24,11 @@ from tokenspeed_kernel.ops.attention.dsa.cuda import (
     has_ragged_decode_topk,
     ragged_decode_topk,
 )
+from tokenspeed_kernel.ops.attention.dsa.gvr_topk import has_gvr_topk
+from tokenspeed_kernel.ops.attention.dsa.paged_topk import (
+    DETERMINISTIC_DECODE_DTYPES,
+    decode_topk_from_logits,
+)
 from tokenspeed_kernel.platform import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -87,3 +92,76 @@ def test_ragged_decode_topk_preserves_causal_prefixes_and_strides(
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("slot_order", ["selection", "sorted"])
+@pytest.mark.parametrize("batch_invariant", [False, True])
+@pytest.mark.parametrize("initial,local", [(0, 0), (2, 3)])
+def test_paged_decode_topk_maps_exact_slots_over_padded_rows(
+    dtype, batch_invariant, initial, local, slot_order
+):
+    if (
+        batch_invariant or slot_order == "sorted"
+    ) and dtype not in DETERMINISTIC_DECODE_DTYPES:
+        pytest.skip("requires deterministic decode top-k")
+    if not batch_invariant and not (
+        has_gvr_topk()
+        or (dtype == torch.float32 and has_ragged_decode_topk())
+        or dtype in DETERMINISTIC_DECODE_DTYPES
+    ):
+        pytest.skip("no decode top-k selector available")
+    width, page_size, pages, k = 4, 64, 11, 512
+    lengths = [0, 2, 512, 700]
+    rows = len(lengths) * width
+    table = (
+        torch.arange(len(lengths) * pages, dtype=torch.int32).view(-1, pages).flip(1)
+    )
+    # Poison both the invisible suffix and the allocation padding. The long
+    # rows have exactly k winners only after the mandatory windows are marked.
+    scores = torch.full((rows, 768), float("inf"), dtype=dtype)
+    expected = torch.full((rows, k), -1, dtype=torch.int32)
+    counts = []
+    for row in range(rows):
+        req, offset = divmod(row, width)
+        end = max(0, lengths[req] - width + 1 + offset)
+        scores[row, :end] = 0
+        if end <= k:
+            columns = list(range(end))
+        else:
+            mid = range(64, 64 + k - initial - local)
+            scores[row, mid.start : mid.stop] = 1
+            columns = [*range(initial), *mid, *range(end - local, end)]
+        counts.append(len(columns))
+        cols = torch.tensor(columns, dtype=torch.int32)
+        expected[row, : len(cols)] = (
+            table[req, cols // page_size] * page_size + cols % page_size
+        )
+
+    storage = torch.full((rows, k + 8), -99, dtype=torch.int32, device="cuda")
+    out = storage[:, :k]
+    lens_out = torch.empty(rows, dtype=torch.int32, device="cuda")
+    slots, lens = decode_topk_from_logits(
+        scores.cuda(),
+        torch.tensor(lengths, dtype=torch.int32, device="cuda"),
+        table.cuda(),
+        page_size=page_size,
+        topk=k,
+        q_len_per_req=width,
+        max_seq_len=pages * page_size,
+        out=out,
+        lens_out=lens_out,
+        initial_tokens=initial,
+        local_tokens=local,
+        slot_order=slot_order,
+        batch_invariant=batch_invariant,
+    )
+    assert slots is out and lens is lens_out
+    assert lens.tolist() == counts
+    assert (storage[:, k:] == -99).all()
+    if slot_order == "sorted" or (
+        batch_invariant and dtype == torch.float32 and has_gvr_topk()
+    ):
+        torch.testing.assert_close(slots.cpu(), expected)
+    else:
+        torch.testing.assert_close(slots.cpu().sort(1).values, expected.sort(1).values)

@@ -23,6 +23,13 @@ people and average people is more than tenfold.
 
 ## Code changes
 
+* Avoid breaking changes. Public APIs, command-line options, configuration
+  schemas, kernel signatures, and runtime contracts must remain backward
+  compatible. Do not remove or rename parameters, remove accepted values,
+  change defaults, or narrow supported inputs in a way that breaks startup or
+  existing workloads. Reject such changes unless a concrete, documented need
+  makes the break unavoidable and the PR explicitly justifies it and includes
+  a migration plan.
 * Add tests for the changed code. A unit test must fail only when the code
   under test is wrong: test behavior through real classes, not structure
   (symbol existence, hierarchies, signatures, source text), mock call
@@ -140,6 +147,8 @@ change.
   what triggers retraction in each engine role, and the recovery protocol.
 * `docs/design/prefill-delay.md` — the fused prefill gate: attention-DP
   agreement, ALL/ANY windows, live admission watermarks, and resident progress.
+* `docs/design/adaptive-verify.md` — adaptive target query geometry, policy
+  feedback, and accepted-prefix semantics.
 * `docs/design/unified_path.md` — the unified decode path: one
   refresh-in-place metadata contract for eager and CUDA-graph decode, the
   padding contract, buffer sizing, and what stays graph-only.
@@ -173,6 +182,15 @@ change.
   same-repository branches receive repository secrets such as `HF_TOKEN`
   (higher Hugging Face rate limits), get the automated Claude code review, and
   run CI jobs that skip fork pull requests.
+* Open pull requests as drafts (`gh pr create --draft`) unless the change is
+  ready to merge: complete, self-reviewed, and passing the relevant tests you
+  can run locally. Per-commit GPU tests skip drafts, but every push to a ready
+  pull request starts them again.
+* Mark a draft ready (`gh pr ready`) only when no more changes are planned. If
+  it then needs more than a small fix, convert it back to a draft
+  (`gh pr ready --undo`) before pushing further iterations.
+* Never merge a pull request while basic CI checks such as build or lint are
+  failing. Fix the failures and wait for those checks to pass before merging.
 
 ## Dependency boundaries
 
@@ -187,6 +205,8 @@ change.
   kernel interface.
 * Third-party kernel libraries belong under `tokenspeed-kernel`; avoid direct
   runtime dependencies or imports that bypass it.
+* Model Hub access belongs behind `tokenspeed.runtime.model_hub`; avoid direct
+  `huggingface_hub` imports elsewhere under `python/tokenspeed/`.
 * Runtime code (`python/tokenspeed/`) should dispatch kernels across hardware
   platforms through the `tokenspeed-kernel` registry (`select_kernel`,
   `KernelPlan.select()`, or the family-level ops built on them) rather than
@@ -201,7 +221,7 @@ change.
 * NVIDIA GPU support is currently limited to `sm90`, `sm100`, `sm103`, and
   `sm107`.
 * AMD GPU support is currently limited to `gfx950`, `gfx1250`, and portable
-  kernels on `gfx1201`.
+  kernels on `gfx1100`, `gfx1151`, and `gfx1201`.
 * NPU support targets only one or two specific models. There are currently no
   plans to expand NPU model coverage.
 

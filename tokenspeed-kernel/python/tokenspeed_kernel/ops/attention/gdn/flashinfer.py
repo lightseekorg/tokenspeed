@@ -128,7 +128,76 @@ def is_decode_available() -> bool:
     return platform.is_hopper_plus
 
 
+def _use_indexed_checkpoints(
+    initial_state: torch.Tensor | GdnPrefillStatePages,
+    cu_seqlens: torch.Tensor,
+    *,
+    value_bytes: int,
+    output_final_state: bool,
+) -> bool:
+    if platform.arch_version != ArchVersion(10, 7):
+        return False
+    if not output_final_state or not isinstance(initial_state, torch.Tensor):
+        return False
+
+    # Include graph padding. Bound the state copy to one eighth of the
+    # traffic to read V and write the output.
+    return (
+        initial_state.dtype == torch.float32
+        and initial_state.shape[0] == cu_seqlens.shape[0] - 1
+        and 8 * initial_state.nbytes <= value_bytes
+    )
+
+
 CHUNK_SIZE = 64
+
+
+def warmup_prefill_checkpoints(
+    device: str | torch.device, num_q_heads: int, num_v_heads: int, *, max_tokens: int
+) -> None:
+    """Warm the reachable FP32 checkpoint cursors with one scratch chunk each."""
+    if platform.arch_version != ArchVersion(10, 7):
+        return
+
+    # FlashInfer specializes on the index tensors and boundary dtypes,
+    # but neither the token count nor the checkpoint interval.
+    dim = SUPPORTED_HEAD_DIM
+    q = torch.zeros(CHUNK_SIZE, num_q_heads, dim, dtype=torch.bfloat16, device=device)
+    v = q.new_zeros(CHUNK_SIZE, num_v_heads, dim)
+    gate = torch.zeros(CHUNK_SIZE, num_v_heads, dtype=torch.float32, device=device)
+    state = gate.new_zeros(1, num_v_heads, dim, dim)
+    starts = torch.arange(2, device=device, dtype=torch.int32)
+    bounds = starts * CHUNK_SIZE
+    checkpoints = GdnStateCheckpoints(CHUNK_SIZE, torch.empty_like(state), starts)
+    # An indexed scratch page selects the same kernel as identity indices
+    # on a long scan, without allocating a long prompt at startup.
+    inputs: list[torch.Tensor | GdnPrefillStatePages] = [state]
+    if _use_indexed_checkpoints(
+        state,
+        bounds,
+        value_bytes=max_tokens * v[0].nbytes,
+        output_final_state=True,
+    ):
+        page = starts[:1]
+        inputs.append(GdnPrefillStatePages(state, page, page))
+    for initial in inputs:
+        flashinfer_gdn_chunk_prefill(
+            q,
+            q,
+            v,
+            gate,
+            gate,
+            scale=None,
+            initial_state=initial,
+            cu_seqlens=bounds,
+            num_householder=1,
+            decay_lower_bound=None,
+            qk_l2norm=False,
+            output_final_state=True,
+            output_h=False,
+            state_checkpoints=checkpoints,
+        )
+
 
 flashinfer_gdn_chunk_prefill = error_fn
 
@@ -159,6 +228,8 @@ if is_available():
             "qk_l2norm": frozenset({False, True}),
             "state_checkpoints": frozenset({False, True}),
             "state_dtype": frozenset({torch.bfloat16, torch.float32}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False, True}),
         },
     )
     def flashinfer_gdn_chunk_prefill(
@@ -171,6 +242,8 @@ if is_available():
         scale: float | None,
         initial_state: torch.Tensor | GdnPrefillStatePages,
         cu_seqlens: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         qk_l2norm: bool = False,
         output_final_state: bool = True,
         output_h: bool = False,
@@ -202,12 +275,25 @@ if is_available():
         state dtype and its cumulative counts, at any interval that is a
         multiple of 64.
         """
+        if num_householder != 1:
+            raise ValueError(
+                "FlashInfer GDN chunk prefill supports only num_householder=1, "
+                f"got {num_householder}"
+            )
         batched = q.dim() == 4
         q3 = q.squeeze(0) if batched else q
         k3 = k.squeeze(0) if batched else k
         v3 = v.squeeze(0) if batched else v
+        if k3.ndim == 4:
+            k3 = k3.squeeze(2)
+        if v3.ndim == 4:
+            v3 = v3.squeeze(2)
         g2 = g.squeeze(0) if g.dim() == 3 else g
-        beta2 = beta.squeeze(0) if beta.dim() == 3 else beta
+        if decay_lower_bound is not None:
+            g2 = g2.clamp_min(decay_lower_bound)
+        beta2 = beta.squeeze(0) if beta.dim() >= 3 else beta
+        if beta2.ndim == 3:
+            beta2 = beta2.squeeze(2)
 
         if qk_l2norm:
             q3 = l2norm_fwd(q3)
@@ -249,6 +335,22 @@ if is_available():
             checkpoint_every_n_tokens = state_checkpoints.every_n_tokens
             checkpoint_states = state_checkpoints.states
             checkpoint_cu_starts = state_checkpoints.cu_starts
+            if _use_indexed_checkpoints(
+                initial_state,
+                cu_seqlens,
+                value_bytes=v3.nbytes,
+                output_final_state=output_final_state,
+            ):
+                # Explicit write indices select FlashInfer's checkpoint cursor.
+                # Indexed writes skip empty rows, so seed them with their input.
+                rows = torch.arange(
+                    fi_initial_state.shape[0], dtype=torch.int32, device=q.device
+                )
+                state_page_args = {
+                    "state_indices": rows,
+                    "output_state": fi_initial_state.clone(),
+                    "output_state_indices": rows,
+                }
         if output_h:
             per_seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int64)
             # flashinfer-native checkpoint count: only full chunks emit a checkpoint.
@@ -347,6 +449,8 @@ if is_decode_available():
             "padding_safe": frozenset({False}),
             "strided_qkv": frozenset({False}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def flashinfer_gdn_decode_step(
@@ -360,6 +464,8 @@ if is_decode_available():
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None = None,
         output_state_indices: torch.Tensor | None = None,
         use_qk_l2norm: bool = True,
@@ -380,6 +486,17 @@ if is_decode_available():
 
         Returns the [B, 1, HV, V] decode output (q.dtype).
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "FlashInfer GDN decode supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         # Normalize decay inputs for FlashInfer's FP32 CuteDSL/DLPack boundary.
         A_log = A_log.detach().float()
         dt_bias = dt_bias.detach().float()
@@ -424,6 +541,8 @@ if is_decode_available():
             "separate_output_state": frozenset({False}),
             "strided_qkv": frozenset({False}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def flashinfer_gdn_decode_mtp(
@@ -437,6 +556,8 @@ if is_decode_available():
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None = None,
         disable_state_update: bool = True,
         use_qk_l2norm: bool = True,
@@ -480,6 +601,17 @@ if is_decode_available():
 
         Returns the [B, T, HV, V] decode output (q.dtype).
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "FlashInfer GDN MTP supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         if tree_ancestors is not None or replay_payload is not None:
             raise NotImplementedError(
                 "FlashInfer GDN MTP kernels do not support trees or replay payloads"
@@ -581,6 +713,8 @@ if is_rubin_decode_available():
             "state_dtype": frozenset({torch.bfloat16}),
             "strided_qkv": frozenset({False, True}),
             "strided_state": frozenset({False, True}),
+            "num_householder": frozenset({1}),
+            "decay_lower_bound": frozenset({False}),
         },
     )
     def flashinfer_rubin_gdn_decode_step(
@@ -594,6 +728,8 @@ if is_rubin_decode_available():
         b: torch.Tensor,
         initial_state: torch.Tensor,
         initial_state_indices: torch.Tensor,
+        num_householder: int,
+        decay_lower_bound: float | None,
         scale: float | None,
         output_state_indices: torch.Tensor | None,
         use_qk_l2norm: bool,
@@ -607,6 +743,17 @@ if is_rubin_decode_available():
         ``output_state_indices=None`` writes to the read rows. ``scale=None``
         means ``128**-0.5``; ``use_qk_l2norm`` selects normalization in kernel.
         """
+        if num_householder != 1 or decay_lower_bound is not None:
+            raise ValueError(
+                "FlashInfer Rubin GDN supports only num_householder=1 and "
+                f"decay_lower_bound=None, got {num_householder=}, {decay_lower_bound=}"
+            )
+        if k.ndim == 5:
+            k = k.squeeze(3)
+        if v.ndim == 5:
+            v = v.squeeze(3)
+        if b.ndim == 4:
+            b = b.squeeze(3)
         if q.shape[1] != 1 or q.shape[-1] != 128 or v.shape[-1] != 128:
             raise ValueError("FlashInfer Rubin GDN requires T=1 and K=V=128")
         if initial_state.dtype != torch.bfloat16 or q.dtype != torch.bfloat16:

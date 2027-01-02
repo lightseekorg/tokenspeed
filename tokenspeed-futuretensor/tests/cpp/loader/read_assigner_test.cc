@@ -1,0 +1,217 @@
+// Copyright (c) 2026 LightSeek Foundation
+// SPDX-License-Identifier: MIT
+
+#include "futuretensor/loader/read_assigner.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <map>
+#include <set>
+#include <utility>
+#include <vector>
+
+#include "base/test_macros.h"
+#include "futuretensor/base/alignment.h"
+
+namespace futuretensor::test {
+
+namespace {
+
+constexpr std::size_t kNoLimit = INT64_MAX;
+
+LoadEntry Entry(std::size_t file_index, std::size_t pages, std::vector<int> targets) {
+  return LoadEntry{
+      .file_index = file_index, .file_offset = 0, .size = pages * PageSize(), .target_ranks = std::move(targets)};
+}
+
+std::vector<std::int64_t> Claim(ReadAssigner& assigner, int rank, std::size_t free_bytes) {
+  auto batch = assigner.ClaimBatch(rank, static_cast<std::int64_t>(free_bytes), kNoLimit);
+  CATCH_REQUIRE(batch.ok());
+  return *std::move(batch);
+}
+
+std::vector<std::int64_t> ClaimAll(ReadAssigner& assigner, int rank) {
+  std::vector<std::int64_t> all;
+  for (;;) {
+    const std::vector<std::int64_t> batch = Claim(assigner, rank, kNoLimit);
+    if (batch.empty()) {
+      return all;
+    }
+    all.insert(all.end(), batch.begin(), batch.end());
+  }
+}
+
+}  // namespace
+
+CATCH_TEST_CASE("ReadAssignerTest.RejectedClaimsLeaveTheNextBatchIntact") {
+  const std::vector entries{Entry(0, 1, {0})};
+  ReadAssigner assigner{entries, 1};
+  CATCH_CHECK(assigner.ClaimBatch(1, 0, 4096).status().code() == StatusCode::kInternal);
+  CATCH_CHECK(assigner.ClaimBatch(0, -1, 4096).status().code() == StatusCode::kInternal);
+  CATCH_CHECK(assigner.ClaimBatch(0, 4097, 4096).status().code() == StatusCode::kInternal);
+  const auto batch = assigner.ClaimBatch(0, 4096, 4096);
+  CATCH_REQUIRE(batch.ok());
+  CATCH_CHECK(*batch == std::vector<std::int64_t>{0});
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.EverySelectedTensorIsReadOnceByOneOfItsTargets") {
+  const auto [first_rank, free_pages] = GENERATE(std::pair{0, 2U}, std::pair{1, 0U}, std::pair{2, 9U});
+  const std::size_t budget = free_pages * PageSize();
+  CATCH_CAPTURE(first_rank, free_pages);
+  std::vector<LoadEntry> entries;
+  std::array<int, 3> remaining{};
+  for (std::size_t i = 0; i < 40; ++i) {
+    std::vector<int> targets;
+    for (int rank = 0; rank < 3; ++rank) {
+      if (((i + 1) >> rank) & 1U) {
+        targets.push_back(rank);
+        ++remaining.at(rank);
+      }
+    }
+    entries.push_back(Entry(i % 4, 1 + i % 5, targets));
+    // Alternate aligned entries with payloads that spill onto one more page.
+    entries.back().file_offset = i % 2;
+  }
+  entries.push_back(Entry(0, 3, {}));
+  ReadAssigner assigner{entries, 3};
+  std::set<std::int64_t> claimed;
+  for (bool progressed = true; progressed;) {
+    progressed = false;
+    for (int turn = 0; turn < 3; ++turn) {
+      const int rank = (first_rank + turn) % 3;
+      const auto batch = Claim(assigner, rank, budget);
+      CATCH_CAPTURE(rank, batch);
+      CATCH_REQUIRE(batch.empty() == (remaining.at(rank) == 0));
+      std::size_t bytes = 0;
+      for (const std::int64_t entry_index : batch) {
+        CATCH_REQUIRE(static_cast<std::size_t>(entry_index) < entries.size());
+        const auto& entry = entries[static_cast<std::size_t>(entry_index)];
+        CATCH_CHECK(entry.IsTargetedAt(rank));
+        CATCH_REQUIRE(claimed.insert(entry_index).second);
+        for (const int target : entry.target_ranks) {
+          --remaining.at(target);
+        }
+        bytes += entry.size + (entry.file_offset == 0 ? 0 : PageSize());
+        progressed = true;
+      }
+      if (batch.size() > 1) {
+        CATCH_CHECK(bytes <= budget);
+      }
+    }
+  }
+  const auto selected =
+      std::ranges::count_if(entries, [](const LoadEntry& entry) { return !entry.target_ranks.empty(); });
+  CATCH_CHECK(std::ssize(claimed) == selected);
+  CATCH_CHECK_FALSE(claimed.contains(40));
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.PreassignmentBalancesBytesAcrossTargets") {
+  const std::vector<LoadEntry> entries(8, Entry(0, 4, {0, 1}));
+  ReadAssigner assigner{entries, 2};
+  CATCH_CHECK((Claim(assigner, 0, kNoLimit).size() + Claim(assigner, 0, kNoLimit).size()) == 8u);
+
+  ReadAssigner split{entries, 2};
+  std::map<int, std::size_t> first_batch_size_by_rank;
+  first_batch_size_by_rank[0] = Claim(split, 0, 4 * 4 * PageSize()).size();
+  first_batch_size_by_rank[1] = Claim(split, 1, 4 * 4 * PageSize()).size();
+  CATCH_CHECK(first_batch_size_by_rank[0] == 4u);
+  CATCH_CHECK(first_batch_size_by_rank[1] == 4u);
+  CATCH_CHECK(Claim(split, 0, kNoLimit).empty());
+  CATCH_CHECK(Claim(split, 1, kNoLimit).empty());
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.TargetCountPlanWinsWhenItLowersTheMaximumLoad") {
+  const std::vector<LoadEntry> entries{
+      Entry(0, 6, {0, 1}),
+      Entry(0, 5, {0}),
+      Entry(0, 1, {1}),
+  };
+  ReadAssigner assigner{entries, 2};
+  const std::vector<std::int64_t> rank_one_batch = Claim(assigner, 1, 7 * PageSize());
+  CATCH_CHECK(rank_one_batch == (std::vector<std::int64_t>{0, 2}));
+  CATCH_CHECK(Claim(assigner, 0, kNoLimit) == (std::vector<std::int64_t>{1}));
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.FirstTensorIsGrantedEvenWithoutBudget") {
+  const std::vector<LoadEntry> entries{Entry(0, 4, {0}), Entry(0, 2, {0}), Entry(0, 2, {0})};
+  ReadAssigner assigner{entries, 1};
+  CATCH_CHECK(Claim(assigner, 0, 0) == (std::vector<std::int64_t>{0}));
+  CATCH_CHECK(Claim(assigner, 0, 2 * PageSize()) == (std::vector<std::int64_t>{1}));
+  CATCH_CHECK(Claim(assigner, 0, 3 * PageSize()) == (std::vector<std::int64_t>{2}));
+  CATCH_CHECK(Claim(assigner, 0, kNoLimit).empty());
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.AnEmptyTensorCostsOneStagingPage") {
+  std::vector<LoadEntry> entries(3, LoadEntry{.target_ranks = {0}});
+  ReadAssigner assigner{entries, 1};
+  CATCH_CHECK(Claim(assigner, 0, 2 * PageSize()).size() == 2u);
+  CATCH_CHECK(Claim(assigner, 0, 2 * PageSize()).size() == 1u);
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.AnIdleRankStealsOnlyWhatItIsATargetOf") {
+  const std::vector<LoadEntry> entries{
+      Entry(0, 8, {0}),
+      Entry(0, 4, {0, 1}),
+      Entry(0, 4, {0, 1}),
+  };
+  ReadAssigner assigner{entries, 2};
+  CATCH_CHECK(Claim(assigner, 1, 4 * PageSize()) == (std::vector<std::int64_t>{1}));
+  CATCH_CHECK(ClaimAll(assigner, 0) == (std::vector<std::int64_t>{0, 2}));
+  CATCH_CHECK(Claim(assigner, 1, kNoLimit).empty());
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.InterleavingSpreadsFilesEvenlyThroughASizeBucket") {
+  std::vector<LoadEntry> entries(6, Entry(0, 4, {0}));
+  entries.insert(entries.end(), 2, Entry(1, 4, {0}));
+  ReadAssigner assigner{entries, 1};
+  std::vector<std::size_t> files;
+  for (const std::int64_t entry_index : ClaimAll(assigner, 0)) {
+    files.push_back(entries[static_cast<std::size_t>(entry_index)].file_index);
+  }
+  CATCH_CHECK(files == (std::vector<std::size_t>{0, 0, 1, 0, 0, 0, 1, 0}));
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.RedistributionRotatesAFilesTensorsOverTheRanks") {
+  std::vector<LoadEntry> entries;
+  for (std::size_t file = 0; file < 2; ++file) {
+    entries.insert(entries.end(), 4, Entry(file, 4, {0, 1}));
+  }
+  ReadAssigner assigner{entries, 2};
+  for (int rank = 0; rank < 2; ++rank) {
+    std::map<std::size_t, int> entry_count_by_file;
+    for (const std::int64_t entry_index : Claim(assigner, rank, 16 * PageSize())) {
+      ++entry_count_by_file[entries[static_cast<std::size_t>(entry_index)].file_index];
+    }
+    CATCH_CHECK(entry_count_by_file[0] == 2);
+    CATCH_CHECK(entry_count_by_file[1] == 2);
+  }
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.SmallTensorsOfOneFileWaitForLargeTensorsOfAnother") {
+  const std::vector<LoadEntry> entries{Entry(0, 1, {0}), Entry(0, 1, {0}), Entry(1, 8, {0}), Entry(1, 8, {0})};
+  ReadAssigner assigner{entries, 1};
+  CATCH_CHECK(ClaimAll(assigner, 0) == (std::vector<std::int64_t>{2, 3, 0, 1}));
+}
+
+CATCH_TEST_CASE("ReadAssignerTest.RanksThatAskFirstDoNotReadMoreThanTheOthers") {
+  constexpr std::size_t kMib = std::size_t{1} << 20U;
+  const std::vector<LoadEntry> entries(256, Entry(0, 64 * kMib / PageSize(), {0, 1, 2, 3}));
+  ReadAssigner assigner{entries, 4};
+  std::array<std::size_t, 4> read_entries{};
+  for (bool progressed = true; progressed;) {
+    progressed = false;
+    for (int rank = 0; rank < 4; ++rank) {
+      const std::size_t claimed = Claim(assigner, rank, kNoLimit).size();
+      read_entries.at(rank) += claimed;
+      progressed = progressed || claimed != 0;
+    }
+  }
+  // The smallest claim is two entries, so the last ones cannot come out exactly even.
+  CATCH_CAPTURE(read_entries);
+  CATCH_CHECK(std::ranges::max(read_entries) <= 64 + 2);
+}
+
+}  // namespace futuretensor::test

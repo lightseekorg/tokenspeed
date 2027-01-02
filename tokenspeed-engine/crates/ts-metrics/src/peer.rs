@@ -119,6 +119,8 @@ impl PeerMetrics {
                 &["model_name", "app_key", "dp_rank", "outcome"],
                 &signed,
             ),
+            // Keep the legacy histogram and hard_pin stage for dashboard compatibility.
+            // Registered offers never emit these timing samples.
             remaining: Metric::histogram(
                 exporter,
                 "tokenspeed:peer_hard_pin_remaining_seconds",
@@ -197,7 +199,7 @@ impl PeerMetrics {
         self.stage
             .observe(&[&self.model, &self.app, &self.dp, stage, outcome], seconds);
     }
-    /// Actual hard pin eviction or release in the native scheduler clock.
+    /// Record a legacy holder's hard pin duration and remaining lifetime.
     pub fn pin(&self, held_us: i64, remaining_us: i64, expired: bool) {
         let outcome = if expired { "expired" } else { "released" };
         self.stage("hard_pin", outcome, held_us as f64 / 1e6);

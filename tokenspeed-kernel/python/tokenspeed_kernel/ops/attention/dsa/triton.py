@@ -1058,33 +1058,8 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import *  # noqa: E402,F40
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (  # noqa: E402
     _topk_with_padding,
     _triton_dsa_decode_topk_fp8_impl,
-    _triton_dsa_plan_impl,
     _triton_dsa_prefill_topk_fp8_impl,
 )
-
-
-@register_kernel(
-    "attention",
-    "dsa_plan",
-    name="triton_dsa_plan",
-    solution="triton",
-    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
-    signatures=frozenset({format_signature()}),
-    traits={"page_size": frozenset({64})},
-    priority=Priority.PORTABLE,
-)
-def triton_dsa_plan(
-    *,
-    page_size: int,
-    seq_lens_2d: torch.Tensor,
-    out: object | None = None,
-) -> torch.Tensor:
-    return _triton_dsa_plan_impl(
-        page_size=page_size,
-        seq_lens_2d=seq_lens_2d,
-        out=out,
-    )
-
 
 _TOPK_SIGNATURES = frozenset(
     {

@@ -1117,7 +1117,6 @@ class LaunchConfig(NamedTuple):
     q_slots: int
     max_seqlen: int
     window_left: int
-    rel_extent: int
     rel_bias_qk_scale: float
     grid: tuple[int, ...]
 
@@ -1156,7 +1155,6 @@ def get_config(
         q_slots=q_slots,
         max_seqlen=max_seqlen,
         window_left=window_left,
-        rel_extent=0,
         rel_bias_qk_scale=1.0 / softmax_scale,
         grid=(_NUM_BLOCKS,),
     )

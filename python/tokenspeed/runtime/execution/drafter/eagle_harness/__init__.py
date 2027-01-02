@@ -23,18 +23,33 @@
 ``EagleHarness`` grows each round's tree one depth at a time and decides after
 each depth, from measured cost data, whether to stop and how many nodes to
 verify. The decisions run on the device (``DevicePolicy``), bit for bit
-EAGLE-4's, into slots the draft kernels read, so one captured graph
-per padded batch and depth serves every round and the host never reads a
-round's values. The captured graphs chain on the GPU (``DeviceChain``): each
-depth's graph, after its decision, launches the next depth while its go flag
-is set, else the finalize, so the host launches depth 1 only, behind the
-decode graph (``replay_decode_graph``); an eager round has the host poll a
-pinned flag to launch each depth (the event loop's one named host-polling
-exception). Where the platform has no device-side graph launch (ROCm), every
-round runs like an eager one over its captured depth graphs: the host launches
-each depth once its go flag lands. The round drafts on the drafter's round stream, which owns the
-kernel workspace until the next forward's settle (``complete_round``) joins
-it.
+EAGLE-4's, into slots the draft kernels read, so one captured graph per padded
+batch and depth serves every round and the host reads no round's values but
+its go flags and, for a narrow verify, its ``verify_num`` (below). The
+captured graphs chain on the GPU (``DeviceChain``): each depth's graph, after
+its decision, launches the next depth while its go flag is set, else the
+finalize, so the host launches depth 1 only, behind the decode graph
+(``replay_decode_graph``); an eager round has the host poll a pinned flag to
+launch each depth (the event loop's one named host-polling exception). Where
+the platform has no device-side graph launch (ROCm), every round runs like an
+eager one over its captured depth graphs: the host launches each depth once
+its go flag lands. The round drafts on the drafter's round stream, which owns
+the kernel workspace until the next forward's settle (``complete_round``)
+joins it.
+
+There, one request's tree round also verifies only its tree (a narrow verify):
+the decode graph is captured at 8, 16, 32, ... rows below the full window
+``N`` and at ``N`` (``decode_graph_query_capacities``), and the next forward
+replays the narrowest that holds the round's ``verify_num`` nodes
+(``prepare_decode_graph_token_layout``). The round's finalize mirrors
+``verify_num`` to a pinned host word, tagged with the round as the go flags
+(``eagle_harness_policy_select_verify``); after ``complete_round`` the host
+waits on the finalize's event, which the depths' launches already waited
+behind, and reads it. ``pad_verify_rows`` pads the target's outputs back to
+``N`` rows. A request whose tree the last round did not draft (another
+request's round ran since, or its slot was reset: ``on_slots_reset``),
+batches, chains, attention DP and vocabulary-sharded logits verify the full
+window.
 Exec mode 2 drains the GPU around each round's depths to time them; it
 measures, it does not serve.
 
@@ -56,6 +71,10 @@ can reach a depth its padded batch did not capture raises before it launches.
 Where it departs from ``docs/design/tree-speculation.md``:
 
 * Its chains (``chain_intensity``) are one-child trees on the tree path.
+* Its one-request ROCm tree rounds verify ``R < N`` rows, the narrowest
+  captured width holding the tree (above), over the same ``W = N`` window,
+  whose keys past ``R`` are masked out: the target's verify writes the first
+  ``R`` keys of the window only.
 * Its lane windows exceed ``(S - 1) * K <= N``: up to 128 slots, so a lane
   row's ancestor mask takes two 64-bit words (bit ``j % 64`` of word
   ``j // 64``), and its deepest lanes can write past the reserved next verify

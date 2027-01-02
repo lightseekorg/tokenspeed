@@ -35,13 +35,11 @@ from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
     gather_fp8_index_k_workspace_into,
     gather_mxfp4_index_k_workspace,
     gather_mxfp4_index_k_workspace_into,
+    mxfp4_scoring_weights,
     quantize_index_query_weights,
     store_throwaway_positions,
 )
-from tokenspeed_kernel.ops.attention.dsa.deep_gemm import (
-    _check_out,
-    _mxfp4_scoring_weights,
-)
+from tokenspeed_kernel.ops.attention.dsa.deep_gemm import _check_out
 from tokenspeed_kernel.ops.tuning import get_autotune_max_num_tokens, is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -429,9 +427,7 @@ if supports_prefill_throwaway(current_platform()):
             raise ValueError(
                 "MXFP4 queries require packed E2M1 bytes and UE8M0 scale words"
             )
-        combined = _mxfp4_scoring_weights(
-            weights, softmax_scale, logits_dtype, q.device
-        )
+        combined = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)
         return _select_prefill(
             q,
             q_scales,

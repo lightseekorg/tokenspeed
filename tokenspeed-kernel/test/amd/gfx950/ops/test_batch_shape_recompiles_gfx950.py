@@ -472,6 +472,51 @@ def test_attn_res_startup_covers_prefill_and_decode_warp_counts():
             torch.testing.assert_close(run(rows), expected[:rows], atol=2e-2, rtol=1e-2)
 
 
+def test_attn_res_append_warms_reads_of_the_new_snapshot():
+    from tokenspeed_kernel.ops.residual import attn_res_fwd
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    from tokenspeed_kernel_amd.ops.gfx950.attention.kda.attn_res import (
+        gluon_attn_res_fwd_gfx950,
+    )
+
+    torch.manual_seed(32)
+    hidden, tokens, blocks = 7168, 640, 5
+    prefix = torch.randn(tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+    history = torch.randn(blocks, tokens, hidden, device=DEVICE, dtype=torch.bfloat16)
+    initial = history.clone()
+    weight = torch.randn(hidden, device=DEVICE, dtype=torch.bfloat16) * 0.01
+    norm = torch.ones_like(weight)
+    delta = torch.randn_like(prefix)
+    gluon_attn_res_fwd_gfx950.device_caches.clear()
+    with kernel_warmup(enabled=True):
+        attn_res_fwd(
+            prefix,
+            history,
+            weight,
+            norm,
+            out_norm_weight=norm,
+            num_valid_blocks=blocks - 1,
+            block_write_idx=blocks - 1,
+        )
+    torch.testing.assert_close(history[:-1], initial[:-1], rtol=0, atol=0)
+    torch.testing.assert_close(history[-1], prefix, rtol=0, atol=0)
+    with assert_no_triton_compile(gluon_attn_res_fwd_gfx950):
+        for rows in (583, 200, 8):
+            for update in (None, delta[:rows]):
+                live = prefix[:rows].clone()
+                attn_res_fwd(
+                    live,
+                    history[:, :rows],
+                    weight,
+                    norm,
+                    out_norm_weight=norm,
+                    delta=update,
+                    num_valid_blocks=blocks,
+                )
+                expected = prefix[:rows] if update is None else prefix[:rows] + update
+                torch.testing.assert_close(live, expected, rtol=0, atol=0)
+
+
 # FP8 caches run their own variants.
 @pytest.mark.parametrize(
     "dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"]
@@ -700,6 +745,7 @@ def test_iris_allreduce_sizes():
             NUM_TILES=tiles,
             NUM_WARPS=8,
             EXIT_BARRIER=True,
+            RANK_ORDERED=False,
             num_warps=8,
             grid=(1,),
             **common,

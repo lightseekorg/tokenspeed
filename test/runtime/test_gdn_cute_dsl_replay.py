@@ -81,6 +81,7 @@ class VerifyCase:
     vheads: int
     parents: list[list[int]] | None
     execution_slots: torch.Tensor | None
+    num_householder: int = 1
 
     @property
     def state(self):
@@ -144,6 +145,7 @@ class VerifyCase:
             dt_bias=self.inputs["dt_bias"],
             layer_id=0,
             seq_len=_BATCH * self.tokens,
+            num_householder=self.num_householder,
         )
 
 
@@ -158,10 +160,13 @@ def make_case(
     tree,
     defer_recurrent_state,
     history_capacity=None,
+    gdn_verify_backend="triton",
     enable_memory_saver=False,
     preallocate_workspace=True,
+    num_householder=1,
 ):
-    width = 2 * _HEADS * head_dim + vheads * value_head_dim
+    n = num_householder
+    width = (1 + n) * _HEADS * head_dim + n * vheads * value_head_dim
     group = one_group(
         "linear_attention",
         CacheFieldSpec("layer.0.conv", "conv", (width, 3), "bfloat16"),
@@ -204,7 +209,7 @@ def make_case(
         inputs = dict(
             mixed_qkv=rand((_BATCH * tokens, width), torch.bfloat16),
             a=rand((_BATCH * tokens, vheads), torch.bfloat16),
-            b=rand((_BATCH * tokens, vheads), torch.bfloat16),
+            b=rand((_BATCH * tokens, vheads * n), torch.bfloat16),
             conv_weights=rand((width, 4), torch.bfloat16) * 0.1,
             A_log=rand((vheads,), torch.float32) * 0.1,
             dt_bias=rand((vheads,), torch.float32) * 0.1,
@@ -229,6 +234,8 @@ def make_case(
         num_v_heads=vheads,
         head_v_dim=value_head_dim,
         history_capacity=history_capacity,
+        gdn_verify_backend=gdn_verify_backend,
+        num_householder=n,
     )
     backend = GdnAttnBackend(
         replace(config, components=(spec, linear), max_resident_requests=8),
@@ -260,6 +267,7 @@ def make_case(
         vheads,
         parents,
         execution_slots,
+        n,
     )
 
 
@@ -385,7 +393,9 @@ def test_replay_verifies_and_commits_the_accepted_path(
     before = case.state.clone()
     output, selected = recorded_forward(case, tmp_path / "verify.json")
     expected = (
-        "cute_dsl_gdn_decode_mtp" if value_head_dim == 128 else "triton_gdn_decode_mtp"
+        "cute_dsl_gdn_decode_mtp"
+        if value_head_dim in (64, 128)
+        else "triton_gdn_decode_mtp"
     )
     assert selected == expected
     assert case.backend._verify_packed_qkv_views
@@ -394,6 +404,27 @@ def test_replay_verifies_and_commits_the_accepted_path(
     )
     assert torch.equal(case.state, before)
     check_commit(case, before, actual_bs=_BATCH, read_pages=(1, 2))
+
+
+@pytest.mark.parametrize("tokens", [4, 16])
+def test_gdp_replay_tree_verify_fails_explicitly(tokens):
+    # GDP has no ReplaySSM draft-tree verify (the recipe stages a GDP tree's
+    # states instead), so the backend refuses it rather than splitting
+    # q/k/v and the replay payload with the n == 1 kernel.
+    case = make_case(
+        tokens=tokens,
+        head_dim=128,
+        value_head_dim=64,
+        vheads=4,
+        state_dtype=torch.float32,
+        replay=True,
+        tree=True,
+        defer_recurrent_state=False,
+        num_householder=3,
+    )
+    case.refresh(actual_bs=_BATCH, read_pages=(1, 2), for_graph_replay=False)
+    with pytest.raises(NotImplementedError, match="num_householder=3"):
+        case.forward()
 
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
@@ -444,9 +475,24 @@ def test_verify_falls_back_for_unsupported_or_state_writing_calls(
         and state_dtype == torch.bfloat16
     ):
         expected = "triton_gdn_decode_mtp_chain"
+    if (
+        replay
+        and not tree
+        and head_dim == 128
+        and value_head_dim == 64
+        and tokens <= 16
+        and KernelRegistry.get().get_by_name("cute_dsl_gdn_decode_mtp") is not None
+    ):
+        # The CuTe DSL WY kernel also takes V=64 output-only chains.
+        expected = "cute_dsl_gdn_decode_mtp"
     assert selected == expected
     assert case.backend._verify_packed_qkv_views == (
-        selected in {"triton_gdn_decode_mtp", "triton_gdn_decode_mtp_chain"}
+        selected
+        in {
+            "triton_gdn_decode_mtp",
+            "triton_gdn_decode_mtp_chain",
+            "cute_dsl_gdn_decode_mtp",
+        }
     )
     assert case.backend._verify_reads_committed_recurrent_state == (
         not replay and selected == "triton_gdn_decode_mtp"

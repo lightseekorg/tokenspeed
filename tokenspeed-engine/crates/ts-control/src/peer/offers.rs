@@ -166,6 +166,12 @@ impl Offers {
             .filter(|r| !matches!(r.phase, Phase::Soft | Phase::Closed(_)) || r.held)
             .count()
     }
+    pub fn clear_soft(&mut self) {
+        self.records.retain(|_, r| {
+            debug_assert!(r.phase != Phase::Soft || !r.held);
+            r.phase != Phase::Soft || r.held
+        });
+    }
     pub fn offer_id(&self, key: &Key) -> Option<u64> {
         self.records.get(key).map(|r| r.offer.id)
     }
@@ -333,7 +339,6 @@ impl Offers {
                     max_tokens: bound,
                     num_tokens: 0,
                     pages: Vec::new(),
-                    demote: false,
                     checkpoint: event.checkpoint.clone(),
                 };
                 let candidate = query_answer(&probe, can_push_disk);
@@ -1080,9 +1085,7 @@ mod verification {
             }
             PeerAnswerView {
                 lease: candidate.lease.clone(),
-                kind: ts_scheduler::PeerAnswerKind::Lookup,
                 num_tokens: candidate.max_tokens,
-                held: false,
                 pages,
             }
         };
@@ -1102,9 +1105,7 @@ mod verification {
             1_000_000,
             |candidate, _| PeerAnswerView {
                 lease: candidate.lease.clone(),
-                kind: ts_scheduler::PeerAnswerKind::Lookup,
                 num_tokens: candidate.max_tokens,
-                held: false,
                 pages: vec![PeerPageView {
                     group_id: 99,
                     slot: 0,

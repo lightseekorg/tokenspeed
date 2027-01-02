@@ -377,6 +377,8 @@ def _scheduled_batch():
         host_group_packing=(),
         max_retracted_requests=0,
         host_write_policy="write_through",
+        host_store_hold_max_plans=None,
+        host_store_hold_max_blocks=None,
         prefill_decode_interval=0,
         prefill_decode_min_interval=0,
         max_consecutive_prefill_rounds=0,
@@ -610,3 +612,55 @@ def test_bind_stop_criteria_pin_memory_follows_accelerator_availability(
     assert observed_pins == [expected_pin, expected_pin, expected_pin]
     assert states.stop_token_ids[2, :2].tolist() == [5, 7]
     assert states.token_limits[2].item() == 12
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_point_window_keeps_invalid_draws_and_ignores_unproposed_rows(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or ROCm")
+    states = RuntimeStates(5, 32, 32, 3, device)
+    states.init_point_proposals(3)
+    states.future_input_map.fill_(-17)
+    slots = torch.tensor([4, 1, 0], device=device)
+    window = torch.tensor([[3, -1, 17], [31, 0, 32], [9, 1, 2]], device=device)
+    states.publish_draft_window(slots[:2], window[:2], proposed=True)
+    states.publish_draft_window(slots[2:], window[2:], proposed=False)
+    assert torch.equal(states.future_input_map[slots], window.int())
+    assert states.draft_sample_ids[slots].tolist() == [[-1, 17], [0, 32], [-1, -1]]
+    assert states.spec_candidates_ready.tolist() == [
+        False,
+        True,
+        False,
+        False,
+        True,
+        False,
+    ]
+    assert states.invalid_draft_rows(slots[:2], window[:2, 1:].int()).all()
+    assert states.future_input_map[2].tolist() == [-17, -17, -17]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm")
+def test_replay_point_window_reads_the_new_slot_and_draft():
+    states = RuntimeStates(8, 32, 32, 8, "cuda")
+    states.init_point_proposals(8)
+    slots = torch.tensor([3, 1], device="cuda")
+    window = torch.arange(16, dtype=torch.int32, device="cuda").view(2, 8)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        states.publish_draft_window(slots, window, proposed=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            states.publish_draft_window(slots, window, proposed=True)
+        states.future_input_map.fill_(-17)
+        states.draft_sample_ids.fill_(-2)
+        states.spec_candidates_ready.zero_()
+        slots.add_(3)
+        window.add_(1)
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert torch.equal(states.future_input_map[slots], window)
+    assert torch.equal(states.draft_sample_ids[slots], window[:, 1:])
+    assert states.spec_candidates_ready.nonzero().flatten().tolist() == [4, 6]
+    assert states.future_input_map[3].tolist() == [-17] * 8
+    assert states.draft_sample_ids[1].tolist() == [-2] * 7

@@ -34,6 +34,7 @@ import torch
 from tokenspeed.runtime.distributed.comm_manager import moe_input_row_segments
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution import forward_step, prefill_graph
+from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
 from tokenspeed.runtime.execution.query_shard import scatter_count
 from tokenspeed.runtime.moe.expert_load_rows import ExpertLoadRowMask, LayerExpertLoad
 
@@ -149,6 +150,42 @@ def test_mask_rejects_a_forward_wider_than_the_reservation():
         ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=False).reserve(
             0, "cpu"
         )
+
+
+def test_windowed_recording_toggle_skips_uncaptured_loads_when_closed(monkeypatch):
+    """Closing the windowed gate skips uncaptured load recording on host."""
+    from tokenspeed.runtime.moe import expert_load_rows as load_rows_mod
+
+    rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=True)
+    rows.reserve(4, "cpu")
+    with pytest.raises(RuntimeError, match="window is not enabled"):
+        rows.set_recording_enabled(False)
+
+    rows.recording_enabled = torch.zeros((), dtype=torch.bool)
+    load = LayerExpertLoad(torch.zeros(4, dtype=torch.int64), rows)
+    ids = torch.tensor([[0, 1], [1, 2], [2, 3]])
+    calls: list[torch.Tensor] = []
+    orig_record = load_rows_mod.record_expert_load
+
+    def tracked_record(topk_ids, live_rows, physical_load, **kwargs):
+        calls.append(topk_ids)
+        return orig_record(topk_ids, live_rows, physical_load, **kwargs)
+
+    monkeypatch.setattr(load_rows_mod, "record_expert_load", tracked_record)
+
+    rows.set_recording_enabled(False)
+    assert rows.is_recording_window_closed is True
+    assert bool(rows.recording_enabled.item()) is False
+    load.record(ids)
+    assert not calls
+    assert load.physical_load.tolist() == [0, 0, 0, 0]
+
+    rows.set_recording_enabled(True)
+    assert rows.is_recording_window_closed is False
+    assert bool(rows.recording_enabled.item()) is True
+    load.record(ids)
+    assert len(calls) == 1
+    assert load.physical_load.tolist() == [1, 2, 2, 1]
 
 
 # ----------------------------------------------------------------------
@@ -269,3 +306,66 @@ def test_layer_expert_load_record_gpu_honors_mask_and_window_without_recompiles(
     assert load_bank[1].tolist() == [1, 2, 2, 1, 2, 1, 2, 4]
     # Rank 1 local live prefix is rows 0..1; rows 2..3 are filler.
     assert load_bank[3].tolist() == [1, 2, 1, 0, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("local_rows", [False, True])
+@pytest.mark.parametrize("layout", ["equal", "all_gather", "reduce_scatter"])
+def test_packed_mask_requires_matching_moe_row_order(local_rows, layout):
+    mapping = Mapping(
+        rank=1,
+        world_size=4,
+        attn_tp_size=2 if layout != "all_gather" else 1,
+        attn_dp_size=2 if layout != "all_gather" else 4,
+        moe_ep_size={"equal": 2, "all_gather": 4, "reduce_scatter": 1}[layout],
+        moe_dp_size={"equal": 2, "all_gather": 1, "reduce_scatter": 4}[layout],
+    )
+    rows = ExpertLoadRowMask(mapping, local_rows=local_rows)
+    rows.reserve(16, "cpu")
+    live = torch.tensor([True, False, True, False])
+    runner = forward_step.ForwardStepRunner.__new__(forward_step.ForwardStepRunner)
+    runner._expert_load_rows = rows
+    packed = AdaptiveVerifyLayout(4, 4, torch.tensor([0, 2]), torch.arange(4), live)
+    if local_rows or layout == "equal":
+        rows.validate_packed()
+        runner.mark_packed_expert_rows(packed)
+        assert torch.equal(rows.rows(4), live)
+        rows.mark_packed(~live)
+        assert torch.equal(rows.rows(4), ~live)
+        rows.clear()
+        assert rows.rows(16).all()
+    else:
+        with pytest.raises(ValueError, match="packed expert-load rows require"):
+            rows.validate_packed()
+        with pytest.raises(ValueError, match="packed expert-load rows require"):
+            runner.mark_packed_expert_rows(packed)
+        assert rows.rows(16).all()
+
+
+def test_dirty_tracking_preserves_mask_across_full_padded_and_packed_steps():
+    """Dirty-range tracking keeps mask exact across full and padded steps."""
+    mapping = Mapping(rank=0, world_size=1)
+    rows = ExpertLoadRowMask(mapping, local_rows=True)
+    rows.reserve(8, "cpu")
+
+    # Full-capacity mark on a clean mask stays all-True; clear is a no-op.
+    rows.mark_local(capacity=6, live=6)
+    assert rows.rows(8).all()
+    rows.clear()
+    assert rows.rows(8).all()
+
+    # Padded mark sets filler to False, then a smaller padded mark must still
+    # restore previously-False entries inside its live prefix.
+    rows.mark_local(capacity=6, live=2)
+    assert rows.rows(6).tolist() == [True, True, False, False, False, False]
+    rows.mark_local(capacity=6, live=4)
+    assert rows.rows(6).tolist() == [True, True, True, True, False, False]
+
+    # A full mark after a padded mark restores the dirty prefix to all-True.
+    rows.mark_local(capacity=6, live=6)
+    assert rows.rows(8).all()
+
+    # Direct kernel writes reported via mark_dirty are restored by clear().
+    rows.rows(5)[2:5].fill_(False)
+    rows.mark_dirty(5)
+    rows.clear()
+    assert rows.rows(8).all()

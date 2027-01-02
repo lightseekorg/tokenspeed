@@ -394,6 +394,16 @@ def _free_port_avoiding_ephemeral_range() -> int:
     return port
 
 
+def _gateway_args_with_default_prometheus_host(
+    gateway_args: list[str], user_host: str
+) -> list[str]:
+    if "--prometheus-host" in gateway_args or any(
+        arg.startswith("--prometheus-host=") for arg in gateway_args
+    ):
+        return gateway_args
+    return [*gateway_args, "--prometheus-host", user_host]
+
+
 def _gateway_args_with_default_prometheus_port(gateway_args: list[str]) -> list[str]:
     """Bind the smg Prometheus exporter to a freshly allocated free port.
 
@@ -496,7 +506,7 @@ def _declares_response_template(tokenizer: str | None) -> bool:
     tokenizer_dir = tokenizer
     if not os.path.isdir(tokenizer_dir):
         try:
-            from huggingface_hub import try_to_load_from_cache
+            from tokenspeed.runtime.model_hub import try_to_load_from_cache
 
             cached = try_to_load_from_cache(tokenizer, "tokenizer_config.json")
         except Exception:  # noqa: BLE001 - missing package, invalid repo id
@@ -532,7 +542,7 @@ def _is_glm_dsa_model(model_id: str | None) -> bool:
         return True
     config = _load_model_config(model_id)
     architectures = config.get("architectures") or []
-    return config.get("model_type") == "glm_moe_dsa" or any(
+    return config.get("model_type") in {"glm_moe_dsa", "glm_loop"} or any(
         arch in {"GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"}
         for arch in architectures
     )
@@ -554,7 +564,9 @@ def _is_inkling_model(model_id: str | None) -> bool:
     )
 
 
-def _is_inkling2_model(model_id: str) -> bool:
+def _is_inkling2_model(model_id: str | None) -> bool:
+    if not model_id:
+        return False
     config = _load_model_config(model_id)
     if not config:
         # A whole "inkling2" / "inkling-2" name token; "inkling-2025-..." is not one.
@@ -764,7 +776,7 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
     if is_object_store_uri(model_id):
         return
     try:
-        from huggingface_hub import snapshot_download
+        from tokenspeed.runtime.model_hub import snapshot_download
     except ImportError:
         return
     try:
@@ -816,6 +828,7 @@ def _add_metrics_port(engine_args: list[str]) -> tuple[list[str], str | None]:
     ):
         return engine_args, None
     host = _get_from_args(engine_args, "--metrics-host", "127.0.0.1")
+    assert host is not None
     pinned = _get_from_args(engine_args, "--metrics-port")
     if pinned is not None and int(pinned) != 0:
         return engine_args, f"http://{join_host_port(host, int(pinned))}/metrics"
@@ -899,6 +912,7 @@ def _engine_layout(engine_args: list[str]) -> EngineLayout:
             "`ts serve --headless` behind `smg launch` in disaggregated mode"
         )
     mapping = server_args.mapping
+    assert mapping is not None
     remote = False
     for rank in range(mapping.world_size):
         rank_mapping = copy.deepcopy(mapping)
@@ -912,7 +926,9 @@ def _engine_layout(engine_args: list[str]) -> EngineLayout:
         remote = remote or first >= mapping.nprocs_per_node
     remote_handshake = None
     if remote and not server_args.emulate_rank_zero:
-        host, port = server_args.dist_init_addr.rsplit(":", 1)
+        dist_init_addr = server_args.dist_init_addr
+        assert dist_init_addr is not None
+        host, port = dist_init_addr.rsplit(":", 1)
         # The engine derives its port cluster upward from this port on every
         # node, so the one below it is free of that cluster.
         remote_handshake = (host.strip("[]"), int(port) - 1)
@@ -1019,6 +1035,9 @@ async def run_smg(
         # Wire the engine metrics port when Prometheus reporting is enabled.
         engine_args, metrics_url = _add_metrics_port(engine_args)
 
+        gateway_args = _gateway_args_with_default_prometheus_host(
+            gateway_args, user_host
+        )
         # Allocate the metrics port only now — see
         # _gateway_args_with_default_prometheus_port for why earlier is racy.
         gateway_args = _gateway_args_with_default_prometheus_port(gateway_args)
@@ -1164,12 +1183,12 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
         split.engine, split.gateway
     )
 
-    node_rank = _get_from_args(engine_args, "--node-rank")
-    if node_rank is None:
+    node_rank_arg = _get_from_args(engine_args, "--node-rank")
+    if node_rank_arg is None:
         topology = detect_topology()
         node_rank = 0 if topology is None else topology.node_rank
     else:
-        node_rank = int(node_rank)
+        node_rank = int(node_rank_arg)
 
     try:
         layout = _engine_layout(engine_args)
@@ -1188,7 +1207,10 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
     gateway_args = _gateway_args_with_defaults(gateway_args, layout.count, tokenizer)
     gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
     user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
-    user_port = int(_get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT)))
+    assert user_host is not None
+    user_port_arg = _get_from_args(gateway_args, "--port", str(DEFAULT_GATEWAY_PORT))
+    assert user_port_arg is not None
+    user_port = int(user_port_arg)
     if node_rank == 0:
         rc = asyncio.run(
             run_smg(

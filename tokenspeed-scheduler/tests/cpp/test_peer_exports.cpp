@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include <gtest/gtest.h>
+#include "scheduler_test.h"
 
 #include <array>
 #include <cstdint>
@@ -45,8 +45,6 @@ PeerConfig Config() {
     return PeerConfig{.name = "holder",
                       .incarnation = 1,
                       .max_leases = 2,
-                      .soft_pin_us = 100,
-                      .hard_pin_us = 1000,
                       .lookup_timeout_us = 100,
                       .min_fetch_tokens = kP,
                       .landing_tier = PeerLandingTier::kDevice,
@@ -71,7 +69,7 @@ cache::PeerLookup Lookup(std::uint64_t id, const std::vector<std::int32_t>& toke
 
 // A holder with one KV group and one State group, the Host as large as the
 // Device, under the write-back policy.
-class PeerExportsTest : public ::testing::Test {
+class PeerExportsTest : public scheduler_test::Fixture {
 protected:
     static constexpr std::array kSpecs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kP},
@@ -87,11 +85,12 @@ protected:
             GroupDemand{.table = &tables[kFull], .extent = DenseGrowth{num_tokens}},
             GroupDemand{.table = &tables[kState], .extent = StateStep{StateStep::Kind::kRotate}},
         };
-        const std::optional<AdmissionResult> admitted =
+        const AdmissionOutcome outcome =
             coordinator_.Admit(coordinator_.Prober().ProbePrefix({}), demands, RequestProgress{}, /*copy_in_blocks=*/{},
                                /*copy_in_point=*/std::nullopt, /*request_access_epoch=*/std::nullopt,
                                /*session_id=*/{}, /*cache_group_id=*/{});
-        ASSERT_TRUE(admitted);
+        const auto* admitted = std::get_if<AdmissionResult>(&outcome);
+        REQUIRE(admitted != nullptr);
         const std::vector<std::string> hashes = PageHashes(tokens);
         coordinator_.CacheCompletedBlocks(
             tables,
@@ -105,32 +104,8 @@ protected:
         coordinator_.Free(tables);
     }
 
-    bool Demoted(std::uint32_t group, const std::string& hash) const {
-        const auto entry = coordinator_.GroupPrefixIndex(static_cast<std::int32_t>(group))
-                               .Inspect(device_, CacheKey{.group_id = group, .content_hash = ContentHash{hash}});
-        return entry && entry->metadata.demoted;
-    }
-
-    // Answers a lookup and applies its soft pin, as the head after it does.
-    PeerAnswer LookUp(const cache::PeerLookup& lookup, std::int64_t now_us = 0) {
-        const PeerAnswer answer = PeerExports::AnswerLookup(coordinator_, lookup, /*include_disk=*/true);
-        exports_.Lookup(coordinator_, lookup, now_us);
-        return answer;
-    }
-    // Applies the pin of what `answer` named.
-    void PinAnswer(const PeerAnswer& answer, std::int64_t now_us = 0) {
-        exports_.Pin(coordinator_,
-                     cache::PeerPin{.lease = answer.lease, .num_tokens = answer.num_tokens, .pages = answer.pages},
-                     now_us, nullptr);
-    }
-    // Looks the first `tokens` up, pins and releases them, asking to demote;
-    // returns whether the pin held.
-    bool ReadAndRelease(std::uint64_t id, const std::vector<std::int32_t>& tokens, bool demote) {
-        const PeerAnswer answer = LookUp(Lookup(id, tokens, static_cast<std::int32_t>(tokens.size())));
-        PinAnswer(answer);
-        const bool held = exports_.Held(answer.lease);
-        exports_.Release(coordinator_, cache::PeerRelease{.lease = answer.lease, .demote = demote}, /*now_us=*/0);
-        return held;
+    PeerAnswer LookUp(const cache::PeerLookup& lookup) {
+        return PeerExports::AnswerLookup(coordinator_, lookup, /*include_disk=*/true);
     }
 
     std::int32_t DeviceBlockId(std::uint32_t group, const std::string& hash) const {
@@ -149,212 +124,81 @@ protected:
     PeerExports exports_{Config()};
 };
 
-TEST_F(PeerExportsTest, ALookupIsAnsweredWithItsPagesAtTheirSlotsWithoutHoldingThem) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>,
+                 "PeerExportsTest.ALookupIsAnsweredWithItsPagesAtTheirSlotsWithoutHoldingThem") {
     const std::vector<std::int32_t> tokens = MakeTokens(3 * kP);
     Publish({tokens.begin(), tokens.begin() + 2 * kP});
     const std::vector<std::string> hashes = PageHashes(tokens);
 
     const PeerAnswer answer = PeerExports::AnswerLookup(coordinator_, Lookup(1, tokens, 3 * kP), /*include_disk=*/true);
-    EXPECT_EQ(answer.kind, PeerAnswerKind::kLookup);
-    EXPECT_EQ(answer.num_tokens, 2 * kP);
-    EXPECT_EQ(
-        answer.pages,
-        (std::vector<PeerPage>{
-            {.group_id = kFull, .slot = 0, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[0])},
-            {.group_id = kFull, .slot = 1, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[1])},
-            {.group_id = kState,
-             .slot = kPeerStateSlot,
-             .tier = CacheTier::kDevice,
-             .block_id = DeviceBlockId(kState, hashes[1])},
-        }));
-    EXPECT_EQ(exports_.NumLeases(), 0u) << "answering changes nothing";
-    EXPECT_TRUE(coordinator_.ClearCache());
+    CHECK(answer.num_tokens == 2 * kP);
+    CHECK(answer.pages ==
+          (std::vector<PeerPage>{
+              {.group_id = kFull, .slot = 0, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[0])},
+              {.group_id = kFull, .slot = 1, .tier = CacheTier::kDevice, .block_id = DeviceBlockId(kFull, hashes[1])},
+              {.group_id = kState,
+               .slot = kPeerStateSlot,
+               .tier = CacheTier::kDevice,
+               .block_id = DeviceBlockId(kState, hashes[1])},
+          }));
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST_F(PeerExportsTest, APinHoldsExactlyTheAnsweredPagesUntilTheRelease) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>,
+                 "PeerExportsTest.APinHoldsExactlyTheAnsweredPagesUntilTheRelease") {
     const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
     Publish(tokens);
-    const PeerAnswer answer = LookUp(Lookup(1, tokens, 2 * kP));
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 0u) << "a soft pin holds no block";
-    PinAnswer(answer);
-    EXPECT_TRUE(exports_.Held(answer.lease));
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 3u);
-    EXPECT_FALSE(coordinator_.ClearCache()) << "the pin holds the blocks";
+    const auto checkpoint = Lookup(1, tokens, 2 * kP);
+    const PeerAnswer answer = LookUp(checkpoint);
+    REQUIRE(exports_.Pin(coordinator_, checkpoint, answer));
+    CHECK(exports_.NumPinnedBlocks() == 3u);
+    {
+        INFO("the pin holds the blocks");
+        CHECK_FALSE(coordinator_.ClearCache());
+    }
 
-    exports_.Release(coordinator_, cache::PeerRelease{.lease = answer.lease}, /*now_us=*/0);
-    EXPECT_EQ(exports_.NumLeases(), 0u);
-    EXPECT_TRUE(coordinator_.ClearCache());
+    exports_.Release(answer.lease);
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST_F(PeerExportsTest, APinOfPagesThatChangedHoldsNothing) {
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>, "PeerExportsTest.APinOfPagesThatChangedHoldsNothing") {
     const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
     Publish(tokens);
-    PeerAnswer answer = LookUp(Lookup(1, tokens, 2 * kP));
+    const auto checkpoint = Lookup(1, tokens, 2 * kP);
+    PeerAnswer answer = LookUp(checkpoint);
+    REQUIRE_FALSE(answer.pages.empty());
     answer.pages.back().block_id += 1;  // not what the cache holds
-    PinAnswer(answer);
-    EXPECT_FALSE(exports_.Held(answer.lease));
-    EXPECT_EQ(exports_.NumLeases(), 0u);
-    EXPECT_TRUE(coordinator_.ClearCache());
+    CHECK_FALSE(exports_.Pin(coordinator_, checkpoint, answer));
+    CHECK(coordinator_.ClearCache());
 }
 
-TEST_F(PeerExportsTest, PagesMatchUpToTheAnsweredBoundaryEvenAfterALongerPublication) {
-    const std::vector<std::int32_t> tokens = MakeTokens(4 * kP);
-    Publish({tokens.begin(), tokens.begin() + kP});
-    const cache::PeerLookup lookup = Lookup(1, tokens, 4 * kP);
-    const PeerAnswer answer = LookUp(lookup);
-    ASSERT_EQ(answer.num_tokens, kP);
-    // A longer prefix published after the answer is not what the reader admitted.
-    Publish({tokens.begin(), tokens.begin() + 3 * kP});
-    EXPECT_TRUE(PeerExports::Matches(coordinator_, lookup, answer.num_tokens, answer.pages));
-    PinAnswer(answer);
-    EXPECT_TRUE(exports_.Held(answer.lease));
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 2u) << "one KV page and its checkpoint";
-
-    exports_.Release(coordinator_, cache::PeerRelease{.lease = answer.lease}, /*now_us=*/0);
-    ASSERT_TRUE(coordinator_.ClearCache());
-    EXPECT_FALSE(PeerExports::Matches(coordinator_, lookup, answer.num_tokens, answer.pages)) << "the pages left";
-}
-
-TEST_F(PeerExportsTest, AnExpiredPinLetsItsBlocksGoAndIsNoLongerHeld) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
+TEST_CASE_METHOD(scheduler_test::Prepared<PeerExportsTest>, "PeerExportsTest.OnlyTheExactOfferedCheckpointCanPin") {
+    const auto tokens = MakeTokens(2 * kP);
     Publish(tokens);
-    const PeerAnswer answer = LookUp(Lookup(1, tokens, 2 * kP));
-    PinAnswer(answer);
+    const auto checkpoint = Lookup(1, tokens, 2 * kP);
+    const auto answer = LookUp(checkpoint);
+    REQUIRE(answer.num_tokens == 2 * kP);
 
-    EXPECT_TRUE(exports_.TakePinSamples().empty());
-    exports_.Expire(/*now_us=*/999, /*retain_hard=*/false);
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 3u) << "before its deadline";
-    exports_.Expire(/*now_us=*/1000, /*retain_hard=*/false);
-    EXPECT_EQ(exports_.NumPinnedBlocks(), 0u);
-    EXPECT_FALSE(exports_.Held(answer.lease));
-    const auto samples = exports_.TakePinSamples();
-    ASSERT_EQ(samples.size(), 1u);
-    EXPECT_TRUE(samples[0].expired);
-    EXPECT_EQ(samples[0].held_us, 1000);
-    EXPECT_EQ(samples[0].remaining_us, 0);
-    EXPECT_TRUE(coordinator_.ClearCache());
-    EXPECT_EQ(exports_.NumLeases(), 1u) << "the tombstone";
-    exports_.Expire(/*now_us=*/2000, /*retain_hard=*/false);
-    EXPECT_EQ(exports_.NumLeases(), 0u);
-}
-
-TEST_F(PeerExportsTest, ASoftPinExpiresAndAPinAfterItHoldsNothing) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    Publish(tokens);
-    const PeerAnswer answer = LookUp(Lookup(1, tokens, 2 * kP));
-    exports_.Expire(/*now_us=*/100, /*retain_hard=*/false);
-    EXPECT_EQ(exports_.NumLeases(), 0u);
-    PinAnswer(answer, /*now_us=*/100);
-    EXPECT_FALSE(exports_.Held(answer.lease));
-}
-
-TEST_F(PeerExportsTest, ExpirationHandlesSoftPinsHardPinsAndTombstonesTogether) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    Publish(tokens);
-    PeerConfig config = Config();
-    config.max_leases = 3;
-    PeerExports exports{config};
-
-    exports.Lookup(coordinator_, Lookup(1, tokens, 2 * kP), /*now_us=*/0);
-    const cache::PeerLookup hard_pin = Lookup(2, tokens, 2 * kP);
-    const PeerAnswer answer = PeerExports::AnswerLookup(coordinator_, hard_pin, /*include_disk=*/true);
-    exports.Lookup(coordinator_, hard_pin, /*now_us=*/0);
-    exports.Pin(coordinator_,
-                cache::PeerPin{.lease = answer.lease, .num_tokens = answer.num_tokens, .pages = answer.pages},
-                /*now_us=*/0, nullptr);
-    exports.Lookup(coordinator_, Lookup(3, tokens, 2 * kP), /*now_us=*/950);
-    ASSERT_EQ(exports.NumLeases(), 3u);
-    ASSERT_EQ(exports.NumPinnedBlocks(), 3u);
-    ASSERT_TRUE(exports.Held(answer.lease));
-
-    exports.Expire(/*now_us=*/1000, /*retain_hard=*/false);
-    EXPECT_EQ(exports.NumLeases(), 2u) << "the live soft pin and the hard pin's tombstone";
-    EXPECT_EQ(exports.NumPinnedBlocks(), 0u);
-    EXPECT_FALSE(exports.Held(answer.lease));
-    EXPECT_TRUE(coordinator_.ClearCache());
-
-    exports.Expire(/*now_us=*/1049, /*retain_hard=*/false);
-    EXPECT_EQ(exports.NumLeases(), 2u);
-    exports.Expire(/*now_us=*/1050, /*retain_hard=*/false);
-    EXPECT_EQ(exports.NumLeases(), 1u) << "the soft pin expires at its own deadline";
-    exports.Expire(/*now_us=*/1999, /*retain_hard=*/false);
-    EXPECT_EQ(exports.NumLeases(), 1u) << "sweeping again must not extend the tombstone's lifetime";
-    exports.Expire(/*now_us=*/2000, /*retain_hard=*/false);
-    EXPECT_EQ(exports.NumLeases(), 0u);
-}
-
-TEST_F(PeerExportsTest, ALookupPastTheLeaseLimitOrNotCoveringItsBoundIsNoLease) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    Publish(tokens);
-    LookUp(Lookup(1, tokens, 2 * kP));
-    LookUp(Lookup(2, tokens, 2 * kP));
-    LookUp(Lookup(3, tokens, 2 * kP));
-    EXPECT_EQ(exports_.NumLeases(), 2u) << "two leases at most";
-    // A lookup repeated under a lease starts that lease over.
-    LookUp(Lookup(2, tokens, 2 * kP));
-    EXPECT_EQ(exports_.NumLeases(), 2u);
-
-    cache::PeerLookup short_tokens = Lookup(4, tokens, 2 * kP);
-    short_tokens.tokens.pop_back();
-    cache::PeerLookup missing_hash = Lookup(4, tokens, 2 * kP);
+    auto truncated = checkpoint;
+    truncated.tokens.pop_back();
+    CHECK(LookUp(truncated).num_tokens == 0);
+    CHECK_FALSE(exports_.Pin(coordinator_, truncated, answer));
+    auto missing_hash = checkpoint;
     missing_hash.prefix_hashes.pop_back();
-    EXPECT_EQ(PeerExports::AnswerLookup(coordinator_, short_tokens, /*include_disk=*/true).num_tokens, 0);
-    EXPECT_EQ(PeerExports::AnswerLookup(coordinator_, missing_hash, /*include_disk=*/true).num_tokens, 0);
-    EXPECT_FALSE(PeerExports::Matches(coordinator_, missing_hash, kP, {}));
-}
-
-TEST_F(PeerExportsTest, AReleaseAfterACompleteReadDemotesTheLeafChain) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    Publish(tokens);
-    const std::vector<std::string> hashes = PageHashes(tokens);
-    EXPECT_TRUE(ReadAndRelease(1, tokens, /*demote=*/true));
-    EXPECT_TRUE(Demoted(kFull, hashes[0]));
-    EXPECT_TRUE(Demoted(kFull, hashes[1]));
-    EXPECT_TRUE(Demoted(kState, hashes[1]));
-}
-
-TEST_F(PeerExportsTest, TheDemotedChainStopsBelowABranch) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    std::vector<std::int32_t> sibling = tokens;
-    sibling[kP] += 1000;  // the same first page, another second one
-    Publish(tokens);
-    Publish(sibling);
-    const std::vector<std::string> hashes = PageHashes(tokens);
-    ReadAndRelease(1, tokens, /*demote=*/true);
-    EXPECT_TRUE(Demoted(kFull, hashes[1]));
-    EXPECT_FALSE(Demoted(kFull, hashes[0])) << "the sibling still continues it";
-}
-
-TEST_F(PeerExportsTest, NothingIsDemotedThatWasAccessedSinceThePin) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    Publish(tokens);
-    const std::vector<std::string> hashes = PageHashes(tokens);
-    const PeerAnswer answer = LookUp(Lookup(1, tokens, 2 * kP));
-    PinAnswer(answer);
-    // Another reader's lookup refreshes the same entries.
-    LookUp(Lookup(2, tokens, 2 * kP));
-    exports_.Release(coordinator_, cache::PeerRelease{.lease = answer.lease, .demote = true}, /*now_us=*/0);
-    EXPECT_FALSE(Demoted(kFull, hashes[1]));
-    EXPECT_FALSE(Demoted(kState, hashes[1]));
-}
-
-TEST_F(PeerExportsTest, NoDemotionUnlessAskedOrAfterAPinThatExpired) {
-    const std::vector<std::int32_t> tokens = MakeTokens(2 * kP);
-    Publish(tokens);
-    const std::vector<std::string> hashes = PageHashes(tokens);
-    ReadAndRelease(1, tokens, /*demote=*/false);
-    EXPECT_FALSE(Demoted(kFull, hashes[1]));
-
-    const PeerAnswer answer = LookUp(Lookup(2, tokens, 2 * kP));
-    PinAnswer(answer);
-    exports_.Expire(/*now_us=*/1000, /*retain_hard=*/false);
-    exports_.Release(coordinator_, cache::PeerRelease{.lease = answer.lease, .demote = true}, /*now_us=*/0);
-    EXPECT_FALSE(Demoted(kFull, hashes[1]));
+    CHECK(LookUp(missing_hash).num_tokens == 0);
+    CHECK_FALSE(exports_.Pin(coordinator_, missing_hash, answer));
+    auto different_lease = checkpoint;
+    ++different_lease.lease.id;
+    CHECK_FALSE(exports_.Pin(coordinator_, different_lease, answer));
+    CHECK(exports_.NumLeases() == 0u);
+    CHECK(exports_.NumPinnedBlocks() == 0u);
+    CHECK(exports_.Pin(coordinator_, checkpoint, answer));
+    exports_.Release(answer.lease);
 }
 
 // A holder with one KV group: the Device holds the prompt's first page, the
 // Host its second, which a pin exports after the Device's hits.
-TEST(PeerExportsHostTest, AHostSuffixIsExportedAfterTheDevicesHits) {
+TEST_CASE("PeerExportsHostTest.AHostSuffixIsExportedAfterTheDevicesHits") {
     static constexpr std::array kSpecs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kP},
     };
@@ -369,7 +213,7 @@ TEST(PeerExportsHostTest, AHostSuffixIsExportedAfterTheDevicesHits) {
     const std::vector<std::string> hashes = PageHashes(tokens);
 
     std::vector<BlockTable> tables(1);
-    ASSERT_TRUE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{kP}}));
+    REQUIRE(AdmitForTest(coordinator, tables, GroupDemand{.extent = DenseGrowth{kP}}));
     const std::vector<std::int32_t> first_page(tokens.begin(), tokens.begin() + kP);
     coordinator.CacheCompletedBlocks(
         tables,
@@ -382,51 +226,53 @@ TEST(PeerExportsHostTest, AHostSuffixIsExportedAfterTheDevicesHits) {
     const std::array groups{kFull};
     const std::array buckets{0};
     CacheBlockRef host_block = std::move(coordinator.Host().AcquireHostBlocks(groups, buckets).blocks.front());
-    ASSERT_TRUE(host_block);
+    REQUIRE(host_block);
     const std::int32_t host_block_id = coordinator.Allocator(0).ResolveCacheBlockId(*host_block);
     coordinator.Host().CacheHostBlock(host_block, CacheKey{.group_id = kFull, .content_hash = ContentHash{hashes[1]}},
                                       std::nullopt);
     host_block.reset();
 
     const PeerAnswer answer = PeerExports::AnswerLookup(coordinator, Lookup(1, tokens, 2 * kP), /*include_disk=*/true);
-    ASSERT_EQ(answer.num_tokens, 2 * kP);
-    ASSERT_EQ(answer.pages.size(), 2u);
-    EXPECT_EQ(answer.pages[0].slot, 0);
-    EXPECT_EQ(answer.pages[0].tier, CacheTier::kDevice);
-    EXPECT_EQ(answer.pages[1],
-              (PeerPage{.group_id = kFull, .slot = 1, .tier = CacheTier::kHost, .block_id = host_block_id}));
+    REQUIRE(answer.num_tokens == 2 * kP);
+    REQUIRE(answer.pages.size() == 2u);
+    CHECK(answer.pages[0].slot == 0);
+    CHECK(answer.pages[0].tier == CacheTier::kDevice);
+    CHECK(answer.pages[1] ==
+          (PeerPage{.group_id = kFull, .slot = 1, .tier = CacheTier::kHost, .block_id = host_block_id}));
     // The pin acquires the same pages the answer listed.
-    exports.Lookup(coordinator, Lookup(1, tokens, 2 * kP), /*now_us=*/0);
-    exports.Pin(coordinator,
-                cache::PeerPin{.lease = answer.lease, .num_tokens = answer.num_tokens, .pages = answer.pages},
-                /*now_us=*/0, nullptr);
-    EXPECT_TRUE(exports.Held(answer.lease));
-    exports.Release(coordinator, cache::PeerRelease{.lease = answer.lease}, /*now_us=*/0);
+    REQUIRE(exports.Pin(coordinator, Lookup(1, tokens, 2 * kP), answer));
+    exports.Release(answer.lease);
 }
 
-TEST(PeerConfigTest, EveryLimitMustBePositiveAndTheNameSet) {
-    EXPECT_NO_THROW(Config().Validate());
+TEST_CASE("PeerConfigTest.EveryLimitMustBePositiveAndTheNameSet") {
+    CHECK_NOTHROW(Config().Validate());
     PeerConfig unnamed = Config();
     unnamed.name.clear();
-    EXPECT_THROW(unnamed.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(unnamed.Validate(), std::invalid_argument);
     PeerConfig no_leases = Config();
     no_leases.max_leases = 0;
-    EXPECT_THROW(no_leases.Validate(), std::invalid_argument);
-    PeerConfig no_pin = Config();
-    no_pin.hard_pin_us = 0;
-    EXPECT_THROW(no_pin.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(no_leases.Validate(), std::invalid_argument);
+    PeerConfig no_timeout = Config();
+    no_timeout.lookup_timeout_us = 0;
+    CHECK_THROWS_AS(no_timeout.Validate(), std::invalid_argument);
+    PeerConfig no_minimum = Config();
+    no_minimum.min_fetch_tokens = 0;
+    CHECK_THROWS_AS(no_minimum.Validate(), std::invalid_argument);
 }
 
-TEST(PeerConfigTest, TheIncarnationIsANonzero32BitValue) {
+TEST_CASE("PeerConfigTest.TheIncarnationIsANonzero32BitValue") {
     PeerConfig widest = Config();
     widest.incarnation = std::numeric_limits<std::uint32_t>::max();
-    EXPECT_NO_THROW(widest.Validate());
+    CHECK_NOTHROW(widest.Validate());
     PeerConfig wider = Config();
     wider.incarnation = std::uint64_t{1} << 32;
-    EXPECT_THROW(wider.Validate(), std::invalid_argument) << "its high bits would not reach the lease ids";
+    {
+        INFO("its high bits would not reach the lease ids");
+        CHECK_THROWS_AS(wider.Validate(), std::invalid_argument);
+    }
     PeerConfig unset = Config();
     unset.incarnation = 0;
-    EXPECT_THROW(unset.Validate(), std::invalid_argument);
+    CHECK_THROWS_AS(unset.Validate(), std::invalid_argument);
 }
 
 }  // namespace

@@ -42,6 +42,7 @@ from typing import Callable, NamedTuple
 import torch
 from tokenspeed_kernel_amd._scratch import growing_stream_scratch
 from tokenspeed_kernel_amd._triton import gl, gluon, tl, triton
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_decode import (
     gluon_mm_fp8_blockscale_decode_num_counters_gfx950,
     gluon_mm_fp8_blockscale_decode_quantizes_gfx950,
@@ -55,7 +56,11 @@ from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.blockscale_midm import (
     prefers_gluon_mm_fp8_blockscale_midm_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (
+    DECODE_M_BUCKETS,
+    _choose_config,
+    _choose_preshuffled_config,
     gluon_mm_mxfp8_decode_num_counters_gfx950,
+    gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
     supports_gluon_mm_mxfp8_decode_gfx950,
 )
@@ -444,6 +449,7 @@ def _preload_scales(
 # batch shares one binary per scale/output class. The split stride stays
 # specialized: it is 0 or M * N with N % 16 == 0, and its alignment keeps the
 # output stores vectorized.
+@cached_launch
 @gluon.jit(
     launch_metadata=_mxfp8_launch_metadata,
     do_not_specialize=("M", "GRID_MN", "SPLITS"),
@@ -2343,6 +2349,7 @@ def _mxfp8_reduce_launch_metadata(grid, kernel, args):
 
 
 # The partial stride (M * N with N % 16 == 0) stays specialized for vector loads.
+@cached_launch
 @gluon.jit(
     launch_metadata=_mxfp8_reduce_launch_metadata,
     do_not_specialize=("M", "SPLITS"),
@@ -3076,6 +3083,46 @@ def is_fp32_blockscale_decode_problem(m: int, n: int, k: int) -> bool:
     )
 
 
+def is_mxfp8_prefill_problem(m: int, n: int, k: int) -> bool:
+    """Return whether a UE8M0 MXFP8 GEMM selects this large-tile kernel."""
+    # Large weights favor the matrix path from 64 rows onward; past 256
+    # rows only the shapes the decode kernel was tuned for stay on it.
+    return supports_mxfp8_gemm_shape(m, n, k) and (
+        (m > 256 and not supports_gluon_mm_mxfp8_decode_gfx950(m, n, k))
+        or (m >= 64 and n * k >= 1 << 26)
+    )
+
+
+def is_mxfp8_decode_problem(m: int, n: int, k: int) -> bool:
+    """Return whether a UE8M0 MXFP8 GEMM selects the decode kernel: every
+    problem it covers that this large-tile kernel does not take."""
+    return supports_gluon_mm_mxfp8_decode_gfx950(
+        m, n, k
+    ) and not is_mxfp8_prefill_problem(m, n, k)
+
+
+def mxfp8_decode_warmup_rows_gfx950(n: int, k: int) -> tuple[int, ...]:
+    """Return launch rows for each decode config of an [N, K] weight."""
+    rows = []
+    first = 1
+    for bound in DECODE_M_BUCKETS:
+        configs = set()
+        for m in range(first, bound + 1):
+            if not is_mxfp8_decode_problem(m, n, k):
+                continue
+            # The heuristic can change split-K at a tile boundary within a bucket,
+            # and the preshuffled configs can split one.
+            config = (
+                _choose_config(m, n, k, fp32_scales=False),
+                _choose_preshuffled_config(m, n, k),
+            )
+            if config not in configs:
+                rows.append(m)
+                configs.add(config)
+        first = bound + 1
+    return tuple(rows)
+
+
 def _blockscale_decode_rows_aligned(value: torch.Tensor) -> bool:
     # The decode GEMM loads 16-byte vectors from every row of A and B.
     return (
@@ -3210,6 +3257,7 @@ def launch_gluon_mm_fp8_blockscale_gfx950(
             counters=counters,
             out=out,
             B_preshuffled=None,
+            allocate_partials=gluon_mm_mxfp8_decode_partial_scratch_gfx950,
         )
     rows = _fp32_full_wave_rows(m, n, k)
     if rows:
@@ -3263,6 +3311,8 @@ __all__ = [
     "shuffle_mxfp8_weight_scales",
     "supports_shuffled_mxfp8_weight_scales",
     "is_fp32_blockscale_decode_problem",
+    "is_mxfp8_decode_problem",
+    "is_mxfp8_prefill_problem",
     "launch_gluon_mm_fp8_blockscale_gfx950",
     "launch_gluon_mm_fp8_channel_gfx950",
     "launch_gluon_mm_mxfp8_gfx950",

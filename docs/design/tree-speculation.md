@@ -55,15 +55,23 @@ the chain the initial parents describe (`test_fresh_spec_is_the_chain`).
 ### One tree attention: the leaf's decode for the prefix, a small kernel for the tree
 
 Every row sees the committed prefix, and the 64-bit ancestor mask applies only
-to the last `W` keys (`W = N` for verify). The prefix is where the time goes at
-long context, so it runs on trtllm-gen's own decode kernel: a causal
+to the last `W` keys (`W = N` for verify). The prefix is where the time goes
+at long context, so it runs on trtllm-gen's own decode kernel: a causal
 `q_len = R` decode over the `P` committed keys with its base-2 log-sum-exp,
 which covers row `r`'s keys `[0, P - R + 1 + r)` (no head folding, so no limit
 on `R x group`). `tree_window_attention` attends the rest of each row (the
 prefix tail it missed and its masked window) and merges both in one Triton
-kernel. Verify runs it with `R = W = N`. Draft lanes run it with `R = K`
-over the `(S - 1) * K`-key lane window. There is no size-dependent second
-path.
+kernel. Verify runs it with `R = W = N`; a narrow verify (below) runs
+`R < N` rows over the same `W = N` window, whose keys `[R, N)` it masks out.
+Draft lanes run it with `R = K` over the `(S - 1) * K`-key lane window.
+A narrow verify of several requests forwards each one's first `R` rows,
+request-major, where every leaf reads them so (`packed_tree_verify_supported`).
+The one size-dependent second path is a one-row verify (each request's root
+alone): a plain decode over the committed prefix and the root
+(`_tree_root_seq_lens`), exact where a leaf declares it
+(`root_verify_decode_supported`; not the `mha` leaf over an FP8 cache, where
+its decode would quantize the query). A leaf refuses either verify it does not
+declare (`_tree_verify_rows`).
 
 The `mha` leaf (the AMD path) runs the same cascade with a portable prefix
 half: the Triton decode, causal over `q_len = R` rows with its log-sum-exp
@@ -172,6 +180,18 @@ and replays them like a chain (`gdn_replay_commit`, or `mamba2_replay_commit` fo
 Mamba2). With `--disable-replay-ssm`, or where the replay kernel is
 unsupported, the per-node staged path remains.
 
+A narrow verify's commit reads its payload at the rows per request declared
+since the refresh (`set_verify_query_width`); a one-row verify runs the plain
+decode step, which writes the state the root's commit would, so its commit is
+a no-op. A replay runs none of the backend's Python, so the forward step
+declares the width where it picks the graph's rows (`tree_verify_query_width`);
+an eager verify of another width than declared is refused (one request's
+narrower rows, which sit where the window's do, need none), as is a batch's
+narrower or a one-row verify on a backend that does not declare it (Mamba2;
+GDN declares both). The replay picks its kernel from the window, not the width
+(`gdn_replay_commit(verify_window=...)`), so a narrower commit runs the kernel
+the window's commit compiled, with no compile while serving.
+
 KV compaction covers the attention layers only (`history_group_by_layer`, read
 by the router from its bound pool) and moves each physical region once per
 cache group, at that group's own verify window.
@@ -183,7 +203,8 @@ writes draft-cache slot `frontier + (s - 1) * K + r` through the attention
 prologue (`publish_draft_step_locations` with `K` tokens per request), like the
 chain's draft steps (`(S - 1) * K <= N`, checked in `server_args`). Their K/V
 are valid only while the round drafts its tree. The target's verify overwrites
-the window.
+the window (a narrow verify, its first `R` keys; the next verify window starts
+at the new frontier and writes its keys before it reads them).
 
 Draft writes reach past the verify window: lanes up to
 `frontier + (S - 1) * K - 1`, chain steps up to `frontier + S - 2`. Both stay
@@ -220,6 +241,15 @@ see [Event loop: design principles](event-loop.md)), which runs before that
 forward's draft refresh, so its lanes
 read the tables they started on. EAGLE-Harness does, and lists where it departs
 from this document in `drafter/eagle_harness/__init__.py`.
+
+A drafter that sizes its tree in that settle may also narrow the verify
+(`BaseDrafter.decode_graph_query_capacities`): the decode graph then forwards
+the window's first `R < N` rows, the narrowest captured width holding the
+tree's nodes, which come first, so the rows past them are never accepted.
+`prepare_decode_graph_token_layout` picks the width on the host after the
+settle, and the drafter pads the target's outputs back to `N` rows. Only
+EAGLE-Harness does, for one request where its rounds do not chain on the GPU
+(ROCm); it describes this in `drafter/eagle_harness/__init__.py`.
 
 ### The drafter scores, the tree selects
 
@@ -307,10 +337,16 @@ workspace), so nothing here is a cache group for the C++ scheduler to own.
   compaction (`test_compact_window_rows_moves_every_buffer`, bf16 and fp8).
 * `test/runtime/test_tree_attention_cascade.py` — verify and lanes through the
   `trtllm`, `trtllm_mla`, and `tokenspeed_mla` leaves (each leaf's prefix decode plus
-  the window kernel) against fp32.
+  the window kernel) against fp32; their refusal of a batch's narrow and a
+  one-row verify.
 * `test/runtime/test_tree_attention_cascade_mha.py` — the same through the
   `mha` leaf (the Gluon `tree_decode` on gfx950, else the Triton prefix half),
-  over bf16 and, where served, FP8 E4M3 caches.
+  over bf16 and, where served, FP8 E4M3 caches; a batch's narrow and one-row
+  verify against the padded window.
+* `test/runtime/test_gdn_narrow_verify.py` — a batch's narrow and one-row GDN
+  verify and commit, eager and from graphs captured at each width, against the
+  full window's; an undeclared width refused; a BF16 state's narrower commits
+  on the window's replay kernel, with no compile.
 * `tokenspeed-kernel/test/amd/gfx950/ops/attention/test_gluon_mha_tree_decode_gfx950.py`
   — the Gluon tree decode against fp32: verify and lane rows, one and two
   mask words, sliding, padding requests, NaN in unseen window slots, BF16 and

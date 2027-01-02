@@ -105,7 +105,7 @@ struct GdsEvictionStats {
 
 struct PrefixCacheEvictionConfig {
     enum class Policy { kLru, kGds };
-    Policy policy;
+    Policy policy{Policy::kLru};
     std::optional<PrefillCost> prefill_cost;
     // Per physical Host/Disk block, in the same units as prefill_cost.
     // Empty means there is no Disk read-cost model.

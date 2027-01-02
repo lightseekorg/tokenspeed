@@ -20,6 +20,7 @@
 
 """GPU release/resume checks for the DSA top-k persistent buffers."""
 
+import gc
 import subprocess
 import sys
 from functools import partial
@@ -120,8 +121,8 @@ def _check_workspace_survives_release() -> None:
     with kernel_warmup(enabled=True):
         select_vocab()
 
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
     from tokenspeed_kernel.ops.attention.dsa import deep_gemm as dsa_deep_gemm
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
 
     # Exercise lazy allocation + growth of DeepGEMM persistent constant buffers.
     req_rows = dsa_deep_gemm._request_rows(16, device, 4)
@@ -170,6 +171,8 @@ def _check_workspace_survives_release() -> None:
             components=(spec,),
             speculative_num_draft_tokens=6,
         )
+        # The first eight-row KVP tile grows the buffer shared by both providers.
+        small_starts = gvr_topk._zero_row_starts(4, device)
         with saver.named_region("runtime_states"):
             backend = DSABackend(config, spec, kernel_page_size=64)
             backend.init_cuda_graph_state(max_bs=2)
@@ -190,21 +193,27 @@ def _check_workspace_survives_release() -> None:
             dcp_lengths = torch.tensor(
                 [61, 62, 63, 64] * 2, device=device, dtype=torch.int32
             )
-            dcp_plan = dsa_ops.plan_dsa_index_candidates(
-                dcp_q,
-                dcp_weights,
-                dcp_cache,
-                dcp_table,
-                dcp_requests,
-                dcp_lengths,
-                query_group_size=4,
-                logits_dtype=torch.float32,
-                page_size=64,
-                solution="deep_gemm",
+            candidates = dsa_ops.DSAIndexCandidatePages.for_decode(
+                dcp_table, dcp_requests, dcp_lengths, query_group_size=4, page_size=64
             )
-            assert dcp_plan.scoring_plan is not None
-        dcp_plan_ptr = dcp_plan.scoring_plan.data_ptr()
-        expected_dcp_plan = dcp_plan.scoring_plan.cpu()
+
+            # 16 heads select DeepGEMM and 32 select the TRT-LLM paged scorer.
+            def prepare(heads):
+                return dsa_ops.plan_dsa_decode_index_candidates(
+                    dcp_q[:, :heads],
+                    dcp_weights[:, :heads],
+                    dcp_cache,
+                    candidates,
+                    page_size=64,
+                    topk=512,
+                    index_k_format="fp8_scaled",
+                    logits_dtype=torch.float32,
+                )
+
+            dcp_plan = prepare(16)
+            decode_plan = prepare(32)
+            _, dcp_schedule = dcp_plan.schedule
+            decode_schedule = decode_plan.schedule
 
     def select_dcp():
         if dcp_plan is None:
@@ -229,13 +238,12 @@ def _check_workspace_survives_release() -> None:
         assert torch.equal(lens, dcp_lengths[:4])
         assert torch.equal(prefill[-1, :64].sort().values.cpu(), torch.arange(64))
         positions, scores = dsa_ops.dsa_index_candidates(
-            dcp_q,
-            dcp_weights,
+            dcp_q[:, :16],
+            dcp_weights[:, :16],
             dcp_cache,
             dcp_table,
             dcp_requests,
             dcp_lengths,
-            query_group_size=4,
             logits_dtype=torch.float32,
             page_size=64,
             topk=512,
@@ -243,8 +251,28 @@ def _check_workspace_survives_release() -> None:
             initial_tokens=0,
             local_tokens=0,
             solution="deep_gemm",
-            pages=dcp_plan,
+            plan=dcp_plan,
         )
+        decode_positions, decode_scores = dsa_ops.dsa_index_candidates(
+            dcp_q,
+            dcp_weights,
+            dcp_cache,
+            dcp_table,
+            dcp_requests,
+            dcp_lengths,
+            plan=decode_plan,
+            logits_dtype=torch.float32,
+            page_size=64,
+            topk=512,
+            softmax_scale=1.0,
+            initial_tokens=0,
+            local_tokens=0,
+            solution="trtllm_cutedsl",
+        )
+        assert torch.equal(
+            positions.sort(dim=1).values, decode_positions.sort(dim=1).values
+        )
+        assert torch.equal(scores.sort(dim=1).values, decode_scores.sort(dim=1).values)
         for row, length in enumerate([61, 62, 63, 64] * 2):
             live = positions[row] >= 0
             assert torch.equal(
@@ -252,30 +280,65 @@ def _check_workspace_survives_release() -> None:
                 torch.arange(length, dtype=torch.int32),
             )
             assert (scores[row][live] == 0).all()
-        assert dcp_plan.scoring_plan.data_ptr() == dcp_plan_ptr
-        assert torch.equal(dcp_plan.scoring_plan.cpu(), expected_dcp_plan)
+
+    if dcp_plan is not None:
+        dcp_plan_ptr = dcp_schedule.data_ptr()
+        expected_dcp_plan = dcp_schedule.cpu()
+        decode_ptr = decode_schedule.data_ptr()
+        expected_decode = decode_schedule.cpu()
 
     def select() -> torch.Tensor:
         select_vocab()
         select_dcp()
+        if dcp_plan is not None:
+            assert dcp_schedule.data_ptr() == dcp_plan_ptr
+            assert torch.equal(dcp_schedule.cpu(), expected_dcp_plan)
+            assert decode_schedule.data_ptr() == decode_ptr
+            assert torch.equal(decode_schedule.cpu(), expected_decode)
         # Rows [0, length) select the same keys as the decode rows.
-        cute_dsl.gvr_prefill_topk(
-            logits, row_starts, seq_lens, max_row_keys=width, out=prefill_out
+        gvr_topk.gvr_prefill_topk(
+            logits,
+            row_starts,
+            seq_lens,
+            max_row_keys=width,
+            out=prefill_out,
+            deterministic=False,
         )
-        cute_dsl.gvr_decode_topk(
-            logits, seq_lens, q_len_per_req=q_len_per_req, max_seq_len=width, out=out
+        gvr_topk.gvr_decode_topk(
+            logits,
+            seq_lens,
+            q_len_per_req=q_len_per_req,
+            max_seq_len=width,
+            out=out,
+            deterministic=False,
         )
-        return torch.stack((prefill_out, out)).sort(dim=2).values.cpu()
+        expected = torch.stack((prefill_out, out)).sort(dim=2).values.cpu()
+        gvr_topk.gvr_decode_topk(
+            logits,
+            seq_lens,
+            q_len_per_req=q_len_per_req,
+            max_seq_len=width,
+            out=out,
+            deterministic=True,
+        )
+        assert torch.equal(out.cpu(), expected[0])
+        return expected
 
     # Warmup has no explicit CUDA ordinal; selection gets one from the logits.
     # Both must use the same workspace in the memory saver's region.
     with kernel_warmup(enabled=True):
-        cute_dsl.warmup_gvr_prefill_topk(
-            topk, logits.dtype, torch.device("cuda"), pdl=pdl_enabled()
+        gvr_topk.warmup_gvr_prefill_topk(
+            topk,
+            logits.dtype,
+            torch.device("cuda"),
+            pdl=pdl_enabled(),
+            deterministic=False,
         )
         expected = select()
     if dcp_plan is not None:
-        starts_ptr = dsa_deep_gemm._zero_row_starts(8, device).data_ptr()
+        starts_ptr = gvr_topk._zero_row_starts(4, device).data_ptr()
+        assert starts_ptr != small_starts.data_ptr()
+        assert gvr_topk._zero_row_starts(8, device).data_ptr() == starts_ptr
     for row, length in enumerate(lengths):
         want = logits[row, :length].topk(topk).indices.sort().values.cpu()
         assert torch.equal(expected[0, row], want.to(torch.int32)), row
@@ -293,9 +356,10 @@ def _check_workspace_survives_release() -> None:
             if dcp_plan is not None:
                 assert token_rows.data_ptr() == table.data_ptr() == table_ptr
                 assert torch.equal(token_rows[::6, :64].cpu(), expected_pages)
-                starts = dsa_deep_gemm._zero_row_starts(8, device)
+                starts = gvr_topk._zero_row_starts(8, device)
                 assert starts.data_ptr() == starts_ptr
                 assert not starts.any()
+                assert not small_starts.any()
             # A workspace that lost its zeros miscounts the multi-CTA rows.
             assert torch.equal(select(), expected)
             if req_rows_ptr is not None:
@@ -313,9 +377,9 @@ def _check_workspace_survives_release() -> None:
 )
 def test_topk_workspace_survives_release() -> None:
     memory_saver = pytest.importorskip("torch_memory_saver")
-    from tokenspeed_kernel.ops.attention.dsa import cute_dsl
+    from tokenspeed_kernel.ops.attention.dsa import gvr_topk
 
-    if not cute_dsl.has_gvr_topk():
+    if not gvr_topk.has_gvr_topk():
         pytest.skip("GVR top-k runs on SM 10.0, 10.3 and 10.7")
     # Preload hooks must be installed before CUDA initializes in the child.
     with memory_saver.configure_subprocess():
@@ -326,6 +390,130 @@ def test_topk_workspace_survives_release() -> None:
                 "from test.runtime.test_dsa_topk_memory_saver import "
                 "_check_workspace_survives_release; "
                 "_check_workspace_survives_release()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=600,
+        )
+
+
+_DECODE_ROWS, _DECODE_TOPK, _DECODE_Q_LEN = 288, 2048, 6
+
+
+def _decode_round(layer, extend_rows: int, requests: int):
+    """One decode (no extend rows) or mixed round's decode top-k."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models import glm5
+
+    seq_lens = torch.full((requests,), 4096, dtype=torch.int32, device="cuda")
+    rows = extend_rows + requests * _DECODE_Q_LEN
+    metadata = SimpleNamespace(
+        _dsa_seq_lens_2d=seq_lens.repeat_interleave(_DECODE_Q_LEN).unsqueeze(1),
+        _dsa_plan=None,
+    )
+    ctx = SimpleNamespace(
+        attn_backend=SimpleNamespace(
+            forward_decode_metadata=metadata, cache_placement=lambda layer: None
+        ),
+        token_to_kv_pool=SimpleNamespace(
+            get_index_k_buffer=lambda layer_id: torch.zeros(
+                64, 132, dtype=torch.uint8, device="cuda"
+            )
+        ),
+        num_extends=int(extend_rows > 0),
+    )
+    output = glm5.GlmDsaIndexerOutput(
+        query=torch.zeros(rows, 4, 128, dtype=torch.bfloat16, device="cuda"),
+        key=torch.empty(0, device="cuda"),
+        weights=torch.zeros(rows, 4, device="cuda"),
+    )
+    return layer._compute_decode_topk_indices_portable(
+        indexer_output=output,
+        ctx=ctx,
+        seq_lens=seq_lens,
+        page_table=torch.zeros((requests, 64), dtype=torch.int32, device="cuda"),
+        q_len_per_req=_DECODE_Q_LEN,
+        decode_start=extend_rows,
+        num_decode_tokens=requests * _DECODE_Q_LEN,
+        topk=_DECODE_TOPK,
+    )
+
+
+def _check_decode_topk_workspaces_survive_release() -> None:
+    """Release and resume the decode top-k selections a DSA layer reserves
+    before its first forward. Decode rounds and mixed rounds whose extend and
+    decode rows grow all select into the reserved rows: no ordinary segment,
+    the same storage, and the selections restored."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.models import glm5
+    from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+        TorchMemorySaverAdapter,
+    )
+
+    written = [0]
+
+    def select(q, weights, seq_lens, page_table, *, out, lens_out, **kwargs):
+        out.fill_(written[0])
+        lens_out.fill_(written[0])
+
+    # The selection kernel, which needs a real plan; the test is about storage.
+    glm5.dsa_decode_topk = select
+    saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    layer = object.__new__(glm5.GlmDsaSparseAttentionMixin)
+    layer.index_topk = _DECODE_TOPK
+    layer.indexer_logits_dtype = torch.float32
+    layer.attn_mqa = SimpleNamespace(layer_id=3)
+    layer.indexer = SimpleNamespace(weights_softmax_scale=0.25)
+    layer._decode_topk_indices_buffer = None
+    layer._decode_topk_lens_buffer = None
+    device = torch.device("cuda", torch.cuda.current_device())
+    # As startup reserves it, before cache planning.
+    with saver.named_region("runtime_states"):
+        nbytes = layer.reserve_decode_topk_workspace(_DECODE_ROWS, device)
+    assert nbytes == _DECODE_ROWS * (_DECODE_TOPK + 1) * 4
+    reserved = (layer._decode_topk_indices_buffer, layer._decode_topk_lens_buffer)
+    pointers = tuple(tensor.data_ptr() for tensor in reserved)
+    # A decode round, then mixed rounds whose extend and decode rows grow.
+    rounds = ((0, 8), (8192, 2), (4096, 47), (8192, 48))
+    for cycle, (extend_rows, requests) in enumerate(rounds, start=1):
+        written[0] = cycle
+        record = _decode_round(layer, extend_rows, requests)
+        rows = requests * _DECODE_Q_LEN
+        assert record.row_start == extend_rows
+        assert record.topk_indices.data_ptr() == pointers[0]
+        assert record.topk_lens.data_ptr() == pointers[1]
+        del record
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        saver.pause()
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        ordinary_bytes = _ordinary_bytes()
+        assert ordinary_bytes == 0, ordinary_bytes
+        saver.resume()
+        assert tuple(tensor.data_ptr() for tensor in reserved) == pointers
+        assert bool((reserved[0][:rows] == cycle).all())
+        assert bool((reserved[1][:rows] == cycle).all())
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_decode_topk_workspaces_survive_release() -> None:
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    # Preload hooks must be installed before CUDA initializes in the child.
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_dsa_topk_memory_saver import "
+                "_check_decode_topk_workspaces_survive_release; "
+                "_check_decode_topk_workspaces_survive_release()",
             ],
             cwd=Path(__file__).resolve().parents[2],
             check=True,

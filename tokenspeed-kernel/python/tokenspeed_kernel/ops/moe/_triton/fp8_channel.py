@@ -176,7 +176,7 @@ def _fc1_kernel(
         local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
         row_mask = local_rows < group_m
         route_ids = tl.load(
-            expert_route_ids_ptr + expert_id * route_count + local_rows,
+            expert_route_ids_ptr + expert_id.to(tl.int64) * route_count + local_rows,
             mask=row_mask,
             other=-1,
         ).to(tl.int32)
@@ -256,7 +256,7 @@ def _fc2_kernel(
         local_rows = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
         row_mask = local_rows < group_m
         route_ids = tl.load(
-            expert_route_ids_ptr + expert_id * route_count + local_rows,
+            expert_route_ids_ptr + expert_id.to(tl.int64) * route_count + local_rows,
             mask=row_mask,
             other=0,
         ).to(tl.int64)

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Parity tests: a recorded prep tape must equal the eager op chain."""
 
 import pytest
@@ -53,6 +73,19 @@ def test_gather_negative_index_pads():
     tape.run({})
     torch.cuda.synchronize()
     assert dst.tolist() == [3, -7, 7, -7]
+
+
+def test_uploaded_registers_replace_the_tapes_own():
+    dev = "cuda"
+    dst = torch.zeros(6, dtype=torch.int32, device=dev)
+    tape = PrepTape(dev)
+    tape.filltail(dst, live=Reg.TOKENS, total=6, value=9)
+    tape.finalize()
+    tape.run({Reg.TOKENS: 5})
+    # Only the slots the tape refers to: BS, REAL_BS, TOKENS.
+    tape.run_uploaded(torch.tensor([0, 0, 3], dtype=torch.int64, device=dev))
+    torch.cuda.synchronize()
+    assert dst.tolist() == [0, 0, 0, 9, 9, 9]
 
 
 def test_finalized_tape_rejects_new_ops():

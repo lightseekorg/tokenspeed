@@ -115,6 +115,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         Pool(),
         host_register_chunk_bytes=0,
         host_register_serialize=False,
+        host_l2_allocator=None,
         release_host_cache_on_sleep=False,
         release_snapshot_on_sleep=False,
         l2_tier=True,
@@ -125,6 +126,7 @@ def exercise_owner(*, phase: str, rank: int, namespace: str) -> None:
         ),
         slot_state_exporters=None,
         io_backend="kernel",
+        huffman_config=None,
         attn_tp_rank=rank,
         kvp_rank=rank,
         # These owner processes run sequentially without a process group.

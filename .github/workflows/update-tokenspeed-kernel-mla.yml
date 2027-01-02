@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
 
@@ -32,8 +32,10 @@ jobs:
 
       - name: Update tokenspeed-mla dependency
         id: update
+        env:
+          RAW_VERSION: ${{ inputs.mla_version }}
         run: |
-          raw_version="${{ inputs.mla_version }}"
+          raw_version="$RAW_VERSION"
           version="${raw_version#v}"
 
           if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?(\+[A-Za-z0-9.]+)?$ ]]; then

@@ -413,6 +413,7 @@ def test_deferred_wy_graph_waits_for_convolution_with_prepared_prefix(
             conv_state,
             weight,
             parent_indices=None,
+            ready_history_row_step=None,
             out=conv_output.transpose(1, 2),
         )
         return gdn_decode_mtp(**verify, pending_replay=pending)

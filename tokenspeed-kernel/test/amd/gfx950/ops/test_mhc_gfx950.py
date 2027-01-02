@@ -341,8 +341,6 @@ def test_gluon_mhc_prefill_projection_split_counts(
         projection,
         square_sum,
         n_splits=n_splits,
-        block_m=64,
-        block_k=256,
     )
 
     flat = residual.float().view(65, 4 * hidden_size)
@@ -372,8 +370,6 @@ def test_gluon_mhc_prefill_token_count_does_not_recompile() -> None:
             projection,
             square_sum,
             n_splits=8,
-            block_m=32,
-            block_k=256,
         )
 
     launch(257)

@@ -50,11 +50,15 @@ class Dims:
         hidden: Model width; every rank holds whole rows of the residual.
         inter: Intermediate width of an expert (routed and shared) a rank holds.
         world: Ranks of the tensor-parallel group.
+        experts: Routed experts (the DSpark draft's 128).
+        top_k: Routes a row (the DSpark draft's 3).
     """
 
     hidden: int
     inter: int
     world: int
+    experts: int = EXPERTS
+    top_k: int = TOP_K
 
     def __post_init__(self) -> None:
         if self.hidden % 512 or self.inter % 32 or self.world not in (1, 2, 4, 8):
@@ -64,11 +68,6 @@ class Dims:
     def groups(self) -> int:
         """32-value groups of a hidden row (MXFP4 / MXFP8 scale groups)."""
         return self.hidden // 32
-
-    @property
-    def stream_width(self) -> int:
-        """Values of the 4 streams of a row."""
-        return HC * self.hidden
 
 
 # V4.1 Flash at TP4: hidden 5120, expert width 2304 / 4.

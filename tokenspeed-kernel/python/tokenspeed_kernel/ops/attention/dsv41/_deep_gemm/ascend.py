@@ -1239,7 +1239,7 @@ def ascend_deep_gemm_dsv41_index_topk(
                 compact_pages=not candidate_topk,
             )
         elif not paged_full:
-            (data, scales), _, origins = _pack_index_keys(
+            (data, scales), _, origins, _ = _pack_index_keys(
                 index_cache, page_table[base : base + count], batch
             )
             keys = data.view(torch.int8), scales.view(torch.int16).view(-1, 2)

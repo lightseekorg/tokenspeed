@@ -36,11 +36,11 @@ struct HostCopyVictim {
 };
 
 struct HostKvDuplicateCandidate {
-    std::uint32_t group_id;
+    std::uint32_t group_id{0};
     CacheBlockLocation location;
-    std::int32_t boundary_tokens;
+    std::int32_t boundary_tokens{0};
     // Held Device copies precede unheld ones in the legacy placement order.
-    bool device_in_use;
+    bool device_in_use{false};
 };
 
 // Device-backed Host KV, excluding pages a sliding window needs in the Host

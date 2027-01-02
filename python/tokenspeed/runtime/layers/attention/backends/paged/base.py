@@ -52,6 +52,9 @@ from tokenspeed.runtime.layers.attention.backends.support import (
     CudaGraphSupport,
     TreeSupport,
 )
+from tokenspeed.runtime.layers.attention.chunk import (
+    build_chunked_prefill_metadata_arrays,
+)
 from tokenspeed.runtime.layers.attention.dcp.cache import PrefixHistoryGather
 from tokenspeed.runtime.utils.common import ceil_div
 
@@ -89,6 +92,7 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 
     # Static CUDA-graph capability of this leaf class (see support.py).
     cuda_graph_support: CudaGraphSupport = CudaGraphSupport()
+    supports_packed_verify = False
     # Whether a block draft (DFLASH/DSpark) runs its whole non-causal block
     # in one decode forward (see block_decode_active / block_decode_expansion);
     # set from config by leaves that support it.
@@ -206,18 +210,56 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         self, bs: int, q_len: int, page_table: torch.Tensor, seq_lens: torch.Tensor
     ) -> TreeCascadeRows | None:
         """The verify cascade when a tree is bound and this forward verifies
-        (``q_len > 1``), else None; ``seq_lens`` include the window."""
-        if self.tree_verify is None or q_len <= 1:
+        (``q_len > 1``), else None; ``seq_lens`` include the window.
+
+        A narrower verify (``q_len`` below the window,
+        ``EagleHarness.decode_graph_query_capacities``) forwards each request's
+        first ``q_len`` nodes, which see no later node; the window keys past
+        them, never written this round, are masked out. Several requests' rows
+        lead the mask words request-major (EAGLE-Harness's narrow verify).
+
+        Raises:
+            ValueError: a verify this leaf does not declare exact: several
+                requests' narrower rows (``packed_tree_verify_supported``),
+                or a one-row verify, each request's root alone
+                (``root_verify_decode_supported``; a leaf that declares it
+                decodes the root over ``_tree_root_seq_lens``).
+        """
+        if self.tree_verify is None:
+            return None
+        name = type(self).__name__
+        if q_len == 1 and bs > 0 and not self.root_verify_decode_supported():
+            raise ValueError(
+                f"{name} has no exact one-row tree verify (the root alone): "
+                "root_verify_decode_supported() is False"
+            )
+        if q_len <= 1:
             return None
         nodes = self.tree_verify.num_nodes
+        if q_len != nodes and bs != 1 and not self.packed_tree_verify_supported():
+            raise ValueError(
+                f"a {q_len}-row verify of a {nodes}-node window takes one "
+                f"request, not {bs}: {name}.packed_tree_verify_supported() is False"
+            )
         return TreeCascadeRows(
             page_table=page_table,
             seq_lens=seq_lens,
             prefix_lens=self.tree_prefix_lens_buf[:bs],
-            mask=self.tree_verify.mask[: bs * nodes],
-            rows=nodes,
+            mask=self.tree_verify.mask[: bs * q_len],
+            rows=q_len,
             window=nodes,
         )
+
+    def _tree_root_seq_lens(self, bs: int, q_len: int) -> torch.Tensor | None:
+        """A one-row verify's key lengths when a tree is bound: each request
+        verifies its root alone (an EAGLE-Harness W=0 round), which sees the
+        committed prefix and itself, not the window keys past it (never
+        written that round); else None. ``seq_lens`` include the window.
+        ``_tree_verify_rows`` refuses the verify where the leaf does not
+        declare it (``root_verify_decode_supported``)."""
+        if self.tree_verify is None or q_len != 1:
+            return None
+        return self.tree_prefix_lens_buf[:bs] + 1
 
     # ------------------------------------------------------------------
     # Static shape / lifecycle
@@ -430,11 +472,13 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         )
 
     def init_forward_metadata_capture_cuda_graph(
-        self, bs: int, seq_lens: torch.Tensor, page_table: torch.Tensor
+        self, bs: int, seq_lens: torch.Tensor, page_table: torch.Tensor, **kwargs
     ) -> None:
         """Capture seeding: the idle refresh over the same buffers replay
         refreshes. Override only for a kernel-imposed capture asymmetry."""
-        self.refresh_decode_metadata(bs, 0, seq_lens, page_table, for_graph_replay=True)
+        self.refresh_decode_metadata(
+            bs, 0, seq_lens, page_table, for_graph_replay=True, **kwargs
+        )
 
     def preallocate_history_gather_workspace(self, max_model_len: int) -> int:
         """A leaf without the sharded extend arm reserves nothing; the router
@@ -465,6 +509,17 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
         to the k-row shape here instead.
         """
         self.advance_draft_forward_metadata(frontier)
+
+    def fused_block_length_buffers(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """The per-position and optional per-request targets for fused DFLASH.
+
+        A leaf opts in only if broadcasting the clamped end to these buffers
+        covers every effect of its block length update. Other leaves keep
+        their own update, including any scheduling or sharding metadata.
+        """
+        return None
 
     def fill_block_decode_seq_lens(self, bs: int, block_seq_lens: torch.Tensor) -> None:
         """DFLASH: broadcast each request's block-end length to its
@@ -611,6 +666,20 @@ class PagedAttentionBackend(CachePoolBinding, ABC):
 
 class PagedMLABackend(PagedAttentionBackend):
     """An MLA leaf: extend requests lead, decode requests follow them."""
+
+    def warmup_prefill_kernels(self) -> None:
+        """Compile the cached-prefix chunk planning an extend over a prefix
+        runs (``build_chunked_prefill_metadata_arrays``); the startup's
+        extends carry no prefix. One request's one-token prefix resolves the
+        null page's slot into a scratch index list."""
+        super().warmup_prefill_kernels()
+        prefix_lens = torch.ones(1, dtype=torch.int32, device=self.device)
+        build_chunked_prefill_metadata_arrays(
+            prefix_lens,
+            prefix_lens.cpu(),
+            torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+            self.kernel_page_size,
+        )
 
     def validate_cache_group_read_range(
         self, cache_pool: CachePool, group_id: str

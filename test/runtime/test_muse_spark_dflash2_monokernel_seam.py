@@ -44,6 +44,9 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
 from tokenspeed.runtime.layers.attention.backends.paged import mha  # noqa: E402
+from tokenspeed.runtime.layers.attention.backends.paged.qsa import (  # noqa: E402
+    QSAAttnBackend,
+)
 from tokenspeed.runtime.layers.attention.configs.base import AttnConfig  # noqa: E402
 from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig  # noqa: E402
 from tokenspeed.runtime.layers.vocab_parallel_embedding import (  # noqa: E402
@@ -259,7 +262,7 @@ def test_the_draft_reserves_every_iris_heap_buffer_it_allocates(
     monkeypatch, requests
 ) -> None:
     """What the draft's monokernels allocate on the Iris heap once it exists
-    (the layers', the context write's and the head's mailbox scratch) is
+    (the layers', the context write's and both heads' mailbox scratch) is
     exactly what the draft reserved before, since the heap is created with
     only the reservations on top of its planned size: at one and two
     requests a launch."""
@@ -292,10 +295,16 @@ def test_the_draft_reserves_every_iris_heap_buffer_it_allocates(
 
     monkeypatch.setattr(_iris, "existing_context", Heap)
     monkeypatch.setattr(_iris, "IrisGroup", Group)
-    # The layers', the context write's and the head's scratch, in one group.
-    draft.monokernel_state.prepare(None, None, 0)
-    assert len(allocated) == 3
+    state = draft.monokernel_state
+    state.prepare(None, None, 0)
     assert sum(allocated) == reserved
+    # Verification and proposal generation can overlap. A target tag
+    # must never satisfy a wait in the draft head.
+    assert state.target_scratch.numel() > 0
+    assert state.head_scratch.numel() > 0
+    state.target_scratch.fill_(31)
+    state.head_scratch.fill_(47)
+    assert torch.all(state.target_scratch == 31)
 
 
 def _packed_draft() -> DFlash2DraftModel:
@@ -458,11 +467,11 @@ def test_an_fp8_server_keeps_the_drafts_cache_bf16_unless_trtllm_attends(
 
 
 def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
-    """Under block decode the leaf keeps one cache-seqlens entry per block
-    position (``block_decode_expansion`` a request), so the launches' per
-    request lengths are every expansion-th entry: with two requests decoding
-    together, the second reads its own length, not the first request's
-    broadcast copy. One request's length stays a view (no copy on C1)."""
+    """Under block decode the leaf keeps one length per block position
+    (``block_decode_expansion`` a request) and one per request. The launches
+    read the latter: with two requests decoding together, the second reads
+    its own length, not the first request's broadcast copy. Both row counts
+    are views of one buffer (no copy)."""
     spec = MHAConfig(
         backend_name="mha",
         num_attention_heads=8,
@@ -491,4 +500,270 @@ def test_each_request_of_a_block_forward_reads_its_own_length() -> None:
     assert request_seq_lens(leaf, 2).tolist() == [100, 3000]
     one = request_seq_lens(leaf, 1)
     assert one.tolist() == [100]
-    assert one.data_ptr() == leaf.decode_seq_lens_buffer.data_ptr()
+    # A captured layer keeps the same views across forwards. Exercise
+    # clamping and the update from a smaller preceding batch.
+    pair = request_seq_lens(leaf, 2)
+    assert one.data_ptr() == pair.data_ptr()
+    leaf.fill_block_decode_seq_lens(1, torch.tensor([44], dtype=torch.int32))
+    assert one.tolist() == [44]
+    assert pair.tolist() == [44, 3000]
+    leaf.fill_block_decode_seq_lens(2, torch.tensor([0, 9900], dtype=torch.int32))
+    assert pair.tolist() == [BLOCK_ROWS, 8192]
+    assert torch.equal(
+        pair.repeat_interleave(BLOCK_ROWS),
+        leaf.decode_seq_lens_buffer[: 2 * BLOCK_ROWS],
+    )
+
+
+def _draft_length_router(device: str, leaf=mha.MHAAttnBackend):
+    from test.runtime.cache_pool_test_utils import make_mha_pool_for_groups
+
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import CacheGroupSpec
+
+    spec = MHAConfig(
+        backend_name="mha",
+        num_attention_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        attn_tp_size=1,
+    )
+    config = AttnConfig(
+        device=device,
+        dtype=torch.bfloat16,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_quant_method="none",
+        context_len=8192,
+        max_bs=4,
+        max_resident_requests=4,
+        speculative_num_draft_tokens=BLOCK_ROWS,
+        is_draft=True,
+        draft_block_decode=True,
+        components=(spec,),
+    )
+    router = CacheGroupRouter(
+        lambda gid, grain: leaf(config, spec, kernel_page_size=grain),
+        is_draft=True,
+        spec_num_tokens=BLOCK_ROWS,
+        device=device,
+        consumed_group_ids=None,
+    )
+    router.set_cache_pool(
+        make_mha_pool_for_groups(
+            (
+                CacheGroupSpec(
+                    "full_attention", "full_history", 64, 1, replayable=False
+                ),
+            ),
+            device=device,
+        )
+    )
+    router.init_cuda_graph_state(4)
+    return router
+
+
+def test_hybrid_draft_keeps_the_separate_block_update() -> None:
+    from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (
+        HybridLinearAttnBackend,
+    )
+
+    router = _draft_length_router("cpu")
+    hybrid = HybridLinearAttnBackend(router, None, [0])
+    assert hybrid.draft_single_group_step_targets(BLOCK_ROWS) is None
+    leaf = router.leaves["full_attention"]
+    captured = request_seq_lens(leaf, 2)
+    hybrid.fill_block_decode_seq_lens(2, torch.tensor([7, 4096], dtype=torch.int32))
+    assert captured.tolist() == [BLOCK_ROWS, 4096]
+
+
+@pytest.mark.parametrize("backend", [mha.MHAAttnBackend, QSAAttnBackend])
+def test_draft_length_targets_reach_the_captured_views(backend) -> None:
+    """The fused targets are every destination of the leaf's own update.
+
+    A leaf that inherits ``fused_block_length_buffers`` but updates more in
+    ``fill_block_decode_seq_lens`` must opt out."""
+    leaf = _draft_length_router("cpu", backend).leaves["full_attention"]
+    reference = _draft_length_router("cpu", backend).leaves["full_attention"]
+    assert (
+        type(leaf).fill_block_decode_seq_lens
+        is mha.MHAAttnBackend.fill_block_decode_seq_lens
+    )
+    single = request_seq_lens(leaf, 1)
+    pair = request_seq_lens(leaf, 2)
+    entries, requests = leaf.fused_block_length_buffers()
+    for ends in ([42, 125], [51, 302]):
+        requests[:2].copy_(torch.tensor(ends))
+        entries[: 2 * BLOCK_ROWS].view(2, BLOCK_ROWS).copy_(requests[:2, None])
+        assert single.tolist() == ends[:1]
+        assert pair.tolist() == ends
+        reference.fill_block_decode_seq_lens(2, torch.tensor(ends, dtype=torch.int32))
+        assert torch.equal(
+            leaf.decode_seq_lens_buffer, reference.decode_seq_lens_buffer
+        )
+        assert torch.equal(leaf.block_request_lengths(2), torch.tensor(ends))
+
+
+@pytest.mark.parametrize("bs", [1, 2])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires graph replay")
+def test_captured_draft_lengths_match_separate_broadcast(bs: int) -> None:
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+
+    class PrepareOnly(DFlash):
+        """Run through the real captured preparation without loading model weights."""
+
+        def __init__(self, router):
+            self.attn_backend = router
+            self.device = torch.device("cuda")
+            self.spec_num_tokens = self.draft_query_width = BLOCK_ROWS
+            self.target_model = torch.nn.Identity()
+            self.draft_sampler = None
+            self._context_written = True
+            self.input_buffers = InputBuffers(2, 16, 0, device="cuda")
+            self.input_buffers.req_pool_indices_buf[:2].copy_(
+                torch.tensor([1, 0], device="cuda")
+            )
+            self.runtime_states = RuntimeStates(2, 128, 128, 8, device="cuda")
+            self.draft_seq_lens_buf = torch.zeros(2, dtype=torch.int32, device="cuda")
+            self.draft_block_end_lens_buf = torch.zeros_like(self.draft_seq_lens_buf)
+            self.block_ids_buf = torch.zeros(
+                (2, BLOCK_ROWS), dtype=torch.int32, device="cuda"
+            )
+            self.block_positions_buf = torch.zeros_like(
+                self.block_ids_buf, dtype=torch.int64
+            )
+
+        def _draft_native(self, current_tokens, *, prepared, fused_metadata, base_ctx):
+            assert prepared and fused_metadata
+            return current_tokens
+
+    router = _draft_length_router("cuda")
+    leaf = router.leaves["full_attention"]
+    reference = _draft_length_router("cuda").leaves["full_attention"]
+    router.draft_history_view().table.fill_(1)
+    drafter = PrepareOnly(router)
+    ctx = _ctx(ForwardMode.DECODE, bs, bs * BLOCK_ROWS)
+    ctx.attn_backend = router
+    accepted = torch.ones(bs, dtype=torch.int32, device="cuda")
+    tokens = torch.arange(bs * BLOCK_ROWS, dtype=torch.int32, device="cuda")
+    lengths = request_seq_lens(leaf, bs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        drafter.run(ctx, None, tokens, accepted)
+    for cached, counts in (([91, 3000], [2, 7]), ([8190, 48], [8, 1])):
+        drafter.runtime_states.valid_cache_lengths[:2].copy_(
+            torch.tensor(cached, device="cuda")
+        )
+        accepted.copy_(torch.tensor(counts[:bs], device="cuda"))
+        graph.replay()
+        ends = drafter.draft_block_end_lens_buf[:bs]
+        reference.fill_block_decode_seq_lens(bs, ends)
+        assert torch.equal(lengths, request_seq_lens(reference, bs))
+        assert torch.equal(
+            leaf.decode_seq_lens_buffer[: bs * BLOCK_ROWS],
+            reference.decode_seq_lens_buffer[: bs * BLOCK_ROWS],
+        )
+
+
+def test_const_zero_residual_capture_order_and_immutability():
+    """Pre-allocated _const_zero_residual stays all-zero and address-stable
+    when capturing 1-request then 2-request graphs and replaying 1-request first."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA/ROCm required for graph capture test")
+    from types import SimpleNamespace
+
+    from tokenspeed_kernel.workspace import persistent_workspace_region
+
+    from tokenspeed.runtime.models.dflash2 import DFlash2DraftModel
+    from tokenspeed.runtime.models.muse_spark_dflash2_monokernel import LAYER_ROWS
+
+    dev = torch.device("cuda:0")
+    hidden = 64
+    model = object.__new__(DFlash2DraftModel)
+    model.monokernel_state = object()
+    model.layers = [
+        SimpleNamespace(launch_chain=lambda rows, ctx: 8 if rows in (8, 16) else None)
+    ]
+    model._residual_buffer = None
+    with persistent_workspace_region():
+        model._const_zero_residual = torch.zeros(
+            (LAYER_ROWS, hidden), dtype=torch.bfloat16, device=dev
+        )
+    orig_ptr = model._const_zero_residual.data_ptr()
+    ctx = object()
+
+    x1 = torch.randn((8, hidden), dtype=torch.bfloat16, device=dev)
+    x2 = torch.randn((16, hidden), dtype=torch.bfloat16, device=dev)
+    out1 = torch.empty_like(x1)
+    out2 = torch.empty_like(x2)
+
+    # Capture 1-request graph FIRST, then 2-request graph SECOND.
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1):
+        r1 = model._first_residual(x1, ctx)
+        out1.copy_(r1 + x1)
+
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2):
+        r2 = model._first_residual(x2, ctx)
+        out2.copy_(r2 + x2)
+
+    # Replay 1-request graph FIRST, then 2-request graph SECOND.
+    out1.zero_()
+    out2.zero_()
+    g1.replay()
+    g2.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(out1, x1)
+    assert torch.equal(out2, x2)
+    assert model._const_zero_residual.data_ptr() == orig_ptr
+    assert int(torch.count_nonzero(model._const_zero_residual).item()) == 0
+
+    # A forward the monokernels do not serve gets its own cleared buffer.
+    x_big = torch.randn((LAYER_ROWS + 8, hidden), dtype=torch.bfloat16, device=dev)
+    r_big = model._first_residual(x_big, ctx)
+    assert r_big.shape == x_big.shape
+    assert r_big.data_ptr() != orig_ptr
+    assert int(torch.count_nonzero(r_big).item()) == 0
+
+
+def test_greedy_target_head_rejects_unsupported_inputs_and_refreshes_tags(monkeypatch):
+    from tokenspeed.runtime.models import muse_spark_dflash2_monokernel as seam
+
+    def select(
+        head, *, x, out_ids, scratch, step, peer_bases, compile_only, vocab_mask
+    ):
+        if not compile_only:
+            # A repeated launch tag would let peers read the preceding IDs.
+            assert not torch.equal(scratch[:1], step)
+            scratch[:1].copy_(step)
+            scores = x @ head.T
+            if vocab_mask is not None:
+                allowed = (vocab_mask[: len(x)] & torch.tensor([1, 2])) != 0
+                scores.masked_fill_(~allowed, -torch.inf)
+            out_ids.copy_(scores.argmax(dim=1))
+
+    monkeypatch.setattr(seam, "muse_spark_target_head_decode", select)
+    monkeypatch.setattr(seam.dist, "barrier", lambda group: None)
+    weight = torch.zeros(2, seam.HIDDEN, dtype=torch.bfloat16)
+    weight[0, 0] = weight[1, 1] = 1
+    choose = seam.TargetHeadMonokernel(
+        {8: weight, 16: weight},
+        torch.zeros(4, dtype=torch.int64),
+        torch.zeros(8, dtype=torch.int64),
+        None,
+    )
+    x = torch.zeros(16, seam.HIDDEN, dtype=torch.bfloat16)
+    assert choose(x[:7]) is None
+    assert choose(x.float()) is None
+    assert choose(x[:, 1:]) is None
+    for rows, token in ((8, 1), (16, 0), (8, 0)):
+        x.zero_()
+        x[:, token] = 1
+        torch.testing.assert_close(choose(x[:rows])(None), torch.full((rows,), token))
+        mask = torch.tensor([[1], [2]], dtype=torch.int32).repeat(8, 1)
+        torch.testing.assert_close(choose(x[:rows])(mask), torch.arange(rows) % 2)

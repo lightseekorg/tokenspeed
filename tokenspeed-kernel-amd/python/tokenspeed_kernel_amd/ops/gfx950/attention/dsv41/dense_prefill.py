@@ -690,8 +690,8 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
 
     kv_rows = kv.reshape(-1, 512)
     width = indices.shape[1]
-    # q, out and indices are addressed from 64-bit bases, and a kv of 2 GiB or
-    # more is gathered through 64-bit row addresses.
+    # q, out and indices are addressed from 64-bit bases, and kv in an
+    # allocation of 2 GiB or more is gathered through 64-bit row addresses.
     grid = (q.shape[0], triton.cdiv(q.shape[1], _BLOCK_H))
     gluon_dsv41_dense_prefill_gfx950[grid](
         q,
@@ -717,8 +717,9 @@ def launch_gluon_dsv41_dense_prefill_gfx950(
         HEAD_DIM=512,
         INDEX_GROUPS_POW2=triton.next_power_of_2(triton.cdiv(width, 64 * _NUM_WARPS)),
         NUM_XCDS=_NUM_XCDS,
-        # Two values at most, so a workspace crossing 2 GiB compiles once more.
-        KV_INT64=kv_rows.numel() * kv_rows.element_size() >= 2**31,
+        # Sized by the whole allocation, not this view, so every batch's slice
+        # of one workspace runs the same compiled kernel.
+        KV_INT64=kv_rows.untyped_storage().nbytes() >= 2**31,
         NUM_WARPS=_NUM_WARPS,
         num_warps=_NUM_WARPS,
     )

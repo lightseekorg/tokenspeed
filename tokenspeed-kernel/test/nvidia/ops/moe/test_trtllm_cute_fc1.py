@@ -541,6 +541,7 @@ def test_fused_router_replay_skips_remote_experts(raw_weights):
             EXPERTS // 2,
             prepared.routing,
             pdl_enabled(),
+            bias_space="score",
         )
 
     def run():
@@ -651,6 +652,7 @@ def _check_release_resume(top_k):
                 EXPERTS,
                 prepared.routing,
                 pdl_enabled(),
+                bias_space="score",
             )
             routes = ids, scores
         return apply(

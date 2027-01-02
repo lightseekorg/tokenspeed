@@ -41,7 +41,6 @@ from tokenspeed_kernel_amd.ops.gfx1250.moe._common import (
     Storage,
     Tensor,
     make_ragged_tensor_metadata,
-    swiglu_fn,
     wrap_torch_tensor,
 )
 from tokenspeed_kernel_amd.ops.gfx1250.moe.mxfp4._common import (
@@ -91,7 +90,6 @@ class _OptFlags:
     block_k: int
     group_m: int = 8
     xcd_swizzle: int = 1
-    split_k: int = 1
 
 
 @dataclass(frozen=True)
@@ -744,7 +742,6 @@ def _matmul_launch_metadata(grid, kernel, args):
 @gluon.jit(launch_metadata=_matmul_launch_metadata)
 def _matmul(
     Y,
-    stride_y_k,
     stride_y_z,
     stride_y_m,
     stride_y_n,
@@ -773,8 +770,7 @@ def _matmul(
     stride_b_e,  # Bias
     M,
     N,
-    K,
-    KW,  # shapes
+    K,  # shapes
     GatherIndx,
     WriteBackIndx,
     writeback_size,
@@ -783,13 +779,8 @@ def _matmul(
     XSliceOffs,
     XBlockOffs,
     XBlockSchedule,
-    X_EXPECTED_SLICE_SIZE: gl.constexpr,
     X_SLICE_SIZES_DIVISIBILITY: gl.constexpr,  #
-    WSliceSizes,
     WSliceOffs,
-    WBlockOffs,
-    WBlockSchedule,
-    W_EXPECTED_SLICE_SIZE: gl.constexpr,
     _W_SLICE_SIZES_DIVISIBILITY: gl.constexpr,  #
     # true grid size
     batch_size,
@@ -916,7 +907,6 @@ def _matmul(
             XSliceOffs,
             XBlockOffs,
             X_SLICE_SIZES_DIVISIBILITY,
-            WBlockSchedule,
             WSliceOffs,
             W_SLICE_SIZES_DIVISIBILITY,
             RAGGED_DIMENSION,
@@ -975,7 +965,6 @@ def _matmul(
         XMxScale_ptr,
         WMxScale_ptr,
         off_m,
-        off_k_x,
         w_offs,
         w_scale_offs,
         descriptor_m,
@@ -1495,9 +1484,9 @@ def matmul(
         xcd_swizzle=xcd_swizzle,
     )
 
-    expt_data_w = (None,) * 6
+    expt_data_w = (None,) * 2
     expt_data_x = (
-        (None,) * 6
+        (None,) * 5
         if ragged_dimension is None
         else ragged_metadata_fields(a_ragged_metadata, block_m)
     )
@@ -1586,7 +1575,7 @@ def matmul(
     target_kernel = _matmul_decode if decode else _matmul
     kernel = target_kernel[(grid,)](
         c_storage.data,
-        *out_matmul.stride(),
+        *out_base.stride(),
         y_global_scale,
         y_mx_scale,
         None if y_mx_scale is None else y_mx_scale.stride(0),
@@ -1605,7 +1594,6 @@ def matmul(
         M,
         N,
         K,
-        K_W,
         gather_indx,
         scatter_indx,
         None if scatter_indx is None else scatter_indx.shape[0],
@@ -3301,17 +3289,17 @@ def gluon_mxfp_precomputed_mxfp4_fused_moe(
 
     if activation == "situ":
         fused_activation = FusedActivation(
-            FnSpecs("situ", None, ("beta", "linear_beta"), reduction_n=2),
+            FnSpecs("situ", reduction_n=2),
             (float(situ_beta), float(situ_linear_beta)),
         )
     elif activation == "silu":
         fused_activation = FusedActivation(
-            FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+            FnSpecs("swiglu", reduction_n=2),
             (1.0, 0.0, 0.0),
         )
     elif activation == "swiglu":
         fused_activation = FusedActivation(
-            FnSpecs("swiglu", swiglu_fn, ("alpha", "limit", "beta"), reduction_n=2),
+            FnSpecs("swiglu", reduction_n=2),
             (float(swiglu_alpha), float(swiglu_limit), float(swiglu_beta)),
         )
     else:

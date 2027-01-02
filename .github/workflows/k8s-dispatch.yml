@@ -21,6 +21,8 @@ on:
         type: choice
         options:
           - all
+          - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-aime26-amd.yaml
+          - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-aime26.yaml
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k-amd.yaml
           - test/ci/eval/deepseek-v4.1-flash-dspark-evalscope-gsm8k.yaml
           - test/ci/eval/ergo-mxfp4-dspark-evalscope-gsm8k.yaml
@@ -29,6 +31,7 @@ on:
           - test/ci/eval/glm-5.3-flash-fp8-mtp-evalscope-aime26.yaml
           - test/ci/eval/glm-5.3-flash-mxfp4-mtp-evalscope-aime26-amd.yaml
           - test/ci/eval/glm-5.3-mxfp4-mtp-evalscope-gsm8k-amd.yaml
+          - test/ci/eval/glm-5.4-mxfp8-mtp-evalscope-aime26-amd.yaml
           - test/ci/eval/gpt-oss-120b-mxfp4-evalscope-gpqa-diamond.yaml
           - test/ci/eval/gpt-oss-120b-mxfp4-evalscope-gpqa-diamond-amd.yaml
           - test/ci/eval/inkling-nvfp4-mtp-evalscope-aime25.yaml
@@ -57,6 +60,7 @@ on:
           - test/ci/eval/qwen3.8-flash-next-mxfp4-evalscope-gsm8k-amd.yaml
           - test/ci/eval/qwen3.8-flash-next-nvfp4-deferred-gdn-evalscope-gsm8k.yaml
           - test/ci/perf/kernel-benchmark-amd-gfx950.yaml
+          - test/ci/perf/kernel-benchmark-nvidia-sm100.yaml
           - test/ci/perf/kimi-k2.5-nvfp4-evalscope-agentic.yaml
           - test/ci/perf/kimi-k3.1-pro-dspark-mxfp4-tp8-kvp8-evalscope-agentic-mi35x.yaml
           - test/ci/perf/muse-spark-mxfp4-monokernel-gsm8k-single-request-mi35x.yaml
@@ -240,7 +244,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.sha }}
 
@@ -258,7 +262,7 @@ jobs:
           INCLUDE_MMLU: ${{ inputs.include_mmlu }}
           TRIGGER: ${{ inputs.trigger }}
           TOKENSPEED_B200_RUNNER_LABEL: b200v2
-          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,gb300
+          TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS: h100,gb300,${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}
         run: |
           python3 - <<'PY'
           import json
@@ -345,7 +349,7 @@ jobs:
     continue-on-error: ${{ matrix.optional }}
     steps:
       - name: Checkout CI actions
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: .github/actions
           persist-credentials: false

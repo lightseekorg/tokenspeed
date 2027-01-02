@@ -34,6 +34,12 @@ from flashinfer.gdn_kernels.gdn_decode_mtp import (
     get_vec_size_mtp,
 )
 from flashinfer.gdn_prefill import chunk_gated_delta_rule as _original_prefill
+from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import (
+    _clone_function,
+    compatibility_error,
+    source_error,
+)
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 
 def prefill_supports_state_pages() -> bool:
@@ -45,8 +51,6 @@ def prefill_supports_state_pages() -> bool:
 
 def is_rubin_prefill_available() -> bool:
     """Whether FlashInfer includes the SM107 prefill implementation."""
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
-
     return compatibility_error("prefill") is None
 
 
@@ -231,34 +235,53 @@ def _bf16_runners(enable_pdl: bool):
     )
 
 
+class _DecodeTorch:
+    # The audited pretranspose host function uses zeros only for the two
+    # index arrays it caches per batch size. Keep transient outputs outside
+    # the persistent region and never change the process-wide torch module.
+    cuda = torch.cuda
+    int32 = torch.int32
+    float32 = torch.float32
+
+    @staticmethod
+    def zeros(*args, **kwargs):
+        with persistent_workspace_region():
+            return torch.zeros(*args, **kwargs)
+
+
 @functools.cache
 def _decode_runner(enable_pdl: bool):
-    if not enable_pdl:
-        return _original_decode
-
     from flashinfer import gdn_decode
     from flashinfer.gdn_kernels import gdn_decode_pretranspose
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
-        _adapt_module,
-        _clone_function,
-    )
 
-    pretranspose = _adapt_module(
-        gdn_decode_pretranspose,
-        kernels=(
-            "gdn_decode_kernel_small_batch_pretranspose",
-            "gdn_decode_kernel_big_batch_pretranspose",
-        ),
-        launchers=(
-            "run_gdn_decode_kernel_small_batch_pretranspose",
-            "run_gdn_decode_kernel_big_batch_pretranspose",
-        ),
-        entrypoints=("run_pretranspose_decode",),
-        caches=("_get_compiled_decode_kernel",),
-        overrides={},
+    if enable_pdl:
+        from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import _adapt_module
+
+        namespace = _adapt_module(
+            gdn_decode_pretranspose,
+            kernels=(
+                "gdn_decode_kernel_small_batch_pretranspose",
+                "gdn_decode_kernel_big_batch_pretranspose",
+            ),
+            launchers=(
+                "run_gdn_decode_kernel_small_batch_pretranspose",
+                "run_gdn_decode_kernel_big_batch_pretranspose",
+            ),
+            entrypoints=("run_pretranspose_decode",),
+            caches=("_get_compiled_decode_kernel",),
+            overrides={},
+        )
+    else:
+        # Plain decode also supports upstream versions outside the audited
+        # adapter ABI. Leave their public entry point intact.
+        if source_error(gdn_decode) or source_error(gdn_decode_pretranspose):
+            return _original_decode
+        namespace = vars(gdn_decode_pretranspose)
+    decode = _clone_function(
+        namespace["run_pretranspose_decode"], {**namespace, "torch": _DecodeTorch}
     )
-    overrides = {"run_pretranspose_decode": pretranspose["run_pretranspose_decode"]}
-    if gdn_decode._GDN_DECODE_BF16_STATE_AVAILABLE:
+    overrides = {"run_pretranspose_decode": decode}
+    if enable_pdl and gdn_decode._GDN_DECODE_BF16_STATE_AVAILABLE:
         bf16 = _bf16_runners(enable_pdl)
         overrides.update(
             _gated_delta_rule_bf16_state=bf16["gated_delta_rule"],
@@ -272,7 +295,6 @@ def _decode_runner(enable_pdl: bool):
 @functools.cache
 def _prefill_runner(enable_pdl: bool):
     from tokenspeed_kernel.platform import ArchVersion, current_platform
-    from tokenspeed_kernel.thirdparty.flashinfer.gdn_compat import compatibility_error
 
     if current_platform().arch_version == ArchVersion(10, 7):
         reason = compatibility_error("prefill")
@@ -285,7 +307,6 @@ def _prefill_runner(enable_pdl: bool):
     from flashinfer.gdn_kernels.blackwell import gdn_prefill as sm100
     from tokenspeed_kernel.thirdparty.flashinfer.gdn_pdl import (
         _adapt_module,
-        _clone_function,
         _PdlKernel,
     )
 

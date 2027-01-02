@@ -25,10 +25,13 @@ from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 import torch
 import torch.nn.functional as F
+from tokenspeed_kernel.ops.gemm import RouterLogitPartials
 from tokenspeed_kernel.ops.moe import (
     ExpertDispatch,
+    RouterBiasSpace,
     dispatch_topk_ids,
     moe_topk,
+    sigmoid_bias_topk_takes_logit_partials,
 )
 from tokenspeed_kernel.ops.moe import torch_softmax_bias_topk as torch_router_topk
 from tokenspeed_kernel.ops.moe._triton.inkling_topk import inkling_topk
@@ -356,6 +359,9 @@ class TopKConfig:
     # --router-topk: how the correction-bias route selects experts ("fused" or
     # "torch"). Behaviour-selecting, so it has no default.
     router_topk: str
+    # Whether correction_bias is added to sigmoid(logits) ("score") or logits
+    # ("logit"). Behaviour-selecting, so it has no default.
+    router_bias_space: RouterBiasSpace
     # The MoE layer this router serves; an expert placement's dispatch info
     # must come from the same layer.
     layer_id: int | None = None
@@ -393,6 +399,12 @@ class TopKConfig:
             and self.num_fused_shared_experts == 0
             and self.routed_scaling_factor is not None
         )
+
+    @property
+    def takes_logit_partials(self) -> bool:
+        """Whether ``select_experts`` takes ``RouterLogitPartials``: the sigmoid-bias
+        top-k routes them, unless an override pins a kernel that reads whole logits."""
+        return self.uses_sigmoid_bias_topk and sigmoid_bias_topk_takes_logit_partials()
 
 
 class StandardTopKOutput(NamedTuple):
@@ -491,9 +503,14 @@ class TopK(torch.nn.Module):
         topk_weights_dtype: torch.dtype = torch.float32,
         num_sink_experts: int = 0,
         sink_global_scale: torch.Tensor | None = None,
+        router_bias_space: RouterBiasSpace,
     ):
         super().__init__()
 
+        if router_bias_space not in ("logit", "score"):
+            raise ValueError(
+                f"router_bias_space must be 'logit' or 'score', got {router_bias_space!r}"
+            )
         if use_grouped_topk:
             assert num_expert_group is not None and topk_group is not None
         if num_sink_experts > 0:
@@ -534,6 +551,7 @@ class TopK(torch.nn.Module):
             topk_weights_dtype=topk_weights_dtype,
             num_sink_experts=num_sink_experts,
             sink_global_scale=sink_global_scale,
+            router_bias_space=router_bias_space,
         )
         routing_simulation = envs.TOKENSPEED_MOE_ROUTING_SIMULATION.get()
         if routing_simulation not in ("", "uniform"):
@@ -546,7 +564,7 @@ class TopK(torch.nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | RouterLogitPartials,
         *,
         output_format: TopKOutputFormat | None = None,
         num_token_non_padded: torch.Tensor | None = None,
@@ -557,11 +575,18 @@ class TopK(torch.nn.Module):
             output_format or self.topk_config.output_format or TopKOutputFormat.STANDARD
         )
         if self.simulate_routing:
-            router_logits = simulated_router_logits(router_logits)
+            # Simulated logits replace the real ones, whole or in slices.
+            router_logits = simulated_router_logits(
+                router_logits.partials[0]
+                if isinstance(router_logits, RouterLogitPartials)
+                else router_logits
+            )
 
         if output_format == TopKOutputFormat.BYPASSED:
             if out is not None:
                 raise ValueError("Bypassed routing does not accept output buffers")
+            if isinstance(router_logits, RouterLogitPartials):
+                raise ValueError("Kernel routing reads whole router logits")
             return BypassedTopKOutput(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
@@ -633,7 +658,7 @@ def map_zero_expert_routes(
 
 def select_experts(
     hidden_states: torch.Tensor,
-    router_logits: torch.Tensor,
+    router_logits: torch.Tensor | RouterLogitPartials,
     topk_config: TopKConfig,
     *,
     num_token_non_padded: torch.Tensor | None = None,
@@ -669,6 +694,17 @@ def select_experts(
         else None
     )
 
+    partials = router_logits if isinstance(router_logits, RouterLogitPartials) else None
+    if partials is not None:
+        if (
+            not topk_config.takes_logit_partials
+            or expert_location_dispatch_info is not None
+        ):
+            raise ValueError(
+                "Router logit partials take the sigmoid-bias top-k without an expert placement"
+            )
+        # The first slice stands in for the logits' shape; the top-k reads every slice.
+        router_logits = partials.partials[0]
     router_logits, correction_bias = transform_select_experts_inputs(
         router_logits=router_logits,
         correction_bias=correction_bias,
@@ -727,7 +763,7 @@ def select_experts(
             )
             if use_sigmoid_bias_topk:
                 topk_weights, topk_ids = moe_topk(
-                    router_logits,
+                    router_logits if partials is None else partials,
                     top_k,
                     score_function="sigmoid",
                     selection_method="topk",
@@ -739,6 +775,7 @@ def select_experts(
                     topk_indices_dtype=out[1].dtype if out is not None else torch.int32,
                     out=out,
                     num_token_non_padded=num_token_non_padded,
+                    bias_space=topk_config.router_bias_space,
                 )
                 # The kernel already gave the padded rows no expert.
                 num_token_non_padded = None
@@ -749,7 +786,7 @@ def select_experts(
                     )
                 topk_weights, topk_ids = minimax_biased_grouped_topk(
                     hidden_states,
-                    router_logits,
+                    router_logits if partials is None else partials,
                     correction_bias,
                     topk=top_k,
                     renormalize=renormalize,
@@ -759,6 +796,7 @@ def select_experts(
                     routed_scaling_factor=routed_scaling_factor,
                     logical_to_physical_map=logical_to_physical_map,
                     weights_dtype=topk_config.topk_weights_dtype,
+                    bias_space=topk_config.router_bias_space,
                 )
             if mapped_in_kernel:
                 expert_location_dispatch_info = None
@@ -859,4 +897,7 @@ def select_experts(
 
     record_expert_load(expert_load, topk_ids)
 
-    return StandardTopKOutput(topk_weights, topk_ids, router_logits)
+    # Partials were summed inside the top-k: no whole logits exist to hand on.
+    return StandardTopKOutput(
+        topk_weights, topk_ids, router_logits if partials is None else None
+    )

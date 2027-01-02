@@ -331,7 +331,8 @@ def i32_of_f32(v):
 # Monotone over all finite floats and +-inf; min identity 0xffffffff, max 0.
 # ---------------------------------------------------------------------------
 def fkey_bits(u):
-    """fkey on raw fp32 bits already held as Uint32."""
+    """Give both FP32 zeros the same key so ties use the logical index."""
+    u = Uint32(cutlass.select_(u == Uint32(0x80000000), Uint32(0), u))
     neg = Uint32(0) - (u >> Uint32(31))
     return u ^ (neg | cutlass.Uint32(0x80000000))
 
@@ -3585,7 +3586,7 @@ class GvrMainKernel:
         self,
         logits: cute.Tensor,
         pre_idx: cute.Tensor,
-        out: cute.Tensor,
+        out,
         ws: cute.Tensor,
         n: cutlass.Int32,
         npad: cutlass.Int32,
@@ -3697,11 +3698,9 @@ class GvrMainKernel:
         # kv_len = kv_lens[r // next_n], n = (kv_len - next_n + r % next_n + 1)
         # >> cr_shift.  The sampling-ladder scalars are then re-derived from
         # this row's n by the EXACT route_dynamic() host formulas (the scalar
-        # launch args are dead in this mode).  n <= k rows have no runtime
-        # `return` in CuTe DSL: they run the body as a zero-work pass
-        # (n = 0, TGT = INT_MAX so no rung ever accepts) and the identity/pad
-        # emission happens in the epilogue at the end of the kernel.  Every
-        # value below is a pure function of `row`, so all R split CTAs of a
+        # launch args are dead in this mode).
+        # Short rows write the result directly; split rows exit together.
+        # Each value below is a pure function of `row`, so all R split CTAs of a
         # row (and all threads) compute identical scalars — grid-uniform per
         # row by construction.
         # env_first (FP16 non-SPLIT varlen): predict SMP/SS2 from the launch n (the host
@@ -3766,6 +3765,13 @@ class GvrMainKernel:
                     nv = npad
             n_row = nv
             if nv <= k:
+                if cutlass.const_expr(not self.prefill or not self.split):
+                    # All parts see the same length. Exit together before
+                    # touching the split-row counters.
+                    if part == Int32(0):
+                        for i in cutlass.range(tidx, k, BLK, unroll=1):
+                            out[Int64(row), i] = i if i < nv else Int32(-1)
+                    nvvm.exit()
                 short = cutlass.Int32(1)
                 n = cutlass.Int32(0)
                 SMP = cutlass.Int32(0)
@@ -4174,7 +4180,7 @@ class GvrMainKernel:
                             gate = cutlass.Int32(1)
                         if sd_en != cutlass.Int32(0):
                             if n <= scap_c:
-                                if n > (k << cutlass.Int32(1)):
+                                if n > (k << sd_en):
                                     gate = cutlass.Int32(1)
                         if n4w < cutlass.Int32(4):
                             gate = cutlass.Int32(0)
@@ -4290,14 +4296,14 @@ class GvrMainKernel:
                                 aim = k
                             n4w = n >> cutlass.Int32(2)
                             # pair-sample gate: (n > SCAP or small_dense) and n4 >= 4;
-                            # small_dense = k > 1024 and not big and n <= SCAP and n > 2k
-                            # (k/big folded into the launch-constant sd_en flag).
+                            # small_dense = n <= SCAP and n > k << sd_en (sd_en 0: closed;
+                            # the launcher folds k, the tier and the dtype into sd_en).
                             gate = cutlass.Int32(0)
                             if n > scap_c:
                                 gate = cutlass.Int32(1)
                             if sd_en != cutlass.Int32(0):
                                 if n <= scap_c:
-                                    if n > (k << cutlass.Int32(1)):
+                                    if n > (k << sd_en):
                                         gate = cutlass.Int32(1)
                             if n4w < cutlass.Int32(4):
                                 gate = cutlass.Int32(0)
@@ -8918,31 +8924,36 @@ class GvrMainKernel:
 
         if cutlass.const_expr(self.staged_k > 0):
             cute.arch.barrier()
-            output_atom = C.smem_atom_i32_128()
-            output_fragment = cute.make_rmem_tensor((4,), cutlass.Int32)
-            output_i = tidx * cutlass.Int32(4)
-            while output_i + cutlass.Int32(3) < k:
-                C.lds128_i32(
-                    output_atom,
-                    out_row.iterator.toint(),
-                    output_i * cutlass.Int32(4),
-                    output_fragment,
-                )
-                output_span = cute.make_tensor(
-                    cute.make_ptr(
-                        cutlass.Int32,
-                        out[row, None].iterator.toint()
-                        + cutlass.Int64(output_i * cutlass.Int32(4)),
-                        cute.AddressSpace.gmem,
-                        assumed_align=16,
-                    ),
-                    cute.make_layout((4,)),
-                )
-                cute.copy(output_atom, output_fragment, output_span)
-                output_i = output_i + cutlass.Int32(4 * BLK)
-            output_tail = (k & cutlass.Int32(~3)) + tidx
-            if output_tail < k:
-                out[row, output_tail] = out_row[output_tail]
+            self._store_staged(logits, out, out_row, row, n_row, tidx, k)
+
+    @cute.jit
+    def _store_staged(self, logits, out, out_row, row, n_row, tidx, k):
+        """Write the completed row. Specializations can consume the offsets in place."""
+        output_atom = C.smem_atom_i32_128()
+        output_fragment = cute.make_rmem_tensor((4,), cutlass.Int32)
+        output_i = tidx * cutlass.Int32(4)
+        while output_i + cutlass.Int32(3) < k:
+            C.lds128_i32(
+                output_atom,
+                out_row.iterator.toint(),
+                output_i * cutlass.Int32(4),
+                output_fragment,
+            )
+            output_span = cute.make_tensor(
+                cute.make_ptr(
+                    cutlass.Int32,
+                    out[row, None].iterator.toint()
+                    + cutlass.Int64(output_i * cutlass.Int32(4)),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+                cute.make_layout((4,)),
+            )
+            cute.copy(output_atom, output_fragment, output_span)
+            output_i = output_i + cutlass.Int32(4 * self.blk)
+        output_tail = (k & cutlass.Int32(~3)) + tidx
+        if output_tail < k:
+            out[row, output_tail] = out_row[output_tail]
 
     # ------------------------------------------------------------------
     # host launcher (grid dim3(R, b); MINB wall via min_blocks_per_mp)

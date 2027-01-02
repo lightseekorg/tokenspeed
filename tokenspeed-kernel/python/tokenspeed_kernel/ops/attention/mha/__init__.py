@@ -22,8 +22,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
+from tokenspeed_kernel.ops.attention._signature import (
+    attention_format_signature,
+    blockscaled_attention_signature_and_scales,
+)
 from tokenspeed_kernel.ops.layernorm import weightless_rmsnorm_gated_sigmoid
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
@@ -35,7 +40,6 @@ from tokenspeed_kernel.selection import (
     spec_matches_traits,
 )
 from tokenspeed_kernel.signature import (
-    MXFP8_BLOCK_SCALE,
     ScaleFormat,
     dense_tensor_format,
     format_signature,
@@ -45,29 +49,10 @@ from tokenspeed_kernel.signature import (
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
 
 
-# One UE8M0 scale per 32 consecutive head_dim elements (MXFP8).
-MXFP8_ATTENTION_BLOCK_SCALE = MXFP8_BLOCK_SCALE
 # One fp32 scale per K or V cache tensor (a layer's per-tensor scaled FP8 cache).
 FP8_ATTENTION_TENSOR_SCALE = ScaleFormat(
     storage_dtype=torch.float32, granularity="tensor"
 )
-
-
-def _attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{role: dense_tensor_format(tensor.dtype) for role, tensor in roles.items()}
-    )
-
-
-def _mxfp8_attention_format_signature(**roles: torch.Tensor):
-    return format_signature(
-        **{
-            role: tensor_format(
-                "mxfp8", tensor.dtype, scale=MXFP8_ATTENTION_BLOCK_SCALE
-            )
-            for role, tensor in roles.items()
-        }
-    )
 
 
 def _blockscaled_signature_and_scales(
@@ -100,16 +85,9 @@ def _blockscaled_signature_and_scales(
         return signature, dict(
             q_scale=None, k_scale=None, v_scale=None, fp8_kv_scales=fp8_kv_scales
         )
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = _mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = _attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+    return blockscaled_attention_signature_and_scales(
+        q, k_cache, v_cache, q_scale, k_scale, v_scale
+    )
 
 
 LSE_LN = math.log2(math.e)
@@ -273,7 +251,7 @@ def mha_prefill(
         "skip_softmax": skip_softmax_threshold > 0.0,
         "sliding_window": window_left >= 0,
     }
-    signature = _attention_format_signature(q=q, k=k, v=v)
+    signature = attention_format_signature(q=q, k=k, v=v)
     kernel = select_kernel(
         "attention",
         "mha_prefill",
@@ -333,6 +311,22 @@ def mha_prefill(
         )
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class OwnerHeads:
+    """One eager paged extend's optional collective output.
+
+    A sender writes its head columns at addresses[i] in row owner i's
+    buffer. All ranks must offer disjoint columns, matching schedules and
+    storage live through consumption. The preceding exchange retires the
+    previous reads. If selected, wait() joins every sender on the launch
+    stream before the owner's contiguous output is returned.
+    """
+
+    addresses: tuple[int, ...]
+    output: torch.Tensor
+    wait: Callable[[], None]
+
+
 def mha_extend_with_kvcache(
     # attention inputs
     q: torch.Tensor,
@@ -358,6 +352,7 @@ def mha_extend_with_kvcache(
     # dispatch options
     override: str | None = None,
     solution: str | None = None,
+    owner_heads: OwnerHeads | None = None,
 ) -> AttentionResult:
     """MHA extend with paged KV cache.
 
@@ -393,6 +388,11 @@ def mha_extend_with_kvcache(
             ``None`` for a unit-scale cache.
         override: Optional kernel override name.
         solution: Optional kernel solution to force through normal selection.
+
+        owner_heads: Optional placement on the token owners. Returns its
+            output tensor by identity if the selected kernel and schedule
+            support the placement in eager execution. Capture and all
+            other schedules retain ordinary local heads.
 
     Each request's query tokens attend all visible cached KV tokens.
     """
@@ -440,6 +440,11 @@ def mha_extend_with_kvcache(
         shape_params,
     )
 
+    if owner_heads is not None and not torch.cuda.is_current_stream_capturing():
+        spec = KernelRegistry.get().get_by_name(kernel.name)
+        if spec is not None and "owner_heads" in spec.features:
+            scale_kwargs["owner_heads"] = owner_heads.addresses, owner_heads.output
+
     # Enter profiling scope
     with kernel_scope(
         "attention",
@@ -448,7 +453,7 @@ def mha_extend_with_kvcache(
         kernel_name=kernel.name,
         **shape_params,
     ):
-        return kernel(
+        output = kernel(
             q=q,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_kv=cu_seqlens_kv,
@@ -467,6 +472,9 @@ def mha_extend_with_kvcache(
             enable_pdl=pdl_enabled(),
             **scale_kwargs,
         )
+        if owner_heads is not None and output is owner_heads.output:
+            owner_heads.wait()
+        return output
 
 
 # Feature of decode kernels that take a split schedule (mha_decode_schedule).
@@ -1054,6 +1062,7 @@ import tokenspeed_kernel.ops.attention.mha.gluon  # noqa: E402,F401
 # isort: on
 
 __all__ = [
+    "OwnerHeads",
     "mha_plan",
     "mha_prefill",
     "mha_extend_with_kvcache",

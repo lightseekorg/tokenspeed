@@ -20,6 +20,7 @@
 
 
 import logging
+import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
@@ -47,6 +48,7 @@ from tokenspeed_kernel.ops.moe.flashinfer import (
     TRTLLM_UNQUANT_ISPP_ALIGNMENT,
 )
 from tokenspeed_kernel.ops.moe.gluon import GLUON_PETIT_WORLD_SIZES
+from tokenspeed_kernel.ops.moe.types import MoEInputQuantizer
 from tokenspeed_kernel.platform import current_platform
 
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
@@ -129,12 +131,13 @@ class MoELayer(torch.nn.Module):
         activation: str = "silu",
         activation_situ_beta: float | None = None,
         activation_situ_linear_beta: float | None = None,
+        activation_clamped_relu2_limit: float | None = None,
         activation_alpha=None,
         swiglu_limit=None,
         swiglu_beta: float | None = None,
         w13_input_layout: str = "concatenated",
         with_bias=False,
-        routing_config: dict = {},
+        routing_config: dict | None = None,
         routing_mode: str | None = None,
         requires_deferred_finalize: bool = False,
         internal_activation_dtype_override: str | None = None,
@@ -171,6 +174,7 @@ class MoELayer(torch.nn.Module):
         self.activation = activation
         self.activation_situ_beta = activation_situ_beta
         self.activation_situ_linear_beta = activation_situ_linear_beta
+        self.activation_clamped_relu2_limit = activation_clamped_relu2_limit
         if self.activation == "situ" and (
             activation_situ_beta is None
             or activation_situ_beta <= 0
@@ -180,6 +184,20 @@ class MoELayer(torch.nn.Module):
             )
         ):
             raise ValueError("SiTU beta values must be positive")
+        if self.activation == "clamped_relu2":
+            if (
+                activation_clamped_relu2_limit is None
+                or isinstance(activation_clamped_relu2_limit, bool)
+                or not math.isfinite(activation_clamped_relu2_limit)
+                or activation_clamped_relu2_limit <= 0
+            ):
+                raise ValueError(
+                    "clamped_relu2 requires a positive finite activation_clamped_relu2_limit"
+                )
+        elif activation_clamped_relu2_limit is not None:
+            raise ValueError(
+                "activation_clamped_relu2_limit applies only to clamped_relu2 activation"
+            )
         self.swiglu_arg = None
         if self.activation == "swiglu":
             self.swiglu_arg = SwigluArg(alpha=activation_alpha, limit=swiglu_limit)
@@ -237,6 +255,8 @@ class MoELayer(torch.nn.Module):
         )
 
         # Routing config
+        if routing_config is None:
+            routing_config = {}
         self.routing_config = routing_config
         self._correction_bias = routing_config.get("correction_bias", None)
         self._routing_method_type = routing_config.get(
@@ -580,7 +600,8 @@ class MoELayer(torch.nn.Module):
             top_k=self.top_k,
             swiglu_form=self._swiglu_form(),
             activation_clamped=(
-                self.swiglu_arg is not None and self.swiglu_arg.limit is not None
+                (self.swiglu_arg is not None and self.swiglu_arg.limit is not None)
+                or self.activation_clamped_relu2_limit is not None
             ),
             expert_id_repeats=self.zero_expert_num > 0,
             fp8_scale_block_shape=fp8_scale_block_shape,
@@ -686,6 +707,12 @@ class MoELayer(torch.nn.Module):
             self.quant_config,
             with_bias=with_bias,
             solution=self.plan["solution"],
+        )
+        resolve_input_quantizer = self.plan.get("quantize_input")
+        self.input_quantizer: MoEInputQuantizer | None = (
+            None
+            if resolve_input_quantizer is None
+            else resolve_input_quantizer(self.plan, self)
         )
         self._weights_processed = False
         self.cutedsl_fc1_alpha: torch.nn.Parameter | None = None

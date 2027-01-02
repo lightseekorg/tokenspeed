@@ -27,9 +27,9 @@ stays off RCCL. The TP4 case reduces such a step on gfx950 and checks it
 bit for bit against RCCL."""
 
 import os
-import socket
 import sys
 import traceback
+from test.runtime.rank_workers_test_utils import file_rendezvous
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -252,19 +252,13 @@ def test_other_platforms_do_nothing(v41, backend, monkeypatch):
     backend.prepare_all_reduce_buffers.assert_not_called()
 
 
-def _get_open_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _tp4_worker(rank, world_size, port, error_dict):
+def _tp4_worker(rank, world_size, rendezvous, error_dict):
     try:
         device = torch.device("cuda", rank)
         torch.cuda.set_device(device)
         dist.init_process_group(
             "nccl",
-            init_method=f"tcp://localhost:{port}",
+            init_method=rendezvous,
             rank=rank,
             world_size=world_size,
         )
@@ -344,6 +338,6 @@ def test_tp4_dspark_c32_step_takes_producer_direct():
     except ImportError:
         pytest.skip("iris is not installed")
     error_dict = mp.Manager().dict()
-    mp.spawn(_tp4_worker, args=(4, _get_open_port(), error_dict), nprocs=4, join=True)
+    mp.spawn(_tp4_worker, args=(4, file_rendezvous(), error_dict), nprocs=4, join=True)
     if error_dict:
         raise RuntimeError("\n".join(f"Rank {r}: {e}" for r, e in error_dict.items()))

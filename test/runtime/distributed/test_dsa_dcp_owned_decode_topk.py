@@ -39,14 +39,19 @@ and the rider change in place, must select what the eager merge selects
 for the new batch and gather the new riders. All of it holds again on CDNA4
 with the score gather pulling its input from an Iris pull exchange, and with
 the scores merged by the Iris gather-merge, the rider riding it, at bs 16.
-On NVIDIA with an owned-score region, bs 64 (256 rows) gathers only each
-rank's best scores and reads the ranks they cannot vouch for in place, with
-the same selection, rider and replays.
+On NVIDIA with an owned-score region, bs 64 (256 rows) at four ranks
+gathers only each rank's best scores and reads the ranks they cannot vouch
+for in place, with the same selection, rider and replays; at two ranks those
+best scores would be the whole top-k, so every score is gathered, and a
+quarter of the top-k sent per rank runs the same path on two GPUs.
+A logits budget that tiles the rows, the last tile one verify window, selects
+and gathers the same.
 """
 
 import sys
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -211,7 +216,14 @@ def _assert_same_rows(slots: torch.Tensor, expected: torch.Tensor) -> None:
 
 
 def _worker(
-    rank, degree, rendezvous, pull_exchange, topk_merge, owned_topm, logits_dtype
+    rank,
+    degree,
+    rendezvous,
+    pull_exchange,
+    topk_merge,
+    owned_topm,
+    logits_dtype,
+    topm_sent=None,
 ):
     torch.set_num_threads(1)
     torch.cuda.set_device(rank)
@@ -236,6 +248,13 @@ def _worker(
         CachePlacement,
         compact_owned_cache_slots,
     )
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    if topm_sent is not None:
+        from tokenspeed.runtime.layers.attention.dcp import indexer
+
+        # A smaller send than the runtime's, so two ranks take the top-m path.
+        indexer._owned_topm_sent = lambda topk, ranks: topm_sent
 
     device = torch.device("cuda", rank)
     dist.init_process_group(
@@ -297,10 +316,11 @@ def _worker(
             softmax_scale=0.1,
             initial_tokens=0,
             local_tokens=0,
-            query_group_size=_Q_LEN,
         )
 
-        def metadata_of(q, weights, plane, table, seq_lens, placement):
+        def metadata_of(
+            q, weights, plane, table, seq_lens, placement, max_logits_bytes=None
+        ):
             requests, causal = _verify_rows(seq_lens)
             return build_dcp_index_metadata(
                 q,
@@ -311,8 +331,10 @@ def _worker(
                 causal,
                 placement=placement,
                 page_size=_PAGE,
+                topk=_TOPK,
                 query_group_size=_Q_LEN,
                 logits_dtype=logits_dtype,
+                max_logits_bytes=max_logits_bytes,
             )
 
         def merged(q, q_scales, weights, plane, table, seq_lens, placement):
@@ -323,15 +345,11 @@ def _worker(
                 q,
                 weights,
                 plane,
-                table,
-                metadata.query_requests,
-                metadata.causal_lens,
-                placement=placement,
+                metadata,
+                row_owner=False,
                 max_logits_bytes=None,
-                metadata=metadata,
                 q_scales=q_scales,
                 **kwargs,
-                logits_dtype=logits_dtype,
             )
             slots, lens = local_topk_to_global_slots(
                 local_topk_offsets=offsets,
@@ -360,8 +378,12 @@ def _worker(
             seq_lens = torch.tensor(seq_list, dtype=torch.int32, device=device)
             rows = bs * _Q_LEN
             # The best-scores leaves take FP32 scores only.
+            two_ranks_send_all = degree == 2 and topm_sent is None
             assert takes_owned_topm(rows, _TOPK, group, logits_dtype) == (
-                owned_topm and bs == 64 and logits_dtype == torch.float32
+                owned_topm
+                and bs == 64
+                and logits_dtype == torch.float32
+                and not two_ranks_send_all
             )
             # Seeded, so a failure reproduces; rank 0's draw is broadcast.
             torch.manual_seed(6900 + 1000 * degree + 13 * bs)
@@ -402,7 +424,7 @@ def _worker(
                     plane,
                     metadata=metadata,
                     rider=None,
-                    rider_ready=None,
+                    rider_fork=None,
                     q_scales=scales,
                     out=out,
                     lens_out=lens_out,
@@ -424,33 +446,63 @@ def _worker(
                 # another stream still writes them until the selection waits.
                 rider = rider_of(rows)
                 late = torch.zeros_like(rider)
-                producer = torch.cuda.Stream()
-                producer.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(producer):
-                    torch.cuda._sleep(1 << 24)
-                    late.copy_(rider)
-                waits = []
+                fork = StreamFork(torch.cuda.Stream())
+                with fork.scope(enable=True):
+                    with fork.branch():
+                        torch.cuda._sleep(1 << 24)
+                        late.copy_(rider)
+                    # Selection must join before reading the rider, not at scope exit.
+                    with patch.object(fork, "join", wraps=fork.join) as join:
+                        ridden, ridden_counts, gathered = select_owned_dsa_topk(
+                            query,
+                            weights,
+                            plane,
+                            metadata=metadata,
+                            q_scales=scales,
+                            rider=late,
+                            rider_fork=fork,
+                            out=torch.empty_like(out),
+                            lens_out=torch.empty_like(lens_out),
+                            **kwargs,
+                        )
+                        join.assert_called_once_with()
+                _assert_same_rows(ridden, expected)
+                torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
+                assert torch.equal(gathered, gathered_riders(rider))
+                if bs == 1:
+                    continue
 
-                def rider_ready():
-                    waits.append(producer)
-                    torch.cuda.current_stream().wait_stream(producer)
-
-                ridden, ridden_counts, gathered = select_owned_dsa_topk(
+                # A logits budget that tiles the rows, the last tile one verify window.
+                width = metadata.local_page_table.shape[1] * _PAGE
+                tiled = metadata_of(
                     query,
                     weights,
                     plane,
-                    metadata=metadata,
+                    table,
+                    seq_lens,
+                    placement,
+                    max_logits_bytes=(rows - _Q_LEN) * width * logits_dtype.itemsize,
+                )
+                assert len(tiled.candidate_plans) == 2
+                assert tiled.tile_rows == rows - _Q_LEN
+                assert owned_dsa_topk_fits(
+                    rows, tiled, page_size=_PAGE, topk=_TOPK, rider_bytes=rows * _RIDER
+                )
+                tiled_owned, tiled_counts, tiled_gathered = select_owned_dsa_topk(
+                    query,
+                    weights,
+                    plane,
+                    metadata=tiled,
                     q_scales=scales,
-                    rider=late,
-                    rider_ready=rider_ready,
+                    rider=rider,
+                    rider_fork=None,
                     out=torch.empty_like(out),
                     lens_out=torch.empty_like(lens_out),
                     **kwargs,
                 )
-                assert waits == [producer]
-                _assert_same_rows(ridden, expected)
-                torch.testing.assert_close(ridden_counts, counts, rtol=0, atol=0)
-                assert torch.equal(gathered, gathered_riders(rider))
+                _assert_same_rows(tiled_owned, expected)
+                torch.testing.assert_close(tiled_counts, counts, rtol=0, atol=0)
+                assert torch.equal(tiled_gathered, gathered_riders(rider))
 
         # Capture a forward's build and owned selection at the last bs, as a
         # decode graph holds them, its rider riding along, and replay it
@@ -468,7 +520,7 @@ def _worker(
                 metadata=metadata_of(query, weights, plane, table, seq_lens, placement),
                 q_scales=scales,
                 rider=rider,
-                rider_ready=None,
+                rider_fork=None,
                 out=out,
                 lens_out=lens_out,
                 **kwargs,
@@ -516,9 +568,13 @@ def _worker(
         torch.cuda.synchronize()
         dist.barrier(group=coordination)
         # The bs 1 rider gathers ran through the pull exchange, and the bs 16
-        # owned selections through the gather-merge where it is installed.
+        # owned selections through the gather-merge where it is installed and
+        # its ranks' packets hold the top-k. Fewer ranks, two here, keep the
+        # gathered selection, which the checks above compared all the same.
         assert exchange is None or int(exchange.state[0]) > 0
-        assert not topk_merge or int(merge.calls[0]) > 0
+        if topk_merge:
+            merges = IrisTopkGatherMerge.packets_cover_topk(degree, _TOPK)
+            assert (int(merge.calls[0]) > 0) == merges
     finally:
         # NCCL shutdown waits for communicators retained by captured graphs.
         if graph is not None:
@@ -527,7 +583,8 @@ def _worker(
 
 
 # NCCL at two and four ranks, with and without the owned-score region, the
-# pull exchange at two and at K3.1's eight, then the gather-merge beside it.
+# pull exchange at two and at K3.1's eight, then the gather-merge beside it,
+# which two ranks install but do not take.
 @pytest.mark.parametrize(
     "degree,pull_exchange,topk_merge,owned_topm,logits_dtype",
     [
@@ -573,5 +630,35 @@ def test_owned_decode_topk_is_each_ranks_share_of_the_merge(
             logits_dtype,
         ),
         nprocs=degree,
+        join=True,
+    )
+
+
+def test_two_ranks_reach_the_owned_topm_wiring_with_a_smaller_send(tmp_path):
+    """Two ranks' best scores are the whole top-k, so the runtime gathers every score;
+    a quarter of it sent per rank runs the owned-score region, the rider gather, the
+    in-place peer reads and the graph replay on two GPUs."""
+    from tokenspeed_kernel.platform import ArchVersion, current_platform
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
+        pytest.skip("requires 2 GPUs")
+    platform = current_platform()
+    if not (
+        platform.is_nvidia
+        and ArchVersion(10, 0) <= platform.arch_version <= ArchVersion(10, 7)
+    ):
+        pytest.skip("owned-score regions run on SM100, SM103, and SM107")
+    mp.spawn(
+        _worker,
+        args=(
+            2,
+            f"file://{tmp_path / 'rendezvous'}",
+            False,
+            False,
+            True,
+            torch.float32,
+            _TOPK // 4,
+        ),
+        nprocs=2,
         join=True,
     )

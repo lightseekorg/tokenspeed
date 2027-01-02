@@ -22,10 +22,16 @@
 
 import inspect
 import re
+import typing
 from functools import lru_cache
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled, prepare_cuda_toolkit_env
+from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+    DeepGemmStreamWorkspace,
+)
+
+_stream_workspace = DeepGemmStreamWorkspace("mega_mhc")
 
 
 @lru_cache(maxsize=1)
@@ -79,6 +85,42 @@ def is_mega_mhc_direct_staging_available() -> bool:
     )
 
 
+@lru_cache(maxsize=1)
+def is_mega_mhc_optional_y_bf16_available() -> bool:
+    """Whether the installed DeepGEMM mega_mhc accepts ``y_bf16=None``."""
+    if not is_mega_mhc_available():
+        return False
+    fn = _api().mega_mhc
+    try:
+        params = inspect.signature(fn, follow_wrapped=True).parameters
+    except (TypeError, ValueError):
+        params = None
+    if params is not None and "y_bf16" in params:
+        if params["y_bf16"].default is None:
+            return True
+        ann = params["y_bf16"].annotation
+        if ann is not inspect.Parameter.empty:
+            ann_str = str(ann)
+            return (
+                type(None) in typing.get_args(ann)
+                or "Optional[" in ann_str
+                or "None" in ann_str
+            )
+    docs = [fn.__doc__ or ""]
+    wrapped = getattr(fn, "__wrapped__", None)
+    if wrapped is not None:
+        docs.append(wrapped.__doc__ or "")
+    text = "\n".join(docs)
+    return (
+        re.search(
+            r"\by_bf16\s*:\s*"
+            r"(?:(?:typing\.)?Optional\[|None\s*\||[^,)\n]*\|\s*None|[^,)\n]*=\s*None)",
+            text,
+        )
+        is not None
+    )
+
+
 def _launch(
     x,
     residual,
@@ -94,12 +136,16 @@ def _launch(
     norm_weight,
     norm_eps,
     quantize_fp8,
+    store_y_bf16,
     direct_targets,
 ):
+    if not store_y_bf16 and not quantize_fp8:
+        raise ValueError("store_y_bf16=False requires FP8 quantization")
     api = _api()
     if api.get_pdl() != pdl_enabled():
         api.set_pdl(pdl_enabled())
-    new_residual, y = torch.empty_like(residual), torch.empty_like(x)
+    new_residual = torch.empty_like(residual)
+    y = torch.empty_like(x) if store_y_bf16 else None
     new_pre, new_post, new_comb = (
         torch.empty_like(tensor) for tensor in (pre, post, comb)
     )
@@ -122,33 +168,38 @@ def _launch(
         y_sf = torch.empty(
             hidden // 128, (tokens + 3) // 4 * 4, dtype=torch.int32, device=x.device
         ).mT[:tokens]
-    api.mega_mhc(
-        x=x,
-        residual=residual,
-        shifted_prev_mix=pre.unsqueeze(-1),
-        post_mix=post.unsqueeze(-1),
-        comb_res_mix=comb,
-        fn=weight,
-        mix_scales=scale,
-        mix_bases=base,
-        hc_mult=4,
-        hc_norm_eps=rms_eps,
-        hc_pre_eps=hc_eps,
-        hc_post_scale=2.0,
-        sinkhorn_eps=hc_eps,
-        num_sinkhorn_iters=sinkhorn_iters,
-        rmsnorm_weight=norm_weight,
-        rmsnorm_eps=norm_eps,
-        rmsnorm_scale=1.0,
-        new_residual=new_residual,
-        new_prev_mix=new_pre.unsqueeze(-1),
-        new_post_mix=new_post.unsqueeze(-1),
-        new_comb_res_mix=new_comb,
-        y_bf16=y,
-        y_fp8=y_fp8,
-        y_gemm_sf=y_sf,
-        **direct_kwargs,
-    )
+
+    def call_mega_mhc() -> None:
+        """Invoke DeepGEMM ``mega_mhc`` with caller-owned output tensors."""
+        api.mega_mhc(
+            x=x,
+            residual=residual,
+            shifted_prev_mix=pre.unsqueeze(-1),
+            post_mix=post.unsqueeze(-1),
+            comb_res_mix=comb,
+            fn=weight,
+            mix_scales=scale,
+            mix_bases=base,
+            hc_mult=4,
+            hc_norm_eps=rms_eps,
+            hc_pre_eps=hc_eps,
+            hc_post_scale=2.0,
+            sinkhorn_eps=hc_eps,
+            num_sinkhorn_iters=sinkhorn_iters,
+            rmsnorm_weight=norm_weight,
+            rmsnorm_eps=norm_eps,
+            rmsnorm_scale=1.0,
+            new_residual=new_residual,
+            new_prev_mix=new_pre.unsqueeze(-1),
+            new_post_mix=new_post.unsqueeze(-1),
+            new_comb_res_mix=new_comb,
+            y_bf16=y,
+            y_fp8=y_fp8,
+            y_gemm_sf=y_sf,
+            **direct_kwargs,
+        )
+
+    _stream_workspace.launch(x.device, call_mega_mhc)
     if direct_targets is not None:
         y_sf = direct_targets[1]
     return new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf
@@ -191,6 +242,7 @@ def shifted_post_pre_norm(
         norm_weight,
         norm_eps,
         False,
+        True,
         None,
     )[:5]
 
@@ -210,19 +262,42 @@ def shifted_post_pre_norm_quantize_fp8(
     norm_weight,
     norm_eps,
     *,
+    store_y_bf16: bool,
     y_fp8_out=None,
     y_routed_sf_out=None,
     y_shared_sf_out=None,
     shared_sf_block_m=None,
 ):
-    """Shifted post/pre-norm join that also returns FP8 codes and scales.
+    """Run shifted post/pre-norm join with FP8 codes and group-32 scales.
 
-    The extra outputs are E4M3 ``[T,H]`` codes and int32 ``[T,H/128]`` packed
-    group-32 UE8M0 scales, strided ``(1, T padded to 4)``: the layout
-    ``fp8_projection`` reads. The BF16 input is returned as well. Given the
-    MegaMoE destinations (``try_mhc_shifted_post_pre_norm_quantize_fp8``),
-    the codes and both scale layouts are written there instead, and the
-    codes and routed scales are returned.
+    Args:
+        x: Contiguous BF16 sublayer output ``[T, H]``.
+        residual: Contiguous BF16 residual streams ``[T, 4, H]``.
+        pre: Contiguous FP32 carried pre-mix ``[T, 4]``.
+        post: Contiguous FP32 post-mix ``[T, 4]``.
+        comb: Contiguous FP32 combine mix ``[T, 4, 4]``.
+        weight: Contiguous FP32 mixer projection ``[24, 4 * H]``.
+        scale: Contiguous FP32 HC scales ``[3]``.
+        base: Contiguous FP32 HC biases ``[24]``.
+        rms_eps: Epsilon for coefficient RMS normalization.
+        hc_eps: Epsilon for pre-mix and Sinkhorn normalization.
+        sinkhorn_iters: Positive number of Sinkhorn iterations.
+        norm_weight: Contiguous BF16 RMSNorm weight ``[H]``.
+        norm_eps: Input RMSNorm epsilon.
+        store_y_bf16: Whether to allocate and write BF16 normalized input.
+            When False, ``y_bf16=None`` is passed to ``deep_gemm.mega_mhc``.
+        y_fp8_out: Optional MegaMoE E4M3 codes destination ``[T, H]``.
+        y_routed_sf_out: Optional MegaMoE routed scales destination.
+        y_shared_sf_out: Optional MegaMoE shared scales destination.
+        shared_sf_block_m: Optional MegaMoE ``BLOCK_M`` tile height.
+
+    Returns:
+        7-tuple ``(new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf)``
+        where ``y`` is None when ``store_y_bf16=False``. ``y_fp8`` is E4M3
+        ``[T, H]`` and ``y_sf`` is int32 ``[T, H // 128]`` packed group-32
+        UE8M0 scales, strided ``(1, T padded to 4)`` for ``fp8_projection``,
+        or the caller's MegaMoE codes and routed scales when staging targets
+        are supplied.
     """
     supplied = (y_fp8_out, y_routed_sf_out, y_shared_sf_out, shared_sf_block_m)
     if any(v is not None for v in supplied) and any(v is None for v in supplied):
@@ -249,6 +324,7 @@ def shifted_post_pre_norm_quantize_fp8(
         norm_weight,
         norm_eps,
         True,
+        store_y_bf16,
         direct_targets,
     )
     return new_residual, y, new_pre, new_post, new_comb, y_fp8, y_sf

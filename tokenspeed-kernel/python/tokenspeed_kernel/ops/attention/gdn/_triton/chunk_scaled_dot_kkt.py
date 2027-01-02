@@ -28,7 +28,7 @@
 import torch
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.attention.gdn._triton.index import prepare_chunk_indices
-from tokenspeed_kernel.ops.attention.gdn._triton.op import safe_exp
+from tokenspeed_kernel.ops.attention.gdn._triton.op import exp
 from tokenspeed_kernel.platform import current_platform, pdl_enabled
 
 
@@ -60,32 +60,36 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         tl.extra.cuda.gdc_wait()
         # Release successor setup; its wait still guards all dependent reads.
         tl.extra.cuda.gdc_launch_dependents()
-    i_t, i_bh = tl.program_id(0), tl.program_id(1)
-    i_b, i_h = i_bh // H, i_bh % H
+    i_t = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1)
+    i_b = (i_bh // H).to(tl.int64)
+    i_h = i_bh % H
     if IS_VARLEN:
-        i_n, i_t = tl.load(chunk_indices + i_t * 2).to(tl.int32), tl.load(
-            chunk_indices + i_t * 2 + 1
-        ).to(tl.int32)
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(
-            cu_seqlens + i_n + 1
-        ).to(tl.int32)
-        T = eos - bos
+        i_n = tl.load(chunk_indices + i_t * 2).to(tl.int64)
+        i_t = tl.load(chunk_indices + i_t * 2 + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        T_seq = eos - bos
     else:
-        bos, eos = i_b * T, i_b * T + T
+        T_seq = T.to(tl.int64)
+        bos = i_b * T_seq
+    chunk_start = bos + i_t * BT
+    T_rem = (T_seq - i_t * BT).to(tl.int32)
     o_t = tl.arange(0, BT)
 
     p_beta = tl.make_block_ptr(
-        beta + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
+        beta + chunk_start * H + i_h, (T_rem,), (H,), (0,), (BT,), (0,)
     )
     b_beta = tl.load(p_beta, boundary_check=(0,))
 
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
+    k_base = k + (chunk_start * Hg + i_h // (H // Hg)) * K
     for i_k in range(tl.cdiv(K, BK)):
         p_k = tl.make_block_ptr(
-            k + (bos * Hg + i_h // (H // Hg)) * K,
-            (T, K),
+            k_base,
+            (T_rem, K),
             (Hg * K, 1),
-            (i_t * BT, i_k * BK),
+            (0, i_k * BK),
             (BT, BK),
             (1, 0),
         )
@@ -93,19 +97,31 @@ def chunk_scaled_dot_kkt_fwd_kernel(
         # Keep K shared by both dot operands until WGMMA finishes reading it.
         b_A = tl.dot(b_k, tl.trans(b_k), b_A)
 
+    m_A = o_t[:, None] > o_t[None, :]
     if USE_G:
         p_g = tl.make_block_ptr(
-            g_cumsum + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,)
+            g_cumsum + chunk_start * H + i_h, (T_rem,), (H,), (0,), (BT,), (0,)
         )
         b_g = tl.load(p_g, boundary_check=(0,))
-        b_g_diff = b_g[:, None] - b_g[None, :]
-        b_A = b_A * safe_exp(b_g_diff)
+        # Clamp strictly-causal diffs at 0 so 1-ULP tl.cumsum non-monotonicity
+        # on zero-decay sub-steps maps to exp(0)=1 instead of safe_exp(-inf)=0.
+        b_g_diff = tl.where(
+            m_A, tl.minimum(b_g[:, None] - b_g[None, :], 0.0), float("-inf")
+        )
+        b_A = b_A * exp(b_g_diff)
+    else:
+        b_A = tl.where(m_A, b_A, 0)
 
     b_A = b_A * b_beta[:, None]
 
-    b_A = tl.where(o_t[:, None] > o_t[None, :], b_A, 0)
+    b_A = tl.where(m_A, b_A, 0)
     p_A = tl.make_block_ptr(
-        A + (bos * H + i_h) * BT, (T, BT), (BT * H, 1), (i_t * BT, 0), (BT, BT), (1, 0)
+        A + (chunk_start * H + i_h) * BT,
+        (T_rem, BT),
+        (BT * H, 1),
+        (0, 0),
+        (BT, BT),
+        (1, 0),
     )
     tl.store(p_A, b_A.to(p_A.dtype.element_ty), boundary_check=(0, 1))
 

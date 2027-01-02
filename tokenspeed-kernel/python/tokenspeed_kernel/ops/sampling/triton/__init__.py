@@ -61,7 +61,10 @@ from tokenspeed_kernel.ops.sampling.triton.dspark_markov import (
     DsparkMarkovSampleWorkspace,
     dspark_markov_sample_workspace,
     triton_dspark_markov_softmax,
+    triton_dspark_markov_softmax_inplace,
+    triton_dspark_probs_sample_direct,
     triton_dspark_probs_scatter_and_sample,
+    triton_dspark_probs_scatter_filtered,
 )
 from tokenspeed_kernel.ops.sampling.triton.generic import (
     gumbel_sample_from_pools_generic,
@@ -70,6 +73,11 @@ from tokenspeed_kernel.ops.sampling.triton.gumbel import (
     gumbel_sample_from_pools,
     gumbel_sample_from_pools_compact,
     gumbel_scratch_shape,
+)
+from tokenspeed_kernel.ops.sampling.triton.large_vocab_softmax import (
+    triton_large_vocab_softmax,
+    triton_large_vocab_softmax_deferred,
+    triton_sparse_large_vocab_softmax,
 )
 from tokenspeed_kernel.ops.sampling.triton.logprob_topk import logprob_topk
 from tokenspeed_kernel.ops.sampling.triton.logprobs import selected_token_logprobs
@@ -88,7 +96,10 @@ from tokenspeed_kernel.ops.sampling.triton.rejection import (
     verify_rows_no_filter_from_pools,
     verify_rows_no_filter_scratch_shape,
 )
-from tokenspeed_kernel.ops.sampling.triton.spec_path import dflash2_sample_path
+from tokenspeed_kernel.ops.sampling.triton.spec_path import (
+    dflash2_sample_path,
+    dflash2_sample_step,
+)
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (
     _QRITA_PERCENTILE_TO_STD_TABLE,
     gumbel_sample_top_k_top_p_from_candidates,
@@ -102,6 +113,7 @@ from tokenspeed_kernel.ops.sampling.triton.topp import (
 )
 from tokenspeed_kernel.ops.sampling.triton.tree_verify import verify_tree
 from tokenspeed_kernel.ops.sampling.triton.verify import (
+    verify_chain_greedy_finish,
     verify_chain_row_decisions,
     verify_chain_target_sampled,
 )
@@ -126,6 +138,7 @@ __all__ = [
     "DRAFT_SAMPLE_OFFSET_SALT",
     "block_verify_coins_from_pools",
     "dflash2_sample_path",
+    "dflash2_sample_step",
     "domino_context_attention",
     "domino_correction",
     "domino_merge_pool",
@@ -146,12 +159,19 @@ __all__ = [
     "DsparkMarkovSampleWorkspace",
     "dspark_markov_sample_workspace",
     "triton_dspark_markov_softmax",
+    "triton_dspark_markov_softmax_inplace",
+    "triton_dspark_probs_sample_direct",
     "triton_dspark_probs_scatter_and_sample",
+    "triton_dspark_probs_scatter_filtered",
+    "triton_large_vocab_softmax",
+    "triton_large_vocab_softmax_deferred",
+    "triton_sparse_large_vocab_softmax",
     "min_p_renorm_prob",
     "apply_penalties_logit_bias_inplace",
     "accumulate_counts_inplace",
     "selected_token_logprobs",
     "verify_chain_row_decisions",
+    "verify_chain_greedy_finish",
     "verify_chain_target_sampled",
     "verify_rows_no_filter_from_pools",
     "verify_rows_no_filter_scratch_shape",

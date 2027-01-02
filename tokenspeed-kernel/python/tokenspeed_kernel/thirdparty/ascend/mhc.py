@@ -75,7 +75,26 @@ def ascend_tile_mhc_apply_pre(residual, pre, *, norm_weight, norm_eps):
     return normalized.view_as(mixed)
 
 
-def ascend_tile_mhc_apply_pre_fp8_group32(residual, pre, norm_weight, norm_eps):
+def ascend_tile_mhc_apply_pre_fp8_group32(
+    residual, pre, norm_weight, norm_eps, *, scale_layout: str
+):
+    """Collapse streams with RMSNorm and emit canonical group-32 FP8 codes.
+
+    Args:
+        residual: Residual streams shaped ``[..., hc, H]``.
+        pre: Pre-mix coefficients shaped ``[..., hc]``.
+        norm_weight: RMSNorm weight shaped ``[H]``.
+        norm_eps: Positive RMSNorm epsilon.
+        scale_layout: Must be ``"canonical"``.
+
+    Returns:
+        Tuple of BF16 normalized rows, E4M3 codes, and uint8 UE8M0 scales.
+    """
+    if scale_layout != "canonical":
+        raise ValueError(
+            f"ascend_tile_mhc_apply_pre_fp8_group32 requires canonical scales, "
+            f"got {scale_layout!r}"
+        )
     mixed = _apply_pre(residual, pre)
     rows = mixed.view(-1, mixed.size(-1))
     if not rows.shape[0]:
@@ -132,19 +151,34 @@ def ascend_tile_mhc_mixes(
 
 
 def ascend_tile_normalized_dot_gate(
-    residual, key_value, query_weight, key_weight, mask, eps
+    residual, key_value, query_weight, key_weight, mask, eps, *, out=None
 ):
-    """Apply Ascend TileKernels Engram normalized dot gate for 128-aligned dims."""
+    """Apply Ascend TileKernels Engram normalized dot gate for 128-aligned dims.
+
+    Args:
+        residual: Contiguous BF16 residual streams ``[..., C, H]``.
+        key_value: Contiguous BF16 ``[..., (C + 1) * H]`` keys and value.
+        query_weight: Contiguous BF16 query weights ``[C, H]``.
+        key_weight: Contiguous BF16 key weights ``[C, H]``.
+        mask: Contiguous boolean ``[...]`` participation mask.
+        eps: Positive RMSNorm epsilon.
+        out: Optional contiguous BF16 destination matching ``residual``; may
+            alias ``residual`` to update in place.
+
+    Returns:
+        Contiguous BF16 tensor ``[..., C, H]`` (``out`` when supplied).
+    """
     hc, dim = residual.shape[-2:]
     tokens = residual.numel() // (hc * dim)
     if not tokens:
-        return torch.empty_like(residual)
+        return torch.empty_like(residual) if out is None else out
     # Recompute the small [hc, dim] fused weight rather than holding a global
     # device cache so memory-saver release and in-place weight reload stay
     # stateless with zero retained HBM.
     fused_w = engram_fused_weight(query_weight, key_weight)
     image_token_mask = mask.reshape(tokens).eq(0).contiguous()
-    out, *_ = engram_gate_fwd(
+    in_place = out is not None and out.data_ptr() == residual.data_ptr()
+    result, *_ = engram_gate_fwd(
         residual.reshape(tokens, hc, dim),
         key_value.reshape(tokens, hc + 1, dim),
         fused_w,
@@ -153,6 +187,10 @@ def ascend_tile_normalized_dot_gate(
         1e-6,
         save_for_backward=False,
         image_token_mask=image_token_mask,
-        inplace=False,
+        inplace=in_place,
     )
-    return out.view_as(residual)
+    result = result.view_as(residual)
+    if out is not None and not in_place:
+        out.copy_(result)
+        return out
+    return result

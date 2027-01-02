@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 import json
 import subprocess
 import sys
@@ -315,8 +335,11 @@ def test_added_and_renamed_import_tasks_reach_the_matrix(
         "tokenspeed-kernel/test/nvidia/ops/test_tokenspeed_mla.py",
         "tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py",
         "tokenspeed-mla/src/kernel.cu",
+        "tokenspeed-kernel/benchmarks/nvidia/sm100.json",
+        "tokenspeed-kernel/benchmarks/nvidia/sm100/gemm.json",
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
         "test/ci_system/flashinfer_jit_cache_installer.py",
+        "test/ci_system/install_cuda_deps.sh",
         f"{KERNEL}/ops/attention/mha/cuda.py",
         f"{KERNEL}/ops/attention/mha/flashinfer.py",
         f"{KERNEL}/ops/attention/qsa/flashinfer_prims.py",
@@ -421,6 +444,10 @@ def test_existing_task_yaml_requires_only_its_runner_groups():
     assert required_groups("test/ci/perf/kernel-benchmark-amd-gfx950.yaml") == {
         "amd-mi350"
     }
+    assert required_groups("test/ci/perf/kernel-benchmark-nvidia-sm100.yaml") == {
+        "nvidia-arm",
+        "nvidia-x86",
+    }
 
 
 @pytest.mark.parametrize(
@@ -478,6 +505,7 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
     ("path", "expected"),
     [
         ("test/ci/deepswe/run_deepswe.sh", set()),
+        (".github/workflows/nvidia-kernel-benchmark.yml", set()),
         (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
         (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),
         (

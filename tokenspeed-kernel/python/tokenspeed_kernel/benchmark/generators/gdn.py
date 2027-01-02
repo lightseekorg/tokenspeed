@@ -180,6 +180,8 @@ def prepare_gdn_decode_step(
     traits = {
         "head_dim": profile.head_dim,
         "value_head_dim": profile.value_head_dim,
+        "num_householder": 1,
+        "decay_lower_bound": False,
         "padding_safe": False,
         "strided_state": False,
     }
@@ -197,6 +199,8 @@ def prepare_gdn_decode_step(
             **inputs,
             initial_state=state,
             initial_state_indices=indices,
+            num_householder=1,
+            decay_lower_bound=None,
             use_qk_l2norm=True,
             override=request.registration,
             solution=request.solution,
@@ -243,6 +247,8 @@ def prepare_gdn_decode_mtp(
         "head_dim": profile.head_dim,
         "value_head_dim": profile.value_head_dim,
         "verify_tokens": tokens,
+        "num_householder": 1,
+        "decay_lower_bound": False,
         "output_only": not per_token,
         "padding_safe": False,
         "strided_state": False,
@@ -278,6 +284,8 @@ def prepare_gdn_decode_mtp(
             **inputs,
             initial_state=state,
             initial_state_indices=initial_indices,
+            num_householder=1,
+            decay_lower_bound=None,
             disable_state_update=not per_token,
             use_qk_l2norm=True,
             output_state_indices=output_indices,
@@ -326,6 +334,8 @@ def prepare_gdn_chunk_prefill(
         "output_h": False,
         "qk_l2norm": True,
         "state_checkpoints": False,
+        "num_householder": 1,
+        "decay_lower_bound": False,
     }
     spec = _select_registration(request, platform, traits)
     generator = torch.Generator(device="cuda").manual_seed(request.seed)
@@ -361,6 +371,8 @@ def prepare_gdn_chunk_prefill(
             scale=profile.head_dim**-0.5,
             initial_state=state,
             cu_seqlens=cu_seqlens,
+            num_householder=1,
+            decay_lower_bound=None,
             qk_l2norm=True,
             output_final_state=True,
             output_h=False,

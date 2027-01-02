@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -46,7 +48,25 @@ namespace tokenspeed {
 // block's page id; and records an admission's pages on a plan as the plan
 // build does.
 struct SchedulerTestAccess {
+    static void ExhaustPeerLeases(Scheduler& scheduler) {
+        scheduler.next_peer_lease_ = std::numeric_limits<std::uint32_t>::max();
+    }
+    static void FreezePeerTarget(Scheduler& scheduler, const PeerLeaseId& lease) {
+        CacheBlockRef block = scheduler.host_pool_.AcquireBlock(0);
+        _assert(static_cast<bool>(block), "FreezePeerTarget requires a free Host block");
+        std::vector<CacheBlockRef> blocks;
+        blocks.push_back(std::move(block));
+        const std::string synthetic_request =
+            "__test_frozen_peer_target_" + lease.reader + "_" + std::to_string(lease.id);
+        scheduler.peer_target_leases_.TrackAttempt(synthetic_request, lease, std::move(blocks));
+        scheduler.peer_target_leases_.FinishAttempt(synthetic_request, lease,
+                                                    PeerTargetLeases::AttemptDisposition::kFreeze);
+    }
+    static void BackdateSubmission(Scheduler& scheduler, const std::string& id, std::int32_t seconds) {
+        scheduler.findRequest(id)->submitted_at_ -= std::chrono::seconds(seconds);
+    }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
+    static const CacheCoordinator& Coordinator(const Scheduler& scheduler) { return scheduler.coordinator_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }
     static BlockPool& Pool(Scheduler& scheduler) { return scheduler.block_pool_; }
@@ -54,7 +74,7 @@ struct SchedulerTestAccess {
     // publication before the coordinator notifies the event sink.
     static void RegisterKvEventPages(Scheduler& scheduler, Request& request, std::span<const std::string> hashes,
                                      std::int32_t first_page) {
-        scheduler.registerKvEventPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
+        scheduler.kv_events_.RegisterPrefixPages(request, hashes, first_page, static_cast<std::int32_t>(hashes.size()));
     }
     static void RecordAdmittedPages(Scheduler& scheduler, ExecutionPlan& plan, const AdmissionResult& result) {
         scheduler.recordAdmittedPages(plan, result);
@@ -104,7 +124,7 @@ inline void SetTestSnapshotPool(SchedulerConfig& cfg) {
     cfg.max_retracted_requests = std::max(cfg.max_batch_size, 1);
 }
 
-class SchedulerTestSuite : public ::testing::Test {
+class SchedulerTestSuite : public scheduler_test::Fixture {
 protected:
     // Subclasses can override this to customize the config.
     virtual SchedulerConfig MakeConfig() {
@@ -347,7 +367,10 @@ inline std::size_t CollectDisjointRealPages(const std::vector<std::vector<std::i
         for (std::int32_t id : row) {
             if (id > 0) {
                 ++real_entries;
-                EXPECT_TRUE(seen.insert(id).second) << context << ": page " << id << " handed out more than once";
+                {
+                    INFO(context << ": page " << id << " handed out more than once");
+                    CHECK(seen.insert(id).second);
+                }
             }
         }
     }

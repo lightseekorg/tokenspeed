@@ -1918,7 +1918,6 @@ def _candidates_launch_metadata(grid, kernel, args):
 @gluon.jit(
     launch_metadata=_candidates_launch_metadata,
     do_not_specialize=(
-        "rows",
         "table_stride",
         "table_width",
         "cand_stride",
@@ -1937,7 +1936,6 @@ def gluon_dsv41_index_candidates_gfx950(
     page_table: tl.const,
     candidates: tl.const,
     logits,
-    rows,
     table_stride,
     table_width,
     cand_stride,
@@ -2162,7 +2160,6 @@ def _launch_candidates(values, scales, w, cache_2d, table, visible, candidates, 
         table,
         candidates,
         logits,
-        rows,
         table.stride(0),
         int(table.shape[1]),
         candidates.stride(0),
@@ -3599,7 +3596,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     )
     if chunks == 1:
         _launch_select(
-            logits, candidates, live_widths, row_out, row_lens, topk, take, None, 1, 0,
+            logits, candidates, live_widths, row_out, row_lens, topk, take, None, 1,
             width, window, unit, ordered, gather=gather,
         )  # fmt: skip
         return
@@ -3607,7 +3604,6 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     # the parts' picks. A row's top-take is among its parts' (a part cuts
     # only keys below, or ties past, take keys of its own), and the parts'
     # picks in part order are in column order, so ties and order are kept.
-    chunk_width = triton.cdiv(triton.cdiv(width, chunks), 256) * 256
     local = torch.empty(
         (queries * chunks, topk), dtype=torch.int32, device=logits.device
     )
@@ -3620,11 +3616,11 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         )
         _launch_select(
             logits, None, live_widths, local, local_lens, topk, take, None, chunks,
-            chunk_width, width, values=values,
+            width, values=values,
         )  # fmt: skip
         _launch_select(
             values.view(queries, chunks * topk), None, None, row_out, row_lens,
-            topk, min(take, width), local.view(queries, chunks * topk), 1, 0,
+            topk, min(take, width), local.view(queries, chunks * topk), 1,
             chunks * topk, ordered=True, widest=chunks * topk, gather=gather,
         )  # fmt: skip
         return
@@ -3638,7 +3634,6 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
         take,
         None,
         chunks,
-        chunk_width,
         width,
     )
     picks = torch.empty(
@@ -3667,7 +3662,7 @@ def launch_gluon_dsv41_index_topk_select_gfx950(
     # With the candidates in ascending order, the ids ascend by column. The
     # merge's warps hold its parts' picks: as few as hold them.
     _launch_select(
-        picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1, 0,
+        picks, None, None, row_out, row_lens, topk, min(take, width), ids, 1,
         picks.shape[1], ordered=ordered, widest=picks.shape[1], gather=gather,
     )  # fmt: skip
 
@@ -3702,7 +3697,6 @@ def _launch_select(
     take,
     ids,
     chunks,
-    chunk_width,
     width,
     window=None,
     unit=1,

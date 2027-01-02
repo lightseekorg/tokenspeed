@@ -1,3 +1,23 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 import { defineConfig } from "vitepress";
 
 export default defineConfig({
@@ -87,6 +107,7 @@ export default defineConfig({
           },
           { text: "GLM-5.3", link: "/recipes/glm-5-3" },
           { text: "GLM-5.3-Flash", link: "/recipes/glm-5-3-flash" },
+          { text: "GLM-5.4", link: "/recipes/glm-5-4" },
           { text: "gpt-oss-20b and gpt-oss-120b", link: "/recipes/gpt-oss" },
           { text: "Inkling", link: "/recipes/inkling" },
           { text: "Inkling 2", link: "/recipes/inkling-2" },
@@ -254,7 +275,11 @@ export default defineConfig({
       {
         text: "Operations",
         items: [
-          { text: "Publish and recover releases", link: "/operations/weekly-release" },
+          { text: "Publish and recover releases", link: "/operations/component-release" },
+          {
+            text: "Troubleshoot Host memory",
+            link: "/operations/host-memory-troubleshooting"
+          },
           { text: "L3 release validation and rollback", link: "/operations/l3-release-validation" },
           { text: "Ascend NPU ARM operator CI", link: "/operations/npu-operator-ci" }
         ]

@@ -64,10 +64,6 @@ from tokenspeed.runtime.moe.expert_location import (
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
 )
-from tokenspeed.runtime.moe.expert_location_updater import (
-    ExpertLocationUpdater,
-    build_expert_location_updater,
-)
 from tokenspeed.runtime.multimodal.embedder import warmup_multimodal_encoders
 from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict_update
@@ -76,9 +72,11 @@ from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaver
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.configs.model_config import ModelConfig
+    from tokenspeed.runtime.distributed.mapping import Group
     from tokenspeed.runtime.execution.context import ForwardContext
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.moe.expert_location_updater import ExpertLocationUpdater
     from tokenspeed.runtime.multimodal.inputs import MultimodalForwardContext
     from tokenspeed.runtime.utils.server_args import ServerArgs
 
@@ -233,15 +231,11 @@ class ModelRunner:
             self.expert_placement = build_expert_placement(
                 server_args, model_config, draft=self.is_draft_worker
             )
+        # The factory wires EPLB after loading both models, before KV profiling.
         self.expert_location_updater: ExpertLocationUpdater | None = None
         set_global_expert_location_metadata(self.expert_placement)
         try:
             self.load_model()
-            if server_args.enable_eplb and self.expert_placement is not None:
-                with self.memory_saver_adapter.named_region("runtime_states"):
-                    self.expert_location_updater = build_expert_location_updater(
-                        self.model, model_config, server_args
-                    )
         finally:
             if self.is_draft_worker:
                 set_global_expert_location_metadata(target_placement)
@@ -322,7 +316,7 @@ class ModelRunner:
         """
         # Model preparation retains workspace before the executor is constructed.
         register_workspace_region(
-            partial(self.memory_saver_adapter.named_region, "workspace")
+            partial(self.memory_saver_adapter.named_region, "kernel_state")
         )
         placement = self.expert_placement
         if placement is not None and placement.load_rows is not None:
@@ -335,6 +329,23 @@ class ModelRunner:
         if prepare is None:
             return prepared
         return bool(prepare(max_num_tokens)) or prepared
+
+    def lamport_two_shot_capacities(self, max_decode_tokens: int) -> dict[Group, int]:
+        """The all-reduce groups whose decode reductions the model routes to
+        the Lamport two-shot, with the most elements one carries; empty for a
+        model that declares none.
+
+        Startup reserves and prepares them (``prepare_lamport_two_shot``),
+        where the backend has the two-shot, around the ordinary reductions'
+        preparation.
+
+        Args:
+            max_decode_tokens: Most token rows of a decode or verify forward.
+        """
+        capacities = getattr(self.model, "lamport_two_shot_capacities", None)
+        if capacities is None:
+            return {}
+        return capacities(max_decode_tokens)
 
     def prepare_dp_linear_communication(self, max_num_tokens: int) -> bool:
         """Prepare only the DP Linear workspaces, at their serving capacity."""
@@ -676,17 +687,19 @@ class ModelRunner:
         the model holds would fail partway through the load. A failure after
         tensors have reached the model says the weights may be partial.
         """
-        from tokenspeed.runtime.configs.load_config import LoadConfig
+        from tokenspeed.runtime.configs.load_config import LoadConfig, LoadFormat
         from tokenspeed.runtime.model_loader.loader import (
             DefaultModelLoader,
             RunaiModelStreamerLoader,
             get_model_loader,
+            validate_futuretensor_environment,
         )
         from tokenspeed.runtime.model_loader.object_store import is_object_store_uri
 
         model_path = str(obj.model_path)
         load_format = obj.load_format or self.server_args.load_format
         consumed = 0
+        row_shard_names: set[str] = set()
         try:
             device_module = torch.get_device_module(self.device)
             remappable_peer = (
@@ -745,6 +758,19 @@ class ModelRunner:
                     and self.mapping.world_size > 1
                 ):
                     loader.rank_local_reload = True
+                elif loader.load_config.load_format in (
+                    LoadFormat.FUTURETENSOR,
+                    LoadFormat.MOONCAKE,
+                ):
+                    validate_futuretensor_environment(
+                        loader.load_config.load_format,
+                        device=torch.device(self.device),
+                        collective=False,
+                    )
+                    # Keep live FutureTensor/Mooncake disk reloads rank-local so
+                    # independent DP replicas never deadlock and a read failure
+                    # cannot abort the shared serving NCCL communicator.
+                    loader.rank_local_reload = True
                 folder, shapes, problem = self._check_disk_reload(
                     loader, model_path, ignored_disk_names
                 )
@@ -754,13 +780,18 @@ class ModelRunner:
                     # Pin Hub loads to their snapshot. Remote shards keep their URI.
                     model_path = folder
                 weights = loader.get_checkpoint_weights(
-                    model_path, None, self.model, self.model_config.mapping
+                    model_path,
+                    None,
+                    self.model,
+                    self.model_config.mapping,
+                    on_row_write=row_shard_names.add,
                 )
 
             def _counted():
                 nonlocal consumed
                 assert weights is not None
                 for name, tensor in weights:
+                    row_shard_names.discard(name)
                     consumed += 1
                     yield name, tensor
 
@@ -788,6 +819,9 @@ class ModelRunner:
                             "Device synchronization after a failed disk load"
                         )
                     raise
+                finally:
+                    if weights is not None:
+                        weights.close()
                 # Observe asynchronous copy errors before post-load hooks.
                 device_module.synchronize(self.gpu_id)
                 if remappable_peer:
@@ -810,10 +844,11 @@ class ModelRunner:
             device_module.synchronize(self.gpu_id)
         except Exception as e:  # noqa: BLE001 - surface to the control plane
             logger.exception("update_weights_from_disk failed")
-            if consumed == 0:
+            reached = consumed + len(row_shard_names)
+            if reached == 0:
                 return False, str(e)
             return False, (
-                f"{e} (after {consumed} checkpoint tensors had reached the "
+                f"{e} (after {reached} checkpoint tensors had reached the "
                 "model, so its weights may now mix the old and new "
                 "checkpoints: reload a complete checkpoint or restart the "
                 "engine)"

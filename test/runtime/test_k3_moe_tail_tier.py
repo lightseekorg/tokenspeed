@@ -355,7 +355,7 @@ def test_row_sharded_residual_injects_the_row_junction_columns(monkeypatch):
     monkeypatch.setattr(
         mod.K3AttnComm, "row_junction", SimpleNamespace(rank=2, columns=columns)
     )
-    assert comm.row_columns_ready
+    assert comm.row_columns_ready(20)
     shared = torch.ones(20, 16, dtype=torch.bfloat16)
     comm.inject_row_residual(shared)
     torch.testing.assert_close(shared[:, 4:6], columns[:20] + 1, rtol=0, atol=0)
@@ -367,7 +367,109 @@ def test_row_sharded_residual_injects_the_row_junction_columns(monkeypatch):
     with pytest.raises(ValueError, match="other columns"):
         comm.inject_row_residual(shared)
     monkeypatch.setattr(mod.K3AttnComm, "row_junction", None)
-    assert not comm.row_columns_ready
+    assert not comm.row_columns_ready(20)
+
+
+def test_owned_rows_inject_the_decode_junction_columns(monkeypatch):
+    comm = _shared_output_comm()
+    comm.up_proj = SimpleNamespace(shard_slice=(4, 2))
+    columns = torch.arange(2048, dtype=torch.bfloat16).reshape(1024, 2)
+    monkeypatch.setattr(mod.K3AttnComm, "row_junction", None)
+    monkeypatch.setattr(
+        mod.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(rank=2, ranks=8, columns=columns, max_rows=1024),
+    )
+    # Below the owned-row widths no junction left columns.
+    assert not comm.row_columns_ready(511)
+    assert comm.row_columns_ready(512)
+    shared = torch.ones(512, 16, dtype=torch.bfloat16)
+    comm.inject_row_residual(shared)
+    torch.testing.assert_close(shared[:, 4:6], columns[:512] + 1, rtol=0, atol=0)
+    assert torch.all(shared[:, :4] == 1) and torch.all(shared[:, 6:] == 1)
+
+
+def test_a_four_rank_owned_junction_leaves_no_columns_to_inject(monkeypatch):
+    """Under attention DP the tail adds its own rows: no column blocks wait for the shared branch."""
+    comm = _shared_output_comm()
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8
+    )
+    monkeypatch.setattr(mod.K3AttnComm, "row_junction", None)
+    monkeypatch.setattr(
+        mod.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(rank=1, ranks=4, columns=None, max_rows=1024),
+    )
+    # At the owned-row widths of four ranks, the junction keeps rows but scatters no columns.
+    assert mod.K3AttnComm.owns_rows(512)
+    assert not comm.row_columns_ready(512)
+
+
+@pytest.mark.parametrize("m", [512, 2048])
+@pytest.mark.parametrize("served", [False, True])
+@pytest.mark.parametrize("block_write_idx", [-1, 3])
+def test_up_proj_inject_ar_keeps_owned_rows_in_the_decode_junction(
+    monkeypatch, served, block_write_idx, m
+):
+    comm = _shared_output_comm()
+    comm.up_proj = SimpleNamespace(
+        shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
+    )
+    monkeypatch.setattr(
+        mod.K3AttnComm, "attnres_junction", SimpleNamespace(ranks=8, max_rows=2048)
+    )
+    monkeypatch.setattr(mod.K3MoeTailComm, "_multimem_group_name", "moe_tp8")
+    latent = torch.ones(m, 3, dtype=torch.bfloat16)
+    shared = torch.ones(m, 16, dtype=torch.bfloat16)
+    rows, hidden, reduced = torch.zeros(64, 16), torch.zeros(m, 16), torch.zeros(m, 16)
+    blocks = torch.zeros(4, m, 16)
+    weights = tuple(torch.full((16,), float(i)) for i in range(3))
+    next_mix = SimpleNamespace(
+        block_residual=blocks,
+        num_valid_blocks=3,
+        res_weight=weights[0],
+        rms_weight=weights[1],
+        out_norm_weight=weights[2],
+        eps=1e-5,
+        out_norm_eps=1e-5,
+        block_write_idx=block_write_idx,
+    )
+    owned_mix = Mock(return_value=(rows, hidden) if served else None)
+    all_reduce = Mock(return_value=reduced)
+    multimem = Mock(return_value=reduced)
+    monkeypatch.setattr(mod.K3AttnComm, "mix_owned_rows", owned_mix)
+    monkeypatch.setattr(mod.K3AttnComm, "mix_rows", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(mod, "all_reduce", all_reduce)
+    monkeypatch.setattr(mod, "multimem_all_reduce_staged", multimem)
+    output = comm.up_proj_inject_ar(
+        latent, shared, None, attention_mix=None, next_mix=next_mix
+    )
+    partial = owned_mix.call_args.args[0]
+    assert partial.data_ptr() == shared.data_ptr() and torch.all(partial[:, 4:6] == 7)
+    assert owned_mix.call_args.args[1:] == (mod._MOE_JUNCTION, None, blocks, 3, weights)
+    assert owned_mix.call_args.kwargs == dict(
+        eps=1e-5,
+        out_norm_eps=1e-5,
+        block_write_idx=block_write_idx,
+        residual_is_sharded=False,
+        scatter_columns=False,
+    )
+    if served:
+        assert output == (rows, hidden, None)
+        all_reduce.assert_not_called()
+        multimem.assert_not_called()
+    elif m > 1024:
+        # The staged reduce's output is copied out of the reused staging buffer.
+        all_reduce.assert_not_called()
+        staged, group = multimem.call_args.args
+        assert staged.data_ptr() == shared.data_ptr() and group == "moe_tp8"
+        torch.testing.assert_close(output, reduced, rtol=0, atol=0)
+        assert output.data_ptr() != reduced.data_ptr()
+    else:
+        assert output is reduced
+        assert all_reduce.call_args.args[0].data_ptr() == shared.data_ptr()
+        multimem.assert_not_called()
 
 
 @pytest.mark.parametrize("served", [False, True])
@@ -484,3 +586,54 @@ def test_up_proj_inject_ar_mixes_the_next_input_in_the_decode_junction(
     # A block-write layer's snapshot is the junction's residual, not a copy of it.
     assert (output.data_ptr() == blocks[3].data_ptr()) == (block_write_idx == 3)
     assert torch.equal(blocks[3], expected) == (block_write_idx == 3)
+
+
+def test_up_proj_inject_ar_leaves_an_attention_only_junction_to_the_attention(
+    monkeypatch,
+):
+    """A MoE off the attention group, as under attention DP, all-reduces over its own group."""
+    from tokenspeed.runtime.models.kimi_k3 import (
+        _AttentionBankPremix,
+        _AttnResMixSpec,
+    )
+
+    m = 128
+    monkeypatch.setattr(
+        mod.K3AttnComm,
+        "attnres_junction",
+        SimpleNamespace(min_rows=74, max_rows=512, hidden_size=16),
+    )
+    reduced = torch.full((m, 16), 3, dtype=torch.bfloat16)
+    reduce = Mock(return_value=reduced)
+    monkeypatch.setattr(mod, "all_reduce", reduce)
+    comm = _shared_output_comm()
+    comm.mapping = Mapping(
+        rank=0, world_size=8, attn_tp_size=4, attn_dp_size=2, moe_ep_size=8
+    )
+    comm.up_proj = SimpleNamespace(
+        shard_slice=(4, 2), weight=torch.full((2, 3), 2, dtype=torch.bfloat16)
+    )
+    weights = tuple(torch.full((16,), float(i)) for i in range(3))
+    bank = _AttentionBankPremix(
+        _AttnResMixSpec(
+            block_residual=torch.zeros(4, m, 16, dtype=torch.bfloat16),
+            res_weight=weights[0],
+            rms_weight=weights[1],
+            eps=1e-5,
+            out_norm_weight=weights[2],
+            out_norm_eps=1e-5,
+            num_valid_blocks=3,
+            block_write_idx=-1,
+            next_weight=None,
+            gather_next_projection=False,
+        )
+    )
+    output = comm.up_proj_inject_ar(
+        torch.ones(m, 3, dtype=torch.bfloat16),
+        torch.ones(m, 16, dtype=torch.bfloat16),
+        None,
+        attention_mix=bank,
+        next_mix=None,
+    )
+    assert output is reduced and bank.out is None
+    assert reduce.call_args.args[1] == comm.mapping.moe.tp_ep_group

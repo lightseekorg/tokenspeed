@@ -528,22 +528,25 @@ def _qwen4_exp_recipe(*, flat, device, kv_dtype, state_layers, draft_num_kv_head
             conv_kernel_size=4,
             layer_ids=tuple(range(state_layers)),
             tp_size=1,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=1,
         head_dim=64,
         mamba_ssm_dtype="float32",
         qsa=True,
         draft_num_kv_heads=draft_num_kv_heads,
-        verify_width=4,
+        verify_width=1 if draft_num_kv_heads is None else 4,
         max_bs=2,
         pp_size=1,
         cache_budget_bytes=16 << 20,
         device=device,
     )
     recipe.attn_config = replace(recipe.attn_config, kv_cache_dtype=kv_dtype)
-    recipe.draft_attn_config = replace(
-        recipe.draft_attn_config, kv_cache_dtype=kv_dtype
-    )
+    if recipe.draft_attn_config is not None:
+        recipe.draft_attn_config = replace(
+            recipe.draft_attn_config, kv_cache_dtype=kv_dtype
+        )
     return recipe
 
 
@@ -604,6 +607,8 @@ def test_flat_kv_capacity_fits_every_target_and_draft_history_view(
                 i for i, kind in enumerate(layer_types) if kind == LINEAR_ATTENTION
             ),
             tp_size=2,
+            num_householder=1,
+            decay_lower_bound=None,
         ),
         num_kv_heads=4,
         head_dim=128,
@@ -1033,9 +1038,74 @@ def test_flat_kv_groups_gdn_layers_on_one_plane(kv_dtype):
             assert view.stride(0) * view.element_size() == field.page_stride_bytes
 
 
+@pytest.mark.parametrize("draft_num_kv_heads", [None, 1])
+def test_target_fp8_qsa_index(monkeypatch, draft_num_kv_heads):
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        qsa_compressed_field,
+        qsa_raw_key_field,
+    )
+
+    monkeypatch.delenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", raising=False)
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", "1")
+    recipe = _qwen4_exp_recipe(
+        flat=True,
+        device="cpu",
+        kv_dtype=torch.float8_e4m3fn,
+        state_layers=7,
+        draft_num_kv_heads=draft_num_kv_heads,
+    )
+    plan = recipe.setup().spec.memory_plan
+    for layer in (7, 8):
+        assert plan.field(qsa_compressed_field(layer)).dtype == "float8_e4m3fn"
+        assert plan.field(qsa_raw_key_field(layer)).dtype == "bfloat16"
+    if draft_num_kv_heads is not None:
+        assert plan.field(qsa_compressed_field(9)).dtype == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    ("flat", "monokernel", "numerics"),
+    [(False, False, None), (True, True, None), (True, False, "rl-bitwise")],
+)
+@pytest.mark.parametrize("target_only", [False, True])
+def test_fp8_qsa_index_rejects_incompatible_modes(
+    monkeypatch, flat, monokernel, numerics, target_only
+):
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(not target_only))
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", str(target_only))
+    recipe = _qwen4_exp_recipe(
+        flat=flat,
+        device="cpu",
+        kv_dtype=torch.bfloat16,
+        state_layers=7,
+        draft_num_kv_heads=1,
+    )
+    recipe.server_args.decode_monokernel = monokernel
+    recipe.server_args.numerics = numerics
+    with pytest.raises(ValueError, match="FP8 QSA indexing"):
+        recipe.setup()
+
+
+def test_fp8_qsa_index_rejects_conflicting_scopes(monkeypatch):
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", "1")
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", "1")
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _qwen4_exp_pool(
+            flat=True, device="cpu", kv_dtype=torch.bfloat16, draft_num_kv_heads=1
+        )
+
+
 @requires_cuda
 @pytest.mark.parametrize("graph", [False, True])
-def test_shared_plane_qsa_compression_and_recent_write(graph):
+@pytest.mark.parametrize("mode", ["bf16", "fp8", "target_fp8"])
+def test_shared_plane_qsa_compression_and_recent_write(graph, mode, monkeypatch):
+    if mode != "bf16" and (
+        torch.version.hip is not None or torch.cuda.get_device_capability()[0] < 9
+    ):
+        pytest.skip("E4M3 scoring requires SM90+")
+    monkeypatch.setenv("TOKENSPEED_QWEN4_EXP_QSA_FP8_INDEX", str(mode == "fp8"))
+    monkeypatch.setenv(
+        "TOKENSPEED_QWEN4_EXP_QSA_TARGET_FP8_INDEX", str(mode == "target_fp8")
+    )
     from tokenspeed_kernel.ops.attention.qsa.triton import (
         qwen4_exp_qsa_compress_and_store,
         qwen4_exp_qsa_recent_write,
@@ -1052,24 +1122,28 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         qsa_rope_position_field,
     )
 
-    _, arena, (pool, _) = _qwen4_exp_pool(
+    _, arena, pools = _qwen4_exp_pool(
         flat=True, device="cuda", kv_dtype=torch.bfloat16, draft_num_kv_heads=1
     )
-    layers = (7, 8, 9)
+    target_layers, draft_layer = (7, 8), 9
+    layers = (*target_layers, draft_layer)
     keys = torch.randn(4, 1, 128, device="cuda", dtype=torch.bfloat16)
     logical = torch.arange(4, device="cuda", dtype=torch.int64)
     requests = torch.zeros(4, device="cuda", dtype=torch.int32)
     positions = logical[:, None].expand(-1, 3).contiguous()
     weight = torch.ones(128, device="cuda")
     cos_sin = torch.cat((torch.ones(8, 64), torch.zeros(8, 64)), dim=-1).cuda()
-    stacks = GroupTableStacks(
-        qsa_indexer_table_specs(pool, max_context_len=256),
-        max_bs=1,
-        max_tokens_per_req=4,
-        max_extend_tokens=0,
-        device="cuda",
+    target, draft = (
+        GroupTableStacks(
+            qsa_indexer_table_specs(pool, max_context_len=256),
+            max_bs=1,
+            max_tokens_per_req=4,
+            max_extend_tokens=0,
+            device="cuda",
+        )
+        for pool in pools
     )
-    assert stacks.decode_locs.dtype == torch.int64
+    assert target.decode_locs.dtype == draft.decode_locs.dtype == torch.int64
     raw_tables = {
         gid: torch.full(
             (1, 1),
@@ -1085,12 +1159,15 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
     recent_locs = torch.empty(4, device="cuda", dtype=torch.int32)
 
     def run():
-        stacks.fill(1, 1, raw_tables)
-        qsa_locs.copy_(stacks.table(QWEN4_EXP_QSA_CACHE_GROUP, 1)[0, 0] * 256 + logical)
-        recent_locs.copy_(
-            stacks.table(QWEN4_EXP_QSA_RECENT_CACHE_GROUP, 1)[0, 0] * 64 + logical
-        )
+        target.fill(1, 1, raw_tables)
+        draft.fill(1, 1, raw_tables)
         for layer in layers:
+            stacks = draft if layer == draft_layer else target
+            recent_locs.copy_(
+                stacks.table(QWEN4_EXP_QSA_RECENT_CACHE_GROUP, 1)[0, 0] * 64 + logical
+            )
+            page = stacks.table(QWEN4_EXP_QSA_CACHE_GROUP, 1)[0, 0].long()
+            qsa_locs.copy_(page * 256 + logical)
             raw = arena.field(qsa_raw_key_field(layer))
             compressed = arena.field(qsa_compressed_field(layer))
             rope = arena.field(qsa_rope_position_field(layer))
@@ -1163,8 +1240,15 @@ def test_shared_plane_qsa_compression_and_recent_write(graph):
         compressed_id = qsa_compressed_field(layer)
         block = raw_tables[QWEN4_EXP_QSA_CACHE_GROUP].item()
         offset = arena.plan.field_page_byte_offset(compressed_id, block)
-        actual = arena.buffer[offset : offset + 256].view(torch.bfloat16).view(1, 128)
-        torch.testing.assert_close(actual, expected[1, 0], atol=0, rtol=0)
+        fp8 = mode == "fp8" or (mode == "target_fp8" and layer in target_layers)
+        dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+        assert arena.field(compressed_id).dtype == dtype
+        size = 128 if fp8 else 256
+        assert arena.plan.field(compressed_id).payload_bytes == 64 * size
+        actual = arena.buffer[offset : offset + size].view(dtype).view(1, 128)
+        torch.testing.assert_close(
+            actual.float(), expected[1, 0].to(dtype).float(), atol=0, rtol=0
+        )
         recent_block = raw_tables[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].item()
         torch.testing.assert_close(
             arena.field(qsa_raw_key_field(layer))[recent_block], keys, atol=0, rtol=0

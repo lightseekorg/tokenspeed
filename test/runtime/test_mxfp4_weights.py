@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Regression tests for shared MXFP4 MoE weight allocation."""
 
 import os
@@ -95,6 +115,25 @@ class TestMxfp4Weights:
             do_transpose=False,
         )
         assert torch.equal(layer.w2_weight_scale.data[0], raw_w2_scale)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_float_scales_are_refused(self, dtype):
+        layer = nn.Module()
+        create_mxfp4_weight_pair(
+            _mxfp4_spec(num_local_experts=1, hidden_size=64, intermediate_size=64),
+            layer,
+        )
+        with pytest.raises(ValueError, match="UE8M0"):
+            load_model_weight(
+                layer.w13_weight_scale,
+                torch.full((64, 2), 2.0**-7, dtype=dtype),
+                "w1",
+                local_expert_id=0,
+                tp_rank=0,
+                is_bias=False,
+                use_presharded_weights=False,
+                do_transpose=False,
+            )
 
 
 if __name__ == "__main__":

@@ -356,12 +356,11 @@ if current_platform().is_amd:
 
 
 if current_platform().is_amd:
-    from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
-        MAX_ROWS as _HC_MIX_MAX_ROWS,
-    )
+    from tokenspeed_kernel_amd._scratch import set_scratch_region
     from tokenspeed_kernel_amd.ops.gfx950.hyperconnection import (
         launch_gluon_hyperconnection_mix_gfx950,
         launch_gluon_hyperconnection_mix_up_prefill_gfx950,
+        supports_gluon_hyperconnection_mix_gfx950,
     )
     from tokenspeed_kernel_amd.ops.gfx950.mhc import (
         SHIFTED_DECODE_MAX_TOKENS,
@@ -375,6 +374,8 @@ if current_platform().is_amd:
     )
 
     add_state_region_setter(set_mega_mhc_counters_region)
+    # The hyper-connection mix's cached workspaces.
+    add_state_region_setter(set_scratch_region)
 
     _GFX950 = CapabilityRequirement(
         min_arch_version=ArchVersion(9, 5),
@@ -487,11 +488,19 @@ if current_platform().is_amd:
         traits={
             "buffer_offsets_fit_int32": frozenset({True}),
             "hc_mult": frozenset({4}),
+            "scale_layout": frozenset({"canonical"}),
         },
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_apply_pre_fp8_group32_gfx950(residual, pre, norm_weight, norm_eps):
-        """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
+    def gluon_mhc_apply_pre_fp8_group32_gfx950(
+        residual, pre, norm_weight, norm_eps, *, scale_layout: str
+    ):
+        """Collapse four streams with RMSNorm and emit group-32 E4M3 codes."""
+        if scale_layout != "canonical":
+            raise ValueError(
+                f"gluon_mhc_apply_pre_fp8_group32_gfx950 requires canonical scales, "
+                f"got {scale_layout!r}"
+            )
         return launch_gluon_mhc_apply_pre_gfx950(
             residual, pre, norm_weight=norm_weight, norm_eps=norm_eps, quantize=True
         )
@@ -555,6 +564,7 @@ if current_platform().is_amd:
         "mhc_shifted_post_pre_norm",
         name="gluon_mhc_shifted_post_pre_norm_gfx950",
         solution="gluon",
+        features={"canonical_mhc_boundary"},
         capability=_GFX950,
         signatures=frozenset({_SHIFTED_SIGNATURE}),
         traits=_SHIFTED_TRAITS,
@@ -623,6 +633,7 @@ if current_platform().is_amd:
         "mhc_shifted_post_pre_norm_quantize_fp8",
         name="gluon_mhc_shifted_post_pre_norm_quantize_fp8_gfx950",
         solution="gluon",
+        features={"canonical_mhc_boundary"},
         capability=_GFX950,
         signatures=frozenset({_SHIFTED_SIGNATURE}),
         traits=_SHIFTED_TRAITS,
@@ -758,7 +769,9 @@ if current_platform().is_amd:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Mix through the split-K decode launches or the prefill up projection.
 
-        Up to ``MAX_ROWS`` rows run the split-K down projection and the gated
+        Batches the split-K pair serves (``supports_gluon_hyperconnection_mix_gfx950``:
+        up to 192 rows, and up to 256 rows while the down launch stays within
+        its workgroup bound) run the split-K down projection and the gated
         up projection. Larger batches, where the weights are no longer the
         dominant traffic, keep the down projection a GEMM with its scale/SiLU
         epilogue and fuse the up projection with the gated branch sum, so the
@@ -769,7 +782,9 @@ if current_platform().is_amd:
         """
         del weights_independent
         rows = normalized.shape[0]
-        if rows <= _HC_MIX_MAX_ROWS:
+        if supports_gluon_hyperconnection_mix_gfx950(
+            rows, hc_count, hidden_size, lowrank
+        ):
             return launch_gluon_hyperconnection_mix_gfx950(
                 normalized,
                 projection_weight,
@@ -943,11 +958,19 @@ if current_platform().is_amd:
         traits={
             "buffer_offsets_fit_int32": frozenset({True}),
             "hc_mult": frozenset({4}),
+            "scale_layout": frozenset({"canonical"}),
         },
         priority=Priority.SPECIALIZED,
     )
-    def gluon_mhc_apply_pre_fp8_group32_gfx1250(residual, pre, norm_weight, norm_eps):
-        """Collapse four streams with RMSNorm and also emit group-32 E4M3 codes."""
+    def gluon_mhc_apply_pre_fp8_group32_gfx1250(
+        residual, pre, norm_weight, norm_eps, *, scale_layout: str
+    ):
+        """Collapse four streams with RMSNorm and emit group-32 E4M3 codes."""
+        if scale_layout != "canonical":
+            raise ValueError(
+                f"gluon_mhc_apply_pre_fp8_group32_gfx1250 requires canonical scales, "
+                f"got {scale_layout!r}"
+            )
         return launch_gluon_mhc_apply_pre_gfx1250(
             residual, pre, norm_weight, norm_eps, quantize=True
         )

@@ -45,16 +45,18 @@ import l3_native_release_validation as runner
 import pytest
 
 ALL_TESTS = tuple(sorted(runner.EXPECTED_TEST_NAMES))
+TEST_COUNT = len(ALL_TESTS)
+RUNNING = f"running {TEST_COUNT} tests"
+OK_RESULT = f"test result: ok. {TEST_COUNT} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
 
 OK_BODY = "\n".join(
     [
         f"names = {list(ALL_TESTS)}",
-        "print('running 5 tests')",
+        f"print('{RUNNING}')",
         "for name in names:",
         "    print(f'test {name} ... ok')",
         "print('')",
-        "print('test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; '",
-        "    '0 filtered out; finished in 0.02s')",
+        f"print('{OK_RESULT}; finished in 0.02s')",
     ]
 )
 
@@ -82,11 +84,10 @@ SKIPPED_BODY = "\n".join(
         "import sys",
         f"names = {list(ALL_TESTS)}",
         "print('skipped: TS_MOONCAKE_STORE_LIBRARY is unset', file=sys.stderr)",
-        "print('running 5 tests')",
+        f"print('{RUNNING}')",
         "for name in names:",
         "    print(f'test {name} ... ok')",
-        "print('test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; '",
-        "    '0 filtered out; finished in 0.01s')",
+        f"print('{OK_RESULT}; finished in 0.01s')",
     ]
 )
 
@@ -98,17 +99,16 @@ FAIL_AFTER_FIRST_BODY = "\n".join(
         "counter = pathlib.Path(sys.argv[1])",
         "seen = int(counter.read_text()) if counter.exists() else 0",
         "counter.write_text(str(seen + 1))",
-        "print('running 5 tests')",
+        f"print('{RUNNING}')",
         "if seen == 0:",
         "    for name in names:",
         "        print(f'test {name} ... ok')",
-        "    print('test result: ok. 5 passed; 0 failed; 0 ignored; '",
-        "        '0 measured; 0 filtered out; finished in 0.01s')",
+        f"    print('{OK_RESULT}; finished in 0.01s')",
         "else:",
         "    for name in names[:-1]:",
         "        print(f'test {name} ... ok')",
         "    print(f'test {names[-1]} ... FAILED')",
-        "    print('test result: FAILED. 4 passed; 1 failed; 0 ignored; '",
+        f"    print('test result: FAILED. {TEST_COUNT - 1} passed; 1 failed; 0 ignored; '",
         "        '0 measured; 0 filtered out; finished in 0.01s')",
         "    sys.exit(101)",
     ]
@@ -372,8 +372,8 @@ def test_parse_suite_summary_ok():
     summary = runner.parse_suite_summary(output)
     assert summary.summaries_seen == 1
     assert summary.running_headers_seen == 1
-    assert summary.running == 5
-    assert (summary.passed, summary.failed, summary.ignored) == (5, 0, 0)
+    assert summary.running == TEST_COUNT
+    assert (summary.passed, summary.failed, summary.ignored) == (TEST_COUNT, 0, 0)
     assert summary.measured == 0
     assert summary.filtered_out == 0
     assert summary.test_names == ALL_TESTS
@@ -387,7 +387,7 @@ def test_parse_suite_summary_ok():
     [
         (ZERO_TESTS_BODY, 1, 0, 0, 0, False),
         (IGNORED_BODY, 1, 1, 0, 1, False),
-        (SKIPPED_BODY, 1, 5, 5, 0, True),
+        (SKIPPED_BODY, 1, TEST_COUNT, TEST_COUNT, 0, True),
     ],
 )
 def test_parse_suite_summary_variants(
@@ -436,12 +436,7 @@ def test_parse_suite_summary_without_a_running_header():
 
 
 def test_parse_suite_summary_with_repeated_running_headers():
-    output = (
-        "running 5 tests\n"
-        "running 5 tests\n"
-        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; "
-        "0 filtered out; finished in 0.01s\n"
-    )
+    output = f"{RUNNING}\n{RUNNING}\n{OK_RESULT}; finished in 0.01s\n"
     summary = runner.parse_suite_summary(output)
     assert summary.running_headers_seen == 2
     assert summary.running is None
@@ -465,7 +460,7 @@ def test_parse_suite_summary_detects_a_prefixed_skip_marker():
 
 def test_parse_suite_summary_records_test_identities():
     output = (
-        "running 5 tests\n"
+        "running 2 tests\n"
         "test alpha ... ok\n"
         "test beta ... FAILED\n"
         "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; "
@@ -479,7 +474,11 @@ def test_parse_suite_summary_records_test_identities():
 
 def test_iteration_rejections_accepts_a_clean_pass():
     reasons = runner.iteration_rejections(
-        0, False, make_summary(1, 1, 5, 5, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False)
+        0,
+        False,
+        make_summary(
+            1, 1, TEST_COUNT, TEST_COUNT, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False
+        ),
     )
     assert reasons == []
 
@@ -504,25 +503,42 @@ def test_iteration_rejections_accepts_a_clean_pass():
         (
             0,
             False,
-            make_summary(0, 1, 5, 0, 0, 0, 0, 0, (), (), (), False),
+            make_summary(0, 1, TEST_COUNT, 0, 0, 0, 0, 0, (), (), (), False),
             "no test-result",
         ),
         (
             0,
             False,
-            make_summary(2, 1, 5, 5, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False),
+            make_summary(
+                2,
+                1,
+                TEST_COUNT,
+                TEST_COUNT,
+                0,
+                0,
+                0,
+                0,
+                ALL_TESTS,
+                ALL_TESTS,
+                (),
+                False,
+            ),
             "summaries",
         ),
         (
             0,
             False,
-            make_summary(1, 0, None, 5, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False),
+            make_summary(
+                1, 0, None, TEST_COUNT, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False
+            ),
             "running-tests header",
         ),
         (
             0,
             False,
-            make_summary(1, 2, None, 5, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False),
+            make_summary(
+                1, 2, None, TEST_COUNT, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), False
+            ),
             "running-tests headers",
         ),
         (
@@ -568,14 +584,27 @@ def test_iteration_rejections_accepts_a_clean_pass():
         (
             0,
             False,
-            make_summary(1, 1, 5, 5, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), True),
+            make_summary(
+                1, 1, TEST_COUNT, TEST_COUNT, 0, 0, 0, 0, ALL_TESTS, ALL_TESTS, (), True
+            ),
             "skip marker",
         ),
         (
             0,
             False,
             make_summary(
-                1, 1, 5, 5, 0, 0, 0, 0, ALL_TESTS[:-1], ALL_TESTS[:-1], (), False
+                1,
+                1,
+                TEST_COUNT,
+                TEST_COUNT,
+                0,
+                0,
+                0,
+                0,
+                ALL_TESTS[:-1],
+                ALL_TESTS[:-1],
+                (),
+                False,
             ),
             "missing expected tests",
         ),
@@ -585,8 +614,8 @@ def test_iteration_rejections_accepts_a_clean_pass():
             make_summary(
                 1,
                 1,
-                5,
-                5,
+                TEST_COUNT,
+                TEST_COUNT,
                 0,
                 0,
                 0,
@@ -604,8 +633,8 @@ def test_iteration_rejections_accepts_a_clean_pass():
             make_summary(
                 1,
                 1,
-                5,
-                4,
+                TEST_COUNT,
+                TEST_COUNT - 1,
                 1,
                 0,
                 0,
@@ -906,12 +935,12 @@ def test_run_validation_success_writes_durable_evidence(tmp_path):
     assert receipt["status"] == "passed"
     assert receipt["returncode"] == 0
     assert receipt["timed_out"] is False
-    assert receipt["summary"]["passed"] == 5
+    assert receipt["summary"]["passed"] == TEST_COUNT
     assert receipt["summary"]["ok_test_names"] == list(ALL_TESTS)
     assert receipt["rejection_reasons"] == []
     assert receipt["env_overrides"][runner.REQUIRE_MASTER_ENV] == "1"
     log = (output_dir / receipt["log_file"]).read_text()
-    assert "test result: ok. 5 passed" in log
+    assert OK_RESULT in log
 
 
 def test_run_validation_fails_fast_after_a_repeated_failure(tmp_path):
@@ -1468,9 +1497,9 @@ def test_nocapture_interleaving_preserves_test_identities(native_log):
     # and the terminal status on a later line. Native logs must not hide
     # either the selected test identities or a skip marker.
     output = (
-        "running 5 tests\n"
+        f"{RUNNING}\n"
         + "".join(f"test {name} ... {native_log}\nok\n" for name in ALL_TESTS)
-        + "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        + f"{OK_RESULT}\n"
     )
     summary = runner.parse_suite_summary(output)
     assert summary.test_names == ALL_TESTS
@@ -1483,9 +1512,9 @@ def test_nocapture_interleaving_preserves_test_identities(native_log):
 
 def test_repeated_identity_cannot_satisfy_the_fixed_suite():
     output = (
-        "running 5 tests\n"
+        f"{RUNNING}\n"
         + "".join(f"test {name} ... ok\n" for name in (*ALL_TESTS, ALL_TESTS[0]))
-        + "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        + f"{OK_RESULT}\n"
     )
     assert "suite output repeats a test identity" in runner.iteration_rejections(
         0, False, runner.parse_suite_summary(output)

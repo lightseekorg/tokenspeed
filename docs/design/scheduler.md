@@ -47,6 +47,14 @@ Forward resources belong to the request's current FSM state. Admission may
 reuse a reference to those resources within one attempt; the reference must
 not cross a state transition or outlive the request.
 
+Keep data with the states that can use it. Before admission, storage, peer
+lookup and shared L2 preparation each have their own state in
+`fsm/admission_states.h`. They progress independently while a request waits.
+An unfinished local prompt carries its pacing counters from admission through
+each chunk. A mid-prefill retraction saves those counters in `ResumePrefilling`,
+including a deferred round counted after the victim was chosen. The final
+chunk drops them.
+
 ### Execution slots
 
 Each forward row carries an **execution slot** (`ForwardBatch.execution_slots`,
@@ -177,7 +185,11 @@ list of the special cases with where each is handled, is the *Shared L2
 pool* entry of `event-loop.md`.
 
 - *Lookups.* A submitted prompt can enter a forward batch only when its
-  `AdmissionResources::shared_l2_lookup_state` is `kSettled`.
+  `AdmissionResources::shared_l2` has a settled result. The lookup states
+  distinguish an unanswered provisional probe, a provisional answer, an
+  outstanding final probe and a settled answer. While the final probe is
+  outstanding it keeps the provisional pins. Only the settled answer supplies
+  the KV reach and the number of full prefix pages to admission.
   During a forward, `StartProvisionalSharedL2Lookups()` probes Device
   and asks the pool about newly waiting prompts whose reusable prefix
   the Device does not cover. A provisional answer updates the waiting
@@ -195,8 +207,8 @@ pool* entry of `event-loop.md`.
   page the owner pinned under the answer's ticket; from there admission,
   junction cuts and load-back are the Host L2 code. The prompt's
   pre-admission state holds the entries
-  (`AdmissionResources::shared_l2_hit_blocks`): dropping it lets them go,
-  while a load-back the admission started holds its sources until its ACK.
+  in the lookup result. Dropping it lets them go, while a load-back the
+  admission started holds its sources until its ACK.
   Each plan drops a ticket's proxy entries from its answer's last one back,
   up to the first one a waiting prompt or a load-back still holds, and
   releases the tickets left without an entry: an entry nothing
@@ -268,6 +280,22 @@ before any new cache publication, so capacity-blocked retries do not rebuild
 them; cold absent pages are deferred until their publication, while Host-warm
 extension pages and any resident, undescribed lower-tier full pages (for
 example, after an L3 read into Host) are registered at admission.
+
+For local, single-rank write-back with a compressed full-history group,
+each new Host block owns a reservation for one overflow slot per part.
+A write ticket identifies that reservation without extending its lifetime.
+Both eviction segments and retraction boundaries must fit whole, even
+when every part spills. The placement shadow counts KV blocks and overflow
+slots against the same empty parents. A tentative victim releases its
+retained slots in the shadow, including any parents they empty. Restoring
+the victim reverses both changes. Both operations visit the same physical
+slots with the same per-bucket accounting. A single victim may therefore
+return several parents. Retraction can place the remainder in the raw snapshot pool.
+After the copy fence the worker reports which parts spilled.
+The write ACK returns unused slots before publication. Each raw part keeps
+its slot until the last Host block reference drops, including image and
+load pins. This requires a single writer's feedback. Shared, sharded and
+joint GDS placement would need coordinated reservations.
 
 An eviction write-back releases its Device entries before its Host segment
 becomes visible. If recorded or in-flight segment keys would extend a submitted
@@ -562,6 +590,15 @@ From the fourth eligible round, the ranking cost is capped at the full configure
 chunk budget. On equal cost, prompts that have reached the threshold come first,
 then the one with more waiting rounds. Ties keep submission order. A steady
 stream of shorter prompts can still delay a long one.
+
+With `--short-prefill-aging wait-time`, prompts keep shortest-work order
+until they have waited at least `--short-prefill-wait-seconds` (a required
+positive integer). Eligible prompts past that threshold take priority in
+submission order. Waiting starts when the scheduler constructs the request.
+Resident chunks, prefix availability and capacity limits still apply, so
+this priority does not guarantee a first-token deadline. Each replica must
+have a single scheduler rank. Mirrored ranks could cross the threshold on
+different rounds because each reads its own monotonic clock.
 
 With `--short-prefill-aging none`, waiting prompts are ranked by remaining
 work throughout their wait. Ties keep submission order. A longer prompt can
@@ -1137,7 +1174,9 @@ parents they leave return to the empty FIFO, and the admission is retried once
 in the same plan build. It runs only when all of these hold: the admission
 failed in its last variant, no other request holds pages, no forward result or
 PD transfer of the request is out, no load-back or pinned store is in flight
-(a retraction's two global gates, §2), with a shared L2 pool no publication
+(a retraction's two global gates, §2; the failed admission is
+capacity-blocked, so its plan emits every pinned store the scheduler still
+holds), with a shared L2 pool no publication
 waits in the store queue for its write (the special cases of the *Shared L2
 pool* entry in `event-loop.md` say why), and a dense layout of the blocks plus
 the demand fits the pool bucket by bucket (`DenseLayoutParents`:
@@ -1174,7 +1213,11 @@ Re-placing within its own parent, whose free or clearable slot is in another
 bucket, keeps the free block there as well, whatever the order. A published
 block's index entry moves onto the copy
 (`PrefixCacheIndex::Relocate`) with its key, epochs, boundary kind, session
-and boundary-tree hold, so no hash, KV event or tree node changes. A page or
+and boundary-tree hold, so no hash, KV event or tree node changes. With peers
+configured, compaction copy destinations join the plan's `state_commit_fence`,
+so `PinPeerOffer` refuses those Device pages until every replica member
+acknowledges `cache::StateCommitDone` on the execution stream behind the
+copies. A page or
 tail block the probe hit moves the same way, and the retry's private copy of a
 moved tail block reads where the block was: the plan's copies compose (§5). At
 most one tail block moves per compaction — two whose copies land on each
@@ -1341,7 +1384,9 @@ produce a forward.
 <a id="2-retraction-when-admission-fails"></a>
 ## 2. Retraction: when admission fails
 
-`maybeRetractForCapacity` fires when **no prefill made progress** this round
+`maybeRetractForCapacity` (`scheduler/operations/retraction.cpp`, which keeps
+retraction, restore, and readmission isolated from the ordinary forward path in
+`scheduler/operations/forward.cpp`) fires when **no prefill made progress** this round
 (`PlanBuild::NoPrefillProgress()`: nothing was admitted and no resident prefill
 advanced a chunk) and an admission failed for capacity. Decode steps do not
 count as progress — they release no capacity, so a round of pure decode leaves
@@ -1472,8 +1517,10 @@ split then refuses is aborted, but the publication stands and still needs
 the fold. A block the publication swapped for another request's equal entry
 is left out. Local readers order behind the fold on the device, but a peer
 does not: with peers, the slot-1 blocks this publication put into the index
-for a decoded victim join the plan's `state_commit_fence`, and
-`PeerPagesMatch` refuses them until `cache::StateCommitDone`.
+for a decoded victim (alongside any lone-request compaction copy destinations,
+§1.4) join the plan's `state_commit_fence`, and
+`PinPeerOffer` refuses them until `cache::StateCommitDone` acknowledges the
+execution stream behind the folds and device copies.
 
 The split plans the L2 leg before anything is acquired or evicted for it. The
 slots to copy are grouped by boundary (a content hash, with every group's slot
@@ -1560,8 +1607,31 @@ are issued with
 each source, so the block stays cached and unevictable — the admission planner
 cannot take it, `ClearDeviceCache` refuses, `EstimateReleasableCapacity` does
 not count it — until `CompleteWriteBack` publishes the Host entry and drops the
-pin. Nothing else needs to know the copy is in flight, so the runtime copies
-on its own stream and no forward waits. A cached block is never written again
+pin. The runtime copies on its own stream and no forward waits. A pinned store
+need not go out in the plan that started it: launching a copy costs a decode
+step a fixed amount whatever the copy's size (+0.35 to +1.0 ms measured at
+25-32 running requests), so with `host_store_hold_max_plans` /
+`host_store_hold_max_blocks` (`--kvstore-store-hold-max-plans` /
+`--kvstore-store-hold-max-blocks`; `SchedulerConfig` requires them with
+write-through streaming to a local Host L2, and the server passes 0 and 0 when
+the flags are not given; they are positive on the fused role only, since
+every P-role plan extends or has no forward and so holds nothing; elsewhere
+they are unset or both 0; never negative)
+a decode-only plan keeps its pinned stores in
+`HeldWriteBacks`, and the next plan that has an extend, a stream-ordered
+store, an image, a load-back, a restore or a state commit emits every held
+store in its one `WriteBackBatch`. So does a plan with no forward (an idle,
+paused or frozen round), a capacity-blocked round (below; a landed image
+that waits for capacity counts as one, and so does a lone request whose
+compaction a pinned store refused, §1.4), the plan at which the oldest held
+store is `max_plans` plans old, and the plan at which the held stores reach
+`max_blocks` transfers. The
+decision reads plan and transfer counts only, so mirrored ranks agree; both
+caps 0 emits every store in the plan that started it. The queue still drains
+every plan: a held store's ticket is taken when it starts, so its sources are
+pinned and later stores skip its keys from then on, and only its emission
+moves. `HasUnplannedWriteBacks` tells the event loop a held store exists
+(`event-loop.md`). A cached block is never written again
 by its owner (prefix reuse already depends on that), so the pin alone makes
 the copy race-free. Both guards share one ticket (`StartPendingStores(guard,
 cause)` drains the publication queue; `StartRetractionStores` builds the
@@ -1589,7 +1659,18 @@ when that result lands. Two global gates remain. An in-flight load-back: it is
 writing pages its admission owns, and the victim policy cannot see that write.
 And an in-flight *pinned* store: it holds Device capacity the ack returns by
 itself, so retracting anyone for that capacity would be the thrash of §4 — the
-blocked admission retries against the released pins next round instead.
+blocked admission retries against the released pins next round instead. A
+pinned store the scheduler still holds has no ack coming yet, and it pins the
+very pages a blocked admission waits for (a finish's decode pages, blocks a
+sliding window let go), so every capacity-blocked round emits every held
+store in its plan (`BuiltOperations::emit_held_write_backs`, set when the
+build recorded any request blocked for capacity), whether or not it would
+retract, including the stores the plan starts after its build; their tickets
+are in flight, so the gate then defers retraction as for any pinned store. A
+restore whose landed image waits for capacity (`scheduleReadmission`, which
+then seals new prompts) sets the same flag. So no held store stays held past the first round
+a blocked admission or restore waits in: a finish's store, started between
+plans, goes out in the same plan it would have without the hold.
 Stream-ordered stores — both legs of an image, and eviction write-backs —
 hold nothing and gate nothing, and an in-flight restore gates nothing: its
 request is `Restoring`, invisible to `chooseVictim`.
@@ -1766,7 +1847,10 @@ that extends the prefix observed at lookup proceeds to Host reservation. The
 scheduler checks the current local hit and available Host capacity at reservation.
 Lookup and transfer can overlap another prompt's non-final chunk. The reader
 reserves only Host destinations for the fetch, subject to its per-rank byte
-limit. A completed fetch makes the prefix available in Host memory. When the
+limit. For versioned landings, `PeerTargetLeases`
+(`scheduler/peer_target_leases.h`) owns the active attempt mapping, destination
+Host block holds, and frozen-target state until retirement. A completed fetch
+makes the prefix available in Host memory. When the
 prefill policy selects the request, ordinary first-chunk admission rechecks
 the local Device and Host hits and grants the pages for load-back and suffix
 computation together.
@@ -1825,13 +1909,18 @@ Under `early`, a request starts in `Bootstrapping` and becomes a candidate
 with `pd::BootstrappedEvent`, once every Decode rank allocated its destination.
 Under `deferred`, a request starts in `Submitted` and can compute as soon as
 local resources allow, without any Decode announcement. Its destination has
-its own event, `pd::DestinationReadyEvent`
-(`Request::MarkDestinationReady`), which may come in any state: a prompt whose
-final result lands before it waits in `PrefillAwaitingDestination`, with its
-pages and request-pool slot, until the event moves it to `PrefillDone`, whose
-remote decode sends the KV. The policy is read where a final result makes that
-choice and where the prefill plan sets the capacity stop described in the
-following paragraph. A cancellation or a failed transfer (`pd::FailedEvent`)
+its own event, `pd::DestinationReadyEvent`. A grant can arrive during
+admission, between chunks, or in `PrefillAwaitingResult`. The final chunk's
+token-bearing result consumes the grant. Empty results from older chunks
+leave that wait intact. The waiting state rejects decode and ordinary finish.
+
+The result carries the draft candidates into `PrefillAwaitingDestination`
+when a grant is still missing, or directly into `PrefillDone` otherwise.
+These two states own the handoff. A late grant moves the waiting handoff
+to `PrefillDone`, where remote decode takes its candidates once. Duplicate
+grants after that point have no effect. The prefill plan also uses the
+allocation policy for the capacity stop described below. A cancellation or
+a failed transfer (`pd::FailedEvent`)
 ends a waiting prompt as it ends every pinned request: it parks in
 `PdTransferring` until the transfer stopped (`pd::TransferStoppedEvent`). The
 prompts waiting are bounded by the request pool's slots (`max_batch_size`) as
@@ -2028,7 +2117,8 @@ alone; decodes get the round only when no prefill scheduled. No prefill
 reserve is needed — scheduling order is the capacity priority.
 
 **Prefill/decode interval** (`prefill_decode_interval` `N`, either mode; `0`
-is off): a round that schedules a local prefill chunk owes the running decodes
+is off; tracked by `PrefillDecodePacer` in `scheduler/prefill_decode_pacer.h`):
+a round that schedules a local prefill chunk owes the running decodes
 `N` decode rounds. Until they have run, decodes are scheduled first, and a
 round that scheduled any skips the prefill phases. Every chunk starts a new
 interval, but no prompt is held back more than `N` rounds in total. Each
@@ -2151,13 +2241,19 @@ and is dropped with them. There is no queue to keep in step with the FSM: a
 request that finishes or aborts while suspended stops qualifying, and
 its `CacheBlockRef`s release what it held.
 
-**`fsm::Retracted` holds no Device pages.** It carries the request's token
-container and cache progress, the `RetractionImage` — per group an
+**`fsm::Retracted` holds no Device pages.** Only `CacheHistory` crosses
+the suspension. It contains the hash chain, publication boundaries, admission
+budget and other value metadata. The resident `CacheProgress` owns checkpoint
+blocks and their lifecycle handles. Retraction releases these before image
+placement, and restore builds fresh resident progress from the saved history.
+
+The suspended state carries the request's token container, that history
+and the `RetractionImage` — per group an
 `ImageTable` (`num_blocks`, `reclaimed_prefix_blocks`, `available_tokens`,
 and per data slot its `slot_index`, a pinned ref on the Host block that holds
 the bytes — an L2 entry with its `CacheKey`, or a snapshot-pool block with
 none) — the blob slot, the `ResumeShape` that names the state it resumes
-(`ResumePrefilling{window, reserve}`, `ResumePrefillDone{window, reserve}` or
+(`ResumePrefilling{window, pacing, reserve}`, `ResumePrefillDone{window, reserve}` or
 `ResumeDecoding{reserve}`), its `retraction_epoch` and `resumes_generation`
 stamp, and `image_stores`: a `StoreWait` on every op the image waits for —
 both legs' own ops and any earlier in-flight store carrying one of its keys.
@@ -2316,10 +2412,11 @@ establish that the admission is still live. `kCacheEventProtocolVersion` in the
 native sink header lets the host discover this metadata contract before model
 startup; version 1 covers prefix/restore attribution and slot ownership.
 
-**KV-event descriptors.** With `enable_kv_cache_events`, every Device
-publication is a mutation of a boundary that must already have its token
-descriptor (`registerKvEventPrefixPages`), and `DrainKvEvents` drops the
-descriptor of a boundary with no cached child. A boundary is `BlockStored`
+**KV-event descriptors.** With `enable_kv_cache_events`, `KvEventReconciler`
+owns the KV-event descriptors and the `CacheCoordinator` mutation sink: every
+Device publication is a mutation of a boundary that must already have its token
+descriptor (`KvEventReconciler::RegisterPrefixPages`), and `DrainKvEvents`
+drops the descriptor of a boundary with no cached child. A boundary is `BlockStored`
 only while every group holds its child -- the State groups included, whose
 checkpoint exists only at a natural point or the opt-in in-forward
 checkpoint (§1.2) -- so a hybrid model emits `BlockStored` for its prompt
@@ -2497,9 +2594,10 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   debug victim sitting the round out stays offered), and in a lone-request
   compaction's plan not one whose blocks the plan's copies or zeroing still
   fill (1.4); an in-flight load-back or an in-flight pinned store defers all
-  retraction; stream-ordered stores and in-flight restores defer nothing. A
-  victim that would serve nobody is not retracted, and a round with no room
-  left for the grant retracts nobody. A victim whose image does not fit is
+  retraction, and a capacity-blocked plan emits every held pinned store;
+  stream-ordered stores and in-flight restores defer nothing. A victim that
+  would serve nobody is not retracted, and a round with no room left for the
+  grant retracts nobody. A victim whose image does not fit is
   aborted through `onImageDoesNotFit` and nowhere else; the debug knob aborts
   only a victim whose image is refused after its publication, and leaves one
   its probe refuses running with nothing published.
@@ -2582,7 +2680,9 @@ must use matching contracts; releases follow the sequence in AGENTS.md.
   granted away in the same round — and only such ops may be fenced ahead of
   the plan's page reuse by the runtime. A new store site chooses its guard
   explicitly (`StartPendingStores` has no default). Under write-back no
-  store pins its sources.
+  store pins its sources. Pinned stores may be held between plans
+  (`host_store_hold_max_plans`, §2); stream-ordered ones go out in the plan
+  that made them, never later.
 - What an admission or a restore evicts under write-back is drained in the
   plan that evicted it (`StartEvictionStores`, right after the build); no
   record outlives its plan (by construction: only the build records, and that
@@ -2699,6 +2799,6 @@ Publication moves those outputs into the published holder and registers their
 existing canonical identities. Natural prompt/end filtering is unchanged.
 Retention is a later decision under capacity pressure, using the Device
 LRU/GDS policy described in [Cache concepts](cache-concepts.md#hybrid-recovery-eviction).
-Explicit demotion causes distinguish superseded retention hints from a peer
-handoff. A policy choice changes retention without adding another forward path
-or requesting different checkpoint targets.
+Closing a peer offer leaves the checkpoint's retention priority unchanged.
+A policy choice changes retention without adding another forward path or
+requesting different checkpoint targets.

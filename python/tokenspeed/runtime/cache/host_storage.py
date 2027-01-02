@@ -25,12 +25,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
 
 if TYPE_CHECKING:
+    import torch
+
     from tokenspeed.runtime.cache.host_allocation import HostCacheSleep
+    from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
     from tokenspeed.runtime.cache.transfer.layout import CacheGroupLayout
     from tokenspeed.runtime.cache.transfer.ownership import BlockOwnerTranslation
     from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -148,6 +151,51 @@ def _compute_host_layout(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class HostCachePlan:
+    """Startup-only geometry shared by the prefix and raw snapshot pools.
+
+    The plan carries the merged transfer layout. Host storage copies only
+    scalar geometry from it so a retained Host allocation never pins Device KV.
+    """
+
+    layout: CacheTransferLayout
+    group_specs: tuple[CacheGroupSpec, ...]
+    block_alignment: int
+    block_bytes: tuple[int, ...]
+    field_offsets: tuple[tuple[int, ...], ...]
+    parent_bytes: int
+    packing: tuple[int, ...]
+    virtual_packing: tuple[int, ...]
+
+    @classmethod
+    def build(
+        cls,
+        layout: CacheTransferLayout,
+        *,
+        group_specs: Sequence[CacheGroupSpec],
+        block_alignment: int,
+    ) -> HostCachePlan:
+        blocks, offsets, parent, packing = _compute_host_layout(
+            layout, group_specs=group_specs, block_alignment=block_alignment
+        )
+        shards = {spec.group_id: spec.shard_count for spec in group_specs}
+        virtual = tuple(
+            count * shards[group.group_id]
+            for group, count in zip(layout.groups, packing, strict=True)
+        )
+        return cls(
+            layout,
+            tuple(group_specs),
+            block_alignment,
+            blocks,
+            offsets,
+            parent,
+            packing,
+            virtual,
+        )
+
+
 def compute_host_lcm_block_bytes(
     layout: CacheTransferLayout,
     *,
@@ -234,6 +282,27 @@ def validate_host_group_packing(packing: tuple[int, ...], *, cpu_group) -> None:
             )
 
 
+class HostL2Allocator(Protocol):
+    """A separate Host L2 pool shared by local ranks on the same host."""
+
+    def available_bytes(self, ranks: int) -> int:
+        """Per-rank payload capacity, accounting for allocation granularity.
+
+        Raise OSError for a missing or unreadable pool so all ranks can
+        finish capacity agreement before refusing the allocation.
+        """
+        ...
+
+    def allocate(self, nbytes: int) -> torch.Tensor:
+        """Return an aligned pinned CPU uint8 vector whose storage owns the pin.
+
+        The tensor and its views must report is_pinned() from the actual
+        registered storage. Copies into pageable storage must report False,
+        even when they inherit the tensor subclass.
+        """
+        ...
+
+
 class HostCacheStorage:
     """Shared Host allocation indexed by scheduler CacheBlock IDs.
 
@@ -253,6 +322,8 @@ class HostCacheStorage:
         register_serialize: bool,
         numa_node: int | None,
         sleep_buffers: HostCacheSleep | None = None,
+        host_l2_allocator: HostL2Allocator | None,
+        plan: HostCachePlan | None = None,
     ):
         """
         Args:
@@ -266,21 +337,31 @@ class HostCacheStorage:
                 block_alignment must divide that alignment.
             register_chunk_bytes: Maximum CUDA registration size; zero uses PyTorch.
             register_serialize: Whether to serialize registration across workers.
-            numa_node: Host NUMA node the buffer's pages are bound to, the one
-                of the GPU that copies it; None keeps the thread's policy.
+            numa_node: NUMA node for the built-in Host allocator. None keeps
+                the thread's policy. An external allocator controls placement.
             sleep_buffers: Owner of this mapping across weight sleep, when enabled.
+            host_l2_allocator: External local L2 pool, or None for built-in allocation.
+            plan: Reuse geometry resolved for this layout at startup.
         """
         if num_host_lcm_blocks <= 0:
             raise ValueError("num_host_lcm_blocks must be > 0")
         self.group_ids = tuple(group.group_id for group in layout.groups)
-        (
-            self.host_cache_block_bytes,
-            self.host_field_offsets,
-            self.host_lcm_block_bytes,
-            self.group_packing,
-        ) = _compute_host_layout(
-            layout, group_specs=group_specs, block_alignment=block_alignment
-        )
+        if plan is None:
+            plan = HostCachePlan.build(
+                layout, group_specs=group_specs, block_alignment=block_alignment
+            )
+        elif (
+            plan.layout is not layout
+            or plan.block_alignment != block_alignment
+            or plan.group_specs != tuple(group_specs)
+        ):
+            raise ValueError(
+                "Host storage and plan disagree on layout, groups or alignment"
+            )
+        self.host_cache_block_bytes = plan.block_bytes
+        self.host_field_offsets = plan.field_offsets
+        self.host_lcm_block_bytes = plan.parent_bytes
+        self.group_packing = plan.packing
         self.num_host_lcm_blocks = int(num_host_lcm_blocks)
         self.host_buffer_bytes = self.num_host_lcm_blocks * self.host_lcm_block_bytes
         from tokenspeed.runtime.cache.host_allocation import (
@@ -297,6 +378,16 @@ class HostCacheStorage:
         import math
         import mmap
 
+        if host_l2_allocator is not None and (
+            register_chunk_bytes
+            or register_serialize
+            or numa_node is not None
+            or sleep_buffers is not None
+        ):
+            raise ValueError(
+                "An external Host L2 allocator cannot use built-in registration, "
+                "NUMA placement or sleep buffers"
+            )
         self.register_chunk_bytes = register_chunk_bytes
         unit = mmap.PAGESIZE
         if register_chunk_bytes:
@@ -311,15 +402,32 @@ class HostCacheStorage:
                     f"(one page-aligned group of LCM blocks)"
                 )
 
-        self.host_buffer = allocate_host_buffer(
-            self.host_buffer_bytes,
-            align=align_host_buffer,
-            register_chunk_bytes=self.register_chunk_bytes,
-            serialize=register_serialize,
-            numa_node=numa_node,
-            chunk_alignment_bytes=unit,
-            sleep_buffers=sleep_buffers,
-        )
+        if host_l2_allocator is None:
+            self.host_buffer = allocate_host_buffer(
+                self.host_buffer_bytes,
+                align=align_host_buffer,
+                register_chunk_bytes=self.register_chunk_bytes,
+                serialize=register_serialize,
+                numa_node=numa_node,
+                chunk_alignment_bytes=unit,
+                sleep_buffers=sleep_buffers,
+            )
+        else:
+            import torch
+
+            buffer = host_l2_allocator.allocate(self.host_buffer_bytes)
+            if (
+                buffer.device.type != "cpu"
+                or buffer.dtype != torch.uint8
+                or buffer.shape != (self.host_buffer_bytes,)
+                or not buffer.is_contiguous()
+                or (
+                    align_host_buffer
+                    and buffer.data_ptr() % HOST_BUFFER_ALIGNMENT_BYTES
+                )
+            ):
+                raise ValueError("Invalid external Host L2 buffer layout or alignment")
+            self.host_buffer = buffer
         if self.host_buffer.data_ptr() == 0 or not self.host_buffer.is_pinned():
             raise RuntimeError(
                 f"Failed to allocate {self.host_buffer_bytes} pinned CPU bytes "
@@ -382,3 +490,4 @@ class HostCacheResources:
     attention_backend_name: str
     draft_attention_backend_name: str
     checkpoint_granularities: tuple[tuple[str, int], ...] = ()
+    host_tails: HostTailBinding | None = None

@@ -1,3 +1,23 @@
+# Copyright (c) 2026 LightSeek Foundation
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in
+# all copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 """Sampling-backend pool-state invariants.
 
 Locks the sampling backend's per-slot state machine:
@@ -16,12 +36,12 @@ Tests below cover:
   * flashinfer backend scatters temperature/top_k/top_p/seed on flip.
   * steady-state: same rid+slot across steps → no redundant _reset_slot.
   * slot recycle: slot reassigned to a new rid → _reset_slot fires.
-  * flashinfer_full additionally scatters penalty scalars, counts (zero),
-    and logit_bias (zero-then-scatter) on flip; out-of-vocab bias raises.
+  * DeepInfer scatters sampling parameters, penalties and bias on flip.
+  * Triton selects its sampling route on changes to the batch.
   * boundary asserts: misaligned rid/pool/sp lists, out-of-range pool_idx.
 
 Runs on CUDA because the backends allocate GPU tensors in ``__init__``;
-the test doesn't invoke any flashinfer kernels.
+the state tests do not require a sampling draw.
 """
 
 import dataclasses
@@ -51,11 +71,11 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
     CUDA_GRAPH_VARIANT_DEFAULT,
     SamplingBackendConfig,
 )
+from tokenspeed.runtime.sampling.backends.deepinfer import (  # noqa: E402
+    DeepInferSamplingBackend,
+)
 from tokenspeed.runtime.sampling.backends.flashinfer import (  # noqa: E402
     FlashInferSamplingBackend,
-)
-from tokenspeed.runtime.sampling.backends.flashinfer_full import (  # noqa: E402
-    FlashInferFullSamplingBackend,
 )
 from tokenspeed.runtime.sampling.backends.greedy import (  # noqa: E402
     GreedySamplingBackend,
@@ -73,11 +93,6 @@ from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
     TritonSamplingBackend,
 )
-from tokenspeed.runtime.sampling.backends.triton_full import (  # noqa: E402
-    CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P,
-    CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P,
-    TritonFullSamplingBackend,
-)
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
@@ -90,7 +105,7 @@ POOL = 8  # max_req_pool_size → pool_rows == POOL + 1
 def _make_config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=4,
         max_draft_tokens_per_req=4,
@@ -181,9 +196,9 @@ class TestFlashInferFlipDetection:
         self.backend = FlashInferSamplingBackend(_make_config())
 
     def test_dp_verify_buffers_are_lazy(self):
-        assert (self.backend._predict_local_buf) is None
-        assert (self.backend._accept_index_local_buf) is None
-        assert (self.backend._accept_length_local_buf) is None
+        assert self.backend._predict_local_buf is None
+        assert self.backend._accept_index_local_buf is None
+        assert self.backend._accept_length_local_buf is None
 
     def test_first_admission_flips_and_scatters(self):
         sp_a = _sp("a", temperature=0.7, top_k=50, top_p=0.9, seed=42)
@@ -193,45 +208,17 @@ class TestFlashInferFlipDetection:
             request_pool_indices=[1, 3],
             sampling_params_list=[sp_a, sp_b],
         )
-        assert (self.backend._last_admission_per_slot[1]) == 1
-        assert (self.backend._last_admission_per_slot[3]) == 2
-        _pytest_first_1 = self.backend._temperature_pool[1].item()
-        _pytest_second_2 = 0.7
-        _pytest_places_3 = 3
-        assert (
-            _pytest_first_1 == _pytest_second_2
-            or round(abs(_pytest_first_1 - _pytest_second_2), _pytest_places_3) == 0
-        )
-        assert (self.backend._top_k_pool[1].item()) == (50)
-        _pytest_first_4 = self.backend._top_p_pool[1].item()
-        _pytest_second_5 = 0.9
-        _pytest_places_6 = 3
-        assert (
-            _pytest_first_4 == _pytest_second_5
-            or round(abs(_pytest_first_4 - _pytest_second_5), _pytest_places_6) == 0
-        )
-        assert (self.backend._seed_pool[1].item()) == (42)
-        _pytest_first_7 = self.backend._temperature_pool[3].item()
-        _pytest_second_8 = 1.2
-        _pytest_places_9 = 3
-        assert (
-            _pytest_first_7 == _pytest_second_8
-            or round(abs(_pytest_first_7 - _pytest_second_8), _pytest_places_9) == 0
-        )
-        assert (self.backend._top_k_pool[3].item()) == (20)
+        assert self.backend._last_admission_per_slot[1] == 1
+        assert self.backend._last_admission_per_slot[3] == 2
+        assert self.backend._temperature_pool[1].item() == pytest.approx(0.7)
+        assert self.backend._top_k_pool[1].item() == 50
+        assert self.backend._top_p_pool[1].item() == pytest.approx(0.9)
+        assert self.backend._seed_pool[1].item() == 42
+        assert self.backend._temperature_pool[3].item() == pytest.approx(1.2)
+        assert self.backend._top_k_pool[3].item() == 20
         # Unused slots keep their neutral init values.
-        _pytest_first_10 = self.backend._temperature_pool[0].item()
-        _pytest_second_11 = 1.0
-        assert (
-            _pytest_first_10 == _pytest_second_11
-            or round(abs(_pytest_first_10 - _pytest_second_11), 7) == 0
-        )
-        _pytest_first_12 = self.backend._temperature_pool[5].item()
-        _pytest_second_13 = 1.0
-        assert (
-            _pytest_first_12 == _pytest_second_13
-            or round(abs(_pytest_first_12 - _pytest_second_13), 7) == 0
-        )
+        assert self.backend._temperature_pool[0].item() == 1.0
+        assert self.backend._temperature_pool[5].item() == 1.0
 
     def test_steady_state_no_reflip(self):
         """Same rid on same slot across steps → _reset_slot must not fire
@@ -251,13 +238,7 @@ class TestFlashInferFlipDetection:
             request_pool_indices=[2],
             sampling_params_list=[sp_a],
         )
-        _pytest_first_14 = self.backend._temperature_pool[2].item()
-        _pytest_second_15 = 9.999
-        _pytest_places_16 = 3
-        assert (
-            _pytest_first_14 == _pytest_second_15
-            or round(abs(_pytest_first_14 - _pytest_second_15), _pytest_places_16) == 0
-        )
+        assert self.backend._temperature_pool[2].item() == pytest.approx(9.999)
 
     def test_slot_recycle_flips(self):
         """Slot reused by a different rid → _reset_slot fires, scalars
@@ -275,16 +256,10 @@ class TestFlashInferFlipDetection:
             request_pool_indices=[2],
             sampling_params_list=[sp_b],
         )
-        assert (self.backend._last_admission_per_slot[2]) == 2
-        _pytest_first_17 = self.backend._temperature_pool[2].item()
-        _pytest_second_18 = 0.3
-        _pytest_places_19 = 3
-        assert (
-            _pytest_first_17 == _pytest_second_18
-            or round(abs(_pytest_first_17 - _pytest_second_18), _pytest_places_19) == 0
-        )
-        assert (self.backend._seed_pool[2].item()) == (99)
-        assert (self.backend._cpu_generator_per_slot[2]) is not (gen_a)
+        assert self.backend._last_admission_per_slot[2] == 2
+        assert self.backend._temperature_pool[2].item() == pytest.approx(0.3)
+        assert self.backend._seed_pool[2].item() == 99
+        assert self.backend._cpu_generator_per_slot[2] is not gen_a
 
 
 class TestTritonRouteSelection:
@@ -576,8 +551,8 @@ class TestTritonLogprobOutputs:
 
         self._assert_logprob_outputs(logits, sampled, logits_output)
 
-    def test_triton_full_sample_writes_compact_logprob_side_outputs(self):
-        backend = self._make_backend(TritonFullSamplingBackend)
+    def test_deepinfer_sample_writes_compact_logprob_side_outputs(self):
+        backend = self._make_backend(DeepInferSamplingBackend)
         generator = torch.Generator(device="cuda").manual_seed(11)
         logits = torch.randn(
             (2, VOCAB), dtype=torch.float32, device="cuda", generator=generator
@@ -638,13 +613,27 @@ class TestCudaGraphSamplingVariants:
             wrapper._cuda_graph_key(8)
 
 
-class TestFlashInferFullFlipExtended:
+def test_deepinfer_recycled_slot_uses_new_request_parameters():
+    backend = DeepInferSamplingBackend(_make_config())
+    first = _sp("first", temperature=0.7, top_k=50, top_p=0.9, seed=42)
+    second = _sp("second", temperature=1.2, top_k=20, top_p=0.8, seed=123)
+    backend.prepare_step([1], [3], [first])
+    backend.prepare_step([1], [3], [first])
+    assert backend._seed_pool[3].item() == 42
+    backend.prepare_step([2], [3], [second])
+    assert backend._temperature_pool[3].item() == pytest.approx(1.2)
+    assert backend._top_k_pool[3].item() == 20
+    assert backend._top_p_pool[3].item() == pytest.approx(0.8)
+    assert backend._seed_pool[3].item() == 123
+
+
+class TestDeepInferFlipExtended:
     """Full backend extends flip behavior with penalty scalars, count rows,
     and logit_bias scatter. Each of these must be cleared/scattered on
     flip or a new request inherits the previous occupant's state."""
 
     def setup_method(self):
-        self.backend = FlashInferFullSamplingBackend(_make_config())
+        self.backend = DeepInferSamplingBackend(_make_config())
 
     def test_penalty_scalars_scattered(self):
         sp = _sp(
@@ -755,152 +744,13 @@ class TestFlashInferFullFlipExtended:
             )
 
 
-class TestTritonFullIndependentState:
-    """TritonFull owns full-sampling state without FlashInfer inheritance."""
-
-    def setup_method(self):
-        self.backend = TritonFullSamplingBackend(_make_config())
-
-    def test_penalty_scalars_scattered(self):
-        sp = _sp(
-            "a",
-            frequency_penalty=0.5,
-            presence_penalty=0.25,
-            repetition_penalty=1.2,
-            min_p=0.1,
-        )
-        self.backend.prepare_step(
-            admission_ids=[1],
-            request_pool_indices=[3],
-            sampling_params_list=[sp],
-        )
-        _pytest_first_44 = self.backend._freq_pen_pool[3].item()
-        _pytest_second_45 = 0.5
-        _pytest_places_46 = 2
-        assert (
-            _pytest_first_44 == _pytest_second_45
-            or round(abs(_pytest_first_44 - _pytest_second_45), _pytest_places_46) == 0
-        )
-        _pytest_first_47 = self.backend._pres_pen_pool[3].item()
-        _pytest_second_48 = 0.25
-        _pytest_places_49 = 2
-        assert (
-            _pytest_first_47 == _pytest_second_48
-            or round(abs(_pytest_first_47 - _pytest_second_48), _pytest_places_49) == 0
-        )
-        _pytest_first_50 = self.backend._rep_pen_pool[3].item()
-        _pytest_second_51 = 1.2
-        _pytest_places_52 = 2
-        assert (
-            _pytest_first_50 == _pytest_second_51
-            or round(abs(_pytest_first_50 - _pytest_second_51), _pytest_places_52) == 0
-        )
-        _pytest_first_53 = self.backend._min_p_pool[3].item()
-        _pytest_second_54 = 0.1
-        _pytest_places_55 = 3
-        assert (
-            _pytest_first_53 == _pytest_second_54
-            or round(abs(_pytest_first_53 - _pytest_second_54), _pytest_places_55) == 0
-        )
-
-    def test_counts_and_bias_cleared_on_flip(self):
-        self.backend._counts[2, 100] = 7
-        self.backend._logit_bias[2, 100] = 5.0
-        self.backend.prepare_step(
-            admission_ids=[3],
-            request_pool_indices=[2],
-            sampling_params_list=[_sp("new")],
-        )
-        assert (self.backend._counts[2, 100].item()) == (0)
-        _pytest_first_56 = self.backend._logit_bias[2, 100].item()
-        _pytest_second_57 = 0.0
-        _pytest_places_58 = 3
-        assert (
-            _pytest_first_56 == _pytest_second_57
-            or round(abs(_pytest_first_56 - _pytest_second_57), _pytest_places_58) == 0
-        )
-
-    def test_logit_bias_scattered(self):
-        sp = _sp("a")
-        sp.logit_bias = {"100": 2.0, "200": -1.5}
-        self.backend.prepare_step(
-            admission_ids=[1],
-            request_pool_indices=[4],
-            sampling_params_list=[sp],
-        )
-        _pytest_first_59 = self.backend._logit_bias[4, 100].item()
-        _pytest_second_60 = 2.0
-        _pytest_places_61 = 2
-        assert (
-            _pytest_first_59 == _pytest_second_60
-            or round(abs(_pytest_first_59 - _pytest_second_60), _pytest_places_61) == 0
-        )
-        _pytest_first_62 = self.backend._logit_bias[4, 200].item()
-        _pytest_second_63 = -1.5
-        _pytest_places_64 = 2
-        assert (
-            _pytest_first_62 == _pytest_second_63
-            or round(abs(_pytest_first_62 - _pytest_second_63), _pytest_places_64) == 0
-        )
-        _pytest_first_65 = self.backend._logit_bias[4, 150].item()
-        _pytest_second_66 = 0.0
-        _pytest_places_67 = 3
-        assert (
-            _pytest_first_65 == _pytest_second_66
-            or round(abs(_pytest_first_65 - _pytest_second_66), _pytest_places_67) == 0
-        )
-
-    def test_logit_bias_h2d_is_pinned_and_non_blocking(self):
-        _assert_logit_bias_h2d_is_async(self.backend)
-
-    def test_reset_capture_state_clears_capture_counts(self):
-        self.backend._counts[0, 10] = 3
-        self.backend.reset_capture_state()
-        assert (self.backend._counts[0, 10].item()) == (0)
-
-    def test_min_p_cuda_graph_routes_have_dedicated_variants(self):
-        variants = self.backend.cuda_graph_capture_variants(num_tokens_per_req=4)
-        assert (CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P) in (variants)
-        assert (CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P) in (variants)
-
-        self.backend.prepare_step(
-            admission_ids=[1],
-            request_pool_indices=[1],
-            sampling_params_list=[_sp("a", top_k=-1, top_p=1.0, min_p=0.2)],
-            num_tokens_per_req=4,
-        )
-        assert (self.backend.cuda_graph_replay_variant(num_tokens_per_req=4)) == (
-            CUDA_GRAPH_VARIANT_TRITON_FULL_MIN_P
-        )
-
-        self.backend.prepare_step(
-            admission_ids=[2],
-            request_pool_indices=[1],
-            sampling_params_list=[_sp("b", top_k=64, top_p=0.9, min_p=0.05)],
-            num_tokens_per_req=4,
-        )
-        assert (self.backend.cuda_graph_replay_variant(num_tokens_per_req=4)) == (
-            CUDA_GRAPH_VARIANT_TRITON_FULL_TOP_K_TOP_P_MIN_P
-        )
-
-    def test_logit_bias_out_of_vocab_asserts(self):
-        sp = _sp("a")
-        sp.logit_bias = {str(VOCAB + 5): 1.0}
-        with pytest.raises((AssertionError)):
-            self.backend.prepare_step(
-                admission_ids=[1],
-                request_pool_indices=[1],
-                sampling_params_list=[sp],
-            )
-
-
 class TestPrepareStepGuardRails:
     """Cheap boundary asserts in base.prepare_step. Cost is negligible and
     these are exactly the kinds of mismatches that produce silent state
     corruption if they slip through."""
 
     def setup_method(self):
-        self.backend = FlashInferSamplingBackend(_make_config())
+        self.backend = DeepInferSamplingBackend(_make_config())
 
     def test_pool_idx_out_of_range_asserts(self):
         pool_rows = POOL + 1
@@ -920,3 +770,14 @@ class TestPrepareStepGuardRails:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
+
+
+def test_packed_profiles_require_exact_native_row_rs():
+    from dataclasses import replace
+
+    backend = TritonSamplingBackend(replace(_make_config(), device="cpu"))
+    assert set(backend.packed_profile_variants(4)) == {
+        CUDA_GRAPH_VARIANT_TRITON_VERIFY_NO_FILTER,
+        CUDA_GRAPH_VARIANT_TRITON_TOP_K,
+        CUDA_GRAPH_VARIANT_TRITON_TOP_K_TOP_P,
+    }

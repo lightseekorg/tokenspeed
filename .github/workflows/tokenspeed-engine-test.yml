@@ -9,6 +9,11 @@ on:
       - "test/ci_system/engine_cache.py"
       - "test/ci_system/install_tokenspeed_engine.sh"
       - "test/ci_system/test_engine_cache.py"
+      - "test/ci_system/scheduler_link_report.py"
+      - "test/ci_system/test_scheduler_link_report.py"
+      - "test/ci_system/scheduler_link_comment.py"
+      - "test/ci_system/test_scheduler_link_comment.py"
+      - ".github/workflows/scheduler-link-comment.yml"
       - ".github/workflows/tokenspeed-engine-test.yml"
   pull_request:
     branches: [main]
@@ -18,6 +23,11 @@ on:
       - "test/ci_system/engine_cache.py"
       - "test/ci_system/install_tokenspeed_engine.sh"
       - "test/ci_system/test_engine_cache.py"
+      - "test/ci_system/scheduler_link_report.py"
+      - "test/ci_system/test_scheduler_link_report.py"
+      - "test/ci_system/scheduler_link_comment.py"
+      - "test/ci_system/test_scheduler_link_comment.py"
+      - ".github/workflows/scheduler-link-comment.yml"
       - ".github/workflows/tokenspeed-engine-test.yml"
   workflow_dispatch:
 
@@ -36,10 +46,10 @@ jobs:
         working-directory: tokenspeed-engine
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -83,7 +93,7 @@ jobs:
           echo "key=${key}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Rust builds
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: tokenspeed-engine
           cache-workspace-crates: true
@@ -91,7 +101,7 @@ jobs:
 
       - name: Restore the C++ compiler cache
         id: ccache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
           key: engine-ccache-${{ steps.engine-environment.outputs.key }}-${{ hashFiles('tokenspeed-scheduler/**', 'tokenspeed-engine/crates/ts-scheduler/**', 'tokenspeed-engine/crates/ts-grammar/**') }}
@@ -116,10 +126,96 @@ jobs:
           python -m pip install --no-deps dist/tokenspeed_engine-*.whl
           cd /tmp && python -c 'import os, tokenspeed_engine; from tokenspeed_engine._host import run_host; assert os.access(tokenspeed_engine.host_binary(), os.X_OK)'
 
+      - name: Check embedded scheduler instrumentation
+        run: |
+          # Cargo can put the hash under the crate name or append it to the name.
+          shopt -s nullglob
+          build="${CARGO_TARGET_DIR:-target}/release/build"
+          time python ../tokenspeed-scheduler/tests/check_scheduler_instrumentation.py \
+            embedded "$build"/tokenspeed-scheduler/*/out/build "$build"/tokenspeed-scheduler-*/out/build
+
+      - name: Check the wheel license
+        run: |
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("tokenspeed_engine-*.whl"))
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              metadata_name = next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA"))
+              assert "License-Expression: MIT" in wheel.read(metadata_name).decode()
+              license_name = next(name for name in wheel.namelist() if name.endswith(".dist-info/licenses/LICENSE"))
+              assert wheel.read(license_name) == Path("LICENSE").read_bytes()
+          PY
+
+      # Collect evidence from the wheel build without changing compiler or linker flags.
+      - name: Identify scheduler link baseline
+        id: link-base
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+          ENV_KEY: ${{ steps.engine-environment.outputs.key }}
+        shell: bash
+        run: |
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+          fi
+          trees=$(git rev-parse "$BASE:tokenspeed-engine" "$BASE:tokenspeed-scheduler" | paste -sd- -)
+          reporter=$(git hash-object ../test/ci_system/scheduler_link_report.py)
+          echo "key=scheduler-link-$reporter-$ENV_KEY-$trees" >> "$GITHUB_OUTPUT"
+
+      - name: Restore main scheduler link baseline
+        if: github.event_name == 'pull_request' && steps.link-base.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/scheduler-link.json
+          key: ${{ steps.link-base.outputs.key }}
+
+      - name: Report scheduler link candidates
+        id: link-report
+        if: steps.link-base.outcome == 'success'
+        continue-on-error: true
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          time python ../test/ci_system/scheduler_link_report.py \
+            --snapshot "$RUNNER_TEMP/scheduler-link.json" --base "$BASE" \
+            --comment-data "$RUNNER_TEMP/scheduler-link-comment.json"
+
+      - name: Test scheduler link report
+        id: link-tests
+        continue-on-error: true
+        run: time python -m pytest -q ../test/ci_system/test_scheduler_link_report.py
+
+      - name: Test proposed scheduler link publisher
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: time python ../test/ci_system/test_scheduler_link_comment.py
+
+      - name: Upload scheduler link comment data
+        if: github.event_name == 'pull_request' && steps.link-report.outcome == 'success' && steps.link-tests.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scheduler-link-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scheduler-link-comment.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save main scheduler link baseline
+        if: github.event_name == 'push' && steps.link-report.outcome == 'success' && steps.link-tests.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/scheduler-link.json
+          key: ${{ steps.link-base.outputs.key }}
+
       # Pull requests restore main's cache; only main publishes one.
       - name: Save the C++ compiler cache
         if: github.event_name == 'push' && steps.ccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}

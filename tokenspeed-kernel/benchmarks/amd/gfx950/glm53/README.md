@@ -52,7 +52,7 @@ Each case names how the generator fills the rows' top-2048 (`selection`):
 
 ## Coverage
 
-GLM-5.3-Flash (`glm53_flash`) already times the kernels both models run at the
+GLM-5.3-Flash (`glm53_flash`) times the kernels both models run at the
 same specialization: the FP8 block-scaled attention projections
 (`gluon_mm_fp8_blockscale_gfx950`, through both its decode and general
 launchers) and the router's biased sigmoid top-k
@@ -80,7 +80,7 @@ This directory adds what GLM-5.3-Flash does not run:
   BF16 queries (`gluon_dsa_decode_topk_standard_gfx950`), where GLM-5.3-Flash
   scores KPool-pooled keys.
 
-Not covered yet: the indexer's prefill top-k and Index-K write, the MLA RoPE
+The suite doesn't cover the indexer's prefill top-k and Index-K write, the MLA RoPE
 and KV write, the three dense MLP layers (the same MXFP4 linear at a larger
 width), and the residual all-reduce and RMSNorm, which TP serving fuses into a
 multi-rank collective that this single-GPU suite does not time.

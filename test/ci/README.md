@@ -418,6 +418,13 @@ build/install elapsed time. Each run prunes wheel directories, orphaned build
 directories, and stale lock files untouched for 14 days; a hit refreshes the
 wheel's timestamp.
 
+In the MI350 workflow, when the plan includes both `ut-runtime-1gpu-part-i`
+and MI350 model evaluations, that unit test uploads its engine wheel as a
+one-day artifact. The evaluations look only in the same workflow run and
+attempt. Each installer recomputes the key before using the wheel. A missing
+artifact, failed transfer or key mismatch leaves the job to build from source.
+Fork PRs and MI355 performance tasks skip this transfer.
+
 The dedicated Rust workflow caches Cargo dependencies and workspace build
 artifacts, with Python/native build inputs included in the key. GPU jobs share
 only the final wheel: CMake build trees contain checkout-specific paths.
@@ -426,6 +433,14 @@ B200v2 CI stores FlashInfer tactics under `tokenspeed/flashinfer-autotune`
 in the same persistent root as the package cache: an explicit `CI_CACHE_ROOT`,
 the parent of `FLASHINFER_CACHE_DIR`, or `/raid/cache`. An explicit
 `TOKENSPEED_FLASHINFER_AUTOTUNE_CACHE_DIR` takes precedence.
+
+On Linux B200 and B200v2 GitHub Actions runners, the second setup in
+`run-arc` reuses the installed environment. After TERM, setup can end the
+five-second grace period early if `pgrep` finds no matching processes. When
+there are matches, `pidwait` waits for exit and `pgrep` checks again. All
+checks share one deadline. If a required tool is unavailable or a check fails,
+setup keeps the remaining grace period. Initial setup and final cleanup still
+wait the full five seconds. All three passes retain the final KILL scan.
 
 CI runner images are expected to provide `ninja`. Runner setup checks for the
 executable and only refreshes apt metadata and installs `ninja-build` when it is
@@ -492,7 +507,8 @@ case-insensitive substrings such as `gb200, mi355`. Matching uses the resolved
 runner label after applying `TOKENSPEED_B200_RUNNER_LABEL`. `mi355` therefore
 matches `amd-mi355-*`. The workflow ignores empty entries. Excluding every
 runner in a workflow group skips its matrix job, while the workflow itself
-still finishes. This variable applies only to the three PR test workflows.
+still finishes. This variable applies to the three PR test workflows and manual
+K8s Dispatch, which always excludes `h100,gb300` in addition to these entries.
 Clear or unset it to restore all runner labels except the NVIDIA workflow's
 `h100` and `b300` baselines.
 
@@ -539,7 +555,8 @@ full lists):
   matching family: MI350 for gfx950 and MI450 for gfx1250.
   MI450 simulator scripts select only MI450.
 - Vendor-owned paths (`tokenspeed-kernel-amd/`, `tokenspeed-mla/`, the
-  `tokenspeed-kernel/test/<vendor>/` subtrees, the tuned hipBLASLt tables, and
+  `tokenspeed-kernel/test/<vendor>/` subtrees,
+  `tokenspeed-kernel/benchmarks/nvidia/`, the tuned hipBLASLt tables, and
   vendor-specific requirements and CI scripts) require only that vendor's
   runner groups.
 - The scan job classifies kernel sources by solution name: names such as
@@ -554,7 +571,7 @@ full lists):
 - Other paths under `python/`, `test/`, `tokenspeed-kernel/`, and
   `tokenspeed-scheduler/` require every runner group.
 - Each workflow's own YAML requires only its runner group; `workflow_dispatch`
-  always runs.
+  always runs. The manual `NVIDIA Kernel Benchmark` workflow requires none.
 
 On a pull request, the `plan` job narrows a group's unit tests, model tests and
 kernel benchmarks by the paths that require that group, so an AMD source next to
@@ -614,6 +631,24 @@ between them without changing its imports. Put a new test in the narrowest
 directory whose gate matches its module-level skip. A mixed test belongs at
 the top level rather than in either vendor subtree.
 
+## NVIDIA CI dependencies
+
+Keep `bash test/ci_system/install_deps.sh` as the job entry point. A CPU
+image build can source `test/ci_system/install_cuda_deps.sh` to reuse the
+build tools, FlashInfer JIT cache sync and `cuda.txt` install. Keep
+`flashinfer_jit_cache_installer.py` beside the helper for JIT cache targets.
+The helper resolves that directory when sourced, so callers can change
+directories before installing. The `cuda.txt` install respects the image's
+pip configuration for externally managed Python environments.
+
+Platform dispatch, nightly wheel staging, source builds and final verification
+stay in the job. A preinstalled image never skips those checks.
+
+An image can set `TOKENSPEED_CI_TORCH_CUDA` to its Torch CUDA runtime
+(`major.minor`, e.g. `13.0`). The index must match the imported Torch runtime
+even if nvcc is newer. Leave it unset on existing images to preserve the
+current cu129/cu130 selection.
+
 ## Registration-level kernel benchmarks
 
 The `kernel-benchmark-amd-gfx950` performance task compares exact kernel
@@ -671,6 +706,32 @@ comments.
 runner must provide scheduler-enforced GPU or process-namespace isolation. The
 runner fleet must prevent two jobs from sharing one physical GPU.
 
+The `kernel-benchmark-nvidia-sm100` task runs the same coordinator on
+`tokenspeed-kernel/benchmarks/nvidia/sm100.json` with one sm100 GPU. It is
+manual only: its regression limits have not been calibrated against NVIDIA
+run-to-run noise, so no pull request or push starts it, it is not a required
+check, and it publishes no pull request comment. Its results are the job
+summary and the task artifact. Start it in one of two ways:
+
+- `K8s Dispatch` with the task YAML and runner pool `b200v2` or `gb200`. The
+  selected pull request or commit sets the compared revisions as described
+  above.
+- `NVIDIA Kernel Benchmark`, which runs on a B200 runner and measures its
+  selected commit on both sides. Use it as a runner smoke test and to observe
+  run-to-run noise.
+
+The task prepares the runner with the shared CUDA install (`install_deps.sh`)
+and sets `FLASHINFER_CUDA_ARCH_LIST=10.0a` so the coordinator's per-revision
+`tokenspeed-kernel` editable builds inside each worktree target sm100 rather
+than compiling unused architectures. A full sm100 comparison requires the
+default `venv` mode, because `--environment-mode current` leaves both worktrees
+without the compiled CUDA libraries. `Slurm Dispatch` also accepts this task on
+GB200 (not GB300, because the suite targets sm100). Its source archive carries
+the base and candidate revisions in a local Git bundle, so the coordinator
+creates both worktrees without network access, and the report copies the
+`published/` directory and includes `published/summary.md` in the job summary.
+Changes under `tokenspeed-kernel/benchmarks/nvidia/` start no AMD benchmark.
+
 Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
 
@@ -688,8 +749,11 @@ merge commit, with independent concurrency per PR; newer runs supersede that
 PR's previous run, and closing the PR cancels it. Fork PRs remain manual-only
 after review, matching the other Slurm workflows.
 Turn off `split_tests` in the Actions UI to run the original combined suite in
-one allocation, or pass `-f split_tests=false` to `gh workflow run`. Scheduled
-runs and matching PRs use the split mode. Each part uploads its own report artifact.
+one allocation, or pass `-f split_tests=false` to `gh workflow run`. Pass
+`-f container_image=<image>@sha256:<digest>` to qualify an immutable
+`ghcr.io/lightseekorg/tokenspeed-runner` image override instead of the pinned
+default. Scheduled runs and matching PRs use the pinned image and split mode.
+Each part uploads its own report artifact.
 Direct dispatch of `ut-tokenspeed-kernel-nvidia-arm.yaml` keeps the combined
 suite unless `TOKENSPEED_KERNEL_TEST_PART` is explicitly set to `i` or `ii`.
 
@@ -799,9 +863,12 @@ python3 test/ci_system/slurm_submit.py \
   --cache-dir /mnt/lustre01/$USER/tokenspeed-cache
 ```
 
-`--trigger manual` (or another trigger) optionally narrows `--all`. The script
-submits all matching tasks before `--follow` starts, so their Slurm jobs can
-run concurrently.
+`--trigger manual` (or another trigger) optionally narrows `--all`. Bulk
+selection includes `kernel-benchmark` tasks whose target architecture matches
+the effective runner (excluding, for example, SM100 benchmarks mapped onto
+GB300); their source archive includes a Git bundle with the comparison
+revisions. The script submits all matching tasks before `--follow` starts, so
+their Slurm jobs can run concurrently.
 
 On a Slurm coordinator, use the shell launcher for manual scheduling. It
 supplies the cluster's shared artifact/cache paths and pinned runner image.

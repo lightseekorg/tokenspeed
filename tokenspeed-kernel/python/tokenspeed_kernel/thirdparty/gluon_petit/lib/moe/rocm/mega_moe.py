@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import cache
 
+import torch
 from lib.moe.rocm.fused_moe import (
     FusedMoESolutionId,
     IsGfx950,
@@ -14,23 +15,23 @@ from lib.moe.rocm.fused_moe import (
 )
 from lib.moe.rocm.mega_moe.mega_moe_two_stage_kernel import (
     MegaMoECombine,
-    MegaMoECombineKernel,
     MegaMoEStage1,
     MegaMoEStage2,
-    MegaMoETwoStageCommComputeKernel,
+    combine_kernel,
     raw_lds_attrs,
+    stage1_kernel,
+    stage2_kernel,
 )
 from lib.moe.rocm.mega_moe.workspace import MegaMoEWorkspace
 from lib.moe.rocm.mega_moe_config_selector import (
     MegaMoEConfigSelector,
-    MegaMoEStage1M64W4Config,
-    MegaMoEStage1M64W8Config,
     kMegaMoETwoStageMxFp4ClampedSiluSolutionId,
     kMegaMoETwoStageMxFp4KimiSituSolutionId,
     kMegaMoETwoStageMxFp4SiluSolutionId,
     kMegaMoETwoStageMxFp4SolutionId,
 )
 from lib.moe.rocm.quantization import MxFp4Scale, NativeMxFp4Quantization
+from lib.tal.device import source_key
 from tokenspeed_kernel._triton import gl as l
 from tokenspeed_kernel._triton import gluon as g
 
@@ -57,6 +58,40 @@ class MegaMoEParams:
     # [topk, hidden] rows.
     reduce_routes: bool
     stream: object = None
+
+
+_live_rows_pairs: dict[torch.device, torch.Tensor] = {}
+
+
+def MegaMoELiveRows(device):
+    """Return the int32 (live, padded) pair every launch on ``device`` reads.
+
+    Created as (1, 1) on first use and shared by every caller, so it keeps its
+    address for captured graphs. A launch routes only its first
+    ``num_tokens * live // padded`` rows; a padded graph replay writes its
+    counts before the replay and (1, 1) after it.
+
+    The first use must not be inside a CUDA graph capture: there the (1, 1)
+    fill is only recorded, so every launch outside that graph would read
+    uninitialized counts (an eager launch after the capture then dispatches
+    an arbitrary row count and faults). The workspace build creates the pair
+    eagerly; a first use under capture raises instead.
+    """
+    device = torch.device(device)
+    if device.index is None:
+        device = torch.device(device.type, torch.cuda.current_device())
+    pair = _live_rows_pairs.get(device)
+    if pair is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MegaMoE live-row pair first requested inside a CUDA graph "
+                "capture, where its (1, 1) initialization would only run on "
+                "replay; create it before capturing (MegaMoELiveRows, which "
+                "the workspace build calls)"
+            )
+        pair = torch.ones(2, dtype=torch.int32, device=device)
+        _live_rows_pairs[device] = pair
+    return pair
 
 
 @dataclass(frozen=True)
@@ -148,21 +183,16 @@ def _MegaMoESolutions():
 
 class MegaMoESolutionAdapter:
     def __init__(self, solution):
+        self.solution_id = solution.Repr()
         self.Config = MegaMoEConfigSelector(solution)
         self.Workspace = MegaMoEWorkspace(self.Config)
 
     @cache
     def Kernels(self, external, m64, w8, reduce_routes):
-        Config = self.Config
-        SelectedStage1 = (
-            MegaMoEStage1M64W8Config(Config)
-            if w8
-            else MegaMoEStage1M64W4Config(Config) if m64 else Config
-        )
         return (
-            MegaMoETwoStageCommComputeKernel(SelectedStage1, external),
-            MegaMoETwoStageCommComputeKernel(Config, external),
-            MegaMoECombineKernel(Config, reduce_routes),
+            stage1_kernel(self.solution_id, external, m64, w8),
+            stage2_kernel(self.solution_id, external),
+            combine_kernel(self.solution_id, reduce_routes),
         )
 
     def GetWorkspaceInfo(self, rank):
@@ -216,14 +246,18 @@ class MegaMoESolutionAdapter:
             or external_input_count not in (0, 3)
         ):
             return kFusedMoEErrorInvalidArgument
-        stage1, stage2, combine = self.Kernels(
-            external_input_count == 3, *self.Stage1Tile(p.num_tokens), p.reduce_routes
-        )
+        external = external_input_count == 3
+        m64, w8 = self.Stage1Tile(p.num_tokens)
+        stage1, stage2, combine = self.Kernels(external, m64, w8, p.reduce_routes)
+        # Include the plain Python device helpers that Triton's JIT does not hash.
+        sources = source_key()
         import torch
         from lib.streams import native_stream
 
         def Launch(kernel, grid):
             return kernel.warmup if compile_only else kernel[grid]
+
+        live_rows = MegaMoELiveRows(p.workspace.device)
 
         def Grid(blocks):
             # warmup() takes the grid as a keyword; a launch takes it above.
@@ -240,7 +274,12 @@ class MegaMoESolutionAdapter:
                 p.input_tokens,
                 p.input_topk_ids,
                 p.input_topk_weights,
-                stage1,
+                live_rows,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                EXTERNAL=external,
+                M64=m64,
+                W8=w8,
                 num_warps=stage1.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage1),
@@ -252,7 +291,9 @@ class MegaMoESolutionAdapter:
                 p.w2_bias,
                 p.workspace,
                 p.rank,
-                stage2,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                EXTERNAL=external,
                 num_warps=stage2.kNumWarps,
                 enable_fp_fusion=False,
                 llvm_fn_attrs=raw_lds_attrs(stage2),
@@ -264,7 +305,10 @@ class MegaMoESolutionAdapter:
                 p.output_row_stride,
                 p.workspace,
                 p.rank,
-                combine,
+                live_rows,
+                SOLUTION_ID=self.solution_id,
+                SOURCES=sources,
+                REDUCE_ROUTES=p.reduce_routes,
                 num_warps=combine.kNumWarps,
                 enable_fp_fusion=False,
                 **Grid((combine.kNumSMs,)),

@@ -42,6 +42,9 @@ from tokenspeed.runtime.execution.forward_batch_info import (
 from tokenspeed.runtime.execution.nan_guard import NanGuard
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.types import DpForwardMetadata
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
 from tokenspeed.runtime.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from tokenspeed.runtime.layers.logits_processor_output import (
     LogitsProcessorOutput as Output,
@@ -149,11 +152,19 @@ class SharedBufferSampler:
 def test_sampling_preserves_request_parameters_and_shared_outputs(
     p, e, d, width, with_mask
 ):
+    from tokenspeed.runtime.layers.logits_processor_output import DeferredLogitsOutput
+
     sample = load_symbol(
         RUNTIME + "execution/model_executor.py",
         "_sample_and_verify",
         owner="ModelExecutor",
         LogitsProcessorOutput=Output,
+        _materialize_deferred_logits=load_symbol(
+            RUNTIME + "execution/model_executor.py",
+            "_materialize_deferred_logits",
+            DeferredLogitsOutput=DeferredLogitsOutput,
+            NanGuard=NanGuard,
+        ),
         _sampling_info_for_requests=load_symbol(
             RUNTIME + "execution/model_executor.py",
             "_sampling_info_for_requests",
@@ -361,6 +372,7 @@ def test_selected_logits_do_not_gather_original_input_indices():
         _resolve_logits_layout_plan=lambda *args: None,
         _get_logits=lambda h, *args, **kwargs: h,
         do_argmax=False,
+        decode_argmax=None,
     )
     output = LogitsProcessor.forward(
         processor, torch.arange(257), hidden, None, metadata
@@ -402,7 +414,6 @@ def test_zero_decoder_attention_still_runs_the_global_producer():
             owner=owner,
             is_breakable_capture_active=lambda: False,
         )
-        _uses_fused_attention = load_symbol(path, "_uses_fused_attention", owner=owner)
         _attention = load_symbol(
             path,
             "_attention",
@@ -604,8 +615,10 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
             proposes_on_prefill=proposes_on_prefill,
             prepare_target_forward=lambda ctx: None,
             target_forward_context=lambda ctx: contextlib.nullcontext(),
+            target_forward_outputs=lambda ctx, logits_output: logits_output,
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
             run=lambda **kwargs: draft_tokens,
+            clamps_accept_lengths=False,
         ),
         config=SimpleNamespace(pp_size=1),
         nan_guard=NanGuard(4, "cpu"),
@@ -625,6 +638,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
+        adaptive_verify_layout=None,
         decode_query_indptr=None,
         graph_state_commit=None,
     )
@@ -870,6 +884,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         "__call__",
         owner="ForwardStepRunner",
         nullcontext=nullcontext,
+        BatchBlockTables=BatchBlockTables,
         live_graph_outputs=load_symbol(
             RUNTIME + "execution/forward_step.py", "live_graph_outputs"
         ),
@@ -904,7 +919,10 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         _padded_bs=lambda *args: padded_bs,
         _prepare_request_token_history_graph_inputs=lambda **kwargs: None,
         _prepare_decode_metadata=prepare_metadata,
-        _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
+        _cuda_graph_key=lambda bs, *, verify_layout=None: (
+            CUDA_GRAPH_VARIANT_DEFAULT,
+            bs,
+        ),
         _graph_debug=False,
         _expert_load_rows=None,
         moe_source_rows=(),
@@ -915,9 +933,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         ),
         runtime_states=None,
         attn_backend=SimpleNamespace(
+            arm_async_decode_prep=lambda: None,
+            wait_pending_decode_prep=lambda: None,
             commit_state_after_acceptance=lambda lengths, **kwargs: accepted_lengths.append(
                 lengths.clone()
-            )
+            ),
         ),
         max_tokens_per_req=width,
         drafter=None,

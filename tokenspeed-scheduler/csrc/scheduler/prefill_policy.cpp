@@ -21,6 +21,7 @@
 #include "scheduler/prefill_policy.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -150,6 +151,14 @@ public:
         auto selected = pending_.begin();
         if (context.Config().short_prefill_aging == ShortPrefillAging::kDisabled) {
             selected = std::ranges::min_element(pending_, {}, &Candidate::remaining_tokens);
+        } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitTime) {
+            const auto cutoff =
+                std::chrono::steady_clock::now() - std::chrono::seconds{context.Config().short_prefill_wait_seconds};
+            selected = std::ranges::min_element(pending_, {}, [cutoff](const Candidate& prompt) {
+                const bool aged = prompt.request->SubmittedAt() <= cutoff &&
+                                  prompt.remaining_tokens != std::numeric_limits<std::int32_t>::max();
+                return std::pair{!aged, aged ? 0 : prompt.remaining_tokens};
+            });
         } else if (context.Config().short_prefill_aging == ShortPrefillAging::kWaitRounds) {
             selected = std::ranges::min_element(
                 pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {
@@ -234,7 +243,7 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         std::vector<WholePrompt> carried;
         std::int32_t yield_tokens = 0;
         if (config.prefill_chunk_yield_tokens > 0 &&
-            request->PrefillRoundsGivenWay() < config.prefill_chunk_yield_max_rounds &&
+            request->PrefillPacing().rounds_given_way < config.prefill_chunk_yield_max_rounds &&
             (resident ? request->UnscheduledPrefillSize() : request->PrefillSize()) > budget.tokens) {
             if (!whole_prompts) whole_prompts = wholePromptsAfter(context, from, resident ? request : nullptr);
             const std::int64_t holder_end =
@@ -250,7 +259,8 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
         if (result.status == PrefillAdmissionStatus::kCapacityBlocked && resident) return false;
         if (result.status != PrefillAdmissionStatus::kScheduled || !result.incomplete) continue;
         const auto carry = carryWholePrompts(context, carried);
-        if (carry.admitted > 0 || result.chunk_gave_way) request->NotePrefillGaveWay();
+        if (carry.admitted > 0 || result.chunk_gave_way)
+            ++request->GetIf<fsm::Prefilling>()->prefill.pacing.rounds_given_way;
         if (config.role == Role::kP && !carry.stopped && !context.Budget().stopped) {
             new_prompts.Fill(context, whole_prompts, from);
         }

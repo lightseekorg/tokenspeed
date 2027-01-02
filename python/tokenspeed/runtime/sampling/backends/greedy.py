@@ -28,6 +28,7 @@ from tokenspeed_kernel.ops.sampling.cuda import (
     verify_chain_greedy as _verify_chain_greedy_cuda,
 )
 from tokenspeed_kernel.ops.sampling.triton import (
+    verify_chain_greedy_finish,
     verify_chain_target_sampled,
     verify_tree,
 )
@@ -49,8 +50,9 @@ from tokenspeed.runtime.utils.nvtx import nvtx_range
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.layers.sampled_vocab_shard import SampledVocabShard
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
-    from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch
+    from tokenspeed.runtime.sampling.tree_verify import DraftTreeQ, TreeVerifyBatch
 
 
 def _verify_chain_greedy_torch(
@@ -275,20 +277,23 @@ def verify_packed_chain_greedy(
 
 class GreedySamplingBackend(SamplingBackend):
     """Greedy-only backend: argmax for single-step, chain-greedy verify for
-    multi-step verification. No flashinfer / min_p / penalty machinery, no
+    multi-step verification. No min_p or penalty machinery, no
     coin buffers. Verify uses the fused CUDA kernel when available; falls
     back to the shared Triton target-token verifier on CUDA/ROCm and a
     pure-torch implementation on other devices.
 
-    sampling_info is ignored for single-step (always argmax). verify() also
+    Under TP the target tokens come from the vocabulary shards when no reader
+    needs whole rows (``_init_vocab_shard_buffers``).
+
+    Single-step reads only the grammar mask of sampling_info. verify() also
     treats every request as greedy — stochastic verification is not
-    supported. Intended as the default backend and as a fallback when
-    flashinfer is unavailable."""
+    supported. Select this backend explicitly for argmax-only serving."""
 
     _SUPPORTS_SYNTHETIC_ACCEPTANCE = True
     _SUPPORTS_OUTPUT_CUMULATIVE_PROBS = True
     supports_tree_verify = True
     supports_packed_verify = True
+    verify_reads_slots = False
 
     def __init__(self, config: SamplingBackendConfig) -> None:
         super().__init__(config)
@@ -302,6 +307,47 @@ class GreedySamplingBackend(SamplingBackend):
         # CUDA-graph-captured hot path.
         self._sample_token_buf = torch.empty(
             (config.max_bs,), dtype=torch.int32, device=config.device
+        )
+
+        self._init_vocab_shard_buffers(config)
+
+    def _init_vocab_shard_buffers(self, config: SamplingBackendConfig) -> None:
+        """Scratch of the argmax over vocabulary shards.
+
+        Under TP each rank selects its shard's best logit of a row and only
+        those are gathered (``SampledVocabShard.top_k`` at one candidate).
+        Every reader of whole rows must then be off: logprobs and cumulative
+        probabilities read them, and NaN detection checks them. An NPU also
+        gathers whole rows, since the selection has no kernel for it.
+        """
+        self._vocab_shard_staged: torch.Tensor | None = None
+        self._vocab_shard_landing: torch.Tensor | None = None
+        self._vocab_shard_ids: torch.Tensor | None = None
+        self._vocab_shard_values: torch.Tensor | None = None
+        tp_size = 1 if config.tp_group is None else len(config.tp_group)
+        self._reads_vocab_shard: bool = (
+            tp_size > 1
+            and torch.device(config.device).type != "npu"
+            and not config.enable_output_logprobs
+            and not config.enable_output_cumulative_probs
+            and not config.enable_nan_detection
+        )
+        if not self._reads_vocab_shard:
+            return
+        rows = max(config.max_bs * config.max_draft_tokens_per_req, config.max_bs, 1)
+        self._vocab_shard_staged = torch.empty(
+            (rows, 2), dtype=torch.float32, device=config.device
+        )
+        self._vocab_shard_landing = torch.empty(
+            (tp_size * rows, 2), dtype=torch.float32, device=config.device
+        )
+        # ``verify``'s target ids, in the dtype the CUDA chain verifier takes;
+        # ``sample`` writes its int32 tokens to ``_sample_token_buf``.
+        self._vocab_shard_ids = torch.empty(
+            (rows,), dtype=torch.int64, device=config.device
+        )
+        self._vocab_shard_values = torch.empty(
+            (rows, 1), dtype=torch.float32, device=config.device
         )
 
     def speculative_sampling_pools(self) -> SpeculativeSamplingPools:
@@ -323,6 +369,69 @@ class GreedySamplingBackend(SamplingBackend):
         # Logprobs read the full distribution.
         return not self.config.enable_output_logprobs
 
+    def vocab_shard_top_k(self) -> int | None:
+        return 1 if self._reads_vocab_shard else None
+
+    def warmup_vocab_shard_sampling(
+        self,
+        shard: SampledVocabShard,
+        candidates: torch.Tensor,
+        *,
+        draft_q: DraftTreeQ | None,
+        with_vocab_mask: bool,
+        draft_probs: torch.Tensor | None,
+    ) -> None:
+        # The selection reads no draft distribution.
+        del draft_q, draft_probs
+        assert self._vocab_shard_ids is not None
+        # A prefill server verifies nothing: its buffers hold ``max_bs`` rows,
+        # which may be fewer than the verify window.
+        rows = min(candidates.shape[1], self._vocab_shard_ids.shape[0])
+        shard = shard.rows(slice(0, rows))
+        masks: list[torch.Tensor | None] = [None]
+        if with_vocab_mask:
+            # Every token allowed, in the int32 bitmask layout of the grammar.
+            words = (self.config.vocab_size + 31) // 32
+            masks.append(
+                torch.full(
+                    (rows, words), -1, dtype=torch.int32, device=shard.logits.device
+                )
+            )
+        sampled = shard.rows(slice(0, min(rows, self.config.max_bs)))
+        for mask in masks:
+            # ``verify`` writes int64 ids and ``sample`` int32 ones.
+            self._vocab_shard_argmax(shard, mask, self._vocab_shard_ids[:rows])
+            self._vocab_shard_argmax(
+                sampled, mask, self._sample_token_buf[: sampled.logits.shape[0]]
+            )
+
+    def _vocab_shard_argmax(
+        self,
+        shard: SampledVocabShard,
+        vocab_mask: torch.Tensor | None,
+        ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Each row's best token over the whole vocabulary: the argmax of the
+        gathered, softcapped and masked rows, the lowest id among equal
+        logits. As ``argmax`` documents, NaNs are skipped and a row of only
+        NaNs gets -1. Written to and returned as ``ids``, contiguous
+        int32 or int64 ``[rows]``."""
+        assert self._vocab_shard_staged is not None
+        assert self._vocab_shard_landing is not None
+        assert self._vocab_shard_values is not None
+        rows = shard.logits.shape[0]
+        shard.top_k(
+            1,
+            None if vocab_mask is None else vocab_mask[:rows],
+            self._vocab_shard_staged[:rows],
+            self._vocab_shard_landing[: shard.tp_size * rows],
+            ids.view(rows, 1),
+            self._vocab_shard_values[:rows],
+            None,
+            skip_nan=True,
+        )
+        return ids
+
     @nvtx_range("sampling:sample", color="yellow")
     def sample(
         self,
@@ -330,20 +439,27 @@ class GreedySamplingBackend(SamplingBackend):
         sampling_info: SamplingBatchInfo,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         logits = logits_output.next_token_logits
+        shard = logits_output.vocab_shard
         # Grammar bitmask apply — captured inside the CUDA graph. Buffer is
         # pre-bound by bind_grammar_mask_buf; non-grammar rows stay all-ones
-        # so apply is a no-op.
-        if sampling_info.vocab_mask is not None:
+        # so apply is a no-op. A vocabulary shard applies it while it selects.
+        if shard is None and sampling_info.vocab_mask is not None:
             sampling_info.apply_vocab_mask(
                 logits=logits, vocab_mask=sampling_info.vocab_mask
             )
-        bs = logits.shape[0]
-        if logits_output.next_token_ids is not None:
+        if shard is not None:
+            bs = shard.logits.shape[0]
+            tokens = self._vocab_shard_argmax(
+                shard, sampling_info.vocab_mask, self._sample_token_buf[:bs]
+            )
+        elif logits_output.next_token_ids is not None:
+            bs = logits_output.next_token_ids.shape[0]
             tokens = self._sample_token_buf[:bs].copy_(logits_output.next_token_ids)
         else:
+            bs = logits.shape[0]
             tokens = sampling_argmax(logits, out=self._sample_token_buf[:bs])
 
-        # TP-rank sync (rank 0 wins), mirrors FlashInferSamplingBackend.sample.
+        # TP-rank sync (rank 0 wins).
         # All-gathered logits are not bit-identical across ranks, so per-rank
         # argmax can diverge; an unsynced token id desyncs batch composition and
         # deadlocks a downstream model all-reduce.
@@ -374,6 +490,7 @@ class GreedySamplingBackend(SamplingBackend):
             raise ValueError("packed greedy verification requires plain chain sampling")
         bs = candidates.shape[0]
         num_tokens_per_req = candidates.shape[1]
+        self.force_applied = False
         if tree is None:
             # Both laws are point masses. Once the producer and its selected
             # mass have been validated by the executor, RS accepts exactly
@@ -402,19 +519,33 @@ class GreedySamplingBackend(SamplingBackend):
         accept_length = self._accept_length_buf[:bs]
 
         logits = logits_output.next_token_logits
+        shard = logits_output.vocab_shard
 
         # Per-draft-position grammar bitmask. Full-width masks are request-major;
         # the executor has already gathered packed masks into target-logit order.
-        if sampling_info.vocab_mask is not None:
-            sampling_info.apply_vocab_mask(
-                logits=logits,
-                vocab_mask=sampling_info.vocab_mask,
+        # A vocabulary shard applies the mask while it selects.
+        if logits_output.deferred_argmax is not None:
+            target_predict = logits_output.deferred_argmax(sampling_info.vocab_mask)
+        elif shard is not None:
+            assert self._vocab_shard_ids is not None
+            target_predict = self._vocab_shard_argmax(
+                shard,
+                sampling_info.vocab_mask,
+                self._vocab_shard_ids[: shard.logits.shape[0]],
             )
-        target_predict = (
-            logits_output.next_token_ids
-            if logits_output.next_token_ids is not None
-            else sampling_argmax(logits)
-        )
+        elif logits_output.next_token_ids is not None:
+            if sampling_info.vocab_mask is not None:
+                raise ValueError(
+                    "precomputed greedy IDs cannot apply a vocabulary mask"
+                )
+            target_predict = logits_output.next_token_ids
+        else:
+            if sampling_info.vocab_mask is not None:
+                sampling_info.apply_vocab_mask(
+                    logits=logits,
+                    vocab_mask=sampling_info.vocab_mask,
+                )
+            target_predict = sampling_argmax(logits)
         if query_start_loc is None:
             target_predict = target_predict.reshape(bs, num_tokens_per_req)
 
@@ -440,31 +571,54 @@ class GreedySamplingBackend(SamplingBackend):
         else:
             if self.config.enable_output_logprobs and num_tokens_per_req > 1:
                 predict.copy_(target_predict.reshape(-1))
-            _verify_chain_greedy(
-                predicts=predict,
-                accept_index=accept_index,
-                accept_token_num=accept_length,
-                candidates=candidates.to(torch.int32),
-                target_predict=target_predict,
-                batch_size=bs,
-                num_draft_tokens=num_tokens_per_req,
-            )
-            # Retain normal verification cost before forcing benchmark acceptance.
+            synthetic = None
             if self.config.synthetic_acceptance_length is not None:
                 row_offset = sampling_info.batch_row_offset
-                self.write_synthetic_outputs(
-                    candidates,
-                    target_predict,
-                    self._synthetic_lengths[row_offset : row_offset + bs],
+                synthetic = self._synthetic_lengths[row_offset : row_offset + bs]
+            if (
+                candidates.is_cuda
+                and _verify_chain_greedy_cuda is error_fn
+                and synthetic is None
+            ):
+                # The verify, the forced single-token rows and the bonus in one
+                # launch. Synthetic acceptance keeps the full verify below.
+                force = sampling_info.force_single_token
+                if force is not None:
+                    row_offset = sampling_info.batch_row_offset
+                    force = force[row_offset : row_offset + bs]
+                verify_chain_greedy_finish(
                     predict,
                     accept_index,
                     accept_length,
+                    candidates.to(torch.int32),
+                    target_predict,
+                    force,
                 )
+                self.force_applied = force is not None
+            else:
+                _verify_chain_greedy(
+                    predicts=predict,
+                    accept_index=accept_index,
+                    accept_token_num=accept_length,
+                    candidates=candidates.to(torch.int32),
+                    target_predict=target_predict,
+                    batch_size=bs,
+                    num_draft_tokens=num_tokens_per_req,
+                )
+                # Retain normal verification cost before forcing benchmark acceptance.
+                if synthetic is not None:
+                    self.write_synthetic_outputs(
+                        candidates,
+                        target_predict,
+                        synthetic,
+                        predict,
+                        accept_index,
+                        accept_length,
+                    )
 
-            accept_length += 1
+                accept_length += 1
 
-        # TP-rank sync on the full verify-output triple, mirrors
-        # FlashInferSamplingBackend.verify. Per-rank argmax / accept-length
+        # TP-rank sync on the full verify-output triple. Per-rank argmax / accept-length
         # divergence (logits not bit-identical across ranks) desyncs batch
         # composition and deadlocks the model all-reduce.
         self.broadcast_verify_outputs()

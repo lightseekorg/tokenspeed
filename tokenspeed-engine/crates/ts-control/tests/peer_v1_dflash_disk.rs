@@ -1,3 +1,23 @@
+// Copyright (c) 2026 LightSeek Foundation
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 //! End-to-end multi-rank PyO3 integration tests for combining Disk-tier peer
 //! prefix sharing with DFLASH head-sharded sliding-window draft caches:
 //! 3-group layout (`draft` SWA with sink + window, `full` FullSuffix
@@ -322,8 +342,6 @@ cfg.peer_config = ts.PeerConfig(
     name="{name}",
     incarnation={incarnation},
     max_leases=16,
-    soft_pin_us=2_000_000,
-    hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000,
     min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
@@ -1373,7 +1391,6 @@ cfg.cache_groups = [
 ]
 cfg.peer_config = ts.PeerConfig(
     name="reader-host-landing", incarnation=500, max_leases=16,
-    soft_pin_us=2_000_000, hard_pin_us=10_000_000,
     lookup_timeout_us=2_000_000, min_fetch_tokens={PAGE},
     landing_tier=ts.PeerLandingTier.Host,
     max_host_landing_bytes=32 * {BLOCK_BYTES}, host_block_bytes=[{BLOCK_BYTES}] * 3, host_rank_count=1, host_ready_timeout_us=2_000_000,
@@ -1413,7 +1430,6 @@ result = ts.Scheduler(cfg)
                 tokens: Vec::new(),
                 max_tokens: 0,
                 pages: Vec::new(),
-                demote: false,
                 num_tokens: 24,
                 checkpoint: Vec::new(),
                 request_id: String::new(),

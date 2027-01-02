@@ -68,6 +68,8 @@ from tokenspeed.runtime.utils import get_colorful_logger
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.attention.dsa import DSADecodePlan
+
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
     from tokenspeed.runtime.layers.paged_attention import PagedAttention
 
@@ -121,10 +123,9 @@ class MLADecodeMetadata:
     block_page_table: torch.Tensor | None = None
     block_seq_lens: torch.Tensor | None = None
     # DSA wrapper's per-token indexer rows (``[bs * spec_num_tokens, 1]``
-    # context lengths) and their opaque ``dsa_plan`` (None when the selected
-    # kernel needs none); the dense leaf itself never reads them.
+    # context lengths) and replicated decode plan. The dense leaf reads neither.
     _dsa_seq_lens_2d: torch.Tensor | None = None
-    _dsa_plan: object | None = None
+    _dsa_plan: DSADecodePlan | None = None
     # Per-token causal KV lengths ([bs * spec_num_tokens] int32) for sparse decode.
     _dsa_kv_seq_lens: torch.Tensor | None = None
 
@@ -463,20 +464,6 @@ class MLAMetadataBackend(PagedMLABackend):
     # ------------------------------------------------------------------
     # Metadata
     # ------------------------------------------------------------------
-
-    def warmup_prefill_kernels(self) -> None:
-        """Compile the cached-prefix chunk planning an extend over a prefix
-        runs (``build_chunked_prefill_metadata_arrays``); the startup's
-        extends carry no prefix. One request's one-token prefix resolves the
-        null page's slot into a scratch index list."""
-        super().warmup_prefill_kernels()
-        prefix_lens = torch.ones(1, dtype=torch.int32, device=self.device)
-        build_chunked_prefill_metadata_arrays(
-            prefix_lens,
-            prefix_lens.cpu(),
-            torch.zeros((1, 1), dtype=torch.int32, device=self.device),
-            self.kernel_page_size,
-        )
 
     def _init_prefill_metadata(
         self,

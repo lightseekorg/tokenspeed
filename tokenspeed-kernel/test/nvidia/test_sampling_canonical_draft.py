@@ -60,6 +60,7 @@ def _reference(
     probs = softmax(logits, temperature=temperatures[slots, None])
     invalid = ~torch.isfinite(probs).all(1, keepdim=True)
     canonical = argmax(logits).long().clamp_min_(0)[:, None]
+    row_max = logits.gather(1, canonical).squeeze(1).to(torch.float32).contiguous()
     probs.masked_fill_(greedy, 0)
     probs.scatter_add_(1, canonical, greedy.float())
     probs.masked_fill_(invalid, 3.0)
@@ -79,6 +80,7 @@ def _reference(
         local_ids,
         local_scores,
         sampled,
+        row_max=row_max,
     )
     sampled.clamp_(0, logits.shape[1] - 1)
     out.copy_(torch.where(greedy[:, 0], canonical[:, 0].int(), sampled))
@@ -192,6 +194,12 @@ def test_canonical_draft_is_byte_exact(
         assert torch.equal(out[0], out[1])
         assert torch.equal(q[0].view(torch.int32), q[1].view(torch.int32))
         assert torch.equal(scratch[0], workspace.canonical.offsets)
+        if rows >= 8:
+            # Fully masked sampled rows must record the invalid sentinel.
+            mapped_cols = slice(None) if inverse is None else (inverse >= 0)
+            assert (q[1][writes[2], :, mapped_cols] == 3.0).all()
+            if not mixed:
+                assert (q[1][writes[3], :, mapped_cols] == 3.0).all()
 
     run(0)
     run(1)

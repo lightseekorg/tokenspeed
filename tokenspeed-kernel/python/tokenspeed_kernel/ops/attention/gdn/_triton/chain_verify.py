@@ -18,7 +18,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Read-only GDN chain verify in the chunked form on 16-bit tensor cores (see the GDN README)."""
+"""GDN chain verify from a read-only checkpoint, with optional retained history."""
 
 from __future__ import annotations
 
@@ -67,6 +67,28 @@ def _split_mma_scale(scale):
     power = (bits & -0x00800000).to(tl.float32, bitcast=True)
     gain = ((bits & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
     return tl.where(normal, power, scale), tl.where(normal, gain, 1.0)
+
+
+@triton.jit
+def _round_tf32(x):
+    return tl.inline_asm_elementwise(
+        "cvt.rn.tf32.f32 $0, $1;",
+        constraints="=f,f",
+        args=[x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _project_fp32_rows(rows, qk, acc):
+    # A power-of-two scale keeps the 16-bit Q/K significands exact in
+    # TF32, so only the FP32 checkpoint and history keys need a residual.
+    hi = _round_tf32(rows)
+    lo = _round_tf32(rows - hi)
+    acc = tl.dot(lo, qk, acc, input_precision="tf32")
+    return tl.dot(hi, qk, acc, input_precision="tf32")
 
 
 @triton.jit
@@ -298,7 +320,8 @@ def gdn_chain_verify_kernel(
         and q.dtype.element_ty == tl.bfloat16
         and k.dtype.element_ty == tl.bfloat16
     )
-    if SCALE_MMA:
+    FP32_CHAIN: tl.constexpr = h0.dtype.element_ty == tl.float32
+    if SCALE_MMA or FP32_CHAIN:
         sq_scale, q_gain = _split_mma_scale(r_q)
         sk_scale, k_gain = _split_mma_scale(r_k)
         gram = tl.zeros((2 * BS, BS), tl.float32)
@@ -339,7 +362,23 @@ def gdn_chain_verify_kernel(
             c_h = tl.reshape(h_tile, (BV, BK))
         else:
             c_h = tl.load(p_h0 + o_k[None, :], mask=mask_v[:, None], other=0)
-        if SCALE_MMA:
+        if FP32_CHAIN:
+            q_rows = raw_q * sq_scale[:, None]
+            k_rows = raw_k * sk_scale[:, None]
+            qk_rows = tl.reshape(
+                tl.permute(tl.join(q_rows, k_rows), (0, 2, 1)), (2 * BS, BK)
+            )
+            gram += tl.dot(qk_rows, tl.trans(k_rows), input_precision="tf32")
+            qk_t = tl.trans(qk_rows)
+            dense_products = _project_fp32_rows(c_h, qk_t, dense_products)
+            if length > 0:
+                past = tl.load(
+                    history_row[:, None] + i_h * K + o_k[None, :],
+                    history_mask[:, None],
+                    0,
+                )
+                history_qk = _project_fp32_rows(past, qk_t, history_qk)
+        elif SCALE_MMA:
             q_rows = (raw_q * sq_scale[:, None]).to(tl.bfloat16)
             k_rows = (raw_k * sk_scale[:, None]).to(tl.bfloat16)
             qk_rows = tl.reshape(
@@ -399,18 +438,19 @@ def gdn_chain_verify_kernel(
                         "bf16",
                     )
 
-    if SCALE_MMA:
+    if SCALE_MMA or FP32_CHAIN:
+        qk, kk = tl.split(tl.permute(tl.reshape(gram, (BS, 2, BS)), (0, 2, 1)))
+        hqT, hkT = tl.split(tl.reshape(dense_products, (BV, BS, 2)))
         # A product involving a current row takes that row's remaining gain.
         # Gram products have a current row on both sides.
-        qk, kk = tl.split(tl.permute(tl.reshape(gram, (BS, 2, BS)), (0, 2, 1)))
         qk *= q_gain[:, None] * k_gain[None, :]
         kk *= k_gain[:, None] * k_gain[None, :]
-        hqT, hkT = tl.split(tl.reshape(dense_products, (BV, BS, 2)))
         hqT *= q_gain[None, :]
         hkT *= k_gain[None, :]
         projection_gains = tl.reshape(tl.join(q_gain, k_gain), (1, 2 * BS))
         history_qk *= projection_gains
-        history_qk4 *= projection_gains
+        if SCALE_MMA:
+            history_qk4 *= projection_gains
 
     if HAS_RETAINED:
         if length > 0:
@@ -444,7 +484,7 @@ def gdn_chain_verify_kernel(
                     H,
                     K,
                     V,
-                    "bf16",
+                    "tf32x3" if FP32_CHAIN else "bf16",
                 )
             hqT, hkT = tl.split(tl.reshape(projections, (BV, BS, 2)))
         if MULTI_TILE_HISTORY and length > GDN_HISTORY_TILE:
@@ -468,7 +508,7 @@ def gdn_chain_verify_kernel(
                 BK,
                 1,
                 1,
-                "bf16",
+                "tf32x3" if FP32_CHAIN else "bf16",
                 1,
             )
 
@@ -478,7 +518,7 @@ def gdn_chain_verify_kernel(
     b_g = tl.where(valid, tl.maximum(-b_A * softplus_x, -1e30), 0.0)
     b_beta = tl.where(valid, 1.0 / (1.0 + tl.exp(-b_b)), 0.0)
 
-    if SCALE_MMA:
+    if SCALE_MMA or FP32_CHAIN:
         uT, b_oT = _solve_window4(b_vT, hkT, hqT, kk, qk, b_g, b_beta)
     else:
         anc = nodes[None, :] <= nodes[:, None]
@@ -552,6 +592,20 @@ def gdn_chain_verify_warm_batch_sizes(
     return list(first.values())
 
 
+def supports_fp32_retained_chain(
+    key_dim: int, value_dim: int, tokens: int, state_dtype: torch.dtype
+) -> bool:
+    # The direct solve covers one four-row bucket. K is split into
+    # power-of-two blocks, and the checkpoint has the same width as V.
+    return (
+        state_dtype == torch.float32
+        and 2 <= tokens <= 4
+        and key_dim == value_dim
+        and key_dim >= 64
+        and key_dim & (key_dim - 1) == 0
+    )
+
+
 def launch_gdn_chain_verify(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -570,9 +624,12 @@ def launch_gdn_chain_verify(
     """Launch the chain verify; see ``gdn_chain_verify`` for the contract."""
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[3]
-    if not gdn_chain_verify_supported(K, V, initial_state.dtype):
+    if not gdn_chain_verify_supported(K, V, initial_state.dtype) and not (
+        retained is not None
+        and supports_fp32_retained_chain(K, V, T, initial_state.dtype)
+    ):
         raise ValueError(
-            "the chunked chain verify reads a 16-bit state of equal key and value "
+            "the chunked chain verify requires supported state and equal key and value "
             f"head dims, a power of two from 64; got {initial_state.dtype}, {K}, {V}"
         )
     if initial_state.shape[1:] != (HV, V, K) or initial_state.stride()[1:] != (
@@ -628,7 +685,11 @@ def launch_gdn_chain_verify(
         )
     if scale is None:
         scale = K**-0.5
-    cfg = gdn_chain_verify_launch(B, HV, T)
+    # Two K16 stages keep the FP32 projection fragments in registers.
+    if initial_state.dtype == torch.float32:
+        cfg = dict(block_v=64, nk=K // 16, num_warps=1, num_stages=2)
+    else:
+        cfg = gdn_chain_verify_launch(B, HV, T)
     nk = cfg["nk"]
     BV = min(cfg["block_v"], V)
     BS = _row_bucket(T)
@@ -640,7 +701,17 @@ def launch_gdn_chain_verify(
         retained is not None
         and BS == 4
         and retained.records.shape[1] <= GDN_HISTORY_TILE.value
-        and initial_state.dtype == q.dtype == k.dtype == torch.bfloat16
+        and q.dtype == k.dtype == torch.bfloat16
+        # Limit the FP32 checkpoint to one 64 KiB transfer per head.
+        # Splitting K256 across value tiles spills the retained projections.
+        and (
+            initial_state.dtype == torch.bfloat16
+            or (
+                initial_state.dtype == torch.float32
+                and use_qk_l2norm
+                and K * V <= 16384
+            )
+        )
         and platform.is_nvidia
         and platform.arch_version >= ArchVersion(10, 0)
         and initial_state.data_ptr() % 16 == 0
@@ -649,140 +720,6 @@ def launch_gdn_chain_verify(
         and initial_state.shape[0] < 2**31
         and HV * V < 2**31
     )
-
-    fuse_first_history_tile = cfg["block_v"] == 128
-    # A full V128 panel lets one warp reuse Q/K and Gram for both halves.
-    # V64 tiles cover widths with a remaining half panel.
-    one_warp = fuse_first_history_tile and K == 128 and V % 64 == 0
-    block_v = min(64 if one_warp and V % 128 != 0 else 128, V)
-    if (
-        use_tma_state
-        and use_qk_l2norm
-        and K in (64, 128, 256)
-        and block_v in (32, 64, 128)
-        and V % block_v == 0
-    ):
-        from tokenspeed_kernel._triton import gl, gluon
-        from tokenspeed_kernel.ops.attention.gdn._triton.chain_verify_gluon import (
-            gdn_chain_verify_kernel_warp_tma,
-        )
-
-        grid = (triton.cdiv(V, block_v), B, HV)
-        # The SM103 V128 and rolling V64 kernels fit six and eleven CTAs
-        # per SM. Use the rolling tile when it can remove the extra wave.
-        rolling_supported = (
-            one_warp
-            and block_v == 128
-            and K == 128
-            and platform.arch_version == ArchVersion(10, 3)
-        )
-        tile_count = grid[0] * grid[1] * grid[2]
-        full_capacity = 6 * platform.sm_count
-        rolling_capacity = 11 * platform.sm_count
-        use_rolling = (
-            rolling_supported and full_capacity < tile_count <= rolling_capacity
-        )
-        enable_pdl = pdl_enabled()
-        warps = 1 if one_warp else 2
-        aligned_retained = (
-            one_warp
-            and (H * K + HV * (V + 1)) % 4 == 0
-            and retained.records.stride(0) % 4 == 0
-            and retained.records.data_ptr() % 16 == 0
-        )
-        launch = dict(
-            H=H,
-            HV=HV,
-            K=K,
-            V=V,
-            BV=block_v,
-            WARPS=warps,
-            FUSE_FIRST_HISTORY_TILE=fuse_first_history_tile,
-            ALIGNED_RETAINED=aligned_retained,
-            ENABLE_PDL=enable_pdl,
-            num_warps=warps,
-            **({"launch_pdl": True} if enable_pdl else {}),
-        )
-
-        def launch_panel(
-            panel_v: int, *, checkpoint_columns: int, warmup: bool
-        ) -> None:
-            rolling_panel = panel_v != block_v
-            swizzle = 64 if checkpoint_columns == 32 or rolling_panel else 128
-            state_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
-                initial_state,
-                [1, 1, panel_v, checkpoint_columns],
-                gl.NVMMASharedLayout(swizzle, 16, rank=4),
-            )
-            upper_desc = None
-            if checkpoint_columns != K:
-                upper_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
-                    initial_state,
-                    [1, 1, panel_v, 64],
-                    gl.NVMMASharedLayout(128, 16, rank=4),
-                )
-            elif rolling_panel:
-                # Keep the measured rolling specialization's argument layout.
-                upper_desc = state_desc
-            args = (
-                q,
-                k,
-                v,
-                a,
-                b,
-                A_log,
-                dt_bias,
-                o,
-                state_desc,
-                initial_state_indices,
-                retained.records,
-                retained.slots,
-                retained.previous_rows,
-                retained.previous_lengths,
-                retained.records.stride(0),
-                retained.records.shape[0],
-                scale,
-                T,
-                q.stride(1),
-                k.stride(1),
-                v.stride(1),
-                a.stride(1),
-                b.stride(1),
-                upper_desc,
-            )
-            aligned_first_value = (
-                rolling_panel
-                and v.dtype == torch.bfloat16
-                and v.stride(1) % 8 == 0
-                and v.data_ptr() % 16 == 0
-            )
-            # With epsilon, the finite rsqrt lies between 2**-64 and
-            # 2**10. The bounded scale then keeps its split power in BF16.
-            options = {
-                "ALIGNED_FIRST_VALUE": aligned_first_value,
-                "PACKED_QK_SCALE": rolling_panel and 2.0**-32 <= abs(scale) <= 2.0**32,
-            }
-            if rolling_panel:
-                options["maxnreg"] = 168
-            if warmup:
-                gdn_chain_verify_kernel_warp_tma.warmup(
-                    *args, grid=grid, **launch, **options
-                )
-            else:
-                gdn_chain_verify_kernel_warp_tma[grid](*args, **launch, **options)
-
-        if is_warming_up():
-            launch_panel(block_v, checkpoint_columns=K, warmup=True)
-            if rolling_supported:
-                launch_panel(64, checkpoint_columns=K, warmup=True)
-                launch_panel(block_v, checkpoint_columns=32, warmup=True)
-        one_wave = rolling_supported and tile_count <= full_capacity
-        launch_panel(
-            64 if use_rolling else block_v,
-            checkpoint_columns=32 if one_wave else K,
-            warmup=False,
-        )
-        return o
 
     def state_descriptor(block_v: int, block_k: int):
         if not use_tma_state:
@@ -838,7 +775,7 @@ def launch_gdn_chain_verify(
         and retained.records.shape[1] > GDN_HISTORY_TILE.value,
         **({"launch_pdl": True} if enable_pdl else {}),
     )
-    if is_warming_up():
+    if is_warming_up() and initial_state.dtype != torch.float32:
         # Compile every reachable tier using the actual operand types, pointer
         # alignment and strides. Warmup does not launch or touch caller buffers.
         batches = {

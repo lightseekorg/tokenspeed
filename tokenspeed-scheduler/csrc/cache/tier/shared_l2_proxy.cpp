@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "cache/coordinator/cache_coordinator.h"
 #include "utils.h"
 
 namespace tokenspeed {

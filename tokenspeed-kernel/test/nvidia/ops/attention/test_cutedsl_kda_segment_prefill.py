@@ -23,9 +23,9 @@
 import pytest
 import tokenspeed_kernel.ops.attention.kda.cute_dsl as cutedsl_op
 import torch
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.ops.attention.kda import (
     KdaPrefillCapacity,
-    _attention_format_signature,
     build_kda_prefill_plan,
     kda_paged_prefill,
     refresh_kda_prefill_plan,
@@ -91,7 +91,7 @@ def _selected():
     return select_kernel(
         "attention",
         "kda_paged_prefill",
-        _attention_format_signature(q=probe, k=probe, v=probe),
+        attention_format_signature(q=probe, k=probe, v=probe),
         solution="cutedsl_kda",
     ).name
 

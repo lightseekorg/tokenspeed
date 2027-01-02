@@ -35,14 +35,17 @@ Dependencies are split by purpose:
   that backend, such as kernel libraries and Mooncake.
 
 Both files are combined into install_requires and recorded in wheel
-metadata. During a source or editable build, the native build step also
-installs the core backend file before compiling. Third-party dependencies are
-installed by the outer package installer from the generated metadata. They are
-not optional despite being kept in a separate file.
+metadata. Isolated PEP 517 wheel and editable builds receive the selected
+backend's native build requirements from ``_build_backend.py`` and skip the
+nested pip install; legacy direct ``setup.py`` invocations install the CUDA
+core requirements before compiling. Third-party dependencies are installed by
+the outer package installer from the generated metadata. They are not optional
+despite being kept in a separate file.
 
 TOKENSPEED_KERNEL_CUDA_VARIANT=cu129 selects CUDA 12 CuTe metadata and omits
 CUDA-13-only KDA AOT. The outer installer supplies these dependencies, so the
-cu129 build skips the nested pip install.
+cu129 build omits them from the PEP 517 build hooks and skips the nested pip
+install.
 
 Kernel compilation
 ==================
@@ -54,8 +57,8 @@ identity, so CUDA 12/13 and architecture changes invalidate them in either
 direction. The cu129 source recipe always rebuilds its in-tree CUDA kernels.
 """
 
-import ctypes
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -64,6 +67,7 @@ import shutil
 import site
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,9 +82,36 @@ ROOT = Path(__file__).resolve().parent
 REQUIREMENTS_DIR = ROOT / "requirements"
 THIRDPARTY_DIR = ROOT / "tokenspeed_kernel" / "thirdparty"
 BASE_VERSION = "0.1.5"
-BACKEND_ENV = "TOKENSPEED_KERNEL_BACKEND"
-VALID_BACKENDS = {"cuda", "rocm", "npu"}
 DEFAULT_CUDA_ARCHS = ("100a", "103a")
+
+
+def _load_build_backend():
+    backend_path = ROOT / "_build_backend.py"
+    module = sys.modules.get("_build_backend")
+    if (
+        module is not None
+        and getattr(module, "__file__", None) is not None
+        and Path(module.__file__).resolve() == backend_path
+    ):
+        return module
+    spec = importlib.util.spec_from_file_location(
+        "_tokenspeed_kernel_build_backend", backend_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load build backend from {backend_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_build_backend = _load_build_backend()
+BACKEND_ENV = _build_backend.BACKEND_ENV
+VALID_BACKENDS = _build_backend.VALID_BACKENDS
+SKIP_NESTED_PIP_ENV = _build_backend.SKIP_NESTED_PIP_ENV
+_is_cuda_platform = _build_backend._is_cuda_platform
+_is_rocm_platform = _build_backend._is_rocm_platform
+_selected_backend = _build_backend._selected_backend
+_read_requirements = _build_backend._read_requirements
 
 # CUDA kernels source and output directories
 CUDA_CSRC_DIR = THIRDPARTY_DIR / "cuda" / "csrc"
@@ -195,102 +226,6 @@ def _package_version() -> str:
         return BASE_VERSION
 
     return f"{BASE_VERSION}.dev{_version_date()}+git{_git_sha()}"
-
-
-def _is_cuda_platform() -> bool:
-    def toolkit_available() -> bool:
-        if shutil.which(NVCC) is not None:
-            return True
-        cuda_home = Path(CUDA_HOME)
-        return (cuda_home / "bin" / "nvcc").exists()
-
-    for lib_name in ("libcuda.so.1", "libcuda.so"):
-        try:
-            libcuda = ctypes.CDLL(lib_name)
-            break
-        except OSError:
-            pass
-    else:
-        return toolkit_available()
-
-    try:
-        if libcuda.cuInit(0) != 0:
-            return toolkit_available()
-        count = ctypes.c_int()
-        if libcuda.cuDeviceGetCount(ctypes.byref(count)) != 0:
-            return toolkit_available()
-        if count.value > 0:
-            return True
-    except AttributeError:
-        pass
-
-    return toolkit_available()
-
-
-def _is_rocm_platform() -> bool:
-    rocm_env_names = (
-        "ROCM_HOME",
-        "ROCM_PATH",
-        "ROCM_VERSION",
-        "HIP_PATH",
-        "HIP_PLATFORM",
-    )
-    if any(os.environ.get(name) for name in rocm_env_names):
-        return True
-    if shutil.which("hipcc") is not None:
-        return True
-    if Path("/dev/kfd").exists():
-        return True
-    return Path("/opt/rocm").exists()
-
-
-def _selected_backend() -> str:
-    override = os.environ.get(BACKEND_ENV, "").strip().lower()
-    if override:
-        if override not in VALID_BACKENDS:
-            valid = ", ".join(sorted(VALID_BACKENDS))
-            raise RuntimeError(f"{BACKEND_ENV} must be one of: {valid}")
-        return override
-
-    if _is_cuda_platform():
-        return "cuda"
-    if _is_rocm_platform():
-        return "rocm"
-
-    raise RuntimeError(
-        "Unable to detect CUDA or ROCm for tokenspeed_kernel dependencies. "
-        f"Set {BACKEND_ENV}=cuda, {BACKEND_ENV}=rocm, or {BACKEND_ENV}=npu."
-    )
-
-
-def _read_requirements(path: Path, seen=None) -> list[str]:
-    seen = seen or set()
-    path = path.resolve()
-    if path in seen:
-        return []
-    seen.add(path)
-
-    requirements = []
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        include = None
-        if line.startswith("-r ") or line.startswith("--requirement "):
-            include = line.split(maxsplit=1)[1]
-        elif line.startswith("-r") and len(line) > 2:
-            include = line[2:].strip()
-        elif line.startswith("--requirement="):
-            include = line.split("=", maxsplit=1)[1].strip()
-        if include:
-            requirements.extend(_read_requirements(path.parent / include, seen))
-            continue
-        if line.startswith("-"):
-            # Installer options such as --extra-index-url are not valid
-            # project dependency metadata.
-            continue
-        requirements.append(line)
-    return requirements
 
 
 def _selected_install_requires() -> list[str]:
@@ -432,9 +367,9 @@ KERNEL_GROUPS = [
         ],
         [],
         # -I marlin_moe/include first: the vendored Marlin GEMM only needs a
-        # tiny scalar_type.hpp + dtype-alias prelude (a trimmed drop-in), not
-        # the full sgl_kernel stack. -std=c++20 for scalar_type's constexpr;
-        # nvcc keeps the last -std, overriding the global c++17.
+        # tiny scalar_type.hpp + dtype-alias prelude (a trimmed drop-in).
+        # -std=c++20 is for scalar_type's constexpr; nvcc keeps the last -std,
+        # overriding the global c++17.
         [
             f"-I{CUDA_CSRC_DIR / 'marlin_moe' / 'include'}",
             "-std=c++20",
@@ -944,6 +879,9 @@ class CudaKernelBuilder:
             return False
 
     def run(self):
+        self.build_to(CUDA_OBJS_DIR)
+
+    def build_to(self, output: Path):
         self._prepare_cuda_toolchain_env()
         max_jobs = int(os.environ.get("MAX_JOBS", min(os.cpu_count() or 1, 16)))
         total_sources = sum(len(entry[1]) for entry in self.kernel_groups)
@@ -956,6 +894,8 @@ class CudaKernelBuilder:
             "-std=c++17",
             "-O3",
             "-DNDEBUG",
+            # Emit type schemas from the same typed exports as the launchers.
+            "-DTVM_FFI_DLL_EXPORT_INCLUDE_METADATA=1",
             "-use_fast_math",
             "--expt-relaxed-constexpr",
             "--compiler-options=-fPIC",
@@ -969,14 +909,14 @@ class CudaKernelBuilder:
         build_identity = self._build_identity(nvcc_flags, include_dirs, ldflags)
 
         # Ensure output directory exists
-        CUDA_OBJS_DIR.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True)
 
         stale_groups = []
         skipped_groups = 0
         for entry in self.kernel_groups:
             name, sources, extra_ldflags = entry[0], entry[1], entry[2]
             extra_cflags = entry[3] if len(entry) > 3 else []
-            out_dir = CUDA_OBJS_DIR / name
+            out_dir = output / name
             out_dir.mkdir(parents=True, exist_ok=True)
             so_path = out_dir / f"{name}.so"
             identity_path = out_dir / "build-identity.json"
@@ -1103,6 +1043,42 @@ class BuildKernels(build_ext):
         CudaKernelBuilder(KERNEL_GROUPS, verbose=verbose).run()
 
 
+class BuildReload(Command):
+    description = "Publish selected CUDA groups for ts reload-forward"
+    user_options = [("groups=", None, "Comma-separated CUDA kernel group names")]
+
+    def initialize_options(self):
+        self.groups = None
+
+    def finalize_options(self):
+        requested = {name.strip() for name in (self.groups or "").split(",")}
+        unknown = requested - {entry[0] for entry in KERNEL_GROUPS}
+        if unknown:
+            raise ValueError(
+                f"Expected --groups with known CUDA groups, got {sorted(unknown)}"
+            )
+        self.groups = [entry for entry in KERNEL_GROUPS if entry[0] in requested]
+
+    def run(self):
+        if _selected_backend() != "cuda":
+            raise RuntimeError("build_reload requires the CUDA backend")
+        root = Path(os.environ.get("TOKENSPEED_RELOAD_DIR", ""))
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError(
+                "Set TOKENSPEED_RELOAD_DIR to an existing absolute directory"
+            )
+        if root.resolve().is_relative_to(CUDA_OBJS_DIR.resolve()):
+            raise ValueError("Publish outside the installed CUDA library directory")
+        _ensure_cuda_compiler()
+        # Build from scratch (including header edits). A failed compile or
+        # link leaves every published library and the installed package intact.
+        with tempfile.TemporaryDirectory(dir=root) as directory:
+            staging = Path(directory)
+            CudaKernelBuilder(self.groups, verbose=bool(self.verbose)).build_to(staging)
+            for name, *_ in self.groups:
+                (staging / name / f"{name}.so").replace(root / f"{name}.so")
+
+
 class BuildNative(Command):
     description = "Build CUDA kernels"
     user_options = []
@@ -1115,10 +1091,11 @@ class BuildNative(Command):
 
     def run(self):
         backend = _selected_backend()
-        _install_backend_build_requirements(getattr(self, "verbose", False))
         if backend != "cuda":
             print("CUDA backend not selected; skipping CUDA kernel build")
             return
+        if not os.environ.get(SKIP_NESTED_PIP_ENV):
+            _install_backend_build_requirements(getattr(self, "verbose", False))
 
         self.run_command("build_ext")
 
@@ -1224,6 +1201,7 @@ setup(
     },
     cmdclass={
         "build_native": BuildNative,
+        "build_reload": BuildReload,
         "build_ext": BuildKernels,
         "build_py": BuildPyWithBuild,
         "editable_wheel": EditableWheelWithBuild,

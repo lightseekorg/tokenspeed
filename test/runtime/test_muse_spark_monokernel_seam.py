@@ -46,7 +46,10 @@ from tokenspeed.runtime.execution.output_layout import (  # noqa: E402
     ForwardOutputLayout,
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention  # noqa: E402
-from tokenspeed.runtime.models import muse_spark  # noqa: E402
+from tokenspeed.runtime.models import (  # noqa: E402
+    muse_spark,
+    muse_spark_monokernel,
+)
 from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     HIDDEN,
     MAX_ROWS,
@@ -56,7 +59,9 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     OTHER_SHAPES,
     SCALED_KV,
     CompiledLaunches,
+    MuseSparkMonokernelLayer,
     MuseSparkMonokernelState,
+    _launches,
     enable_decode_monokernels,
     hands_whole_rows,
     kv_reasons,
@@ -64,6 +69,7 @@ from tokenspeed.runtime.models.muse_spark_monokernel import (  # noqa: E402
     projection_hand_off,
     reserve_monokernel_heap,
     row_lengths,
+    takes_fronts,
     takes_monokernels,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict  # noqa: E402
@@ -301,6 +307,7 @@ class _UnpackedLayer(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.fused = None
+        self.front = None
 
 
 def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
@@ -343,6 +350,10 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
         model.layers[index].fused = FusedDecodeLayer(
             decode=None, weights=None, scratch_pairs=4096 + index, late_weights=None
         )
+    for index in (0, 61):
+        model.layers[index].front = FusedDecodeLayer(
+            decode=None, weights=None, scratch_pairs=5000 + index, late_weights=None
+        )
     model.layers_to_capture = taps
     monkeypatch.setattr(_iris, "_reserved", {})
     reserve_monokernel_heap(model)
@@ -366,17 +377,111 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     monkeypatch.setattr(_iris, "existing_context", Heap)
     monkeypatch.setattr(_iris, "IrisGroup", Group)
     monkeypatch.setitem(global_server_args_dict, "monokernel_stuck_record_dir", None)
-    fused = {i: layer.fused for i, layer in enumerate(model.layers) if layer.fused}
-    state = MuseSparkMonokernelState(fused, None, None, 0, taps)
-    assert state.scratch.numel() == 4096 + 60
+    fused, fronts = _launches(model)
+    state = MuseSparkMonokernelState(fused, fronts, None, None, 0, taps)
+    assert state.scratch.numel() == 5000 + 61
     assert len(state.tap_slots) == stored
     assert sum(allocated) == reserved
-    assert allocated == [_iris.allocation_bytes((4096 + 60,), torch.int64)]
+    assert allocated == [_iris.allocation_bytes((5000 + 61,), torch.int64)]
     if stored:
         assert state.taps.shape == (MAX_ROWS, stored, HIDDEN)
         assert state.taps.device.type == "cuda"
     else:
         assert state.taps is None
+
+
+def test_only_the_last_layers_front_takes_over_from_a_launch() -> None:
+    """Layer 60 hands its owned columns and layer 61's projection to layer
+    61's front. Layer 0's front hands nothing to layer 1: layer 1 projects
+    its own q | k | v, or it would read what layer 60 wrote for layer 61 in
+    the step before (both use the same copy)."""
+    fused = dict.fromkeys(range(1, 61))
+    served = MuseSparkMonokernelState.served_layers(fused, dict.fromkeys((0, 61)))
+    assert sorted(served) == list(range(1, 62))
+    proj = torch.arange(2)
+    for rows in (8, 16):
+        assert projection_hand_off(1, rows, served, proj)[0] is None
+        assert projection_hand_off(60, rows, served, proj)[1] == proj[1]
+        assert projection_hand_off(61, rows, served, proj)[0] == proj[1]
+        assert projection_hand_off(0, rows, served, proj)[0] is None
+    assert not hands_whole_rows(60, served, frozenset(), False)
+    assert hands_whole_rows(60, served, frozenset({61}), False)
+    # Without a front for the last layer the regular one takes whole rows.
+    served = MuseSparkMonokernelState.served_layers(fused, dict.fromkeys((0,)))
+    assert sorted(served) == list(range(1, 61))
+    assert hands_whole_rows(60, served, frozenset(), False)
+
+
+@pytest.mark.parametrize("packed", [(), (0,), (61,), (0, 61)])
+def test_the_fronts_launch_together_or_not_at_all(monkeypatch, packed) -> None:
+    """Launches one after another use the mailbox copies of even and odd
+    layers in turn, over the end of a step too. With one front alone layer
+    60 and the next step's layer 0, or layer 61 and the next step's layer 1,
+    would use the same copy."""
+    from tokenspeed_kernel.ops.model.muse_spark.monokernel import FusedDecodeLayer
+
+    def launch() -> FusedDecodeLayer:
+        return FusedDecodeLayer(
+            decode=None, weights=None, scratch_pairs=1, late_weights=None
+        )
+
+    model = torch.nn.Module()
+    model.config, model.mapping = _config(), _mapping(8, 1)
+    model.layers = torch.nn.ModuleList(_UnpackedLayer() for _ in range(62))
+    boundary = [muse_spark_monokernel.BOUNDARY_LAYER]
+    for name, make in {
+        "prepare_layer": lambda m, i: boundary if i in (0, 61) else launch(),
+        "prepare_front": lambda m, i: launch() if i in packed else None,
+        "reserve_monokernel_heap": lambda m: None,
+    }.items():
+        monkeypatch.setattr(muse_spark_monokernel, name, make)
+    enable_decode_monokernels(model)
+    fused, fronts = _launches(model)
+    order = sorted({**fused, **fronts})
+    assert sorted(fronts) == ([0, 61] if packed == (0, 61) else [])
+    assert all((a + b) % 2 for a, b in zip(order, order[1:] + order[:1]))
+
+
+def test_the_launches_alternate_the_copies_over_steps_of_any_width() -> None:
+    """The front launches run in steps of one request only. Whatever the next
+    step's number of requests, its first launch must not use the mailbox copy
+    of the launch before it."""
+    assert takes_fronts(8, _ctx(ForwardMode.DECODE, 1, 8))
+    assert not takes_fronts(16, _ctx(ForwardMode.DECODE, 2, 16))
+    assert not takes_fronts(8, _ctx(ForwardMode.EXTEND, 1, 8))
+    fused, fronts = dict.fromkeys(range(1, 61)), dict.fromkeys((0, 61))
+    for has_fronts in (True, False):
+        state = MuseSparkMonokernelState.__new__(MuseSparkMonokernelState)
+        state.has_fronts = has_fronts
+        numbers = {}
+        for requests in (1, 2):
+            launching = {**fused, **(fronts if has_fronts and requests == 1 else {})}
+            numbers[requests] = [
+                state.launch_number(i, requests) for i in sorted(launching)
+            ]
+            assert numbers[requests] == list(range(len(launching)))
+        for step in (1, 2):
+            for after in (1, 2):
+                assert (numbers[step][-1] + numbers[after][0]) % 2
+
+
+def test_a_front_launch_never_leaves_a_handed_over_step_to_the_regular_code() -> None:
+    """After layer 60 handed its columns over, the residual rows that layer
+    61 gets are old. A front that cannot launch must then fail, not return
+    None. It returns None only for forwards in which no layer launches."""
+    layer = MuseSparkMonokernelLayer.__new__(MuseSparkMonokernelLayer)
+    layer.layer_id, layer.front, layer.monokernel_state = 61, object(), None
+    rows = torch.zeros(8, 16)
+    decode = _ctx(ForwardMode.DECODE, 1, 8)
+    prefill = _ctx(ForwardMode.EXTEND, 1, 8)
+    assert layer.decode_front(rows, prefill, None, None) is None
+    with pytest.raises(RuntimeError, match="before its launch state"):
+        layer.decode_front(rows, decode, None, None)
+    layer.monokernel_state = object()
+    with pytest.raises(RuntimeError, match="FP8 copy"):
+        layer.decode_front(rows, decode, rows, (rows, rows))
+    layer.front = None
+    assert layer.decode_front(rows, decode, None, None) is None
 
 
 def test_an_fp8_kv_cache_takes_the_kernels(monkeypatch) -> None:

@@ -418,12 +418,13 @@ class K3IrisState:
             self.two_shot_peer_addresses = tuple(
                 base + offset for base in peers.addresses[:8]
             )
-        # FP8 scale rendezvous: -1 row maxima, zero counter; every launch restores this.
+        # FP8 scale rendezvous: two banks of -1 row maxima, then the launch epoch;
+        # every launch empties the bank its successor reads.
         self._latent_fp8_sync = (
             torch.cat(
                 (
                     torch.full(
-                        (_K3_LATENT_SYNC_ROWS,),
+                        (2 * _K3_LATENT_SYNC_ROWS,),
                         -1,
                         dtype=torch.int32,
                         device=all_reduce.device,

@@ -38,48 +38,18 @@ from tokenspeed_kernel_amd._triton import tl, triton
 @dataclass(frozen=True)
 class FnSpecs:
     name: str
-    fn: object
-    fn_arg_names: tuple[str, ...]
-    fn_arg_do_not_specialize: tuple[str, ...] = tuple()
     reduction_n: int = 1
 
     @staticmethod
     def default():
-        return FnSpecs("dflt", None, tuple())
+        return FnSpecs("dflt")
 
 
 @dataclass(frozen=True)
 class FusedActivation:
     specs: FnSpecs = FnSpecs.default()
+    # SwiGLU takes (alpha, limit, beta), SiTU (beta, linear_beta).
     fn_args: tuple[object, ...] = tuple()
-
-
-# swiglu
-# ---------------------------------------------------------------------------- #
-@triton.jit
-def _swiglu_clip(x, limit, clip_lower: tl.constexpr):
-    res = tl.minimum(x, limit)
-    if clip_lower:
-        res = tl.maximum(-limit, res)
-    return res
-
-
-@triton.jit
-def _compute_swiglu(gelu, linear, scale, alpha, limit):
-    gelu = gelu.to(tl.float32) * scale
-    if limit is not None:
-        gelu = _swiglu_clip(gelu, limit, clip_lower=False)
-    linear = linear.to(tl.float32) * scale
-    if limit is not None:
-        linear = _swiglu_clip(linear, limit, clip_lower=True)
-    s = gelu / (1 + tl.exp(-alpha * gelu))
-    return tl.fma(s, linear, s)
-
-
-@triton.jit(repr=lambda _: "_swiglu")
-def swiglu_fn(input, alpha, limit):
-    gelu, linear = tl.split(tl.reshape(input, (input.shape[0], input.shape[1] // 2, 2)))
-    return _compute_swiglu(gelu, linear, 1.0, alpha, limit)
 
 
 # data types
@@ -124,35 +94,9 @@ DataType: TypeAlias = IntegerType | FloatType
 # ---------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class StridedLayout:
-    major_dim: int = -1
-
-    def __post_init__(self):
-        if not isinstance(self.major_dim, int):
-            raise TypeError(
-                f"StridedLayout(major_dim=...) must be an int, got {type(self.major_dim)}"
-            )
-
     @property
     def name(self):
         return "STRIDED"
-
-    def order(self, rank: int) -> list[int]:
-        """
-        Returns the minor->major dimension order for a given tensor rank.
-
-        `self.major_dim` supports negative indexing (like Python).
-        """
-        if rank <= 0:
-            return []
-        if not (-rank <= self.major_dim < rank):
-            raise ValueError(
-                f"Invalid StridedLayout.major_dim={self.major_dim} for rank={rank}"
-            )
-        major_dim = self.major_dim if self.major_dim >= 0 else self.major_dim + rank
-        base = list(reversed(range(rank)))
-        idx = base.index(major_dim)
-        base[0], base[idx] = base[idx], base[0]
-        return base
 
 
 # storage
@@ -276,10 +220,7 @@ def wrap_torch_tensor(
     if shape_max is None:
         shape_max = list(shape)
     if layout is None:
-        # For a strided (dense) tensor we only track which dimension has unit stride.
-        # This is consistent with how we expand `shape` for packed sub-byte dtypes.
-        major_dim = torch_tensor.stride().index(1) if 1 in torch_tensor.stride() else -1
-        layout = StridedLayout(major_dim=major_dim - torch_tensor.ndim)
+        layout = StridedLayout()
     return Tensor(
         Storage(torch_tensor, layout), dtype=dtype, shape=shape, shape_max=shape_max
     )
@@ -324,8 +265,6 @@ class RaggedTensorMetadata:
     # NOTE 2: because the size of `block_schedule_data[k]` is data-dependent, we pad it with -1s
     # up to an user-provided upper bound
     block_schedule_data: torch.Tensor
-    # expected slice size (for heuristics)
-    expected_slice_size: int | None = None
     # divisibility hint for values in `slice_sizes`
     slice_sizes_divisibility: int = None
 

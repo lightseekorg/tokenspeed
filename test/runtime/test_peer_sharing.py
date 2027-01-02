@@ -160,6 +160,7 @@ def _setup():
         num_host_lcm_blocks=NUM_LCM_BLOCKS,
         block_alignment=1,
         align_host_buffer=False,
+        host_l2_allocator=None,
     )
     field_addresses = {
         field.field_id: device.data_ptr() + field.device_block_zero_offset_bytes
@@ -296,6 +297,7 @@ def _peer_args(**overrides) -> ServerArgs:
     attention-DP ranks, as ``validate_peer_prefix_options`` reads them."""
     args = object.__new__(ServerArgs)
     args.peer_prefix_port = 7100
+    args.peer_prefix_preconnect = False
     args.peer_prefix_answer_timeout_ms = 50
     args.peer_prefix_min_fetch_tokens = 256
     args.peer_prefix_landing_tier = "host"
@@ -423,59 +425,26 @@ def test_decode_exporter_needs_no_landing_credits(host_blocks):
     assert (holder.max_host_landing_bytes, holder.host_ready_timeout_us) == (0, 0)
 
 
-def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeout():
+@pytest.mark.parametrize("is_reader", [False, True])
+@pytest.mark.parametrize(
+    "answer_timeout_ms,host_ready_timeout_us",
+    [(50, 5_050_000), (1000, 6_000_000), (5000, 10_000_000)],
+)
+def test_peer_scheduler_timeouts(is_reader, answer_timeout_ms, host_ready_timeout_us):
     pytest.importorskip("tokenspeed_engine.scheduler")
-    base = {
-        "name": "10.0.0.2:7100",
-        "incarnation": 3,
-        "min_fetch_tokens": 256,
-        "host_pool_bytes": 409600,
-        "host_block_bytes": [4096],
-        "host_rank_count": 1,
-        "versioned_shards": False,
-    }
-    # 50 ms: soft_pin = max(2.0, 2*0.05 + 2.0) = 2.1s, host_ready = max(5.0, 0.05 + 5.0) = 5.05s
-    low = peer_scheduler_config(is_reader=True, answer_timeout_ms=50, **base)
-    assert low.soft_pin_us == 2_100_000
-    assert low.host_ready_timeout_us == 5_050_000
-    assert low.lookup_timeout_us == 50_000
-
-    # 1000 ms: soft_pin = 4.0s, host_ready = 6.0s
-    mid = peer_scheduler_config(is_reader=True, answer_timeout_ms=1000, **base)
-    assert mid.soft_pin_us == 4_000_000
-    assert mid.host_ready_timeout_us == 6_000_000
-    assert mid.lookup_timeout_us == 1_000_000
-
-    # 5000 ms: soft_pin = 12.0s (> 2.0s hardcoded floor!), host_ready = 10.0s
-    high = peer_scheduler_config(is_reader=True, answer_timeout_ms=5000, **base)
-    assert high.soft_pin_us == 12_000_000
-    assert high.host_ready_timeout_us == 10_000_000
-    assert high.lookup_timeout_us == 5_000_000
-
-    # An export-only holder scales soft_pin without dropping below the 2 s SOFT_PIN_S
-    # floor or exceeding HARD_PIN_S, while leaving host_ready_timeout_us == 0.
-    dev_low = peer_scheduler_config(is_reader=False, answer_timeout_ms=50, **base)
-    assert dev_low.soft_pin_us == 2_200_000
-    assert dev_low.host_ready_timeout_us == 0
-
-    dev_mid = peer_scheduler_config(is_reader=False, answer_timeout_ms=1000, **base)
-    assert dev_mid.soft_pin_us == 6_000_000
-    assert dev_mid.host_ready_timeout_us == 0
-
-    dev_high = peer_scheduler_config(is_reader=False, answer_timeout_ms=5000, **base)
-    assert dev_high.soft_pin_us == 22_000_000
-    assert dev_high.host_ready_timeout_us == 0
-
-    # Large answer timeouts clamp soft_pin to HARD_PIN_S (30 s) so a Pin never
-    # shortens a lease and RECORD_LIFETIME_S always outlives it.
-    dev_clamped = peer_scheduler_config(
-        is_reader=False, answer_timeout_ms=12000, **base
+    config = peer_scheduler_config(
+        name="10.0.0.2:7100",
+        incarnation=3,
+        answer_timeout_ms=answer_timeout_ms,
+        min_fetch_tokens=256,
+        is_reader=is_reader,
+        host_pool_bytes=409600,
+        host_block_bytes=[4096],
+        host_rank_count=1,
+        versioned_shards=False,
     )
-    assert dev_clamped.soft_pin_us == 30_000_000 == dev_clamped.hard_pin_us
-    host_clamped = peer_scheduler_config(
-        is_reader=True, answer_timeout_ms=20000, **base
-    )
-    assert host_clamped.soft_pin_us == 30_000_000 == host_clamped.hard_pin_us
+    assert config.lookup_timeout_us == answer_timeout_ms * 1000
+    assert config.host_ready_timeout_us == (host_ready_timeout_us if is_reader else 0)
 
 
 @pytest.mark.parametrize(
@@ -491,6 +460,45 @@ def test_peer_scheduler_config_scales_soft_pin_and_host_ready_with_answer_timeou
 def test_peer_sharing_refuses_what_it_does_not_run_with(overrides, refused):
     with pytest.raises(ValueError, match=refused):
         _peer_args(**overrides).validate_peer_prefix_options()
+
+
+@pytest.mark.parametrize("role", ["null", "prefill", "decode"])
+@pytest.mark.parametrize("saver", [False, True])
+@pytest.mark.parametrize("preconnect", [False, True])
+def test_preconnect_does_not_restrict_existing_peer_roles(role, saver, preconnect):
+    make = _memory_peer_args if saver else _peer_args
+    args = make(disaggregation_mode=role, peer_prefix_preconnect=preconnect)
+    args.validate_peer_prefix_options()
+
+
+@pytest.mark.parametrize("role, expected", [("decode", True), ("prefill", False)])
+def test_requested_preconnect_warns_only_for_non_readers(role, expected, monkeypatch):
+    from tokenspeed.runtime.utils import server_args
+
+    args = _memory_peer_args(disaggregation_mode=role, peer_prefix_preconnect=True)
+    warnings = []
+    monkeypatch.setattr(server_args.logger, "warning", warnings.append)
+    args.validate_peer_prefix_options()
+    assert (
+        any("Skipping --peer-prefix-preconnect" in msg for msg in warnings) is expected
+    )
+
+
+def test_preconnect_without_peer_does_not_enable_sharing():
+    args = _peer_args(
+        peer_prefix_port=None,
+        peer_prefix_landing_tier=None,
+        peer_prefix_preconnect=True,
+    )
+    args.validate_peer_prefix_options()
+    assert args.peer_prefix_port is None
+
+
+def test_preconnect_keeps_the_peer_layout_checks():
+    with pytest.raises(ValueError, match="--disable-prefix-caching"):
+        _peer_args(
+            enable_prefix_caching=False, peer_prefix_preconnect=True
+        ).validate_peer_prefix_options()
 
 
 def _memory_peer_args(**overrides) -> ServerArgs:

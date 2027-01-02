@@ -27,8 +27,6 @@ can be captured in a CUDA graph once and replayed for any round. Tables and
 state are contiguous CUDA tensors; ``frontier`` and the rows of
 ``top_scores`` may be strided."""
 
-import functools
-
 import torch
 from tokenspeed_kernel.thirdparty.cuda._prebuilt import load_prebuilt_library
 
@@ -41,7 +39,6 @@ __all__ = [
 ]
 
 
-@functools.cache
 def _module():
     return load_prebuilt_library("eagle_harness_policy")
 
@@ -190,6 +187,8 @@ def eagle_harness_policy_select_verify(
     verify_f64: torch.Tensor,
     tree_depth: int,
     exec_mode: int,
+    seq: torch.Tensor | None = None,
+    verify_host: torch.Tensor | None = None,
 ) -> None:
     """A tree round's cumulative ranked scores and verify width. The scores
     of ``t = top_scores[:live rows, :verify count]`` (fp32, unit column
@@ -201,7 +200,11 @@ def eagle_harness_policy_select_verify(
     the next before the verify is sized; the width is booked into ``hist``
     and the ``recent`` widths. ``verify_i32`` / ``verify_f64`` hold per batch
     size and interval the tier and the stability thresholds; ``interval_f64``
-    the cost deltas after the stop thresholds."""
+    the cost deltas after the stop thresholds. No host mirror of the width
+    (``verify_host``): CUDA rounds chain on the device, so the host never
+    reads it."""
+    if seq is not None or verify_host is not None:
+        raise ValueError("eagle_harness: no verify_host mirror on CUDA")
     _module().eagle_harness_policy_select_verify(
         state,
         recent,
@@ -224,3 +227,8 @@ def _select_verify_max_rows() -> int:
 
 
 eagle_harness_policy_select_verify.max_rows = _select_verify_max_rows
+# The tree-round ops ignore the state's verify cap word
+# (eagle_harness_policy_verify_cap_supported).
+eagle_harness_policy_begin_round.verify_cap = False
+eagle_harness_policy_decide_tree.verify_cap = False
+eagle_harness_policy_select_verify.verify_cap = False

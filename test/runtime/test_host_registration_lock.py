@@ -184,3 +184,38 @@ class TestHostRegistrationLock(unittest.TestCase):
                 raise RuntimeError("registration failed")
         with self.lock.open("r+") as stream:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_falls_back_to_tmp_when_xdg_parent_is_missing(self):
+        """Fall back to /tmp when XDG_RUNTIME_DIR has a missing parent."""
+        missing_runtime = self.root / "missing_parent" / "run_uid"
+        os.environ["XDG_RUNTIME_DIR"] = str(missing_runtime)
+        fallback_dir = Path(f"/tmp/tokenspeed-host-register-{os.getuid()}")
+        existed_before = fallback_dir.exists()
+        lock_name = f"tokenspeed-test-missing-xdg-{self.root.name}.lock"
+        fallback_lock = fallback_dir / lock_name
+
+        def cleanup_fallback():
+            fallback_lock.unlink(missing_ok=True)
+            if not existed_before:
+                try:
+                    fallback_dir.rmdir()
+                except OSError:
+                    pass
+
+        self.addCleanup(cleanup_fallback)
+
+        with _host_register_lock(lock_name):
+            self.assertFalse(missing_runtime.parent.exists())
+            self.assertEqual(stat.S_IMODE(fallback_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(fallback_lock.stat().st_mode), 0o600)
+            with fallback_lock.open("r+") as stream:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with fallback_lock.open("r+") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_rejects_dangling_symlink_directory(self):
+        """Reject a dangling XDG_RUNTIME_DIR symlink without falling back."""
+        self.runtime.symlink_to(self.root / "missing_target", target_is_directory=True)
+        with self.assertRaises(OSError), _host_register_lock():
+            self.fail("dangling symlink directory accepted")

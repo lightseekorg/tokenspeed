@@ -87,6 +87,12 @@ def _check_score_query_gather(state, generator):
         cute_dsl_ll_all_gather_with_query(state, scores, query, got, by_token)
         assert torch.equal(got, expected)
         assert torch.equal(by_token, heads.transpose(0, 1))
+        # A row range of a larger gather: the rows land in place, nothing else changes.
+        wider = scores.new_zeros((state.ranks, rows + 5, 512))
+        rows_in = wider[:, 2 : 2 + rows]
+        cute_dsl_ll_all_gather_with_query(state, scores, query, rows_in, by_token)
+        assert torch.equal(rows_in, expected)
+        assert not wider[:, :2].any() and not wider[:, 2 + rows :].any()
 
 
 def _exchange_matches_nccl(rank, size, rendezvous):
@@ -172,18 +178,33 @@ def _graph_replays_fresh_inputs(rank, size, rendezvous):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     float_out = [torch.empty(size * p, dtype=torch.uint8, device=device) for p in payloads]  # fmt: skip
+    # The decode top-k's score gather carries the query rider in its graphs.
+    scores = torch.empty((37, 512), device=device)
+    query = torch.empty((37, 576), dtype=torch.uint8, device=device)
+    scores_out = scores.new_empty((size, *scores.shape))
+    query_out = query.new_empty((37, size, 576))
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         for i in range(len(payloads)):
             cute_dsl_ll_all_gather(state, gather_in[i], gather_out[i])
             cute_dsl_ll_all_to_all(state, a2a_in[i], a2a_out[i])
             cute_dsl_ll_all_gather_floats(state, gather_in[i], float_out[i])
+        cute_dsl_ll_all_gather_with_query(state, scores, query, scores_out, query_out)
     for _ in range(3):
         for tensor in gather_in + a2a_in:
             tensor.random_(0, 256, generator=generator)
+        # No rider word is the float gather's sentinel (0xFFFFFFFF).
+        query.random_(0, 255, generator=generator)
+        scores.normal_(generator=generator)
         torch.cuda.synchronize()
         dist.barrier()
         graph.replay()
         torch.cuda.synchronize()
+        expected = scores.new_empty((size, *scores.shape))
+        dist.all_gather_into_tensor(expected, scores)
+        assert torch.equal(scores_out, expected)
+        heads = query.new_empty((size, *query.shape))
+        dist.all_gather_into_tensor(heads, query)
+        assert torch.equal(query_out, heads.transpose(0, 1))
         for i in range(len(payloads)):
             expected = torch.empty_like(gather_out[i])
             dist.all_gather_into_tensor(expected, gather_in[i])
@@ -273,6 +294,15 @@ def _refusals(rank, size, rendezvous):
             cute_dsl_ll_all_gather(state, bad_in, bad_out)
     with pytest.raises(ValueError, match="does not serve"):
         cute_dsl_ll_all_to_all(state, torch.zeros(size * 4096 + 16, dtype=torch.uint8, device=device), out)  # fmt: skip
+    # Score blocks overlapping across ranks or not contiguous within one are refused.
+    scores = torch.zeros((4, 512), device=device)
+    query = torch.zeros((4, 16), dtype=torch.uint8, device=device)
+    by_token = query.new_empty((4, size, 16))
+    overlapping = scores.new_empty((1, 4, 512)).expand(size, 4, 512)
+    strided_rows = scores.new_empty((size, 4, 1024))[..., :512]
+    for bad in (overlapping, strided_rows):
+        with pytest.raises(ValueError, match="does not serve"):
+            cute_dsl_ll_all_gather_with_query(state, scores, query, bad, by_token)
     # A zero float cap allocates no float workspace and serves no float words.
     bytes_only = create_ll_exchange_state(
         group,

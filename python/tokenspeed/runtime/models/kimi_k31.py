@@ -275,54 +275,6 @@ def _scorers_take_quantized_index_queries(
     )
 
 
-def _fused_decode_topk_solution(
-    indexer: KimiK31Indexer, logits_dtype: torch.dtype
-) -> str | None:
-    """``"cute_dsl"`` where the fused decode top-k serves this indexer, else None.
-
-    It serves BF16 queries, and the E4M3 ones the index-K write quantizes, over
-    a packed ``fp8_scaled`` plane, 1-8 rows per request, and is pinned only
-    where ``max_num_seqs`` fits the requests one of its rounds schedules. It scores
-    bit-identically to the DeepGEMM leaf and gives exact ties at the threshold
-    the lowest positions.
-    """
-    signatures = (
-        format_signature(
-            q=dense_tensor_format(torch.bfloat16),
-            weights=dense_tensor_format(torch.bfloat16),
-        ),
-        format_signature(
-            q=dense_tensor_format(torch.float8_e4m3fn),
-            weights=dense_tensor_format(torch.float32),
-        ),
-    )
-    traits = {
-        "logits_dtype": logits_dtype,
-        "q_len": frozenset(range(1, 9)),
-        "index_heads": indexer.index_n_heads,
-        "head_dim": indexer.index_head_dim,
-        "page_size": 64,
-        "topk": indexer.index_topk,
-        "index_k_format": "fp8_scaled",
-        "index_k_layout": "packed",
-    }
-    try:
-        for signature in signatures:
-            select_kernel(
-                "attention",
-                "dsa_decode_topk",
-                signature,
-                traits=traits,
-                solution="cute_dsl",
-            )
-    except NoKernelFoundError:
-        return None
-    max_requests = int(global_server_args_dict["max_num_seqs"] or 0)
-    if max_requests > dsa_cute_dsl.FUSED_DECODE_TOPK_MAX_REQUESTS:
-        return None
-    return "cute_dsl"
-
-
 def _decode_front_kernel(
     indexer: KimiK31Indexer,
     q_lora_rank: int,
@@ -453,15 +405,11 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             raise ValueError(
                 "--dsa-index-k-format mxfp4 has no mxfp4-query scorer on this platform"
             )
-        # The fused decode top-k takes BF16 or unit-scale E4M3 index queries.
-        self.decode_topk_solution = (
-            None
-            if quantized
-            else _fused_decode_topk_solution(self.indexer, self.indexer_logits_dtype)
+        # Fold FP8 query scales during the write only when this round's
+        # scorer also accepts the folded input format.
+        self.index_k_write_quantizes_query = (
+            index_k_format == "fp8_scaled" and not quantized
         )
-        # A decode round quantizes its index query in the index-K write's launch.
-        self.index_k_write_quantizes_query = self.decode_topk_solution is not None
-        # Decode norms, q_b / wq_b projection and index-K write in one launch.
         self.decode_front = (
             _decode_front_kernel(
                 self.indexer,
@@ -475,7 +423,6 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         )
         self._decode_topk_indices_buffer: torch.Tensor | None = None
         self._decode_topk_lens_buffer: torch.Tensor | None = None
-        self._retired_decode_workspaces: list[torch.Tensor] = []
         # NVIDIA only: on AMD the forked round was not bit-identical to one stream.
         self.decode_topk_fork = StreamFork(
             alt_stream if current_platform().is_nvidia else None
@@ -544,10 +491,13 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             IrisTopkGatherMerge,
         )
 
+        kvp_size = self.mapping.attn.kvp_size
         if (
             max_rows <= 0
             or not self.owned_decode_topk
-            or not IrisTopkGatherMerge.supported(self.mapping.attn.kvp_size)
+            or not IrisTopkGatherMerge.supported(kvp_size)
+            # Groups whose packets cannot hold the top-k keep the gather: no mailbox.
+            or not IrisTopkGatherMerge.packets_cover_topk(kvp_size, self.index_topk)
         ):
             return 0, 0
         rows = IrisTopkGatherMerge.max_rows_for(max_rows, self.index_topk)
@@ -625,11 +575,18 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
             )
-            gate = kimi3_mla_gate_projection(
-                hidden_states,
-                self.fused_qkv_a_proj_with_mqa.weight,
-                self._qkv_a_width,
-            )
+            if self.qkv_gate_indexer_weight is None:
+                gate = kimi3_mla_gate_projection(
+                    hidden_states,
+                    self.fused_qkv_a_proj_with_mqa.weight,
+                    self._qkv_a_width,
+                )
+            else:
+                # The packed weight's indexer key and head-weight rows follow
+                # the gate rows: one GEMM over the attention input projects both.
+                gate, index_key_weights = kimi3_mla_gate_projection(
+                    hidden_states, self.qkv_gate_indexer_weight, self._qkv_a_width
+                ).split([self._gate_width, self._indexer_output_size], dim=-1)
         elif (
             self.qkv_gate_indexer_weight is not None
             and block_scale is None
@@ -958,6 +915,15 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             or is_breakable_capture_active()
         ):
             return False
+        # With KVP the front writes local keys, and the candidate scorer
+        # takes or requantizes its query. Replicated decode consumes the write.
+        if (
+            not self.index_query_mxfp4
+            and ctx.attn_backend.cache_placement(self.attn_mqa) is None
+        ):
+            plan = ctx.attn_backend.forward_decode_metadata._dsa_plan
+            if plan is None or not plan.accepts_folded_fp8:
+                return False
         key, weights = index_key_weights.split(
             (self.indexer.index_head_dim, self.indexer.index_n_heads), dim=-1
         )
@@ -1016,9 +982,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             page_size=pool.index_k_page_size,
             softmax_scale=indexer.weights_softmax_scale,
             index_k_format="mxfp4" if self.index_query_mxfp4 else "fp8_scaled",
-            weights_dtype=(
-                self.indexer_logits_dtype if self.index_query_mxfp4 else torch.float32
-            ),
+            weights_dtype=self.indexer_logits_dtype,
         )
         projected_q, index_query = projected.split(
             (q_b_rows, self.indexer.wq_b.weight.shape[0]), dim=-1

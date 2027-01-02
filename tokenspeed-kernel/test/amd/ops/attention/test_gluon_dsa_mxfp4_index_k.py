@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from dsa_helpers import make_dsa_decode_plan
 from tokenspeed_kernel.ops.attention import dsa as dsa_ops
 from tokenspeed_kernel.ops.attention.dsv41.triton import cache_pack, cache_unpack
 from tokenspeed_kernel.ops.kvcache.triton import index_k_layernorm_fp8_scatter
@@ -155,24 +156,26 @@ def test_decode_scores(captured_logits, heads, q_len):
     ).to(torch.int32)
     q, q_scales, values = _mxfp4_query(4 * q_len, heads)
     weights = torch.rand(4 * q_len, heads, device="cuda")
-    common = dict(
+    geometry = dict(
         page_size=_PAGE,
         topk=2048,
-        softmax_scale=_SCALE,
         batch_invariant=False,
         q_len_per_req=q_len,
-        index_k_cache=plane,
-        q_scales=q_scales,
         slot_order="selection",
+        logits_dtype=torch.float32,
+    )
+    plan = make_dsa_decode_plan(
+        q, weights, seq_lens, plane, index_k_format="mxfp4", **geometry
     )
     dsa_ops.dsa_decode_topk(
         q,
         weights,
         seq_lens,
         table,
-        index_k_format="mxfp4",
-        **common,
-        logits_dtype=torch.float32,
+        plan=plan,
+        softmax_scale=_SCALE,
+        index_k_cache=plane,
+        q_scales=q_scales,
     )
     (logits,) = captured_logits
     offsets = torch.arange(_PAGE, device="cuda")
@@ -184,9 +187,7 @@ def test_decode_scores(captured_logits, heads, q_len):
         _assert_scores(logits[row, :visible], want[0])
     # The same bytes read as fp8_scaled select no scorer.
     with pytest.raises(NoKernelFoundError):
-        dsa_ops.dsa_decode_topk(
-            q, weights, seq_lens, table, **common, logits_dtype=torch.float32
-        )
+        make_dsa_decode_plan(q, weights, seq_lens, plane, **geometry)
 
 
 def _check_prefill_scores(captured_logits, heads, **launch) -> None:

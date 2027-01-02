@@ -50,10 +50,15 @@ void Scheduler::handleEvent(const pd::DestinationReadyEvent& event) {
     if (request == nullptr) {
         return;
     }
-    // Whatever the prompt's state, its final result no longer parks it; one
-    // already parked sends its KV.
-    request->MarkDestinationReady();
-    if (request->Is<fsm::PrefillAwaitingDestination>()) {
+    // A grant can overtake any prefill chunk, its result, or even admission.
+    // Once the handoff has moved on, duplicate grants have no owner.
+    if (auto* admission = request->AdmissionResourcesPtr()) {
+        admission->prefill.destination = fsm::DecodeDestination::kReady;
+    } else if (auto* chunk = request->GetIf<fsm::Prefilling>()) {
+        chunk->prefill.destination = fsm::DecodeDestination::kReady;
+    } else if (auto* waiting = request->GetIf<fsm::PrefillAwaitingResult>()) {
+        waiting->destination = fsm::DecodeDestination::kReady;
+    } else if (request->Is<fsm::PrefillAwaitingDestination>()) {
         request->Apply(fsm::DestinationReadyEvent{});
     }
 }
@@ -173,7 +178,7 @@ void Scheduler::publishCompletedPages(Request& request) {
         /*preserve_source_blocks=*/false, /*publish_to_cache=*/config_.PublishesCompletedPages());
     auto [first_store_page, pinned_sources] = prepareSharedL2Writes(request, progress, completed);
     if (completed.completed_pages) {
-        registerKvEventPublication(request, progress.prefix_hashes, *completed.completed_pages);
+        kv_events_.RegisterPublication(request, progress.prefix_hashes, *completed.completed_pages);
         coordinator_.CacheCompletedBlocks(request.BlockTablesRef(), completed, progress.access_epoch);
     }
     // The end state this finish publishes supersedes the checkpoint the turn
@@ -228,10 +233,11 @@ void Scheduler::publishCompletedPages(Request& request) {
 
 void Scheduler::startL2WritesAtFinish(CacheCoordinator::PinnedStoreSources pinned_sources) {
     if (!shared_l2_proxy_) {
-        // The request releases its pages next. The Host write-back holds them until the copy ACK.
+        // The request releases its pages next. The Host write-back holds them
+        // until the copy ACK, so it may wait for a later plan (HeldWriteBacks).
         if (auto store =
                 tier_transfers_.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kFinish)) {
-            pending_write_back_operations_.push_back(std::move(*store));
+            held_write_backs_.Hold(std::move(*store), plan_calls_);
         }
         return;
     }
@@ -406,7 +412,7 @@ void Scheduler::demoteSupersededCheckpoint(const fsm::CacheProgress& progress) {
     const std::array<std::int32_t, 2> kept_boundaries{resumed, checkpoint};
     const std::vector<CacheKey> keys =
         coordinator_.BoundaryCheckpointKeys(chain.first(static_cast<std::size_t>(superseded / page)), kept_boundaries);
-    std::int32_t demoted = coordinator_.DemoteEntries(keys, CacheCoordinator::DemotionCause::kSupersededCheckpoint);
+    std::int32_t demoted = coordinator_.DemoteEntries(keys);
     // Under the write-back policy an eviction may still be carrying one of
     // them to the Host: it lands demoted as well.
     demoted += tier_transfers_.DemoteInFlightEvictions(keys);
@@ -441,16 +447,8 @@ void Scheduler::handleEvent(const forward::ExtendResult& event) {
             profile_span.emplace("Scheduler::handlePrefillResult");
         }
         request->NoteResultLanded();
-        // Under early decode allocation an admitted prompt has its
-        // destination; under deferred it has one once
-        // pd::DestinationReadyEvent arrived.
-        const bool await_destination =
-            config_.decode_allocation_policy == SchedulerConfig::DecodeAllocationPolicy::kDeferred &&
-            !request->DestinationReady();
-        request->Apply(fsm::ExtendResultEvent{event.tokens, await_destination});
-        if (!event.spec_candidate_ids.empty()) {
-            request->StoreSpecCandidates(event.spec_candidate_ids);
-        }
+        const bool deferred = config_.decode_allocation_policy == SchedulerConfig::DecodeAllocationPolicy::kDeferred;
+        request->Apply(fsm::ExtendResultEvent{event.tokens, deferred, event.spec_candidate_ids});
     }
 }
 
@@ -519,7 +517,8 @@ void Scheduler::handleEvent(const cache::RestoreDone& event) {
         // again first -- the prefix chain and any tail a State checkpoint of
         // the image sits at -- as a first chunk does for the load-backs it
         // issues.
-        registerKvEventRestore(*request, restoring->resources.cache_progress.prefix_hashes, restoring->kv_event_tails);
+        kv_events_.RegisterRestore(*request, restoring->resources.cache_progress.prefix_hashes,
+                                   restoring->kv_event_tails);
     }
     TierTransferManager::RestoredSlots slots =
         tier_transfers_.CompleteSnapshotRestore(event.op_id, /*publish=*/resumes);

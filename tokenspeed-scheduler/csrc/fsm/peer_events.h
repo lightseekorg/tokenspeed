@@ -30,7 +30,7 @@
 
 namespace tokenspeed::fsm {
 
-// A waiting prompt asks its holder: once per request.
+// A waiting prompt asks its holder under a fresh lease.
 struct StartPeerLookupEvent : InvalidTransitionHandler<StartPeerLookupEvent> {
     using InvalidTransitionHandler<StartPeerLookupEvent>::operator();
 
@@ -38,7 +38,7 @@ struct StartPeerLookupEvent : InvalidTransitionHandler<StartPeerLookupEvent> {
         : lease_{std::move(lease)}, deadline_us_{deadline_us} {}
 
     PeerLooking operator()(Submitted&& state) {
-        state.admission.peer_prepared = true;
+        state.admission.peer.StartLookup(state.admission.storage);
         return PeerLooking{std::move(state.admission), std::move(lease_), deadline_us_};
     }
 
@@ -54,7 +54,7 @@ struct FinishPeerLookupEvent : InvalidTransitionHandler<FinishPeerLookupEvent> {
     explicit FinishPeerLookupEvent(std::optional<PeerHit> hit) : hit_{std::move(hit)} {}
 
     Submitted operator()(PeerLooking&& state) {
-        state.admission.peer_hit = std::move(hit_);
+        if (hit_) state.admission.peer.Offer(std::move(*hit_));
         return Submitted{std::move(state.admission)};
     }
 

@@ -26,14 +26,13 @@ ent, exa and emx) against a reference Engram of the plain tail's streams."""
 
 from __future__ import annotations
 
-import socket
 from datetime import timedelta
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from utils import is_cdna4
+from utils import file_rendezvous, is_cdna4
 
 if not is_cdna4():
     pytest.skip("AMD CDNA4 is required", allow_module_level=True)
@@ -49,6 +48,9 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
     rank_ordered_fold,
 )
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (  # noqa: E402
+    prepare_deepseek_v41_draft_walk,
+)
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     quantize_fp8,
     silu_and_mul_quantize_fp8_group32,
@@ -60,6 +62,7 @@ from tokenspeed_kernel.ops.residual import (  # noqa: E402
 )
 from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode import (  # noqa: E402
     gluon_mm_mxfp8_decode_num_counters_gfx950,
+    gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     launch_gluon_mm_mxfp8_decode_gfx950,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe import (  # noqa: E402
@@ -79,6 +82,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # no
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     layer,
     moe_input,
+    walk,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     FLASH_TP4,
@@ -207,6 +211,7 @@ def _mm8(a, a_s, b, b_s):
         counters=counters,
         out=None,
         B_preshuffled=None,
+        allocate_partials=gluon_mm_mxfp8_decode_partial_scratch_gfx950,
     )
 
 
@@ -307,11 +312,11 @@ def _front_mixes(rows, chain, scale, base, boundary, device):
     )
 
 
-def _worker(rank, port, rows, chain, same, tail):
+def _worker(rank, init_method, rows, chain, same, tail):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=600),
@@ -463,20 +468,23 @@ def _worker(rank, port, rows, chain, same, tail):
 def test_ffn_launch_matches_regular_path(rows, chain, same, tail):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_worker, args=(port, rows, chain, same, tail), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(init_method, rows, chain, same, tail),
+            nprocs=WORLD,
+            join=True,
+        )
 
 
 ENGRAM_ROWS = 1000  # rows of the Engram table (sharded over the ranks)
 
 
-def _engram_worker(rank, port, rows):
+def _engram_worker(rank, init_method, rows):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=WORLD,
         timeout=timedelta(seconds=300),
@@ -665,7 +673,16 @@ def _engram_worker(rank, port, rows):
 def test_engram_tail_matches_reference(rows):
     if torch.cuda.device_count() < WORLD:
         pytest.skip(f"requires {WORLD} GPUs")
-    with socket.socket() as sock:
-        sock.bind(("", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_engram_worker, args=(port, rows), nprocs=WORLD, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_engram_worker, args=(init_method, rows), nprocs=WORLD, join=True)
+
+
+def test_draft_walk_mailbox_holds_every_served_walk():
+    """The walk's mailbox holds a walk of any request count it serves: at
+    TP4 a direct walk of two requests doubles each rank's tile region, so it
+    needs more pairs than a walk of nine."""
+    vocab, block, most = 32320, 5, 9
+    pairs = prepare_deepseek_v41_draft_walk(most, vocab, block, WORLD).scratch_pairs
+    need = [walk.walk_pairs(n, vocab, block, WORLD) for n in range(1, most + 1)]
+    assert pairs == max(need)
+    assert need[1] > need[-1]

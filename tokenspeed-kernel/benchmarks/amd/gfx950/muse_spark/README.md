@@ -57,7 +57,7 @@ the numbers do not depend on the tokenizer:
   persistent launch (`monokernel/`), which this suite does not time. Its
   `layer_bench.py` times them, for example with `--gpus 8 --rows 8
   --requests 2 --kv-dtype fp8 --length 217344`.
-- Not covered yet: the multi-rank fused collectives (the sliding attention
+- The suite doesn't cover the multi-rank fused collectives (the sliding attention
   tail, the boundaries, the gather-and-quantize top-k and the route
   completions); TP8 prefill experts, which run the sorted gate/up GEMM and the
   column-split down projection; the router launch shared with the pre-expert

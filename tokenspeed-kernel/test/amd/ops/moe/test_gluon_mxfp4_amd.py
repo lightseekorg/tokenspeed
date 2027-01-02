@@ -1077,12 +1077,7 @@ def test_gfx1250_ragged_matmul_forwards_fused_activation(
     x = torch.empty((2, 4), dtype=torch.bfloat16)
     output = torch.empty_like(x)
     activation = gfx1250_fused.FusedActivation(
-        gfx1250_fused.FnSpecs(
-            "situ",
-            None,
-            ("beta", "linear_beta"),
-            reduction_n=2,
-        ),
+        gfx1250_fused.FnSpecs("situ", reduction_n=2),
         (4.0, 25.0),
     )
     captured: dict[str, object] = {}
@@ -1505,12 +1500,7 @@ def test_gfx1250_gate_up_mxfp4_output_matches_quantized_fp32(
         a_ragged_metadata=ragged_metadata,
         gather_indx=gather_indx,
         fused_activation=gfx1250_fused.FusedActivation(
-            gfx1250_fused.FnSpecs(
-                "swiglu",
-                gfx1250_fused.swiglu_fn,
-                ("alpha", "limit", "beta"),
-                reduction_n=2,
-            ),
+            gfx1250_fused.FnSpecs("swiglu", reduction_n=2),
             (1.0, 10.0, 0.0),
         ),
         scale_preshuffle=True,
@@ -1652,7 +1642,7 @@ def _gfx1250_first_expert_matmul(
     w13 = module.w13_weight_triton_tensor
     x_fp8 = gfx1250_fused._quantize_fp8_activation(hidden_states, w13.act_scale)
     fused_activation = gfx1250_fused.FusedActivation(
-        gfx1250_fused.FnSpecs("situ", None, ("beta", "linear_beta"), reduction_n=2),
+        gfx1250_fused.FnSpecs("situ", reduction_n=2),
         (4.0, 25.0),
     )
     kwargs = dict(

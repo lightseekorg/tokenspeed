@@ -54,6 +54,7 @@ from tokenspeed.runtime.models.deepseek_v3 import absorb_mla_kv_b_proj
 from tokenspeed.runtime.models.dflash import (
     DFlashDecoderLayer,
     DFlashDraftModel,
+    _draft_rope_cache_positions,
     _get_dflash_layer_sliding_window,
 )
 from tokenspeed.runtime.models.kimi_k3_dspark import K3DSparkAttention
@@ -80,12 +81,16 @@ def _dflash2_uses_mla(config: Any) -> bool:
 
 
 def _dflash2_mla_rope(config: Any) -> tuple[float, dict[str, Any] | None]:
-    parameters = dict(getattr(config, "rope_parameters", None) or {})
+    parameters = dict(
+        getattr(config, "rope_parameters", None)
+        or getattr(config, "rope_scaling", None)
+        or {}
+    )
     rope_theta = float(parameters.get("rope_theta", getattr(config, "rope_theta", 1e6)))
-    if str(parameters.get("rope_type", "default")).lower() not in (
-        "yarn",
-        "deepseek_yarn",
-    ):
+    rope_type = str(
+        parameters.get("rope_type", parameters.get("type", "default"))
+    ).lower()
+    if rope_type not in ("yarn", "deepseek_yarn"):
         return rope_theta, None
     scaling = {
         key: parameters[key]
@@ -392,10 +397,14 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             kv_lora_rank=int(config.kv_lora_rank),
             rope_theta=rope_theta,
             rope_scaling=rope_scaling,
-            # Match training: grow the YaRN cache on demand instead of
-            # materializing K3's one-million-token limit in every layer.
+            # For YaRN drafts, rope_cache_position_count bounds the table
+            # (native extent, shrunk or padded to the speculative tail);
+            # max_position_embeddings caps only non-YaRN tables.
             max_position_embeddings=min(
                 int(getattr(config, "max_position_embeddings", 32768)), 32768
+            ),
+            rope_cache_position_count=_draft_rope_cache_positions(
+                rope_scaling, getattr(config, "dflash_target_context_len", None)
             ),
             quant_config=self.quant_config,
             layer_id=self.layer_id,
@@ -517,6 +526,9 @@ class DFlash2DraftModel(DFlashDraftModel):
         # set when enable_draft_monokernels packs them after loading. None
         # runs every forward on the regular code.
         self.monokernel_state: DFlash2MonokernelState | None = None
+        # Zeros that no layer writes, for a first layer that only reads its
+        # residual input (_first_layer_keeps_residual).
+        self._const_zero_residual: torch.Tensor | None = None
 
     def _build_candidate_selector(
         self, dtype: torch.dtype, prefix: str
@@ -554,6 +566,24 @@ class DFlash2DraftModel(DFlashDraftModel):
         for conv in convs:
             conv.block_size = block_size
         self.block_size = block_size
+
+    def _first_layer_keeps_residual(self, rows: int, ctx: ForwardContext) -> bool:
+        """Whether the first layer only reads its residual input: its
+        monokernel does, the regular layer adds in place."""
+        return (
+            self.monokernel_state is not None
+            and self.layers[0].launch_chain(rows, ctx) is not None
+        )
+
+    def _first_residual(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor:
+        rows = hidden_states.shape[0]
+        if self._const_zero_residual is not None and self._first_layer_keeps_residual(
+            rows, ctx
+        ):
+            return self._const_zero_residual[:rows]
+        return super()._first_residual(hidden_states, ctx)
 
     def run_decoder(
         self,

@@ -266,6 +266,8 @@ def _backend(
         head_k_dim=d_state,
         head_v_dim=head_dim,
         conv_kernel_size=4,
+        num_householder=1,
+        decay_lower_bound=None,
         layer_ids=(0,),
         tp_size=1,
         chunk_size=128,
@@ -451,6 +453,8 @@ def _super_attn_config(tp: int, kv_dtype: torch.dtype, *, is_draft: bool, device
                 head_k_dim=128,
                 head_v_dim=64,
                 conv_kernel_size=4,
+                num_householder=1,
+                decay_lower_bound=None,
                 layer_ids=state_ids,
                 tp_size=tp,
                 chunk_size=128,
@@ -815,7 +819,7 @@ def test_mtp_head_refuses_patterns_its_narrowing_cannot_serve(blocks: list[str])
     from tokenspeed.runtime.models.nemotron_h_nextn import NemotronHForCausalLMNextN
 
     config = _config(num_nextn_predict_layers=1, mtp_layers_block_type=blocks)
-    assert list(config.mtp_layers_block_type) == blocks
+    assert config.mtp_block_types == blocks
     with pytest.raises(NotImplementedError, match="opens with its only attention"):
         NemotronHForCausalLMNextN(config, Mapping(rank=0, world_size=1))
 
@@ -929,6 +933,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     strided = causal_conv1d_update(
         view,
@@ -938,6 +943,7 @@ def test_mamba2_decode_reads_the_projection_view_in_place():
         "silu",
         conv_state_indices=indices,
         parent_indices=None,
+        ready_history_row_step=None,
     )
     assert strided.data_ptr() == view.data_ptr()
     assert torch.equal(strided, compact)
@@ -1170,6 +1176,92 @@ def test_mamba2_replay_commit_matches_the_staged_verify_states(state_dtype, tree
     for component in ("conv_state", "recurrent_state"):
         replayed, staged = (p.get_component(0, component) for p in pools)
         assert torch.equal(replayed[committed], staged[committed]), component
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "batch, rows, match",
+    [
+        (2, 2, "needs one request"),
+        (2, 1, "no exact one-row tree verify"),
+        (1, 1, "no exact one-row tree verify"),
+    ],
+)
+def test_mamba2_refuses_tree_verifies_it_does_not_declare(batch, rows, match):
+    """Mamba2 declares neither a batch's narrower tree verify
+    (``packed_tree_verify_supported``) nor a one-row one, each request's root
+    alone (``root_verify_decode_supported``), so its forward refuses either,
+    even declared, before any kernel runs."""
+    from test.runtime.test_gdn_state_paging import _ContractPool
+
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.layers.attention.backends.paged.tree_verify import (
+        TreeVerifyInputs,
+    )
+
+    heads, head_dim, groups, d_state, nodes = 8, 64, 2, 128, 4
+    key_dim, value_dim = groups * d_state, heads * head_dim
+    conv_dim = 2 * key_dim + value_dim
+    backend = _backend(
+        heads, head_dim, groups, d_state, verify_width=nodes, draft_tree=True
+    )
+    assert not backend.packed_tree_verify_supported()
+    assert not backend.root_verify_decode_supported()
+    backend.bind_tree_verify(
+        TreeVerifyInputs(
+            torch.zeros(batch * nodes, dtype=torch.int64, device="cuda"),
+            nodes,
+            parent=torch.tensor(
+                [list(range(-1, nodes - 1))] * batch, dtype=torch.int32, device="cuda"
+            ),
+        )
+    )
+    conv = torch.zeros(8, conv_dim, 3, dtype=torch.bfloat16, device="cuda")
+    ssm = torch.zeros(8, heads, head_dim, d_state, device="cuda")
+    pool = _ContractPool({0: ("linear_attention", conv, ssm)})
+    backend.set_kv_pool(pool)
+    backend.init_cuda_graph_state(batch)
+    backend.refresh_decode_metadata(
+        batch,
+        batch,
+        torch.arange(batch, dtype=torch.int32, device="cuda"),
+        torch.full((batch,), 7, dtype=torch.int32, device="cuda"),
+        forward_mode=ForwardMode.DECODE,
+        block_tables={
+            "linear_attention": torch.tensor(
+                [[1, 5], [2, 6]][:batch], dtype=torch.int32, device="cuda"
+            )
+        },
+    )
+    backend.set_verify_query_width(rows)
+    with pytest.raises(ValueError, match=match):
+        backend.forward_decode(
+            None,
+            None,
+            None,
+            layer=None,
+            out_cache_loc=None,
+            token_to_kv_pool=pool,
+            bs=batch,
+            mixed_qkv=torch.zeros(
+                batch * rows, conv_dim, dtype=torch.bfloat16, device="cuda"
+            ),
+            conv_weights=torch.zeros(conv_dim, 4, dtype=torch.bfloat16, device="cuda"),
+            bias=None,
+            activation="silu",
+            key_dim=key_dim,
+            value_dim=value_dim,
+            attention_tp_size=1,
+            head_k_dim=d_state,
+            head_v_dim=head_dim,
+            a=torch.zeros(batch * rows, heads, dtype=torch.bfloat16, device="cuda"),
+            b=None,
+            A_log=torch.zeros(heads, device="cuda"),
+            dt_bias=torch.zeros(heads, device="cuda"),
+            D=torch.zeros(heads, device="cuda"),
+            layer_id=0,
+            seq_len=batch * rows,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

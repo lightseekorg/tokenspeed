@@ -50,6 +50,8 @@ else:
         allow_module_level=True,
     )
 
+from tokenspeed_kernel_amd import _scratch  # noqa: E402
+
 
 @pytest.mark.parametrize(
     "dtype",
@@ -299,9 +301,16 @@ def test_argmax_public_dispatch_and_repeated_graph_calls():
             torch.testing.assert_close(out.long(), expected, atol=0, rtol=0)
 
 
-def _scratch_cache_keys_for(logits, stream):
-    prefix = (logits.device.index, stream.cuda_stream, logits.shape[0])
-    return [key for key in argmax_impl._scratch_cache if key[:3] == prefix]
+def _cached_scratch(logits, stream):
+    """The buffers ``stream`` keeps for launches of ``logits``' row count."""
+    prefix = (logits.device.index, stream.cuda_stream, "warmed")
+    return {
+        key: buffer
+        for key, buffer in _scratch._buffers.items()
+        if key[:3] == prefix
+        and key[3].startswith("argmax_")
+        and key[4] == logits.shape[0]
+    }
 
 
 def test_argmax_concurrent_streams_use_independent_scratch():
@@ -313,15 +322,9 @@ def test_argmax_concurrent_streams_use_independent_scratch():
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             _argmax(x, out=out)
-        keys = _scratch_cache_keys_for(x, stream)
-        assert keys
-        scratch_pointers.append(
-            {
-                tensor.data_ptr()
-                for key in keys
-                for tensor in argmax_impl._scratch_cache[key]
-            }
-        )
+        cached = _cached_scratch(x, stream)
+        assert cached
+        scratch_pointers.append({buffer.data_ptr() for buffer in cached.values()})
     # Check ownership directly even if short kernels happen to run serially.
     assert scratch_pointers[0].isdisjoint(scratch_pointers[1])
     for _ in range(20):
@@ -341,12 +344,12 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
     _argmax(x, out=out)
     torch.cuda.synchronize()
     stream = torch.cuda.Stream()
-    for key in _scratch_cache_keys_for(x, stream):
-        argmax_impl._scratch_cache.pop(key)
+    for key in _cached_scratch(x, stream):
+        _scratch._buffers.pop(key)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         _argmax(x, out=out)
-    assert not _scratch_cache_keys_for(x, stream)
+    assert not _cached_scratch(x, stream)
     for _ in range(3):
         x.normal_()
         graph.replay()
@@ -355,7 +358,7 @@ def test_argmax_first_capture_does_not_cache_graph_pool_scratch():
         stream.wait_stream(torch.cuda.current_stream())
         _argmax(x, out=out)
     stream.synchronize()
-    assert _scratch_cache_keys_for(x, stream)
+    assert _cached_scratch(x, stream)
     torch.testing.assert_close(out, torch.argmax(x, dim=-1), atol=0, rtol=0)
 
 

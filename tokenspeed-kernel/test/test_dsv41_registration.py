@@ -21,9 +21,12 @@
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from tokenspeed_kernel.platform import ArchVersion
+from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
 
 
 @pytest.mark.parametrize("entrypoint", ["public", "builtins"])
@@ -82,8 +85,10 @@ operations = (
     "index_q_quantize", "selected_attention", "index_score", "index_topk",
     "compressor_tail_scatter", "compressor_pool", "swa_rope_scatter",
     "rope_inplace", "rope_pad_query", "rope_pad_query_swa_scatter",
+    "rmsnorm_quantize_fp8_group32_swa_scatter",
     "rope_quantize_fp8_grouped",
-    "dspark_rows", "dspark_anchors", "dspark_block",
+    "dspark_rows", "dspark_rows_multi", "dspark_anchors", "dspark_block",
+    "dspark_workspace", "dspark_workspace_history", "dspark_workspace_current",
 )
 registrations = [
     ("triton_dsv41_" + op, "dsv41_" + op, "triton", "triton")
@@ -160,3 +165,27 @@ os._exit(0)
                 print(f"Child {entrypoint} {stream}:\n{output}", file=sys.stderr)
         raise
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("family", "mode", "kernel_name", "served"),
+    [
+        ("moe", "apply", "flashinfer_trtllm_mxfp4_moe_apply", True),
+        ("gemm", "grouped_fp8_projection", "deepgemm_grouped_fp8_projection", True),
+        ("attention", "dsv41_select_topk", "deepselect_dsv41_select_topk", True),
+        ("attention", "dsv41_index_topk", "deep_gemm_dsv41_index_topk", True),
+    ],
+)
+def test_dsv41_kernels_on_sm107(
+    b300_platform, family: str, mode: str, kernel_name: str, served: bool
+) -> None:
+    """SM107 serves the raised DeepSeek-V4.1 kernels."""
+    load_builtin_kernels()
+    registry = KernelRegistry.get()
+    if registry.get_by_name(kernel_name) is None:
+        pytest.skip(f"{kernel_name!r} is unavailable (optional backend missing)")
+    platform = replace(b300_platform, arch_version=ArchVersion(10, 7))
+    names = {
+        spec.name for spec in registry.get_for_operator(family, mode, platform=platform)
+    }
+    assert (kernel_name in names) is served

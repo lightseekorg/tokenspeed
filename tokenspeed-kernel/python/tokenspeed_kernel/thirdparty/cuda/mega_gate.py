@@ -23,13 +23,13 @@
 from __future__ import annotations
 
 import math
-import threading
-from collections.abc import Callable
 from functools import lru_cache
 
 import torch
 from tokenspeed_kernel.platform import pdl_enabled, prepare_cuda_toolkit_env
-from tokenspeed_kernel.workspace import persistent_workspace_region
+from tokenspeed_kernel.thirdparty.cuda._deep_gemm_workspace import (
+    DeepGemmStreamWorkspace,
+)
 
 # DeepGEMM's own limits.
 _MAX_TOKENS = 1 << 20
@@ -37,10 +37,11 @@ _MAX_EXPERTS = 512
 _MAX_TOPK = 32
 _HIDDEN_ALIGNMENT = 256
 _EXPERT_ALIGNMENT = 4
-# Small batches below MEGA_GATE_MIN_TOKENS run faster via dsv4_linear_fp32 +
-# cuda_sqrt_softplus_topk in CUDA-graph decode on SM103; larger batches up to
-# MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
-MEGA_GATE_MIN_TOKENS = 1024
+# Crossover measured on SM103 and applied across the SM100-family capability
+# gate (10.0..10.9): tiny batches below MEGA_GATE_MIN_TOKENS run faster via
+# dsv4_linear_fp32 + cuda_sqrt_softplus_topk in CUDA-graph decode, while larger
+# batches up to MEGA_GATE_MAX_TOKENS warm and dispatch deep_gemm.bf16_mega_gate.
+MEGA_GATE_MIN_TOKENS = 48
 MEGA_GATE_MAX_TOKENS = 65536
 # Constants of DeepGEMM's sm100_bf16_mega_gate configuration heuristic.
 _KERNEL_EXPERT_ALIGNMENT = 128
@@ -297,44 +298,8 @@ def is_bf16_mega_gate_available() -> bool:
     return True
 
 
-# Process-wide DeepGEMM stream-barrier registry: DeepGEMM caches one barrier per
-# (device, cuda_stream) in its C++ state, so we track initialized streams here
-# to ensure each stream's first launch runs inside persistent_workspace_region.
-_stream_lock = threading.Lock()
-_initialized_streams: set[tuple[int, int]] = set()
-
-
-def _launch_in_stream_workspace(
-    device: torch.device, launch: Callable[[], tuple[torch.Tensor, torch.Tensor]]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run ``launch`` inside the workspace region on a stream's first call.
-
-    DeepGEMM caches one zeroed score barrier per CUDA stream at the first
-    launch on that stream. That launch runs inside the runtime's persistent
-    workspace region, so the barrier keeps its address and zeros across a
-    memory release instead of pinning an ordinary allocator segment. A capture
-    on a stream without that launch fails instead of allocating the barrier
-    from the graph's pool.
-    """
-    device_index = (
-        device.index if device.index is not None else torch.cuda.current_device()
-    )
-    stream_key = (device_index, int(torch.cuda.current_stream(device).cuda_stream))
-    if stream_key in _initialized_streams:
-        return launch()
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "bf16_mega_gate needs an uncaptured launch on this CUDA stream before "
-            "graph capture, so its per-stream barrier is allocated in the "
-            "workspace region"
-        )
-    with _stream_lock:
-        if stream_key in _initialized_streams:
-            return launch()
-        with persistent_workspace_region():
-            result = launch()
-        _initialized_streams.add(stream_key)
-        return result
+_stream_workspace = DeepGemmStreamWorkspace("bf16_mega_gate")
+_initialized_streams = _stream_workspace._initialized_streams
 
 
 def bf16_mega_gate(
@@ -347,6 +312,10 @@ def bf16_mega_gate(
     correction_bias: torch.Tensor | None = None,
     image_bias: torch.Tensor | None = None,
     image_token_mask: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
+    ep_rank: int | None = None,
+    to_physical_map: torch.Tensor | None = None,
+    logical_count: torch.Tensor | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused BF16 router GEMM and normalized sqrt-softplus top-k on SM100.
@@ -361,13 +330,23 @@ def bf16_mega_gate(
         image_bias: Optional ``[experts]`` selection bias that replaces
             ``correction_bias`` on the rows ``image_token_mask`` marks.
         image_token_mask: Boolean ``[tokens]`` rows taking ``image_bias``.
+        token_mask: Optional contiguous boolean ``[tokens]`` live-row mask;
+            rows marked False receive expert ID ``-1`` and weight ``0.0``.
+        ep_rank: Non-negative EP rank used to spread replica selection across
+            ranks when ``to_physical_map`` is supplied.
+        to_physical_map: Optional contiguous INT32 ``[experts, max_replicas]``
+            table mapping each logical expert to its physical replica slots.
+            Must be supplied together with ``logical_count`` and ``ep_rank``.
+        logical_count: Optional contiguous INT32 ``[experts]`` replica count
+            per logical expert.
         out: Optional contiguous FP32 weights and INT64 ids, each
             ``[tokens, top_k]``, written in place, such as MegaMoE's
             symmetric-buffer routing views.
 
     Returns:
         FP32 ``topk_weights`` and INT64 ``topk_ids``, ``[tokens, top_k]``;
-        the ``out`` tensors themselves when given.
+        the ``out`` tensors themselves when given. IDs are physical slots when
+        ``to_physical_map`` is supplied and logical indices otherwise.
     """
     if not renormalize:
         raise ValueError("deep_gemm bf16_mega_gate requires normalized top-k weights")
@@ -402,6 +381,14 @@ def bf16_mega_gate(
         raise ValueError("routed_scaling_factor must be finite")
     if (image_bias is None) != (image_token_mask is None):
         raise ValueError("image_bias and image_token_mask must be supplied together")
+    if (to_physical_map is None) != (logical_count is None):
+        raise ValueError("to_physical_map and logical_count must be supplied together")
+    if ep_rank is not None and (isinstance(ep_rank, bool) or ep_rank < 0):
+        raise ValueError("ep_rank must be a non-negative integer")
+    if to_physical_map is not None and ep_rank is None:
+        raise ValueError(
+            "ep_rank is required when mapping logical experts to physical slots"
+        )
 
     device = hidden_states.device
     for tensor in (hidden_states, gate_weight):
@@ -428,6 +415,37 @@ def bf16_mega_gate(
         or image_token_mask.device != device
     ):
         raise ValueError(f"image_token_mask must be a [{num_tokens}] bool on {device}")
+    if token_mask is not None and (
+        token_mask.shape != (num_tokens,)
+        or token_mask.dtype != torch.bool
+        or not token_mask.is_contiguous()
+        or token_mask.device != device
+    ):
+        raise ValueError(
+            f"token_mask must be a contiguous [{num_tokens}] bool on {device}"
+        )
+    if to_physical_map is not None and (
+        to_physical_map.ndim != 2
+        or to_physical_map.shape[0] != num_routed_experts
+        or to_physical_map.shape[1] <= 0
+        or to_physical_map.dtype != torch.int32
+        or not to_physical_map.is_contiguous()
+        or to_physical_map.device != device
+    ):
+        raise ValueError(
+            f"to_physical_map must be contiguous INT32 [{num_routed_experts}, >=1] "
+            f"on {device}"
+        )
+    if logical_count is not None and (
+        logical_count.shape != (num_routed_experts,)
+        or logical_count.dtype != torch.int32
+        or not logical_count.is_contiguous()
+        or logical_count.device != device
+    ):
+        raise ValueError(
+            f"logical_count must be contiguous INT32 [{num_routed_experts}] "
+            f"on {device}"
+        )
     if out is not None:
         out_weights, out_ids = out
         for tensor, dtype, name in (
@@ -467,21 +485,21 @@ def bf16_mega_gate(
             use_shared_as_routed=False,
             num_shared_experts=0,
             routed_scaling_factor=float(routed_scaling_factor),
-            ep_rank=0,
+            ep_rank=0 if ep_rank is None else int(ep_rank),
             scoring_func="sqrtsoftplus",
-            mask=None,
+            mask=token_mask,
             bias=correction_bias,
             image_bias=image_bias,
             image_token_mask=image_token_mask,
             fix_routing_mask=None,
-            to_physical_map=None,
-            logical_count=None,
+            to_physical_map=to_physical_map,
+            logical_count=logical_count,
             unmapped_topk_idx=None,
             force_random=None,
             out=None if out is None else (out[1], out[0]),
         )
 
-    topk_ids, topk_weights = _launch_in_stream_workspace(device, launch)
+    topk_ids, topk_weights = _stream_workspace.launch(device, launch)
     if out is not None:
         return out
     return topk_weights, topk_ids

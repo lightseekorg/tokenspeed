@@ -103,6 +103,29 @@ _DECODE_SPLIT_MIN_ROWS = 96
 
 
 @dataclass(frozen=True)
+class KPoolDecodeAppendOperands:
+    """A decode step's KPool append operands for one layer.
+
+    Attributes:
+        tail_k, tail_gate: The layer's request-local key and gate rings.
+        seq_lens: The decode requests' lengths after the step (the backend's
+            ``seq_lens_k`` rows).
+        request_slots: The requests' pool rows (int64, as the runtime holds
+            them).
+        index_table: The requests' index page table rows.
+        index_values, index_scales: The layer's index plane views.
+    """
+
+    tail_k: torch.Tensor
+    tail_gate: torch.Tensor
+    seq_lens: torch.Tensor
+    request_slots: torch.Tensor
+    index_table: torch.Tensor
+    index_values: torch.Tensor
+    index_scales: torch.Tensor
+
+
+@dataclass(frozen=True)
 class KPoolRowShare:
     """One attention-TP rank's rows of a split prefill selection.
 
@@ -753,6 +776,36 @@ class KPoolRuntime:
             # The startup's extends fill whole pools and leave no tail.
             _warm_prefill_tail_write(key, gate, tail_k, tail_gate, self.pool_size)
 
+    def decode_append_operands(
+        self,
+        *,
+        ctx: ForwardContext,
+        backend: Any,
+        layer_id: int,
+        num_reqs: int,
+    ) -> KPoolDecodeAppendOperands:
+        """The caches and metadata a decode step's KPool append of layer
+        ``layer_id`` writes and reads for its ``num_reqs`` decode requests:
+        the regular append's (:meth:`write_decode`), or the operands a
+        decode monokernel appends with."""
+        metadata = backend.forward_decode_metadata
+        row_start = int(metadata.num_extends or 0)
+        request_slots = self.req_pool_indices
+        if request_slots is None:
+            raise RuntimeError("DSA KPool decode requires request-pool indices")
+        pool = ctx.token_to_kv_pool
+        index_cache, tail_k, tail_gate = pool.get_kpool_buffers(layer_id)
+        index_values, index_scales = pool.index_k_block_views(index_cache)
+        return KPoolDecodeAppendOperands(
+            tail_k=tail_k,
+            tail_gate=tail_gate,
+            seq_lens=metadata.seq_lens_k[row_start : row_start + num_reqs],
+            request_slots=request_slots[row_start : row_start + num_reqs],
+            index_table=backend.kpool_decode_page_table(row_start, num_reqs),
+            index_values=index_values,
+            index_scales=index_scales,
+        )
+
     def write_decode(
         self,
         *,
@@ -766,31 +819,22 @@ class KPoolRuntime:
         q_len_per_req: int,
     ) -> None:
         """Append decode tokens to request tails and flush completed pools."""
-        metadata = backend.forward_decode_metadata
-        row_start = int(metadata.num_extends or 0)
-        seq_lens = metadata.seq_lens_k[row_start : row_start + num_reqs].to(torch.int32)
-        index_table = backend.kpool_decode_page_table(row_start, num_reqs)
-        request_slots = self.req_pool_indices
-        if request_slots is None:
-            raise RuntimeError("DSA KPool decode requires request-pool indices")
-        request_slots = request_slots[row_start : row_start + num_reqs].to(torch.int32)
-
-        pool = ctx.token_to_kv_pool
-        index_cache, tail_k, tail_gate = pool.get_kpool_buffers(layer_id)
-        index_values, index_scales = pool.index_k_block_views(index_cache)
+        operands = self.decode_append_operands(
+            ctx=ctx, backend=backend, layer_id=layer_id, num_reqs=num_reqs
+        )
         keys = key.view(num_reqs, q_len_per_req, -1)
         gates = gate.view(num_reqs, q_len_per_req, -1)
 
         kpool_decode_append(
             keys,
             gates,
-            tail_k,
-            tail_gate,
-            seq_lens,
-            request_slots,
-            index_table,
-            index_values,
-            index_scales,
+            operands.tail_k,
+            operands.tail_gate,
+            operands.seq_lens.to(torch.int32),
+            operands.request_slots.to(torch.int32),
+            operands.index_table,
+            operands.index_values,
+            operands.index_scales,
             compress_ape,
         )
 
@@ -812,10 +856,19 @@ class KPoolRuntime:
     ) -> None:
         """Select decode history slots into caller-owned reusable workspaces.
 
+        ``query`` and ``weights`` hold the forward's rows, of which the
+        ``num_decode_tokens`` from ``decode_start`` decode; ``out`` and
+        ``lens_out`` hold those decode rows' selections only.
+
         Long enough decode rounds split every row's pages over the
         attention-TP group (:func:`select_kpool_decode_pools_split`); the
         rest select each row whole on every rank.
         """
+        if out.shape[0] != num_decode_tokens or lens_out.shape != (num_decode_tokens,):
+            raise ValueError(
+                f"decode selections of {num_decode_tokens} rows take "
+                f"{tuple(out.shape)} and {tuple(lens_out.shape)} outputs"
+            )
         history_table = page_table[: seq_lens.numel()]
         index_cache = ctx.token_to_kv_pool.get_kpool_buffers(layer_id)[0]
         rows = slice(decode_start, decode_start + num_decode_tokens)
@@ -842,8 +895,8 @@ class KPoolRuntime:
                 pool_size=self.pool_size,
                 kv_page_size=ctx.token_to_kv_pool.arena.kv_page_size,
                 append_tail=True,
-                out=out[rows],
-                lens_out=lens_out[rows],
+                out=out,
+                lens_out=lens_out,
             )
             return
         kpool_decode_topk(
@@ -860,8 +913,8 @@ class KPoolRuntime:
             softmax_scale=softmax_scale,
             q_len_per_req=q_len_per_req,
             max_seq_len=ctx.attn_backend.max_context_len,
-            out=out[decode_start : decode_start + num_decode_tokens],
-            lens_out=lens_out[decode_start : decode_start + num_decode_tokens],
+            out=out,
+            lens_out=lens_out,
         )
 
     def select_prefill(

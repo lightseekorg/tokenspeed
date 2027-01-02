@@ -83,7 +83,7 @@ def _backend() -> SonicSamplingBackend:
     return SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=BS,
             max_draft_tokens_per_req=N,
@@ -305,7 +305,7 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
     backend = SonicSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             enable_packed_verify=False,
             max_bs=BS,
@@ -415,8 +415,10 @@ def test_sonic_dspark_markov_proposals_and_cuda_graph_zero_jit(vocab: int):
     kernels = (
         dspark_markov._dspark_markov_init_kernel,
         dspark_markov._dspark_markov_stage1_kernel,
+        dspark_markov._dspark_markov_stage1_vector_kernel,
         dspark_markov._dspark_markov_stage2_norm_kernel,
         dspark_markov._dspark_scatter_and_mass_kernel,
+        dspark_markov._dspark_scatter_filtered_kernel,
         dspark_markov._dspark_select_and_embed_kernel,
     )
     with utils.assert_no_triton_compile(*kernels):

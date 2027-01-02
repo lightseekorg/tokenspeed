@@ -42,6 +42,7 @@
 #include "cache/coordinator/admission_history.h"
 #include "cache/coordinator/cache_evictor.h"
 #include "cache/coordinator/cache_store.h"
+#include "cache/coordinator/host_segment_rows.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_index.h"
@@ -70,8 +71,10 @@ public:
     // member already on the Host leaves it once nothing else holds it. Without
     // placed_on_host (no Host placement), nothing is published. Either way
     // every member's hold on its tree node ends and a node left dead is queued
-    // for collection. Consume the segment so its Host and preservation holds
-    // end here. Each returned publication holds its canonical Host block.
+    // for collection. Takes `segment` by value and clears its members before
+    // returning so its Host block references and preservation holds end before
+    // the call returns on every ABI (before any next segment settles). Each
+    // returned publication holds its canonical Host block.
     std::vector<HostPublication> SettleEvictedSegment(CacheEvictor::EvictedSegment segment, bool placed_on_host);
     // Demotes key's Host entry, as CacheCoordinator::DemoteEntries does, while the segments of
     // an eviction write-back hold it write_back_holds times to publish into
@@ -136,10 +139,7 @@ public:
     // One segment of an AcquireHostSegments batch, or one boundary of a
     // retraction image's (NumHostBoundariesThatFit): rows [first_row,
     // past_end_row) of its group_ids and buckets.
-    struct HostSegmentRows {
-        std::size_t first_row{0};
-        std::size_t past_end_row{0};
-    };
+    using HostSegmentRows = tokenspeed::HostSegmentRows;
     // Host blocks for segments that must arrive whole, each block in the
     // bucket of the Device block it mirrors. The segments cover the rows in
     // order, the one to keep first. It plans, then evicts, then allocates:
@@ -268,8 +268,15 @@ private:
             CacheBlockLocation location;
             CacheEvictor::HostEvictionCounts CacheEvictor::HostEvictionStats::*reason{nullptr};
         };
+        struct DiscoveredHostStatePin {
+            BoundaryTree::Node* node{nullptr};
+            const CacheBlockRef* block{nullptr};
+        };
         std::size_t num_placed{0};
         std::vector<Victim> victims;
+        // Borrowed pointers into live BoundaryTree nodes and PrefixCacheIndex
+        // entries; execute this plan before any cache mutation.
+        std::vector<DiscoveredHostStatePin> discovered_host_state_pins;
         std::shared_ptr<const TieredGdsPlan> tiered;
     };
     // The plan AcquireHostSegments carries out and planHostBoundaries'

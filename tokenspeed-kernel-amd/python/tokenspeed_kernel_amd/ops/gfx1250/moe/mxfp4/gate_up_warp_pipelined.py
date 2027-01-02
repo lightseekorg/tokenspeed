@@ -382,7 +382,6 @@ def _tile_setup(
         XBlockOffs,
         X_SLICE_SIZES_DIVISIBILITY,
         None,
-        None,
         1,
         "M",
         cfg.BLOCK_M,

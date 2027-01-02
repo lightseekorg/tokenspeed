@@ -102,5 +102,7 @@ private:
 
 template <>
 struct std::hash<tokenspeed::ContentHash> {
+    // ContentHash::Hash() returns a raw SHA-256 digest word or std::hash<std::string>.
+    struct is_avalanching {};
     std::size_t operator()(const tokenspeed::ContentHash& value) const { return value.Hash(); }
 };

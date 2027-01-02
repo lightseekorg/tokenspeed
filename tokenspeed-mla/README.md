@@ -1,50 +1,57 @@
 # TokenSpeed-MLA
 
-Speed-of-light TokenSpeed MLA kernels for `SM100/SM103/SM107` with:
+TokenSpeed-MLA provides CuTe DSL and Triton kernels for Multi-head Latent
+Attention (MLA) on NVIDIA `SM100`, `SM103`, and `SM107`:
 
-- `MLA prefill`:
-  - CuTe DSL JIT backend for ragged varlen FMHA (no padding)
-  - BF16 output, optional LSE output, causal/non-causal modes, PDL support
-- `MLA decode`:
-  - CuTe DSL decode kernels for FP16/BF16/FP8 input paths
-  - FP8 decode writes BF16 output for better downstream stability
-  - Split-KV + workspace path with runtime auto-sizing and compile caching
-- `MLA K/V pack + FP8 quantize`:
-  - Fused Triton kernel replacing `cat + cast + cast` in chunked prefill
-  - Groups adjacent token/head rows, preserving FP32 scaling and FP8 rounding
-  - Supports strided views and optional pre-allocated output buffers
+- **MLA prefill**:
+  - Ragged varlen FMHA through a CuTe DSL JIT backend, without padding.
+  - BF16 output, optional LSE output, causal and non-causal modes, and PDL
+    support.
+- **MLA decode**:
+  - CuTe DSL kernels for FP16, BF16, and FP8 input paths.
+  - BF16 output from FP8 decode for stable downstream processing.
+  - Split-KV and workspace paths with runtime auto-sizing and compile caching.
+- **MLA K/V pack and FP8 quantization**:
+  - A fused Triton kernel that replaces `cat + cast + cast` in chunked
+    prefill.
+  - Grouping of adjacent token and head rows while preserving FP32 scaling
+    and FP8 rounding.
+  - Support for strided views and optional pre-allocated output buffers.
 
-This package includes performance-oriented optimizations for latency-sensitive
-serving workloads, especially coding agent style use cases with high request
-concurrency, short decode steps, and strict time-to-first-token/next-token
+The package targets latency-sensitive serving workloads, including coding-agent
+workloads with high request concurrency, short decode steps, and strict latency
 requirements. For the MLA decode kernel, small `q_len * num_heads`
 configurations can fold a query-token group (`fold_sq_factor`) into heads for
-better tile utilization; the scheduler places remaining query groups across
+better tile utilization. The scheduler places remaining query groups across
 the query sequence dimension.
 
 SM107 support requires CuTe DSL 4.8.0 or newer and a compatible CUDA toolkit.
 Decode compilation and GPU regression tests also reject CuTe DSL warnings.
 
-## Performance numbers
+## Performance benchmarks
 
 ### Prefill performance
-![Prefill Latency Comparison](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/tokenspeed-mla/assets/latency_comp_prefill.png)
 
-Where:
-```
-use case 1: batch_size = 1, seqlen_qo = 8 * 1024, seqlen_kv = 8 * 1024
-use case 2: batch_size = 1, seqlen_qo = 8 * 1024, seqlen_kv = 32 * 1024
-use case 3: batch_size = 1, seqlen_qo = 8 * 1024, seqlen_kv = 64 * 1024
-use case 4: batch_size = 4, seqlen_qo = 512,      seqlen_kv = 80 * 1024
-use case 5: batch_size = 4, seqlen_qo = 1024,     seqlen_kv = 80 * 1024
-```
+![Prefill latency comparison](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/tokenspeed-mla/assets/latency_comp_prefill.png)
 
-The preceding prefill comparison includes historical results from an AOT
-implementation. Current releases ship the public CuTe DSL JIT implementation;
-the historical AOT backend is not included in the package.
+The comparison uses the following `batch_size`, `seqlen_qo`, and `seqlen_kv`
+values:
 
-Collect the performance numbers with this command line:
-```
+| Use case | `batch_size` | `seqlen_qo` | `seqlen_kv` |
+| --- | ---: | ---: | ---: |
+| 1 | 1 | 8,192 | 8,192 |
+| 2 | 1 | 8,192 | 32,768 |
+| 3 | 1 | 8,192 | 65,536 |
+| 4 | 4 | 512 | 81,920 |
+| 5 | 4 | 1,024 | 81,920 |
+
+The prefill comparison includes historical results from an AOT implementation.
+Current releases ship the public CuTe DSL JIT implementation; the historical
+AOT backend is not included in the package.
+
+To collect the performance numbers, run:
+
+```bash
 python ./tokenspeed-mla/python/tokenspeed_mla/fmha.py \
   --is_causal \
   --bottom_right_align \
@@ -59,14 +66,34 @@ python ./tokenspeed-mla/python/tokenspeed_mla/fmha.py \
 
 ### Decode performance
 
-![Decode Latency Comparison for num_heads=16](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/tokenspeed-mla/assets/latency_comparison_numHead16.png)
-![Decode Latency Comparison for num_heads=32](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/tokenspeed-mla/assets/latency_comparison_numHead32.png)
+![Decode latency comparison for 16 heads](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/tokenspeed-mla/assets/latency_comparison_numHead16.png)
+
+![Decode latency comparison for 32 heads](https://raw.githubusercontent.com/lightseekorg/tokenspeed/main/tokenspeed-mla/assets/latency_comparison_numHead32.png)
 
 In these test cases, `q_seqlen = 4` and `kv_seqlen = 80K`.
 
-TensorRT-LLM uses a single kernel for MLA decode, which appears to adopt a swap-AB strategy in the tested cases. In contrast, TokenSpeed’s MLA decode kernel uses a two-kernel implementation: one kernel computes the MLA decode with split-KV, and a second kernel performs the reduction of the split-KV partial results.
+TensorRT-LLM uses a single MLA decode kernel, which appears to adopt a swap-AB
+strategy in the tested cases. TokenSpeed instead uses two kernels: one computes
+MLA decode with split-KV, and the other reduces the split-KV partial results.
 
-Key optimization of the TokenSpeed MLA decode kernel: group `q_seqlen` and `num_heads` into BMM1 `M`
+To collect the performance numbers, run:
+
+```bash
+python ./tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp8.py \
+  --batch_size 4 \
+  --softmax_scale 0.07216882 \
+  --page_size 64 \
+  --seq_len_k 81920 \
+  --in_dtype Float8E4M3FN \
+  --out_dtype Float8E4M3FN \
+  --seq_len_q 4 \
+  --warmup_iterations 1 \
+  --iterations 10 \
+  --num_heads 16 \
+  --skip_ref_check
+```
+
+### Query-token folding
 
 In `mla_decode.py`, `mla_decode_fp16.py`, and `mla_decode_fp8.py`, decode uses
 `fold_sq_factor` to partially fold query tokens into the head axis when
@@ -76,6 +103,7 @@ the largest factor `F` such that: `q_seqlen % F == 0` and
 kernel does not fold and schedules the full query sequence dimension directly.
 
 The folded execution shape becomes:
+
 - `H_eff = num_heads * F`
 - `q_seqlen_eff = q_seqlen / F`
 
@@ -84,6 +112,8 @@ decode scenarios, especially token-by-token agent traffic. Example: with
 `num_heads=64, q_seqlen=4`, the runtime chooses `F=2`, so the kernel folds two
 query tokens into `M` (`H_eff=128`) and schedules the remaining two query
 groups on the scheduler second dimension (`q_seqlen_eff=2`).
+
+### Continuous query and head packing
 
 `tokenspeed_mla_decode` automatically selects continuous query/head packing
 on the FP8 and FP16/BF16 M128 paths when it uses fewer tiles than folding.
@@ -109,6 +139,8 @@ The FP16/BF16 implementation retains its existing split-KV heuristic, reducer
 capacity and PDL waits. The selected layout is part of the compile cache key.
 The wrapper keeps tiling, workspace sizing, and kernel selection consistent.
 
+### Decode memory and scheduling optimizations
+
 On SM100 and SM103 the FP8 M128 kernel shares five stages of storage
 between K and V for both fixed and variable lengths. Each CTA reads 64
 keys for QK. After QK it keeps half of each 256-channel group and loads
@@ -126,6 +158,8 @@ streaming KV reads for early L2 eviction to keep partials cached for
 reduction. On SM100 each softmax lane reads its 64 FP32 scores in one
 tensor memory load when splitting KV. The FP32 operation order is unchanged.
 
+### Split-KV workspace
+
 For variable lengths, both uniform and per-request splits store each
 split's output rows and LSEs contiguously within their respective buffers.
 This improves write locality without increasing workspace size. For up
@@ -139,6 +173,8 @@ For example, on B200 with B16, H96 and KV64K, three splits use 36.07 MiB
 at Q4 and 72.14 MiB at Q8. A caller with zero workspace can still run
 these shapes unsplit. Changing the split count can change FP8 rounding.
 Variable-length and per-request decode keep their original split budgets.
+
+### Per-request split-KV
 
 A uniform split cuts every request of the batch into `split_kv` chunks, so in
 a batch of very different lengths the longest request sets the kernel time.
@@ -189,6 +225,8 @@ merge is unchanged. Sliding-window and interleaved-CP calls keep uniform splits.
 Sliding-window and DCP masking remain supported; window boundaries use the
 packed row's original query-token position.
 
+### Test decode kernels
+
 Regression coverage is in [tests/test_mla_decode.py](tests/test_mla_decode.py).
 It checks packed-query geometry, split-KV workspace sizing, FP8/FP16/BF16
 outputs and LSE, reducer variants, CUDA-graph replay, sliding windows, and DCP.
@@ -211,6 +249,8 @@ split-KV reducer, and masking logic across SM100, SM103, and SM107. The public
 wrapper selects the architecture from `query.device` and includes it in the
 compile cache key and compiler target. Direct kernel construction requires
 an explicit `compute_capability=(10, 0)`, `(10, 3)`, or `(10, 7)`.
+
+#### SM107 FP8 output grids
 
 On SM107, an `out` tensor with dtype `torch.float8_e4m3fn` selects
 [`mla_decode_fp8_sm107.py`](python/tokenspeed_mla/mla_decode_fp8_sm107.py).
@@ -237,9 +277,11 @@ choices. Batch size, KV length and split count remain runtime inputs.
 
 The public BF16 output path keeps using the shared kernel. Direct BF16
 launches through `_sm107_fp8_out_decode` keep the mixed grid. Each grid writes
-the selected dtype directly, including in the reducer and empty-row stores. Q/KV and
-probabilities remain FP8. See [partial storage](#fp8-split-kv-partial-storage)
-for the split-KV output precision.
+the selected dtype directly, including in the reducer and empty-row stores.
+Q/KV and probabilities remain FP8. For the split-KV output precision, see
+[FP8 split-KV partial storage](#configure-fp8-split-kv-partial-storage).
+
+#### SM107 memory and scheduling
 
 The public wrapper uses FP32 for softmax exponentials and row sums. Packed
 FP16 softmax remains an explicit option for direct kernel construction.
@@ -276,6 +318,8 @@ grids use 8. The corresponding probability bounds of 16 and 256 fit in
 FP8 E4M3. Changes in partitioning can change FP8 rounding, so output
 and LSE are compared with an FP32 reference.
 
+#### SM107 split-KV planning
+
 Automatic split-KV planning starts with one wave. A pair grid trims 17
 splits to 16 and 33 or 34 to 32 to avoid extra reduction work. Up to 16
 splits, the reducer keeps weights in registers. Larger reductions share
@@ -299,6 +343,8 @@ assignments and small mixed splits. Dedicated split FP8 pairs enumerate
 adjacent splits of a query tile along X and mark streamed K/V for early
 L2 eviction at eight or more splits. Other grids retain CLC.
 
+#### SM107 workspace sizing
+
 Workspace bytes equal the number of staged rows times the allocated
 split count times `512 * P + 4`, where `P` is 2 for FP16 partials or
 4 for FP32. Uniform grids stage `ceil(H * q_len / M) * M` rows per
@@ -314,6 +360,8 @@ no visible keys produce zero output and `-inf` LSE.
 SM107 FP8/BF16-output compilation and GPU regression tests reject CuTe DSL warnings.
 The mixed-cluster kernel issues CLC queries directly and owns its unswizzled
 grid and response decoding, avoiding the deprecated example scheduler classes.
+
+#### Additional decode optimizations
 
 Other optimizations include:
 
@@ -331,22 +379,6 @@ Other optimizations include:
 - Separate K and V load warps can issue requests for different tiles concurrently.
 - Use multiple stages (sub-tiling) for STG in the epilogue.
 
-Collect the performance numbers with this command line:
-```
-python ./tokenspeed-mla/python/tokenspeed_mla/mla_decode_fp8.py \
-  --batch_size 4 \
-  --softmax_scale 0.07216882 \
-  --page_size 64 \
-  --seq_len_k 81920 \
-  --in_dtype Float8E4M3FN \
-  --out_dtype Float8E4M3FN \
-  --seq_len_q 4 \
-  --warmup_iterations 1 \
-  --iterations 10 \
-  --num_heads 16 \
-  --skip_ref_check
-```
-
 #### SM107 FP8 decode latency
 
 Compared with `d59d75f90`, the geometric mean speedup over 16 H96
@@ -355,21 +387,49 @@ improved, led by B64 Q4 at 128K KV (**12.22%**). B1 and B4 Q4 at
 64K slowed down by 0.14% and 0.05%. The eight H12 control cases
 slowed down by 0.14% on average.
 
-Cells show baseline → updated median latency in microseconds, followed by
-`baseline / updated - 1` computed before rounding. B is batch size, H is
-heads per device and Q is query tokens per request. KV lengths use
-1K = 1,024 tokens.
+Each table shows baseline → updated median latency in microseconds and the
+relative change (`baseline / updated - 1`, computed before rounding). B is
+batch size, H is heads per device, and Q is query tokens per request. KV
+lengths use 1K = 1,024 tokens.
 
-| B | KV | H96 Q4 | H96 Q8 | H12 Q4 |
-|--:|---:|-------:|-------:|-------:|
-| 1 | 64K | 18.19 → 18.22 (-0.14%) | 26.61 → 26.57 (+0.15%) | 14.97 → 15.01 (-0.27%) |
-| 1 | 128K | 27.35 → 27.33 (+0.08%) | 46.50 → 46.45 (+0.09%) | 19.55 → 19.60 (-0.23%) |
-| 4 | 64K | 47.64 → 47.66 (-0.05%) | 84.14 → 81.19 (+3.63%) | 27.13 → 27.04 (+0.32%) |
-| 4 | 128K | 94.38 → 92.35 (+2.20%) | 153.14 → 146.54 (+4.50%) | 45.29 → 45.46 (-0.37%) |
-| 16 | 64K | 181.72 → 171.73 (+5.82%) | 268.19 → 261.28 (+2.64%) | 74.84 → 75.13 (-0.40%) |
-| 16 | 128K | 334.27 → 309.58 (+7.98%) | 519.19 → 506.71 (+2.46%) | 133.97 → 134.18 (-0.16%) |
-| 64 | 64K | 662.92 → 609.40 (+8.78%) | 1012.14 → 1010.54 (+0.16%) | 274.75 → 274.98 (-0.08%) |
-| 64 | 128K | 1371.32 → 1221.94 (+12.22%) | 2071.23 → 2067.67 (+0.17%) | 537.29 → 537.02 (+0.05%) |
+The following table lists H96 Q4 decode latencies:
+
+| B | KV | Baseline → updated (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 64K | 18.19 → 18.22 | -0.14% |
+| 1 | 128K | 27.35 → 27.33 | +0.08% |
+| 4 | 64K | 47.64 → 47.66 | -0.05% |
+| 4 | 128K | 94.38 → 92.35 | +2.20% |
+| 16 | 64K | 181.72 → 171.73 | +5.82% |
+| 16 | 128K | 334.27 → 309.58 | +7.98% |
+| 64 | 64K | 662.92 → 609.40 | +8.78% |
+| 64 | 128K | 1371.32 → 1221.94 | +12.22% |
+
+The following table lists H96 Q8 decode latencies:
+
+| B | KV | Baseline → updated (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 64K | 26.61 → 26.57 | +0.15% |
+| 1 | 128K | 46.50 → 46.45 | +0.09% |
+| 4 | 64K | 84.14 → 81.19 | +3.63% |
+| 4 | 128K | 153.14 → 146.54 | +4.50% |
+| 16 | 64K | 268.19 → 261.28 | +2.64% |
+| 16 | 128K | 519.19 → 506.71 | +2.46% |
+| 64 | 64K | 1012.14 → 1010.54 | +0.16% |
+| 64 | 128K | 2071.23 → 2067.67 | +0.17% |
+
+The following table lists H12 Q4 decode latencies:
+
+| B | KV | Baseline → updated (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 64K | 14.97 → 15.01 | -0.27% |
+| 1 | 128K | 19.55 → 19.60 | -0.23% |
+| 4 | 64K | 27.13 → 27.04 | +0.32% |
+| 4 | 128K | 45.29 → 45.46 | -0.37% |
+| 16 | 64K | 74.84 → 75.13 | -0.40% |
+| 16 | 128K | 133.97 → 134.18 | -0.16% |
+| 64 | 64K | 274.75 → 274.98 | -0.08% |
+| 64 | 128K | 537.29 → 537.02 | +0.05% |
 
 The extra splits increased FP32 workspace for seven H96 cases. B4 Q4
 at 128K and B4 Q8 at both lengths went from 24.05 to 30.06 MiB. At
@@ -386,33 +446,60 @@ its maximum absolute log2 LSE error was 3.815e-6 in eager and graph runs.
 Each pass warmed up for five rounds, then timed 15 rounds of 20 calls
 per version, alternating which version ran first. The second pass
 reversed the case order and which version started each round. The H96
-speedups were 3.14% and 3.00% in the two passes. The table pools all
+speedups were 3.14% and 3.00% in the two passes. The tables pool all
 30 timings per version and case before computing medians and ratios.
 
-<details>
-<summary>Previous comparison of d59d75f90 with 583b7de73</summary>
+#### Previous comparison
+
+This section compares `d59d75f90` with `583b7de73`.
 
 Against `583b7de73`, the geometric mean speedup over 16 H96 cases was
 **3.06%** (Q4 **4.43%**, Q8 **1.71%**). The largest gain was **20.56%**
 at B1 Q4 with 128K KV. Three H96 cases at B64 slowed down by up to
 0.57%. The eight H12 cases averaged a 1.19% speedup separately.
 
-| B | KV | H96 Q4 | H96 Q8 | H12 Q4 |
-|--:|---:|-------:|-------:|-------:|
-| 1 | 64K | 19.52 → 18.31 (+6.62%) | 28.33 → 26.68 (+6.18%) | 15.48 → 15.11 (+2.42%) |
-| 1 | 128K | 33.46 → 27.75 (+20.56%) | 46.73 → 46.51 (+0.48%) | 19.80 → 19.19 (+3.19%) |
-| 4 | 64K | 49.99 → 48.32 (+3.45%) | 84.20 → 82.45 (+2.13%) | 27.43 → 26.55 (+3.33%) |
-| 4 | 128K | 98.24 → 93.96 (+4.55%) | 154.49 → 150.07 (+2.95%) | 43.92 → 44.31 (-0.90%) |
-| 16 | 64K | 184.54 → 182.19 (+1.29%) | 271.73 → 266.60 (+1.92%) | 75.46 → 74.62 (+1.12%) |
-| 16 | 128K | 338.29 → 336.29 (+0.59%) | 518.36 → 513.05 (+1.04%) | 134.69 → 134.01 (+0.51%) |
-| 64 | 64K | 658.38 → 657.47 (+0.14%) | 1012.10 → 1017.89 (-0.57%) | 274.74 → 274.77 (-0.01%) |
-| 64 | 128K | 1351.04 → 1355.48 (-0.33%) | 2068.18 → 2073.98 (-0.28%) | 537.14 → 537.63 (-0.09%) |
+The following table lists H96 Q4 decode latencies:
+
+| B | KV | Baseline → updated (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 64K | 19.52 → 18.31 | +6.62% |
+| 1 | 128K | 33.46 → 27.75 | +20.56% |
+| 4 | 64K | 49.99 → 48.32 | +3.45% |
+| 4 | 128K | 98.24 → 93.96 | +4.55% |
+| 16 | 64K | 184.54 → 182.19 | +1.29% |
+| 16 | 128K | 338.29 → 336.29 | +0.59% |
+| 64 | 64K | 658.38 → 657.47 | +0.14% |
+| 64 | 128K | 1351.04 → 1355.48 | -0.33% |
+
+The following table lists H96 Q8 decode latencies:
+
+| B | KV | Baseline → updated (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 64K | 28.33 → 26.68 | +6.18% |
+| 1 | 128K | 46.73 → 46.51 | +0.48% |
+| 4 | 64K | 84.20 → 82.45 | +2.13% |
+| 4 | 128K | 154.49 → 150.07 | +2.95% |
+| 16 | 64K | 271.73 → 266.60 | +1.92% |
+| 16 | 128K | 518.36 → 513.05 | +1.04% |
+| 64 | 64K | 1012.10 → 1017.89 | -0.57% |
+| 64 | 128K | 2068.18 → 2073.98 | -0.28% |
+
+The following table lists H12 Q4 decode latencies:
+
+| B | KV | Baseline → updated (µs) | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 64K | 15.48 → 15.11 | +2.42% |
+| 1 | 128K | 19.80 → 19.19 | +3.19% |
+| 4 | 64K | 27.43 → 26.55 | +3.33% |
+| 4 | 128K | 43.92 → 44.31 | -0.90% |
+| 16 | 64K | 75.46 → 74.62 | +1.12% |
+| 16 | 128K | 134.69 → 134.01 | +0.51% |
+| 64 | 64K | 274.74 → 274.77 | -0.01% |
+| 64 | 128K | 537.14 → 537.63 | -0.09% |
 
 This comparison used the same timing protocol in a separate run. Both
 versions used the same split counts and workspace sizes. The two H96
 passes improved by 3.02% and 2.89%.
-
-</details>
 
 ### MLA 2 decode benchmarks
 
@@ -470,11 +557,11 @@ divide the NVIDIA Vera Rubin ratio by the GB200 ratio for the same workload.
 Cross-hardware ratios are separate comparisons, not additional factors to
 multiply by the same-GPU speedups.
 
-## Kernel capability summary
+## Kernel capabilities
 
-### MLA prefill (`tokenspeed_mla_prefill`)
+### Prefill wrapper
 
-What it supports:
+The `tokenspeed_mla_prefill` wrapper provides the following capabilities:
 
 - Ragged varlen prefill without padding:
   - `Q: [sum(q_lens), h_q, d_qk]`
@@ -498,9 +585,9 @@ Input/output dtype behavior:
 - Prefill output tensor is BF16 (`torch.bfloat16`)
 - Optional LSE output is FP32
 
-### MLA decode (`tokenspeed_mla_decode`)
+### Decode wrapper
 
-What it supports:
+The `tokenspeed_mla_decode` wrapper provides the following capabilities:
 
 - Query shape: `[B, q_len, H, kv_lora_rank + qk_rope_head_dim]`
 - KV cache shape:
@@ -511,7 +598,8 @@ What it supports:
   SM107 when `out` is FP8 (see [SM107 decode](#sm107-decode)).
 - Supports `H <= 128` and `1 <= q_len <= 4`; for example,
   `H=64, q_len=4` is supported.
-- The wrapper computes and caches `split_kv` and `workspace_size` from runtime shape/device info.
+- The wrapper computes and caches `split_kv` and `workspace_size` from
+  runtime shape and device information.
 - `is_var_seq`, `is_persistent`, and `enable_pdl` affect scheduling/compile variants.
 - `causal_mask` supports causal and non-causal execution on FP16/BF16/FP8 paths.
 - `window_left` bounds each block row's history: row `i` sees keys
@@ -522,9 +610,24 @@ What it supports:
 - Optional `out` tensor reuse
 - `is_var_seq` and `enable_pdl` controls
 
-## Minimal usage
+## Configure FP8 split-KV partial storage
 
-### 1) Decode
+FP8 decode keeps normalized split-KV partial outputs in FP32 by default,
+including on SM107. Setting `TOKENSPEED_MLA_FP16_PARTIALS=1` before import
+opts into FP16 storage and adds a rounding step. On SM107 with FP8 output,
+this opt-in applies only to dedicated M128 grids with multiple tiles per
+request and more than eight splits. Other SM107 FP8-output grids retain FP32.
+
+Accumulation and log-sum-exp remain FP32. With FP16 storage the reducer
+applies `output_scale` after combining partials. Direct FP8 kernel callers
+must explicitly specify `partial_fp16` and a `reducer_max_splits` capacity
+that covers every split in their launches.
+
+## Use the Python API
+
+The following examples show the decode and prefill wrappers.
+
+### Decode
 
 ```python
 import torch
@@ -546,7 +649,7 @@ out = tokenspeed_mla_decode(
 )
 ```
 
-### 2) Prefill
+### Prefill
 
 ```python
 import torch
@@ -572,12 +675,13 @@ out, lse = tokenspeed_mla_prefill(
 )
 ```
 
-## Releases
+## Release the package
 
-The [release-tokenspeed-mla workflow](https://github.com/lightseekorg/tokenspeed/actions/workflows/release-tokenspeed-mla.yml)
-builds a source-only `py3-none-any` wheel from this repository and publishes it to
-PyPI. Packaging does not require a GPU or CUDA compiler; the kernels compile with
-CuTe DSL and Triton at runtime.
+The
+[release-tokenspeed-mla workflow](https://github.com/lightseekorg/tokenspeed/actions/workflows/release-tokenspeed-mla.yml)
+builds a source-only `py3-none-any` wheel from this repository and publishes it
+to PyPI. Packaging does not require a GPU or CUDA compiler; the kernels compile
+with CuTe DSL and Triton at runtime.
 
 Before the first release through this workflow, configure a
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
@@ -588,13 +692,18 @@ for the existing `tokenspeed-mla` project:
 - Workflow filename: `release-tokenspeed-mla.yml`
 - Environment: `pypi`
 
-Release steps:
+To release a new version, follow these steps:
 
 1. Merge kernel changes, then update `[project].version` in
    `tokenspeed-mla/pyproject.toml` when a release is needed. Prefer a separate
    version-bump PR; multiple code changes can share one release.
-2. After merging the version bump, dispatch from `main`:
-   `gh workflow run release-tokenspeed-mla.yml -R lightseekorg/tokenspeed --ref main`.
+2. After merging the version bump, dispatch the workflow from `main`:
+
+   ```bash
+   gh workflow run release-tokenspeed-mla.yml \
+     -R lightseekorg/tokenspeed --ref main
+   ```
+
    The workflow refuses versions already present on PyPI and checks the wheel's
    metadata, JIT sources, and license notices before publishing.
 3. Wait for PyPI publication, then use `update-tokenspeed-kernel-mla.yml` with
@@ -607,21 +716,9 @@ For local packaging checks, use Python 3.12 and install `build`, `packaging`,
 (cd tokenspeed-mla && python -m pytest tests/test_release.py -q)
 python -m build tokenspeed-mla --wheel --outdir dist
 python -m twine check --strict dist/*
-python tokenspeed-mla/scripts/check_release.py --package-dir tokenspeed-mla --dist-dir dist
+python tokenspeed-mla/scripts/check_release.py \
+  --package-dir tokenspeed-mla --dist-dir dist
 ```
-
-### FP8 split-KV partial storage
-
-FP8 decode keeps normalized split-KV partial outputs in FP32 by default,
-including on SM107. Setting `TOKENSPEED_MLA_FP16_PARTIALS=1` before import
-opts into FP16 storage and adds a rounding step. On SM107 with FP8 output,
-this opt-in applies only to dedicated M128 grids with multiple tiles per
-request and more than eight splits. Other SM107 FP8-output grids retain FP32.
-
-Accumulation and log-sum-exp remain FP32. With FP16 storage the reducer
-applies `output_scale` after combining partials. Direct FP8 kernel callers
-must explicitly specify `partial_fp16` and a `reducer_max_splits` capacity
-that covers every split in their launches.
 
 [^mla2-benchmark]: The same-GPU tests use FP8 queries, KV data, and outputs;
     64-token pages; a cold L2 cache through KV rotation; and disabled programmatic
