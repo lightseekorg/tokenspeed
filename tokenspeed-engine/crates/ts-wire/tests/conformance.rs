@@ -757,6 +757,8 @@ fn handshake_ready_response() {
             video_token_id: Some(248057),
             output_vocab_size: Some(248000),
             image_shm_claim: false,
+            peer_prefix_endpoint: Some(s("10.0.0.7:7100/1")),
+            peer_prefix_identity: Some("0a".repeat(32)),
         },
     );
 }

@@ -2072,6 +2072,11 @@ class HostBootstrap:
                     if server_args.disaggregation_mode == "prefill"
                     else None
                 ),
+                peer=(
+                    (self.peer_sharing.name, self.peer_sharing.semantic_id)
+                    if self.peer_sharing is not None
+                    else None
+                ),
             )
             if (specs.expert_rebalance is None) == server_args.enable_eplb:
                 raise RuntimeError(

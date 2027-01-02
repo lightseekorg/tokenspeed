@@ -584,6 +584,8 @@ def _handshake_ready_response() -> list[bytes]:
                 image_token_id=248056,
                 video_token_id=248057,
                 output_vocab_size=248000,
+                peer_prefix_endpoint="10.0.0.7:7100/1",
+                peer_prefix_identity="0a" * 32,
             )
         )
     ]
