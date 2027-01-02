@@ -32,6 +32,7 @@ import pytest
 from slurm_submit import (
     Submission,
     Task,
+    comparison_snapshot,
     gpu_count,
     harden_bootstrap,
     load_task,
@@ -57,6 +58,8 @@ from slurm_submit import (
     wait_all,
     write_report,
 )
+
+TEST_SHA = "a" * 40
 
 
 def write_task(
@@ -264,6 +267,8 @@ def test_render_script_passes_declared_gb300_runner_unchanged():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert "--runner=gb300-1gpu" in script
@@ -285,6 +290,8 @@ def test_render_script_passes_declared_and_effective_runners():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert "--runner=b200-4gpu" in script
@@ -293,17 +300,20 @@ def test_render_script_passes_declared_and_effective_runners():
 
 
 def test_render_script_clones_comparison_revisions():
+    base_sha = "b" * 40
     script = render_script(
         Task("test/ci/perf/example.yaml", "example", "perf", "gb200-1gpu", 1),
-        Path("/shared/source-repository.tar"),
+        Path(f"/shared/{TEST_SHA}-{base_sha}-repository.tar"),
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
         comparison=True,
         pr_number="884",
-        merge_sha="a" * 40,
+        merge_sha=TEST_SHA,
     )
 
+    assert f"export TOKENSPEED_CI_SOURCE_SHA={TEST_SHA}" in script
     assert (
         'git clone --quiet "$src/.slurm/repository.bundle" "$src/repository"' in script
     )
@@ -311,7 +321,7 @@ def test_render_script_clones_comparison_revisions():
     assert "export BASE_REF=origin/main" in script
     assert "export CANDIDATE_REF=HEAD" in script
     assert "export PR_NUMBER=884" in script
-    assert f"export MERGE_SHA={'a' * 40}" in script
+    assert f"export MERGE_SHA={TEST_SHA}" in script
     assert "GITHUB_REPOSITORY,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT" in script
     subprocess.run(["bash", "-n"], input=script, text=True, check=True)
 
@@ -390,6 +400,59 @@ def test_select_config_accepts_kernel_benchmark(tmp_path):
 
     assert select_tasks(args, tmp_path) == [
         Task(benchmark, "example", "perf", "gb200-1gpu", 1)
+    ]
+
+
+def test_select_config_rejects_sm100_kernel_benchmark_on_gb300():
+    repo_root = Path(__file__).resolve().parents[2]
+    args = argparse.Namespace(
+        config="test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        runner=[],
+        runner_alias=["gb200-1gpu=gb300-1gpu"],
+        task_types=["perf"],
+        match=None,
+        trigger=None,
+    )
+
+    with pytest.raises(ValueError, match="requires sm100"):
+        select_tasks(args, repo_root)
+
+
+def test_select_all_excludes_incompatible_kernel_benchmark_on_gb300(
+    monkeypatch, tmp_path
+):
+    config = write_task(tmp_path, runner="gb200-1gpu", task_type="eval")
+    benchmark = write_kernel_benchmark(tmp_path)
+    monkeypatch.setattr(
+        "slurm_submit.build_matrix",
+        lambda *_: {
+            "include": [
+                {
+                    "config": config,
+                    "type": "eval",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "model-test",
+                },
+                {
+                    "config": benchmark,
+                    "type": "perf",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "kernel-benchmark",
+                },
+            ]
+        },
+    )
+    args = argparse.Namespace(
+        config=None,
+        runner=[],
+        runner_alias=["gb200-1gpu=gb300-1gpu"],
+        task_types=["eval", "perf"],
+        match=None,
+        trigger="all",
+    )
+
+    assert select_tasks(args, tmp_path) == [
+        Task(config, "example", "eval", "gb300-1gpu", 1, 1, "gb200-1gpu")
     ]
 
 
@@ -650,10 +713,37 @@ def test_snapshot_repository_supports_offline_comparison_worktrees(tmp_path):
         capture_output=True,
         text=True,
     ).stdout.strip()
+    expected_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
 
-    archive_path = snapshot(repo, tmp_path / "artifacts", commit, repository=True)
+    artifacts = tmp_path / "artifacts"
+    archive_path = comparison_snapshot(repo, artifacts, commit)
 
-    assert archive_path.name == f"{commit}-repository.tar"
+    assert archive_path.name == f"{commit}-{expected_base}-repository.tar"
+    # Repeating comparison_snapshot for the same (commit, base) reuses the inode.
+    inode = archive_path.stat().st_ino
+    with archive_path.open("rb") as reader:
+        assert comparison_snapshot(repo, artifacts, commit) == archive_path
+        assert archive_path.stat().st_ino == inode
+        assert os.fstat(reader.fileno()).st_nlink == 1
+
+    # Advancing origin/main produces a distinct snapshot archive.
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", commit],
+        check=True,
+    )
+    advanced_path = comparison_snapshot(repo, artifacts, commit)
+    assert advanced_path.name == f"{commit}-{commit}-repository.tar"
+    assert advanced_path != archive_path
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", expected_base],
+        check=True,
+    )
+
     bundle = tmp_path / "repository.bundle"
     with tarfile.open(archive_path) as archive:
         archive.extract(".slurm/repository.bundle", tmp_path, filter="data")
@@ -678,12 +768,6 @@ def test_snapshot_repository_supports_offline_comparison_worktrees(tmp_path):
         capture_output=True,
         text=True,
     ).stdout.strip()
-    expected_base = subprocess.run(
-        ["git", "-C", repo, "rev-parse", "HEAD^1"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
     assert head == commit
     assert base == expected_base
     assert (checkout / "README.md").read_text() == "candidate\n"
@@ -692,6 +776,88 @@ def test_snapshot_repository_supports_offline_comparison_worktrees(tmp_path):
         check=True,
     )
     assert (tmp_path / "base" / "README.md").read_text() == "base\n"
+
+    # A corrupted comparison snapshot is rejected without replacing its inode.
+    archive_path.write_bytes(b"stale")
+    with pytest.raises(ValueError, match="Existing snapshot does not match"):
+        comparison_snapshot(repo, artifacts, commit)
+    assert not list(archive_path.parent.glob("*.tmp"))
+
+
+def test_run_isolates_comparison_and_standard_snapshots_in_mixed_selection(
+    monkeypatch, tmp_path
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    eval_config = write_task(repo, runner="gb200-1gpu", task_type="eval")
+    bench_config = write_kernel_benchmark(repo)
+    subprocess.run(["git", "-C", repo, "add", "."], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "initial"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+    )
+    commit = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    monkeypatch.setattr(
+        "slurm_submit.build_matrix",
+        lambda *_: {
+            "include": [
+                {
+                    "config": eval_config,
+                    "type": "eval",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "model-test",
+                },
+                {
+                    "config": bench_config,
+                    "type": "perf",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "kernel-benchmark",
+                },
+            ]
+        },
+    )
+    submitted: dict[str, str] = {}
+
+    def capture_submit(task, script, artifact_root, args, submit_commit, **_kwargs):
+        assert submit_commit == commit
+        submitted[task.config] = script
+        return Submission(task, "1", tmp_path / "job.log")
+
+    monkeypatch.setattr("slurm_submit.submit", capture_submit)
+    artifacts = tmp_path / "artifacts"
+    assert (
+        main(
+            [
+                "--all",
+                "--runner=gb200-1gpu",
+                "--type=eval",
+                "--type=perf",
+                f"--repo-root={repo}",
+                f"--artifact-root={artifacts}",
+                f"--cache-dir={tmp_path / 'cache'}",
+                "--container-image=ghcr.io/example/image@sha256:abc",
+            ]
+        )
+        == 0
+    )
+    assert f"export TOKENSPEED_CI_SOURCE_SHA={commit}\n" in submitted[eval_config]
+    assert f"export TOKENSPEED_CI_SOURCE_SHA={commit}\n" in submitted[bench_config]
+    assert f"/snapshots/{commit}.tar\n" in submitted[eval_config]
+    assert "repository.bundle" not in submitted[eval_config]
+    assert f"/snapshots/{commit}-{commit}-repository.tar\n" in submitted[bench_config]
+    assert "repository.bundle" in submitted[bench_config]
 
 
 def test_pr_worktree_rejects_shallow_checkout(tmp_path):
@@ -723,6 +889,8 @@ def test_render_script_contains_cluster_requirements():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     assert "--setup-mode=slurm" in script
     assert "--container-remap-root" in script
@@ -758,6 +926,8 @@ def test_retained_bootstrap_retries_and_stops_before_evaluation(
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/original@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     script = harden_bootstrap(original)
     assert harden_bootstrap(script) == script
@@ -820,6 +990,8 @@ def test_render_script_carries_the_tokenspeed_mla_override_into_the_container():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     container_env = [line for line in script.splitlines() if "--container-env=" in line]
@@ -834,6 +1006,8 @@ def test_render_script_mounts_only_allocated_gb300_devices():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' in script
@@ -868,6 +1042,8 @@ def test_render_script_mounts_only_allocated_gb300_devices():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' in multinode_script
 
@@ -886,6 +1062,8 @@ def test_render_multinode_gb300_keeps_devices_out_of_client_step():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert (
@@ -908,6 +1086,8 @@ def test_multi_node_client_step_reads_server_output_from_shared_run_dir(
         tmp_path / "runs",
         tmp_path / "cache",
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     # The server step logs a line and keeps serving; the client step passes
     # only once that line reaches server.log in the job's run directory,
@@ -961,6 +1141,8 @@ def test_render_script_orchestrates_multi_node_server_and_head_client():
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
 
     assert "--nodes=4" in script
@@ -1069,6 +1251,49 @@ def test_write_report_collects_logs_and_results(monkeypatch, tmp_path):
         "**Target PR:** [#884](https://github.com/lightseekorg/tokenspeed/pull/884)"
         in (report / "summary.md").read_text()
     )
+
+
+def test_write_report_copies_published_artifacts_and_summary(tmp_path):
+    log = tmp_path / "job.log"
+    log.write_text("benchmark output\n")
+    run_root = tmp_path / "runs"
+    published = run_root / "123" / "published"
+    (published / "logs").mkdir(parents=True)
+    (published / "comparison.json").write_text('{"suite_id": "sm100"}\n')
+    (published / "logs" / "setup.log").write_text("ok\n")
+    (published / "summary.md").write_text(
+        "# NVIDIA kernel benchmark comparison\n\n**Passed:** all cases passed.\n"
+    )
+    (run_root / "123" / "result.json").write_text('{"ok": true}')
+    task = Task(
+        "test/ci/perf/kernel-benchmark-nvidia-sm100.yaml",
+        "kernel-benchmark-nvidia-sm100",
+        "perf",
+        "gb200-1gpu",
+        1,
+    )
+
+    report = tmp_path / "report"
+    assert write_report(
+        [Submission(task, "123", log)],
+        {
+            "123": {
+                "state": "COMPLETED",
+                "elapsed": "00:10:00",
+                "exit_code": "0:0",
+            }
+        },
+        run_root,
+        report,
+    )
+
+    copied = report / "123-published"
+    assert json.loads((copied / "comparison.json").read_text()) == {"suite_id": "sm100"}
+    assert (copied / "logs" / "setup.log").read_text() == "ok\n"
+    summary_text = (report / "summary.md").read_text()
+    assert "### kernel-benchmark-nvidia-sm100 (123-published)" in summary_text
+    assert "# NVIDIA kernel benchmark comparison" in summary_text
+    assert "**Passed:** all cases passed." in summary_text
 
 
 def test_report_surfaces_eval_threshold_failure(monkeypatch, tmp_path, capsys):
@@ -1574,6 +1799,8 @@ def test_pack_step_states_maps_named_steps_to_slots(monkeypatch):
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
         slot=2,
     )
     step_name = re.search(r"--job-name=([\w-]+)", script).group(1)
@@ -1654,6 +1881,8 @@ def test_each_node_compiles_into_its_own_cache(tmp_path, nodes):
         Path("/shared/runs"),
         Path("/shared/cache"),
         "ghcr.io/example/image@sha256:abc",
+        source_sha=TEST_SHA,
+        comparison=False,
     )
     pattern = r"^(?:container|server)_command=\(\n(.*?)\n\)$"
     [command] = [shlex.split(s) for s in re.findall(pattern, script, re.M | re.S)]

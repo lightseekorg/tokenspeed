@@ -47,6 +47,7 @@ from typing import Iterable
 
 from pipeline import (
     build_matrix,
+    get_default_runner_env,
     normalize_task,
     resolve_optional_for_label,
     validate_gb300_runner_alias,
@@ -54,6 +55,9 @@ from pipeline import (
 from slurm_pack_admission import BORROW_COMMENT, gb300_pack_slot, pack_started
 
 GPU_RE = re.compile(r"(?:^|-)([1-9]\d*)gpu(?:-|$)")
+SNAPSHOT_RE = re.compile(
+    r"^(?P<commit>[0-9a-f]{40})(?:-(?P<base>[0-9a-f]{40})-repository)?\.tar$"
+)
 TASK_TYPES = {"ut", "eval", "perf"}
 DEFAULT_TASK_TYPES = {"eval", "perf"}
 PR_RE = re.compile(
@@ -149,6 +153,66 @@ def gpu_count(runner: str) -> int:
     return int(matches[0])
 
 
+def parse_snapshot_name(name: str) -> tuple[str, str | None]:
+    match = SNAPSHOT_RE.fullmatch(name)
+    if not match:
+        raise ValueError("invalid retained snapshot path")
+    return match.group("commit"), match.group("base")
+
+
+def kernel_benchmark_required_sm(repo: Path, data: dict) -> str | None:
+    if data.get("workflow_stage") != "kernel-benchmark":
+        return None
+    command = str(data.get("perf", {}).get("command", ""))
+    match = re.search(r"--suite\s+([^\s'\"\\]+)", command)
+    if not match:
+        return None
+    suite_path = (repo / match.group(1)).resolve()
+    try:
+        suite_path.relative_to(repo.resolve())
+    except ValueError:
+        return None
+    if not suite_path.is_file():
+        return None
+    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    environment = suite.get("environment") or {}
+    if environment.get("vendor") != "nvidia":
+        return None
+    arch = environment.get("arch")
+    if not isinstance(arch, str) or not re.fullmatch(r"\d+\.\d+", arch):
+        return None
+    return f"sm{arch.replace('.', '')}"
+
+
+def kernel_benchmark_runner_error(
+    repo: Path,
+    relative: str,
+    data: dict,
+    declared_runner: str,
+    effective_runner: str,
+) -> str | None:
+    if data.get("workflow_stage") != "kernel-benchmark":
+        return None
+    effective_sm = get_default_runner_env(effective_runner).get("SM")
+    required_sm = kernel_benchmark_required_sm(repo, data)
+    if required_sm is not None and effective_sm != required_sm:
+        return (
+            f"{relative}: kernel benchmark requires {required_sm}, "
+            f"not {effective_runner!r} ({effective_sm or 'unknown'})"
+        )
+    declared_sm = get_default_runner_env(declared_runner).get("SM")
+    if (
+        effective_runner != declared_runner
+        and declared_sm is not None
+        and effective_sm != declared_sm
+    ):
+        return (
+            f"{relative}: kernel benchmark runner {declared_runner!r} ({declared_sm}) "
+            f"cannot run on {effective_runner!r} ({effective_sm or 'unknown'})"
+        )
+    return None
+
+
 def load_task(
     repo: Path,
     config: str,
@@ -173,6 +237,11 @@ def load_task(
     declared_runner = runner
     if effective_runner is not None:
         runner = validate_gb300_runner_alias(declared_runner, effective_runner)
+    benchmark_error = kernel_benchmark_runner_error(
+        repo, relative, data, declared_runner, runner
+    )
+    if benchmark_error is not None:
+        raise ValueError(benchmark_error)
     gpus = gpu_count(runner)
     slurm = data.get("slurm", {})
     nodes = int(slurm.get("nodes", 1))
@@ -262,11 +331,24 @@ def select_tasks(args: argparse.Namespace, repo: Path) -> list[Task]:
     if not selected_runners:
         raise ValueError("--all requires --runner or --runner-alias")
     matrix = build_matrix(repo / "test/ci", repo, args.trigger, "all", None, "all")
-    tasks = [
-        load_task(repo, item["config"], item["runner"], aliases.get(item["runner"]))
-        for item in matrix["include"]
-        if item["type"] in task_types and item["runner"] in selected_runners
-    ]
+    tasks = []
+    for item in matrix["include"]:
+        if item["type"] not in task_types or item["runner"] not in selected_runners:
+            continue
+        effective = aliases.get(item["runner"])
+        data = normalize_task(repo / item["config"], repo)
+        if (
+            kernel_benchmark_runner_error(
+                repo,
+                item["config"],
+                data,
+                item["runner"],
+                effective or item["runner"],
+            )
+            is not None
+        ):
+            continue
+        tasks.append(load_task(repo, item["config"], item["runner"], effective))
     tasks = [task for task in tasks if matches_filters(task)]
     if not tasks:
         raise ValueError("no tasks match the requested runners and filters")
@@ -390,13 +472,10 @@ def git(repo: Path, *arguments: str) -> str:
     ).stdout.strip()
 
 
-def snapshot(
-    repo: Path, artifact_root: Path, commit: str, *, repository: bool = False
-) -> Path:
+def snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("commit tracked changes before submitting")
-    suffix = "-repository" if repository else ""
-    target = artifact_root / "snapshots" / f"{commit}{suffix}.tar"
+    target = artifact_root / "snapshots" / f"{commit}.tar"
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary_name = tempfile.mkstemp(
         dir=target.parent, prefix=f"{commit}.", suffix=".tmp"
@@ -408,27 +487,6 @@ def snapshot(
             ["git", "-C", str(repo), "archive", f"--output={temporary}", commit],
             check=True,
         )
-        if repository:
-            with tempfile.TemporaryDirectory(dir=target.parent) as directory:
-                bundle = Path(directory) / "repository.bundle"
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(repo),
-                        "bundle",
-                        "create",
-                        str(bundle),
-                        "HEAD",
-                        "origin/main",
-                    ],
-                    check=True,
-                )
-                revision = Path(directory) / "base-revision"
-                revision.write_text(git(repo, "rev-parse", "origin/main") + "\n")
-                with tarfile.open(temporary, "a") as archive:
-                    archive.add(bundle, arcname=".slurm/repository.bundle")
-                    archive.add(revision, arcname=".slurm/base-revision")
         try:
             # Never replace an inode that another NFS client may be reading.
             os.link(temporary, target)
@@ -439,6 +497,215 @@ def snapshot(
                 raise ValueError(
                     f"Existing snapshot does not match {commit}: {target}"
                 ) from error
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
+def comparison_snapshot_path(
+    artifact_root: Path, commit: str, base_revision: str
+) -> Path:
+    return artifact_root / "snapshots" / f"{commit}-{base_revision}-repository.tar"
+
+
+def _streams_equal(first, second) -> bool:
+    while True:
+        chunk_a = first.read(65536)
+        chunk_b = second.read(65536)
+        if chunk_a != chunk_b:
+            return False
+        if not chunk_a:
+            return True
+
+
+def _verify_comparison_snapshot(
+    target: Path,
+    expected_tree: Path,
+    commit: str,
+    base_revision: str,
+    base_ref: str,
+) -> bool:
+    try:
+        if not stat.S_ISREG(target.lstat().st_mode):
+            return False
+        with (
+            tarfile.open(target) as actual,
+            tarfile.open(expected_tree) as expected,
+        ):
+            if actual.pax_headers.get("comment") != commit:
+                return False
+            expected_members = expected.getmembers()
+            actual_members = actual.getmembers()
+            if len(actual_members) != len(expected_members) + 2:
+                return False
+            bundle_member, revision_member = actual_members[-2], actual_members[-1]
+            if (
+                bundle_member.name != ".slurm/repository.bundle"
+                or not bundle_member.isreg()
+                or revision_member.name != ".slurm/base-revision"
+                or not revision_member.isreg()
+            ):
+                return False
+            for expected_member, actual_member in zip(
+                expected_members, actual_members[:-2]
+            ):
+                if (
+                    actual_member.name,
+                    actual_member.type,
+                    actual_member.size,
+                    actual_member.mode,
+                    actual_member.linkname,
+                ) != (
+                    expected_member.name,
+                    expected_member.type,
+                    expected_member.size,
+                    expected_member.mode,
+                    expected_member.linkname,
+                ):
+                    return False
+                if expected_member.isreg():
+                    expected_stream = expected.extractfile(expected_member)
+                    actual_stream = actual.extractfile(actual_member)
+                    if (
+                        expected_stream is None
+                        or actual_stream is None
+                        or not _streams_equal(expected_stream, actual_stream)
+                    ):
+                        return False
+            revision_stream = actual.extractfile(revision_member)
+            if (
+                revision_stream is None
+                or revision_stream.read() != f"{base_revision}\n".encode()
+            ):
+                return False
+            bundle_stream = actual.extractfile(bundle_member)
+            if bundle_stream is None:
+                return False
+            with tempfile.TemporaryDirectory() as directory:
+                bundle_path = Path(directory) / "repository.bundle"
+                with bundle_path.open("wb") as output:
+                    shutil.copyfileobj(bundle_stream, output)
+                listed = subprocess.run(
+                    ["git", "bundle", "list-heads", str(bundle_path)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.splitlines()
+                heads = {}
+                for line in listed:
+                    sha, _, ref = line.partition(" ")
+                    if ref:
+                        heads[ref] = sha
+                if heads.get("HEAD") != commit or heads.get(base_ref) != base_revision:
+                    return False
+                bare = Path(directory) / "bare"
+                subprocess.run(
+                    ["git", "init", "-q", "--bare", str(bare)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                verify = subprocess.run(
+                    ["git", "-C", str(bare), "bundle", "verify", str(bundle_path)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if verify.returncode != 0:
+                    return False
+    except (OSError, tarfile.TarError, subprocess.CalledProcessError):
+        return False
+    return True
+
+
+def comparison_snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        raise ValueError("commit tracked changes before submitting")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("commit must be a 40-hex commit SHA")
+    if git(repo, "rev-parse", "HEAD") != commit:
+        raise ValueError("comparison snapshot commit must match HEAD")
+    base_revision = git(repo, "rev-parse", "origin/main")
+    base_ref = git(repo, "rev-parse", "--symbolic-full-name", "origin/main")
+    target = comparison_snapshot_path(artifact_root, commit, base_revision)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary_name = tempfile.mkstemp(
+        dir=target.parent, prefix=f"{commit}.", suffix=".tmp"
+    )
+    os.close(handle)
+    temporary = Path(temporary_name)
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo), "archive", f"--output={temporary}", commit],
+            check=True,
+        )
+        if target.exists() or target.is_symlink():
+            if not _verify_comparison_snapshot(
+                target, temporary, commit, base_revision, base_ref
+            ):
+                raise ValueError(f"Existing snapshot does not match {commit}: {target}")
+            return target
+        with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+            bundle = Path(directory) / "repository.bundle"
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "bundle",
+                    "create",
+                    str(bundle),
+                    "HEAD",
+                    "origin/main",
+                ],
+                check=True,
+            )
+            revision = Path(directory) / "base-revision"
+            revision.write_text(base_revision + "\n")
+
+            def normalize_member(info: tarfile.TarInfo) -> tarfile.TarInfo:
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.mtime = 0
+                info.mode = 0o644
+                return info
+
+            with tarfile.open(temporary, "a") as archive:
+                archive.add(
+                    bundle,
+                    arcname=".slurm/repository.bundle",
+                    filter=normalize_member,
+                )
+                archive.add(
+                    revision,
+                    arcname=".slurm/base-revision",
+                    filter=normalize_member,
+                )
+        try:
+            # Never replace an inode that another NFS client may be reading.
+            os.link(temporary, target)
+        except FileExistsError as error:
+            with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+                expected_tree = Path(directory) / "tree.tar"
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "archive",
+                        f"--output={expected_tree}",
+                        commit,
+                    ],
+                    check=True,
+                )
+                if not _verify_comparison_snapshot(
+                    target, expected_tree, commit, base_revision, base_ref
+                ):
+                    raise ValueError(
+                        f"Existing snapshot does not match {commit}: {target}"
+                    ) from error
     finally:
         temporary.unlink(missing_ok=True)
     return target
@@ -478,12 +745,15 @@ def render_script(
     cache: Path,
     image: str,
     *,
+    source_sha: str,
+    comparison: bool,
     slot: int | None = None,
     changed_paths: str | None = None,
-    comparison: bool = False,
     pr_number: str | None = None,
     merge_sha: str | None = None,
 ) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", source_sha):
+        raise ValueError(f"source_sha must be a 40-hex commit SHA, got {source_sha!r}")
     suffix = "" if slot is None else f"-{slot}"
     result_suffix = "" if slot is None else f"/{slot}"
     task_env = (
@@ -604,7 +874,7 @@ done
 set -euo pipefail
 
 export RUNNER_NAME="slurm-${{SLURM_JOB_ID}}{suffix}"
-export TOKENSPEED_CI_SOURCE_SHA={shlex.quote(source.stem)}
+export TOKENSPEED_CI_SOURCE_SHA={shlex.quote(source_sha)}
 export HF_HOME=/home/runner/.cache/huggingface
 export XDG_CACHE_HOME=/home/runner/.cache
 # Slurm uses declared task labels, not the ARC runner family alias.
@@ -682,6 +952,7 @@ export CARGO_BUILD_JOBS="$pack_cpus_per_task"
 git clone --quiet "$src/.slurm/repository.bundle" "$src/repository"
 git -C "$src/repository" branch -f origin/main "$(cat "$src/.slurm/base-revision")"
 src="$src/repository"
+mkdir -p "$src/.ci-artifacts"
 """
         )
         return common + f"""
@@ -859,6 +1130,8 @@ def render_pack_script(
     run_root: Path,
     cache: Path,
     image: str,
+    *,
+    source_sha: str,
 ) -> str:
     # CPU and memory shares follow the GPU count, even for an incomplete pack.
     slots_per_node = 4 // packed[0].task.gpus
@@ -889,6 +1162,8 @@ srun --nodes=1 --ntasks=1 --gres=none --kill-on-bad-exit=1 \\
             run_root,
             cache,
             image,
+            source_sha=source_sha,
+            comparison=False,
             slot=slot,
             changed_paths=item.changed_paths,
         )
@@ -1373,6 +1648,7 @@ def write_report(
         ]
     )
     details = []
+    published_summaries: list[str] = []
     for submission in submissions:
         state = states.get(
             submission.job_id,
@@ -1447,9 +1723,31 @@ def write_report(
             shutil.copy2(submission.log, report_dir / f"{artifact_id}.log")
         if result_path.exists():
             shutil.copy2(result_path, report_dir / f"{artifact_id}-result.json")
+        published_dir = result_dir / "published"
+        if published_dir.is_dir():
+            published_target = report_dir / f"{artifact_id}-published"
+            if published_target.exists():
+                shutil.rmtree(published_target)
+            shutil.copytree(published_dir, published_target)
+            published_summary = published_dir / "summary.md"
+            if published_summary.is_file():
+                body = clean_report_text(
+                    published_summary.read_text(encoding="utf-8", errors="replace")
+                ).strip()
+                if body:
+                    published_summaries.extend(
+                        [
+                            "",
+                            f"### {submission.task.name} ({artifact_id}-published)",
+                            "",
+                            body,
+                        ]
+                    )
     (report_dir / "manifest.json").write_text(json.dumps(rows, indent=2) + "\n")
     if details:
         summary.extend(["", "## Details", "", *details])
+    if published_summaries:
+        summary.extend(published_summaries)
     (report_dir / "summary.md").write_text("\n".join(summary) + "\n")
     return all(
         submission.optional or row["state"] == "COMPLETED"
@@ -1799,17 +2097,27 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
             f"- {task.runner:<12} {task.task_type:<12} {task.name} " f"({task.config})",
             flush=True,
         )
-    source = (
-        artifact_root
-        / "snapshots"
-        / (f"{commit}{'-repository' if benchmark_configs else ''}.tar")
+    needs_standard_snapshot = bool(packed) or any(
+        task.config not in benchmark_configs for task in tasks
     )
-    if not args.render:
-        source = snapshot(
-            repo, artifact_root, commit, repository=bool(benchmark_configs)
-        )
+    needs_comparison_snapshot = not packed and bool(benchmark_configs)
+    source: Path | None = None
+    comparison_source: Path | None = None
+    if args.render:
+        if needs_standard_snapshot:
+            source = artifact_root / "snapshots" / f"{commit}.tar"
+        if needs_comparison_snapshot:
+            comparison_source = comparison_snapshot_path(
+                artifact_root, commit, git(repo, "rev-parse", "origin/main")
+            )
+    else:
+        if needs_standard_snapshot:
+            source = snapshot(repo, artifact_root, commit)
+        if needs_comparison_snapshot:
+            comparison_source = comparison_snapshot(repo, artifact_root, commit)
         cache.mkdir(parents=True, exist_ok=True)
     if packed:
+        assert source is not None
         with (
             gb300_pack_slot(artifact_root) if borrow else contextlib.nullcontext(True)
         ) as slot:
@@ -1824,7 +2132,12 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
             allocation_job = submit(
                 allocation,
                 render_pack_script(
-                    packed, source, artifact_root / "runs", cache, args.container_image
+                    packed,
+                    source,
+                    artifact_root / "runs",
+                    cache,
+                    args.container_image,
+                    source_sha=commit,
                 ),
                 artifact_root,
                 args,
@@ -1850,25 +2163,30 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
             for slot, item in enumerate(packed)
         ]
     else:
-        submitted = [
-            submit(
-                task,
-                render_script(
+        submitted = []
+        for task in tasks:
+            is_comparison = task.config in benchmark_configs
+            task_source = comparison_source if is_comparison else source
+            assert task_source is not None
+            submitted.append(
+                submit(
                     task,
-                    source,
-                    artifact_root / "runs",
-                    cache,
-                    args.container_image,
-                    comparison=task.config in benchmark_configs,
-                    pr_number=pr_number,
-                    merge_sha=merge_sha,
-                ),
-                artifact_root,
-                args,
-                commit,
+                    render_script(
+                        task,
+                        task_source,
+                        artifact_root / "runs",
+                        cache,
+                        args.container_image,
+                        source_sha=commit,
+                        comparison=is_comparison,
+                        pr_number=pr_number if is_comparison else None,
+                        merge_sha=merge_sha if is_comparison else None,
+                    ),
+                    artifact_root,
+                    args,
+                    commit,
+                )
             )
-            for task in tasks
-        ]
     if args.wait:
         if args.render:
             raise ValueError("--wait cannot be combined with --render")
