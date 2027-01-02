@@ -47,6 +47,7 @@ from tokenspeed_kernel.thirdparty.cute_dsl.primitives import (
     pack_fp8,
     store_words,
 )
+from tokenspeed_kernel.thirdparty.flash_mla import INTERLEAVED_KV
 
 
 @dsl_user_op
@@ -80,7 +81,6 @@ def _kv_tile(
     tid,
     fp4: cutlass.Constexpr,
 ):
-    # In a planar page the 64 rows of codes precede all 64 scale rows.
     width = 256 if cutlass.const_expr(fp4) else 512
     nscale = 32 if cutlass.const_expr(fp4) else 16
     length = _read(lens, row)
@@ -95,8 +95,12 @@ def _kv_tile(
         base = cache + Int64(slot >> 6) * stride
         if lane0 == 0:
             mask[r] = Int32(valid)
-        values = base + (slot & 63) * width
-        scales = base + 64 * width + (slot & 63) * nscale
+        if cutlass.const_expr(INTERLEAVED_KV):
+            values = base + (slot & 63) * (width + nscale)
+            scales = values + width
+        else:
+            values = base + (slot & 63) * width
+            scales = base + 64 * width + (slot & 63) * nscale
         for chunk in cutlass.range_constexpr(8):
             lane = lane0 + 4 * chunk
             # Each thread fills two adjacent eight-channel chunks of one SW128 box.

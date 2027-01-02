@@ -2999,14 +2999,33 @@ design is wrong: make one of them the source.
 the target — DeepSeek V4.1's packed rows are read natively by FlashMLA above
 sm100, while sm90 reads only the wider V4 layout — but the recipe never asks
 which machine it is on. The choice is made once where the model's attention
-config is generated (`configs/deepseek_v41.py`), recorded on the spec, and
-read back by everyone who needs it: the recipe sizes fields and looks up the
-packing from it, the backend names its kernel cache formats from it. Row
-width forces the packing and the plane, so each format owns its own frozen
+config is generated (`configs/deepseek_v41.py`) and recorded on the spec.
+The recipe uses that spec to size fields and look up the packing. The
+backend uses the same spec to select the row codecs. Row
+width and stride alignment determine the packing. Each format owns frozen
 `group_packing` / `lcm_block_bytes` tables (`deepseek_v41_geometry.py`); the
 geometry module is a table keyed by format name and knows nothing about
 architectures. Adding a platform probe below the config layer would give one
 parent two possible sizes with no single place that decided which.
+
+The V4.1 `swa` and `global` codecs share a process-wide choice of scale
+placement with FlashMLA. The config records this choice in the cache format.
+Before binding a pool, the backend checks the local SWA and global field IDs
+against that format. Accelerator pools must also match the active kernels'
+`INTERLEAVED_KV` setting. A mismatch leaves the previous pool bound.
+
+The `v41_interleaved` format stores each token's scale bytes
+immediately after its values. SWA and global pages therefore need strides
+divisible by 528 and 288 bytes respectively for TMA row coordinates.
+The indexer still reads separate value and scale planes with a 512-byte
+page alignment. The recipe packs these constraints together in one FlatKV
+plane. Its parent size is 6,842,880 bytes without DSpark and 14,446,080
+bytes with the three DSpark stages.
+
+The two encodings have identical tensor shapes. The interleaved fields use
+`swa_interleaved` and `global_kv_interleaved` in the transfer contract and
+storage identity. All peers must agree on the encoding before sharing pages.
+Whole-page reads, copies and restores preserve the encoded bytes.
 
 ### Storage vs. visibility
 

@@ -92,6 +92,8 @@ from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
     V41_GLOBAL_R2_GROUP_ID,
     V41_GROUP_GEOMETRY,
     V41_HEAD_DIM,
+    V41_INTERLEAVED_GLOBAL,
+    V41_INTERLEAVED_SWA,
     V41_PREFILL_QUERY_TILE,
     V41_SWA_GROUP_ID,
     V41_WINDOW_SIZE,
@@ -659,6 +661,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         super().validate_cache_pool(cache_pool)
         if not isinstance(cache_pool, DeepseekV41CachePool):
             raise TypeError("V4.1 backend requires DeepseekV41CachePool")
+        interleaved = self.spec.row_layout().interleaved_kv
+        if torch.device(cache_pool.arena.device).type not in ("cpu", "meta"):
+            from tokenspeed_kernel.ops.attention import dsv41
+
+            if interleaved != dsv41.INTERLEAVED_KV:
+                raise ValueError(
+                    f"V4.1 cache format {self.spec.cache_format} conflicts with active kernels"
+                )
+
         specs = {s.group_id: s for s in cache_pool.arena.cache_group_specs}
         for gid, (rows, stride) in V41_GROUP_GEOMETRY.items():
             if gid not in specs or (
@@ -681,15 +692,28 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             if not specs[gid].replayable:
                 raise ValueError(f"V4.1 {gid} must be a replayable group")
 
+        # Both scale layouts have identical row shapes and group IDs.
+        incompatible_planes = (
+            {"swa", "global_kv"}
+            if interleaved
+            else {V41_INTERLEAVED_SWA, V41_INTERLEAVED_GLOBAL}
+        )
+        read_groups = set()
+        for (_, plane), field_id in cache_pool.layer_fields.items():
+            if plane in incompatible_planes:
+                raise ValueError(
+                    f"V4.1 cache field {field_id} conflicts with {self.spec.cache_format}"
+                )
+            read_groups.add(cache_pool.arena.plan.field(field_id).group_id)
+
         # V4.1 readers consume raw group page IDs at stored-row granularity,
         # not the router's logical-token atom pages. Limit only the fields this
         # layer view actually reads; compressor tails are addressed in int64.
-        read_groups = {
-            cache_pool.arena.plan.field(field_id).group_id
-            for (_, plane), field_id in cache_pool.layer_fields.items()
-            if plane in {"swa", "global_kv"}
-        }
-        for gid in read_groups:
+        for gid in read_groups & {
+            V41_SWA_GROUP_ID,
+            V41_GLOBAL_R1_GROUP_ID,
+            V41_GLOBAL_R2_GROUP_ID,
+        }:
             page_count = (
                 cache_pool.arena.runtime_contract.virtual_block_counts[gid]
                 if gid in (V41_GLOBAL_R1_GROUP_ID, V41_GLOBAL_R2_GROUP_ID)

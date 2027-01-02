@@ -77,6 +77,7 @@ PACKAGE_LIST = [
     "tokenspeed-fa4",
     "tokenspeed-fast-hadamard-transform",
     "tokenspeed-flashmla",
+    "tokenspeed-flashmla-legacy",
     "tokenspeed-iris",
     "tokenspeed-kernel",
     "tokenspeed-kernel-amd",

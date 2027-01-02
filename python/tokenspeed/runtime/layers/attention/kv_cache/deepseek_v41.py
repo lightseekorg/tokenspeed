@@ -28,6 +28,8 @@ import torch
 from typing_extensions import override
 
 from tokenspeed.runtime.layers.attention.deepseek_v41_geometry import (
+    V41_INTERLEAVED_GLOBAL,
+    V41_INTERLEAVED_SWA,
     v41_dspark_field_name,
 )
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
@@ -40,13 +42,12 @@ class DeepseekV41CachePool(CachePool):
 
     Field pages are not contiguous across owners or groups. In particular,
     flattening page and row with reshape can copy an entire cache. Kernels
-    must preserve the page stride and interpret each page as all value rows
-    followed by all scale rows. The field shape carries its byte budget, not
-    separately addressable packed rows.
+    must preserve the page stride. The active cache format specifies the
+    position of the scales within each SWA and global page.
     """
 
     requires_page_zeroing = True
-    layer_plane_bindings = {"swa": "swa_buffers"}
+    layer_plane_bindings = {"swa": "swa_buffers", V41_INTERLEAVED_SWA: "swa_buffers"}
     #: Every cache read and write in DeepseekV41AttentionBackend and
     #: DeepseekV41DSparkModel reaches arena views through ``swa``,
     #: ``global_kv``, ``index_k``, ``compressor_tail``, ``dspark_kv``, or the
@@ -72,6 +73,9 @@ class DeepseekV41CachePool(CachePool):
         )
         self.layer_num = layer_num
         self._bind_layer_planes()
+        interleaved = (0, V41_INTERLEAVED_SWA) in self.layer_fields
+        self._swa_field = V41_INTERLEAVED_SWA if interleaved else "swa"
+        self._global_field = V41_INTERLEAVED_GLOBAL if interleaved else "global_kv"
 
     def _field(self, layer: int, name: str) -> torch.Tensor:
         if not 0 <= layer < self.layer_num:
@@ -85,15 +89,15 @@ class DeepseekV41CachePool(CachePool):
         return view
 
     def swa(self, layer: int) -> torch.Tensor:
-        """Return layer's page-planar uint8 [pages, 64, R] FP8 values/E8M0 scales."""
-        return self._field(layer, "swa")
+        """Return layer's paged uint8 [pages, 64, R] FP8 values/E8M0 scales."""
+        return self._field(layer, self._swa_field)
 
     def global_kv(self, owner: int) -> torch.Tensor:
-        """Return owner's page-planar uint8 [pages, 64, R] quantized values/scales.
+        """Return owner's paged uint8 [pages, 64, R] quantized values/scales.
 
         Pass the KV source layer, not a Reuse/Reindex consumer layer.
         """
-        return self._field(owner, "global_kv")
+        return self._field(owner, self._global_field)
 
     def index_k(self, owner: int) -> torch.Tensor:
         """Return owner's uint8 [pages, 64, 68] page-planar FP4 values/E8M0 scales.

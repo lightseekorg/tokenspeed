@@ -20,7 +20,7 @@
 
 """Benchmark generators for DeepSeek V4.1 compressed sparse attention.
 
-The generators mirror the V4.1 attention backend: packed page-planar SWA,
+The generators mirror the V4.1 attention backend: packed paged SWA,
 global and index caches, a 128-token sliding window, up to 512 compressed rows
 selected per query, and the indexer that selects them. Selected rows are spread
 evenly over each query's visible history, which matches the selection width and

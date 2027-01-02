@@ -195,6 +195,11 @@ def test_paged_field_strides_padding_and_invalid_slots(device, fmt):
     expected_backing = torch.full_like(backing.cpu(), 173)
     for i, slot in enumerate(slots.cpu().tolist()):
         if 0 <= slot < 256:
+            if dsv41.INTERLEAVED_KV and fmt in ("global", "swa"):
+                expected_backing[slot // 64, slot % 64, 7 : 7 + 2 * width : 2] = packed[
+                    i
+                ]
+                continue
             for byte in range(width):
                 offset = (
                     (slot % 64) * values + byte
@@ -211,8 +216,6 @@ def test_paged_field_strides_padding_and_invalid_slots(device, fmt):
     torch.testing.assert_close(
         out.cpu(), decoded.unsqueeze(0).expand(2, -1, -1), rtol=0, atol=0
     )
-    # Standalone packed rows retain their row layout; a page-planar field slice
-    # is deliberately not a packed row. The row codec still honors byte strides.
     packed_storage = torch.empty((1, width * 2 + 19), dtype=torch.uint8, device=device)
     packed_row = packed_storage[:, 7 : 7 + width * 2 : 2]
     packed_row.copy_(packed[:1].to(device))
@@ -1504,8 +1507,9 @@ def _native_formats():
 
 def _native_cache(rows, fmt):
     width = implementation._LAYOUTS[fmt][3]
+    padding = width if dsv41.INTERLEAVED_KV else 512
     backing = torch.zeros(
-        (rows // 64 + 1, 64 * width + 512), device="cuda", dtype=torch.uint8
+        (rows // 64 + 1, 64 * width + padding), device="cuda", dtype=torch.uint8
     )
     field = backing[:, : 64 * width].as_strided(
         (rows // 64 + 1, 64, width), (backing.stride(0), width, 1)

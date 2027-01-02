@@ -376,7 +376,7 @@ the same live row spans. Full index layers gather selection pages and lengths on
 device. The Ascend host page-table upload transfers only the live segments when
 the device reconstructs the complete graph input.
 
-For 16-byte-aligned, 64-row page-planar `global`, `index`, and `swa` caches
+For 16-byte-aligned, 64-row paged `global`, `index`, and `swa` caches
 (including LCM pools with 16-byte-aligned strided page offsets),
 `cache_gather` uses tiled 32-bit vectorized Triton kernels
 (`_gather_fp4_u32_kernel` and `_gather_swa_u32_kernel`) into 16-byte-aligned
@@ -449,3 +449,18 @@ statistics and partials. It then releases the following projection so that
 the weight reads can overlap the output conversion. The projection waits
 before reading its activation and scales. Disabling PDL keeps all launches
 ordered by the stream.
+
+## Blackwell interleaved KV cache
+
+The [CUDA 13 dependencies](../../../../requirements/cuda-thirdparty.txt)
+install `flash_mla` for V4.1 on SM100, SM103 and SM107. Paged MLA, DSA and
+V4.1 on Hopper use `flash_mla_legacy`. CUDA 12.9 uses the
+pybind wheel under `flash_mla`. CUDA 12.9 and Ascend keep page-planar KV.
+
+Check `dsv41.INTERLEAVED_KV` on both prefill and decode workers. Switching
+layouts requires clearing cached pages and restarting all workers together.
+
+The SWA writer stores 512 FP8 bytes and 16 E8M0 scale bytes per token.
+The global writer stores 256 packed FP4 bytes and 32 E4M3 scale bytes.
+The fused writers, vectorized and strided gathers, H16 decode and FlashMLA
+all consume the same layout without repacking pages. Index keys stay planar.

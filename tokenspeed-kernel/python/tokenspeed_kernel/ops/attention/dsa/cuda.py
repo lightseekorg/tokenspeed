@@ -39,10 +39,14 @@ lengths.
 from __future__ import annotations
 
 import torch
-from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.ops.attention.dsa._triton.candidate_exchange import (
     rank_major_scores,
     select_through_threshold,
+)
+from tokenspeed_kernel.ops.attention.mla.cuda import (
+    flash_mla_sparse_fwd,
+    flash_mla_with_kvcache,
+    get_mla_metadata,
 )
 from tokenspeed_kernel.platform import (
     ArchVersion,
@@ -73,18 +77,6 @@ __all__ = [
 ]
 
 platform = current_platform()
-
-# FlashMLA's DSA kernels register only where the package is present.
-_HAS_FLASH_MLA = (
-    platform.is_nvidia and platform.is_hopper_plus and has_optional_package("flash_mla")
-)
-
-if platform.is_hopper_plus:
-    from tokenspeed_kernel.ops.attention.mla.cuda import (
-        flash_mla_sparse_fwd,
-        flash_mla_with_kvcache,
-        get_mla_metadata,
-    )
 
 _decode_sched_meta_cache: dict[tuple, object] = {}
 
@@ -306,7 +298,7 @@ def _finish_sparse_attention(
     return result, lse.contiguous().masked_fill(empty[:, None], -float("inf"))
 
 
-if _HAS_FLASH_MLA:
+if flash_mla_with_kvcache is not error_fn:
 
     @register_kernel(
         "attention",
@@ -395,7 +387,7 @@ if _HAS_FLASH_MLA:
         return _finish_sparse_attention(result, token_lse, slots, out)
 
 
-if _HAS_FLASH_MLA:
+if flash_mla_sparse_fwd is not error_fn:
 
     @register_kernel(
         "attention",

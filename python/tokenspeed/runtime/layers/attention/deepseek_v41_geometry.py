@@ -38,6 +38,8 @@ from tokenspeed.runtime.layers.attention.kernel_page_sizes import (
     DEEPSEEK_V41_SWA_PAGE_SIZE,
 )
 
+V41_INTERLEAVED_SWA = "swa_interleaved"
+V41_INTERLEAVED_GLOBAL = "global_kv_interleaved"
 V41_SWA_GROUP_ID = "v41.swa"
 V41_GLOBAL_R2_GROUP_ID = "v41.global_r2"
 V41_GLOBAL_R1_GROUP_ID = "v41.global_r1"
@@ -65,8 +67,8 @@ V41_GROUP_GEOMETRY = {
 class V41CacheFormat:
     """One row encoding for the cache fields, and what it packs to.
 
-    The row width decides how many of each group's blocks fit a parent, so a
-    format owns its packing tables and the plane they produce: these mirror
+    Row width and page alignment determine how many blocks fit in a parent.
+    Each format owns packing tables and a plane size that mirror
     ``recipes.plan.pack()``, which only re-derives and checks them. With
     same-checkpoint DSpark the SWA page also carries the draft's context rows,
     so the parent grows and the other groups repack.
@@ -78,6 +80,7 @@ class V41CacheFormat:
         swa_row_bytes: Packed bytes of one SWA row.
         global_row_bytes: Packed bytes of one global KV row.
         index_row_bytes: Packed bytes of one index-K row.
+        interleaved_kv: SWA and global pages store scales after each token.
         group_packing: Blocks per LCM block per group, without DSpark.
         lcm_block_bytes: Parent size ``group_packing`` produces.
         dspark_group_packing: Blocks per LCM block per group, with DSpark.
@@ -90,6 +93,7 @@ class V41CacheFormat:
     swa_row_bytes: int
     global_row_bytes: int
     index_row_bytes: int
+    interleaved_kv: bool
     group_packing: Mapping[str, int]
     lcm_block_bytes: int
     dspark_group_packing: Mapping[str, int]
@@ -110,6 +114,7 @@ V41_CACHE_FORMATS: Mapping[str, V41CacheFormat] = {
         swa_row_bytes=528,
         global_row_bytes=288,
         index_row_bytes=68,
+        interleaved_kv=False,
         group_packing={
             V41_SWA_GROUP_ID: 1,
             V41_GLOBAL_R2_GROUP_ID: 20,
@@ -128,6 +133,31 @@ V41_CACHE_FORMATS: Mapping[str, V41CacheFormat] = {
         },
         dspark_lcm_block_bytes=3_225_600,
     ),
+    "v41_interleaved": V41CacheFormat(
+        swa_kernel_format="swa",
+        global_kernel_format="global",
+        index_kernel_format="index",
+        swa_row_bytes=528,
+        global_row_bytes=288,
+        index_row_bytes=68,
+        interleaved_kv=True,
+        # Smallest parents with whole 528/288-byte TMA rows, 512-byte
+        # index strides and at most 5% padding in each group.
+        group_packing={
+            V41_SWA_GROUP_ID: 5,
+            V41_GLOBAL_R2_GROUP_ID: 99,
+            V41_GLOBAL_R1_GROUP_ID: 297,
+            V41_COMPRESSOR_TAIL_GROUP_ID: 270,
+        },
+        lcm_block_bytes=6_842_880,
+        dspark_group_packing={
+            V41_SWA_GROUP_ID: 9,
+            V41_GLOBAL_R2_GROUP_ID: 209,
+            V41_GLOBAL_R1_GROUP_ID: 627,
+            V41_COMPRESSOR_TAIL_GROUP_ID: 570,
+        },
+        dspark_lcm_block_bytes=14_446_080,
+    ),
     "v4": V41CacheFormat(
         swa_kernel_format="swa_v4",
         global_kernel_format="global_v4",
@@ -135,6 +165,7 @@ V41_CACHE_FORMATS: Mapping[str, V41CacheFormat] = {
         swa_row_bytes=584,
         global_row_bytes=584,
         index_row_bytes=132,
+        interleaved_kv=False,
         group_packing={
             V41_SWA_GROUP_ID: 1,
             V41_GLOBAL_R2_GROUP_ID: 11,
