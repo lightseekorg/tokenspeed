@@ -224,6 +224,7 @@ def test_host_data_plane_memory_transitions_allow_host_sync_without_replica_tran
         replica_memory_transitions=False,
         starting=False,
         defer_recurrent_state=False,
+        prefills=True,
     )
 
     monkeypatch.setenv("TOKENSPEED_DATA_PLANE_SYNC_DEBUG", "error")
