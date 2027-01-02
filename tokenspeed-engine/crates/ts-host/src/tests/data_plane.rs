@@ -588,6 +588,7 @@ class Plane:
         self.logprob_plan = None
         self.token_id_logprobs = None
         self.profiling = False
+        self.profiler_active_failing = False
         self.profile_steps_remaining = 0
         self.skipped_steps = 0
         self.committed_steps = 0
@@ -605,6 +606,8 @@ class Plane:
         return self.cache_signals
 
     def profiler_active(self):
+        if self.profiler_active_failing:
+            raise RuntimeError("profiler_active failed")
         return self.profiling
 
     def advance_profiler_steps(self, count):
@@ -2229,4 +2232,93 @@ fn in_flight_completed_before_profile_start_still_notifies_profiler_on_commit() 
             0
         );
     });
+}
+
+#[test]
+fn in_flight_mixed_batch_preserves_shape_for_mode_commit() {
+    let (plane, mut scheduler) = plane();
+    Python::attach(|py| {
+        plane.setattr(py, "wrap_launched", true).unwrap();
+        plane.setattr(py, "profile_steps_remaining", 1).unwrap();
+    });
+    let mixed_batch = ForwardBatchView {
+        request_ids: vec!["r1".to_owned(), "r2".to_owned(), "r3".to_owned()],
+        request_pool_indices: vec![0, 1, 2],
+        input_lengths: vec![4, 4, 1],
+        prefill_lengths: vec![4, 4, 1],
+        num_extends: 2,
+        ..batch()
+    };
+    let dispatch = Dispatch {
+        forward: Some(&mixed_batch),
+        ..Dispatch::default()
+    };
+    let mut data_plane = start(&plane);
+
+    let forward = data_plane
+        .execute(scheduler.next_execution_plan(true, false), &dispatch)
+        .unwrap()
+        .unwrap();
+    assert!(data_plane
+        .wait_for_completion(&forward, Duration::from_secs(2))
+        .unwrap());
+
+    let start_req = ProfileReq {
+        rid: None,
+        http_worker_ipc: None,
+        kind: 1,
+        output_dir: None,
+        start_step: None,
+        num_steps: Some(1),
+        activities: None,
+        profile_by_stage: false,
+        with_stack: None,
+        record_shapes: None,
+        profile_id: None,
+    };
+    assert_eq!(
+        data_plane.profile(&start_req).unwrap(),
+        (true, "ok".to_owned())
+    );
+    assert_eq!(data_plane.complete(forward).unwrap().output_tokens, [100]);
+    data_plane.ask(|reply| Op::Barrier { reply }).unwrap();
+
+    Python::attach(|py| {
+        assert_eq!(
+            plane
+                .getattr(py, "committed_modes")
+                .unwrap()
+                .extract::<Vec<(usize, usize)>>(py)
+                .unwrap(),
+            vec![(2, 3)]
+        );
+    });
+}
+
+#[test]
+fn profile_sync_error_propagates_to_caller_without_hanging() {
+    let (plane, _scheduler) = plane();
+    let mut data_plane = start(&plane);
+    Python::attach(|py| {
+        plane.setattr(py, "profiler_active_failing", true).unwrap();
+    });
+    let req = ProfileReq {
+        rid: None,
+        http_worker_ipc: None,
+        kind: 1,
+        output_dir: None,
+        start_step: None,
+        num_steps: None,
+        activities: None,
+        profile_by_stage: false,
+        with_stack: None,
+        record_shapes: None,
+        profile_id: None,
+    };
+    let error = data_plane.profile(&req).unwrap_err();
+    assert!(
+        error.0.contains("profiler_active failed"),
+        "unexpected error: {}",
+        error.0
+    );
 }
