@@ -532,12 +532,17 @@ def test_fit_round_costs_keeps_a_roofline_turning_at_a_key(caplog, seed) -> None
             (1.0,) * 6 + (1.233, 2.48975, 3.7465),
             tuple(max(1, 10.875 * k / 150) for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)),
         ),
+        # The shorter context's cost stepping down by _OFF_NEIGHBOURS exactly
+        # at the knee at the longer one (past a gap in the batch sizes), or
+        # at the key after a turn there.
+        ((1, 2, 4, 8, 24, 32, 40, 48), (1.0,) * 4 + (0.85,) * 4, _KNEE_24),
+        (_LADDER, (1.0,) * 4 + (0.85,) * 3, _TURN_10),
     ],
 )
 def test_fit_round_costs_keeps_a_knee_at_the_bounds_of_its_checks(
     caplog, keys, short, long
 ) -> None:
-    """A roofline's knee with its lines at the bounds of the knee's checks
+    """A roofline's knee or turn with its lines at the bounds of the checks
     (``_OFF_NEIGHBOURS`` exactly) is kept, whatever the fit's rounding of
     the sampled contexts."""
     for seed in range(20):
@@ -590,6 +595,10 @@ def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
             (1.0, 1.0, 1.0, 1.0, 1.0, 0.84, 0.8, 0.8),
             _KNEE_24,
         ),
+        # In a step by a little more than _OFF_NEIGHBOURS (15.0001%), at the
+        # key after the turn or at the knee.
+        (_LADDER, (1.0,) * 4 + (0.849999,) * 3, _TURN_10),
+        ((1, 2, 4, 8, 24, 32, 40, 48), (1.0,) * 4 + (0.849999,) * 4, _KNEE_24),
         # A slow flat block past a knee across a gap in the batch sizes at
         # the longer context, the shorter one flat.
         (
@@ -715,6 +724,47 @@ def test_fit_round_costs_refuses_a_cost_falling_far_past_a_knee(
         with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match=again):
             fit_round_costs(records)
         assert not caplog.messages
+
+
+def _at_two_contexts(costs: dict[int, tuple]) -> list[dict]:
+    """A header and ten rounds of width 8 per key of ``costs`` at each of
+    contexts 1000 and 8000, each round's verify at the key's cost there
+    (``costs[key]``, ms) and its one depth 0.5 ms."""
+    out = [{"t": "h", "time": 0.0, "config": _CONFIG}]
+    for key, at in costs.items():
+        for ctx, cost in zip((1000.0, 8000.0), at):
+            for _ in range(10):
+                r = _round(key, ctx, 8, 1, cap=8, vcap=8)
+                out.append({**r, "ds": [0.5], "cycle": cost + 0.5})
+    return out
+
+
+@pytest.mark.parametrize(
+    "first, kept, fallen",
+    [
+        # Batch 16's line through 17 ms at context 1000, fitted a rounding
+        # below it (16.999999999999996).
+        ((20.0, 20.0), (17.0, 23.5), (16.9999, 23.5)),
+        # 85% of 11.8 ms, a rounding above 10.03 ms (10.030000000000001).
+        ((11.8, 11.8), (10.03, 10.03), (10.0299, 10.0299)),
+    ],
+)
+def test_fit_round_costs_keeps_a_cost_falling_by_off_neighbours_exactly(
+    caplog, first, kept, fallen
+) -> None:
+    """Batch 16's cost ``kept``, below batch 8's ``first`` by
+    ``_OFF_NEIGHBOURS`` exactly at context 1000 (within the fit's rounding),
+    is kept, with no warning; ``fallen``, below it by more, the fit refuses,
+    naming the two keys to measure again."""
+    with caplog.at_level(logging.WARNING):
+        fitted = fit_round_costs(_at_two_contexts({8: first, 16: kept}))
+    assert not caplog.messages
+    costs = RoundCosts({"version": 1, **fitted})
+    for key, (short, long) in ((8, first), (16, kept)):
+        assert costs.verify(key, 1000, 8) == pytest.approx(short)
+        assert costs.verify(key, 8000, 8) == pytest.approx(long)
+    with pytest.raises(ValueError, match=r"measure batch sizes \[8, 16\] again"):
+        fit_round_costs(_at_two_contexts({8: first, 16: fallen}))
 
 
 # Batch sizes past a gap after batch 32, through 56 and 64.

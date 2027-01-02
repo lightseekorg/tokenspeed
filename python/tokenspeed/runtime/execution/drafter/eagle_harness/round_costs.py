@@ -633,9 +633,9 @@ def _knee(nodes: list[tuple], i: int) -> bool:
         else [False] * len(ys)
     )
     return all(
-        y >= p * (1 - _OFF_NEIGHBOURS)
-        and n >= y * (1 - _OFF_NEIGHBOURS)
-        and n2 >= n * (1 - _OFF_NEIGHBOURS)
+        y >= p * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
+        and n >= y * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
+        and n2 >= n * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
         and (
             (
                 abs(r / y - 1) <= _OFF_NEIGHBOURS + _ROUNDING
@@ -723,10 +723,10 @@ def _turn(nodes: list[tuple], i: int) -> bool:
                 and (la > ra * (1 + _ROUNDING) or lb < rb * (1 - _ROUNDING))
                 and ra < rb * (1 - _ROUNDING)
             )
-            and y0 >= y * (1 - _OFF_NEIGHBOURS)
-            and y1 >= y0 * (1 - _OFF_NEIGHBOURS)
-            and z0 >= y1 * (1 - _OFF_NEIGHBOURS)
-            and z1 >= z0 * (1 - _OFF_NEIGHBOURS)
+            and y0 >= y * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
+            and y1 >= y0 * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
+            and z0 >= y1 * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
+            and z1 >= z0 * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
             for la, ra, lb, rb, o, y, y0, y1, z0, z1 in zip(
                 _at(a, *before),
                 _at(a, *after),
@@ -896,7 +896,7 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
             i
             for i in range(1, len(nodes))
             if any(
-                0 < p and y < p * (1 - _OFF_NEIGHBOURS)
+                0 < p and y < p * (1 - _OFF_NEIGHBOURS) * (1 - _ROUNDING)
                 for p, y in zip(nodes[i - 1][1], nodes[i][1])
             )
         ]
