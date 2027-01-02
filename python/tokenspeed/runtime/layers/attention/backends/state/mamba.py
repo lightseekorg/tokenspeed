@@ -86,7 +86,6 @@ from tokenspeed_kernel.ops.metadata.state_decode import (
     update_slot_state_tables,
 )
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.adaptive_verify_layout import packed_commit_lengths
@@ -97,6 +96,7 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
+    GraphCommitBinding,
     GraphStateCommit,
     PrefillRequestLayout,
     reject_bounded_replay,
@@ -116,6 +116,7 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
@@ -354,26 +355,21 @@ class _MambaGraphStateCommit:
         generation: int,
     ) -> None:
         self._backend = backend
-        self._bs = bs
+        self._binding = GraphCommitBinding(generation, bs)
         self._draft_token_num = draft_token_num
-        self._generation = generation
 
     def prepare_replay(self) -> None:
-        if self._backend._graph_state_generation != self._generation:
-            raise RuntimeError(
-                "GraphStateCommit binding is stale after backend rebind or reset"
-            )
-        self._backend._verify_commit_ctx = None
+        self._binding.check_generation(self._backend._graph_state_generation)
+        self._backend._clear_verify_commit()
 
     @contextmanager
     def during_draft(self, accepted_lengths: torch.Tensor):
-        if self._backend._graph_state_generation != self._generation:
-            raise RuntimeError(
-                "GraphStateCommit binding is stale after backend rebind or reset"
-            )
+        self._binding.check_acceptance(
+            self._backend._graph_state_generation, accepted_lengths
+        )
         self._backend._commit_verified_state_in_graph(
             accepted_lengths,
-            bs=self._bs,
+            bs=self._binding.bs,
             draft_token_num=self._draft_token_num,
         )
         yield
@@ -451,7 +447,6 @@ class MambaAttnBackend(AttentionBackend):
         self._verify_commit_read_buf: torch.Tensor | None = None
         self._verify_commit_max_bs: int = 0
         self._graph_state_generation: int = 0
-        self._in_graph_verify_captured: bool = False
 
     @property
     def kv_pool(self) -> CachePool | None:
@@ -461,8 +456,26 @@ class MambaAttnBackend(AttentionBackend):
     def stores_in_forward_state_checkpoints(self) -> bool:
         return self._stores_in_forward_state_checkpoints
 
+    def _clear_verify_commit(self) -> None:
+        self._verify_commit_ctx = None
+        self._verify_commit_packed = False
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind the live prefix of the shared page bank refreshed by replay."""
+        self._clear_verify_commit()
+        if bs and self.deferred_state_commit:
+            self._bind_graph_verify_commit(bs, int(self.speculative_num_draft_tokens))
+
     def _reset_graph_state(self) -> None:
         """Index buffers init_cuda_graph_state rebuilds; a rebind keeps them."""
+        self._clear_verify_commit()
         self.query_start_loc_list: list[torch.Tensor] = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor | None = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor | None = None
@@ -487,7 +500,6 @@ class MambaAttnBackend(AttentionBackend):
         self._qsl_last_mode: list[tuple[ForwardMode, bool] | None] = []
         # Tapes bake in the index buffers' addresses, so they die with them.
         self._replay_state_tapes: dict[int, PrepTape] = {}
-        self._in_graph_verify_captured = False
 
     def set_kv_pool(self, kv_pool: CachePool) -> None:
         """Bind a unified pool that publishes state groups and component views."""
@@ -576,7 +588,6 @@ class MambaAttnBackend(AttentionBackend):
         self._verify_commit_read_buf = None
         self._verify_commit_max_bs = 0
         self._graph_state_generation += 1
-        self._in_graph_verify_captured = False
 
     def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
         """Bind per-request stop flags used to mask stopped rows on decode."""
@@ -625,6 +636,14 @@ class MambaAttnBackend(AttentionBackend):
         if self._slot_mirror is not None:
             self._slot_mirror.invalidate_slot(slot)
 
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Stage a multi-group state bank as a unit."""
+        return (
+            (frozenset(self._state_group_ids),)
+            if len(self._state_group_ids) > 1
+            else ()
+        )
+
     def prepare_incremental_decode_tables(
         self, forward_op, admission_ids
     ) -> Mapping[str, SlotBlockTable]:
@@ -637,7 +656,7 @@ class MambaAttnBackend(AttentionBackend):
         result, _ = self._slot_mirror.update(
             self._slot_state_tables, forward_op, admission_ids
         )
-        return result
+        return result if all(gid in result for gid in self._state_group_ids) else {}
 
     def supports_in_graph_decode_refresh(self) -> bool:
         """Whether pure decode state metadata refresh can execute inside the graph."""
@@ -711,7 +730,6 @@ class MambaAttnBackend(AttentionBackend):
                 state_in_blocks_by_group,
             )
             self._verify_commit_packed = False
-            self._in_graph_verify_captured = True
         self._prefill_request_layout = None
         self._mixed_forward_metadata = None
         self.forward_metadata = MambaForwardMetadata(
@@ -1101,12 +1119,7 @@ class MambaAttnBackend(AttentionBackend):
         return tables
 
     def _verify_workspace_region(self):
-        # Follow the bound pool even without a process-wide workspace factory;
-        # before binding, shape-only grids use the executor's workspace region.
-        pool = self.cache_pool
-        if pool is None:
-            return persistent_workspace_region()
-        return pool.arena.memory_saver_adapter.named_region("attention_state")
+        return attention_state_region(self.cache_pool)
 
     def _verify_seed_dst_rows(self, bs: int, draft_token_num: int) -> torch.Tensor:
         """Memoized layer-major ``[L*bs]`` scratch init-row ids (row
@@ -1321,28 +1334,26 @@ class MambaAttnBackend(AttentionBackend):
         draft_token_num: int,
     ) -> None:
         """Record zero-allocation chain verify commit directly into the active graph."""
-        if accepted_length.shape[0] != bs:
-            raise ValueError(
-                f"in-graph state commit expected {bs} accepted lengths, "
-                f"got {accepted_length.shape[0]}"
-            )
-        state_in_by_group = {
-            gid: self.state_in_by_group[gid][bs - 1] for gid in self._state_group_ids
-        }
-        self._verify_commit_ctx = (None, draft_token_num, state_in_by_group)
-        self._verify_commit_packed = False
+        self._bind_graph_verify_commit(bs, draft_token_num)
         self._commit_verified_state_impl(
             accepted_length,
             accepted_path=None,
             mask_zero_counts=True,
         )
 
+    def _bind_graph_verify_commit(self, bs: int, draft_token_num: int) -> None:
+        state_in_by_group = {
+            gid: self.state_in_by_group[gid][bs - 1] for gid in self._state_group_ids
+        }
+        self._verify_commit_ctx = (None, draft_token_num, state_in_by_group)
+        self._verify_commit_packed = False
+
     def _resolve_verify_commit_pages(
         self,
         accepted_length: torch.Tensor,
         group_ids: Sequence[str],
         *,
-        mask_zero_counts: bool = False,
+        mask_zero_counts: bool,
         copy_tables: dict[str, torch.Tensor | int | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Resolve the pending verify's write pages (every group's live slot)
@@ -1921,23 +1932,6 @@ class MambaAttnBackend(AttentionBackend):
             accepted_lengths = accepted_lengths[num_extends:]
             if accepted_path is not None:
                 accepted_path = accepted_path[num_extends:]
-        elif (
-            self._verify_commit_ctx is None
-            and self._in_graph_verify_captured
-            and self.deferred_state_commit
-            and self._state_io_tables is not None
-            and 0 < accepted_lengths.numel() <= len(self.state_in_tables)
-        ):
-            bs = int(accepted_lengths.shape[0])
-            self._verify_commit_ctx = (
-                None,
-                int(self.speculative_num_draft_tokens),
-                {
-                    gid: self.state_in_by_group[gid][bs - 1]
-                    for gid in self._state_group_ids
-                },
-            )
-            self._verify_commit_packed = False
         self.commit_verified_state(accepted_lengths, accepted_path=accepted_path)
         self._verify_commit_packed = False
         self._mixed_forward_metadata = None

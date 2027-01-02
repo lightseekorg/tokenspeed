@@ -679,7 +679,15 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
     )
     tokens = torch.tensor([11, 21, 22, 23, 31, 32, 33])
     lengths = torch.tensor([1, 0, 2, 1])
-    executor = SimpleNamespace(
+
+    class Executor(SimpleNamespace):
+        _prepare_and_run_target = load_symbol(
+            RUNTIME + "execution/model_executor.py",
+            "_prepare_and_run_target",
+            owner="ModelExecutor",
+        )
+
+    executor = Executor(
         tree_spec=None,
         capturable_grammar=None,
         dspark_context_producer=None,
@@ -716,6 +724,7 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
+        in_graph_decode_refresh=False,
         adaptive_verify_layout=None,
         decode_query_indptr=None,
         graph_state_commit=None,

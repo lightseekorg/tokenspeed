@@ -335,6 +335,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
 
     def supports_in_graph_decode_refresh(self) -> bool:
+        """Require both children to support the captured prologue."""
         return (
             self.full_attn_backend.supports_in_graph_decode_refresh()
             and self.linear_attn_backend.supports_in_graph_decode_refresh()
@@ -349,6 +350,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         seq_lens: torch.Tensor,
         stopped: torch.Tensor | None = None,
     ) -> None:
+        """Refresh recurrent and paged metadata for the same live rows."""
         self.linear_attn_backend.refresh_decode_metadata_in_graph(
             padded_bs=padded_bs,
             actual_bs_dev=actual_bs_dev,
@@ -364,7 +366,33 @@ class HybridLinearAttnBackend(AttentionBackend):
             stopped=stopped,
         )
 
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Collect staging constraints from each cache owner."""
+        return tuple(
+            group
+            for backend in self.child_backends()
+            for group in backend.atomic_incremental_table_groups()
+        )
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind each child's live state views for host publication."""
+        for backend in self.child_backends():
+            backend.prepare_host_state_commit_after_graph_replay(
+                bs=bs,
+                padded_bs=padded_bs,
+                req_pool_indices=req_pool_indices,
+                actual_bs_dev=actual_bs_dev,
+            )
+
     def prepare_incremental_decode_tables(self, forward_op, admission_ids):
+        """Merge the paged and recurrent views for this batch."""
         full_tables = self.full_attn_backend.prepare_incremental_decode_tables(
             forward_op, admission_ids
         )
@@ -545,6 +573,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         return TreeSupport(verify_blocker=None, draft_blocker=None)
 
     def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Delegate verify publication to the recurrent state owner."""
         return self.linear_attn_backend.prepare_graph_state_commit(bs)
 
     def commit_state_after_acceptance(

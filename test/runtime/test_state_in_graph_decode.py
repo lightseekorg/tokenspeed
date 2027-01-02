@@ -57,6 +57,7 @@ from tokenspeed.runtime.layers.attention.backends.hybrid.linear import (  # noqa
 )
 from tokenspeed.runtime.layers.attention.backends.state.gdn import (  # noqa: E402
     GdnAttnBackend,
+    _GdnRetainedGraphStateCommit,
 )
 from tokenspeed.runtime.layers.attention.backends.state.mamba import (  # noqa: E402
     MambaAttnBackend,
@@ -160,6 +161,7 @@ def _make_mamba_backend(
     defer_recurrent_state: bool = False,
     ssm_dtype: torch.dtype = torch.float32,
     saver: TorchMemorySaverAdapter | None = None,
+    **linear_options,
 ):
     pool = _make_state_pool(
         device,
@@ -181,6 +183,7 @@ def _make_mamba_backend(
         config.component(LinearAttnConfig),
         layer_ids=layer_ids,
         history_capacity=history_capacity,
+        **linear_options,
     )
     config = replace(config, is_draft=is_draft, components=(spec, linear))
     if cls is GdnAttnBackend:
@@ -332,6 +335,49 @@ def test_state_slot_tables_zero_h2d_on_unchanged_and_delta_updates(device: str) 
     assert seen_updates == [4]
 
 
+def test_partial_state_group_coverage_stages_both_tables_densely():
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    target, _ = _make_mamba_backend("cpu", num_groups=2)
+    draft, _ = _make_mamba_backend("cpu", num_slots=0, is_draft=True)
+    windows = {STATE_G0: (np.array([[10, 11]], dtype=np.int32), 2)}
+    spans = {STATE_G0: np.array([[0, 2]], dtype=np.int32)}
+    op = _StateForwardOp([3], windows, spans)
+    assert not target.prepare_incremental_decode_tables(op, [1])
+
+    # The draft owns only G0 and needs it dense. The merge must drop G1 too.
+    windows[STATE_G1] = (np.array([[20, 21]], dtype=np.int32), 2)
+    spans[STATE_G1] = spans[STATE_G0]
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.attn_backend = target
+    executor.draft_attn_backend = draft
+    executor._published_group_ids = (STATE_G0, STATE_G1)
+    executor._target_group_ids = frozenset(executor._published_group_ids)
+    executor._draft_group_ids = frozenset((STATE_G0,))
+    slots = executor._incremental_decode_slot_tables(op, (1,))
+    assert not slots
+    meta = CacheBatchMetadata.from_forward_op(
+        op,
+        device="cpu",
+        contract=_make_state_contract(executor._published_group_ids),
+        num_requests=1,
+        validate_page_ids=False,
+        host_tables=False,
+        slot_tables=slots,
+    )
+    target.refresh_decode_metadata(
+        1,
+        1,
+        torch.tensor([3]),
+        torch.tensor([8], dtype=torch.int32),
+        forward_mode=ForwardMode.DECODE,
+        block_tables=meta.tables(active_forward_op=op),
+        for_graph_replay=True,
+    )
+    assert target.state_in_tables[0].tolist() == [[10], [20]]
+    assert target.state_out_tables[0].tolist() == [[11], [21]]
+
+
 def test_state_empty_window_evicted_and_unallocated_slots():
     backend, _ = _make_mamba_backend("cpu", num_groups=1, max_bs=4, num_slots=16)
     spans = np.array([[1, 1]], dtype=np.int32)
@@ -461,7 +507,7 @@ def test_supports_in_graph_decode_refresh_matrix() -> None:
     )
     assert gdn_verify.supports_in_graph_decode_refresh() is True
 
-    # 3. GDN with retained history or deferred recurrent state -> False.
+    # 3. Unbound retained history and deferred recurrent state remain host-driven.
     gdn_retained, _ = _make_mamba_backend(
         "cuda", spec_tokens=4, history_capacity=16, cls=GdnAttnBackend
     )
@@ -665,6 +711,373 @@ def test_in_graph_state_decode_refresh_capture_replay_and_no_jit() -> None:
 # ----------------------------------------------------------------------
 
 
+def _make_verify_layer(padded_bs, width):
+    heads, head_dim, conv_width = 4, 128, 4
+    channels = 3 * heads * head_dim
+    # Build synthetic per-token verify inputs (fixed addresses for CUDA graph).
+    mixed_qkv = torch.randn(
+        padded_bs * width, channels, dtype=torch.bfloat16, device="cuda"
+    )
+    conv_weights = 0.2 * torch.randn(
+        channels, conv_width, dtype=torch.bfloat16, device="cuda"
+    )
+    a = torch.randn(padded_bs * width, heads, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(padded_bs * width, heads, dtype=torch.bfloat16, device="cuda")
+    A_log = 0.1 * torch.randn(heads, dtype=torch.float32, device="cuda")
+    dt_bias = 0.1 * torch.randn(heads, dtype=torch.float32, device="cuda")
+
+    def run_layer(backend, pool):
+        return backend.forward_decode(
+            None,
+            None,
+            None,
+            layer=None,
+            token_to_kv_pool=pool,
+            bs=padded_bs,
+            mixed_qkv=mixed_qkv,
+            conv_weights=conv_weights,
+            bias=None,
+            activation="silu",
+            key_dim=heads * head_dim,
+            value_dim=heads * head_dim,
+            attention_tp_size=1,
+            head_k_dim=head_dim,
+            head_v_dim=head_dim,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            D=None,
+            layer_id=0,
+            seq_len=padded_bs * width,
+        )
+
+    return run_layer
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize(
+    "verify_backend,bind_slots,bind_stopped,tree,defer,eligible",
+    [
+        ("triton", True, True, False, False, True),
+        ("triton", False, True, False, False, False),
+        ("triton", True, False, False, False, False),
+        ("triton", True, True, True, False, False),
+        ("triton", True, True, False, True, False),
+        ("flashinfer", True, True, False, False, False),
+        ("flashinfer_paged", True, True, False, False, False),
+    ],
+)
+def test_retained_graph_eligibility(
+    verify_backend, bind_slots, bind_stopped, tree, defer, eligible
+):
+    backend, _ = _make_mamba_backend(
+        "cuda",
+        cls=GdnAttnBackend,
+        spec_tokens=4,
+        replay_ssm=True,
+        gdn_verify_backend=verify_backend,
+        history_capacity=None if defer else 16,
+        draft_tree=tree,
+        defer_recurrent_state=defer,
+        ssm_dtype=torch.bfloat16,
+    )
+    if bind_slots:
+        backend.bind_execution_slots(torch.arange(1, 9, device="cuda"))
+    if bind_stopped:
+        backend.bind_request_stop_flags(
+            torch.zeros(16, dtype=torch.bool, device="cuda")
+        )
+    assert backend.supports_in_graph_decode_refresh() is eligible
+    commit = backend.prepare_graph_state_commit(4)
+    if eligible:
+        assert isinstance(commit, _GdnRetainedGraphStateCommit)
+        backend.init_cuda_graph_state(8, incremental_slot_count=16)
+        with pytest.raises(RuntimeError, match="stale"):
+            commit.prepare_replay()
+        with pytest.raises(RuntimeError, match="stale"), commit.during_draft(
+            torch.ones(4, device="cuda", dtype=torch.int32)
+        ):
+            pass
+    else:
+        assert commit is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+def test_retained_graph_rounds_match_eager():
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_round_compact_tile_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_select_kernel,
+    )
+    from tokenspeed_kernel.ops.metadata.state_decode import (
+        _refresh_state_decode_metadata_kernel,
+    )
+
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[2] / "tokenspeed-kernel" / "test")
+    )
+    from utils import assert_no_triton_compile
+
+    torch.manual_seed(24)
+    bs, width = 4, 4
+    slots = torch.tensor([3, 1, 2, 4], device="cuda")
+    requests = torch.tensor([2, 5, 6, 9], device="cuda")
+    seq_lens = torch.full((bs,), 16, dtype=torch.int32, device="cuda")
+    actual = torch.zeros(1, dtype=torch.int32, device="cuda")
+    stopped = torch.zeros(16, dtype=torch.bool, device="cuda")
+    ends = torch.zeros_like(stopped)
+    accepted = torch.ones(bs, dtype=torch.int64, device="cuda")
+    run_layer = _make_verify_layer(bs, width)
+
+    def build():
+        backend, pool = _make_mamba_backend(
+            "cuda",
+            cls=GdnAttnBackend,
+            max_bs=bs,
+            spec_tokens=width,
+            replay_ssm=True,
+            history_capacity=8,
+        )
+        backend.bind_execution_slots(slots)
+        backend.bind_request_stop_flags(stopped)
+        backend.preallocate_verify_workspace(bs, width)
+        backend.warmup_decode_kernels()
+        history = backend._retained_history
+        history.records.zero_()
+        history.ring.zero_()
+        return backend, pool, history
+
+    target, pool, history = build()
+    eager, reference, expected = build()
+    conv = pool.get_component(0, "conv_state")
+    state = pool.get_component(0, "recurrent_state")
+    for name in ("conv_state", "recurrent_state"):
+        tensor = pool.get_component(0, name)
+        tensor[1:].normal_(std=0.1)
+        reference.get_component(0, name).copy_(tensor)
+
+    target.init_forward_metadata_capture_cuda_graph(
+        bs, requests, seq_lens, ForwardMode.DECODE
+    )
+    commit = target.prepare_graph_state_commit(bs)
+    assert isinstance(commit, _GdnRetainedGraphStateCommit)
+
+    def refresh(bucket=bs):
+        target.arm_async_decode_prep()
+        target.refresh_decode_metadata_in_graph(
+            padded_bs=bucket,
+            actual_bs_dev=actual,
+            req_pool_indices=requests,
+            seq_lens=seq_lens,
+        )
+
+    def verify():
+        refresh()
+        if torch.cuda.is_current_stream_capturing():
+            with torch.cuda.stream(history._fold_stream):
+                assert torch.cuda.is_current_stream_capturing()
+        output = run_layer(target, pool)
+        stopped.copy_(ends)
+        return output
+
+    # An event recorded before capture cannot be joined inside the graph.
+    refresh()
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        with pytest.raises(RuntimeError, match="uncaptured"):
+            target.wait_pending_decode_prep()
+    target.wait_pending_decode_prep()
+    verify()
+    with commit.during_draft(accepted):
+        pass
+    graph = torch.cuda.CUDAGraph()
+    with assert_no_triton_compile(
+        _refresh_state_decode_metadata_kernel,
+        gdn_retained_round_select_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_compact_tile_kernel,
+    ):
+        with torch.cuda.graph(graph):
+            result = verify()
+            with commit.during_draft(accepted):
+                pass
+
+        # Move the first base with three records still pending. Five records
+        # then overflow the next four-token window. End the request one
+        # round later to fold the remaining records and write back the taps.
+        for step, (live, first, second, pages) in enumerate(
+            (
+                (2, 3, 1, [0, 10]),
+                (2, 2, 2, [10, 11]),
+                (0, 4, 4, [0, 11]),
+                (1, 1, 3, [0, 11]),
+                (2, 2, 1, [0, 11]),
+            )
+        ):
+            rows = [pages, [0, 22], [30, 31], [40, 41]]
+            target.prepare_incremental_decode_tables(
+                _StateForwardOp(
+                    slots=[2, 5, 6, 9],
+                    windows={STATE_G0: (np.array(rows, dtype=np.int32), 2)},
+                    spans={STATE_G0: np.array([[0, 2]] * bs, dtype=np.int32)},
+                ),
+                [1, 2, 3, 4],
+            )
+            stopped.zero_()
+            ends[2] = step == 4
+            actual.fill_(live)
+            accepted[0], accepted[1] = first, second
+            before = state[11].clone()
+            before_conv = conv[11].clone()
+            commit.prepare_replay()
+            graph.replay()
+            assert history.decode_slots.tolist() == slots[:live].tolist() + [0] * (
+                bs - live
+            )
+            assert (
+                not history.lengths[0, live:].any() and not history.heads[live:].any()
+            )
+            if live:
+                stopped.zero_()
+                eager.refresh_decode_metadata(
+                    bs,
+                    live,
+                    requests,
+                    seq_lens,
+                    forward_mode=ForwardMode.DECODE,
+                    block_tables={
+                        STATE_G0: torch.tensor(
+                            rows[:live], device="cuda", dtype=torch.int32
+                        )
+                    },
+                )
+                ref_result = run_layer(eager, reference)
+                stopped.copy_(ends)
+                eager.commit_verified_state(accepted[:live], accepted_path=None)
+                torch.testing.assert_close(
+                    result.reshape(bs, -1)[:live],
+                    ref_result.reshape(bs, -1)[:live],
+                    atol=0,
+                    rtol=0,
+                )
+            assert torch.equal(history.slot_state, expected.slot_state)
+            assert torch.equal(history.records, expected.records)
+            assert torch.equal(history.ring, expected.ring)
+            assert torch.equal(state, reference.get_component(0, "recurrent_state"))
+            assert torch.equal(conv, reference.get_component(0, "conv_state"))
+            if step == 1:
+                assert torch.equal(state[10], state[11])
+                assert history.slot_state[3, 0] == 5
+            if step == 3:
+                assert not torch.equal(before, state[11])
+                assert history.slot_state[3, 0] == 1
+            if step == 4:
+                assert not torch.equal(before, state[11])
+                assert not torch.equal(before_conv, conv[11])
+                assert history.slot_state[3].tolist() == [0, 0]
+
+        # --enforce-eager uses the same prologue and host-side acceptance.
+        stopped.zero_()
+        actual.fill_(1)
+        refresh()
+        target.wait_pending_decode_prep()
+        target.commit_state_after_acceptance(
+            accepted, num_extends=0, accepted_path=None
+        )
+        assert history.slot_state[3, 0] == 2
+        assert history.slot_state[1, 0] == 4
+        with pytest.raises(RuntimeError, match="prepared round"):
+            history.commit(accepted, stopped)
+
+        # A drafter that consumes target state leaves the commit outside
+        # capture. Subsequent replays must recover the same request views.
+        host_commit_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(host_commit_graph):
+            refresh()
+            target.wait_pending_decode_prep()
+        for count, expected_count in ((2, 4), (0, 4), (2, 6)):
+            accepted[0] = count
+            host_commit_graph.replay()
+            target.prepare_host_state_commit_after_graph_replay(
+                bs=1, padded_bs=bs, req_pool_indices=requests[:1], actual_bs_dev=actual
+            )
+            target.commit_state_after_acceptance(
+                accepted[:1], num_extends=0, accepted_path=None
+            )
+            assert history.slot_state[3, 0] == expected_count
+        target.init_forward_metadata_capture_cuda_graph(
+            2, requests[:2], seq_lens[:2], ForwardMode.DECODE
+        )
+        small_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(small_graph):
+            refresh(2)
+            target.wait_pending_decode_prep()
+        for live, bucket in ((2, 2), (1, 2), (3, bs)):
+            actual.fill_(live)
+            accepted.fill_(1)
+            (small_graph if bucket == 2 else host_commit_graph).replay()
+            target.prepare_host_state_commit_after_graph_replay(
+                bs=live,
+                padded_bs=bucket,
+                req_pool_indices=requests[:live],
+                actual_bs_dev=actual,
+            )
+            prepared = history.lengths[0, :live].clone()
+            target.commit_state_after_acceptance(
+                accepted[:live], num_extends=0, accepted_path=None
+            )
+            assert torch.equal(history.slot_state[slots[:live], 0], prepared + 1)
+            published = history.slot_state.clone()
+            target.commit_state_after_acceptance(
+                accepted[:live], num_extends=0, accepted_path=None
+            )
+            assert torch.equal(history.slot_state, published)
+        small_graph.reset()
+        host_commit_graph.reset()
+        history.slot_state.zero_()
+        accepted[0] = 2
+
+        # Conversely, a dense refresh can precede a captured commit.
+        target.init_forward_metadata_capture_cuda_graph(
+            bs, requests, seq_lens, ForwardMode.DECODE
+        )
+        host_refresh_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(host_refresh_graph), commit.during_draft(accepted):
+            pass
+        target.refresh_decode_metadata(
+            bs,
+            1,
+            requests,
+            seq_lens,
+            forward_mode=ForwardMode.DECODE,
+            block_tables={
+                STATE_G0: torch.tensor([[0, 11]], device="cuda", dtype=torch.int32)
+            },
+            for_graph_replay=True,
+        )
+        commit.prepare_replay()
+        accepted[0] = 0
+        watched = (history.slot_state, history.records, history.ring, state, conv)
+        snapshots = [tensor.clone() for tensor in watched]
+        for ended in (False, True):
+            stopped[2] = ended
+            host_refresh_graph.replay()
+            for tensor, snapshot in zip(watched, snapshots, strict=True):
+                assert torch.equal(tensor, snapshot)
+        stopped[2] = False
+        accepted[0] = 2
+        host_refresh_graph.replay()
+        assert history.slot_state[3, 0] == 2
+        host_refresh_graph.reset()
+    graph.reset()
+    target.prepare_host_state_commit_after_graph_replay(
+        bs=1, padded_bs=bs, req_pool_indices=requests[:1], actual_bs_dev=actual
+    )
+    target.init_cuda_graph_state(bs, incremental_slot_count=16)
+    with pytest.raises(RuntimeError, match="prepared round"):
+        history.commit(accepted[:1], stopped)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 @pytest.mark.parametrize("replay_ssm", [False, True])
 def test_g4_graph_state_commit_zero_alloc_and_cuda_graph_parity(
@@ -679,8 +1092,6 @@ def test_g4_graph_state_commit_zero_alloc_and_cuda_graph_parity(
 
     torch.manual_seed(42)
     padded_bs, width = 4, 3
-    heads, head_dim, conv_width = 4, 128, 4
-    channels = 3 * heads * head_dim
     ssm_dtype = torch.bfloat16 if replay_ssm else torch.float32
 
     # Build two identical backends: one runs in-graph commit, one runs eager reference.
@@ -724,43 +1135,7 @@ def test_g4_graph_state_commit_zero_alloc_and_cuda_graph_parity(
     graph_backend.warmup_decode_kernels()
     eager_backend.warmup_decode_kernels()
 
-    # Build synthetic per-token verify inputs (fixed addresses for CUDA graph).
-    mixed_qkv = torch.randn(
-        padded_bs * width, channels, dtype=torch.bfloat16, device="cuda"
-    )
-    conv_weights = 0.2 * torch.randn(
-        channels, conv_width, dtype=torch.bfloat16, device="cuda"
-    )
-    a = torch.randn(padded_bs * width, heads, dtype=torch.bfloat16, device="cuda")
-    b = torch.randn(padded_bs * width, heads, dtype=torch.bfloat16, device="cuda")
-    A_log = 0.1 * torch.randn(heads, dtype=torch.float32, device="cuda")
-    dt_bias = 0.1 * torch.randn(heads, dtype=torch.float32, device="cuda")
-
-    def run_layer(backend, pool):
-        return backend.forward_decode(
-            None,
-            None,
-            None,
-            layer=None,
-            token_to_kv_pool=pool,
-            bs=padded_bs,
-            mixed_qkv=mixed_qkv,
-            conv_weights=conv_weights,
-            bias=None,
-            activation="silu",
-            key_dim=heads * head_dim,
-            value_dim=heads * head_dim,
-            attention_tp_size=1,
-            head_k_dim=head_dim,
-            head_v_dim=head_dim,
-            a=a,
-            b=b,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            D=None,
-            layer_id=0,
-            seq_len=padded_bs * width,
-        )
+    run_layer = _make_verify_layer(padded_bs, width)
 
     actual_bs_dev = torch.zeros((1,), dtype=torch.int32, device="cuda")
     req_slots = torch.zeros((padded_bs,), dtype=torch.int64, device="cuda")
@@ -1042,6 +1417,12 @@ def test_in_graph_uniform_replay_ignores_stale_packed_verify_flag() -> None:
     req_slots.copy_(torch.tensor([3, 7, 0, 0], dtype=torch.int64, device="cuda"))
     actual_bs_dev.fill_(2)
     graph.replay()
+    backend.prepare_host_state_commit_after_graph_replay(
+        bs=2,
+        padded_bs=padded_bs,
+        req_pool_indices=req_slots[:2],
+        actual_bs_dev=actual_bs_dev,
+    )
     backend.commit_state_after_acceptance(
         torch.tensor([2, 3], dtype=torch.int32, device="cuda"),
         num_extends=0,

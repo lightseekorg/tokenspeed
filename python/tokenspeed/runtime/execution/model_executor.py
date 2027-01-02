@@ -342,13 +342,12 @@ def _cache_pool_group_ids(
     if not isinstance(pool, CachePool):
         return frozenset(published_group_ids)
     published = set(published_group_ids)
-    first_layer = pool._field_layer_offset
-    end_layer = first_layer + pool.layer_num
+    layers = pool.field_layer_range
     groups = {
         str(field.group_id)
         for field in pool.arena.plan.fields
         if field.group_id in published
-        and first_layer <= cache_field_layer_id(field.field_id) < end_layer
+        and cache_field_layer_id(field.field_id) in layers
     }
     return frozenset(groups) if groups else frozenset(published_group_ids)
 
@@ -1438,6 +1437,7 @@ class ModelExecutor:
             self._gather_decode_ids_in_forward
             and not self.config.prefill_only
             and self.forward_step.draft_overlap is None
+            and not self._compact_decode_group_ids()
             and self.forward_step.supports_in_graph_decode_refresh(
                 validate_page_ids=self._validate_page_ids,
                 draft_tree=self.tree_spec is not None,
@@ -2605,6 +2605,19 @@ class ModelExecutor:
             if need_draft and not in_draft:
                 continue
             merged[gid] = target_slots[gid] if in_target else draft_slots[gid]
+        # Removing a shared group can make another owner's set incomplete.
+        atomic_groups = (
+            *self.attn_backend.atomic_incremental_table_groups(),
+            *self.draft_attn_backend.atomic_incremental_table_groups(),
+        )
+        while atomic_groups:
+            before = len(merged)
+            for groups in atomic_groups:
+                if not groups.issubset(merged):
+                    for gid in groups:
+                        merged.pop(gid, None)
+            if len(merged) == before:
+                break
         if not merged:
             return None
         if (
@@ -2922,12 +2935,10 @@ class ModelExecutor:
                 self._d2h_done_event
             )
 
-    @maybe_inference_mode()
-    def _forward_step(
+    def _prepare_and_run_target(
         self,
         bs: int,
         ctx: ForwardContext,
-        sampling_info: SamplingBatchInfo,
     ):
         # Pure-decode in-graph prologue: input prep + metadata refresh +
         # decode input-id gather share one unified path across graph capture,
@@ -2968,6 +2979,7 @@ class ModelExecutor:
                 req_pool_padding_slot=self.forward_step.decode_padding_slot,
                 state_write_padding_slot=ib.state_write_padding_pool_index,
             )
+            self.attn_backend.arm_async_decode_prep()
             self.attn_backend.refresh_decode_metadata_in_graph(
                 padded_bs=ctx.bs,
                 actual_bs_dev=actual_bs_dev,
@@ -3048,6 +3060,22 @@ class ModelExecutor:
                 self.drafter.prepare_target_forward(ctx)
                 logits_output = self._run_target_forward(ctx)
             logits_output = self.drafter.target_forward_outputs(ctx, logits_output)
+        return logits_output
+
+    @maybe_inference_mode()
+    def _forward_step(
+        self,
+        bs: int,
+        ctx: ForwardContext,
+        sampling_info: SamplingBatchInfo,
+    ):
+        try:
+            logits_output = self._prepare_and_run_target(bs, ctx)
+        finally:
+            # Layer 0 normally joins the retained fold. Also close the fork
+            # when a model skips that layer or the forward raises.
+            if ctx.in_graph_decode_refresh:
+                self.attn_backend.wait_pending_decode_prep()
 
         if self.config.pp_size > 1 and not self._pp_is_last_stage:
             # Mid-pipeline stage: the model returned the boundary bundle, not

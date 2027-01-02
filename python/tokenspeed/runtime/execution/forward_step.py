@@ -1085,6 +1085,10 @@ class ForwardStepRunner:
 
     def set_decode_step_ctrl(self, actual_bs: int, padded_bs: int) -> None:
         """Update persistent ``[actual_bs, padded_bs]`` control buffer only on change."""
+        if not 0 <= actual_bs <= padded_bs:
+            raise ValueError(
+                f"Expected 0 <= actual_bs <= padded_bs, got {actual_bs}, {padded_bs}"
+            )
         state = (int(actual_bs), int(padded_bs))
         if self._decode_step_ctrl_host == state:
             return
@@ -1112,47 +1116,22 @@ class ForwardStepRunner:
 
     def decode_padded_bs(self, bs: int, dp_metadata) -> int:
         """Graph-padded batch size for a pure decode step, or ``bs`` if eager."""
-        if self.disable or bs <= 0:
+        if bs <= 0:
             return bs
-        if self.dp_size > 1:
-            if dp_metadata is None or not dp_metadata.all_decode_or_idle:
-                return bs
-            global_num_tokens = dp_metadata.global_num_tokens
-            if not global_num_tokens:
-                return bs
-            max_num_tokens = max(global_num_tokens)
-            global_bs = (
-                max_num_tokens + self.max_tokens_per_req - 1
-            ) // self.max_tokens_per_req
-            if global_bs == 0:
-                return bs
-            if self.disable_padding:
-                if self.dp_local_graph:
-                    can_use = all(
-                        n == 0
-                        or (
-                            n % self.max_tokens_per_req == 0
-                            and self._has_cuda_graph_for_bs(
-                                n // self.max_tokens_per_req
-                            )
-                        )
-                        for n in global_num_tokens
-                    )
-                else:
-                    can_use = self._has_cuda_graph_for_bs(global_bs)
-            else:
-                can_use = global_bs <= self.max_capture_bs
-            if not can_use:
-                return bs
-            target_bs = bs if self.dp_local_graph else global_bs
-            return self.capture_bs[bisect.bisect_left(self.capture_bs, target_bs)]
-        if self.disable_padding:
-            can_use = self._has_cuda_graph_for_bs(bs)
-        else:
-            can_use = bs <= self.max_capture_bs
-        if not can_use:
-            return bs
-        return self.capture_bs[bisect.bisect_left(self.capture_bs, bs)]
+        return (
+            self._resolve_decode_graph_bs(
+                bs,
+                all_decode_or_idle=dp_metadata is not None
+                and dp_metadata.all_decode_or_idle,
+                global_num_tokens=(
+                    dp_metadata.global_num_tokens if dp_metadata is not None else None
+                ),
+                global_bs=(
+                    dp_metadata.global_batch_size if dp_metadata is not None else None
+                ),
+            )
+            or bs
+        )
 
     def _capture_forward(
         self, bs: int, ctx: ForwardContext, sampling_info: SamplingBatchInfo
@@ -1785,42 +1764,62 @@ class ForwardStepRunner:
                     **kwargs,
                 )
 
-    def _global_graph_bs(self, ctx: ForwardContext) -> int | None:
-        if self.dp_size <= 1 or ctx.global_num_tokens is None:
+    def _resolve_decode_graph_bs(
+        self,
+        bs: int,
+        *,
+        all_decode_or_idle: bool,
+        global_num_tokens: list[int] | None,
+        global_bs: list[int] | None,
+    ) -> int | None:
+        """Return the local capture bucket if every peer can replay."""
+        if self.disable:
             return None
-        max_num_tokens = max(ctx.global_num_tokens)
-        return (max_num_tokens + self.max_tokens_per_req - 1) // self.max_tokens_per_req
+        target_bs = bs
+        if self.dp_size > 1:
+            if not all_decode_or_idle or not global_num_tokens:
+                return None
+            width = self.max_tokens_per_req
+            if (
+                self.in_graph_decode_refresh_enabled
+                and global_bs is not None
+                and len(global_bs) == len(global_num_tokens)
+                and any(
+                    n != peer_bs * width
+                    for n, peer_bs in zip(global_num_tokens, global_bs, strict=True)
+                )
+            ):
+                return None
+            largest = (max(global_num_tokens) + width - 1) // width
+            if not largest or largest > self.max_capture_bs:
+                return None
+            if self.dp_local_graph:
+                # An idle peer replays the smallest graph, even without padding.
+                if self.disable_padding and any(
+                    n and (n % width or not self._has_cuda_graph_for_bs(n // width))
+                    for n in global_num_tokens
+                ):
+                    return None
+                return self.capture_bs[bisect.bisect_left(self.capture_bs, bs)]
+            target_bs = largest
+        if target_bs > self.max_capture_bs or (
+            self.disable_padding and not self._has_cuda_graph_for_bs(target_bs)
+        ):
+            return None
+        return self.capture_bs[bisect.bisect_left(self.capture_bs, target_bs)]
+
+    def _decode_graph_bs(self, bs: int, ctx: ForwardContext) -> int | None:
+        if not ctx.forward_mode.is_decode():
+            return None
+        return self._resolve_decode_graph_bs(
+            bs,
+            all_decode_or_idle=ctx.all_decode_or_idle,
+            global_num_tokens=ctx.global_num_tokens,
+            global_bs=ctx.global_bs,
+        )
 
     def _can_use_graph(self, bs: int, ctx: ForwardContext) -> bool:
-        if self.disable:
-            return False
-        if not ctx.forward_mode.is_decode():
-            return False
-        if self.dp_size > 1:
-            if not ctx.all_decode_or_idle:
-                return False
-            global_bs = self._global_graph_bs(ctx)
-            if global_bs is None or global_bs == 0:
-                return False
-            if self.disable_padding:
-                if self.dp_local_graph:
-                    # Keep the graph/eager phase agreed even when graph shapes
-                    # differ. An idle peer uses the smallest captured graph.
-                    return all(
-                        n == 0
-                        or (
-                            n % self.max_tokens_per_req == 0
-                            and self._has_cuda_graph_for_bs(
-                                n // self.max_tokens_per_req
-                            )
-                        )
-                        for n in ctx.global_num_tokens
-                    )
-                return self._has_cuda_graph_for_bs(global_bs)
-            return global_bs <= self.max_capture_bs
-        if self.disable_padding:
-            return self._has_cuda_graph_for_bs(bs)
-        return bs <= self.max_capture_bs
+        return self._decode_graph_bs(bs, ctx) is not None
 
     def can_run(self, bs: int, ctx: ForwardContext) -> bool:
         return self._can_use_graph(bs, ctx)
@@ -1829,10 +1828,7 @@ class ForwardStepRunner:
         return self._padded_bs(bs, ctx)
 
     def _padded_bs(self, bs: int, ctx: ForwardContext) -> int:
-        graph_bs = None if self.dp_local_graph else self._global_graph_bs(ctx)
-        target_bs = graph_bs if graph_bs is not None else bs
-        index = bisect.bisect_left(self.capture_bs, target_bs)
-        return self.capture_bs[index]
+        return self._decode_graph_bs(bs, ctx) or bs
 
     def _pad_graph_inputs(self, bs: int, padded_bs: int) -> None:
         """Refresh only the padding rows of the graph's input buffers."""
@@ -1897,9 +1893,10 @@ class ForwardStepRunner:
             and self.in_graph_decode_refresh_enabled
             and not in_graph_decode_refresh
         ):
-            # Captured decode graphs embed the in-graph metadata refresh; fall
-            # back to eager when this step cannot use it (e.g. a dense fallback
-            # group).
+            if self.dp_size > 1:
+                raise RuntimeError(
+                    "DP graph agreement requires in-graph decode refresh on every rank"
+                )
             use_graph = False
         captured = None
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
@@ -2237,6 +2234,17 @@ class ForwardStepRunner:
                         and ctx.output_layout.decode_width
                         == self.config.spec_num_tokens
                     ),
+                )
+            if (
+                captured is not None
+                and captured.state_commit is None
+                and in_graph_decode_refresh
+            ):
+                self.attn_backend.prepare_host_state_commit_after_graph_replay(
+                    bs=bs,
+                    padded_bs=padded_bs,
+                    req_pool_indices=self.input_buffers.req_pool_indices_buf[:bs],
+                    actual_bs_dev=self.decode_actual_bs_dev,
                 )
             self.attn_backend.commit_state_after_acceptance(
                 result[1],

@@ -34,6 +34,7 @@ from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     qwen4_exp_ple_context_field,
     qwen4_exp_ple_conv_field,
 )
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 
 def _make_backend(width: int, is_draft: bool, device: str):
@@ -63,6 +64,9 @@ def _make_backend(width: int, is_draft: bool, device: str):
             field_layer_range=range(3),
             _field_layer_id=lambda layer: layer,
             arena=SimpleNamespace(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    enable=False, device=device
+                ),
                 plan=SimpleNamespace(
                     fields=tuple(
                         SimpleNamespace(

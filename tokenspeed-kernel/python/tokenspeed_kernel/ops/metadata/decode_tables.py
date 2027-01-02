@@ -407,6 +407,43 @@ def prepare_decode_tables(
             raise ValueError("target_repeats must match sources length")
         if any(int(r) < 1 for r in target_repeats):
             raise ValueError("target_repeats entries must be positive")
+    batch = lengths.numel()
+    for name, vectors in (
+        ("source_row_indices", source_row_indices),
+        ("source_row_pages", source_row_pages),
+    ):
+        if vectors is not None:
+            for i, vector in enumerate(vectors):
+                if vector is not None and (
+                    vector.ndim != 1
+                    or vector.numel() < batch
+                    or vector.device != tables.device
+                ):
+                    raise ValueError(
+                        f"{name}[{i}] must cover the batch on {tables.device}"
+                    )
+    for i, target in enumerate(targets):
+        if target is None:
+            continue
+        target_lengths, target_table, _ = target
+        rows = batch * (int(target_repeats[i]) if target_repeats is not None else 1)
+        if (
+            target_lengths.ndim != 1
+            or target_lengths.numel() < rows
+            or target_lengths.device != tables.device
+        ):
+            raise ValueError(
+                f"target lengths for group {i} must cover {rows} rows on {tables.device}"
+            )
+        if target_table is not None and (
+            target_table.ndim != 2
+            or target_table.shape[0] < rows
+            or target_table.shape[1] < pages[i]
+            or target_table.device != tables.device
+        ):
+            raise ValueError(
+                f"target table for group {i} must cover [{rows}, {pages[i]}] on {tables.device}"
+            )
     has_repeats = target_repeats is not None and any(int(r) > 1 for r in target_repeats)
     has_length_only = any(t is not None and t[1] is None for t in targets)
     has_slot_args = (

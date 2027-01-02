@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -46,6 +47,7 @@ from tokenspeed_kernel.ops.conv.replay import BankedConvReplayPayload
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.request_slots import RequestSlotLayout
 from tokenspeed.runtime.execution.slot_state import stream_scope
+from tokenspeed.runtime.layers.attention.backends.base import GraphCommitBinding
 from tokenspeed.runtime.layers.attention.backends.state.gdn_fi_history import (
     GdnFlashInferHistory,
 )
@@ -63,6 +65,7 @@ from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnCo
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from tokenspeed.runtime.layers.attention.backends.base import GraphStateCommit
     from tokenspeed.runtime.layers.attention.backends.state.gdn_pending import (
         GdnPendingState,
     )
@@ -74,6 +77,33 @@ if TYPE_CHECKING:
         SoftmaxAttnConfig,
     )
     from tokenspeed.runtime.layers.attention.kv_cache.base import CachePool
+
+
+class _GdnRetainedGraphStateCommit:
+    """Bind the retained arena and page tables for one chain verify graph."""
+
+    def __init__(
+        self, backend: GdnAttnBackend, history: GdnRetainedHistory, bs: int
+    ) -> None:
+        self._backend = backend
+        self._history = history
+        self._binding = GraphCommitBinding(backend._graph_state_generation, bs)
+
+    def prepare_replay(self) -> None:
+        self._binding.check_generation(self._backend._graph_state_generation)
+        self._backend._require_retained_in_graph_binding(self._history)
+        self._backend._clear_verify_commit()
+        self._history.clear_round()
+
+    @contextmanager
+    def during_draft(self, accepted_lengths: torch.Tensor):
+        self._binding.check_acceptance(
+            self._backend._graph_state_generation, accepted_lengths
+        )
+        _, _, stopped = self._backend._require_retained_in_graph_binding(self._history)
+        self._history.commit_in_graph(accepted_lengths, stopped)
+        self._backend._clear_verify_commit()
+        yield
 
 
 class GdnAttnBackend(CapacityPrefillBackend):
@@ -106,6 +136,7 @@ class GdnAttnBackend(CapacityPrefillBackend):
         writes_state_checkpoints_in_forward: bool,
         defer_recurrent_state: bool,
     ) -> None:
+        self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
         super().__init__(config, spec)
         linear_attn = config.component(LinearAttnConfig)
         self._scan_geometry: dict[str, int | bool | float | None] = {
@@ -136,7 +167,6 @@ class GdnAttnBackend(CapacityPrefillBackend):
             "flashinfer": partial(GdnFlashInferHistory, paged=False),
             "flashinfer_paged": partial(GdnFlashInferHistory, paged=True),
         }[linear_attn.gdn_verify_backend]
-        self._retained_history: GdnRetainedHistory | GdnFlashInferHistory | None = None
         self._async_decode_prep_armed: bool = False
         self._request_stopped: torch.Tensor | None = None
         self._request_slot_count = RequestSlotLayout(
@@ -356,7 +386,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         layers = self._state_layer_ids()
         states = [self._state_components(layer) for layer in layers]
         history_capacity = self._history_capacity
-        assert history_capacity is not None
+        if history_capacity is None:
+            raise RuntimeError("Retained GDN requires a history capacity")
         if history_capacity < draft_token_num or not gdn_retained_replay_supported(
             self.dtype,
             state_dtype=states[0][1].dtype,
@@ -423,7 +454,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
                 )
             self._ensure_verify_scratch(max_bs, draft_token_num)
             history = self._retained_history
-            assert history is not None
+            if history is None:
+                raise RuntimeError("GDN retained history was not allocated")
             return history.nbytes
         size = super().preallocate_verify_workspace(max_bs, draft_token_num)
         if self._pending_state is not None:
@@ -467,6 +499,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
             raise ValueError(
                 f"execution slots must be an INT64 vector of at least {max_bs} rows"
             )
+        if self._execution_slots is not execution_slots:
+            self._graph_state_generation += 1
         self._execution_slots = execution_slots
 
     def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
@@ -486,6 +520,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         """
         if stopped.ndim != 1 or stopped.dtype != torch.bool:
             raise ValueError("request stop flags must be a bool vector")
+        if self._request_stopped is not stopped:
+            self._graph_state_generation += 1
         self._request_stopped = stopped
 
     def replay_retirement_enabled(self) -> bool:
@@ -567,26 +603,126 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         if self._retained_history is not None:
             self._retained_history.skip_round(bs)
+        if isinstance(self._retained_history, GdnRetainedHistory):
+            # A graph can own acceptance even when refresh runs before replay.
+            self._retained_history.bind_round(
+                req_pool_indices,
+                self.state_out_tables[bs - 1],
+                actual_bs_dev=None,
+                mask_zero_counts=True,
+            )
+
+    def _reset_graph_state(self) -> None:
+        super()._reset_graph_state()
+        if isinstance(self._retained_history, GdnRetainedHistory):
+            self._retained_history.clear_round()
+
+    def _require_retained_in_graph_binding(
+        self, expected: GdnRetainedHistory | None = None
+    ) -> tuple[GdnRetainedHistory, torch.Tensor, torch.Tensor]:
+        history = self._retained_history
+        if expected is not None and history is not expected:
+            raise RuntimeError("Retained GDN graph binding is stale")
+        if (
+            not isinstance(history, GdnRetainedHistory)
+            or self._execution_slots is None
+            or self._request_stopped is None
+        ):
+            raise RuntimeError(
+                "Retained GDN requires Triton history, execution slots and stop flags"
+            )
+        return history, self._execution_slots, self._request_stopped
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Borrow live request and destination views for this replay only."""
+        super().prepare_host_state_commit_after_graph_replay(
+            bs=bs,
+            padded_bs=padded_bs,
+            req_pool_indices=req_pool_indices,
+            actual_bs_dev=actual_bs_dev,
+        )
+        if self._history_capacity is not None:
+            history, _, _ = self._require_retained_in_graph_binding()
+            if bs:
+                history.bind_round(
+                    req_pool_indices,
+                    self.state_out_tables[padded_bs - 1][:, :bs],
+                    actual_bs_dev=actual_bs_dev,
+                    mask_zero_counts=True,
+                )
+            else:
+                history.clear_round()
 
     def supports_in_graph_decode_refresh(self) -> bool:
-        if (
-            self._history_capacity is not None
-            or self._retained_history is not None
-            or self._defer_recurrent_state
-            or self._pending_state is not None
+        """Check that the current state layout can refresh inside a graph."""
+        if self._defer_recurrent_state or self._pending_state is not None:
+            return False
+        if self._history_capacity is not None and (
+            self._history_type is not GdnRetainedHistory
+            or (
+                self._retained_history is not None
+                and not isinstance(self._retained_history, GdnRetainedHistory)
+            )
+            or self.draft_tree
+            or self.tree_verify is not None
+            or self._execution_slots is None
+            or self._request_stopped is None
         ):
             return False
         return super().supports_in_graph_decode_refresh()
 
-    def prepare_graph_state_commit(self, bs: int):
-        if (
-            self._history_capacity is not None
-            or self._retained_history is not None
-            or self._defer_recurrent_state
-            or self._pending_state is not None
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Bind a writer to this bucket and the current history allocation."""
+        if self._defer_recurrent_state or self._pending_state is not None:
+            return None
+        if self._history_capacity is None:
+            return super().prepare_graph_state_commit(bs)
+        if not self.supports_in_graph_decode_refresh() or not 1 <= bs <= len(
+            self.state_out_tables
         ):
             return None
-        return super().prepare_graph_state_commit(bs)
+        width = int(self.speculative_num_draft_tokens)
+        self._ensure_verify_scratch(bs, width)
+        self._verify_scratch_grid(bs, width)
+        history, _, _ = self._require_retained_in_graph_binding()
+        return _GdnRetainedGraphStateCommit(self, history, bs)
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh state pages and prepare retained history for the live prefix."""
+        super().refresh_decode_metadata_in_graph(
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            stopped=stopped,
+        )
+        async_fold = self._async_decode_prep_armed
+        self._async_decode_prep_armed = False
+        if self._history_capacity is not None:
+            history, slots, _ = self._require_retained_in_graph_binding()
+            history.prepare_in_graph(
+                slots[:padded_bs],
+                req_pool_indices[:padded_bs],
+                self.state_in_tables[padded_bs - 1],
+                self.state_out_tables[padded_bs - 1],
+                actual_bs_dev=actual_bs_dev,
+                async_fold=async_fold,
+            )
 
     def refresh_decode_metadata(
         self,
@@ -620,7 +756,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         if self._verify_commit_ctx is None:
             history.skip_round(bs)
             return
-        assert self._execution_slots is not None
+        if self._execution_slots is None:
+            raise RuntimeError("Retained GDN requires execution slots")
         history.prepare(
             self._execution_slots[num_extends : num_extends + bs],
             req_pool_indices[:bs],
@@ -658,7 +795,8 @@ class GdnAttnBackend(CapacityPrefillBackend):
         )
         history = self._retained_history
         if history is not None:
-            assert self._execution_slots is not None
+            if self._execution_slots is None:
+                raise RuntimeError("Retained GDN requires execution slots")
             layers = self._state_layer_ids()
             slots = self._execution_slots[: live_indices.numel()]
             history.prepare_prefill(

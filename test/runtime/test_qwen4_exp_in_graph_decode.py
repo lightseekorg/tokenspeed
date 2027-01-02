@@ -26,6 +26,7 @@ import gc
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -657,6 +658,7 @@ def _make_full_qwen4_composite(
     *,
     device: str,
     spec_tokens: int,
+    history_capacity: int | None,
     max_bs: int = 4,
     num_slots: int = 16,
     saver: TorchMemorySaverAdapter | None = None,
@@ -697,6 +699,7 @@ def _make_full_qwen4_composite(
             spec_tokens=spec_tokens,
             replay_ssm=(spec_tokens > 1),
             cls=GdnAttnBackend,
+            history_capacity=history_capacity,
             ssm_dtype=torch.bfloat16,
             saver=saver,
         )
@@ -718,7 +721,7 @@ def _make_full_qwen4_composite(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_qwen4_composite_identity_cache_and_in_graph_refresh() -> None:
     root, hybrid, router, gdn, ple, indexer, _, _ = _make_full_qwen4_composite(
-        device="cuda", spec_tokens=1, max_bs=4, num_slots=16
+        history_capacity=None, device="cuda", spec_tokens=1, max_bs=4, num_slots=16
     )
     assert root.supports_in_graph_decode_refresh() is True
     root.warmup_decode_kernels()
@@ -797,12 +800,22 @@ def test_qwen4_composite_identity_cache_and_in_graph_refresh() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_qwen4_composite_graph_state_commit_overlap_and_parity() -> None:
+@pytest.mark.parametrize("history_capacity", [None, 16])
+def test_qwen4_composite_graph_state_commit_overlap_and_parity(
+    history_capacity,
+) -> None:
     from utils import assert_no_triton_compile
 
     root, _, _, gdn, ple, indexer, qsa_pool, _ = _make_full_qwen4_composite(
-        device="cuda", spec_tokens=4, max_bs=4, num_slots=16
+        device="cuda",
+        spec_tokens=4,
+        max_bs=4,
+        num_slots=16,
+        history_capacity=history_capacity,
     )
+    stopped = torch.zeros((16,), dtype=torch.bool, device="cuda")
+    root.bind_request_stop_flags(stopped)
+    root.bind_execution_slots(torch.tensor([3, 1, 2, 4], device="cuda"))
     assert root.supports_in_graph_decode_refresh() is True
     root.warmup_decode_kernels()
     commit = root.prepare_graph_state_commit(4)
@@ -835,7 +848,6 @@ def test_qwen4_composite_graph_state_commit_overlap_and_parity() -> None:
     req_slots = torch.tensor([2, 9, 0, 0], dtype=torch.int64, device="cuda")
     seq_lens = torch.tensor([10, 14, 1, 1], dtype=torch.int32, device="cuda")
     actual_bs_dev = torch.tensor([2], dtype=torch.int32, device="cuda")
-    stopped = torch.zeros((16,), dtype=torch.bool, device="cuda")
     # Row 0 accepts 2 tokens, row 1 accepts 0 (stopped/rejected), rows 2..3 padded.
     accepted = torch.tensor([2, 0, 3, 0], dtype=torch.int32, device="cuda")
 
@@ -898,6 +910,7 @@ def test_qwen4_composite_graph_state_commit_overlap_and_parity() -> None:
         with torch.cuda.stream(stream):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
+                root.arm_async_decode_prep()
                 root.refresh_decode_metadata_in_graph(
                     padded_bs=4,
                     actual_bs_dev=actual_bs_dev,
@@ -905,6 +918,7 @@ def test_qwen4_composite_graph_state_commit_overlap_and_parity() -> None:
                     seq_lens=seq_lens,
                     stopped=stopped,
                 )
+                root.wait_pending_decode_prep()
                 with commit.during_draft(accepted):
                     # Main-stream draft work overlaps with _commit_stream!
                     draft_probe.add_(1)
@@ -915,12 +929,18 @@ def test_qwen4_composite_graph_state_commit_overlap_and_parity() -> None:
     rope_layer1.fill_(-1)
     draft_probe.zero_()
 
-    commit.prepare_replay()
     allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
+    for _ in range(2):
+        commit.prepare_replay()
+        graph.replay()
     torch.cuda.synchronize()
     assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
-    assert draft_probe.tolist() == [1, 1, 1, 1]
+    assert draft_probe.tolist() == [2, 2, 2, 2]
+
+    if history_capacity is not None:
+        history = gdn._retained_history
+        assert history.decode_slots.tolist() == [3, 1, 0, 0]
+        assert history.slot_state[:, 0].tolist() == [0, 0, 0, 4, 0, 0]
 
     # PLE committed row 0 (page 2, scratch row 0*5 + 2 = 2); row 1 (page 5) untouched!
     torch.testing.assert_close(ple_ctx[2], ple_scratch_ctx[2], atol=0, rtol=0)
@@ -950,13 +970,108 @@ def test_qwen4_composite_graph_state_commit_overlap_and_parity() -> None:
         assert root.prepare_graph_state_commit(4) is None
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_composite_joins_partial_commit_on_child_error():
+    root, *_ = _make_full_qwen4_composite(
+        device="cuda", spec_tokens=4, history_capacity=None
+    )
+    assert root.prepare_graph_state_commit(4) is not None
+    value = torch.zeros(1, device="cuda")
+    accepted = torch.ones(4, device="cuda", dtype=torch.int32)
+
+    class Writer:
+        @contextmanager
+        def during_draft(self, counts):
+            torch.cuda._sleep(20_000_000)
+            value.copy_(counts[:1])
+            yield
+
+    class FailingWriter:
+        def during_draft(self, counts):
+            raise RuntimeError("child failed")
+
+    commit = _Qwen4ExpGraphStateCommit(root, (Writer(), FailingWriter()))
+    with pytest.raises(RuntimeError, match="child failed"), commit.during_draft(
+        accepted
+    ):
+        pytest.fail("draft must not run")
+    observed = value.clone()
+    assert observed.item() == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("kind", ["mamba", "ple"])
+def test_host_acceptance_binds_only_current_replay(kind):
+    width = 3
+    if kind == "ple":
+        backend = _make_ple_backend(width, False, "cuda")
+        backend.init_cuda_graph_state(4, incremental_slot_count=16)
+        gid = QWEN4_EXP_PLE_CACHE_GROUP
+        field = qwen4_exp_ple_context_field(0)
+        scratch = backend._ple_verify_scratch[field]
+        pages = backend.cache_pool.arena.field(field)
+        publish = backend.commit_verified_state
+    else:
+        backend, pool = _make_mamba_backend("cuda", max_bs=4, spec_tokens=width)
+        backend.preallocate_verify_workspace(4, width)
+        gid = STATE_G0
+        scratch = backend._verify_scratch[0][1]
+        pages = pool.get_component(0, "recurrent_state")
+
+        def publish(counts):
+            backend.commit_state_after_acceptance(
+                counts, num_extends=0, accepted_path=None
+            )
+
+    backend.warmup_decode_kernels()
+    backend.prepare_incremental_decode_tables(
+        _SlotForwardOp(
+            slots=[2, 5, 6],
+            windows={gid: (np.array([[1, 2], [4, 5], [6, 7]], dtype=np.int32), 2)},
+            spans={gid: np.array([[0, 2]] * 3, dtype=np.int32)},
+        ),
+        [1, 2, 3],
+    )
+    requests = torch.tensor([2, 5, 6, 0], device="cuda")
+    actual = torch.zeros(1, dtype=torch.int32, device="cuda")
+    seq_lens = torch.full((4,), 12, dtype=torch.int32, device="cuda")
+    accepted = torch.ones(3, dtype=torch.int32, device="cuda")
+    graphs = {}
+    for bucket in (2, 4):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            backend.refresh_decode_metadata_in_graph(
+                padded_bs=bucket,
+                actual_bs_dev=actual,
+                req_pool_indices=requests[:bucket],
+                seq_lens=seq_lens[:bucket],
+            )
+        graphs[bucket] = graph
+    for live, bucket in ((2, 2), (1, 2), (3, 4)):
+        actual.fill_(live)
+        pages.zero_()
+        scratch.fill_(live)
+        graphs[bucket].replay()
+        backend.prepare_host_state_commit_after_graph_replay(
+            bs=live,
+            padded_bs=bucket,
+            req_pool_indices=requests[:live],
+            actual_bs_dev=actual,
+        )
+        publish(accepted[:live])
+        scratch.fill_(-1)
+        publish(accepted[:live])
+        for row, page in enumerate((2, 5, 7)):
+            assert (pages[page] == (live if row < live else 0)).all()
+
+
 # ----------------------------------------------------------------------
 # VMM Memory-Saver 2-Cycle Pause / Resume Zero-Occupancy Test
 # ----------------------------------------------------------------------
 
 
 @torch.inference_mode()
-def _check_qwen4_exp_slot_tables_release() -> None:
+def _check_qwen4_exp_slot_tables_release(history_capacity) -> None:
     """Verify Qwen4Exp persistent slot tables & commit buffers survive 2 VMM cycles with 0 B ordinary pool."""
     saver = TorchMemorySaverAdapter.create(enable=True, device="cuda")
     root, _, router, gdn, ple, indexer, _, _ = _make_full_qwen4_composite(
@@ -965,6 +1080,7 @@ def _check_qwen4_exp_slot_tables_release() -> None:
         max_bs=4,
         num_slots=16,
         saver=saver,
+        history_capacity=history_capacity,
     )
     with saver.named_region("attention_state"):
         req_slots = torch.tensor([2, 9, 0, 0], dtype=torch.int64, device="cuda")
@@ -972,6 +1088,8 @@ def _check_qwen4_exp_slot_tables_release() -> None:
         actual_bs_dev = torch.tensor([2], dtype=torch.int32, device="cuda")
         stopped = torch.zeros((16,), dtype=torch.bool, device="cuda")
         accepted = torch.tensor([2, 3, 0, 0], dtype=torch.int32, device="cuda")
+        root.bind_execution_slots(torch.tensor([3, 1, 2, 4], device="cuda"))
+        root.bind_request_stop_flags(stopped)
     root.warmup_decode_kernels()
     commit = root.prepare_graph_state_commit(4)
     assert commit is not None
@@ -1015,9 +1133,41 @@ def _check_qwen4_exp_slot_tables_release() -> None:
         indexer._slot_block_tables,
         indexer._seq_lens,
     )
+    history = gdn._retained_history
+    if history is not None:
+        history.records.fill_(0.25)
+        history.ring.fill_(0.5)
+        watched += (
+            history.records,
+            history.ring,
+            history.slot_state,
+            history.decode_slots,
+            history.lengths,
+            history.heads,
+            history._round_scratch,
+            history._round_count,
+        )
     assert all(t is not None for t in watched)
 
-    for cycle in range(2):
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(
+        graph, pool=None, stream=torch.cuda.Stream(), tag="cuda_graph"
+    ):
+        root.arm_async_decode_prep()
+        root.refresh_decode_metadata_in_graph(
+            padded_bs=4,
+            actual_bs_dev=actual_bs_dev,
+            req_pool_indices=req_slots,
+            seq_lens=seq_lens,
+            stopped=stopped,
+        )
+        root.wait_pending_decode_prep()
+        with commit.during_draft(accepted):
+            pass
+    commit.prepare_replay()
+    graph.replay()
+
+    def check_release(cycle):
         torch.cuda.synchronize()
         ptrs = tuple(t.data_ptr() for t in watched)
         snaps = tuple(t.contiguous().view(torch.uint8).cpu() for t in watched)
@@ -1038,7 +1188,32 @@ def _check_qwen4_exp_slot_tables_release() -> None:
         for t, snap in zip(watched, snaps, strict=True):
             assert torch.equal(t.contiguous().view(torch.uint8).cpu(), snap)
 
-        # Resumed execution remains correct with zero allocations on commit.
+    for cycle in range(2):
+        check_release(cycle)
+        # Reuse the captured pointers and continue advancing the same slots.
+        commit.prepare_replay()
+        allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+        if history is not None:
+            assert history.slot_state[3, 0].item() == (cycle + 2) * 2
+            assert history.slot_state[1, 0].item() == (cycle + 2) * 3
+
+    # Rebuild graph metadata and capture refresh without a state writer.
+    graph.reset()
+    with saver.named_region("attention_state"):
+        root.init_cuda_graph_state(4, incremental_slot_count=16)
+    with pytest.raises(RuntimeError, match="stale"):
+        commit.prepare_replay()
+    # The runner primes each bucket's scratch grid before starting capture.
+    gdn.init_forward_metadata_capture_cuda_graph(
+        4, req_slots, seq_lens, ForwardMode.DECODE
+    )
+    root.prepare_incremental_decode_tables(op, [10, 20])
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(
+        graph, pool=None, stream=torch.cuda.Stream(), tag="cuda_graph"
+    ):
         root.refresh_decode_metadata_in_graph(
             padded_bs=4,
             actual_bs_dev=actual_bs_dev,
@@ -1046,17 +1221,38 @@ def _check_qwen4_exp_slot_tables_release() -> None:
             seq_lens=seq_lens,
             stopped=stopped,
         )
-        allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-        with commit.during_draft(accepted):
-            pass
-        assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+        root.wait_pending_decode_prep()
+    graph.replay()
+    root.prepare_host_state_commit_after_graph_replay(
+        bs=2, padded_bs=4, req_pool_indices=req_slots[:2], actual_bs_dev=actual_bs_dev
+    )
+    root.commit_state_after_acceptance(accepted[:2], num_extends=0, accepted_path=None)
+    if history is not None:
+        assert history.slot_state[3, 0].item() == 8
+    watched += (gdn.state_out_tables[-1],)
+    check_release(2)
+    commit = root.prepare_graph_state_commit(4)
+    # The same resumed views also support allocation-free eager publication.
+    root.refresh_decode_metadata_in_graph(
+        padded_bs=4,
+        actual_bs_dev=actual_bs_dev,
+        req_pool_indices=req_slots,
+        seq_lens=seq_lens,
+        stopped=stopped,
+    )
+    allocs_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    with commit.during_draft(accepted):
+        pass
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == allocs_before
+    graph.reset()
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires native CUDA VMM memory-saver hooks",
 )
-def test_qwen4_exp_slot_tables_survive_memory_saver_release() -> None:
+@pytest.mark.parametrize("history_capacity", [None, 16])
+def test_qwen4_exp_slot_tables_survive_memory_saver_release(history_capacity) -> None:
     """Verify Qwen4Exp persistent buffers survive 2 VMM pause/resume cycles at 0 B."""
     memory_saver = pytest.importorskip("torch_memory_saver")
     repo_root = Path(__file__).resolve().parents[2]
@@ -1075,7 +1271,7 @@ def test_qwen4_exp_slot_tables_survive_memory_saver_release() -> None:
                 "-c",
                 "from test.runtime.test_qwen4_exp_in_graph_decode import "
                 "_check_qwen4_exp_slot_tables_release; "
-                "_check_qwen4_exp_slot_tables_release()",
+                f"_check_qwen4_exp_slot_tables_release({history_capacity})",
             ],
             cwd=repo_root,
             env=env,

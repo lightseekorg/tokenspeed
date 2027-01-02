@@ -35,8 +35,8 @@ import torch
 from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_commit_verify_layers,
 )
-from tokenspeed_kernel.workspace import persistent_workspace_region
 
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
     qsa_rope_position_field,
@@ -138,13 +138,7 @@ class QSAVerifyState:
                 raise RuntimeError("QSA verify cache fields must have uniform geometry")
 
         shape = (max_bs, draft_token_num)
-        adapter = getattr(pool.arena, "memory_saver_adapter", None)
-        region = (
-            persistent_workspace_region()
-            if adapter is None
-            else adapter.named_region("attention_state")
-        )
-        with region:
+        with attention_state_region(pool):
             self._verify_workspace = _QSAVerifyWorkspace(
                 token_k=torch.empty(
                     (len(fields), *shape, *raw.shape[2:]),

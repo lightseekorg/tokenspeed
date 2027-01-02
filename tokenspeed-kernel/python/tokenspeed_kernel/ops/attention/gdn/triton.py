@@ -1811,6 +1811,9 @@ def triton_gdn_retained_round(
     fold_done_event=None,
     round_scratch=None,
     round_count=None,
+    source_slots: torch.Tensor | None = None,
+    actual_bs_dev: torch.Tensor | None = None,
+    mask_zero_counts: bool = False,
 ):
     from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
         GDN_HISTORY_TILE,
@@ -1819,7 +1822,88 @@ def triton_gdn_retained_round(
         gdn_retained_round_select_kernel,
     )
 
+    device = records.device
+    for name, pages in (("read_pages", read_pages), ("write_pages", write_pages)):
+        if (
+            pages.ndim != 2
+            or pages.shape != write_pages.shape
+            or pages.stride(1) != 1
+            or pages.device != device
+            or pages.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError(
+                f"{name} must match the group-major page layout on {device}"
+            )
     groups, batch = write_pages.shape
+    if (accepted is None) != (stopped is None):
+        raise ValueError("GDN acceptance requires both accepted lengths and stop flags")
+
+    def check_batch_vector(name: str, vector: torch.Tensor) -> None:
+        if (
+            vector is None
+            or vector.ndim != 1
+            or vector.stride(0) != 1
+            or vector.numel() < batch
+            or vector.device != device
+            or vector.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError(
+                f"{name} must be a unit-stride integer batch vector on {device}"
+            )
+
+    check_batch_vector("slots", slots)
+    check_batch_vector("prepared_lengths", prepared_lengths)
+    check_batch_vector("prepared_heads", prepared_heads)
+    if request_slots is not None or accepted is not None:
+        check_batch_vector("request_slots", request_slots)
+    if accepted is not None:
+        check_batch_vector("accepted", accepted)
+    if stopped is not None and (
+        stopped.ndim != 1
+        or stopped.stride(0) != 1
+        or stopped.device != device
+        or stopped.dtype not in (torch.bool, torch.uint8, torch.int8)
+    ):
+        raise ValueError(f"stopped must be a unit-stride flag vector on {device}")
+    if source_slots is not None:
+        if accepted is not None:
+            raise ValueError("source_slots is only valid for GDN prepare")
+        if (
+            not isinstance(source_slots, torch.Tensor)
+            or source_slots.device != device
+            or source_slots.ndim != 1
+            or source_slots.numel() < batch
+            or source_slots.dtype != slots.dtype
+        ):
+            raise ValueError("source_slots must be a batch vector matching slots")
+    if actual_bs_dev is not None and (
+        not isinstance(actual_bs_dev, torch.Tensor)
+        or actual_bs_dev.device != device
+        or actual_bs_dev.dtype != torch.int32
+        or actual_bs_dev.numel() != 1
+    ):
+        raise ValueError(f"actual_bs_dev must be a 1-element int32 tensor on {device}")
+    if (round_scratch is None) != (round_count is None):
+        raise ValueError(
+            "round_scratch and round_count must both be provided or both omitted"
+        )
+    if round_scratch is not None and (
+        round_scratch.ndim != 2
+        or round_scratch.shape[0] != 3
+        or round_scratch.shape[1] < batch
+        or not round_scratch.is_contiguous()
+        or round_scratch.dtype != torch.int32
+        or round_scratch.device != device
+    ):
+        raise ValueError(
+            f"round_scratch must be contiguous int32 [3, >=batch] on {device}"
+        )
+    if round_count is not None and (
+        round_count.numel() != 1
+        or round_count.dtype != torch.int32
+        or round_count.device != device
+    ):
+        raise ValueError(f"round_count must be one int32 element on {device}")
     if batch == 0:
         return
     layers, slot_count, capacity, _ = records.shape
@@ -1829,14 +1913,8 @@ def triton_gdn_retained_round(
         torch.float32: tl.float32,
     }[state_dtype]
 
-    if (round_scratch is None) != (round_count is None):
-        raise ValueError(
-            "round_scratch and round_count must both be provided or both omitted"
-        )
-    device = write_pages.device
     used_temp_scratch = round_scratch is None
-    if not used_temp_scratch:
-        assert round_scratch is not None and round_count is not None
+    if round_scratch is not None and round_count is not None:
         selected_rows = round_scratch[0, :batch]
         selected_lens = round_scratch[1, :batch]
         selected_heads = (
@@ -1869,6 +1947,12 @@ def triton_gdn_retained_round(
         selected_lens,
         selected_heads,
         selected_count,
+        slots if source_slots is None else source_slots,
+        prepared_lengths if actual_bs_dev is None else actual_bs_dev,
+        1 if source_slots is None else source_slots.stride(0),
+        int(source_slots is not None),
+        int(actual_bs_dev is not None),
+        int(mask_zero_counts),
         batch,
         slot_count,
         0 if stopped is None else stopped.numel(),
@@ -1897,14 +1981,16 @@ def triton_gdn_retained_round(
         caller_stream = torch.cuda.current_stream(device)
         fold_ready_event.record(caller_stream)
         fold_stream.wait_event(fold_ready_event)
-        if used_temp_scratch:
-            selected_rows.record_stream(fold_stream)
-            selected_lens.record_stream(fold_stream)
-            if accepted is not None:
-                selected_heads.record_stream(fold_stream)
-            selected_count.record_stream(fold_stream)
-        read_pages.record_stream(fold_stream)
-        write_pages.record_stream(fold_stream)
+        # Captured buffers live through the graph's internal fold join.
+        if not torch.cuda.is_current_stream_capturing():
+            if used_temp_scratch:
+                selected_rows.record_stream(fold_stream)
+                selected_lens.record_stream(fold_stream)
+                if accepted is not None:
+                    selected_heads.record_stream(fold_stream)
+                selected_count.record_stream(fold_stream)
+            read_pages.record_stream(fold_stream)
+            write_pages.record_stream(fold_stream)
 
     def _launch_fold() -> None:
         if (
@@ -1994,9 +2080,14 @@ def triton_gdn_retained_round(
         )
 
     if use_async_stream:
-        with torch.cuda.stream(fold_stream):
-            _launch_fold()
-            fold_done_event.record(fold_stream)
+        try:
+            with torch.cuda.stream(fold_stream):
+                _launch_fold()
+                fold_done_event.record(fold_stream)
+        except BaseException:
+            # The caller only takes ownership of the pending fold on success.
+            caller_stream.wait_stream(fold_stream)
+            raise
     else:
         _launch_fold()
 

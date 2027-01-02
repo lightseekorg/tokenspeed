@@ -325,7 +325,7 @@ class NanGuard:
         self.flags[:num_extends] |= (hits > 0).to(torch.int32)
 
     def flags_device_view(self, bs: int) -> torch.Tensor | None:
-        """Device slice of this step's flags for packed D2H, or None if disabled."""
+        """Borrow this step's flags until the packed host copy completes."""
         return self.flags[:bs]
 
     def merge_invalid_drafts(self, invalid: torch.Tensor, num_extends: int) -> None:

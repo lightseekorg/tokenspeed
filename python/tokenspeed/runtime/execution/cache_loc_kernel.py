@@ -289,11 +289,13 @@ def fused_decode_input_prep_padded_kernel(
     pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
+    padded_bs_i64 = tl.cast(padded_bs, tl.int64)
     if use_actual_bs_ptr != 0:
-        actual_bs_i64 = tl.maximum(tl.load(actual_bs_ptr).to(tl.int64), 0)
+        actual_bs_i64 = tl.minimum(
+            padded_bs_i64, tl.maximum(tl.load(actual_bs_ptr).to(tl.int64), 0)
+        )
     else:
         actual_bs_i64 = tl.cast(actual_bs, tl.int64)
-    padded_bs_i64 = tl.cast(padded_bs, tl.int64)
     clear_bs_i64 = tl.cast(clear_bs, tl.int64)
     clear_tokens_i64 = tl.cast(clear_tokens, tl.int64)
     clear_il_i64 = tl.cast(clear_input_lengths, tl.int64)
@@ -412,6 +414,10 @@ def fused_decode_input_prep_padded(
     of ``mrope_positions`` with ``pos + delta`` for live rows and zeros padded
     and tail rows in the same launch.
     """
+    if not 0 <= actual_bs <= padded_bs:
+        raise ValueError(
+            f"Expected 0 <= actual_bs <= padded_bs, got {actual_bs}, {padded_bs}"
+        )
     max_elems = max(clear_bs, clear_tokens, clear_input_lengths, clear_mrope_tokens)
     if max_elems == 0 or uniform_input_length <= 0:
         return

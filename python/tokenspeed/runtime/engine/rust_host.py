@@ -890,6 +890,18 @@ class _AdmittedRequest:
     replay_slot: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedBatchMetadata:
+    """Hold admission-stable inputs in scheduler row order."""
+
+    request_ids: list[str]
+    requests: list[_AdmittedRequest]
+    admission_ids: tuple[int, ...]
+    sampling_params: list[SamplingParams]
+    stop_criteria: tuple[StopCriteria, ...]
+    has_multimodal: bool
+
+
 @dataclass(frozen=True)
 class _Dispatched:
     """A launched forward as the host holds it until its commit."""
@@ -960,20 +972,24 @@ class HostDataPlane:
         self._signal_emitter = None
         # Steady-state batch metadata cache keyed on ordered request_ids and
         # cleared whenever admissions change.
-        self._cached_batch_rids: list[str] | None = None
-        self._cached_batch_requests: list[_AdmittedRequest] | None = None
-        self._cached_batch_admission_ids: tuple[int, ...] | None = None
-        self._cached_batch_sampling_params: list[SamplingParams] | None = None
-        self._cached_batch_stop_criteria: tuple[StopCriteria, ...] | None = None
-        self._cached_batch_has_multimodal: bool = False
+        self._cached_batch: _CachedBatchMetadata | None = None
 
-    def _clear_batch_cache(self) -> None:
-        self._cached_batch_rids = None
-        self._cached_batch_requests = None
-        self._cached_batch_admission_ids = None
-        self._cached_batch_sampling_params = None
-        self._cached_batch_stop_criteria = None
-        self._cached_batch_has_multimodal = False
+    def _batch_metadata(self, request_ids: list[str]) -> _CachedBatchMetadata:
+        cached = self._cached_batch
+        if cached is not None and cached.request_ids == request_ids:
+            return cached
+        requests = [self._requests[rid] for rid in request_ids]
+        batch = _CachedBatchMetadata(
+            request_ids=request_ids,
+            requests=requests,
+            admission_ids=tuple(request.admission_id for request in requests),
+            sampling_params=[request.sampling_params for request in requests],
+            stop_criteria=tuple(request.stop_criteria for request in requests),
+            has_multimodal=self._max_encoder_tokens is not None
+            and any(request.multimodal_inputs is not None for request in requests),
+        )
+        self._cached_batch = batch
+        return batch
 
     def supports_cache_signals(self) -> bool:
         """Keep cache polling in Python when a write has a completion callback."""
@@ -1044,7 +1060,7 @@ class HostDataPlane:
         # collective, which must not overlap a draft round whose own
         # collectives a peer blocked there would never launch.
         self._device.settle()
-        self._clear_batch_cache()
+        self._cached_batch = None
         carriers = []
         for (
             rid,
@@ -1157,42 +1173,20 @@ class HostDataPlane:
             batch_size = len(request_ids)
             if batch_size > 0:
                 num_extends = forward_op.num_extends()
-                if request_ids == self._cached_batch_rids:
-                    requests = self._cached_batch_requests
-                    admission_ids = self._cached_batch_admission_ids
-                    sampling_params_list = self._cached_batch_sampling_params
-                    stop_criteria = self._cached_batch_stop_criteria
-                    has_multimodal = self._cached_batch_has_multimodal
-                else:
-                    req_map = self._requests
-                    requests = [req_map[rid] for rid in request_ids]
-                    admission_ids = tuple(request.admission_id for request in requests)
-                    sampling_params_list = [
-                        request.sampling_params for request in requests
-                    ]
-                    stop_criteria = tuple(request.stop_criteria for request in requests)
-                    has_multimodal = self._max_encoder_tokens is not None and any(
-                        request.multimodal_inputs is not None for request in requests
-                    )
-                    self._cached_batch_rids = request_ids
-                    self._cached_batch_requests = requests
-                    self._cached_batch_admission_ids = admission_ids
-                    self._cached_batch_sampling_params = sampling_params_list
-                    self._cached_batch_stop_criteria = stop_criteria
-                    self._cached_batch_has_multimodal = has_multimodal
-
+                batch = self._batch_metadata(request_ids)
+                requests = batch.requests
                 input_rows, sampled_top_k = logprobs
                 multimodal_context = (
                     multimodal_context_for_forward(
                         forward_op, self._requests, self._max_encoder_tokens
                     )
-                    if has_multimodal
+                    if batch.has_multimodal
                     else None
                 )
                 planned = PlannedForward(
                     forward_op=forward_op,
-                    admission_ids=admission_ids,
-                    sampling_params_list=sampling_params_list,
+                    admission_ids=batch.admission_ids,
+                    sampling_params_list=batch.sampling_params,
                     dp_metadata=dp_metadata,
                     grammar_inputs=(
                         GrammarStepInputs(
@@ -1233,7 +1227,7 @@ class HostDataPlane:
                         else None
                     ),
                     sampled_top_k=sampled_top_k,
-                    stop_criteria=stop_criteria,
+                    stop_criteria=batch.stop_criteria,
                 )
                 if multimodal_context is not None:
                     # Every handshaked image this forward scatters was received
@@ -1410,7 +1404,7 @@ class HostDataPlane:
         """Forget requests that ended. Their grammar matchers and
         shared-memory features go behind every forward launched before this,
         the ones that may read them."""
-        self._clear_batch_cache()
+        self._cached_batch = None
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
         retirement_slots = []
         if retirement_id is not None:

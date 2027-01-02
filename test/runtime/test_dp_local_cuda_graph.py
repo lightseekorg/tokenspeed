@@ -192,3 +192,46 @@ def test_disable_padding_requires_every_nonzero_peer_graph_to_be_captured():
 
     for local_bs in global_bs:
         assert not runner.can_run(local_bs, _context(local_bs, global_bs))
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_short_decode_peer_disables_refresh_replay_on_every_rank(local):
+    from tokenspeed.runtime.execution.types import DpForwardMetadata
+
+    runner = _runner(local=local, capture_bs=[1, 2, 4, 8], verify_width=4)
+    runner.in_graph_decode_refresh_enabled = True
+    sizes = [3, 2, 1, 0]
+    for bs in sizes:
+        metadata = DpForwardMetadata.from_ranks(
+            global_num_tokens=[12, 7, 4, 0],
+            global_batch_size=sizes,
+            global_num_extends=[0] * 4,
+            need_idle_forward=bs == 0,
+            prompt_logprob_ranks=frozenset(),
+        )
+        ctx = _context(bs, sizes, verify_width=4)
+        ctx.apply_dp_metadata(metadata, required=True)
+        assert not runner.can_run(bs, ctx)
+        assert runner.decode_padded_bs(bs, metadata) == bs
+
+
+def test_local_refresh_loss_after_dp_graph_agreement_raises():
+    runner = _runner(local=True, capture_bs=[1, 2, 4])
+    runner.in_graph_decode_refresh_enabled = True
+    ctx = _context(2, [2, 2, 1, 0])
+    with pytest.raises(RuntimeError, match="DP graph agreement"):
+        runner(
+            2,
+            ctx,
+            None,
+            extend_with_prefix=False,
+            extend_prefix_lens=None,
+            extend_prefix_lens_cpu=None,
+            extend_seq_lens=None,
+            extend_seq_lens_cpu=None,
+            extend_replay_lens_cpu=None,
+            extend_prompt_lens_cpu=None,
+            block_tables_cpu={},
+            settle=lambda: None,
+            in_graph_decode_refresh=False,
+        )

@@ -108,7 +108,7 @@ delegating to such children), a distinct draft backend must also opt in.
 `ForwardStepRunner` checks the same backend capabilities for automatic draft
 overlap selection and executor initialization. Refresh requires in-forward ID
 gather and excludes adaptive verify, `DecodeGraphOverlap`, draft trees, Engram,
-request-token history, eager grammar, and `TOKENSPEED_VALIDATE_PAGE_IDS`.
+request-token history, compact decode groups, eager grammar, and `TOKENSPEED_VALIDATE_PAGE_IDS`.
 The following rules govern eligible batches.
 
 * Pure-decode input preparation (`fused_decode_input_prep_padded`),
@@ -135,8 +135,7 @@ The following rules govern eligible batches.
   address and contents. Both `fused_decode_input_prep_padded` and
   `prepare_decode_tables` read `actual_bs` from `_decode_step_ctrl[:1]`, so
   one captured graph for `padded_bs` serves any `0 <= actual_bs <= padded_bs`
-  (including `actual_bs == 0` capture warmup and idle replay) without
-  host-side pre-graph launches. The host uploads `_decode_step_ctrl` only when
+  (including `actual_bs == 0` capture warmup and idle replay). The host uploads `_decode_step_ctrl` only when
   `(actual_bs, padded_bs)` changes.
 * When pure-decode batch membership (`admission_ids`, `req_pool_indices`,
   `execution_slots`, `padded_bs`) is unchanged with no fresh execution slots,
@@ -155,14 +154,27 @@ The following rules govern eligible batches.
   token into `future_input_map` before replay, while staying eligible for
   in-graph refresh and CUDA graph replay across active and idle DP peers
   because the captured `gather_decode_input_ids` reads from
-  `future_input_map`. Any step that cannot run in-graph refresh (such as a
-  dense fallback group) runs eager decode with pre-forward refresh so a
-  captured in-graph-refresh graph never reads stale control state.
+  `future_input_map`. A single rank can run eager decode when a group needs
+  dense staging. With attention DP, every rank checks the same per-peer
+  token and request counts. A width mismatch sends all ranks to eager
+  execution. Losing refresh eligibility after graph agreement raises an
+  error. State groups that share one bank always stage together, even
+  when the target and draft share only some groups.
   The QSA host refresh uses the current incremental page counts when the
   shared slot-table view carries no spans.
+* Triton `GdnRetainedHistory` joins this path for chain decode with bound
+  execution slots and request stop flags. After the State table refresh,
+  retained selection copies the live execution slots and zeros padded slots,
+  lengths and ring heads using the same device count. Dense folds run on
+  `_fold_stream` until the first GDN layer needs the state. The executor
+  also joins the stream on exit from the target forward. A captured commit
+  reads the prepared rows and final stop flags, so idle replay leaves the
+  history untouched. Eager decode uses the same preparation and publishes
+  after the forward. `GdnFlashInferHistory` (both layouts) and
+  `GdnPendingState` keep host-driven refresh and acceptance.
 * For composite verified-state commits (`Qwen4ExpBackend`),
   `prepare_graph_state_commit(bs)` returns a composite `GraphStateCommit` that
-  dispatches GDN, PLE, and QSA verified-state commits on a private auxiliary
+  dispatches GDN (including retained history), PLE, and QSA commits on a private
   `_commit_stream` bracketed by non-external CUDA events inside the decode
   graph, overlapping state publication with `drafter.run(...)` on the main
   stream without dynamic allocations. All persistent slot-table and verify
@@ -170,6 +182,19 @@ The following rules govern eligible batches.
   memory release preserves zero ordinary allocator occupancy. Dense PLE
   refresh also writes live destinations for the captured commit and marks
   padding with `-1` when page validation bypasses slot tables.
+
+Refresh and publication have independent owners for Triton retained GDN.
+
+| Refresh | Commit | Binding and acceptance |
+| --- | --- | --- |
+| Host | Host | Ordinary preparation binds live views. Legacy acceptance keeps at least one token per live row. |
+| Host | Graph | Capture binds the shared page bank. The recorded writer skips zero counts. |
+| Graph | Host | After each replay the runner binds the live prefix for one host commit, which skips zero counts. |
+| Graph | Graph | The recorded writer uses the prepared views and skips zero counts. |
+
+Padding never publishes state. The device batch count limits the live rows.
+The separate `mask_zero_counts` argument controls publication for a live
+row that accepted no tokens. Graph reconstruction invalidates borrowed views.
 
 Its extend inputs are one required, keyword-only bundle on every node —
 runner-facing (`backends/base.py`: router, V4.1, Mamba/KDA, composites)
@@ -3595,12 +3620,12 @@ Triton backend each execution slot owns its accepted count, FP32 records,
 and pre-convolution ring. These survive reordering and rounds where the
 request is absent. A fresh owner starts with an empty slot.
 
-One cross-layer launch prepares the live rows before eager or graph decode.
+One cross-layer selection prepares the live rows for eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
 State page move copies the dense base and keeps the records when they still
 fit. The ring is seeded from the input page on the first verify and follows
 the execution slot across page moves. Verify writes convolution inputs and
-recurrent records for its candidates. One acceptance launch advances the
+recurrent records for its candidates. Acceptance advances the
 accepted counts and ring heads and materializes both states for ended
 requests. The recurrent fold reads the prepared counts and heads while the
 slot metadata is updated.
@@ -3699,9 +3724,9 @@ across overlapped steps without stalling between graphs, `_d2h_stream` records
 an external CUDA event (`_d2h_done_event`, materialized in the completed state
 at initialization) after each step's D2H, and `_forward_step` waits on it inside
 the captured graph right before `nan_guard.clear_flags()` and sampling (after
-the target model forward). Because `d2h_stream` overlaps with the next step's
-target forward, the wait adds zero stalls on steady decode while preserving
-prompt-logprob target audit flags on eager extends (which wait and clear before
-`_input_logprob_rows`). `output_tokens.clamp_` runs immediately after
+the target model forward). The next target forward hides the wait when
+the previous copy finishes before sampling. Otherwise sampling waits for
+the remaining copy time. Eager extends wait and clear before
+`_input_logprob_rows` to preserve prompt-logprob audit flags. `output_tokens.clamp_` runs immediately after
 `nan_guard.merge_oov` and before drafting so `DecodeGraphOverlap.record_prefix`
 always releases finalized tokens.

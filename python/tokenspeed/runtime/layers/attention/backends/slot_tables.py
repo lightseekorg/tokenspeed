@@ -100,10 +100,12 @@ class _SlotTables:
         self._snapshot: dict[str, _Window] = {}
 
     def reset(self) -> None:
+        """Invalidate admissions while retaining bounds for stale-tail clearing."""
         self._last_batch = None
         self._admissions.fill(-1)
 
     def invalidate_slot(self, slot: int) -> None:
+        """Force the next update to upload this restored slot."""
         self._last_batch = None
         if 0 <= slot < self._admissions.shape[1]:
             # Retain the old bounds to clear any stale tail after restoration.

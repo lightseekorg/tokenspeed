@@ -460,3 +460,154 @@ def test_gdn_retained_round_async_fold_stream_and_scratch():
             round_scratch=round_scratch,
             round_count=None,
         )
+
+
+def test_retained_round_device_count_and_slot_copy():
+    from tokenspeed_kernel.ops.attention.gdn._triton.retained import (
+        gdn_retained_round_compact_tile_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_select_kernel,
+    )
+
+    # Each record adds one to every state element (unit keys/corrections,
+    # zero log decay). Every padded row would overflow or move a real page.
+    with torch.device("cuda"):
+        records = torch.ones(1, 6, 8, 65)
+        records[..., -1] = 0
+        ring = torch.arange(6 * 7 * 96, dtype=torch.float32).reshape(1, 6, 7, 96)
+        state = torch.zeros(7, 1, 32, 32)
+        conv = torch.zeros(7, 96, 3)
+        slot_state = torch.zeros(6, 2, dtype=torch.int32)
+        source = torch.tensor([0, 0, 3, 0, 1, 0, 2, 0, 4])[::2]
+        slots = torch.zeros_like(source)
+        requests = torch.tensor([0, 2, 3, 4, 1])
+        stopped = torch.tensor([False, True, False, True, True, False])
+        reads = torch.tensor([[0, 1, 2, 3, 4]], dtype=torch.int32)
+        writes = torch.tensor([[0, 1, 5, 6, 4]], dtype=torch.int32)
+        lengths = torch.zeros(5, dtype=torch.int32)
+        heads = torch.zeros_like(lengths)
+        count = torch.zeros(2, dtype=torch.int32)
+        args = dict(
+            slot_state=slot_state,
+            state_addresses=torch.tensor([state.data_ptr()], dtype=torch.uint64),
+            state_strides=torch.tensor([state.stride(0)]),
+            conv_addresses=torch.tensor([conv.data_ptr()], dtype=torch.uint64),
+            conv_strides=torch.tensor([conv.stride()]),
+            group_indices=torch.tensor([0]),
+            geometry=(1, 1, 32, 32),
+            state_dtype=state.dtype,
+            verify_width=4,
+            taps=3,
+        )
+
+    def run(batch, offset, accepted, *, destination=slots, **kwargs):
+        rows = slice(offset, offset + batch)
+        gdn_retained_round(
+            records,
+            ring,
+            slots=destination[rows],
+            read_pages=reads[:, rows],
+            write_pages=writes[:, rows],
+            request_slots=requests[rows],
+            prepared_lengths=lengths[rows],
+            prepared_heads=heads[rows],
+            stopped=stopped if accepted is not None else None,
+            accepted=accepted,
+            **args,
+            **kwargs,
+        )
+
+    accepted = torch.tensor([0, 3, 2, 1, 4], device="cuda")
+    for invalid in (count, count[:1].long(), count[:1].cpu()):
+        with pytest.raises(ValueError, match="actual_bs_dev"):
+            run(4, 1, None, actual_bs_dev=invalid)
+    with pytest.raises(ValueError, match="source_slots"):
+        run(4, 1, accepted[1:], source_slots=source[1:])
+
+    for invalid in (slots[:3], slots.repeat(2)[::2]):
+        with pytest.raises(ValueError, match="slots"):
+            run(4, 0, None, destination=invalid)
+    scratch = torch.empty((3, 5), device="cuda", dtype=torch.int32)
+    for invalid in (
+        scratch[:2],
+        scratch[:, :3].contiguous(),
+        scratch[:, :4],
+        scratch.long(),
+    ):
+        with pytest.raises(ValueError, match="round_scratch"):
+            run(4, 0, None, round_scratch=invalid, round_count=count[:1])
+    with pytest.raises(ValueError, match="round_count"):
+        run(4, 0, None, round_scratch=scratch, round_count=count)
+
+    # Warm only the old interface with aligned pointers. Vary both flags,
+    # the bucket, and the alignment of the row slices without recompiling.
+    run(4, 0, None)
+    run(4, 0, accepted[:4])
+    with assert_no_triton_compile(
+        gdn_retained_round_select_kernel,
+        gdn_retained_round_head_fold_kernel,
+        gdn_retained_round_compact_tile_kernel,
+    ):
+        for batch in (1, 2, 3, 4):
+            for actual in (-1, 0, 2, 7):
+                live = min(batch, max(0, actual))
+                count[1] = actual
+                state.zero_()
+                state[2].fill_(9)
+                conv.zero_()
+                slot_state[1:5, 0] = 6
+                slot_state[1, 0] = 2
+                slot_state[1:5, 1] = 2
+                slots.fill_(4)
+                lengths.fill_(-1)
+                heads.fill_(-1)
+                rows = slice(1, 1 + batch)
+                run(batch, 1, None, source_slots=source[rows], actual_bs_dev=count[1:])
+                assert slots[rows].tolist() == [3, 1, 2, 4][:live] + [0] * (
+                    batch - live
+                )
+                assert lengths[rows].tolist() == [0, 2, 0, 0][:live] + [0] * (
+                    batch - live
+                )
+                assert heads[rows].tolist() == [2] * live + [0] * (batch - live)
+                assert (state[1] == (6 if live else 0)).all()
+                assert (state[5] == (9 if live >= 2 else 0)).all()
+                assert (state[6] == (6 if live >= 3 else 0)).all()
+                assert (state[4] == (6 if live >= 4 else 0)).all()
+
+                # Reintroduce valid slots in padding to test the commit mask independently.
+                slots[rows].copy_(source[rows])
+                run(
+                    batch,
+                    1,
+                    accepted[rows],
+                    actual_bs_dev=count[1:],
+                    mask_zero_counts=True,
+                )
+                assert slot_state[3].tolist() == ([3, 5] if live else [6, 2])
+                assert slot_state[1].tolist() == ([0, 0] if live >= 2 else [2, 2])
+                assert (state[5] == (13 if live >= 2 else 0)).all()
+                if live >= 2:
+                    assert torch.equal(conv[5], ring[0, 1, :3].T)
+                else:
+                    assert not conv.any()
+                if live < 3:
+                    assert slot_state[2].tolist() == [6, 2]
+                    assert not state[6].any() and not conv[6].any()
+
+        accepted[1] = 0
+        slot_state[3].zero_()
+        lengths[1] = 0
+        run(1, 1, accepted[1:2], mask_zero_counts=True)
+        assert slot_state[3, 0] == 0
+        run(1, 1, accepted[1:2], mask_zero_counts=False)
+        assert slot_state[3, 0] == 1
+
+    # Keep the stride in i32 while the last element offset exceeds its range.
+    if torch.cuda.mem_get_info()[0] >= 17 * (1 << 30):
+        stride = (1 << 30) + 16
+        far = torch.empty(2 * stride + 1, device="cuda", dtype=slots.dtype)[::stride]
+        far.copy_(source[1:4])
+        with assert_no_triton_compile(gdn_retained_round_select_kernel):
+            run(3, 1, None, source_slots=far)
+        assert slots[1:4].tolist() == [3, 1, 2]

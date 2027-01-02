@@ -788,6 +788,9 @@ def test_d2h_stream_record_stream_protects_non_slab_and_logprob_tensors():
     executor.forward_step = _ForwardStep()
 
     forward_op = SimpleNamespace(
+        decode_input_ids=[],
+        execution_slots=list(range(1, bs + 1)),
+        execution_slot_fresh=[False] * bs,
         request_ids=[f"r{i}" for i in range(bs)],
         request_pool_indices=list(range(1, bs + 1)),
         input_lengths=[1] * bs,
@@ -995,6 +998,9 @@ def test_d2h_stream_records_events_on_exception():
 
     executor.forward_step = _ForwardStep()
     forward_op = SimpleNamespace(
+        decode_input_ids=[],
+        execution_slots=list(range(1, bs + 1)),
+        execution_slot_fresh=[False] * bs,
         request_ids=["r0", "r1"],
         request_pool_indices=[1, 2],
         input_lengths=[1, 1],
@@ -1038,3 +1044,32 @@ def test_d2h_stream_records_events_on_exception():
         me_mod.build_managed_cache_metadata = orig_build
         executor._d2h_stream.synchronize()
         executor.execution_stream.synchronize()
+
+
+@torch.inference_mode()
+def test_packed_copy_requires_event_and_fences_dropped_views():
+    backend = _make_greedy_backend(4, 2, 32, 8)
+    fields = (
+        backend._predict_buf[:4],
+        backend._accept_length_buf[:2],
+        backend.request_ends_view(4)[:2],
+        None,
+    )
+    with pytest.raises(ValueError, match="done_event"):
+        backend.copy_packed_step_outputs_d2h(*fields)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    done = torch.cuda.Event()
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(100_000_000)
+        packed = backend.copy_packed_step_outputs_d2h(*fields, done_event=done)
+        done.record()
+        pointer = packed[0].data_ptr()
+        del packed
+        for _ in backend._d2h_ring:
+            other = backend.copy_packed_step_outputs_d2h(*fields, done_event=done)
+            assert other[0].data_ptr() != pointer
+            del other
+        assert not done.query()
+    stream.synchronize()
+    assert backend._d2h_ring[0].is_free()

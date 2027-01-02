@@ -1184,7 +1184,7 @@ class SamplingBackend(ABC):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
         """Copy predict, accept_length, request_ends, and optional nan_flags in one D2H.
 
-        Applies when every supplied device tensor aliases its carved slot in
+        Applies when each contiguous device tensor aliases its slice of
         ``_output_slab_buf``. Uses the event- and weakref-fenced pinned host
         ring to avoid per-step ``cudaHostAlloc`` while never overwriting a slot
         still in flight on the GPU or held by the completion thread. Returns
@@ -1202,13 +1202,19 @@ class SamplingBackend(ABC):
 
         Returns:
             ``(tokens_cpu, lengths_cpu, request_ends_cpu, nan_flags_cpu)``
-            views into one host slab, or ``None`` if not aliased.
+            views into one host slab, or ``None`` for incompatible views.
+
+        Raises:
+            ValueError: A device copy has no completion event.
         """
         n_t = output_tokens.numel()
         n_l = output_lengths.numel()
         bs = request_ends.numel()
         if (
             bs <= 0
+            or not output_tokens.is_contiguous()
+            or not output_lengths.is_contiguous()
+            or not request_ends.is_contiguous()
             or output_tokens.dtype != torch.int32
             or output_lengths.dtype != torch.int32
             or request_ends.dtype != torch.int32
@@ -1222,7 +1228,8 @@ class SamplingBackend(ABC):
             return None
         if nan_flags is not None:
             if (
-                nan_flags.dtype != torch.int32
+                not nan_flags.is_contiguous()
+                or nan_flags.dtype != torch.int32
                 or nan_flags.data_ptr() != self._nan_flags_buf.data_ptr()
                 or nan_flags.numel() != bs
             ):
@@ -1230,6 +1237,8 @@ class SamplingBackend(ABC):
             size = self._nan_flags_offset + bs
         else:
             size = self._request_ends_offset + bs
+        if done_event is None and self._output_slab_buf.device.type != "cpu":
+            raise ValueError("Asynchronous packed copies require a done_event")
         cpu_pack, slot = self._acquire_d2h_host_slot(size)
         cpu_pack.copy_(self._output_slab_buf[:size], non_blocking=True)
         tokens_cpu = cpu_pack[:n_t].view(output_tokens.shape)

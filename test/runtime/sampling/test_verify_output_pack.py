@@ -172,6 +172,20 @@ def test_output_slab_packs_request_ends_and_nan_flags_outside_broadcast(
         backend.nan_flags_view(MAX_BS + 1)
 
 
+@pytest.mark.parametrize("index", range(4))
+def test_packed_step_rejects_strided_aliases(index):
+    backend = _backend("cpu")
+    fields = [
+        backend._predict_buf,
+        backend._accept_length_buf,
+        backend.request_ends_view(MAX_BS),
+        backend.nan_flags_view(MAX_BS),
+    ]
+    views = [field[:2] for field in fields]
+    views[index] = fields[index][:4:2]
+    assert backend.copy_packed_step_outputs_d2h(*views) is None
+
+
 def test_copy_packed_step_outputs_d2h_ring_reuse_and_retention() -> None:
     backend = _backend("cpu")
     bs, n = 2, 3

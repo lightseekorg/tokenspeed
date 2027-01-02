@@ -43,7 +43,6 @@ from tokenspeed_kernel.ops.metadata.state_decode import (
     refresh_state_decode_metadata,
     update_slot_state_tables,
 )
-from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -51,6 +50,7 @@ from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     CudaGraphSupport,
+    GraphCommitBinding,
     GraphStateCommit,
     reject_bounded_replay,
     reject_query_shard,
@@ -66,6 +66,7 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     in_forward_state_checkpoints,
 )
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_conv_field,
@@ -111,26 +112,21 @@ class _PLEGraphStateCommit:
         generation: int,
     ) -> None:
         self._backend = backend
-        self._bs = bs
+        self._binding = GraphCommitBinding(generation, bs)
         self._width = width
-        self._generation = generation
 
     def prepare_replay(self) -> None:
-        if self._backend._graph_state_generation != self._generation:
-            raise RuntimeError(
-                "PLE GraphStateCommit binding is stale after backend rebind or reset"
-            )
-        self._backend._verify_commit_ctx = None
+        self._binding.check_generation(self._backend._graph_state_generation)
+        self._backend._clear_verify_commit()
 
     @contextmanager
     def during_draft(self, accepted_lengths: torch.Tensor):
-        if self._backend._graph_state_generation != self._generation:
-            raise RuntimeError(
-                "PLE GraphStateCommit binding is stale after backend rebind or reset"
-            )
+        self._binding.check_acceptance(
+            self._backend._graph_state_generation, accepted_lengths
+        )
         self._backend._commit_verified_state_in_graph(
             accepted_lengths,
-            bs=self._bs,
+            bs=self._binding.bs,
             width=self._width,
         )
         yield
@@ -172,7 +168,6 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         self._slot_state_tables: torch.Tensor | None = None
         self._slot_mirror: StateSlotTables | None = None
         self._graph_state_generation: int = 0
-        self._in_graph_verify_captured: bool = False
 
     def _cache_fields(
         self, cache_pool: CachePool
@@ -222,15 +217,6 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         super().validate_cache_pool(cache_pool)
         self._cache_fields(cache_pool)
 
-    def _state_region(self):
-        pool = self.cache_pool
-        adapter = (
-            None if pool is None else getattr(pool.arena, "memory_saver_adapter", None)
-        )
-        if adapter is None:
-            return persistent_workspace_region()
-        return adapter.named_region("attention_state")
-
     def _publish_cache_pool(self, cache_pool: CachePool) -> None:
         already_bound = self.cache_pool is cache_pool
         super()._publish_cache_pool(cache_pool)
@@ -246,7 +232,6 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         self._verify_commit_ctx = None
         self._slot_state_tables = None
         self._slot_mirror = None
-        self._in_graph_verify_captured = False
         self._graph_state_generation += 1
 
     def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
@@ -262,8 +247,9 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         return rows
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
+        self._clear_verify_commit()
         if self._decode_input_blocks is None:
-            with self._state_region():
+            with attention_state_region(self.cache_pool):
                 self._decode_input_blocks = torch.full(
                     (max_bs,), -1, dtype=torch.int32, device=self.device
                 )
@@ -286,7 +272,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         ):
             if self._ple_commit_pages_buf is not None:
                 self._graph_state_generation += 1
-            with self._state_region():
+            with attention_state_region(self.cache_pool):
                 self._ple_verify_output_blocks = torch.full(
                     (max_bs,), -1, dtype=torch.int32, device=self.device
                 )
@@ -317,7 +303,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             and tuple(self._slot_state_tables.shape) == shape
         ):
             return
-        with self._state_region():
+        with attention_state_region(self.cache_pool):
             self._slot_state_tables = torch.full(
                 shape, -1, dtype=torch.int32, device=self.device
             )
@@ -413,7 +399,6 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         )
         if is_verify:
             self._verify_commit_ctx = (None, padded_bs, metadata.verify_width)
-            self._in_graph_verify_captured = True
         self.forward_metadata = metadata
 
     def warmup_decode_kernels(self) -> None:
@@ -695,7 +680,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 raise RuntimeError("PLE verify batch exceeds the preallocated capacity")
         else:
             rows = max_bs * (draft_token_num + 1)
-            with self._state_region():
+            with attention_state_region(self.cache_pool):
                 for field_id in (self._context_field_id, *self._conv_field_ids):
                     field = self.cache_pool.arena.field(field_id)
                     self._ple_verify_scratch[field_id] = field.new_zeros(
@@ -822,34 +807,36 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             generation=self._graph_state_generation,
         )
 
+    def _clear_verify_commit(self) -> None:
+        self._verify_commit_ctx = None
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Use only the live rows of the PLE destinations written by replay."""
+        self._clear_verify_commit()
+        if (
+            bs
+            and self._conv_field_ids
+            and not self.is_draft
+            and self.spec_num_tokens > 1
+        ):
+            self._verify_commit_ctx = (None, bs, self.spec_num_tokens)
+
     def _commit_verified_state_in_graph(
         self, accepted_lengths: torch.Tensor, *, bs: int, width: int
     ) -> None:
         """Record zero-allocation PLE verify commit directly into the active graph."""
-        if accepted_lengths.shape[0] != bs:
-            raise ValueError(
-                f"in-graph PLE commit expected {bs} accepted lengths, "
-                f"got {accepted_lengths.shape[0]}"
-            )
         self._verify_commit_ctx = (None, bs, width)
         self._commit_verified_state_impl(accepted_lengths, mask_zero_counts=True)
 
     def commit_verified_state(self, accepted_lengths: torch.Tensor) -> None:
         """Commit the accepted PLE checkpoint with a fused page resolve."""
-        if (
-            self._verify_commit_ctx is None
-            and self._in_graph_verify_captured
-            and self._conv_field_ids
-            and not self.is_draft
-            and self.spec_num_tokens > 1
-            and self._ple_verify_output_blocks is not None
-            and 0 < accepted_lengths.numel() <= self._ple_verify_output_blocks.numel()
-        ):
-            self._verify_commit_ctx = (
-                None,
-                int(accepted_lengths.shape[0]),
-                self.spec_num_tokens,
-            )
         self._commit_verified_state_impl(accepted_lengths, mask_zero_counts=False)
 
     def _commit_verified_state_impl(

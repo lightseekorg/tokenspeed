@@ -33,7 +33,6 @@ from tokenspeed_kernel.ops.attention.qsa import (
     qwen4_exp_qsa_block_topk_check_plan,
 )
 from tokenspeed_kernel.ops.metadata.decode_tables import update_slot_block_tables
-from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
@@ -41,6 +40,7 @@ from tokenspeed.runtime.execution.forward_step import get_is_cuda_graph_phase
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
+    GraphCommitBinding,
     GraphStateCommit,
     reject_bounded_replay,
     reject_query_shard,
@@ -62,6 +62,7 @@ from tokenspeed.runtime.layers.attention.configs.base import (
     SoftmaxAttnConfig,
 )
 from tokenspeed.runtime.layers.attention.configs.qsa import QSAConfig
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_CACHE_GROUP,
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
@@ -137,26 +138,16 @@ class _QSAGraphStateCommit:
         generation: int,
     ) -> None:
         self._backend = backend
-        self._bs = bs
-        self._generation = generation
+        self._binding = GraphCommitBinding(generation, bs)
 
     def prepare_replay(self) -> None:
-        if self._backend._graph_state_generation != self._generation:
-            raise RuntimeError(
-                "QSA GraphStateCommit binding is stale after backend rebind or reset"
-            )
+        self._binding.check_generation(self._backend._graph_state_generation)
 
     @contextmanager
     def during_draft(self, accepted_lengths: torch.Tensor):
-        if self._backend._graph_state_generation != self._generation:
-            raise RuntimeError(
-                "QSA GraphStateCommit binding is stale after backend rebind or reset"
-            )
-        if accepted_lengths.shape[0] != self._bs:
-            raise ValueError(
-                f"in-graph QSA commit expected {self._bs} accepted lengths, "
-                f"got {accepted_lengths.shape[0]}"
-            )
+        self._binding.check_acceptance(
+            self._backend._graph_state_generation, accepted_lengths
+        )
         if self._backend._verify_state is None:
             raise RuntimeError("QSA in-graph commit requires target verify state")
         self._backend._verify_state.commit_after_mtp_verify_in_graph(accepted_lengths)
@@ -195,15 +186,6 @@ class QSAIndexerBackend(AttentionBackend):
         self._slot_mirror: PagedSlotTables | None = None
         self._slot_page_counts: tuple[int, ...] | None = None
         self._graph_state_generation: int = 0
-
-    def _state_region(self):
-        pool = self.cache_pool
-        adapter = (
-            None if pool is None else getattr(pool.arena, "memory_saver_adapter", None)
-        )
-        if adapter is None:
-            return persistent_workspace_region()
-        return adapter.named_region("attention_state")
 
     def _clear_slot_tables(self) -> None:
         self._slot_block_tables = None
@@ -393,7 +375,7 @@ class QSAIndexerBackend(AttentionBackend):
         if self._tables is None:
             # The indexer reads the physical page tables. Its metadata kernel
             # writes compressed and recent locations into separate typed buffers.
-            with self._state_region():
+            with attention_state_region(self.cache_pool):
                 self._tables = GroupTableStacks(
                     self._table_specs,
                     max_bs=max_bs,
@@ -446,7 +428,7 @@ class QSAIndexerBackend(AttentionBackend):
             self._slot_block_tables.shape
         ) == (num_groups, num_slots, max_blocks):
             return
-        with self._state_region():
+        with attention_state_region(self.cache_pool):
             self._slot_block_tables = torch.zeros(
                 (num_groups, num_slots, max_blocks),
                 dtype=torch.int32,

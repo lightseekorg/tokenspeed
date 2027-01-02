@@ -208,20 +208,25 @@ class _GdnHistoryWorkspace:
             torch.cuda.Event() if device.type == "cuda" else None
         )
         self._fold_pending: bool = False
+        self._fold_pending_captured: bool = False
 
     def wait_pending_fold(self) -> None:
         """Join an in-flight asynchronous retained fold onto the current stream."""
         if self._fold_pending and self._fold_done_event is not None:
-            if torch.cuda.is_current_stream_capturing():
+            capturing = torch.cuda.is_current_stream_capturing()
+            if capturing and not self._fold_pending_captured:
                 raise RuntimeError(
                     "wait_pending_fold() cannot join an uncaptured side-stream "
                     "fold during CUDA graph capture; call wait_pending_decode_prep() "
                     "before starting capture."
                 )
-            torch.cuda.current_stream(self.ring.device).wait_event(
-                self._fold_done_event
-            )
+            # An aborted capture leaves no outstanding device work to join.
+            if capturing or not self._fold_pending_captured:
+                torch.cuda.current_stream(self.ring.device).wait_event(
+                    self._fold_done_event
+                )
             self._fold_pending = False
+            self._fold_pending_captured = False
 
     @property
     def nbytes(self) -> int:
@@ -306,6 +311,8 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         super().__init__(states, group_indices, group_count, **geometry)
         key_heads, value_heads, key_dim, value_dim = self.geometry
         record_width = key_heads * key_dim + value_heads * (value_dim + 1)
+        self._commit_mask_zero_counts: bool = False
+        self._in_graph_actual_bs_dev: torch.Tensor | None = None
         self.records = torch.empty(
             (len(states), self.slot_state.size(0), self.history_capacity, record_width),
             device=self.ring.device,
@@ -316,9 +323,27 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
     def nbytes(self) -> int:
         return super().nbytes + self.records.nbytes
 
+    def warmup(self, conv: torch.Tensor, state: torch.Tensor) -> None:
+        """Warm both acceptance dtypes and the captured fold dependencies."""
+        super().warmup(conv, state)
+        device = self.records.device
+        slots = torch.zeros(1, device=device, dtype=torch.int64)
+        pages = torch.full((self.group_count, 1), -1, device=device, dtype=torch.int32)
+        stopped = torch.zeros(2, device=device, dtype=torch.bool)
+        actual_bs_dev = torch.zeros(1, device=device, dtype=torch.int32)
+        for dtype in (torch.int32, torch.int64):
+            accepted = torch.zeros(1, device=device, dtype=dtype)
+            self.prepare_in_graph(
+                slots, slots, pages, pages, actual_bs_dev=actual_bs_dev, async_fold=True
+            )
+            self.begin_verify(pages, pages)
+            self.commit_in_graph(accepted, stopped)
+        self.clear_round()
+
     def descriptor(
         self, layer: int, batch: int, write_pages: torch.Tensor
     ) -> GdnRetainedReplay:
+        """Return the verifier views for one layer and decode bucket."""
         return GdnRetainedReplay(
             self.records[layer],
             self.decode_slots[:batch],
@@ -334,17 +359,20 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         *,
         accepted: torch.Tensor | None,
         stopped: torch.Tensor | None,
-        async_fold: bool = False,
+        async_fold: bool,
+        source_slots: torch.Tensor | None,
+        actual_bs_dev: torch.Tensor | None,
+        mask_zero_counts: bool,
     ) -> None:
         self.wait_pending_fold()
         batch = write_pages.shape[1]
         use_async = (
-            async_fold
+            batch > 0
+            and async_fold
             and accepted is None
             and self._fold_stream is not None
             and self._fold_ready_event is not None
             and self._fold_done_event is not None
-            and not torch.cuda.is_current_stream_capturing()
         )
         gdn_retained_round(
             self.records,
@@ -372,9 +400,13 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
             fold_done_event=self._fold_done_event if use_async else None,
             round_scratch=self._round_scratch,
             round_count=self._round_count,
+            source_slots=source_slots,
+            actual_bs_dev=actual_bs_dev,
+            mask_zero_counts=mask_zero_counts,
         )
         if use_async:
             self._fold_pending = True
+            self._fold_pending_captured = torch.cuda.is_current_stream_capturing()
 
     def _fold(
         self,
@@ -437,8 +469,6 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
         """
         self.wait_pending_fold()
         self.decode_slots[: slots.numel()].copy_(slots)
-        self.live_pages = write_pages
-        self.request_slots = request_slots
         self._round(
             read_pages[:, :actual_bs],
             write_pages[:, :actual_bs],
@@ -446,23 +476,104 @@ class GdnRetainedHistory(_GdnHistoryWorkspace):
             accepted=None,
             stopped=None,
             async_fold=async_fold,
+            source_slots=None,
+            actual_bs_dev=None,
+            mask_zero_counts=False,
+        )
+        self.bind_round(
+            request_slots, write_pages, actual_bs_dev=None, mask_zero_counts=False
         )
 
-    def commit(self, accepted: torch.Tensor, stopped: torch.Tensor) -> None:
-        """Advance the slot state, writing back only ended requests."""
+    def bind_round(
+        self,
+        request_slots: torch.Tensor,
+        live_pages: torch.Tensor,
+        *,
+        actual_bs_dev: torch.Tensor | None,
+        mask_zero_counts: bool,
+    ) -> None:
+        """Borrow request and page views until publication or graph reset."""
+        self._commit_mask_zero_counts = mask_zero_counts
+        self.live_pages = live_pages
+        self.request_slots = request_slots
+        self._in_graph_actual_bs_dev = actual_bs_dev
+
+    def prepare_in_graph(
+        self,
+        slots: torch.Tensor,
+        request_slots: torch.Tensor,
+        read_pages: torch.Tensor,
+        write_pages: torch.Tensor,
+        *,
+        actual_bs_dev: torch.Tensor,
+        async_fold: bool,
+    ) -> None:
+        """Prepare the full bucket using the device live count, including idle replay."""
+        self._round(
+            read_pages,
+            write_pages,
+            request_slots,
+            accepted=None,
+            stopped=None,
+            async_fold=async_fold,
+            source_slots=slots,
+            actual_bs_dev=actual_bs_dev,
+            mask_zero_counts=True,
+        )
+        # Eager execution of the same prologue publishes after the forward.
+        self.bind_round(
+            request_slots,
+            write_pages,
+            actual_bs_dev=actual_bs_dev,
+            mask_zero_counts=True,
+        )
+
+    def commit_in_graph(self, accepted: torch.Tensor, stopped: torch.Tensor) -> None:
+        """Record publication from final sampler counts, skipping zero rows."""
+        self._commit(accepted, stopped, mask_zero_counts=True)
+
+    def _commit(
+        self, accepted: torch.Tensor, stopped: torch.Tensor, *, mask_zero_counts: bool
+    ) -> None:
         if self.live_pages is None or self.request_slots is None:
             raise RuntimeError("retained GDN commit requires a prepared round")
+        if not accepted.is_contiguous():
+            raise ValueError("in-graph GDN acceptance requires contiguous lengths")
         batch = accepted.numel()
+        if (
+            accepted.ndim != 1
+            or batch > self.live_pages.size(1)
+            or batch > self.request_slots.numel()
+        ):
+            raise ValueError("GDN acceptance exceeds the prepared batch")
         pages = self.live_pages[:, :batch]
         self._round(
             pages,
             pages,
             self.request_slots[:batch],
-            accepted=accepted.contiguous(),
+            accepted=accepted,
             stopped=stopped,
+            async_fold=False,
+            source_slots=None,
+            actual_bs_dev=self._in_graph_actual_bs_dev,
+            mask_zero_counts=mask_zero_counts,
         )
+
+    def clear_round(self) -> None:
+        """Release borrowed round views without changing retained history."""
+        self._commit_mask_zero_counts = False
         self.live_pages = None
         self.request_slots = None
+        self._in_graph_actual_bs_dev = None
+
+    def commit(self, accepted: torch.Tensor, stopped: torch.Tensor) -> None:
+        """Advance the slot state, writing back only ended requests."""
+        self._commit(
+            accepted.contiguous(),
+            stopped,
+            mask_zero_counts=self._commit_mask_zero_counts,
+        )
+        self.clear_round()
 
     def prepare_prefill(
         self,

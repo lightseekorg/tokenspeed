@@ -576,6 +576,29 @@ class CachePoolBinding:
         """
 
 
+@dataclass(frozen=True, slots=True)
+class GraphCommitBinding:
+    """Identify a captured publication by backend generation and bucket."""
+
+    generation: int
+    bs: int
+
+    def check_generation(self, generation: int) -> None:
+        """Reject a writer whose tables have been replaced."""
+        if generation != self.generation:
+            raise RuntimeError(
+                "GraphStateCommit binding is stale after backend rebind or reset"
+            )
+
+    def check_acceptance(self, generation: int, accepted_lengths: torch.Tensor) -> None:
+        """Require one final count for each row in the captured bucket."""
+        self.check_generation(generation)
+        if accepted_lengths.shape != (self.bs,):
+            raise ValueError(
+                f"expected {self.bs} accepted lengths, got {accepted_lengths.shape}"
+            )
+
+
 class GraphStateCommit(Protocol):
     """A target state commit owned by one captured decode graph."""
 
@@ -1169,6 +1192,20 @@ class AttentionBackend(CachePoolBinding, ABC):
 
     def register_step_counter(self, step_counter: StepCounter) -> None:
         self.step_counter = step_counter
+
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Return sets of cache groups that must use the same staging path."""
+        return ()
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind live rows for host publication when replay owns only refresh."""
 
     def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
         """Optionally take over the entire post-acceptance step for this graph.

@@ -909,3 +909,29 @@ def test_repeated_target_offsets_beyond_int32() -> None:
     assert leaf_len.tolist() == [12, 12, 12, 12]
     for e in range(4):
         assert leaf_tbl[e, :4].tolist() == [5, 6, 7, 8]
+
+
+@pytest.mark.parametrize(
+    "bad", ["target lengths", "target table", "source_row_indices", "source_row_pages"]
+)
+def test_validate_repeated_target_and_source_rows(bad):
+    lengths = torch.ones(2, dtype=torch.int32)
+    target = torch.empty(3 if bad == "target lengths" else 4, dtype=torch.int32)
+    table = torch.empty((3 if bad == "target table" else 4, 2), dtype=torch.int32)
+    vectors = {bad: (lengths[:1],)} if bad.startswith("source") else {}
+    with pytest.raises(ValueError, match=bad):
+        prepare_decode_tables(
+            (table,),
+            table[None],
+            torch.empty((1, 2), dtype=torch.int64),
+            lengths,
+            actual_bs=2,
+            tokens_per_req=1,
+            ratios=(1,),
+            atom_pages_per_block=(1,),
+            pages=(2,),
+            page_sizes=(1,),
+            targets=((target, table, 0),),
+            target_repeats=(2,),
+            **vectors,
+        )

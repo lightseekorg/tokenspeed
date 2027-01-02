@@ -2170,6 +2170,9 @@ def gdn_retained_round(
     fold_done_event: torch.cuda.Event | None = None,
     round_scratch: torch.Tensor | None = None,
     round_count: torch.Tensor | None = None,
+    source_slots: torch.Tensor | None = None,
+    actual_bs_dev: torch.Tensor | None = None,
+    mask_zero_counts: bool = False,
 ) -> None:
     """Prepare or commit a retained round across layers.
 
@@ -2184,6 +2187,14 @@ def gdn_retained_round(
     prepared metadata to advance the slot state and write the recurrent state
     and convolution windows for stopped requests. `request_slots` indexes the
     stop flags. All updates are in place.
+
+    Optional `actual_bs_dev` is a one-element device int32 live row count.
+    Prepare clears padded lengths and heads. With `source_slots` (prepare
+    only), it also copies live execution slots into `slots` and zeros its
+    padding. Neither stage folds or publishes padded rows. Use unit-stride
+    batch vectors and group-major pages with contiguous rows. Set
+    `mask_zero_counts` for final sampler counts to skip zero-token commits.
+    Otherwise acceptance retains at least one token per live row.
     """
     if (accepted is None) != (stopped is None):
         raise ValueError("GDN acceptance requires both accepted lengths and stop flags")
@@ -2215,6 +2226,9 @@ def gdn_retained_round(
         fold_done_event=fold_done_event,
         round_scratch=round_scratch,
         round_count=round_count,
+        source_slots=source_slots,
+        actual_bs_dev=actual_bs_dev,
+        mask_zero_counts=mask_zero_counts,
     )
 
 

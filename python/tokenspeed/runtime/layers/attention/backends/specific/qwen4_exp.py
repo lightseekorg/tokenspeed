@@ -92,11 +92,14 @@ class _Qwen4ExpGraphStateCommit:
             main_stream = torch.cuda.current_stream(accepted_lengths.device)
             ready_event.record(main_stream)
             commit_stream.wait_event(ready_event)
-            with torch.cuda.stream(commit_stream), ExitStack() as stack:
-                for commit in self._child_commits:
-                    stack.enter_context(commit.during_draft(accepted_lengths))
-            done_event.record(commit_stream)
             try:
+                try:
+                    with torch.cuda.stream(commit_stream), ExitStack() as stack:
+                        for commit in self._child_commits:
+                            stack.enter_context(commit.during_draft(accepted_lengths))
+                finally:
+                    # A later child can fail after earlier writes were enqueued.
+                    done_event.record(commit_stream)
                 yield
             finally:
                 main_stream.wait_event(done_event)
@@ -319,6 +322,7 @@ class Qwen4ExpBackend(AttentionBackend):
             backend.refresh_decode_metadata(*args, **kwargs)
 
     def supports_in_graph_decode_refresh(self) -> bool:
+        """Require capture support from every participating child."""
         return all(
             backend.supports_in_graph_decode_refresh()
             for backend in self.child_backends()
@@ -333,6 +337,7 @@ class Qwen4ExpBackend(AttentionBackend):
         seq_lens: torch.Tensor,
         stopped: torch.Tensor | None = None,
     ) -> None:
+        """Refresh all child tables from the same live request prefix."""
         for backend in self.child_backends():
             backend.refresh_decode_metadata_in_graph(
                 padded_bs=padded_bs,
@@ -342,22 +347,42 @@ class Qwen4ExpBackend(AttentionBackend):
                 stopped=stopped,
             )
 
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Collect staging constraints from each cache owner."""
+        return tuple(
+            group
+            for backend in self.child_backends()
+            for group in backend.atomic_incremental_table_groups()
+        )
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind each child's live state views for host publication."""
+        for backend in self.child_backends():
+            backend.prepare_host_state_commit_after_graph_replay(
+                bs=bs,
+                padded_bs=padded_bs,
+                req_pool_indices=req_pool_indices,
+                actual_bs_dev=actual_bs_dev,
+            )
+
     def prepare_incremental_decode_tables(
         self, forward_op, admission_ids
     ) -> Mapping[str, object]:
+        """Merge stable child views and reuse the mapping while identities match."""
         children = self.child_backends()
         parts = tuple(
             backend.prepare_incremental_decode_tables(forward_op, admission_ids)
             for backend in children
         )
-        cache_key = tuple(id(part) for part in parts)
-        if (
-            self._cached_child_slot_tables is not None
-            and cache_key == self._cached_child_slot_tables[0]
-            and all(
-                a is b
-                for a, b in zip(parts, self._cached_child_slot_tables[1], strict=True)
-            )
+        if self._cached_child_slot_tables is not None and all(
+            a is b for a, b in zip(parts, self._cached_child_slot_tables, strict=True)
         ):
             return self._cached_merged_slot_tables
         merged: dict[str, object] = {}
@@ -365,7 +390,7 @@ class Qwen4ExpBackend(AttentionBackend):
             merged.update(part)
         if all(isinstance(part, MappingProxyType) for part in parts) and merged:
             proxy = MappingProxyType(merged)
-            self._cached_child_slot_tables = (cache_key, parts)
+            self._cached_child_slot_tables = parts
             self._cached_merged_slot_tables = proxy
             return proxy
         self._cached_child_slot_tables = None

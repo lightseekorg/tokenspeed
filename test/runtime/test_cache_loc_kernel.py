@@ -562,14 +562,16 @@ def test_fused_decode_input_prep_padded_actual_bs_dev_graph_replay_and_no_recomp
             )
     torch.cuda.current_stream().wait_stream(stream)
 
-    for actual_bs, slots_val in [
+    for device_count, slots_val in [
         (0, []),
         (3, [5, 2, 7]),
         (8, [1, 3, 5, 7, 9, 11, 13, 15]),
+        (9, [1, 3, 5, 7, 9, 11, 13, 15]),
         (2, [20, 4]),
         (0, []),
     ]:
-        actual_bs_dev.fill_(actual_bs)
+        actual_bs = len(slots_val)
+        actual_bs_dev.fill_(device_count)
         req_pool.fill_(-9)
         if actual_bs > 0:
             req_pool[:actual_bs] = torch.tensor(

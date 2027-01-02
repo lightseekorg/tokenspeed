@@ -604,7 +604,10 @@ def _torch_prepare_state_verify_commit(
         torch.where(is_zero.unsqueeze(0), -1, out_pages).to(torch.int32)
     )
     if read_indices_out is not None:
-        assert state_in_table is not None and group_indices is not None
+        if state_in_table is None or group_indices is None:
+            raise ValueError(
+                "read_indices_out requires state_in_table and group_indices"
+            )
         read_indices_out[:, :bs].copy_(
             state_in_table.index_select(0, group_indices.to(torch.int64))[:, :bs].to(
                 torch.int32
