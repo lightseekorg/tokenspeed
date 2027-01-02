@@ -2716,6 +2716,28 @@ def _pack_projection_weights(
     return packed
 
 
+def _attn_dp_shared_experts(
+    shared_experts: nn.Module,
+    hidden_states: torch.Tensor,
+    shared_out: torch.Tensor | None,
+    shared_activated: torch.Tensor | None,
+    *,
+    beside_alltoall: bool,
+) -> torch.Tensor:
+    """The attention-DP shared-expert branch: the whole shared MLP over the
+    replica's rows into ``shared_out``, under the SM budget of GEMMs beside
+    the all-to-all when ``beside_alltoall``, or only its down projection of
+    the fused front's ``shared_activated``."""
+    if shared_activated is not None:
+        return kimi3_shared_down_projection(
+            shared_activated, shared_experts.down_proj.weight
+        )
+    # The TP partial stays live until RS on this same stream.
+    # Intervening routed communication uses the separate EP group.
+    with gemms_beside_concurrent_work() if beside_alltoall else nullcontext():
+        return shared_experts(hidden_states, down_out=shared_out)
+
+
 class KimiLinearMoE(nn.Module):
     """Kimi-K3 MoE block: sigmoid / noaux_tc router + Latent MoE + shared experts.
 
@@ -4112,6 +4134,23 @@ class KimiLinearMoE(nn.Module):
                         device=hidden_states.device,
                     )
 
+            shared_branch = shared_communication is None and replica_tokens > 0
+            # The one-sided dispatch holds the SMs it reaches: forked only after its input, the shared GEMMs would wait for it.
+            forks_before_dispatch_input = (
+                shared_branch
+                and self.moe_alltoall is not None
+                and not self.execution_plan.owns_ep_communication
+            )
+            if forks_before_dispatch_input:
+                with fork.branch_after_main():
+                    shared_output = _attn_dp_shared_experts(
+                        self.shared_experts,
+                        hidden_states,
+                        shared_out,
+                        shared_activated,
+                        beside_alltoall=self.moe_alltoall is not None and fork.overlaps,
+                    )
+
             routing_prepared = None
             if self.execution_plan.use_mega_moe:
                 routing_prepared = self.experts.prepare_mega_moe_inputs(
@@ -4141,7 +4180,7 @@ class KimiLinearMoE(nn.Module):
                 # Send the experts' quantized input: fewer bytes, one quantize per row.
                 routed_input = quantizer.quantize(routed_input, pdl_enabled())
 
-            if shared_communication is None and replica_tokens > 0:
+            if shared_branch and not forks_before_dispatch_input:
                 # After the routed front where main dispatches next: beside the front the shared GEMMs slow it.
                 branch = (
                     fork.branch
@@ -4149,21 +4188,13 @@ class KimiLinearMoE(nn.Module):
                     else fork.branch_after_main
                 )
                 with branch():
-                    if shared_activated is None:
-                        # The TP partial stays live until RS on this same stream.
-                        # Intervening routed communication uses the separate EP group.
-                        with (
-                            gemms_beside_concurrent_work()
-                            if self.moe_alltoall is not None and fork.overlaps
-                            else nullcontext()
-                        ):
-                            shared_output = self.shared_experts(
-                                hidden_states, down_out=shared_out
-                            )
-                    else:
-                        shared_output = kimi3_shared_down_projection(
-                            shared_activated, self.shared_experts.down_proj.weight
-                        )
+                    shared_output = _attn_dp_shared_experts(
+                        self.shared_experts,
+                        hidden_states,
+                        shared_out,
+                        shared_activated,
+                        beside_alltoall=self.moe_alltoall is not None and fork.overlaps,
+                    )
 
             if shared_communication is not None:
                 # Never overlap shared AG with routed communication, including

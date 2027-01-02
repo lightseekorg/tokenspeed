@@ -538,7 +538,7 @@ def test_attn_dp_exchanges_latents_and_returns_reduced_local_rows(
     else:
         if rows:
             # The shared branch opens after the routed front, before routed communication.
-            before_send = 1 if nvfp4 else 0
+            before_send = 1 if nvfp4 and not use_alltoall else 0
             expected_events[before_send:before_send] = [
                 "branch_after_main",
                 "branch",
