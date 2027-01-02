@@ -216,6 +216,19 @@ public:
     void CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
                         std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata);
     void CacheHostTail(const ContentHash& prior, const TailPublication& tail);
+    // Publishes every block in `blocks` under its matching key in `keys` as a
+    // fresh Host access (`inherited_metadata = std::nullopt`, updating each
+    // reference in place when the Host already holds its key), then records
+    // `tail` under `tail_prior` when present.
+    void CacheHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys, const ContentHash& tail_prior,
+                         const std::optional<TailPublication>& tail);
+    // Same as CacheHostBlocks above, publishing only indices where
+    // `publish_mask[i]` is non-zero (for partial transfers such as L3 GET).
+    // Still evaluates `tail` when present because another group under `tail`
+    // may already reside on Host.
+    void CacheHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
+                         std::span<const std::uint8_t> publish_mask, const ContentHash& tail_prior,
+                         const std::optional<TailPublication>& tail);
     // Refreshes the Host entries of `keys` as a Device hit on them does; a
     // key the Host does not hold is skipped. For the owner of a shared L2
     // pool (SharedL2Pool), whose ranks' Device hits reach it as keys.
@@ -297,6 +310,9 @@ private:
 
     HostAllocationBatch acquireGdsBlocks(std::span<const std::uint32_t> group_ids,
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
+    void cacheHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
+                         std::optional<std::span<const std::uint8_t>> publish_mask, const ContentHash& tail_prior,
+                         const std::optional<TailPublication>& tail);
     bool belongsToEndedSession(const StoreCandidate& candidate) const;
     void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
 

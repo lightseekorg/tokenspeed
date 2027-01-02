@@ -3326,6 +3326,136 @@ TEST_CASE("BoundedReplayCoordinator.RetentionStillReclaimsReplayablePages") {
     }
 }
 
+TEST_CASE("HostCache.CacheHostBlocksPublishesBlocksTailAndDeduplicatesRefs") {
+    BlockPool device_pool(4, {1, 1});
+    BlockPool host_pool(8, {1, 1});
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+    };
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, /*prefix_granularity=*/4, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                        /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+
+    const std::vector<std::string> full_hashes = ContentHashes({{1, 2, 3, 4}});
+    const ContentHash page0_hash{full_hashes[0]};
+    const ContentHash tail_hash{HashPrefixPage(std::array<std::int32_t, 2>{5, 6}, full_hashes[0])};
+    const TailPublication tail{.tail_tokens = 2, .hash = tail_hash};
+
+    // Full-blocks-only call without a tail publishes fresh chunk metadata and records no tail.
+    const CacheKey canonical_key = Key(full_hashes[0], 0);
+    std::vector<CacheBlockRef> initial_blocks;
+    initial_blocks.push_back(host_pool.AcquireBlock(0));
+    const CacheBlockLocation canonical_location = initial_blocks[0]->Location();
+    const std::array initial_keys{canonical_key};
+    coordinator.Host().CacheHostBlocks(initial_blocks, initial_keys, ContentHash{}, std::nullopt);
+
+    REQUIRE(coordinator.Host().ContainsHostCachedBlock(canonical_key));
+    const auto canonical_meta = coordinator.GroupPrefixIndex(0).MetadataFor(host_pool, canonical_location);
+    REQUIRE(canonical_meta.has_value());
+    CHECK(canonical_meta->eviction.logical_block_index == -1);
+    CHECK(canonical_meta->eviction.boundary_kind == CacheBoundaryKind::kChunk);
+    CHECK(coordinator.Store().Boundaries().Tails().Tails(page0_hash).empty());
+
+    // Subsequent call with a duplicate key + fresh tail blocks re-points the
+    // duplicate CacheBlockRef in place to the canonical Host block and records
+    // the tail hint after publishing the tail blocks.
+    const CacheKey tail_key_g0 = Key(tail_hash.ToString(), 0);
+    const CacheKey tail_key_g1 = Key(tail_hash.ToString(), 1);
+    std::vector<CacheBlockRef> batch_blocks;
+    batch_blocks.push_back(host_pool.AcquireBlock(0));
+    batch_blocks.push_back(host_pool.AcquireBlock(0));
+    batch_blocks.push_back(host_pool.AcquireBlock(1));
+    REQUIRE(batch_blocks[0]->Location() != canonical_location);
+    const std::array batch_keys{canonical_key, tail_key_g0, tail_key_g1};
+
+    coordinator.Host().CacheHostBlocks(batch_blocks, batch_keys, page0_hash, tail);
+
+    CHECK(batch_blocks[0]->Location() == canonical_location);
+    CHECK(coordinator.Host().ContainsHostCachedBlock(tail_key_g0));
+    CHECK(coordinator.Host().ContainsHostCachedBlock(tail_key_g1));
+    const auto tail_g0_meta = coordinator.GroupPrefixIndex(0).MetadataFor(host_pool, batch_blocks[1]->Location());
+    const auto tail_g1_meta = coordinator.GroupPrefixIndex(1).MetadataFor(host_pool, batch_blocks[2]->Location());
+    REQUIRE(tail_g0_meta.has_value());
+    REQUIRE(tail_g1_meta.has_value());
+    CHECK(tail_g0_meta->eviction.last_access_epoch < tail_g1_meta->eviction.last_access_epoch);
+    CHECK(coordinator.Store().Boundaries().Tails().Contains(tail_hash));
+    REQUIRE(coordinator.Store().Boundaries().Tails().Tails(page0_hash).size() == 1u);
+    CHECK(coordinator.Store().Boundaries().Tails().Tails(page0_hash)[0].hash == tail_hash);
+}
+
+TEST_CASE("HostCache.CacheHostBlocksRespectsMaskAndHandlesEmptyAndTailOnly") {
+    BlockPool device_pool(4, {1, 1});
+    BlockPool host_pool(8, {1, 1});
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+    };
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, /*prefix_granularity=*/4, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                        /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                        /*write_back_evictions=*/false, /*checkpoint_retention_requests=*/0);
+
+    const ContentHash page0_tail_hash{HashPrefixPage(std::array<std::int32_t, 2>{7, 8}, std::string{})};
+    const TailPublication page0_tail{.tail_tokens = 2, .hash = page0_tail_hash};
+
+    // Empty blocks/keys without tail is a no-op.
+    std::vector<CacheBlockRef> empty_blocks;
+    std::vector<CacheKey> empty_keys;
+    coordinator.Host().CacheHostBlocks(empty_blocks, empty_keys, ContentHash{}, std::nullopt);
+    CHECK(coordinator.Host().NumHostCachedBlocks() == 0);
+
+    // Empty blocks/keys with a tail whose data is absent from Host records no hint.
+    coordinator.Host().CacheHostBlocks(empty_blocks, empty_keys, ContentHash{}, page0_tail);
+    CHECK_FALSE(coordinator.Store().Boundaries().Tails().Contains(page0_tail_hash));
+
+    // Masked publication publishes only masked-in entries, leaves masked-out
+    // blocks untouched, and still records a page-0 tail when a tail block lands.
+    const std::vector<std::string> full_hashes = ContentHashes({{10, 11, 12, 13}});
+    const CacheKey published_full_key = Key(full_hashes[0], 0);
+    const CacheKey skipped_key = Key(full_hashes[0], 1);
+    const CacheKey page0_tail_key = Key(page0_tail_hash.ToString(), 0);
+
+    std::vector<CacheBlockRef> masked_blocks;
+    masked_blocks.push_back(host_pool.AcquireBlock(0));
+    masked_blocks.push_back(host_pool.AcquireBlock(1));
+    masked_blocks.push_back(host_pool.AcquireBlock(0));
+    const CacheBlockLocation skipped_location = masked_blocks[1]->Location();
+    const std::array masked_keys{published_full_key, skipped_key, page0_tail_key};
+    const std::array<std::uint8_t, 3> mask{1, 0, 1};
+
+    coordinator.Host().CacheHostBlocks(masked_blocks, masked_keys, mask, ContentHash{}, page0_tail);
+
+    CHECK(coordinator.Host().ContainsHostCachedBlock(published_full_key));
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(skipped_key));
+    CHECK(masked_blocks[1]->Location() == skipped_location);
+    CHECK(coordinator.Host().ContainsHostCachedBlock(page0_tail_key));
+    CHECK(coordinator.Store().Boundaries().Tails().Contains(page0_tail_hash));
+    REQUIRE(coordinator.Store().Boundaries().Tails().Tails(ContentHash{}).size() == 1u);
+
+    // All-zero mask with a new tail whose block is already pre-cached on Host
+    // still records the tail hint (matching partial L3 GET semantics).
+    const ContentHash prior_hash{full_hashes[0]};
+    const ContentHash warm_tail_hash{HashPrefixPage(std::array<std::int32_t, 1>{99}, full_hashes[0])};
+    const TailPublication warm_tail{.tail_tokens = 1, .hash = warm_tail_hash};
+    const CacheKey warm_tail_g0 = Key(warm_tail_hash.ToString(), 0);
+    const CacheKey failed_tail_g1 = Key(warm_tail_hash.ToString(), 1);
+    CacheBlockRef warm_ref = host_pool.AcquireBlock(0);
+    coordinator.Host().CacheHostBlock(warm_ref, warm_tail_g0, std::nullopt);
+    CHECK_FALSE(coordinator.Store().Boundaries().Tails().Contains(warm_tail_hash));
+
+    std::vector<CacheBlockRef> failed_blocks;
+    failed_blocks.push_back(host_pool.AcquireBlock(1));
+    const std::array failed_keys{failed_tail_g1};
+    const std::array<std::uint8_t, 1> zero_mask{0};
+    coordinator.Host().CacheHostBlocks(failed_blocks, failed_keys, zero_mask, prior_hash, warm_tail);
+
+    CHECK_FALSE(coordinator.Host().ContainsHostCachedBlock(failed_tail_g1));
+    CHECK(coordinator.Store().Boundaries().Tails().Contains(warm_tail_hash));
+    REQUIRE(coordinator.Store().Boundaries().Tails().Tails(prior_hash).size() == 1u);
+}
+
 }  // namespace
 
 }  // namespace tokenspeed::test

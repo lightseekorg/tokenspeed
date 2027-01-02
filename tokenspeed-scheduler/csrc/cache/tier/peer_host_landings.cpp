@@ -163,11 +163,7 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
                 publication = coordinator_.Store().Boundaries().LinkPublication(
                     CompletedPages{.prefix_hashes = landing.prefix_hashes, .tail = landing.tail});
             }
-            for (std::size_t i = 0; i < landing.keys.size(); ++i) {
-                coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
-                                                   /*inherited_metadata=*/std::nullopt);
-            }
-            if (landing.tail) coordinator_.Host().CacheHostTail(landing.tail_prior, *landing.tail);
+            coordinator_.Host().CacheHostBlocks(landing.host_blocks, landing.keys, landing.tail_prior, landing.tail);
         }
     } else {
         spdlog::debug("[Peer] rid={} Host landing confirmed {} of {} tokens; its blocks go back", request_id,
