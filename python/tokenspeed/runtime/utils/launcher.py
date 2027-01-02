@@ -30,12 +30,14 @@ import re
 import socket
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from collections.abc import Mapping as EnvironmentMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import psutil
+
+from tokenspeed.runtime.utils.process import set_thp_disabled
 
 if TYPE_CHECKING:
     from tokenspeed.runtime.distributed.mapping import Mapping
@@ -255,17 +257,22 @@ def kernel_supports_madv_collapse(osrelease_path: str) -> bool:
     )
 
 
+def _tunable_value(tunables: str, name: str) -> str | None:
+    """The value glibc takes for ``name`` from ``tunables``: the last one set."""
+    entries = [entry.partition("=") for entry in tunables.split(":")]
+    values = [value for key, sep, value in entries if sep and key == name]
+    return values[-1] if values else None
+
+
 def _with_rocm_registration_tunable(tunables: str) -> str | None:
     """``tunables`` (a ``GLIBC_TUNABLES`` value) backing malloc with huge pages,
     or None when it sets ``glibc.malloc.hugetlb`` to keep 4 KiB pages. A set
     value is the user's choice and is kept."""
     name, value = ROCM_HOST_REGISTRATION_TUNABLE
+    chosen = _tunable_value(tunables, name)
+    if chosen is not None:
+        return tunables if chosen in ("1", "2") else None
     entries = [entry for entry in tunables.split(":") if entry]
-    chosen = [
-        entry.split("=", 1)[1] for entry in entries if entry.startswith(f"{name}=")
-    ]
-    if chosen:
-        return tunables if chosen[-1] in ("1", "2") else None
     return ":".join([*entries, f"{name}={value}"])
 
 
@@ -333,6 +340,38 @@ def set_pinned_allocator_default() -> None:
         os.environ["GLIBC_TUNABLES"] = tunables
     if added:
         os.environ[key] = config
+
+
+@contextlib.contextmanager
+def rocm_small_pages() -> Iterator[None]:
+    """Keep memory this process first touches in the block in 4 KiB pages.
+
+    ``ROCM_HOST_REGISTRATION_TUNABLE`` puts all of malloc in transparent huge
+    pages, not only the pinned host buffers it is for. Copies of heap tensors
+    to the GPU, as in a weight load, can then hit a GPU page fault. Buffers
+    allocated after the block get huge pages again. Do not allocate pinned host
+    buffers in the block: they cannot get huge pages there. The loaders cover
+    only the checkpoint copy with it, not the post-load hooks, which can
+    allocate such buffers. No effect in a process started without the tunable
+    or with another value of it.
+    """
+    import torch
+
+    name, value = ROCM_HOST_REGISTRATION_TUNABLE
+    tunables = os.environ.get("GLIBC_TUNABLES", "")
+    if not torch.version.hip or _tunable_value(tunables, name) != value:
+        yield
+        return
+    try:
+        previous = set_thp_disabled(1)
+    except OSError as error:
+        logger.warning(f"cannot turn off transparent huge pages: {error}")
+        yield
+        return
+    try:
+        yield
+    finally:
+        set_thp_disabled(previous)
 
 
 def warn_rocm_numa_balancing() -> None:

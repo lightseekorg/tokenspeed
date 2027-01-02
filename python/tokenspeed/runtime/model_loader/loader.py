@@ -150,6 +150,7 @@ def run_post_load_hooks(model: nn.Module, target_device: torch.device) -> None:
                 module.process_weights_after_loading(module)
 
 
+from tokenspeed.runtime.utils.launcher import rocm_small_pages
 from tokenspeed.runtime.utils.startup_timing import startup_phase
 
 logger = get_colorful_logger(__name__)
@@ -1162,7 +1163,7 @@ class DefaultModelLoader(BaseModelLoader):
                         self.load_config,
                     )
 
-            with startup_phase("weights.read_copy"):
+            with startup_phase("weights.read_copy"), rocm_small_pages():
                 kv_cache_scales: dict[str, torch.Tensor] = {}
                 checkpoint_shapes: dict[str, tuple[int, ...]] = {}
 
@@ -1501,7 +1502,7 @@ class ShardedStateLoader(BaseModelLoader):
             ]
             state_dict = self._filter_subtensors(model.state_dict())
             for path in filepaths:
-                with safe_open(path, framework="pt") as f:
+                with rocm_small_pages(), safe_open(path, framework="pt") as f:
                     for key in f.keys():  # noqa: SIM118
                         tensor = f.get_tensor(key)
                         # If loading with LoRA enabled, additional padding may
