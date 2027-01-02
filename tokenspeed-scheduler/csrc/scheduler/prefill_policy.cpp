@@ -170,16 +170,9 @@ private:
     std::optional<std::vector<WholePrompt>> whole_prompts_;
 };
 
-struct EmptyCarryMemo {
-    CarryCacheState state;
-    std::int32_t max_yield{0};
-    std::int64_t page_budget{0};
-    std::vector<const Request*> scanned_submitted;
-};
-
 class ShortPrefillSelection {
 public:
-    explicit ShortPrefillSelection(std::optional<EmptyCarryMemo>& empty_carry) : empty_carry_{empty_carry} {}
+    explicit ShortPrefillSelection(PrefillSchedulingContext&) {}
     std::optional<PrefillCandidate> Next(PrefillSchedulingContext& context) {
         Load(context);
         // Ordinary admission changes only the popped request's state. Fill
@@ -291,37 +284,18 @@ public:
             // A resident's admission publishes completed pages and checkpoints
             // that Fill must observe afterwards, so do not populate pending_
             // ahead of it.
-            const std::int64_t effective_page_budget =
-                config.max_kv_page_num > 0 ? page_budget : std::numeric_limits<std::int64_t>::max();
-            const CarryCacheState carry_state = context.CarryState();
-            if (empty_carry_ && empty_carry_->state == carry_state && max_yield <= empty_carry_->max_yield &&
-                effective_page_budget <= empty_carry_->page_budget &&
-                AllEligibleSubmittedScanned(context, empty_carry_->scanned_submitted)) {
-                return {};
-            }
-            std::vector<const Request*> scanned_submitted;
             std::vector<CarryEntry> entries;
             const auto candidates = context.Candidates();
             for (std::size_t index = 0; index < candidates.size(); ++index) {
                 Request* request = candidates[index];
                 if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
-                scanned_submitted.push_back(request);
                 const std::int32_t pages = CeilDiv(request->PrefillSize(), config.prefix_granularity);
                 if (config.max_kv_page_num > 0 && pages > page_budget) continue;
                 const auto remaining = context.EstimateRemainingWithin(*request, max_yield);
                 if (!remaining) continue;
                 entries.push_back({request, index, *remaining, pages});
             }
-            if (entries.empty()) {
-                empty_carry_ = EmptyCarryMemo{
-                    .state = carry_state,
-                    .max_yield = max_yield,
-                    .page_budget = effective_page_budget,
-                    .scanned_submitted = std::move(scanned_submitted),
-                };
-                return {};
-            }
-            empty_carry_.reset();
+            if (entries.empty()) return {};
             CarryPlan plan = BuildCarryPlan(context, budget, std::move(entries));
             return SelectCarry(context, plan, budget, max_yield, slots, page_budget, /*holder_is_new=*/false, &holder);
         }
@@ -412,17 +386,6 @@ private:
     static bool SameCarryBudget(const PrefillBudget& a, const PrefillBudget& b) {
         return a.tokens == b.tokens && a.kv_pages == b.kv_pages && a.request_slots == b.request_slots &&
                a.batch_slots == b.batch_slots && a.stopped == b.stopped;
-    }
-    static bool AllEligibleSubmittedScanned(const PrefillSchedulingContext& context,
-                                            std::span<const Request* const> scanned) {
-        std::size_t pos = 0;
-        for (const Request* request : context.Candidates()) {
-            if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
-            while (pos < scanned.size() && scanned[pos] != request) ++pos;
-            if (pos == scanned.size()) return false;
-            ++pos;
-        }
-        return true;
     }
     CarryPlan BuildCarryPlan(PrefillSchedulingContext& context, const PrefillBudget& budget,
                              std::vector<CarryEntry> entries) {
@@ -518,7 +481,6 @@ private:
             }
         }
     }
-    std::optional<EmptyCarryMemo>& empty_carry_;
     bool loaded_{false};
     bool admitted_any_{false};
     std::int32_t last_selected_remaining_{0};
@@ -575,8 +537,9 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
 }
 
 template <typename Selection>
-void scheduleSerial(PrefillSchedulingContext& context, Selection& new_prompts) {
+void scheduleSerial(PrefillSchedulingContext& context) {
     FifoSelection residents{context};
+    Selection new_prompts{context};
     if (scheduleTier(context, residents, new_prompts, true)) {
         scheduleTier(context, new_prompts, new_prompts, false);
     }
@@ -584,20 +547,14 @@ void scheduleSerial(PrefillSchedulingContext& context, Selection& new_prompts) {
 
 class FifoPrefillPolicy final : public PrefillPolicy {
 public:
-    void Schedule(PrefillSchedulingContext& context) override {
-        FifoSelection new_prompts{context};
-        scheduleSerial(context, new_prompts);
-    }
+    void Schedule(PrefillSchedulingContext& context) override { scheduleSerial<FifoSelection>(context); }
     void FirstAdmissionSucceeded(std::span<Request* const>, const Request&) override {}
 };
 
 class ShortPrefillFirstPolicy final : public PrefillPolicy {
 public:
     explicit ShortPrefillFirstPolicy(ShortPrefillAging aging) : aging_{aging} {}
-    void Schedule(PrefillSchedulingContext& context) override {
-        ShortPrefillSelection new_prompts{empty_carry_};
-        scheduleSerial(context, new_prompts);
-    }
+    void Schedule(PrefillSchedulingContext& context) override { scheduleSerial<ShortPrefillSelection>(context); }
     void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
         if (aging_ != ShortPrefillAging::kBypass) return;
         // Only the oldest waiting prompt ages; aging every earlier prompt
@@ -614,7 +571,6 @@ public:
 
 private:
     ShortPrefillAging aging_;
-    std::optional<EmptyCarryMemo> empty_carry_;
 };
 
 }  // namespace

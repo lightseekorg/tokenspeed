@@ -181,6 +181,172 @@ TEST_CASE("CacheCoordinatorPreparedKeysTest.ReplayableGroupsExpandNoKeysAndHoldN
     coordinator.Free(tables);
 }
 
+// Exercises PrefixProber::MayHavePromptHitAtLeast with prepared_keys unset
+// (the shared-L2-proxy cold-prompt path) and prepared_keys set, across
+// multi-block-per-prefix-page groups, Device + Host full pages, published
+// tails on page 0 and later pages, partial group coverage, and a missing
+// earlier page.
+TEST_CASE("CacheCoordinatorPreparedKeysTest.MayHavePromptHitAtLeastMatchesProbePromptPrefixWithoutPreparedKeys") {
+    constexpr std::int32_t kPrefixGranularity = 16;
+    BlockPool device_pool(64, {4, 1});
+    BlockPool host_pool(64, {4, 1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 16},
+    };
+    auto coordinator = MakeCoordinator(specs, kPrefixGranularity, device_pool, false, &host_pool, /*disk_pool=*/nullptr,
+                                       nullptr, false, true, /*checkpoint_retention_requests=*/0);
+
+    std::vector<std::int32_t> tokens(64);
+    for (std::int32_t i = 0; i < 64; ++i) tokens[static_cast<std::size_t>(i)] = 100 + i;
+    Request request(RequestSpec{.request_id = "multi", .tokens = tokens}, kPrefixGranularity,
+                    /*awaits_bootstrap=*/false);
+    const auto hashes = request.PromptPrefixHashes();
+    REQUIRE(hashes.size() == 4u);
+    const PreparedPrefixKeys prepared = coordinator.Prober().PreparePrefixKeys(hashes);
+
+    const auto check_all_bounds = [&](bool expect_exact) {
+        const PromptPrefix unprepared{
+            .prefix_hashes = hashes,
+            .tokens = tokens,
+            .max_tokens = 63,
+            .prepared_keys = nullptr,
+        };
+        const PromptPrefix with_prepared{
+            .prefix_hashes = hashes,
+            .tokens = tokens,
+            .max_tokens = 63,
+            .prepared_keys = prepared,
+        };
+        const PrefixProbe probe = coordinator.Prober().ProbePromptPrefix(unprepared);
+        const std::int32_t hit = std::max(probe.device.num_common_tokens, probe.host.num_common_tokens);
+        for (std::int32_t min_hit = 0; min_hit <= 64; ++min_hit) {
+            const bool got_unprepared = coordinator.Prober().MayHavePromptHitAtLeast(unprepared, min_hit);
+            const bool got_prepared = coordinator.Prober().MayHavePromptHitAtLeast(with_prepared, min_hit);
+            INFO("min_hit=" << min_hit << " hit=" << hit << " expect_exact=" << expect_exact);
+            CHECK(got_unprepared == got_prepared);
+            if (hit >= min_hit) {
+                CHECK(got_unprepared);
+            } else if (expect_exact) {
+                CHECK_FALSE(got_unprepared);
+            }
+        }
+        return hit;
+    };
+
+    const auto cache_page = [&](std::size_t page, std::size_t group, bool on_host) {
+        const std::int32_t per_page = coordinator.Store().BlocksPerBoundary(static_cast<std::int32_t>(group));
+        for (std::int32_t offset = 0; offset < per_page; ++offset) {
+            const CacheKey key = Key(hashes[page], static_cast<std::uint32_t>(group), offset);
+            if (!on_host) {
+                CacheBlockRef block = device_pool.AcquireBlock(static_cast<std::int32_t>(group));
+                REQUIRE(block);
+                coordinator.GroupPrefixIndex(group).Register(
+                    device_pool, block, key, NextTestAccessEpoch(), static_cast<std::int32_t>(page) * per_page + offset,
+                    CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, /*session=*/nullptr);
+            } else {
+                CacheBlockRef block = coordinator.Host().AcquireHostBlock(static_cast<std::int32_t>(group), 0);
+                REQUIRE(block);
+                coordinator.Host().CacheHostBlock(block, key, std::nullopt);
+            }
+        }
+    };
+
+    // 1. Empty cache -> hit 0, every min_hit >= 1 rejected.
+    CHECK(check_all_bounds(/*expect_exact=*/true) == 0);
+
+    // 2. Published tail on page 0 ([0, 10)) via real Admit publication.
+    {
+        std::vector<BlockTable> tables(2);
+        const std::array prompt_demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{10}},
+                                        GroupDemand{.table = &tables[1], .extent = DenseGrowth{10}}};
+        REQUIRE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}),
+                                                                          prompt_demands, RequestProgress{}, {},
+                                                                          std::nullopt, std::nullopt, {}, {})));
+        const std::string tail0_hash = HashPrefixPage(token_span(tokens.data(), 10), "");
+        const RequestProgress progress{
+            .completed_pages =
+                CompletedPages{
+                    .prefix_hashes = {},
+                    .first_new_prefix_page = 0,
+                    .tail = TailPublication{.tail_tokens = 10, .hash = ContentHash{tail0_hash}},
+                    .owner_tail = OwnerTail::kFinal,
+                    .boundary_kind = CacheBoundaryKind::kEndpoint,
+                },
+            .num_computed_tokens = 10,
+        };
+        const std::array empty_demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{0}},
+                                       GroupDemand{.table = &tables[1], .extent = DenseGrowth{0}}};
+        REQUIRE(std::holds_alternative<AdmissionResult>(coordinator.Admit(
+            coordinator.Prober().ProbePrefix({}), empty_demands, progress, {}, std::nullopt, std::nullopt, {}, {})));
+        coordinator.Free(tables);
+        CHECK(check_all_bounds(/*expect_exact=*/true) == 10);
+    }
+
+    // 3. Full pages 0..1 on Device (32 tokens) + page 2 on Host (48 tokens), plus
+    // partial group coverage on page 3 (only group 0 present -> still rejected).
+    cache_page(0, 0, /*on_host=*/false);
+    cache_page(0, 1, /*on_host=*/false);
+    cache_page(1, 0, /*on_host=*/false);
+    cache_page(1, 1, /*on_host=*/false);
+    cache_page(2, 0, /*on_host=*/true);
+    cache_page(2, 1, /*on_host=*/true);
+    cache_page(3, 0, /*on_host=*/false);
+    CHECK(check_all_bounds(/*expect_exact=*/true) == 48);
+
+    // 4. Published tail inside page 3 ([48, 58)) hanging off prior hashes[2].
+    {
+        std::vector<BlockTable> tables(2);
+        const std::array prompt_demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{58}},
+                                        GroupDemand{.table = &tables[1], .extent = DenseGrowth{58}}};
+        REQUIRE(std::holds_alternative<AdmissionResult>(coordinator.Admit(coordinator.Prober().ProbePrefix({}),
+                                                                          prompt_demands, RequestProgress{}, {},
+                                                                          std::nullopt, std::nullopt, {}, {})));
+        const std::string tail3_hash = HashPrefixPage(token_span(tokens.data() + 48, 10), hashes[2]);
+        const RequestProgress progress{
+            .completed_pages =
+                CompletedPages{
+                    .prefix_hashes = hashes.first(3),
+                    .first_new_prefix_page = 0,
+                    .tail = TailPublication{.tail_tokens = 10, .hash = ContentHash{tail3_hash}},
+                    .owner_tail = OwnerTail::kFinal,
+                    .boundary_kind = CacheBoundaryKind::kEndpoint,
+                },
+            .num_computed_tokens = 58,
+        };
+        const std::array empty_demands{GroupDemand{.table = &tables[0], .extent = DenseGrowth{0}},
+                                       GroupDemand{.table = &tables[1], .extent = DenseGrowth{0}}};
+        REQUIRE(std::holds_alternative<AdmissionResult>(coordinator.Admit(
+            coordinator.Prober().ProbePrefix({}), empty_demands, progress, {}, std::nullopt, std::nullopt, {}, {})));
+        coordinator.Free(tables);
+        CHECK(check_all_bounds(/*expect_exact=*/true) == 58);
+    }
+
+    // 5. Missing earlier page (hole at page 0 while page 1 is cached): filter
+    // remains a sound necessary condition (accepts page 1 even though ProbePromptPrefix
+    // stops at the hole).
+    {
+        BlockPool hole_device(32, {4, 1});
+        auto hole_coord = MakeCoordinator(specs, kPrefixGranularity, hole_device, false, nullptr, nullptr, nullptr,
+                                          false, false, /*checkpoint_retention_requests=*/0);
+        for (std::size_t g = 0; g < 2; ++g) {
+            const std::int32_t per_page = hole_coord.Store().BlocksPerBoundary(static_cast<std::int32_t>(g));
+            for (std::int32_t offset = 0; offset < per_page; ++offset) {
+                CacheBlockRef block = hole_device.AcquireBlock(static_cast<std::int32_t>(g));
+                REQUIRE(block);
+                hole_coord.GroupPrefixIndex(g).Register(
+                    hole_device, block, Key(hashes[1], static_cast<std::uint32_t>(g), offset), NextTestAccessEpoch(),
+                    per_page + offset, CacheBoundaryKind::kChunk, /*newly_cached=*/nullptr, /*session=*/nullptr);
+            }
+        }
+        const PromptPrefix unprepared{
+            .prefix_hashes = hashes, .tokens = tokens, .max_tokens = 63, .prepared_keys = nullptr};
+        CHECK(hole_coord.Prober().ProbePromptPrefix(unprepared).device.num_common_tokens == 0);
+        CHECK(hole_coord.Prober().MayHavePromptHitAtLeast(unprepared, 32));
+        CHECK_FALSE(hole_coord.Prober().MayHavePromptHitAtLeast(unprepared, 48));
+    }
+}
+
 // Asserts no null hole inside the last min(len, pages_needed) blocks.
 void ExpectSwaWindowIntact(const PrefixMatch& m, std::int32_t window, std::int32_t block_granularity) {
     std::int32_t len = static_cast<std::int32_t>(m.blocks.size());

@@ -656,13 +656,16 @@ disabled, there are no extra prefix probes for ranking or bypass counts.
 When the new-prompt phase runs with the option enabled, ranking probes every
 eligible submitted candidate, without a fixed scan window; so do a resident
 chunk's carry (before admission, when chunk yield is enabled) and fill (after
-admission) on the P role, with carry rejecting uncarryable prompts in O(1)
-under prefix-closed groups and memoizing an empty resident carry scan while
-cache membership, pending eviction settlements, submitted requests, and
-yield/page bounds stay unchanged. This finds short work beyond the front of a
-deep queue while avoiding repeated full-prefix scans when nothing can carry.
-Request hashes and keys are reused; positive cache matches are not cached
-across rounds because publication, eviction and transfers can change them.
+admission) on the P role. Under prefix-closed groups, carry first runs an
+O(1) preliminary check for the required boundary page or published tail and
+rejects prompts that cannot meet the yield bound without walking their prefix;
+candidates that pass the preliminary check (for example when the required page
+is cached but an earlier page is missing) still fall back to a full prefix
+walk, even when none ultimately fit the yield budget. This finds short work
+beyond the front of a deep queue while keeping common uncarryable queues from
+walking long cached prefixes every round. Request hashes and keys are reused;
+positive cache matches are not cached across rounds because publication,
+eviction and transfers can change them.
 
 <a id="12-state-groups-two-slots-natural-checkpoints"></a>
 ### 1.2 State groups: two slots, natural checkpoints

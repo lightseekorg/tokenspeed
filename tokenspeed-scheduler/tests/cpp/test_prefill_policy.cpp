@@ -570,7 +570,6 @@ public:
         ++bounded_estimates_;
         return inner_.EstimateRemainingWithin(request, max_remaining);
     }
-    CarryCacheState CarryState() const override { return inner_.CarryState(); }
     std::int32_t MaxYieldTokens(Request& holder) override { return inner_.MaxYieldTokens(holder); }
     std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
         ++probes_;
@@ -833,57 +832,15 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
     CHECK(bounded_estimate_probes_ <= 12);
 }
 
-// Empty resident carry memoizes while cache state, waiting set, and yield/page
-// bounds stay unchanged (zero re-estimates), and invalidates immediately when:
-// (a) a newly submitted/bootstrapped prompt arrives,
-// (b) a resident chunk publishes pages that bring a waiting prompt within yield,
-// (c) max_yield grows across rounds, or
-// (d) page_budget grows across rounds under max_kv_page_num > 0.
+// Resident carry transitions cleanly from empty to carrying when:
+// (a) a resident chunk publishes pages that bring a waiting prompt within yield,
+// (b) max_yield grows across rounds under replayable SWA, or
+// (c) page_budget grows across rounds under max_kv_page_num > 0.
 TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
-                 "ShortPrefillCarryReuseTest.EmptyResidentCarryMemoizesAndInvalidatesOnQueueCacheAndBudgetGrowth") {
-    // 1. With prefix caching off, a resident advancing across rounds does not
-    // mutate cache membership, so consecutive empty carry scans hit the memo
-    // until a new short prompt arrives.
-    {
-        pages_ = 64;
-        batch_ = 32;
-        kv_pages_ = 0;
-        yield_ = 12;
-        config_ = WithHostPackingFromDevice(MakeConfig());
-        config_.disable_prefix_cache = true;
-        whole_prompt_probes_ = 0;
-        estimate_probes_ = 0;
-        bounded_estimate_probes_ = 0;
-        scheduler_ = std::make_unique<Scheduler>(
-            config_, std::make_unique<CountingPrefillPolicy>(
-                         MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kBypass),
-                         whole_prompt_probes_, estimate_probes_, bounded_estimate_probes_));
-
-        Prompt("res", MakeTokens(160, 1000));
-        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 0, 32}}));
-        for (int i = 0; i < 8; ++i) {
-            Prompt("long" + std::to_string(i), MakeTokens(20, 10000 + 100 * i));
-        }
-
-        // First resident round scans all 8 waiting prompts and records empty memo.
-        bounded_estimate_probes_ = 0;
-        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 32, 64}}));
-        CHECK(bounded_estimate_probes_ == 8);
-
-        // Second resident round hits the empty memo without re-estimating any waiter.
-        bounded_estimate_probes_ = 0;
-        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 64, 96}}));
-        CHECK(bounded_estimate_probes_ == 0);
-
-        // Submitting and bootstrapping a short prompt invalidates the memo and
-        // carries the newcomer immediately.
-        Prompt("short_new", MakeTokens(4, 90000));
-        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"short_new", 0, 4}, {"res", 96, 124}}));
-    }
-
-    // 2. Cache publication invalidates the empty memo: a waiting prompt sharing
-    // the resident's prefix starts uncarryable (remaining 40 > yield 12) and
-    // becomes carryable as soon as the resident publishes [0, 32) (remaining 8 <= 12).
+                 "ShortPrefillCarryReuseTest.ResidentCarryTransitionsAcrossCachePublicationYieldAndPageBudget") {
+    // 1. Cache publication brings a waiting prompt sharing the resident's prefix
+    // from uncarryable (remaining 40 > yield 12) to carryable (remaining 8 <= 12)
+    // as soon as the resident publishes [0, 32).
     {
         pages_ = 64;
         batch_ = 32;
@@ -901,24 +858,24 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
         Prompt("follow_up", std::move(follow_up));
 
         // Round 2: res has not published [0, 32) yet, so follow_up has 40
-        // uncached tokens (> 12) and cannot carry. Admitting res[32, 64)
-        // publishes [0, 32).
+        // uncached tokens (> 12) and cannot carry; Carry uses bounded estimates
+        // without calling EstimateRemaining directly.
+        estimate_probes_ = 0;
+        bounded_estimate_probes_ = 0;
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 32, 64}}));
-        // Round 3: cache membership changed; follow_up now has 8 uncached
-        // tokens (<= 12) and must be carried immediately.
+        CHECK(estimate_probes_ == 0);
+        CHECK(bounded_estimate_probes_ == 1);
+        // Round 3: res published [0, 32); follow_up now has 8 uncached tokens
+        // (<= 12) and must be carried immediately.
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"follow_up", 32, 40}, {"res", 64, 88}}));
     }
 
-    // 3. Growing max_yield invalidates the empty memo: with replayable SWA
-    // (window = 12, MinPrefillChunkTokens = 24), res1 starts at unaligned
-    // first_pos = 26 (min_chunk = 52 - 26 = 26, max_yield = 6), so waiter8
-    // 3. Growing max_yield invalidates the empty memo: with replayable SWA
-    // (window = 8, MinPrefillChunkTokens = 16), res1 starts at unaligned
-    // first_pos = 30 (min_end = 48, max_yield = 14), so waiter16 cannot carry
-    // and memoizes empty at max_yield = 14. After res1 finishes [62, 70)
-    // (8 tokens), overdue res2 starts aligned [0, 24) (max_yield = 8 < 16) and
-    // then as a resident at 24 has max_yield = 16 > 14, invalidating the memo
-    // and carrying waiter16.
+    // 2. Growing max_yield under replayable SWA (window = 8,
+    // MinPrefillChunkTokens = 16): res1 starts at unaligned first_pos = 30
+    // (min_end = 48, max_yield = 14), so waiter16 cannot carry. After res1
+    // finishes [62, 70) (8 tokens), overdue res2 starts aligned [0, 24)
+    // (max_yield = 8 < 16) and then as a resident at 24 has max_yield = 16,
+    // carrying waiter16.
     {
         pages_ = 64;
         batch_ = 32;
@@ -952,21 +909,19 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
         Prompt("res2", MakeTokens(100, 5000));
         SchedulerTestAccess::BackdateSubmission(*scheduler_, "res2", 60);
 
-        // Round 2: res1 at unaligned 30 has max_yield = 14 < 16 -> empty memo at max_yield = 14.
+        // Round 2: res1 at unaligned 30 has max_yield = 14 < 16, so nothing carries.
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res1", 30, 62}}));
         // Round 3: res1 finishes [62, 70), leaving 24 tokens; overdue res2 has
         // max_yield = 24 - 16 = 8 < 16 and starts aligned [0, 24).
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res1", 62, 70}, {"res2", 0, 24}}));
-        // Round 4: resident res2 at aligned 24 has max_yield = 16 > 14 -> memo
-        // invalidates and waiter16 carries beside res2[24, 40).
+        // Round 4: resident res2 at aligned 24 has max_yield = 16, carrying waiter16.
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"waiter16", 0, 16}, {"res2", 24, 40}}));
     }
 
-    // 4. Growing page_budget invalidates the empty memo under max_kv_page_num:
-    // res_a at [64, 96) leaves page_budget = 2 (< 3 pages for waiter12) and
-    // records an empty memo; after res_a finishes [96, 100) and overdue res_b
-    // takes the remaining 1 KV page ([0, 4)), resident res_b[4, 36) needs 9
-    // pages (page_budget = 17 > 2), invalidating the memo and carrying waiter12.
+    // 3. Growing page_budget under max_kv_page_num: res_a at [64, 96) leaves
+    // page_budget = 2 (< 3 pages for waiter12); after res_a finishes [96, 100)
+    // and overdue res_b takes the remaining 1 KV page ([0, 4)), resident
+    // res_b[4, 36) needs 9 pages (page_budget = 17), carrying waiter12.
     {
         pages_ = 64;
         batch_ = 32;
@@ -991,12 +946,11 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
         Prompt("res_b", MakeTokens(100, 5000));
         SchedulerTestAccess::BackdateSubmission(*scheduler_, "res_b", 60);
 
-        // Round 3: res_a[64, 96) uses 24 pages -> page_budget = 2 < 3 -> empty memo at page_budget = 2.
+        // Round 3: res_a[64, 96) uses 24 pages -> page_budget = 2 < 3 -> nothing carries.
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res_a", 64, 96}}));
         // Round 4: res_a finishes [96, 100) (25 pages); overdue res_b starts [0, 4) in the remaining 1 KV page.
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res_a", 96, 100}, {"res_b", 0, 4}}));
-        // Round 5: resident res_b[4, 36) needs 9 pages -> page_budget = 17 > 2 -> memo invalidates and carries
-        // waiter12.
+        // Round 5: resident res_b[4, 36) needs 9 pages -> page_budget = 17 -> waiter12 carries.
         CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"waiter12", 0, 12}, {"res_b", 4, 24}}));
     }
 }
@@ -1049,24 +1003,30 @@ TEST_CASE("PrefillPolicy.EstimateRemainingWithinMatchesEstimateRemainingAcrossCa
             auto verifier = std::make_unique<CheckingPrefillPolicy>([&](PrefillSchedulingContext& ctx) {
                 for (Request* req : ctx.Candidates()) {
                     if (!req->Is<fsm::Submitted>() || !ctx.Eligible(*req)) continue;
+                    const std::array<std::int32_t, 5> pre_bounds{0, 1, 8, 16, req->PrefillSize()};
+                    std::array<std::optional<std::int32_t>, 5> pre_results;
+                    for (std::size_t i = 0; i < pre_bounds.size(); ++i) {
+                        pre_results[i] = ctx.EstimateRemainingWithin(*req, pre_bounds[i]);
+                    }
                     const std::int32_t exact = ctx.EstimateRemaining(*req);
-                    const std::array<std::int32_t, 7> bounds{
-                        0,
-                        1,
-                        exact == std::numeric_limits<std::int32_t>::max() ? 16 : std::max(exact - 1, 0),
-                        exact == std::numeric_limits<std::int32_t>::max() ? 16 : exact,
-                        exact == std::numeric_limits<std::int32_t>::max() ? 16 : exact + 1,
-                        16,
-                        req->PrefillSize(),
-                    };
-                    for (const std::int32_t bound : bounds) {
-                        const auto got = ctx.EstimateRemainingWithin(*req, bound);
+                    for (std::size_t i = 0; i < pre_bounds.size(); ++i) {
                         const std::optional<std::int32_t> expected =
-                            exact <= bound ? std::optional{exact} : std::nullopt;
-                        INFO("with_replayable=" << with_replayable << " with_host=" << with_host << " req=" << req->Id()
-                                                << " bound=" << bound << " exact=" << exact);
-                        REQUIRE(got == expected);
+                            exact <= pre_bounds[i] ? std::optional{exact} : std::nullopt;
+                        INFO("pre with_replayable=" << with_replayable << " with_host=" << with_host << " req="
+                                                    << req->Id() << " bound=" << pre_bounds[i] << " exact=" << exact);
+                        REQUIRE(pre_results[i] == expected);
                         ++checked_pairs;
+                    }
+                    if (exact != std::numeric_limits<std::int32_t>::max()) {
+                        for (const std::int32_t bound : {std::max(exact - 1, 0), exact, exact + 1}) {
+                            const auto got = ctx.EstimateRemainingWithin(*req, bound);
+                            const std::optional<std::int32_t> expected =
+                                exact <= bound ? std::optional{exact} : std::nullopt;
+                            INFO("with_replayable=" << with_replayable << " with_host=" << with_host << " req="
+                                                    << req->Id() << " bound=" << bound << " exact=" << exact);
+                            REQUIRE(got == expected);
+                            ++checked_pairs;
+                        }
                     }
                 }
                 inner->Schedule(ctx);

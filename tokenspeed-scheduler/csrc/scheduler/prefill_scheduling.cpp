@@ -110,24 +110,6 @@ std::optional<std::int32_t> Scheduler::PrefillContext::EstimateRemainingWithin(R
     return remaining <= max_remaining ? std::optional{remaining} : std::nullopt;
 }
 
-CarryCacheState Scheduler::PrefillContext::CarryState() const {
-    const CacheStore& store = scheduler_.coordinator_.Store();
-    const BlockPool& device_pool = store.DevicePool();
-    const BlockPool* host_pool = store.HostPool();
-    std::uint64_t membership = 0;
-    for (const CacheGroup& group : store.Groups()) {
-        membership += group.Index().Membership(device_pool);
-        if (host_pool != nullptr) {
-            membership += group.Index().Membership(*host_pool);
-        }
-    }
-    return CarryCacheState{
-        .cache_membership = membership,
-        .pending_settlements = store.PendingHostKeySettlements(),
-        .submit_epoch = scheduler_.submitted_epoch_,
-    };
-}
-
 std::int32_t Scheduler::PrefillContext::MaxYieldTokens(Request& holder) {
     const std::int32_t configured = Config().prefill_chunk_yield_tokens;
     if (configured <= 0 || build_.token_budget <= 0) return 0;
