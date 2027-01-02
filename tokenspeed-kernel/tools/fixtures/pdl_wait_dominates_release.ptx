@@ -1,0 +1,16 @@
+.version 8.0
+.target sm_100
+.address_size 64
+
+.visible .entry pdl_wait_dominates_release(.param .u32 take_slow_path) {
+    .reg .pred %p;
+    setp.ne.u32 %p, %r1, 0;
+    @%p bra SLOW;
+    griddepcontrol.wait;
+    bra RELEASE;
+SLOW:
+    griddepcontrol.wait;
+RELEASE:
+    griddepcontrol.launch_dependents;
+    ret;
+}

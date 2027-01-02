@@ -1,0 +1,15 @@
+.version 9.0
+.target sm_100a
+.address_size 64
+
+.visible .entry pdl_correlated_join_inconclusive() {
+    .reg .pred %p;
+    setp.ne.u32 %p, %r1, 0;
+    @%p bra SKIP_WAIT;
+    griddepcontrol.wait;
+SKIP_WAIT:
+    @%p bra DONE;
+    griddepcontrol.launch_dependents;
+DONE:
+    ret.uni;
+}

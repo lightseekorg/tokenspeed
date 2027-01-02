@@ -1,0 +1,14 @@
+.version 9.0
+.target sm_100a
+.address_size 64
+
+.visible .entry pdl_reachable_call_inconclusive() {
+    .reg .pred %p;
+    griddepcontrol.wait;
+    @%p bra DO_CALL;
+    griddepcontrol.launch_dependents;
+    ret.uni;
+DO_CALL:
+    call.uni maybe_launches_dependents;
+    ret.uni;
+}

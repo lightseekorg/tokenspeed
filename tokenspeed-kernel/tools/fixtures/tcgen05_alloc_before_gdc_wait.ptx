@@ -1,0 +1,17 @@
+.version 9.0
+.target sm_100a
+.address_size 64
+
+.visible .entry tcgen05_alloc_before_gdc_wait(.param .u32 skip_wait) {
+    .reg .pred %p;
+    .reg .b32 %r1;
+    .shared .align 4 .b32 tmem_addr;
+    ld.param.u32 %r1, [skip_wait];
+    setp.ne.u32 %p, %r1, 0;
+    @%p bra ALLOC_NOW;
+    griddepcontrol.wait;
+ALLOC_NOW:
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [tmem_addr], 64;
+    tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
+    ret.uni;
+}
