@@ -522,9 +522,13 @@ class QwenGDNRecipe(CacheRecipe):
             return self._retained_replay_bytes
         if not self.num_draft_layers:
             return 0
-        verify_rows = self.attn_config.max_bs * (
-            int(self.server_args.speculative_num_draft_tokens) + 1
+        return self._staged_verify_bytes(
+            int(self.server_args.speculative_num_draft_tokens)
         )
+
+    def _staged_verify_bytes(self, width: int) -> int:
+        """Price a target verify window without retained history."""
+        verify_rows = self.attn_config.max_bs * (width + 1)
         # Replay reconstructs the ssm state, so only the conv checkpoint is
         # staged; the backend reads the same decision off the linear component.
         staged = verify_rows * sum(
@@ -534,14 +538,18 @@ class QwenGDNRecipe(CacheRecipe):
             if field.field_id.endswith(self._verify_workspace_field_suffixes())
         )
         if self.replay_ssm:
-            return staged + self._replay_payload_bytes() + self._tree_state_bytes()
+            return (
+                staged
+                + self._replay_payload_bytes(width)
+                + self._tree_state_bytes(width)
+            )
         return staged
 
     def _verify_workspace_field_suffixes(self) -> tuple[str, ...]:
         """Return cache-field suffixes staged during target verification."""
         return (".conv",) if self.replay_ssm else (".conv", ".ssm")
 
-    def _tree_state_bytes(self) -> int:
+    def _tree_state_bytes(self, nodes: int) -> int:
         """A ReplaySSM tree verify's node states: one layer's worth per draft
         position, shared by every layer (``MambaAttnBackend._tree_node_states``)."""
         linear_attn = self.attn_config.component(LinearAttnConfig)
@@ -549,7 +557,6 @@ class QwenGDNRecipe(CacheRecipe):
             gdn_tree_verify_needs_node_states,
         )
 
-        nodes = int(self.server_args.speculative_num_draft_tokens)
         if (
             not self.draft_tree
             or not linear_attn.tree_node_state_workspace
@@ -603,7 +610,7 @@ class QwenGDNRecipe(CacheRecipe):
             )
         return size
 
-    def _replay_payload_bytes(self) -> int:
+    def _replay_payload_bytes(self, verify_width: int) -> int:
         """Captured verify projections, stacked per GDN layer.
 
         Mirrors ``_GDNReplayWorkspace``: one key/value/a/b payload row per
@@ -620,7 +627,6 @@ class QwenGDNRecipe(CacheRecipe):
         num_layers = sum(
             layer_type == LINEAR_ATTENTION for layer_type in self.target_layer_types
         )
-        verify_width = int(self.server_args.speculative_num_draft_tokens)
         rows = self.attn_config.max_bs * verify_width
         payload = num_layers * rows * row_width * self.attn_config.dtype.itemsize
         parameters = num_layers * 2 * num_v_heads * torch.float32.itemsize
