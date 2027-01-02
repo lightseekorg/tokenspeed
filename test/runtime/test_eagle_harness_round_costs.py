@@ -307,8 +307,9 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     """Where a roofline turns, the knee is off the line across its
     neighbours' but on both lines of the two keys on either side of it:
     every key is kept. Through a few percent of noise, a knee reading fast
-    is between those lines: every key is kept, with a warning. A disturbed
-    knee is on neither: it is dropped."""
+    is between those lines (at batch 16, and at batch 8 of a roofline turning
+    there): every key is kept, with a warning. A disturbed knee is on
+    neither: it is dropped."""
     keys = (1, 2, 4, 8, 16, 32, 64, 128)
     with caplog.at_level(logging.WARNING):
         fitted = fit_round_costs(sum((_scaled(k, _roofline(k)) for k in keys), []))
@@ -317,14 +318,18 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     for key in keys:
         assert costs.verify(key, 2000, 8) == pytest.approx(_roofline(key) * _f(8, 2000))
     noise = {1: 0.96, 2: 0.96, 4: 1.04, 8: 0.96, 16: 0.96, 24: 1.04, 32: 0.96}
-    records = sum((_scaled(k, _roofline(k) * s) for k, s in noise.items()), [])
-    with caplog.at_level(logging.WARNING):
-        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
-    assert any(m.endswith("knee: kept") for m in caplog.messages)
-    for key, s in noise.items():
-        assert costs.verify(key, 2000, 8) == pytest.approx(
-            _roofline(key) * s * _f(8, 2000)
-        )
+    knee8 = (1.0, 0.96, 1.04, 1.0, 0.96, 1.04, 1.0)
+    for costs_of in (
+        {k: _roofline(k) * s for k, s in noise.items()},
+        {k: (1.0 + 0.1 * max(k - 8, 0)) * s for k, s in zip(noise, knee8)},
+    ):
+        caplog.clear()
+        records = sum((_scaled(k, c) for k, c in costs_of.items()), [])
+        with caplog.at_level(logging.WARNING):
+            costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+        assert any(m.endswith("knee: kept") for m in caplog.messages)
+        for key, c in costs_of.items():
+            assert costs.verify(key, 2000, 8) == pytest.approx(c * _f(8, 2000))
     for scale in (1.5, 2.0):
         records = []
         for key in keys:
