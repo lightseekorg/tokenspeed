@@ -49,15 +49,16 @@ def _require_iris():
 
 # Both kernels with and without quantization; each on the first and last rank.
 @pytest.mark.parametrize(
-    "rank,quantize,routed",
+    "rank,quantize,routed,defer_fp8",
     (
-        pytest.param(0, False, False, id="0-False-False"),
-        pytest.param(7, True, False, id="7-True-False"),
-        pytest.param(7, False, True, id="7-False-True"),
-        pytest.param(0, True, True, id="0-True-True"),
+        pytest.param(0, False, False, False, id="0-False-False"),
+        pytest.param(7, True, False, False, id="7-True-False"),
+        pytest.param(7, True, False, True, id="7-deferred"),
+        pytest.param(7, False, True, False, id="7-False-True"),
+        pytest.param(0, True, True, False, id="0-True-True"),
     ),
 )
-def test_latent_input_gather_codegen(rank, quantize, routed, tmp_path):
+def test_latent_input_gather_codegen(rank, quantize, routed, defer_fp8, tmp_path):
     """Publishers store whole words; the gathering retry rereads its words and
     votes with one lane mask, also in the routed kernel, which adds the router
     and the shared down projection."""
@@ -105,6 +106,8 @@ def test_latent_input_gather_codegen(rank, quantize, routed, tmp_path):
             DOWN_N=_HIDDEN,
             DOWN_BLOCK_M=16,
         )
+    else:
+        constants.update(DEFER_FP8=defer_fp8)
     signature = {}
     attrs = {}
     for index, name in enumerate(fn.arg_names):
@@ -202,7 +205,7 @@ def _check_latent_gather(
         group=group,
         rank_in_group=rank,
         staged_max_numel=0,
-        producer_direct_max_numel=64 * (_LATENT + _HIDDEN),
+        producer_direct_max_numel=256 * (_LATENT + _HIDDEN),
         attnres_max_numel=0,
         attnres_max_rows=0,
         enable_lamport=True,
@@ -307,8 +310,9 @@ def _check_latent_gather(
     torch.cuda.synchronize()
     dist.barrier(group=group, device_ids=[rank])
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream), assert_no_triton_compile(
-        iris_k3moe_latent_input_gather
+    with (
+        torch.cuda.stream(stream),
+        assert_no_triton_compile(iris_k3moe_latent_input_gather),
     ):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
@@ -368,7 +372,11 @@ def _check_latent_gather_routed(
         prepare_k3_communication,
     )
     from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_gather import (
+        iris_k3moe_latent_input_gather,
         iris_k3moe_latent_input_gather_routed,
+    )
+    from tokenspeed_kernel.ops.moe._gluon.kimi3_routing import (
+        _kimi3_packed_sort_kernel,
     )
     from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
         kimi3_sigmoid_bias_topk_sorted,
@@ -379,7 +387,7 @@ def _check_latent_gather_routed(
         group=group,
         rank_in_group=rank,
         staged_max_numel=0,
-        producer_direct_max_numel=64 * (_LATENT + _HIDDEN),
+        producer_direct_max_numel=256 * (_LATENT + _HIDDEN),
         attnres_max_numel=0,
         attnres_max_rows=0,
         enable_lamport=True,
@@ -472,6 +480,11 @@ def _check_latent_gather_routed(
         got_sort, want_sort = valid_sort(routes), valid_sort(want_routes)
         for a, b in zip(got_sort[:3], want_sort[:3], strict=True):
             assert torch.equal(a, b), label
+        if router.shape[0] > 16:
+            assert same(routes[0], want_routes[0]), label
+            assert same(got_sort[3], want_sort[3]), label
+            assert same(shared, want_shared), label
+            return
         torch.testing.assert_close(routes[0], want_routes[0], rtol=2e-7, atol=0)
         torch.testing.assert_close(got_sort[3], want_sort[3], rtol=2e-7, atol=0)
         torch.testing.assert_close(
@@ -484,17 +497,58 @@ def _check_latent_gather_routed(
         if seed not in hidden_rows:
             source = torch.Generator(device=device).manual_seed(seed)
             hidden = torch.randn((rows, _HIDDEN), generator=source, device=device)
+            # The 192-row replay must ignore these larger stale maxima.
+            if rows == 256:
+                hidden[192:] *= 4
             # Zero rows tie every expert's logit: the lower expert goes first.
             hidden[seed % rows] = 0.0
             hidden_rows[seed] = hidden.to(torch.bfloat16)
         return hidden_rows[seed]
 
+    def check_sync():
+        # The bank the next rendezvous reads must remain completely empty.
+        sync = state._latent_fp8_sync
+        epoch = int(sync[-1])
+        bank = sync[:-1].view(2, -1)[epoch & 1]
+        assert (bank == -1).all()
+        return epoch
+
     producer = state.all_reduce
-    for seed, rows in enumerate((8, 2, 16, 6, 3, 12, 8, 5, 4, 15, 8)):
+    # Alternate the narrow gather, self-sort and helper sort on one scratch.
+    for seed, rows in enumerate(
+        (
+            8,
+            2,
+            16,
+            17,
+            6,
+            32,
+            33,
+            48,
+            3,
+            64,
+            65,
+            84,
+            12,
+            128,
+            129,
+            168,
+            192,
+            255,
+            256,
+            8,
+            5,
+            4,
+            15,
+            8,
+        )
+    ):
         hidden = hidden_for(rows, seed)
         quantize = seed % 3 != 1
         want = reference(hidden, quantize)
+        epoch = check_sync()
         check(fused(hidden, quantize), want, f"rows={rows} seed={seed}")
+        assert check_sync() == epoch + int(quantize and rows <= 16)
         # Interleave with the MoE all-reduce, which shares the mailbox tiles.
         reduce_rows = min(rows, 6)
         outputs = producer.acquire_outputs(
@@ -505,22 +559,23 @@ def _check_latent_gather_routed(
         reduced = state.reduce_moe(outputs)
         assert torch.equal(reduced[0], torch.full_like(reduced[0], 8.0))
     assert not state.can_latent_input_gather_routed(
-        hidden_for(17, 300), weight, routing, down_weight, None
+        hidden_for(257, 300), weight, routing, down_weight, None
     )
     torch.cuda.synchronize()
     dist.barrier(group=group, device_ids=[rank])
 
     # Captured decode layers with one rank late, sharing the routing scratch
     # with the separate routing kernel.
-    layers = 6
+    sizes = (8, 12, 8, 24, 48, 168, 84, 24, 8, 16, 256, 96, 192, 12)
+    layers = len(sizes)
     shared_routing = K3MoeRouting(bias, 1.0, True, block_size, reference_scratch)
     expected = [
-        reference(hidden_for(8 + layer % 2 * 4, 400 + layer), layer % 3 != 2)
+        reference(hidden_for(sizes[layer], 400 + layer), layer % 3 != 2)
         for layer in range(layers)
     ]
 
     def captured(layer):
-        hidden = hidden_for(8 + layer % 2 * 4, 400 + layer)
+        hidden = hidden_for(sizes[layer], 400 + layer)
         if layer % 2:
             return reference(hidden, layer % 3 != 2)
         router, routed, routes, shared, fp8 = state.latent_input_gather_routed(
@@ -544,8 +599,13 @@ def _check_latent_gather_routed(
     dist.barrier(group=group, device_ids=[rank])
     snapshots = None
     stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream), assert_no_triton_compile(
-        iris_k3moe_latent_input_gather_routed
+    with (
+        torch.cuda.stream(stream),
+        assert_no_triton_compile(
+            iris_k3moe_latent_input_gather_routed,
+            iris_k3moe_latent_input_gather,
+            _kimi3_packed_sort_kernel,
+        ),
     ):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
@@ -560,6 +620,7 @@ def _check_latent_gather_routed(
     for _ in range(3):
         graph.replay()
         torch.cuda.synchronize()
+        check_sync()
         for layer, (snapshot, want) in enumerate(zip(snapshots, expected, strict=True)):
             router, routed, *rest = snapshot
             fp8 = tuple(rest[:2]) if layer % 3 != 2 else None

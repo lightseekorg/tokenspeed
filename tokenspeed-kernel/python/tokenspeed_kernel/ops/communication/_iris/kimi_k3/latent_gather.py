@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_route import (
     _k3_shared_down_tile,
 )
 from tokenspeed_kernel.ops.communication._iris.synchronization import wait_vmem
+from tokenspeed_kernel.ops.moe._gluon.kimi3_routing import _k3_latent_fp8_slots
 
 K3_LATENT_GATHER_ROW_WORDS = gl.constexpr(512)
 
@@ -89,20 +90,16 @@ def _k3_latent_publish(
 
 
 @gluon.jit
-def _k3_latent_fp8_slots(sync_ptr, MAX_ROWS: gl.constexpr):
-    """This launch's rendezvous slots and its successor's.
-
-    ``sync_ptr`` holds two banks of MAX_ROWS slots, then the launch epoch,
-    whose parity picks this launch's bank.
-    """
-    parity = gl.load(sync_ptr + 2 * MAX_ROWS) & 1
-    return sync_ptr + parity * MAX_ROWS, sync_ptr + (1 - parity) * MAX_ROWS
+def _k3_latent_row_max(payload, routed):
+    low = (payload << 16).to(gl.float32, bitcast=True)
+    high = (payload & 0xFFFF0000).to(gl.float32, bitcast=True)
+    magnitude = gl.where(routed, gl.maximum(gl.abs(low), gl.abs(high)), 0.0)
+    return gl.max(gl.max(magnitude, 1), 0).to(gl.int32, bitcast=True)
 
 
 @gluon.jit
 def _k3_latent_publish_row_max(
-    payload,
-    routed,
+    row_max,
     slots,
     row,
     MAX_ROWS: gl.constexpr,
@@ -113,10 +110,6 @@ def _k3_latent_publish_row_max(
     ``slots`` hold -1 while empty, so the non-negative FP32 bits of a maximum
     are their own flag.
     """
-    low = (payload << 16).to(gl.float32, bitcast=True)
-    high = (payload & 0xFFFF0000).to(gl.float32, bitcast=True)
-    magnitude = gl.where(routed, gl.maximum(gl.abs(low), gl.abs(high)), 0.0)
-    row_max = gl.max(gl.max(magnitude, 1), 0).to(gl.int32, bitcast=True)
     slots_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     slot = gl.arange(0, MAX_ROWS, layout=slots_layout)
     gl.amd.cdna4.buffer_store(
@@ -216,6 +209,7 @@ def _k3_latent_gather_row(
     FP8_MAX: gl.constexpr,
     MAX_ROWS: gl.constexpr,
     SKIP_ROUTER: gl.constexpr = False,
+    DEFER_FP8: gl.constexpr = False,
 ):
     """Wait for, copy out and clear every rank's words of ``row``.
 
@@ -265,7 +259,14 @@ def _k3_latent_gather_row(
     is_router = first < ROUTER_LOCAL
     routed = valid & (~is_router)[:, None]
     if QUANTIZE:
-        _k3_latent_publish_row_max(payload, routed, current, row, MAX_ROWS, NUM_WARPS)
+        row_max = _k3_latent_row_max(payload, routed)
+        if DEFER_FP8:
+            # The packed sort reads these rows by stream order. Leave the
+            # epoch and current bank untouched. The next rendezvous clears
+            # every slot of successor before it becomes current again.
+            gl.store(successor + row, row_max)
+        else:
+            _k3_latent_publish_row_max(row_max, current, row, MAX_ROWS, NUM_WARPS)
     gl.amd.cdna4.buffer_store(
         gl.full_like(payload, 0x80000000), words_ptr, mailbox, mask=valid, cache=".wt"
     )
@@ -296,7 +297,7 @@ def _k3_latent_gather_row(
     gl.barrier()
     gl.store(epochs + row * 2, ((low_stage + 1) % 3).to(gl.int32))
     gl.store(epochs + row * 2 + 1, ((high_stage + 1) % 3).to(gl.int32))
-    if QUANTIZE:
+    if QUANTIZE and not DEFER_FP8:
         _k3_latent_quantize_row(
             payload,
             routed,
@@ -378,8 +379,8 @@ def _k3_latent_publish_latent(
     MAX_ELEMENTS: gl.constexpr,
     PEER_SIGNAL_STORE_CACHE: gl.constexpr,
     NUM_WARPS: gl.constexpr,
+    BLOCK_N: gl.constexpr = 128,
 ):
-    BLOCK_N: gl.constexpr = 128
     # Latent columns in pairs, so each published word is one store.
     pair_layout: gl.constexpr = gl.BlockedLayout(
         [1, 2], [64, 1], [NUM_WARPS, 1], [1, 0]
@@ -435,11 +436,13 @@ def _k3_latent_shared_input(
     NUM_WARPS: gl.constexpr,
     down_sync=None,
     ARRIVE: gl.constexpr = False,
+    BLOCK_N: gl.constexpr = 128,
 ):
     """Write one SiTU tile; with ARRIVE, write through and count it at ``down_sync``."""
-    BLOCK_N: gl.constexpr = 128
     # The shared SiTU input, as gluon_latent_input_small_batch_epilogue_gfx950.
-    layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    layout: gl.constexpr = gl.BlockedLayout(
+        [max(1, BLOCK_N // 256)], [64], [NUM_WARPS], [0]
+    )
     column = tile * BLOCK_N + gl.arange(0, BLOCK_N, layout=layout)
     mask = column < SHARED_N
     gate_base = base + ROUTER_N + LATENT_N + column
@@ -505,6 +508,7 @@ def iris_k3moe_latent_input_gather(
     QUANTIZE: gl.constexpr = False,
     MIN_AMAX: gl.constexpr = 1.0e-12,
     FP8_MAX: gl.constexpr = 448.0,
+    DEFER_FP8: gl.constexpr = False,
 ):
     """Sum the K splits of this rank's columns, publish and gather the rows.
 
@@ -525,12 +529,18 @@ def iris_k3moe_latent_input_gather(
     banks of MAX_ROWS int32 slots and the launch epoch
     (``_k3_latent_fp8_slots``), the bank the next launch reads empty (-1), as
     the launch leaves them.
+
+    With DEFER_FP8 the inactive bank holds the gathered row maxima.
+    The packed sort that follows quantizes from the gathered rows. Its
+    gather uses 256 latent columns and 512 SiTU columns per program.
     """
     BLOCK_N: gl.constexpr = 128
+    LATENT_BLOCK: gl.constexpr = 256 if DEFER_FP8 else 128
+    SITU_BLOCK: gl.constexpr = 512 if DEFER_FP8 else 128
     ROUTER_LOCAL: gl.constexpr = ROUTER_N // WORLD_SIZE
     LATENT_LOCAL: gl.constexpr = LATENT_N // WORLD_SIZE
-    LATENT_TILES: gl.constexpr = (LATENT_LOCAL + BLOCK_N - 1) // BLOCK_N
-    SHARED_TILES: gl.constexpr = SHARED_N // BLOCK_N
+    LATENT_TILES: gl.constexpr = gl.cdiv(LATENT_LOCAL, LATENT_BLOCK)
+    SHARED_TILES: gl.constexpr = gl.cdiv(SHARED_N, SITU_BLOCK)
     PER_ROW: gl.constexpr = 1 + LATENT_TILES + SHARED_TILES
     gl.static_assert(WORLD_SIZE == 8 and ROUTER_LOCAL <= BLOCK_N)
     gl.static_assert(ROUTER_N % WORLD_SIZE == 0 and LATENT_LOCAL % 32 == 0)
@@ -561,6 +571,7 @@ def iris_k3moe_latent_input_gather(
             MIN_AMAX,
             FP8_MAX,
             MAX_ROWS,
+            DEFER_FP8=DEFER_FP8,
         )
     elif job == 0:
         _k3_latent_publish_router(
@@ -596,6 +607,7 @@ def iris_k3moe_latent_input_gather(
             MAX_ELEMENTS,
             PEER_SIGNAL_STORE_CACHE,
             NUM_WARPS,
+            BLOCK_N=LATENT_BLOCK,
         )
     else:
         _k3_latent_shared_input(
@@ -613,6 +625,7 @@ def iris_k3moe_latent_input_gather(
             SHARED_N,
             HAS_LINEAR_BETA,
             NUM_WARPS,
+            BLOCK_N=SITU_BLOCK,
         )
 
 

@@ -72,8 +72,8 @@ _K3_LAMPORT_MAX_ROWS = 7
 # The latent gather's input stays replicated under a row-sharded tail, so it
 # also serves 48 requests' 6-token verify.
 _K3_LATENT_GATHER_MAX_ROWS = 288
-# The latent gather routes up to this many rows; wider batches take the separate
-# routing launch.
+# Through this many rows, project the whole router on every rank and route
+# in the gather. Wider batches shard the router and sort in a second launch.
 _K3_LATENT_ROUTED_MAX_ROWS = 16
 # The FP8 scale rendezvous spans its slots with gl.arange, so a power of two.
 _K3_LATENT_SYNC_ROWS = 1 << (_K3_LATENT_GATHER_MAX_ROWS - 1).bit_length()
@@ -419,7 +419,8 @@ class K3IrisState:
                 base + offset for base in peers.addresses[:8]
             )
         # FP8 scale rendezvous: two banks of -1 row maxima, then the launch epoch;
-        # every launch empties the bank its successor reads.
+        # every rendezvous empties the bank its successor reads. Deferred
+        # quantization can borrow the inactive bank without advancing the epoch.
         self._latent_fp8_sync = (
             torch.cat(
                 (
@@ -941,30 +942,11 @@ class K3IrisState:
         ``(fp8, scale)`` as the gfx950 MoE's dynamic per-tensor quantizer
         computes them.
         """
-        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
-            iris_arch_policy,
-        )
-        from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_gather import (
-            iris_k3moe_latent_input_gather,
-        )
-        from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (
-            latent_input_small_batch as small_batch,
-        )
-        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
-            _DYNAMIC_FP8_E4M3_MAX,
-            _DYNAMIC_FP8_MIN_AMAX,
-        )
-
         assert self.can_latent_input_gather(hidden_states, packed_weight)
         if beta <= 0.0 or (linear_beta is not None and linear_beta <= 0.0):
             raise ValueError("SiTU beta values must be positive")
         rows = hidden_states.shape[0]
-        world_size = self.all_reduce.world_size
-        rank = self.all_reduce.rank_in_group
         device = hidden_states.device
-        block = small_batch._BLOCK_N
-        latent_tiles = -(-(_K3_LATENT // world_size) // block)
-        shared_tiles = 2 * _K3_SHARED // block
         partials, split_k, split_stride = self._latent_input_partials(
             hidden_states, packed_weight, all_router_columns=False
         )
@@ -982,9 +964,67 @@ class K3IrisState:
             routed_scale = torch.empty(1, dtype=torch.float32, device=device)
         else:
             routed_fp8, routed_scale = routed_out, router_out
+        self._launch_latent_gather(
+            partials,
+            split_k,
+            split_stride,
+            router_out,
+            routed_out,
+            shared_out,
+            beta,
+            linear_beta,
+            routed_fp8,
+            routed_scale,
+            quantize,
+            defer_fp8=False,
+        )
+        if quantize:
+            return router_out, routed_out, shared_out, (routed_fp8, routed_scale)
+        return router_out, routed_out, shared_out
+
+    def _launch_latent_gather(
+        self,
+        partials,
+        split_k,
+        split_stride,
+        router_out,
+        routed_out,
+        shared_out,
+        beta,
+        linear_beta,
+        routed_fp8,
+        routed_scale,
+        quantize: bool,
+        *,
+        defer_fp8: bool,
+    ) -> None:
+        """Sum partials and gather. Optionally defer FP8 to the packed sort."""
+        from tokenspeed_kernel.ops.communication._iris.all_reduce import (
+            iris_arch_policy,
+        )
+        from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_gather import (
+            iris_k3moe_latent_input_gather,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.fp16 import (
+            latent_input_small_batch as small_batch,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.quantize import (
+            _DYNAMIC_FP8_E4M3_MAX,
+            _DYNAMIC_FP8_MIN_AMAX,
+        )
+
+        rows = router_out.shape[0]
+        world_size = self.all_reduce.world_size
+        rank = self.all_reduce.rank_in_group
+        # Larger tiles fill the four waves with useful columns when
+        # quantization moves out of the receiving programs.
+        latent_block = 256 if defer_fp8 else small_batch._BLOCK_N
+        shared_block = 512 if defer_fp8 else small_batch._BLOCK_N
+        latent_tiles = -(-(_K3_LATENT // world_size) // latent_block)
+        shared_tiles = -(-_K3_SHARED // shared_block)
         lamport = self.lamport
         iris_k3moe_latent_input_gather[
-            (rows * (1 + latent_tiles + shared_tiles // 2) + rows,)
+            (rows * (1 + latent_tiles + shared_tiles) + rows,)
         ](
             partials,
             shared_out,
@@ -1012,14 +1052,12 @@ class K3IrisState:
             PEER_SIGNAL_STORE_CACHE=iris_arch_policy().peer_signal_store,
             NUM_WARPS=4,
             QUANTIZE=quantize,
+            DEFER_FP8=defer_fp8,
             MIN_AMAX=_DYNAMIC_FP8_MIN_AMAX,
             FP8_MAX=_DYNAMIC_FP8_E4M3_MAX,
             MAX_ROWS=_K3_LATENT_SYNC_ROWS,
             num_warps=4,
         )
-        if quantize:
-            return router_out, routed_out, shared_out, (routed_fp8, routed_scale)
-        return router_out, routed_out, shared_out
 
     def _latent_input_partials(
         self,
@@ -1122,6 +1160,9 @@ class K3IrisState:
         from tokenspeed_kernel.ops.communication._iris.kimi_k3.latent_route import (
             K3_ROUTE_SCRATCH_WORDS,
         )
+        from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
+            _can_pack_kimi3_sort,
+        )
 
         if not self.can_latent_input_gather(hidden_states, packed_weight):
             return False
@@ -1129,7 +1170,10 @@ class K3IrisState:
         device = hidden_states.device
         block_size = routing.block_size
         return (
-            rows <= _K3_LATENT_ROUTED_MAX_ROWS
+            (
+                rows <= _K3_LATENT_ROUTED_MAX_ROWS
+                or _can_pack_kimi3_sort(rows, block_size, routing.scratch)
+            )
             and block_size > 0
             and not block_size & (block_size - 1)
             and all(
@@ -1169,11 +1213,15 @@ class K3IrisState:
     ) -> tuple:
         """``latent_input_gather`` with routing and the shared projection.
 
-        Every rank also projects all router columns, so each routes its
+        Through 16 rows each rank projects all router columns, routing its
         replicated rows while their latent is gathered, as
         ``kimi3_sigmoid_bias_topk_sorted`` does with ``routing``, and the
         same launch writes the shared SiTU input's down projection by
         ``down_weight`` (``[7168, 768]``) into ``down_out`` or a new tensor.
+
+        For 17–256 rows each rank projects its eighth of the router. The
+        packed sort carries the shared projection and quantizes the latent
+        from the gather's row maxima, avoiding a wait across receiving rows.
 
         Returns ``(router_logits, routed_input, routes, shared_partial,
         routed_fp8)``: the logits and latent as ``latent_input_gather``,
@@ -1207,8 +1255,9 @@ class K3IrisState:
         latent_tiles = -(-(_K3_LATENT // world_size) // block)
         situ_tiles = _K3_SHARED // block
         down_tiles = _K3_HIDDEN // 64
+        packed_sort = rows > _K3_LATENT_ROUTED_MAX_ROWS
         partials, split_k, split_stride = self._latent_input_partials(
-            hidden_states, packed_weight, all_router_columns=True
+            hidden_states, packed_weight, all_router_columns=not packed_sort
         )
         router_out = torch.empty((rows, _K3_ROUTER), dtype=torch.float32, device=device)
         routed_out = torch.empty(
@@ -1240,6 +1289,59 @@ class K3IrisState:
             (-(-capacity // block_size),), dtype=torch.int32, device=device
         )
         num_valid_ids = torch.empty((2,), dtype=torch.int32, device=device)
+        sorted_routes = (
+            topk_weights,
+            topk_ids,
+            sorted_ids,
+            sorted_weights,
+            sorted_expert_ids,
+            num_valid_ids,
+        )
+        result = (
+            router_out,
+            routed_out,
+            sorted_routes,
+            down_out,
+            (routed_fp8, routed_scale) if quantize else None,
+        )
+        if packed_sort:
+            from tokenspeed_kernel.ops.moe._triton.kimi3_sigmoid_topk import (
+                _launch_kimi3_packed_sort,
+            )
+
+            self._launch_latent_gather(
+                partials,
+                split_k,
+                split_stride,
+                router_out,
+                routed_out,
+                situ,
+                beta,
+                linear_beta,
+                routed_fp8,
+                routed_scale,
+                quantize,
+                defer_fp8=quantize,
+            )
+            _launch_kimi3_packed_sort(
+                router_out,
+                routing.correction_bias,
+                routing.scratch,
+                sorted_routes,
+                situ,
+                down_weight,
+                down_out,
+                routing.routed_scaling_factor,
+                routing.normalize_topk_weights,
+                routed=routed_out if quantize else None,
+                fp8_sync=self._latent_fp8_sync if quantize else None,
+                fp8=routed_fp8 if quantize else None,
+                scale_ptr=routed_scale if quantize else None,
+                min_amax=_DYNAMIC_FP8_MIN_AMAX,
+                fp8_max=_DYNAMIC_FP8_E4M3_MAX,
+            )
+            return result
+
         lamport = self.lamport
         iris_k3moe_latent_input_gather_routed[
             (rows * (1 + latent_tiles + situ_tiles) + down_tiles + rows,)
@@ -1292,21 +1394,7 @@ class K3IrisState:
             FP8_MAX=_DYNAMIC_FP8_E4M3_MAX,
             num_warps=4,
         )
-        sorted_routes = (
-            topk_weights,
-            topk_ids,
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
-        )
-        return (
-            router_out,
-            routed_out,
-            sorted_routes,
-            down_out,
-            (routed_fp8, routed_scale) if quantize else None,
-        )
+        return result
 
     def moe_row_sharded_inputs(
         self,

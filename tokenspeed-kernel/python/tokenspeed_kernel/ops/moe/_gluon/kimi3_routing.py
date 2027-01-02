@@ -328,6 +328,55 @@ def _k3_selected_weights(scores, ids, NORMALIZE: gl.constexpr, SCALE: gl.constex
     return weights * SCALE
 
 
+@gluon.jit
+def _k3_latent_fp8_slots(sync_ptr, MAX_ROWS: gl.constexpr):
+    """This launch's rendezvous slots and its successor's.
+
+    ``sync_ptr`` holds two banks of MAX_ROWS slots, then the launch epoch,
+    whose parity picks this launch's bank.
+    """
+    parity = gl.load(sync_ptr + 2 * MAX_ROWS) & 1
+    return sync_ptr + parity * MAX_ROWS, sync_ptr + (1 - parity) * MAX_ROWS
+
+
+@gluon.jit
+def _k3_quantize_latent(
+    routed,
+    fp8_sync,
+    fp8,
+    scale_ptr,
+    row,
+    rows,
+    MIN_AMAX: gl.constexpr,
+    FP8_MAX: gl.constexpr,
+    FP8_SLOTS: gl.constexpr,
+):
+    """Quantize one gathered row using the same tensor scale as the gather."""
+    pairs: gl.constexpr = gl.BlockedLayout([4], [64], [4], [0])
+    slots: gl.constexpr = gl.BlockedLayout([1], [64], [4], [0])
+    cols = gl.arange(0, 2048, pairs)
+    slot = gl.arange(0, 256, slots)
+    index = row * 1792 + cols
+    # All row maxima are nonnegative FP32 bits. Repeating this reduction
+    # across rows lets the workgroups run independently of one another.
+    _, maxima = _k3_latent_fp8_slots(fp8_sync, FP8_SLOTS)
+    bits = gl.load(maxima + slot, mask=slot < rows, other=0)
+    words = gl.amd.cdna4.buffer_load(
+        routed.to(gl.pointer_type(gl.uint32)), index, mask=cols < 1792
+    )
+    scale = gl.maximum(gl.max(bits, 0).to(gl.float32, bitcast=True), MIN_AMAX) / FP8_MAX
+    if row == 0:
+        gl.store(scale_ptr, scale)
+    low = (words << 16).to(gl.float32, bitcast=True)
+    high = (words & 0xFFFF0000).to(gl.float32, bitcast=True)
+    lo = (low / scale).to(gl.float8e4nv).to(gl.uint8, bitcast=True)
+    hi = (high / scale).to(gl.float8e4nv).to(gl.uint8, bitcast=True)
+    packed = lo.to(gl.uint16) | (hi.to(gl.uint16) << 8)
+    gl.amd.cdna4.buffer_store(
+        packed, fp8.to(gl.pointer_type(gl.uint16)), index, mask=cols < 1792
+    )
+
+
 @gluon.jit(do_not_specialize=["rows", "out_stride"])
 def _kimi3_packed_sort_kernel(
     logits,
@@ -348,11 +397,34 @@ def _kimi3_packed_sort_kernel(
     NORMALIZE: gl.constexpr,
     SELF_OFFSET: gl.constexpr,
     BLOCK_M: gl.constexpr,
+    routed=None,
+    fp8_sync=None,
+    FP8_SLOTS: gl.constexpr = 0,
+    fp8=None,
+    scale_ptr=None,
+    MIN_AMAX: gl.constexpr = 1.0e-12,
+    FP8_MAX: gl.constexpr = 448.0,
 ):
     """Exchange top-16 ids or complete routes in the existing sort scratch."""
     gl.static_assert(BLOCK_M == 32 or BLOCK_M == 64 or BLOCK_M == 128 or BLOCK_M == 256)
     row = gl.program_id(0)
     helpers = gl.cdiv(rows, 16) if BLOCK_M == 256 else 0
+    if fp8_sync is not None:
+        PROJECTIONS: gl.constexpr = (7168 // 64) * gl.cdiv(BLOCK_M, 128)
+        first = rows + helpers + PROJECTIONS
+        if row >= first:
+            _k3_quantize_latent(
+                routed,
+                fp8_sync,
+                fp8,
+                scale_ptr,
+                row - first,
+                rows,
+                MIN_AMAX,
+                FP8_MAX,
+                FP8_SLOTS,
+            )
+            return
     if row >= rows + helpers:
         _k3_down_columns(
             hidden, weight, out, out_stride, rows, row - rows - helpers, BLOCK_M

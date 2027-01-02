@@ -750,6 +750,79 @@ def kimi3_sorted_routing_fuses_shared_down(
     )
 
 
+def _can_pack_kimi3_sort(rows: int, block_size: int, scratch: torch.Tensor) -> bool:
+    # Keep every producer resident for the packed exchange. Its widest
+    # bucket reuses the general masks as naturally aligned 64-bit pairs.
+    return (
+        17 <= rows <= 256
+        and block_size == 16
+        and rows <= current_platform().sm_count
+        and (rows <= 128 or scratch.storage_offset() % 2 == 0)
+    )
+
+
+def _launch_kimi3_packed_sort(
+    router_logits,
+    correction_bias,
+    scratch,
+    routes,
+    shared_hidden,
+    shared_weight,
+    shared_out,
+    routed_scaling_factor,
+    normalize_topk_weights,
+    *,
+    routed=None,
+    fp8_sync=None,
+    fp8=None,
+    scale_ptr=None,
+    min_amax=1.0e-12,
+    fp8_max=448.0,
+):
+    """Launch a validated TP8 sort, optionally quantizing gathered latent rows."""
+    rows = router_logits.shape[0]
+    (
+        topk_weights,
+        topk_ids,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+    ) = routes
+    helpers = triton.cdiv(rows, 16) if rows > 128 else 0
+    projections = triton.cdiv(rows, 128) * (7168 // 64)
+    quantizers = rows if fp8_sync is not None else 0
+    _kimi3_packed_sort_kernel[(rows + helpers + projections + quantizers,)](
+        router_logits,
+        correction_bias,
+        topk_ids,
+        topk_weights,
+        sorted_ids,
+        sorted_weights,
+        sorted_expert_ids,
+        num_valid_ids,
+        scratch,
+        shared_hidden,
+        shared_weight,
+        shared_out,
+        shared_out.stride(0),
+        rows,
+        SCALE=float(routed_scaling_factor),
+        NORMALIZE=normalize_topk_weights,
+        SELF_OFFSET=896 * _SORTED_ROW_WORDS + 16,
+        BLOCK_M=triton.next_power_of_2(rows),
+        routed=routed,
+        fp8_sync=fp8_sync,
+        FP8_SLOTS=fp8_sync.numel() // 2 if fp8_sync is not None else 0,
+        fp8=fp8,
+        scale_ptr=scale_ptr,
+        MIN_AMAX=min_amax,
+        FP8_MAX=fp8_max,
+        num_warps=4,
+        waves_per_eu=1,
+    )
+
+
 def kimi3_sigmoid_bias_topk_sorted(
     router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -871,39 +944,28 @@ def kimi3_sigmoid_bias_topk_sorted(
             shared_block_m = _SHARED_DOWN_CHUNK_ROWS
             shared_block_k = _SHARED_DOWN_CHUNK_BLOCK_K
         shared_tiles = shared_column_tiles * triton.cdiv(rows, shared_block_m)
-    # Keep every producer resident for the packed exchange. Its widest
-    # bucket reuses the general masks as naturally aligned 64-bit pairs.
     if (
-        17 <= rows <= 256
-        and block_size == 16
-        and shared_width == 768
+        shared_width == 768
         and shared_weight.shape[0] == 7168
-        and rows <= current_platform().sm_count
-        and (rows <= 128 or scratch.storage_offset() % 2 == 0)
+        and _can_pack_kimi3_sort(rows, block_size, scratch)
     ):
-        packed_helpers = triton.cdiv(rows, 16) if rows > 128 else 0
-        projections = triton.cdiv(rows, 128) * (7168 // 64)
-        _kimi3_packed_sort_kernel[(rows + packed_helpers + projections,)](
+        _launch_kimi3_packed_sort(
             router_logits,
             correction_bias,
-            topk_ids,
-            topk_weights,
-            sorted_ids,
-            sorted_weights,
-            sorted_expert_ids,
-            num_valid_ids,
             scratch,
+            (
+                topk_weights,
+                topk_ids,
+                sorted_ids,
+                sorted_weights,
+                sorted_expert_ids,
+                num_valid_ids,
+            ),
             shared_hidden,
             shared_weight,
             shared_out,
-            shared_out_stride,
-            rows,
-            SCALE=float(routed_scaling_factor),
-            NORMALIZE=normalize_topk_weights,
-            SELF_OFFSET=896 * _SORTED_ROW_WORDS + 16,
-            BLOCK_M=triton.next_power_of_2(rows),
-            num_warps=4,
-            waves_per_eu=1,
+            routed_scaling_factor,
+            normalize_topk_weights,
         )
     else:
         _kimi3_sigmoid_bias_topk_sorted_kernel[(rows + shared_tiles + helpers,)](
