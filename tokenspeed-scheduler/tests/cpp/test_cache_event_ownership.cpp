@@ -24,17 +24,8 @@
 #include <memory>
 
 #include "cache_event_test_sink.h"
+#include "cache_test_access.h"
 #include "integration_test_helper.h"
-
-namespace tokenspeed {
-
-// Place the real owner at the wire rollover boundary without issuing 2^32
-// transfers. The test below still creates and retires its actual tickets.
-struct TierTransferManagerTestAccess {
-    static void SetNextOperation(TierTransferManager& manager, std::uint64_t value) { manager.next_op_id_ = value; }
-};
-
-}  // namespace tokenspeed
 
 namespace tokenspeed::test {
 

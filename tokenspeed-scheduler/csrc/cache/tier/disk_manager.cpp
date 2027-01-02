@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -151,7 +152,7 @@ void DiskTransferManager::resetIdleScanBackoff() noexcept {
     consecutive_empty_scans_ = 0;
     consecutive_empty_wakeups_ = 0;
     idle_scan_backoff_ticks_ = 0;
-    repair_scan_resume_epoch_.reset();
+    repair_scan_resume_cursor_.reset();
 }
 
 std::uint64_t DiskTransferManager::nextId() {
@@ -190,7 +191,9 @@ bool DiskTransferManager::HasReadCredits() const {
 std::size_t DiskTransferManager::heldHostBlocks(DiskOpKind kind) const {
     std::size_t count = 0;
     for (const auto& [id, ticket] : operations_) {
-        if (ticket.kind == kind) count += ticket.host_blocks.size() + ticket.cleaning_sources.size();
+        if (ticket.kind == kind) {
+            count += ticket.host_blocks.size() + ticket.cleaning_sources.size() + ticket.warm_host.size();
+        }
     }
     return count;
 }
@@ -203,6 +206,9 @@ std::vector<const CacheBlockRef*> DiskTransferManager::HeldHostBlockRefs() const
         }
         for (const CacheBlockRef& block : ticket.host_blocks) {
             if (block) refs.push_back(&block);
+        }
+        for (const auto& block : ticket.warm_host) {
+            if (block.ref) refs.push_back(&block.ref);
         }
     }
     return refs;
@@ -263,15 +269,31 @@ DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const Pro
     const std::size_t available_blocks = limit - held;
     const auto max_op_blocks = static_cast<std::size_t>(config_.max_blocks_per_operation);
     StorageReservation reservation =
-        coordinator_.Storage().ReserveDiskPrefix(prompt, hits, std::min(available_blocks, max_op_blocks));
+        coordinator_.Storage().ReserveDiskPrefix(prompt, hits,
+                                                 DiskReadBudget{.available_host_blocks = available_blocks,
+                                                                .max_host_blocks = limit,
+                                                                .max_transfer_blocks = max_op_blocks,
+                                                                .min_tokens = local_tokens});
     if (reservation.keys.empty() || reservation.num_tokens <= local_tokens) {
-        // If Host-block credits were partially consumed by other in-flight
-        // operations, let the caller retry once credits return.
-        return {.retryable = available_blocks < max_op_blocks && held > 0};
+        // Report a transient shortage only when freeing held Host credits
+        // could fit an extending boundary within both the transfer limit and
+        // the full Host credit budget.
+        const bool transient_host_shortage =
+            held > 0 && reservation.min_shortfall_host_blocks > 0 && reservation.min_shortfall_host_blocks <= limit;
+        return {.retryable = transient_host_shortage};
+    }
+    std::vector<std::string> prefix_hashes;
+    if (coordinator_.Store().UsesSlru()) {
+        const auto full_pages =
+            static_cast<std::size_t>(reservation.num_tokens / coordinator_.Store().PrefixGranularity());
+        const auto pages = prompt.prefix_hashes.first(std::min(full_pages, prompt.prefix_hashes.size()));
+        prefix_hashes.assign(pages.begin(), pages.end());
     }
     Ticket ticket{.kind = DiskOpKind::kRead,
                   .keys = std::move(reservation.keys),
                   .host_blocks = std::move(reservation.blocks),
+                  .warm_host = std::move(reservation.warm_host),
+                  .prefix_hashes = std::move(prefix_hashes),
                   .disk_blocks = std::move(reservation.sources),
                   .tail_prior = std::move(reservation.tail_prior),
                   .tail = std::move(reservation.tail),
@@ -310,6 +332,7 @@ void DiskTransferManager::Disable() {
 }
 
 void DiskTransferManager::StartCleaning() {
+    last_repair_scan_entries_visited_ = 0;
     if (disabled_) return;
     if (write_backoff_ticks_remaining_ > 0) {
         --write_backoff_ticks_remaining_;
@@ -342,7 +365,7 @@ void DiskTransferManager::StartCleaning() {
     if (idle_scan_backoff_ticks_ > 0) {
         if (consecutive_empty_wakeups_ < kMaxImmediateEmptyWakeups && cleaningWakeStateChanged()) {
             idle_scan_backoff_ticks_ = 0;
-            repair_scan_resume_epoch_.reset();
+            repair_scan_resume_cursor_.reset();
             woke_from_signal = true;
         } else {
             --idle_scan_backoff_ticks_;
@@ -372,10 +395,11 @@ void DiskTransferManager::StartCleaning() {
         .gates = gates,
         .max_blocks_hint = credits,
         .max_branches_hint = CleaningTicketBuilder::kMaxPlacementAttempts,
-        .repair_scan_resume_epoch = repair_scan_resume_epoch_,
+        .repair_scan_resume_cursor = repair_scan_resume_cursor_,
     };
     const CleaningScanResult scan = coordinator_.VisitHostCleaningBranches(query, builder);
-    repair_scan_resume_epoch_ = scan.next_repair_scan_resume_epoch;
+    repair_scan_resume_cursor_ = scan.next_repair_scan_resume_cursor;
+    last_repair_scan_entries_visited_ = scan.repair_fallback_entries_visited;
 
     CleaningTicketBuilder::Result built = builder.Finish();
     dropped_cleanings_ += built.dropped_cleanings;
@@ -404,6 +428,7 @@ void DiskTransferManager::Quarantine(std::uint64_t op_id) {
     // The operation will never receive a replica completion. Its buffer
     // references stay owned by this ticket, even after the request detaches.
     Ticket& ticket = it->second;
+    ticket.warm_host.clear();
     ticket.recovery_metadata = {};
     ticket.branches.clear();
     ticket.metadata.clear();
@@ -429,9 +454,45 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
             // The Host boundary is atomic: every owner must move every row
             // before publishing Full, SWA and State together with the tail.
             if (!disabled_ && !ticket.detached) {
-                for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
-                    coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
-                                                       /*inherited_metadata=*/std::nullopt);
+                const bool slru_closed_prefix =
+                    coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
+                BoundaryTree::Hold publication;
+                if (coordinator_.Store().UsesSlru() && (!ticket.prefix_hashes.empty() || ticket.tail)) {
+                    publication = coordinator_.Store().Boundaries().LinkPublication(
+                        CompletedPages{.prefix_hashes = ticket.prefix_hashes, .tail = ticket.tail});
+                }
+                if (slru_closed_prefix) {
+                    std::vector<std::size_t> order(ticket.keys.size());
+                    std::iota(order.begin(), order.end(), std::size_t{0});
+                    const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+                    std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
+                        const BoundaryTree::Node* na = boundaries.Find(ticket.keys[a].content_hash);
+                        const BoundaryTree::Node* nb = boundaries.Find(ticket.keys[b].content_hash);
+                        const std::int32_t ta =
+                            na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                        const std::int32_t tb =
+                            nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                        if (ta != tb) {
+                            return ta < tb;
+                        }
+                        const bool ca =
+                            coordinator_.Store().Groups()[ticket.keys[a].group_id].Matcher().IsPrefixClosed();
+                        const bool cb =
+                            coordinator_.Store().Groups()[ticket.keys[b].group_id].Matcher().IsPrefixClosed();
+                        return ca && !cb;
+                    });
+                    CacheStore::PublishBatchContext batch;
+                    for (const std::size_t i : order) {
+                        if (!coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
+                                                                /*inherited_metadata=*/std::nullopt, &batch)) {
+                            ticket.host_blocks[i].reset();
+                        }
+                    }
+                } else {
+                    for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
+                        coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
+                                                           /*inherited_metadata=*/std::nullopt);
+                    }
                 }
                 if (ticket.tail) {
                     coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
@@ -447,6 +508,7 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                 coordinator_.Disk().DropUnreadableEntry(ticket.keys[i], ticket.disk_blocks[i]);
             ticket.host_blocks.clear();
         }
+        ticket.warm_host.clear();
         ticket.disk_blocks.clear();
         // A request still holds the published Host entries until its
         // admission acquires them (the Ready hold); one that gave up let go.
@@ -512,6 +574,7 @@ void DiskTransferManager::detach(std::uint64_t id) noexcept {
     FatalCheck(it != operations_.end() && !it->second.detached, "a Disk lease names an attached operation");
     Ticket& ticket = it->second;
     ticket.detached = true;
+    ticket.warm_host.clear();
     resetIdleScanBackoff();
     if (ticket.completed) {
         operations_.erase(it);

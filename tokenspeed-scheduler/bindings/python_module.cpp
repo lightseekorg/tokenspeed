@@ -1264,6 +1264,10 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                     throw std::invalid_argument(
                         "SharedL2Pool: checkpoint_retention_requests must be set (0 ranks every entry by its own use)");
                 }
+                // The pool always evicts by LRU: refuse a policy it would ignore.
+                if (config.prefix_cache_evict_policy == "slru") {
+                    throw std::invalid_argument("SharedL2Pool: slru is not supported with a shared L2 pool; use lru");
+                }
                 new (self)
                     SharedL2Pool(tokenspeed::MakeSpecsFromConfig(config), config.prefix_granularity,
                                  config.host_group_packing, num_lcm_blocks, headroom_lcm_blocks,

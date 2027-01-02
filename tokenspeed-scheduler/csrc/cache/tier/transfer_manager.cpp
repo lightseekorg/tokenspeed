@@ -21,9 +21,12 @@
 #include "cache/tier/transfer_manager.h"
 
 #include <algorithm>
+#include <deque>
+#include <functional>
 #include <iterator>
 #include <memory_resource>
 #include <numeric>
+#include <queue>
 #include <unordered_set>
 #include <utility>
 
@@ -66,6 +69,7 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     // Derived from write_backs_ on demand rather than mirrored in a second
     // container that would have to be kept in step with it. Candidates join
     // the same set so a key queued twice in one round is stored once.
+    const bool protect_closed_prefix = coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
     std::unordered_set<CacheKey, CacheKeyHash> storing_keys;
     for (const auto& [op_id, write_back] : write_backs_) {
         if (!write_back.publishes_at_ack) {
@@ -75,60 +79,776 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             storing_keys.insert(ticket.key);
         }
     }
+    std::unordered_set<CacheKey, CacheKeyHash> in_flight_keys;
+    if (protect_closed_prefix && !storing_keys.empty()) {
+        in_flight_keys = storing_keys;
+    }
     StoreSources sources;
     for (const auto& candidate : coordinator_.Host().TakePendingStores()) {
         if (auto source = acquireStoreSource(candidate.key, stats, storing_keys, /*pinned_sources=*/nullptr)) {
             appendStoreSource(sources, candidate.key, std::move(source));
         }
     }
-    auto& [keys, device_block_refs, group_ids, buckets] = sources;
-    if (keys.empty()) {
+    if (sources.keys.empty()) {
         return std::nullopt;
     }
 
-    HostCache::HostAllocationBatch host_allocation = coordinator_.Host().AcquireHostCopies(group_ids, buckets);
-    _assert(host_allocation.blocks.size() == keys.size(), "Host allocation result must stay aligned");
-    stats.no_placement += host_allocation.stats.unallocated;
+    // Under Host SLRU with prefix-closed groups:
+    //  1. Reuse verified Host closed-prefix coverage across drains via
+    //     BoundaryTree::IsHostClosedPrefixVerified, stopping every walk at the
+    //     nearest verified boundary or unbacked closed ancestor while pinning
+    //     only the deepest complete resident boundary.
+    //  2. Apply the mandatory closed-prefix check to ALL rows (both closed and
+    //     non-closed State/SWA blocks) so no Host entry is ever placed without
+    //     complete closed coverage at its own boundary and every ancestor.
+    //  3. Preserve publication order across independent boundaries (fitting
+    //     each boundary's closed blocks together, then its queued non-closed
+    //     rows with the boundary's closed unit as parent) and allocate via
+    //     AcquireHostUnits so a failed boundary rolls back its tentative
+    //     victims and skips its descendants and same-boundary non-closed rows
+    //     while unrelated chains in other buckets continue landing.
+    if (!protect_closed_prefix) {
+        last_pending_store_boundary_visits_ = 0;
+        last_pending_store_pin_acquisitions_ = 0;
+        HostCache::HostAllocationBatch host_allocation =
+            coordinator_.Host().AcquireHostCopies(sources.group_ids, sources.buckets);
+        _assert(host_allocation.blocks.size() == sources.group_ids.size(), "Host allocation result must stay aligned");
+        stats.no_placement += host_allocation.stats.unallocated;
+
+        const bool pin_source = guard == StoreSourceGuard::kPinnedUntilAck;
+        std::vector<CacheTransfer> transfers;
+        std::vector<StoreTicket> tickets;
+        transfers.reserve(host_allocation.stats.allocated);
+        tickets.reserve(host_allocation.stats.allocated);
+        for (std::size_t i = 0; i < sources.keys.size(); ++i) {
+            CacheBlockRef& host_block_ref = host_allocation.blocks[i];
+            if (!host_block_ref) {
+                continue;
+            }
+            const GroupAllocator& manager = coordinator_.Allocator(static_cast<std::int32_t>(sources.group_ids[i]));
+            _assert(manager.BucketOf(sources.device_block_refs[i]->Location()) ==
+                        manager.BucketOf(host_block_ref->Location()),
+                    "Host store pairs blocks of different owners");
+            transfers.push_back(CacheTransfer{
+                .group_id = sources.group_ids[i],
+                .source_page = manager.ResolveCacheBlockId(*sources.device_block_refs[i]),
+                .destination_page = manager.ResolveCacheBlockId(*host_block_ref),
+                .content_hash = sources.keys[i].content_hash.ToString(),
+                .page_offset = sources.keys[i].page_offset,
+            });
+            // A stream-ordered store resolves the source page id and lets the
+            // reference go: the forward thread's stream orders the copy ahead of
+            // any later reuse. A pinned store keeps it until the ACK.
+            tickets.push_back(StoreTicket{
+                std::move(sources.keys[i]),
+                pin_source ? std::move(sources.device_block_refs[i]) : CacheBlockRef{},
+                std::move(host_block_ref),
+            });
+            ++stats.blocks[sources.group_ids[i]];
+        }
+        if (transfers.empty()) {
+            return std::nullopt;
+        }
+        const std::uint32_t op_id = nextOpId();
+        const bool inserted =
+            write_backs_
+                .emplace(op_id,
+                         InFlightWriteBack{.guard = guard, .tickets = std::move(tickets), .publishes_at_ack = true})
+                .second;
+        _assert(inserted, "duplicate store op id");
+        ++stats.ops;
+        return WriteBackOperation{
+            .op_id = op_id,
+            .transfers = std::move(transfers),
+            .source_pinned = pin_source,
+        };
+    }
+
+    constexpr std::size_t kInvalidIdx = std::numeric_limits<std::size_t>::max();
+    struct VisitedLocalBoundary {
+        BoundaryTree::Node* parent{nullptr};
+        std::size_t first_seen{kInvalidIdx};
+        bool complete_on_host{false};
+        bool prefix_usable{false};
+        bool has_unbacked_closed_key{false};
+        bool inspected_keys{false};
+        bool walked{false};
+        struct ResidentPin {
+            std::uint32_t group_id{0};
+            CacheBlockRef block;
+        };
+        std::vector<CacheKey> resident_closed_keys;
+        std::vector<ResidentPin> resident_pins;
+        std::vector<CacheKey> in_flight_deps;
+        std::vector<std::size_t> closed_rows;
+        std::vector<std::size_t> nonclosed_rows;
+    };
+
+    const std::size_t num_keys = sources.keys.size();
+    std::vector<bool> is_closed(num_keys, false);
+    std::unordered_set<CacheKey, CacheKeyHash> batch_closed_keys;
+    batch_closed_keys.reserve(num_keys);
+    BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+    std::vector<BoundaryTree::Node*> key_nodes(num_keys, nullptr);
+    std::unordered_set<const BoundaryTree::Node*> batch_closed_nodes;
+    batch_closed_nodes.reserve(num_keys);
+    for (std::size_t i = 0; i < num_keys; ++i) {
+        key_nodes[i] = boundaries.Find(sources.keys[i].content_hash);
+        if (coordinator_.GroupMatcher(static_cast<std::int32_t>(sources.group_ids[i])).IsPrefixClosed()) {
+            is_closed[i] = true;
+            batch_closed_keys.insert(sources.keys[i]);
+            if (key_nodes[i] != nullptr) {
+                batch_closed_nodes.insert(key_nodes[i]);
+            }
+        }
+    }
+
+    std::unordered_map<BoundaryTree::Node*, std::size_t> node_to_idx;
+    node_to_idx.reserve(num_keys);
+    std::vector<BoundaryTree::Node*> visited_nodes;
+    std::vector<VisitedLocalBoundary> visited_entries;
+    visited_nodes.reserve(num_keys);
+    visited_entries.reserve(num_keys);
+    std::vector<std::size_t> key_node_indices(num_keys, kInvalidIdx);
+    std::size_t boundary_visits = 0;
+    std::size_t pin_acquisitions = 0;
+
+    const auto get_or_add_node = [&](BoundaryTree::Node* cur) -> std::size_t {
+        const auto [it, inserted] = node_to_idx.try_emplace(cur, visited_nodes.size());
+        if (inserted) {
+            ++boundary_visits;
+            visited_nodes.push_back(cur);
+            visited_entries.push_back(VisitedLocalBoundary{.parent = cur->parent});
+        }
+        return it->second;
+    };
+    const auto inspect_node_closed_keys = [&](std::size_t idx) {
+        VisitedLocalBoundary& entry = visited_entries[idx];
+        if (entry.inspected_keys) {
+            return;
+        }
+        entry.inspected_keys = true;
+        BoundaryTree::Node* cur = visited_nodes[idx];
+        if (boundaries.IsHostClosedPrefixVerified(*cur)) {
+            entry.complete_on_host = true;
+            entry.prefix_usable = true;
+            return;
+        }
+        const bool has_any_host_closed = cur->ClosedEntries(BoundaryTree::kHost) > 0;
+        if (!has_any_host_closed && in_flight_keys.empty() && !batch_closed_nodes.contains(cur)) {
+            if (coordinator_.Store().NumClosedBoundaryKeys(cur->tail_tokens) > 0) {
+                entry.has_unbacked_closed_key = true;
+            }
+            return;
+        }
+        coordinator_.Store().ForEachClosedBoundaryKey(*cur, [&](std::size_t, const CacheKey& dep_key) {
+            if (has_any_host_closed && coordinator_.Host().ContainsHostCachedBlock(dep_key)) {
+                entry.resident_closed_keys.push_back(dep_key);
+            } else if (in_flight_keys.contains(dep_key)) {
+                entry.in_flight_deps.push_back(dep_key);
+            } else if (batch_closed_keys.contains(dep_key)) {
+                // Covered by this batch (planned whole per boundary below).
+            } else {
+                entry.has_unbacked_closed_key = true;
+            }
+        });
+    };
+
+    // Walk every row's boundary chain up to verified Host coverage OR the
+    // nearest unbacked closed ancestor so gapped streams cost O(1) per drain
+    // instead of walking back to the original gap.
+    for (std::size_t i = 0; i < num_keys; ++i) {
+        if (key_nodes[i] == nullptr) {
+            continue;
+        }
+        for (BoundaryTree::Node* cur = key_nodes[i]; cur != nullptr; cur = cur->parent) {
+            const std::size_t idx = get_or_add_node(cur);
+            if (cur == key_nodes[i]) {
+                key_node_indices[i] = idx;
+            }
+            if (visited_entries[idx].walked) {
+                break;
+            }
+            visited_entries[idx].walked = true;
+            inspect_node_closed_keys(idx);
+            if (visited_entries[idx].complete_on_host || visited_entries[idx].has_unbacked_closed_key) {
+                break;
+            }
+        }
+    }
+
+    // Resolve visited nodes in strict parent-before-child order iteratively so
+    // deep chains cannot overflow the call stack.
+    const auto next_walk_node = [&](std::size_t idx) -> BoundaryTree::Node* { return visited_entries[idx].parent; };
+    std::vector<std::uint8_t> resolved(visited_nodes.size(), 0);
+    std::vector<std::size_t> resolved_order;
+    resolved_order.reserve(visited_nodes.size());
+    std::vector<std::size_t> walk_stack;
+    for (std::size_t start_idx = 0; start_idx < visited_nodes.size(); ++start_idx) {
+        if (resolved[start_idx]) {
+            continue;
+        }
+        walk_stack.clear();
+        std::size_t cur_idx = start_idx;
+        while (cur_idx != kInvalidIdx && !resolved[cur_idx]) {
+            walk_stack.push_back(cur_idx);
+            if (visited_entries[cur_idx].complete_on_host) {
+                break;
+            }
+            BoundaryTree::Node* next = next_walk_node(cur_idx);
+            if (next == nullptr) {
+                break;
+            }
+            const auto pit = node_to_idx.find(next);
+            cur_idx = (pit != node_to_idx.end()) ? pit->second : kInvalidIdx;
+        }
+        for (auto it = walk_stack.rbegin(); it != walk_stack.rend(); ++it) {
+            const std::size_t idx = *it;
+            if (resolved[idx]) {
+                continue;
+            }
+            resolved[idx] = 1;
+            resolved_order.push_back(idx);
+            BoundaryTree::Node* cur = visited_nodes[idx];
+            VisitedLocalBoundary& entry = visited_entries[idx];
+            if (entry.complete_on_host) {
+                continue;
+            }
+            std::size_t parent_idx = kInvalidIdx;
+            if (entry.parent != nullptr) {
+                if (const auto pit = node_to_idx.find(entry.parent); pit != node_to_idx.end()) {
+                    parent_idx = pit->second;
+                }
+            }
+            const std::int32_t span = cur->tail_tokens > 0 ? cur->tail_tokens : coordinator_.PrefixGranularity();
+            const bool unlinked_root =
+                cur->boundary_tokens <= 0 || (cur->boundary_tokens > span && cur->parent == nullptr);
+            if (entry.has_unbacked_closed_key || unlinked_root) {
+                entry.prefix_usable = false;
+                continue;
+            }
+            const bool parent_complete =
+                (entry.parent == nullptr) ? (cur->boundary_tokens > 0)
+                                          : (parent_idx != kInvalidIdx && visited_entries[parent_idx].complete_on_host);
+            const bool self_complete =
+                cur->boundary_tokens > 0 &&
+                cur->ClosedEntries(BoundaryTree::kHost) == coordinator_.Store().NumClosedBoundaryKeys(cur->tail_tokens);
+            if (self_complete && parent_complete) {
+                entry.complete_on_host = true;
+                entry.prefix_usable = true;
+                boundaries.MarkHostClosedPrefixVerified(*cur);
+                continue;
+            }
+            const bool parent_usable = (entry.parent == nullptr)
+                                           ? true
+                                           : (parent_idx != kInvalidIdx && visited_entries[parent_idx].prefix_usable);
+            entry.prefix_usable = parent_usable;
+        }
+    }
+
+    // Apply the mandatory closed-prefix check to ALL rows (closed and
+    // non-closed alike): no Host entry may land without complete prefix-closed
+    // coverage on its own boundary and every strict ancestor.
+    std::vector<std::uint8_t> is_active_boundary(visited_nodes.size(), 0);
+    std::vector<std::size_t> active_boundaries;
+    for (std::size_t i = 0; i < num_keys; ++i) {
+        const std::size_t node_idx = key_node_indices[i];
+        if (node_idx == kInvalidIdx || !visited_entries[node_idx].prefix_usable) {
+            ++stats.no_placement;
+            continue;
+        }
+        if (!is_active_boundary[node_idx]) {
+            is_active_boundary[node_idx] = 1;
+            visited_entries[node_idx].first_seen = i;
+            active_boundaries.push_back(node_idx);
+        }
+        if (is_closed[i]) {
+            visited_entries[node_idx].closed_rows.push_back(i);
+        } else {
+            visited_entries[node_idx].nonclosed_rows.push_back(i);
+        }
+    }
+
+    if (active_boundaries.empty()) {
+        last_pending_store_boundary_visits_ = boundary_visits;
+        last_pending_store_pin_acquisitions_ = 0;
+        return std::nullopt;
+    }
+
+    // Order active boundaries in topological publication order (parents before
+    // children within a chain, publication order across independent chains).
+    // For each boundary, place its closed rows together first, then immediately
+    // give its queued non-closed rows a chance to land before moving to the
+    // next independent boundary. A chain starts under its deepest complete
+    // resident boundary, at which a walk may have stopped: nothing it depends
+    // on is placed above, and what earlier drains verified must not change the
+    // order.
+    std::vector<std::size_t> nearest_active_ancestor(visited_nodes.size(), kInvalidIdx);
+    std::vector<std::uint8_t> ancestor_computed(visited_nodes.size(), 0);
+    std::vector<std::vector<std::size_t>> active_children(visited_nodes.size());
+    std::vector<std::size_t> in_degree(visited_nodes.size(), 0);
+    for (const std::size_t b_idx : active_boundaries) {
+        if (ancestor_computed[b_idx]) {
+            continue;
+        }
+        walk_stack.clear();
+        std::size_t cur_idx = b_idx;
+        while (cur_idx != kInvalidIdx && !ancestor_computed[cur_idx]) {
+            walk_stack.push_back(cur_idx);
+            BoundaryTree::Node* parent = next_walk_node(cur_idx);
+            if (parent == nullptr || visited_entries[cur_idx].complete_on_host) {
+                break;
+            }
+            const auto pit = node_to_idx.find(parent);
+            cur_idx = (pit != node_to_idx.end()) ? pit->second : kInvalidIdx;
+        }
+        for (auto it = walk_stack.rbegin(); it != walk_stack.rend(); ++it) {
+            const std::size_t idx = *it;
+            ancestor_computed[idx] = 1;
+            BoundaryTree::Node* parent = next_walk_node(idx);
+            if (parent == nullptr || visited_entries[idx].complete_on_host) {
+                continue;
+            }
+            const auto pit = node_to_idx.find(parent);
+            if (pit == node_to_idx.end()) {
+                continue;
+            }
+            const std::size_t p_idx = pit->second;
+            const std::size_t anc = is_active_boundary[p_idx] ? p_idx : nearest_active_ancestor[p_idx];
+            nearest_active_ancestor[idx] = anc;
+            if (is_active_boundary[idx] && anc != kInvalidIdx) {
+                active_children[anc].push_back(idx);
+                ++in_degree[idx];
+            }
+        }
+    }
+
+    struct ReadyItem {
+        std::size_t first_seen{0};
+        std::size_t index{0};
+        bool operator>(const ReadyItem& other) const noexcept { return first_seen > other.first_seen; }
+    };
+    std::priority_queue<ReadyItem, std::vector<ReadyItem>, std::greater<>> ready;
+    for (const std::size_t b_idx : active_boundaries) {
+        if (in_degree[b_idx] == 0) {
+            ready.push(ReadyItem{.first_seen = visited_entries[b_idx].first_seen, .index = b_idx});
+        }
+    }
+
+    std::vector<std::size_t> unit_source_rows;
+    std::vector<std::uint32_t> unit_groups;
+    std::vector<std::int32_t> unit_buckets;
+    std::vector<HostCache::HostPlacementUnit> units;
+    std::vector<std::size_t> unit_node_idx;
+    std::vector<std::vector<std::size_t>> unit_children;
+    unit_source_rows.reserve(num_keys);
+    unit_groups.reserve(num_keys);
+    unit_buckets.reserve(num_keys);
+    units.reserve(num_keys);
+    unit_node_idx.reserve(num_keys);
+    unit_children.reserve(num_keys);
+    std::vector<std::size_t> closed_unit_of_node(visited_nodes.size(), HostCache::HostPlacementUnit::kNoParentUnit);
+
+    while (!ready.empty()) {
+        const ReadyItem item = ready.top();
+        ready.pop();
+        const std::size_t b_idx = item.index;
+        const VisitedLocalBoundary& entry = visited_entries[b_idx];
+        const std::size_t anc_idx = nearest_active_ancestor[b_idx];
+        const std::size_t inherited_closed_unit =
+            (anc_idx != kInvalidIdx) ? closed_unit_of_node[anc_idx] : HostCache::HostPlacementUnit::kNoParentUnit;
+        if (!entry.closed_rows.empty()) {
+            const std::size_t unit_idx = units.size();
+            closed_unit_of_node[b_idx] = unit_idx;
+            const std::size_t first_row = unit_source_rows.size();
+            for (const std::size_t row : entry.closed_rows) {
+                unit_source_rows.push_back(row);
+                unit_groups.push_back(sources.group_ids[row]);
+                unit_buckets.push_back(sources.buckets[row]);
+            }
+            units.push_back(HostCache::HostPlacementUnit{
+                .first_row = first_row,
+                .past_end_row = unit_source_rows.size(),
+                .parent_unit = inherited_closed_unit,
+            });
+            unit_node_idx.push_back(b_idx);
+            unit_children.emplace_back();
+            if (inherited_closed_unit != HostCache::HostPlacementUnit::kNoParentUnit) {
+                unit_children[inherited_closed_unit].push_back(unit_idx);
+            }
+        } else {
+            // Carry the nearest ancestor's closed placement unit through
+            // non-closed active boundaries so descendants still depend on it.
+            closed_unit_of_node[b_idx] = inherited_closed_unit;
+        }
+        const std::size_t nonclosed_parent_unit = closed_unit_of_node[b_idx];
+        for (const std::size_t row : entry.nonclosed_rows) {
+            const std::size_t unit_idx = units.size();
+            const std::size_t first_row = unit_source_rows.size();
+            unit_source_rows.push_back(row);
+            unit_groups.push_back(sources.group_ids[row]);
+            unit_buckets.push_back(sources.buckets[row]);
+            units.push_back(HostCache::HostPlacementUnit{
+                .first_row = first_row,
+                .past_end_row = unit_source_rows.size(),
+                .parent_unit = nonclosed_parent_unit,
+            });
+            unit_node_idx.push_back(b_idx);
+            unit_children.emplace_back();
+            if (nonclosed_parent_unit != HostCache::HostPlacementUnit::kNoParentUnit) {
+                unit_children[nonclosed_parent_unit].push_back(unit_idx);
+            }
+        }
+        for (const std::size_t child_idx : active_children[b_idx]) {
+            if (--in_degree[child_idx] == 0) {
+                ready.push(ReadyItem{.first_seen = visited_entries[child_idx].first_seen, .index = child_idx});
+            }
+        }
+    }
+
+    // Track per-boundary dependency refcounts along the pin forest (stopping at
+    // the deepest complete resident boundary, where leaf-only Host SLRU
+    // eviction protects every ancestor) so rejecting a unit or subtree releases
+    // pins used only by it in O(1) amortized time.
+    std::vector<std::size_t> pin_parent(visited_nodes.size(), kInvalidIdx);
+    for (std::size_t idx = 0; idx < visited_nodes.size(); ++idx) {
+        if (visited_entries[idx].complete_on_host) {
+            continue;
+        }
+        if (BoundaryTree::Node* next = next_walk_node(idx)) {
+            if (const auto pit = node_to_idx.find(next); pit != node_to_idx.end()) {
+                pin_parent[idx] = pit->second;
+            }
+        }
+    }
+    std::vector<std::size_t> active_dependents(visited_nodes.size(), 0);
+    std::vector<std::uint8_t> unit_holding_pins(units.size(), 0);
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        if (unit_node_idx[u] != kInvalidIdx) {
+            ++active_dependents[unit_node_idx[u]];
+            unit_holding_pins[u] = 1;
+        }
+    }
+    for (auto it = resolved_order.rbegin(); it != resolved_order.rend(); ++it) {
+        const std::size_t idx = *it;
+        if (active_dependents[idx] > 0 && pin_parent[idx] != kInvalidIdx) {
+            ++active_dependents[pin_parent[idx]];
+        }
+    }
+
+    const auto node_has_pin_keys = [&](std::size_t idx) -> bool {
+        const VisitedLocalBoundary& entry = visited_entries[idx];
+        return (entry.complete_on_host &&
+                coordinator_.Store().NumClosedBoundaryKeys(visited_nodes[idx]->tail_tokens) > 0) ||
+               !entry.resident_closed_keys.empty();
+    };
+    // Nearest ancestor (including self) along `pin_parent` that owns at least
+    // one resident closed key to check/pin on Pass-2 retry.
+    std::vector<std::size_t> nearest_pin_node(visited_nodes.size(), kInvalidIdx);
+    for (const std::size_t idx : resolved_order) {
+        if (node_has_pin_keys(idx)) {
+            nearest_pin_node[idx] = idx;
+        } else if (pin_parent[idx] != kInvalidIdx) {
+            nearest_pin_node[idx] = nearest_pin_node[pin_parent[idx]];
+        }
+    }
+
+    const auto for_each_pin_key = [&](std::size_t idx, const auto& fn) {
+        const VisitedLocalBoundary& entry = visited_entries[idx];
+        if (entry.complete_on_host) {
+            coordinator_.Store().ForEachClosedBoundaryKey(*visited_nodes[idx],
+                                                          [&](std::size_t, const CacheKey& dep_key) { fn(dep_key); });
+        } else {
+            for (const CacheKey& dep_key : entry.resident_closed_keys) {
+                fn(dep_key);
+            }
+        }
+    };
+    const auto acquire_node_pins = [&](std::size_t idx) -> bool {
+        VisitedLocalBoundary& entry = visited_entries[idx];
+        const std::size_t before = entry.resident_pins.size();
+        for_each_pin_key(idx, [&](const CacheKey& dep_key) {
+            ++pin_acquisitions;
+            if (CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(dep_key)) {
+                entry.resident_pins.push_back(VisitedLocalBoundary::ResidentPin{
+                    .group_id = dep_key.group_id,
+                    .block = std::move(cached),
+                });
+            }
+        });
+        return entry.resident_pins.size() > before;
+    };
+
+    // Pin resident closed dependencies for all active units before whole-batch
+    // planning so FitWhole sees every active dependency protected.
+    for (std::size_t idx = 0; idx < visited_nodes.size(); ++idx) {
+        if (active_dependents[idx] > 0) {
+            acquire_node_pins(idx);
+        }
+    }
+
+    std::vector<std::uint8_t> node_pinned_by_accepted(visited_nodes.size(), 0);
+    const auto mark_unit_pins_accepted = [&](std::size_t u) {
+        for (std::size_t cur = unit_node_idx[u]; cur != kInvalidIdx && !node_pinned_by_accepted[cur];
+             cur = pin_parent[cur]) {
+            node_pinned_by_accepted[cur] = 1;
+        }
+    };
+    std::vector<std::size_t> retry_pin_nodes;
+    std::size_t retry_pin_stop = kInvalidIdx;
+    std::vector<std::size_t> reject_stack;
+    const BlockPool& host_pool = *coordinator_.Store().HostPool();
+    HostCache::HostUnitPinHooks pin_hooks{
+        .on_unit_accepted = mark_unit_pins_accepted,
+        .on_unit_rejected = [&](std::size_t root_unit,
+                                std::vector<std::pair<std::uint32_t, CacheBlockLocation>>* newly_unpinned) -> bool {
+            bool released_any = false;
+            reject_stack.clear();
+            reject_stack.push_back(root_unit);
+            while (!reject_stack.empty()) {
+                const std::size_t u = reject_stack.back();
+                reject_stack.pop_back();
+                if (!unit_holding_pins[u]) {
+                    continue;
+                }
+                unit_holding_pins[u] = 0;
+                for (const std::size_t child_u : unit_children[u]) {
+                    if (unit_holding_pins[child_u]) {
+                        reject_stack.push_back(child_u);
+                    }
+                }
+                std::size_t cur = unit_node_idx[u];
+                while (cur != kInvalidIdx) {
+                    _assert(active_dependents[cur] > 0, "dependency pin refcount underflowed");
+                    if (--active_dependents[cur] > 0) {
+                        break;
+                    }
+                    if (!visited_entries[cur].resident_pins.empty()) {
+                        for (const auto& pin : visited_entries[cur].resident_pins) {
+                            if (pin.block && pin.block.use_count() == 2u) {
+                                released_any = true;
+                                if (newly_unpinned != nullptr) {
+                                    newly_unpinned->emplace_back(pin.group_id, pin.block->Location());
+                                }
+                            }
+                        }
+                        visited_entries[cur].resident_pins.clear();
+                    }
+                    cur = pin_parent[cur];
+                }
+            }
+            return released_any;
+        },
+        .for_each_temporary_pin =
+            [&](const std::function<void(std::uint32_t, CacheBlockLocation, const BoundaryTree::Node*)>& visit) {
+                for (std::size_t idx = 0; idx < visited_nodes.size(); ++idx) {
+                    if (active_dependents[idx] == 0 || node_pinned_by_accepted[idx]) {
+                        continue;
+                    }
+                    for (const auto& pin : visited_entries[idx].resident_pins) {
+                        // use_count() == 2 means only PrefixCacheIndex and this
+                        // temporary resident_pins entry hold the block (no
+                        // external owners).
+                        if (pin.block && pin.block.use_count() == 2u) {
+                            visit(pin.group_id, pin.block->Location(), visited_nodes[idx]);
+                        }
+                    }
+                }
+            },
+        .for_each_current_retry_pin =
+            [&](const std::function<void(std::uint32_t, CacheBlockLocation, const BoundaryTree::Node*)>& visit) {
+                for (const std::size_t idx : retry_pin_nodes) {
+                    for (const auto& pin : visited_entries[idx].resident_pins) {
+                        if (pin.block && pin.block.use_count() == 2u) {
+                            visit(pin.group_id, pin.block->Location(), visited_nodes[idx]);
+                        }
+                    }
+                }
+            },
+        .retry_pin_group_key = [&](std::size_t u) -> std::size_t {
+            const std::size_t node_idx = unit_node_idx[u];
+            if (node_idx == kInvalidIdx) {
+                return HostCache::HostUnitPinHooks::kNoRetryPinGroup;
+            }
+            const std::size_t pin_idx = nearest_pin_node[node_idx];
+            if (pin_idx == kInvalidIdx || active_dependents[pin_idx] > 0) {
+                return HostCache::HostUnitPinHooks::kNoRetryPinGroup;
+            }
+            return pin_idx;
+        },
+        .acquire_retry_pins = [&](std::size_t u, const std::function<bool(CacheBlockLocation)>& is_planned_victim)
+            -> HostCache::HostUnitPinHooks::RetryPinStatus {
+            retry_pin_nodes.clear();
+            retry_pin_stop = kInvalidIdx;
+            const std::size_t node_idx = unit_node_idx[u];
+            if (node_idx == kInvalidIdx) {
+                return HostCache::HostUnitPinHooks::RetryPinStatus::kReadyNoNewPins;
+            }
+            const std::size_t pin_idx = nearest_pin_node[node_idx];
+            if (pin_idx == kInvalidIdx || active_dependents[pin_idx] > 0) {
+                return HostCache::HostUnitPinHooks::RetryPinStatus::kReadyNoNewPins;
+            }
+            std::size_t cur = node_idx;
+            while (cur != kInvalidIdx && active_dependents[cur] == 0) {
+                retry_pin_nodes.push_back(cur);
+                cur = pin_parent[cur];
+            }
+            retry_pin_stop = cur;
+            for (const std::size_t idx : retry_pin_nodes) {
+                bool blocked = false;
+                for_each_pin_key(idx, [&](const CacheKey& dep_key) {
+                    if (blocked) {
+                        return;
+                    }
+                    const auto loc = coordinator_.Store().LocationOf(host_pool, dep_key.group_id, dep_key);
+                    if (!loc || is_planned_victim(*loc)) {
+                        blocked = true;
+                    }
+                });
+                if (blocked) {
+                    retry_pin_nodes.clear();
+                    retry_pin_stop = kInvalidIdx;
+                    return HostCache::HostUnitPinHooks::RetryPinStatus::kBlocked;
+                }
+            }
+            bool pinned_any = false;
+            for (const std::size_t idx : retry_pin_nodes) {
+                pinned_any |= acquire_node_pins(idx);
+            }
+            return pinned_any ? HostCache::HostUnitPinHooks::RetryPinStatus::kReadyPinnedNew
+                              : HostCache::HostUnitPinHooks::RetryPinStatus::kReadyNoNewPins;
+        },
+        .finish_retry_pins =
+            [&](std::size_t u, bool accepted,
+                std::vector<std::pair<std::uint32_t, CacheBlockLocation>>* newly_unpinned) {
+                if (accepted) {
+                    if (unit_node_idx[u] != kInvalidIdx) {
+                        unit_holding_pins[u] = 1;
+                        if (!retry_pin_nodes.empty()) {
+                            for (const std::size_t idx : retry_pin_nodes) {
+                                ++active_dependents[idx];
+                            }
+                            if (retry_pin_stop != kInvalidIdx) {
+                                ++active_dependents[retry_pin_stop];
+                            }
+                        } else {
+                            std::size_t cur = unit_node_idx[u];
+                            while (cur != kInvalidIdx && active_dependents[cur] == 0) {
+                                ++active_dependents[cur];
+                                cur = pin_parent[cur];
+                            }
+                            if (cur != kInvalidIdx) {
+                                ++active_dependents[cur];
+                            }
+                        }
+                        mark_unit_pins_accepted(u);
+                    }
+                } else {
+                    for (const std::size_t idx : retry_pin_nodes) {
+                        if (newly_unpinned != nullptr) {
+                            for (const auto& pin : visited_entries[idx].resident_pins) {
+                                if (pin.block && pin.block.use_count() == 2u) {
+                                    newly_unpinned->emplace_back(pin.group_id, pin.block->Location());
+                                }
+                            }
+                        }
+                        visited_entries[idx].resident_pins.clear();
+                    }
+                }
+                retry_pin_nodes.clear();
+                retry_pin_stop = kInvalidIdx;
+            },
+    };
+
+    HostCache::HostAllocationBatch unit_alloc =
+        coordinator_.Host().AcquireHostUnits(unit_groups, unit_buckets, units, &pin_hooks);
+    last_pending_store_boundary_visits_ = boundary_visits;
+    last_pending_store_pin_acquisitions_ = pin_acquisitions;
+    _assert(unit_alloc.blocks.size() == unit_source_rows.size(), "Host unit allocation must stay aligned");
+    stats.no_placement += unit_alloc.stats.unallocated;
 
     const bool pin_source = guard == StoreSourceGuard::kPinnedUntilAck;
     std::vector<CacheTransfer> transfers;
     std::vector<StoreTicket> tickets;
-    transfers.reserve(host_allocation.stats.allocated);
-    tickets.reserve(host_allocation.stats.allocated);
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        CacheBlockRef& host_block_ref = host_allocation.blocks[i];
+    std::vector<std::size_t> granted_node_indices;
+    transfers.reserve(unit_alloc.stats.allocated);
+    tickets.reserve(unit_alloc.stats.allocated);
+    for (std::size_t j = 0; j < unit_source_rows.size(); ++j) {
+        CacheBlockRef& host_block_ref = unit_alloc.blocks[j];
         if (!host_block_ref) {
             continue;
         }
-        const GroupAllocator& manager = coordinator_.Allocator(static_cast<std::int32_t>(group_ids[i]));
-        _assert(manager.BucketOf(device_block_refs[i]->Location()) == manager.BucketOf(host_block_ref->Location()),
-                "Host store pairs blocks of different owners");
+        const std::size_t i = unit_source_rows[j];
+        const std::size_t node_idx = key_node_indices[i];
+        if (node_idx != kInvalidIdx) {
+            granted_node_indices.push_back(node_idx);
+        }
+        const GroupAllocator& manager = coordinator_.Allocator(static_cast<std::int32_t>(sources.group_ids[i]));
+        _assert(
+            manager.BucketOf(sources.device_block_refs[i]->Location()) == manager.BucketOf(host_block_ref->Location()),
+            "Host store pairs blocks of different owners");
         transfers.push_back(CacheTransfer{
-            .group_id = group_ids[i],
-            .source_page = manager.ResolveCacheBlockId(*device_block_refs[i]),
+            .group_id = sources.group_ids[i],
+            .source_page = manager.ResolveCacheBlockId(*sources.device_block_refs[i]),
             .destination_page = manager.ResolveCacheBlockId(*host_block_ref),
-            .content_hash = keys[i].content_hash.ToString(),
-            .page_offset = keys[i].page_offset,
+            .content_hash = sources.keys[i].content_hash.ToString(),
+            .page_offset = sources.keys[i].page_offset,
         });
-        // A stream-ordered store resolves the source page id and lets the
-        // reference go: the forward thread's stream orders the copy ahead of
-        // any later reuse. A pinned store keeps it until the ACK.
         tickets.push_back(StoreTicket{
-            std::move(keys[i]),
-            pin_source ? std::move(device_block_refs[i]) : CacheBlockRef{},
+            std::move(sources.keys[i]),
+            pin_source ? std::move(sources.device_block_refs[i]) : CacheBlockRef{},
             std::move(host_block_ref),
         });
-        ++stats.blocks[group_ids[i]];
+        ++stats.blocks[sources.group_ids[i]];
     }
 
     if (transfers.empty()) {
         return std::nullopt;
     }
     const std::uint32_t op_id = nextOpId();
-    const bool inserted =
-        write_backs_
-            .emplace(op_id, InFlightWriteBack{.guard = guard, .tickets = std::move(tickets), .publishes_at_ack = true})
-            .second;
+    std::vector<CacheBlockRef> prefix_pins;
+    std::vector<BoundaryTree::Hold> boundary_holds;
+    WriteBackPrefixWaitGuard prefix_waiters;
+    if (!granted_node_indices.empty()) {
+        prefix_waiters = WriteBackPrefixWaitGuard{op_id, write_back_prefix_waiters_};
+        std::vector<std::uint8_t> needed_visited(visited_nodes.size(), 0);
+        std::vector<std::uint8_t> held(visited_nodes.size(), 0);
+        for (const std::size_t start_idx : granted_node_indices) {
+            if (!held[start_idx]) {
+                held[start_idx] = 1;
+                boundary_holds.push_back(boundaries.HoldForStore(*visited_nodes[start_idx]));
+            }
+            std::size_t cur_idx = start_idx;
+            while (cur_idx != kInvalidIdx && !needed_visited[cur_idx]) {
+                needed_visited[cur_idx] = 1;
+                VisitedLocalBoundary& entry = visited_entries[cur_idx];
+                for (auto& pin : entry.resident_pins) {
+                    prefix_pins.push_back(std::move(pin.block));
+                }
+                entry.resident_pins.clear();
+                for (const CacheKey& dep_key : entry.in_flight_deps) {
+                    prefix_waiters.Add(dep_key);
+                }
+                if (entry.complete_on_host) {
+                    break;
+                }
+                BoundaryTree::Node* next = next_walk_node(cur_idx);
+                if (next == nullptr) {
+                    break;
+                }
+                const auto pit = node_to_idx.find(next);
+                cur_idx = (pit != node_to_idx.end()) ? pit->second : kInvalidIdx;
+            }
+        }
+    }
+    const bool inserted = write_backs_
+                              .emplace(op_id, InFlightWriteBack{.guard = guard,
+                                                                .tickets = std::move(tickets),
+                                                                .prefix_pins = std::move(prefix_pins),
+                                                                .boundary_holds = std::move(boundary_holds),
+                                                                .prefix_waiters = std::move(prefix_waiters),
+                                                                .publishes_at_ack = true})
+                              .second;
     _assert(inserted, "duplicate store op id");
     ++stats.ops;
     return WriteBackOperation{
@@ -292,7 +1012,7 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     // The runtime emits this ACK only after the asynchronous copy completes.
     // Transfer errors terminate the runtime and must never publish cache state.
     auto it = write_backs_.find(op_id);
-    if (it == write_backs_.end()) {
+    if (it == write_backs_.end() || it->second.acked) {
         return {};
     }
     if (const auto* host = coordinator_.Store().HostPool(); host && host->HostTails()) {
@@ -304,23 +1024,113 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         }
         tails->Commit(blocks);
     }
-    // An eviction write-back's tickets publish through their segments: they
-    // go with the op, and the segments hold the same Host blocks. Erasing the
-    // record lands every StoreWait on the op.
-    std::vector<StoreTicket> stores =
-        it->second.publishes_at_ack ? std::move(it->second.tickets) : std::vector<StoreTicket>{};
-    write_backs_.erase(it);
-    // Publishing the Host entry also drops the tickets' Device pins (if any)
-    // when `stores` goes out of scope: the source is evictable again. When
-    // the key already has a canonical Host entry (an L3 prefetch of it landed
-    // first), Register re-points the ticket's reference to that entry and the
-    // ticket's own block goes unindexed; the returned publication names the
-    // canonical block so the images pinned on the ticket's block follow.
+    it->second.acked = true;
+    // If an ancestor write-back has not ACKed yet, drop Device source pins
+    // immediately (the DMA already completed) but defer Host publication until
+    // every waited-on closed prefix key resolves, keeping `in_flight` alive so
+    // retraction images do not restore before their Host L2 rows publish.
+    if (it->second.publishes_at_ack && !it->second.prefix_waiters.Empty()) {
+        for (StoreTicket& ticket : it->second.tickets) {
+            ticket.device_block_ref.reset();
+        }
+        return {};
+    }
+
     std::vector<HostPublication> published;
-    published.reserve(stores.size());
-    for (StoreTicket& ticket : stores) {
-        coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key, /*inherited_metadata=*/std::nullopt);
-        published.push_back(HostPublication{.key = ticket.key, .block = ticket.host_block_ref});
+    std::deque<std::uint32_t> ready_ops;
+    ready_ops.push_back(op_id);
+    while (!ready_ops.empty()) {
+        const std::uint32_t current_op = ready_ops.front();
+        ready_ops.pop_front();
+        auto cur_it = write_backs_.find(current_op);
+        if (cur_it == write_backs_.end()) {
+            continue;
+        }
+        // An eviction write-back's tickets publish through their segments: they
+        // go with the op, and the segments hold the same Host blocks. Erasing
+        // the record lands every StoreWait on the op.
+        std::vector<StoreTicket> stores =
+            cur_it->second.publishes_at_ack ? std::move(cur_it->second.tickets) : std::vector<StoreTicket>{};
+        std::vector<CacheBlockRef> prefix_pins = std::move(cur_it->second.prefix_pins);
+        // Released once the Host entries below hold their boundaries themselves.
+        std::vector<BoundaryTree::Hold> boundary_holds = std::move(cur_it->second.boundary_holds);
+        write_backs_.erase(cur_it);
+        // Publishing the Host entry also drops the tickets' Device pins (if any)
+        // when `stores` goes out of scope: the source is evictable again. When
+        // the key already has a canonical Host entry (an L3 prefetch of it
+        // landed first), Register re-points the ticket's reference to that entry
+        // and the ticket's own block goes unindexed; the returned publication
+        // names the canonical block so the images pinned on the ticket's block
+        // follow.
+        std::vector<HostPublication> op_published;
+        op_published.reserve(stores.size());
+        const bool slru_closed_prefix =
+            !stores.empty() && coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
+        if (slru_closed_prefix) {
+            const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+            std::ranges::stable_sort(stores, [&](const StoreTicket& a, const StoreTicket& b) {
+                const BoundaryTree::Node* na = boundaries.Find(a.key.content_hash);
+                const BoundaryTree::Node* nb = boundaries.Find(b.key.content_hash);
+                const std::int32_t ta = na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                const std::int32_t tb = nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                if (ta != tb) {
+                    return ta < tb;
+                }
+                const bool ca = coordinator_.Store().Groups()[a.key.group_id].Matcher().IsPrefixClosed();
+                const bool cb = coordinator_.Store().Groups()[b.key.group_id].Matcher().IsPrefixClosed();
+                return ca && !cb;
+            });
+            CacheStore::PublishBatchContext batch;
+            for (StoreTicket& ticket : stores) {
+                if (coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key,
+                                                       /*inherited_metadata=*/std::nullopt, &batch)) {
+                    op_published.push_back(
+                        HostPublication{.key = ticket.key, .block = ticket.host_block_ref, .op_id = current_op});
+                }
+            }
+        } else {
+            for (StoreTicket& ticket : stores) {
+                if (coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key,
+                                                       /*inherited_metadata=*/std::nullopt)) {
+                    op_published.push_back(
+                        HostPublication{.key = ticket.key, .block = ticket.host_block_ref, .op_id = current_op});
+                }
+            }
+        }
+        boundary_holds.clear();
+        // Attach pins onto any open write-backs waiting on this op's closed
+        // prefix keys (and drain any already-ACKed ops whose last waiter just
+        // resolved, including keys that failed to publish so no deferred op can
+        // stall) before dropping this op's own prefix pins.
+        if (!write_back_prefix_waiters_.empty() && coordinator_.Store().HasPrefixClosedGroups()) {
+            for (const StoreTicket& ticket : stores) {
+                if (!coordinator_.Store().Groups()[ticket.key.group_id].Matcher().IsPrefixClosed()) {
+                    continue;
+                }
+                const auto waiter_it = write_back_prefix_waiters_.find(ticket.key);
+                if (waiter_it == write_back_prefix_waiters_.end()) {
+                    continue;
+                }
+                const CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(ticket.key);
+                std::vector<std::uint32_t> waiting_ops = std::move(waiter_it->second);
+                write_back_prefix_waiters_.erase(waiter_it);
+                for (const std::uint32_t waiting_op_id : waiting_ops) {
+                    const auto wb_it = write_backs_.find(waiting_op_id);
+                    FatalCheck(wb_it != write_backs_.end(), "a write-back prefix waiter belongs to an open write-back");
+                    if (wb_it->second.prefix_waiters.Consume(ticket.key)) {
+                        if (cached) {
+                            wb_it->second.prefix_pins.push_back(cached);
+                        }
+                        if (wb_it->second.acked && wb_it->second.prefix_waiters.Empty()) {
+                            ready_ops.push_back(waiting_op_id);
+                        }
+                    }
+                }
+            }
+        }
+        prefix_pins.clear();
+        published.insert(published.end(), std::make_move_iterator(op_published.begin()),
+                         std::make_move_iterator(op_published.end()));
     }
     // A segment publishes at the last ACK it waits for, in drain order,
     // less the members that became dead meanwhile.
@@ -335,6 +1145,9 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         const std::size_t num_members = segment->segment.members.size();
         std::vector<HostPublication> settled =
             coordinator_.Host().SettleEvictedSegment(std::move(segment->segment), /*placed_on_host=*/true);
+        for (HostPublication& pub : settled) {
+            pub.op_id = op_id;
+        }
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));
@@ -583,6 +1396,64 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
     // the retraction's own write-back -- one row to place.
     if (coordinator_.Host().HasPool()) {
         const InFlightHostBlocks in_flight = inFlightHostBlocks();
+        // Under Host SLRU with prefix-closed groups, new Host L2 write-backs
+        // may only be planned for boundaries whose closed prefix from token 0
+        // is contiguously covered by `published` (e.g. a request restored from
+        // the snapshot pool has private unindexed early pages, so later
+        // published pages after that gap must ride the snapshot pool instead of
+        // creating an orphaned Host suffix). Compute this purely from
+        // `published` without touching BoundaryTree so imageShortfall and
+        // retractVictim agree.
+        const bool slru_closed_prefix = coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
+        std::unordered_set<ContentHash> allowed_new_host_hashes;
+        if (slru_closed_prefix) {
+            const CacheStore& store = coordinator_.Store();
+            const std::int32_t page_tokens = store.PrefixGranularity();
+            const std::int32_t full_pages = num_tokens / page_tokens;
+            const std::int32_t tail_tokens = num_tokens % page_tokens;
+            std::int32_t covered_full_pages = full_pages;
+            bool covered_tail = tail_tokens > 0;
+            std::int32_t sample_closed_group = -1;
+            for (std::int32_t g = 0; g < num_groups; ++g) {
+                if (!coordinator_.GroupMatcher(g).IsPrefixClosed()) {
+                    continue;
+                }
+                if (sample_closed_group < 0) {
+                    sample_closed_group = g;
+                }
+                const auto& slots = published[static_cast<std::size_t>(g)];
+                std::int32_t contiguous = 0;
+                for (const ImageSlot& s : slots) {
+                    if (s.slot_index == contiguous) {
+                        ++contiguous;
+                    } else if (s.slot_index > contiguous) {
+                        break;
+                    }
+                }
+                const std::int32_t bpp = store.BlocksPerBoundary(g);
+                const std::int32_t group_full_pages = std::min(full_pages, contiguous / bpp);
+                covered_full_pages = std::min(covered_full_pages, group_full_pages);
+                if (tail_tokens > 0) {
+                    const std::int32_t tail_end = full_pages * bpp + store.TailBlocksFor(g, tail_tokens);
+                    covered_tail = covered_tail && group_full_pages == full_pages && contiguous >= tail_end;
+                }
+            }
+            if (sample_closed_group >= 0) {
+                const auto& sample_slots = published[static_cast<std::size_t>(sample_closed_group)];
+                const std::int32_t bpp = store.BlocksPerBoundary(sample_closed_group);
+                allowed_new_host_hashes.reserve(static_cast<std::size_t>(covered_full_pages) +
+                                                (covered_tail ? 1u : 0u));
+                for (std::int32_t p = 0; p < covered_full_pages; ++p) {
+                    allowed_new_host_hashes.insert(
+                        sample_slots[static_cast<std::size_t>(p) * static_cast<std::size_t>(bpp)].key.content_hash);
+                }
+                if (covered_tail) {
+                    allowed_new_host_hashes.insert(
+                        sample_slots[static_cast<std::size_t>(full_pages) * static_cast<std::size_t>(bpp)]
+                            .key.content_hash);
+                }
+            }
+        }
         // The rows to place by boundary, each content hash numbered in the
         // order the image's slots first name it, the prefix-closed groups'
         // slots first so the shallowest boundary comes first whatever order
@@ -622,6 +1493,9 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
                     }
                     slot.block = it->second.block;
                     split.host_slots[static_cast<std::size_t>(g)].push_back(std::move(slot));
+                    continue;
+                }
+                if (slru_closed_prefix && !allowed_new_host_hashes.contains(slot.key.content_hash)) {
                     continue;
                 }
                 const std::int32_t bucket = allocator.BucketOf(slot.block->Location());
@@ -672,12 +1546,20 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
     _assert(!split.shortfall, "a retraction takes only an image its split holds");
     WriteBackStats& stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kRetraction)];
     // The split's Host slots: Host entries, or the blocks of stores in flight.
-    for (const std::vector<ImageSlot>& slots : split.host_slots) {
-        for (const ImageSlot& slot : slots) {
+    const bool track_slru_closed_prefix =
+        coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups() && !split.slots.empty();
+    std::vector<CacheKey> pre_existing_closed_keys;
+    for (std::size_t g = 0; g < split.host_slots.size(); ++g) {
+        const bool closed_group =
+            track_slru_closed_prefix && coordinator_.GroupMatcher(static_cast<std::int32_t>(g)).IsPrefixClosed();
+        for (const ImageSlot& slot : split.host_slots[g]) {
             if (coordinator_.Host().ContainsHostCachedBlock(slot.key)) {
                 ++stats.host_cached;
             } else {
                 ++stats.in_flight;
+            }
+            if (closed_group) {
+                pre_existing_closed_keys.push_back(slot.key);
             }
         }
     }
@@ -735,9 +1617,38 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
             transfers[i].page_offset = host_store_pairs[i].key.page_offset;
             ++stats.blocks[transfers[i].group_id];
         }
+        std::vector<CacheBlockRef> prefix_pins;
+        std::vector<BoundaryTree::Hold> boundary_holds;
+        WriteBackPrefixWaitGuard prefix_waiters;
+        if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
+            BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+            for (const StoreTicket& ticket : tickets) {
+                BoundaryTree::Node* node = boundaries.Find(ticket.key.content_hash);
+                if (node == nullptr) {
+                    continue;
+                }
+                // One hold per boundary, whose tickets are adjacent.
+                if (boundary_holds.empty() || &boundary_holds.back().node() != node) {
+                    boundary_holds.push_back(boundaries.HoldForStore(*node));
+                }
+            }
+            if (!pre_existing_closed_keys.empty()) {
+                prefix_waiters = WriteBackPrefixWaitGuard{op_id, write_back_prefix_waiters_};
+                for (const CacheKey& key : pre_existing_closed_keys) {
+                    if (CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(key)) {
+                        prefix_pins.push_back(std::move(cached));
+                    } else {
+                        prefix_waiters.Add(key);
+                    }
+                }
+            }
+        }
         const auto [record, inserted] =
             write_backs_.emplace(op_id, InFlightWriteBack{.guard = StoreSourceGuard::kStreamOrdered,
                                                           .tickets = std::move(tickets),
+                                                          .prefix_pins = std::move(prefix_pins),
+                                                          .boundary_holds = std::move(boundary_holds),
+                                                          .prefix_waiters = std::move(prefix_waiters),
                                                           .publishes_at_ack = true});
         _assert(inserted, "duplicate store op id");
         image_stores.push_back(StoreWait{.op_id = op_id, .in_flight = record->second.in_flight});

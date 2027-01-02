@@ -193,8 +193,79 @@ CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const 
         sources.push_back(std::move(source));
     }
 
+    DiskCache::VictimAvoidPredicate avoid_victim = avoid_clean_parent_;
+    if (store.UsesSlru() && store.HostPool() != nullptr && store.DiskPool() != nullptr && !metadata.empty()) {
+        PrefixCacheIndex::EvictionRank max_branch_rank{
+            .slru_tier = metadata[0].eviction.slru_tier,
+            .epoch = metadata[0].eviction.last_access_epoch,
+        };
+        for (std::size_t i = 1; i < metadata.size(); ++i) {
+            const PrefixCacheIndex::EvictionRank r{
+                .slru_tier = metadata[i].eviction.slru_tier,
+                .epoch = metadata[i].eviction.last_access_epoch,
+            };
+            if (r > max_branch_rank) {
+                max_branch_rank = r;
+            }
+        }
+        const BlockPool* host_pool_ptr = store.HostPool();
+        const BlockPool* disk_pool_ptr = store.DiskPool();
+        const bool multi_state = store.NumStateGroups() > 1;
+        avoid_victim = [this, host_pool_ptr, disk_pool_ptr, max_branch_rank, multi_state](std::uint32_t gid,
+                                                                                          CacheBlockLocation disk_loc) {
+            if (avoid_clean_parent_ && avoid_clean_parent_(gid, disk_loc)) {
+                return true;
+            }
+            const CacheStore& cur_store = coordinator_.Store();
+            const auto vkey = cur_store.Groups()[gid].Index().KeyOf(*disk_pool_ptr, disk_loc);
+            if (!vkey) {
+                return false;
+            }
+            // Disk evicts by plain LRU epoch while Host SLRU cleans by
+            // (slru_tier, epoch): never evict a Host-resident Disk copy whose
+            // Host SLRU rank is at least as urgent as this branch, or cleaning
+            // can ping-pong indefinitely between Disk-LRU and Host-SLRU.
+            const auto host_rank_at_most_branch = [&](std::size_t g, const CacheKey& key) -> bool {
+                const auto hentry = cur_store.Groups()[g].Index().Inspect(*host_pool_ptr, key);
+                if (!hentry) {
+                    return false;
+                }
+                const PrefixCacheIndex::EvictionRank vrank{
+                    .slru_tier = hentry->metadata.eviction.slru_tier,
+                    .epoch = hentry->metadata.eviction.last_access_epoch,
+                };
+                return vrank <= max_branch_rank;
+            };
+            if (host_rank_at_most_branch(gid, *vkey)) {
+                return true;
+            }
+            // EvictDiskCachedBlock co-evicts every unpinned Disk State sibling
+            // of the same checkpoint: apply the same urgency decision to the
+            // entire checkpoint, matching `avoid_clean_parent_`.
+            if (cur_store.GroupIsState(gid) && (multi_state || cur_store.BlocksPerBoundary(gid) > 1)) {
+                bool avoid_checkpoint = false;
+                cur_store.ForEachBoundaryKey(*vkey, /*tail_tokens=*/0, [&](std::size_t sg, const CacheKey& skey) {
+                    if (avoid_checkpoint || !cur_store.GroupIsState(sg)) {
+                        return;
+                    }
+                    if (sg == gid && skey.page_offset == vkey->page_offset) {
+                        return;
+                    }
+                    const auto dsib = cur_store.Groups()[sg].Index().Inspect(*disk_pool_ptr, skey);
+                    if (dsib && !dsib->pinned && host_rank_at_most_branch(sg, skey)) {
+                        avoid_checkpoint = true;
+                    }
+                });
+                if (avoid_checkpoint) {
+                    return true;
+                }
+            }
+            return false;
+        };
+    }
+
     DiskCache::DiskAllocationBatch allocation =
-        coordinator_.Disk().AcquireDiskBlocksPrefix(groups, buckets, avoid_clean_parent_);
+        coordinator_.Disk().AcquireDiskBlocksPrefix(groups, buckets, avoid_victim);
     std::size_t kept = 0;
     while (kept < new_rows.size() && allocation.blocks[kept]) {
         ++kept;

@@ -3567,7 +3567,8 @@ TEST_CASE("HostSegmentIndexedOracleTest.PinSuspensionRelocateDemoteToggleDiskCle
         CacheBlockRef b3 = coordinator.Store().AcquireHostCachedBlock(k3);
         REQUIRE(b3);
         const std::uint64_t high_epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coordinator) + 50;
-        coordinator.GroupPrefixIndex(3).TouchExisting(host, std::span{&k3, 1}, std::span{&b3, 1}, high_epoch, nullptr);
+        coordinator.GroupPrefixIndex(3).TouchExisting(host, std::span{&k3, 1}, std::span{&b3, 1}, high_epoch, nullptr,
+                                                      /*promote_slru=*/false);
     }
     // 7. Out-of-order Host State registered before LinkPublication (boundary_tokens 0 -> linked).
     const std::vector<std::int32_t> unlinked_tokens = MakeTokens(4 * kP + 2, 600);
@@ -3774,7 +3775,7 @@ TEST_CASE("HostSegmentIndexedOracleTest.RandomizedMultiConfigFuzzMatchesBruteFor
                 if (CacheBlockRef b2 = coordinator.Store().AcquireHostCachedBlock(k2)) {
                     coordinator.GroupPrefixIndex(2).TouchExisting(
                         host, std::span{&k2, 1}, std::span{&b2, 1},
-                        CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), nullptr);
+                        CacheCoordinatorTestAccess::NextAccessEpoch(coordinator), nullptr, /*promote_slru=*/false);
                 }
             }
         }

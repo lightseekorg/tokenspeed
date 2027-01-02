@@ -346,6 +346,25 @@ def test_host_tail_checkpoint_eviction_requires_local_lru_write_back_and_state()
         ts.Scheduler(cfg)
 
 
+def test_slru_is_rejected_with_a_shared_l2_pool():
+    """Verify SLRU is rejected with a shared L2 pool.
+
+    A shared L2 pool evicts by LRU only; asking for SLRU fails on the rank and
+    on the pool rather than running as LRU.
+    """
+    cfg = _make_k3_config()
+    cfg.prefix_cache_evict_policy = "slru"
+    cfg.checkpoint_retention_requests = 0
+    unsupported = "slru is not supported with a shared L2 pool"
+    with pytest.raises(ValueError, match=unsupported):
+        ts.SharedL2Pool(cfg, 8, 0)
+    cfg.shared_l2_config = ts.SharedL2Config(
+        max_writes_in_flight=4, max_keys_per_write=64
+    )
+    with pytest.raises(ValueError, match=unsupported):
+        ts.Scheduler(cfg)
+
+
 def test_an_eviction_store_is_stream_ordered_and_published_at_its_ack():
     """Under Host write-back (the prefill role) nothing reaches the Host until
     an admission evicts: a handed-off prompt's pages leave the Device for the

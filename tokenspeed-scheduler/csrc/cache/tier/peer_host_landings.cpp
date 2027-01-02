@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -163,9 +164,36 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
                 publication = coordinator_.Store().Boundaries().LinkPublication(
                     CompletedPages{.prefix_hashes = landing.prefix_hashes, .tail = landing.tail});
             }
-            for (std::size_t i = 0; i < landing.keys.size(); ++i) {
-                coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
-                                                   /*inherited_metadata=*/std::nullopt);
+            if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
+                std::vector<std::size_t> order(landing.keys.size());
+                std::iota(order.begin(), order.end(), std::size_t{0});
+                const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+                std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
+                    const BoundaryTree::Node* na = boundaries.Find(landing.keys[a].content_hash);
+                    const BoundaryTree::Node* nb = boundaries.Find(landing.keys[b].content_hash);
+                    const std::int32_t ta =
+                        na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                    const std::int32_t tb =
+                        nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                    if (ta != tb) {
+                        return ta < tb;
+                    }
+                    const bool ca = coordinator_.Store().Groups()[landing.keys[a].group_id].Matcher().IsPrefixClosed();
+                    const bool cb = coordinator_.Store().Groups()[landing.keys[b].group_id].Matcher().IsPrefixClosed();
+                    return ca && !cb;
+                });
+                CacheStore::PublishBatchContext batch;
+                for (const std::size_t i : order) {
+                    if (!coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
+                                                            /*inherited_metadata=*/std::nullopt, &batch)) {
+                        landing.host_blocks[i].reset();
+                    }
+                }
+            } else {
+                for (std::size_t i = 0; i < landing.keys.size(); ++i) {
+                    coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
+                                                       /*inherited_metadata=*/std::nullopt);
+                }
             }
             if (landing.tail) coordinator_.Host().CacheHostTail(landing.tail_prior, *landing.tail);
         }

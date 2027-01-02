@@ -55,6 +55,24 @@ struct StorageReservation {
     std::vector<WarmHostBlock> warm_host;
     ContentHash tail_prior;
     std::optional<TailPublication> tail;
+    // Minimum Host blocks (destinations plus warm/prefix pins) required by a
+    // candidate boundary extending the floor that fit `max_transfer_blocks`
+    // but exceeded `available_host_blocks`; 0 if no such boundary existed.
+    std::size_t min_shortfall_host_blocks{0};
+    // Number of candidate-suffix probe iterations evaluated before returning.
+    std::size_t probe_iterations{0};
+};
+
+// Explicit per-call budgets for Disk prefix reads: Host credits bound all
+// blocks pinned during the read (destinations plus warm/prefix pins), while
+// `max_transfer_blocks` bounds rows moved from Disk. `max_host_blocks` is the
+// full Host credit limit (when nothing is held) used to report whether a
+// shortfall is transient, and `min_tokens` is the local-hit floor to extend.
+struct DiskReadBudget {
+    std::size_t available_host_blocks{0};
+    std::size_t max_host_blocks{0};
+    std::size_t max_transfer_blocks{0};
+    std::int32_t min_tokens{0};
 };
 struct StorageQuery {
     std::vector<CacheKey> keys;
@@ -112,7 +130,7 @@ public:
     StorageReservation ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                  HostLandingBudget& budget);
     StorageReservation ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                         std::size_t max_blocks);
+                                         DiskReadBudget budget);
     // Peer sharing with a Disk tier (docs/rfcs/0006-disk-tier.md): what a
     // holder lists when `disk_hits`, keys its Disk holds, extend its local
     // hit -- the longest boundary the Device, the Host and the Disk resume
@@ -123,8 +141,9 @@ public:
 
 private:
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                            std::size_t max_blocks, HostLandingBudget* budget,
-                                            const BlockPool* source_pool);
+                                            std::size_t available_host_blocks, std::size_t max_host_blocks,
+                                            std::size_t max_transfer_blocks, std::int32_t min_tokens,
+                                            HostLandingBudget* budget, const BlockPool* source_pool);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);
     // floor_tokens is the tier's floor, where a token-spanned group's hits

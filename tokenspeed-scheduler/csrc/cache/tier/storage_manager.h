@@ -26,10 +26,12 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/recovery_metadata.h"
+#include "cache/coordinator/warm_host_block.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/storage.h"
@@ -116,9 +118,16 @@ private:
         // Query tickets: tokens each key covers, parallel to `keys`.
         std::vector<std::int32_t> key_tokens;
         std::vector<CacheBlockRef> blocks;
+        // Resident Host closed-prefix dependencies pinned until completion or
+        // detachment under Host SLRU; not DMA targets.
+        std::vector<WarmHostBlock> warm_host;
         std::vector<std::uint8_t> success;
         ContentHash tail_prior;
         std::optional<TailPublication> tail;
+        // A read under Host SLRU: the pages of the prefix it completes. They
+        // link before its blocks register, so that Host evicts the deepest
+        // page first.
+        std::vector<std::string> prefix_hashes;
         bool detached{false};
         bool quarantined{false};
         bool retained_after_clear{false};

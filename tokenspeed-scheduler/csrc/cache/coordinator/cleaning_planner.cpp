@@ -212,8 +212,10 @@ public:
     }
 
     CleaningScanResult Run() {
+        auto next_cursor = store_.NumStateGroups() > 0 ? runHybrid() : runKvOnly();
         return CleaningScanResult{
-            .next_repair_scan_resume_epoch = store_.NumStateGroups() > 0 ? runHybrid() : runKvOnly(),
+            .next_repair_scan_resume_cursor = std::move(next_cursor),
+            .repair_fallback_entries_visited = repair_fallback_entries_visited_,
         };
     }
 
@@ -234,6 +236,7 @@ private:
     struct HybridCheckpointCandidate {
         const BoundaryTree::Node* node{nullptr};
         bool include_state{true};
+        std::uint8_t slru_tier{0};
         std::uint64_t rank_epoch{0};
         std::int32_t aged_distance{0};
         std::uint64_t aged_epoch{0};
@@ -248,16 +251,26 @@ private:
 
     struct LeafCandidate {
         bool is_dirty{false};
+        std::uint8_t slru_tier{0};
         std::uint64_t epoch{0};
-        std::int32_t boundary_tokens{0};
+        // +boundary_tokens under LRU; -boundary_tokens under SLRU
+        // (deepest-first on equal rank, matching `planHostSegments`).
+        std::int32_t boundary_order{0};
         CacheBlockLocation first_location;
         const BoundaryTree::Node* node{nullptr};
 
         bool operator>(const LeafCandidate& other) const noexcept {
-            return std::tuple{is_dirty, epoch, boundary_tokens, first_location.lcm_block_id,
-                              first_location.slot_index} >
-                   std::tuple{other.is_dirty, other.epoch, other.boundary_tokens, other.first_location.lcm_block_id,
-                              other.first_location.slot_index};
+            return std::tuple{is_dirty,
+                              slru_tier,
+                              epoch,
+                              boundary_order,
+                              first_location.lcm_block_id,
+                              first_location.slot_index} > std::tuple{other.is_dirty,
+                                                                      other.slru_tier,
+                                                                      other.epoch,
+                                                                      other.boundary_order,
+                                                                      other.first_location.lcm_block_id,
+                                                                      other.first_location.slot_index};
         }
     };
 
@@ -830,9 +843,11 @@ private:
         return any_dirty_on_node && all_dirty_reused;
     }
 
-    // Ranks hybrid Host checkpoints in `planHostSegments` order so LRU cleaning
-    // prepares the same dirty checkpoints that Host segment write-back evicts first.
+    // Ranks hybrid Host checkpoints in `planHostSegments` order so cleaning
+    // prepares the same dirty checkpoints that Host segment write-back will
+    // evict first (including SLRU tier ahead of epoch).
     HybridCandidateCollection collectHybridCandidates() const {
+        const bool use_slru = store_.UsesSlru();
         HybridCandidateCollection result;
         std::unordered_set<const BoundaryTree::Node*> seen_ckpt_nodes;
         for (std::size_t g = 0; g < store_.Groups().size(); ++g) {
@@ -859,7 +874,8 @@ private:
                     if (!seen_ckpt_nodes.insert(node).second) return;
                     if (node->tail_tokens > 0 && !store_.Boundaries().Tails().Contains(node->hash)) return;
 
-                    std::uint64_t state_epoch = 0;
+                    PrefixCacheIndex::EvictionRank state_rank{};
+                    bool has_state_rank = false;
                     std::optional<CacheBlockLocation> first_loc;
                     bool any_dirty = false;
                     bool any_uncleanable = false;
@@ -882,7 +898,14 @@ private:
                         if (sentry || on_disk || on_device) ++present_on_any_tier;
                         if (!sentry) continue;
                         if (!sentry->pinned) {
-                            state_epoch = std::max(state_epoch, sentry->metadata.eviction.last_access_epoch);
+                            const PrefixCacheIndex::EvictionRank entry_rank{
+                                .slru_tier = use_slru ? sentry->metadata.eviction.slru_tier : std::uint8_t{0},
+                                .epoch = sentry->metadata.eviction.last_access_epoch,
+                            };
+                            if (!has_state_rank || entry_rank > state_rank) {
+                                state_rank = entry_rank;
+                                has_state_rank = true;
+                            }
                             if (!first_loc) {
                                 first_loc = sentry->location;
                             }
@@ -916,19 +939,20 @@ private:
                         return;
                     }
 
-                    std::uint64_t rank_epoch = state_epoch;
+                    std::uint64_t rank_epoch = state_rank.epoch;
                     std::int32_t aged_distance = 0;
                     std::uint64_t aged_epoch = 0;
-                    if (host_aging_.tree != nullptr && state_epoch >= host_aging_.cutoff_epoch) {
+                    if (host_aging_.tree != nullptr && state_rank.epoch >= host_aging_.cutoff_epoch) {
                         aged_distance = host_aging_.tree->AgedDistance(node->hash, CacheTier::kHost);
                         if (aged_distance != 0) {
                             rank_epoch = host_aging_.cutoff_epoch;
-                            aged_epoch = state_epoch;
+                            aged_epoch = state_rank.epoch;
                         }
                     }
                     result.candidates.push_back(HybridCheckpointCandidate{
                         .node = node,
                         .include_state = include_state,
+                        .slru_tier = state_rank.slru_tier,
                         .rank_epoch = rank_epoch,
                         .aged_distance = aged_distance,
                         .aged_epoch = aged_epoch,
@@ -938,12 +962,14 @@ private:
                 });
         }
         std::ranges::sort(result.candidates, [](const auto& a, const auto& b) {
-            return std::tuple{a.rank_epoch,
+            return std::tuple{a.slru_tier,
+                              a.rank_epoch,
                               -a.aged_distance,
                               a.aged_epoch,
                               a.boundary_tokens,
                               a.first_location.lcm_block_id,
-                              a.first_location.slot_index} < std::tuple{b.rank_epoch,
+                              a.first_location.slot_index} < std::tuple{b.slru_tier,
+                                                                        b.rank_epoch,
                                                                         -b.aged_distance,
                                                                         b.aged_epoch,
                                                                         b.boundary_tokens,
@@ -953,8 +979,78 @@ private:
         return result;
     }
 
-    std::optional<std::uint64_t> runHybrid() {
-        std::optional<std::uint64_t> next_resume_epoch = query_.repair_scan_resume_epoch;
+    static void seekRepairCandidates(CacheEvictionCandidates& candidates,
+                                     const std::optional<RepairScanResumeCursor>& resume_cursor) {
+        if (!resume_cursor) {
+            return;
+        }
+        if (resume_cursor->within_rank_after) {
+            const RepairScanResumeCursor::CandidateTieBreaker& tie = *resume_cursor->within_rank_after;
+            candidates.SeekAfterCandidate(
+                CacheEvictionCandidates::Candidate{
+                    .last_access_epoch = resume_cursor->rank.epoch,
+                    .position_rank = tie.position_rank,
+                    .location = tie.location,
+                    .group_id = tie.group_id,
+                    .boundary_tier = static_cast<CacheEvictionCandidates::BoundaryTier>(tie.boundary_tier),
+                    .rank_epoch = resume_cursor->rank.epoch,
+                    .aged_distance = 0,
+                    .slru_tier = resume_cursor->rank.slru_tier,
+                },
+                tie.index_order_start_group);
+        } else {
+            candidates.SeekAfterRank(resume_cursor->rank);
+        }
+    }
+
+    static std::optional<RepairScanResumeCursor> computeNextResumeCursor(
+        bool hit_scan_budget, bool exact_tie_seek,
+        const std::optional<PrefixCacheIndex::EvictionRank>& last_completed_rank,
+        const std::optional<PrefixCacheIndex::EvictionRank>& last_seen_rank,
+        const std::optional<CacheEvictionCandidates::Candidate>& last_candidate,
+        std::optional<std::uint32_t> index_order_start_group) {
+        if (!hit_scan_budget) {
+            return std::nullopt;
+        }
+        if (!exact_tie_seek) {
+            // Tiers without a tie-order index (LRU/GDS):
+            // 1. When an earlier rank finished in this tick, resume cleanly
+            //    after it without mid-rank filtering.
+            if (last_completed_rank) {
+                return RepairScanResumeCursor{.rank = *last_completed_rank};
+            }
+            // 2. Epoch 0 holds only demoted/superseded entries that are
+            //    ineligible for cleaning; skip an oversized epoch-0 bucket in
+            //    one tick instead of reloading and re-filtering it across
+            //    backoff cycles.
+            if (last_seen_rank && last_seen_rank->epoch == CacheStore::kDemotedAccessEpoch) {
+                return RepairScanResumeCursor{.rank = *last_seen_rank};
+            }
+            // 3. Otherwise a single nonzero epoch exhausted the budget and may
+            //    still contain repairable entries; fall through to resume
+            //    strictly after `last_candidate` within that epoch.
+        }
+        if (last_candidate) {
+            return RepairScanResumeCursor{
+                .rank = last_candidate->Rank(),
+                .within_rank_after =
+                    RepairScanResumeCursor::CandidateTieBreaker{
+                        .boundary_tier = static_cast<std::uint8_t>(last_candidate->boundary_tier),
+                        .position_rank = last_candidate->position_rank,
+                        .group_id = last_candidate->group_id,
+                        .location = last_candidate->location,
+                        .index_order_start_group = index_order_start_group,
+                    },
+            };
+        }
+        if (last_completed_rank) {
+            return RepairScanResumeCursor{.rank = *last_completed_rank};
+        }
+        return std::nullopt;
+    }
+
+    std::optional<RepairScanResumeCursor> runHybrid() {
+        std::optional<RepairScanResumeCursor> next_resume_cursor = query_.repair_scan_resume_cursor;
         const HybridCandidateCollection collected = collectHybridCandidates();
 
         bool keep_scanning = true;
@@ -968,10 +1064,10 @@ private:
             placed |= status.placed;
             keep_scanning = status.keep_scanning;
         }
-        // Skip the fallback full-Host LRU scan once a primary write op is
+        // Skip the fallback full-Host LRU/SLRU scan once a primary write op is
         // placed for this tick; the next tick revisits remaining work immediately.
         if (placed || !keep_scanning || !collected.has_repairable_state_entries) {
-            return next_resume_epoch;
+            return next_resume_cursor;
         }
 
         // Repair dirty Host history needed by Disk-only or split Disk/Device
@@ -985,15 +1081,15 @@ private:
         }
         std::pmr::monotonic_buffer_resource scratch;
         const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
-        CacheEvictionCandidates candidates{store_.Groups(), history_groups, host_pool_, CheckpointAging{}};
-        if (next_resume_epoch) {
-            candidates.SeekAfterEpoch(*next_resume_epoch);
-        }
+        CacheEvictionCandidates candidates =
+            CacheEvictionCandidates::ForRepairScan(store_.Groups(), history_groups, host_pool_);
+        seekRepairCandidates(candidates, next_resume_cursor);
         std::unordered_set<NodeGroupKey, NodeGroupKeyHash> checked_history;
         std::size_t raw_steps = 0;
         std::size_t repair_candidates = 0;
-        std::optional<std::uint64_t> last_seen_epoch;
-        std::optional<std::uint64_t> last_completed_epoch;
+        std::optional<PrefixCacheIndex::EvictionRank> last_seen_rank;
+        std::optional<PrefixCacheIndex::EvictionRank> last_completed_rank;
+        std::optional<CacheEvictionCandidates::Candidate> last_candidate;
         bool hit_scan_budget = false;
         while (keep_scanning) {
             if (raw_steps >= kMaxRepairFallbackRawSteps || repair_candidates >= kMaxRepairFallbackCandidates) {
@@ -1004,10 +1100,15 @@ private:
                 candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
             if (!candidate) break;
             ++raw_steps;
-            if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
-                last_completed_epoch = last_seen_epoch;
+            const PrefixCacheIndex::EvictionRank cand_rank{
+                .slru_tier = candidate->slru_tier,
+                .epoch = candidate->last_access_epoch,
+            };
+            if (last_seen_rank && cand_rank != *last_seen_rank) {
+                last_completed_rank = last_seen_rank;
             }
-            last_seen_epoch = candidate->last_access_epoch;
+            last_seen_rank = cand_rank;
+            last_candidate = *candidate;
             const auto& index = store_.Groups()[candidate->group_id].Index();
             const BoundaryTree::Node* node = index.BoundaryOf(host_pool_, candidate->location);
             if (node == nullptr || !subtreeHasRepairTip(node)) continue;
@@ -1026,20 +1127,21 @@ private:
                 if (placed) break;
             }
         }
+        repair_fallback_entries_visited_ = candidates.ScannedCandidates();
         if (!placed) {
-            if (hit_scan_budget && (last_completed_epoch || last_seen_epoch)) {
-                // Resume strictly after the last fully scanned epoch; fall back
-                // to `last_seen_epoch` only if one epoch consumed the whole budget.
-                next_resume_epoch = last_completed_epoch ? *last_completed_epoch : *last_seen_epoch;
-            } else {
-                next_resume_epoch.reset();
-            }
+            // Resume strictly after the last consumed candidate when SLRU's
+            // tie-order index can seek directly past tie-breakers in O(log N),
+            // or after the last completed (or seen) rank on LRU tiers.
+            next_resume_cursor = computeNextResumeCursor(
+                hit_scan_budget, store_.UsesSlru(), last_completed_rank, last_seen_rank, last_candidate,
+                last_candidate ? candidates.IndexOrderStartGroupForRank(last_candidate->Rank()) : std::nullopt);
         }
-        return next_resume_epoch;
+        return next_resume_cursor;
     }
 
-    std::optional<std::uint64_t> runKvOnly() {
-        std::optional<std::uint64_t> next_resume_epoch = query_.repair_scan_resume_epoch;
+    std::optional<RepairScanResumeCursor> runKvOnly() {
+        const bool use_slru = store_.UsesSlru();
+        std::optional<RepairScanResumeCursor> next_resume_cursor = query_.repair_scan_resume_cursor;
         std::unordered_set<NodeGroupKey, NodeGroupKeyHash> checked_nodes;
         std::priority_queue<LeafCandidate, std::vector<LeafCandidate>, std::greater<>> leaf_pq;
         std::unordered_set<const BoundaryTree::Node*> queued_leaves;
@@ -1050,15 +1152,21 @@ private:
             bool any_entry = false;
             bool any_pinned = false;
             bool any_dirty = false;
-            std::uint64_t newest_ep = 0;
+            PrefixCacheIndex::EvictionRank max_rank{};
             std::optional<CacheBlockLocation> first_loc;
             store_.ForEachBoundaryKey(
                 CacheKey{.content_hash = node->hash}, node->tail_tokens, [&](std::size_t g, const CacheKey& bkey) {
                     const auto entry = store_.Groups()[g].Index().Inspect(host_pool_, bkey);
                     if (!entry) return;
+                    const PrefixCacheIndex::EvictionRank entry_rank{
+                        .slru_tier = use_slru ? entry->metadata.eviction.slru_tier : std::uint8_t{0},
+                        .epoch = entry->metadata.eviction.last_access_epoch,
+                    };
+                    if (!any_entry || entry_rank > max_rank) {
+                        max_rank = entry_rank;
+                    }
                     any_entry = true;
                     if (entry->pinned) any_pinned = true;
-                    newest_ep = std::max(newest_ep, entry->metadata.eviction.last_access_epoch);
                     if (!first_loc) {
                         first_loc = entry->location;
                     }
@@ -1069,8 +1177,9 @@ private:
             if (!any_entry || any_pinned || !first_loc) return;
             leaf_pq.push(LeafCandidate{
                 .is_dirty = any_dirty,
-                .epoch = newest_ep,
-                .boundary_tokens = node->boundary_tokens,
+                .slru_tier = max_rank.slru_tier,
+                .epoch = max_rank.epoch,
+                .boundary_order = use_slru ? -node->boundary_tokens : node->boundary_tokens,
                 .first_location = *first_loc,
                 .node = node,
             });
@@ -1139,21 +1248,20 @@ private:
         }
 
         if (placed || !keep_scanning) {
-            return next_resume_epoch;
+            return next_resume_cursor;
         }
 
-        // Phase 2: fallback LRU scan for dirty unpinned entries unreachable
+        // Phase 2: fallback LRU/SLRU scan for dirty unpinned entries unreachable
         // from Phase 1 (e.g., interior pages under pinned leaves or SWA repairs).
         std::pmr::monotonic_buffer_resource scratch;
         const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
-        CacheEvictionCandidates candidates{store_.Groups(), host_pool_, CheckpointAging{}};
-        if (next_resume_epoch) {
-            candidates.SeekAfterEpoch(*next_resume_epoch);
-        }
+        CacheEvictionCandidates candidates = CacheEvictionCandidates::ForRepairScan(store_.Groups(), host_pool_);
+        seekRepairCandidates(candidates, next_resume_cursor);
         std::size_t raw_steps = 0;
         std::size_t repair_candidates = 0;
-        std::optional<std::uint64_t> last_seen_epoch;
-        std::optional<std::uint64_t> last_completed_epoch;
+        std::optional<PrefixCacheIndex::EvictionRank> last_seen_rank;
+        std::optional<PrefixCacheIndex::EvictionRank> last_completed_rank;
+        std::optional<CacheEvictionCandidates::Candidate> last_candidate;
         bool hit_scan_budget = false;
         while (keep_scanning) {
             if (raw_steps >= kMaxRepairFallbackRawSteps || repair_candidates >= kMaxRepairFallbackCandidates) {
@@ -1164,10 +1272,15 @@ private:
                 candidates.Next({}, empty_locations, empty_locations, [](CacheBlockLocation) { return false; });
             if (!candidate) break;
             ++raw_steps;
-            if (last_seen_epoch && candidate->last_access_epoch != *last_seen_epoch) {
-                last_completed_epoch = last_seen_epoch;
+            const PrefixCacheIndex::EvictionRank cand_rank{
+                .slru_tier = candidate->slru_tier,
+                .epoch = candidate->last_access_epoch,
+            };
+            if (last_seen_rank && cand_rank != *last_seen_rank) {
+                last_completed_rank = last_seen_rank;
             }
-            last_seen_epoch = candidate->last_access_epoch;
+            last_seen_rank = cand_rank;
+            last_candidate = *candidate;
             const auto& index = store_.Groups()[candidate->group_id].Index();
             const BoundaryTree::Node* node = index.BoundaryOf(host_pool_, candidate->location);
             const auto key = index.KeyOf(host_pool_, candidate->location);
@@ -1207,14 +1320,13 @@ private:
                 }
             }
         }
+        repair_fallback_entries_visited_ = candidates.ScannedCandidates();
         if (!placed) {
-            if (hit_scan_budget && (last_completed_epoch || last_seen_epoch)) {
-                next_resume_epoch = last_completed_epoch ? *last_completed_epoch : *last_seen_epoch;
-            } else {
-                next_resume_epoch.reset();
-            }
+            next_resume_cursor = computeNextResumeCursor(
+                hit_scan_budget, store_.UsesSlru(), last_completed_rank, last_seen_rank, last_candidate,
+                last_candidate ? candidates.IndexOrderStartGroupForRank(last_candidate->Rank()) : std::nullopt);
         }
-        return next_resume_epoch;
+        return next_resume_cursor;
     }
 
     const CacheStore& store_;
@@ -1228,6 +1340,7 @@ private:
     std::int32_t expected_closed_blocks_{0};
     std::vector<std::size_t> swa_groups_;
     std::int64_t max_sink_tokens_{0};
+    std::size_t repair_fallback_entries_visited_{0};
     std::unordered_map<const BoundaryTree::Node*, PrefixSummary> prefix_summaries_;
     std::unordered_map<const BoundaryTree::Node*, bool> has_disk_tip_cache_;
     std::unordered_set<const BoundaryTree::Node*> exhausted_repair_subtrees_;
@@ -1268,7 +1381,7 @@ CleaningScanResult VisitHostCleaningBranches(const CacheStore& store, GdsRankWor
     _assert(store.HostPool() != nullptr, "Host cleaning requires a Host pool");
     if (store.UsesGds()) {
         VisitGdsCleaningBranches(store, gds_ranker, query, sink);
-        return CleaningScanResult{.next_repair_scan_resume_epoch = query.repair_scan_resume_epoch};
+        return CleaningScanResult{.next_repair_scan_resume_cursor = query.repair_scan_resume_cursor};
     }
     LruCleaningPlanner planner{store, query, host_aging, sink};
     return planner.Run();

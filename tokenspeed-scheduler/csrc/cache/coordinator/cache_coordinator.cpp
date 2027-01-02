@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <memory_resource>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -724,6 +725,18 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
         // A continuing decode has no prefix to acquire. A partial tail can
         // still have its own matches even when the full-page range is empty.
         if (!probe.per_group[i].hits.empty()) {
+            if constexpr (Tier == CacheTier::kHost) {
+                if (store_.UsesSlru() && !GroupIsState(i)) {
+                    PrefixCacheIndex& index = store_.Groups()[i].Index();
+                    for (std::size_t j = 0; j < probe.per_group[i].hits.size(); ++j) {
+                        if (probe.per_group[i].hits[j] != 0) {
+                            index.SetLogicalBlockIndexIfMissing(
+                                pool, group_keys[i][static_cast<std::size_t>(begin_block) + j],
+                                begin_block + static_cast<std::int32_t>(j));
+                        }
+                    }
+                }
+            }
             out.per_group[i] = store_.Groups()[i].Index().AcquireMatchedAndTouch(
                 pool, group_keys[i], begin_block, probe.per_group[i], access_epoch, SessionForAccess(access_epoch),
                 refresh);
@@ -732,6 +745,18 @@ CoordinatorMatch CacheCoordinator::acquireTierWithKeys(std::span<const std::vect
             }
         }
         if (probe.tail && !probe.tail->group_keys[i].empty()) {
+            if constexpr (Tier == CacheTier::kHost) {
+                if (store_.UsesSlru() && !GroupIsState(i)) {
+                    PrefixCacheIndex& index = store_.Groups()[i].Index();
+                    const std::int32_t tail_base = probe.full_page_tokens / store_.Geometry()[i].BlockGranularity();
+                    for (std::size_t j = 0; j < probe.tail->per_group[i].hits.size(); ++j) {
+                        if (probe.tail->per_group[i].hits[j] != 0) {
+                            index.SetLogicalBlockIndexIfMissing(pool, probe.tail->group_keys[i][j],
+                                                                tail_base + static_cast<std::int32_t>(j));
+                        }
+                    }
+                }
+            }
             // The tail's blocks follow the full pages in the same table.
             PrefixMatch tail_match = store_.Groups()[i].Index().AcquireMatchedAndTouch(
                 pool, probe.tail->group_keys[i], /*begin_block=*/0, probe.tail->per_group[i], access_epoch,
@@ -811,7 +836,8 @@ CacheCoordinator::AcquiredPrefix CacheCoordinator::acquirePrefix(PrefixProbe&& p
                                                           access_epoch, SessionForAccess(access_epoch));
             if (store_.HostPool() != nullptr) {
                 store_.Groups()[i].Index().TouchExisting(*store_.HostPool(), probe.state_at_prompt_end->group_keys[i],
-                                                         match.blocks, access_epoch, SessionForAccess(access_epoch));
+                                                         match.blocks, access_epoch, SessionForAccess(access_epoch),
+                                                         /*promote_slru=*/true);
             }
             out.state_at_prompt_end[i] = std::move(match.blocks.front());
             if (BoundaryTree::Node* node = store_.Boundaries().Find(probe.state_at_prompt_end->hash)) {
@@ -900,7 +926,7 @@ CacheCoordinator::PrefixExport CacheCoordinator::ExportListing(const PrefixProbe
         FatalCheck(static_cast<bool>(block), "a listed page is still indexed when it is exported");
         index.RecordUseExisting(*pool, page.key);
         index.TouchExisting(*pool, std::span{&page.key, 1}, std::span{&block, 1}, access_epoch,
-                            SessionForAccess(access_epoch));
+                            SessionForAccess(access_epoch), /*promote_slru=*/true);
         out.blocks.push_back(
             ExportedBlock{.key = page.key, .slot = page.slot, .tier = page.tier, .block = std::move(block)});
     }
@@ -1181,8 +1207,29 @@ void CacheCoordinator::CacheWrittenHostBlocks(std::span<CacheBlockRef> blocks, s
     for (const CompletedPages& completed : checkpoints) {
         publications.push_back(store_.Boundaries().LinkPublication(completed));
     }
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt);
+    if (store_.UsesSlru() && store_.HasPrefixClosedGroups() && keys.size() > 1) {
+        std::vector<std::size_t> order(keys.size());
+        std::iota(order.begin(), order.end(), 0);
+        std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
+            const BoundaryTree::Node* na = store_.Boundaries().Find(keys[a].content_hash);
+            const BoundaryTree::Node* nb = store_.Boundaries().Find(keys[b].content_hash);
+            const std::int32_t ta = na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+            const std::int32_t tb = nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+            if (ta != tb) {
+                return ta < tb;
+            }
+            const bool ca = store_.Groups()[keys[a].group_id].Matcher().IsPrefixClosed();
+            const bool cb = store_.Groups()[keys[b].group_id].Matcher().IsPrefixClosed();
+            return ca && !cb;
+        });
+        CacheStore::PublishBatchContext batch;
+        for (const std::size_t i : order) {
+            host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt, &batch);
+        }
+    } else {
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt);
+        }
     }
     // A boundary nothing registered under leaves again.
     publications.clear();
@@ -1232,7 +1279,8 @@ void CacheCoordinator::cacheBlocksForGroup(std::size_t group_index, std::span<Ca
         return;
     }
     if (store_.HostPool() != nullptr) {
-        store_.Groups()[group_index].Index().TouchExisting(*store_.HostPool(), keys, blocks, access_epoch, session);
+        store_.Groups()[group_index].Index().TouchExisting(*store_.HostPool(), keys, blocks, access_epoch, session,
+                                                           /*promote_slru=*/false);
     }
     for (auto& [key, block_ref] : newly_cached) {
         if (store_.MutationSink()) {
@@ -1327,7 +1375,11 @@ void CacheCoordinator::CollectDeadEntries() {
         }
         // Post-order over the subtree, a node after the nodes under it, so
         // each node leaves with its last entry; it completes the climbed
-        // nodes in climb order.
+        // nodes in climb order. Under Host SLRU prefix closure, emit non-closed
+        // Host entries before closed ones at each node, and keep a node's
+        // closed entries (or last Host entry) resident while any Host child
+        // stays pinned or pending.
+        const bool enforce_host_closure = store_.UsesSlru() && store_.HasPrefixClosedGroups();
         std::vector<CacheStore::NodeEntry> entries_to_evict;
         bool in_use = false;
         struct Frame {
@@ -1335,6 +1387,7 @@ void CacheCoordinator::CollectDeadEntries() {
             const BoundaryTree::Node* next_child;
         };
         std::vector<Frame> stack{Frame{.node = top, .next_child = top->first_child}};
+        std::unordered_set<const BoundaryTree::Node*> host_retained_nodes;
         std::size_t next_climbed = 0;
         while (!stack.empty()) {
             Frame& frame = stack.back();
@@ -1343,20 +1396,108 @@ void CacheCoordinator::CollectDeadEntries() {
                 stack.push_back(Frame{.node = child, .next_child = child->first_child});
                 continue;
             }
-            const std::vector<CacheStore::NodeEntry> node_entries =
+            std::vector<CacheStore::NodeEntry> node_entries =
                 next_climbed < climbed.size() && climbed[next_climbed].first == frame.node
                     ? std::move(climbed[next_climbed++].second)
                     : entries_of(*frame.node);
+            bool host_child_stays = false;
+            if (enforce_host_closure) {
+                for (const BoundaryTree::Node* c = frame.node->first_child; c != nullptr; c = c->next_sibling) {
+                    if (host_retained_nodes.contains(c)) {
+                        host_child_stays = true;
+                        break;
+                    }
+                }
+                if (node_entries.size() > 1) {
+                    // Evict Host State first, then other non-closed Host
+                    // entries, then closed Host entries so non-closed entries
+                    // leave before closed ones and State co-eviction leaves
+                    // retained non-State entries intact.
+                    const auto host_order_rank = [&](const CacheStore::NodeEntry& e) -> int {
+                        if (e.pool != store_.HostPool()) return 0;
+                        if (store_.GroupIsState(e.group_id)) return 1;
+                        if (!store_.Groups()[e.group_id].Matcher().IsPrefixClosed()) return 2;
+                        return 3;
+                    };
+                    std::ranges::stable_sort(node_entries,
+                                             [&](const CacheStore::NodeEntry& a, const CacheStore::NodeEntry& b) {
+                                                 return host_order_rank(a) < host_order_rank(b);
+                                             });
+                }
+            }
+            bool node_retains_host = frame.node->PendingHostStores() > 0;
+            bool any_pinned_non_closed_host = false;
+            std::int32_t retained_non_state_host = frame.node->PendingHostStores() > 0 ? 1 : 0;
+            std::int32_t unpinned_non_state_non_closed_host = 0;
+            if (enforce_host_closure) {
+                for (const CacheStore::NodeEntry& entry : node_entries) {
+                    if (entry.pool != store_.HostPool()) {
+                        continue;
+                    }
+                    const bool is_closed = store_.Groups()[entry.group_id].Matcher().IsPrefixClosed();
+                    const bool is_state = store_.GroupIsState(entry.group_id);
+                    if (entry.in_use) {
+                        if (!is_closed) {
+                            any_pinned_non_closed_host = true;
+                        }
+                        if (!is_state) {
+                            ++retained_non_state_host;
+                        }
+                    } else if (is_closed && host_child_stays) {
+                        ++retained_non_state_host;
+                    } else if (!is_closed && !is_state) {
+                        ++unpinned_non_state_non_closed_host;
+                    }
+                }
+            }
+            // When `host_child_stays` and no pinned/closed/pending non-State
+            // Host entry exists on this node, keep one unpinned non-State
+            // non-closed entry (if present) so State entries can still leave
+            // safely; otherwise retain all State entries because evicting any
+            // State sibling co-evicts every unpinned State sibling together.
+            const bool retain_one_non_state_non_closed = enforce_host_closure && host_child_stays &&
+                                                         retained_non_state_host == 0 &&
+                                                         unpinned_non_state_non_closed_host > 0;
+            const bool retain_all_state = enforce_host_closure && host_child_stays && retained_non_state_host == 0 &&
+                                          unpinned_non_state_non_closed_host == 0;
+            bool kept_non_state_non_closed = false;
             for (const CacheStore::NodeEntry& entry : node_entries) {
                 in_use = in_use || entry.in_use;
-                if (!entry.in_use) {
-                    entries_to_evict.push_back(entry);
+                if (entry.in_use) {
+                    if (entry.pool == store_.HostPool()) {
+                        node_retains_host = true;
+                    }
+                    continue;
                 }
+                if (enforce_host_closure && entry.pool == store_.HostPool()) {
+                    const bool is_closed = store_.Groups()[entry.group_id].Matcher().IsPrefixClosed();
+                    const bool is_state = store_.GroupIsState(entry.group_id);
+                    if (is_closed && (host_child_stays || any_pinned_non_closed_host)) {
+                        in_use = true;
+                        node_retains_host = true;
+                        continue;
+                    }
+                    if (is_state && retain_all_state) {
+                        in_use = true;
+                        node_retains_host = true;
+                        continue;
+                    }
+                    if (!is_closed && !is_state && retain_one_non_state_non_closed && !kept_non_state_non_closed) {
+                        kept_non_state_non_closed = true;
+                        in_use = true;
+                        node_retains_host = true;
+                        continue;
+                    }
+                }
+                entries_to_evict.push_back(entry);
             }
             // A store still on its way lands here at its ACK, published when
             // its checkpoint boundary is held: the root waits for it like for a
             // pinned entry.
             in_use = in_use || frame.node->PendingHostStores() > 0;
+            if (enforce_host_closure && (node_retains_host || host_child_stays)) {
+                host_retained_nodes.insert(frame.node);
+            }
             stack.pop_back();
         }
         // The evictions below may take the node away.

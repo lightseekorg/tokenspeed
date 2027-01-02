@@ -55,6 +55,6 @@ class CheckpointConfig:
                 drop_short_prompt_end=produces and role == "prefill",
             ),
             CheckpointRetentionHints(
-                demote_superseded=produces and eviction_policy == "lru",
+                demote_superseded=produces and eviction_policy != "gds",
             ),
         )

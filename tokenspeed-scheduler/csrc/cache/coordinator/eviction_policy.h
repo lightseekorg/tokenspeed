@@ -104,7 +104,11 @@ struct GdsEvictionStats {
 };
 
 struct PrefixCacheEvictionConfig {
-    enum class Policy { kLru, kGds };
+    enum class Policy { kLru, kGds, kSlru };
+    // Maximum share of Host L2 capacity held in the SLRU Protected tier (75%).
+    static constexpr std::int64_t kSlruProtectedNumerator{3};
+    static constexpr std::int64_t kSlruProtectedDenominator{4};
+
     Policy policy{Policy::kLru};
     std::optional<PrefillCost> prefill_cost;
     // Per physical Host/Disk block, in the same units as prefill_cost.
@@ -130,12 +134,17 @@ struct PrefixCacheEvictionConfig {
                 throw std::invalid_argument("GDS disk_cost_divisor must be finite and > 1.0");
             return;
         }
-        if (policy == Policy::kLru && !prefill_cost && disk_block_costs.empty()) return;
+        if ((policy == Policy::kLru || policy == Policy::kSlru) && !prefill_cost && disk_block_costs.empty()) return;
         throw std::invalid_argument("eviction policy and explicit GDS cost must agree");
     }
     static PrefixCacheEvictionConfig Lru() {
         PrefixCacheEvictionConfig cfg{};
         cfg.policy = Policy::kLru;
+        return cfg;
+    }
+    static PrefixCacheEvictionConfig Slru() {
+        PrefixCacheEvictionConfig cfg{};
+        cfg.policy = Policy::kSlru;
         return cfg;
     }
     static PrefixCacheEvictionConfig Gds(PrefillCost cost) {
@@ -166,8 +175,10 @@ struct PrefixCacheEvictionConfig {
     }
     static PrefixCacheEvictionConfig Parse(const std::string& name, std::optional<PrefillCost> cost) {
         if (name == "lru" && !cost) return Lru();
+        if (name == "slru" && !cost) return Slru();
         if (name == "gds" && cost) return Gds(*cost);
-        throw std::invalid_argument("prefix-cache-evict-policy must be lru, or gds with explicit prefill cost D E");
+        throw std::invalid_argument(
+            "prefix-cache-evict-policy must be lru, slru, or gds with explicit prefill cost D E");
     }
 };
 

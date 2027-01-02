@@ -30,6 +30,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +42,121 @@
 #include <numeric>
 
 namespace tokenspeed {
+
+namespace {
+
+// Tracks a minimal antichain of failed incremental demand deltas while
+// accepted demand only grows and pins never decrease. Any later demand that
+// is identical to or componentwise >= a recorded failure is guaranteed
+// infeasible without rebuilding the eviction planner.
+class FailedDemandCache {
+public:
+    struct BucketCount {
+        std::uint32_t group{0};
+        std::int32_t bucket{0};
+        std::int64_t count{0};
+    };
+
+    explicit FailedDemandCache(const CacheStore& store) : min_single_bucket_(store.Groups().size()) {
+        for (std::size_t g = 0; g < store.Groups().size(); ++g) {
+            min_single_bucket_[g].assign(static_cast<std::size_t>(store.Groups()[g].Allocator().ShardCount()),
+                                         std::numeric_limits<std::int64_t>::max());
+        }
+    }
+
+    static std::vector<BucketCount> BuildDelta(std::span<const std::uint32_t> group_ids,
+                                               std::span<const std::int32_t> buckets) {
+        if (group_ids.empty()) {
+            return {};
+        }
+        std::vector<std::pair<std::uint32_t, std::int32_t>> pairs;
+        pairs.reserve(group_ids.size());
+        for (std::size_t i = 0; i < group_ids.size(); ++i) {
+            pairs.emplace_back(group_ids[i], buckets[i]);
+        }
+        std::ranges::sort(pairs);
+        std::vector<BucketCount> delta;
+        delta.reserve(pairs.size());
+        for (const auto& [g, b] : pairs) {
+            if (!delta.empty() && delta.back().group == g && delta.back().bucket == b) {
+                ++delta.back().count;
+            } else {
+                delta.push_back(BucketCount{.group = g, .bucket = b, .count = 1});
+            }
+        }
+        return delta;
+    }
+
+    bool IsKnownInfeasible(std::span<const BucketCount> delta) const noexcept {
+        for (const BucketCount& entry : delta) {
+            if (entry.count >= min_single_bucket_[entry.group][static_cast<std::size_t>(entry.bucket)]) {
+                return true;
+            }
+        }
+        if (delta.size() > 1) {
+            for (const auto& failed : failed_multi_) {
+                if (dominates(delta, failed)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void RecordFailure(std::vector<BucketCount> delta) {
+        if (delta.empty()) {
+            return;
+        }
+        if (delta.size() == 1) {
+            const BucketCount& only = delta.front();
+            std::int64_t& limit = min_single_bucket_[only.group][static_cast<std::size_t>(only.bucket)];
+            if (only.count < limit) {
+                limit = only.count;
+                std::erase_if(failed_multi_, [&](const std::vector<BucketCount>& existing) {
+                    for (const BucketCount& entry : existing) {
+                        if (entry.group == only.group && entry.bucket == only.bucket && entry.count >= limit) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+            }
+            return;
+        }
+        if (IsKnownInfeasible(delta)) {
+            return;
+        }
+        std::erase_if(failed_multi_,
+                      [&](const std::vector<BucketCount>& existing) { return dominates(existing, delta); });
+        failed_multi_.push_back(std::move(delta));
+    }
+
+private:
+    static bool dominates(std::span<const BucketCount> candidate, std::span<const BucketCount> failed) noexcept {
+        if (candidate.size() < failed.size()) {
+            return false;
+        }
+        std::size_t ci = 0;
+        for (const BucketCount& need : failed) {
+            while (ci < candidate.size() &&
+                   (candidate[ci].group < need.group ||
+                    (candidate[ci].group == need.group && candidate[ci].bucket < need.bucket))) {
+                ++ci;
+            }
+            if (ci == candidate.size() || candidate[ci].group != need.group || candidate[ci].bucket != need.bucket ||
+                candidate[ci].count < need.count) {
+                return false;
+            }
+            ++ci;
+        }
+        return true;
+    }
+
+    std::vector<std::vector<std::int64_t>> min_single_bucket_;
+    std::vector<std::vector<BucketCount>> failed_multi_;
+};
+
+}  // namespace
 
 std::vector<HostCache::StoreCandidate> HostCache::TakePendingStores(std::size_t max_candidates) {
     const auto past_end =
@@ -176,6 +293,704 @@ HostCache::HostAllocationBatch HostCache::AcquireHostCopies(std::span<const std:
     return store_.UsesGds() ? acquireGdsBlocks(groups, buckets, false, false) : AcquireHostBlocks(groups, buckets);
 }
 
+HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::uint32_t> group_ids,
+                                                           std::span<const std::int32_t> buckets,
+                                                           std::span<const HostPlacementUnit> units,
+                                                           const HostUnitPinHooks* pin_hooks) {
+    _assert(store_.HostPool() != nullptr, "AcquireHostUnits requires a host pool");
+    _assert(group_ids.size() == buckets.size(), "Host allocation needs one bucket per requested block");
+    std::size_t next_row = 0;
+    for (std::size_t u = 0; u < units.size(); ++u) {
+        _assert(units[u].first_row == next_row && units[u].past_end_row >= units[u].first_row,
+                "Host placement units must cover rows in order");
+        _assert(units[u].parent_unit == HostPlacementUnit::kNoParentUnit || units[u].parent_unit < u,
+                "Host placement unit parent must precede its child");
+        next_row = units[u].past_end_row;
+    }
+    _assert(next_row == group_ids.size(), "Host placement units must cover every row");
+    HostAllocationBatch batch;
+    batch.blocks.resize(group_ids.size());
+    batch.stats.requested = group_ids.size();
+    if (group_ids.empty()) {
+        return batch;
+    }
+    std::vector<BlockPlacementDemand> total_demand = EmptyBlockDemands(store_);
+    for (std::size_t row = 0; row < group_ids.size(); ++row) {
+        _assert(group_ids[row] < store_.Groups().size(), "Host block group id out of range");
+        _assert(buckets[row] >= 0 && buckets[row] < store_.Groups()[group_ids[row]].Allocator().ShardCount(),
+                "Host block bucket is outside the group's shard count");
+        ++total_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+    }
+
+    std::vector<TierEvictionPlanner::VictimSet> victims;
+    std::vector<std::uint8_t> unit_placed(units.size(), 0);
+    last_unit_planner_builds_ = 0;
+    last_unit_planner_seeds_ = 0;
+    last_unit_ancestor_pin_walks_ = 0;
+    last_unit_victim_candidates_ = 0;
+    last_unit_fit_calls_ = 0;
+    {
+        TierEvictionPlanner whole_planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
+        if (whole_planner.FitWhole(total_demand)) {
+            whole_planner.Minimize(total_demand);
+            victims = whole_planner.TakeVictims();
+            last_unit_victim_candidates_ = whole_planner.GetStats().block_candidates;
+            std::ranges::fill(unit_placed, std::uint8_t{1});
+        } else {
+            const BlockPool& host_pool = *store_.HostPool();
+            const auto& groups = store_.Groups();
+            const bool enforce_closure = store_.UsesSlru() && store_.HasPrefixClosedGroups();
+            std::vector<BlockPlacementDemand> accepted_demand = EmptyBlockDemands(store_);
+            FailedDemandCache failed_demands{store_};
+            FailedDemandCache permanent_failed{store_};
+            std::optional<ShadowOccupancy> optimistic_shadow;
+            // After a Pass-1 Fit() exhausts every currently-evictable Host
+            // candidate and fails, retain that reached shadow state separately
+            // from the rolled-back planner and update it incrementally as
+            // rejected units release pins (and expose closed ancestors once
+            // all their Host children become removable). Subsequent Pass-1
+            // units skip Fit() in O(1) while the reachable capacity cannot
+            // cover them instead of repeatedly taking and rolling back the
+            // same unrelated-bucket victims.
+            struct ReachableState {
+                ReachableState(const BlockPool& pool, std::span<const CacheGroup> cache_groups)
+                    : shadow{pool, cache_groups}, removed{&scratch}, nodes{&scratch} {}
+                std::pmr::monotonic_buffer_resource scratch;
+                ShadowOccupancy shadow;
+                CacheEvictionCandidates::LocationSet removed;
+                FlatHashMap<const BoundaryTree::Node*, TierEvictionPlanner::ShadowNodeCounts> nodes;
+            };
+            std::optional<ReachableState> reachable_state;
+            std::optional<TierEvictionPlanner> planner;
+            bool planner_needs_rebuild = false;
+            bool any_pins_released = false;
+
+            const auto get_reachable_counts =
+                [&](const BoundaryTree::Node* node) -> TierEvictionPlanner::ShadowNodeCounts& {
+                return *reachable_state->nodes
+                            .TryEmplace(node,
+                                        TierEvictionPlanner::ShadowNodeCounts{
+                                            .entries = node->Entries(BoundaryTree::kHost),
+                                            .non_closed = node->Entries(BoundaryTree::kHost) -
+                                                          node->ClosedEntries(BoundaryTree::kHost),
+                                            .state = node->StateEntries(BoundaryTree::kHost),
+                                            .children = node->children_on_host,
+                                        })
+                            .first;
+            };
+            const auto enqueue_reachable_node_entries =
+                [&](const BoundaryTree::Node* target, bool closed_only,
+                    std::vector<std::pair<std::uint32_t, CacheBlockLocation>>& worklist) {
+                    const auto push_key = [&](std::size_t pg, const CacheKey& key) {
+                        const auto entry = groups[pg].Index().Inspect(host_pool, key);
+                        if (entry && !entry->pinned && !reachable_state->removed.contains(entry->location)) {
+                            worklist.emplace_back(groups[pg].Id(), entry->location);
+                        }
+                    };
+                    if (closed_only) {
+                        store_.ForEachClosedBoundaryKey(*target, push_key);
+                    } else {
+                        store_.ForEachBoundaryKey(CacheKey{.content_hash = target->hash}, target->tail_tokens,
+                                                  [&](std::size_t pg, const CacheKey& key) {
+                                                      if (!groups[pg].Matcher().IsPrefixClosed()) {
+                                                          push_key(pg, key);
+                                                      }
+                                                  });
+                    }
+                };
+
+            const auto on_reachable_unpinned = [&](std::uint32_t group_id, CacheBlockLocation loc) {
+                if (!reachable_state || reachable_state->removed.contains(loc)) {
+                    return;
+                }
+                if (enforce_closure) {
+                    const BoundaryTree::Node* node = groups[group_id].Index().BoundaryOf(host_pool, loc);
+                    if (node != nullptr) {
+                        const auto& counts = get_reachable_counts(node);
+                        if (groups[group_id].Matcher().IsPrefixClosed()) {
+                            if (counts.children > 0 || counts.non_closed > 0) {
+                                return;
+                            }
+                        } else if (counts.children > 0 &&
+                                   (store_.GroupIsState(group_id) ? (counts.entries <= counts.state)
+                                                                  : (counts.entries <= 1))) {
+                            return;
+                        }
+                    }
+                }
+                std::vector<std::pair<std::uint32_t, CacheBlockLocation>> worklist;
+                worklist.emplace_back(group_id, loc);
+                while (!worklist.empty()) {
+                    const auto [g, cur_loc] = worklist.back();
+                    worklist.pop_back();
+                    if (!reachable_state->removed.insert(cur_loc)) {
+                        continue;
+                    }
+                    reachable_state->shadow.Remove(g, cur_loc);
+                    if (!enforce_closure) {
+                        continue;
+                    }
+                    const BoundaryTree::Node* node = groups[g].Index().BoundaryOf(host_pool, cur_loc);
+                    if (node == nullptr) {
+                        continue;
+                    }
+                    auto& counts = get_reachable_counts(node);
+                    if (counts.entries == 0) {
+                        continue;
+                    }
+                    --counts.entries;
+                    if (!groups[g].Matcher().IsPrefixClosed()) {
+                        if (counts.non_closed > 0) {
+                            --counts.non_closed;
+                        }
+                        if (store_.GroupIsState(g) && counts.state > 0) {
+                            --counts.state;
+                        }
+                        if (counts.non_closed == 0 && counts.children == 0 && counts.entries > 0) {
+                            enqueue_reachable_node_entries(node, /*closed_only=*/true, worklist);
+                        }
+                    }
+                    if (counts.entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr &&
+                        node->parent->OnHost()) {
+                        const BoundaryTree::Node* parent = node->parent;
+                        auto& parent_counts = get_reachable_counts(parent);
+                        if (parent_counts.children > 0) {
+                            --parent_counts.children;
+                            if (parent_counts.children == 0 && parent_counts.entries > 0) {
+                                enqueue_reachable_node_entries(parent, /*closed_only=*/parent_counts.non_closed == 0,
+                                                               worklist);
+                            }
+                        }
+                    }
+                }
+            };
+
+            const auto remove_extra_pins_into_shadow = [&](ShadowOccupancy& shadow,
+                                                           const CacheEvictionCandidates::LocationSet& already_removed,
+                                                           const auto& visit_pins) {
+                struct TempPinEntry {
+                    std::uint32_t group_id{0};
+                    CacheBlockLocation location{};
+                    const BoundaryTree::Node* node{nullptr};
+                };
+                std::pmr::monotonic_buffer_resource pin_scratch;
+                FlatHashSet<CacheBlockLocation> temp_pin_locs{&pin_scratch};
+                FlatHashSet<CacheBlockLocation> extra_removed{&pin_scratch};
+                std::vector<TempPinEntry> temp_pins;
+                visit_pins([&](std::uint32_t group_id, CacheBlockLocation location, const BoundaryTree::Node* node) {
+                    temp_pins.push_back(TempPinEntry{.group_id = group_id, .location = location, .node = node});
+                    temp_pin_locs.insert(location);
+                });
+                for (const TempPinEntry& pin : temp_pins) {
+                    if (!already_removed.contains(pin.location) && extra_removed.insert(pin.location)) {
+                        shadow.Remove(pin.group_id, pin.location);
+                    }
+                }
+                if (!enforce_closure) {
+                    return;
+                }
+                FlatHashSet<const BoundaryTree::Node*> visited_ancestors{&pin_scratch};
+                for (const TempPinEntry& pin : temp_pins) {
+                    for (const BoundaryTree::Node* anc = pin.node;
+                         anc != nullptr && anc->OnHost() && visited_ancestors.insert(anc); anc = anc->parent) {
+                        ++last_unit_ancestor_pin_walks_;
+                        store_.ForEachClosedBoundaryKey(*anc, [&](std::size_t g, const CacheKey& key) {
+                            const auto entry = groups[g].Index().Inspect(host_pool, key);
+                            if (!entry || already_removed.contains(entry->location)) {
+                                return;
+                            }
+                            if ((!entry->pinned || temp_pin_locs.contains(entry->location)) &&
+                                extra_removed.insert(entry->location)) {
+                                shadow.Remove(groups[g].Id(), entry->location);
+                            }
+                        });
+                    }
+                }
+            };
+
+            const auto minimize_accumulated_victims = [&](std::vector<TierEvictionPlanner::VictimSet>& all_victims,
+                                                          std::span<const BlockPlacementDemand> final_demand) {
+                if (all_victims.empty()) {
+                    return;
+                }
+                ShadowOccupancy shadow{host_pool, groups};
+                for (const auto& set : all_victims) {
+                    for (const auto& [group_id, location] : set.members) {
+                        shadow.Remove(group_id, location);
+                    }
+                }
+                _assert(shadow.Fits(final_demand), "accumulated Host victims must satisfy final accepted demand");
+                if (enforce_closure) {
+                    std::pmr::monotonic_buffer_resource min_scratch;
+                    TierEvictionPlanner::MinimizeWithPrefixClosure(store_, host_pool, shadow, all_victims, final_demand,
+                                                                   /*seeded_locations=*/{}, &min_scratch);
+                    return;
+                }
+                for (auto it = all_victims.rbegin(); it != all_victims.rend(); ++it) {
+                    if (it->members.empty()) {
+                        continue;
+                    }
+                    for (const auto& [group_id, location] : it->members) {
+                        shadow.Restore(group_id, location);
+                    }
+                    if (shadow.Fits(final_demand)) {
+                        it->members.clear();
+                        continue;
+                    }
+                    for (const auto& [group_id, location] : it->members) {
+                        shadow.Remove(group_id, location);
+                    }
+                }
+                std::erase_if(all_victims,
+                              [](const TierEvictionPlanner::VictimSet& set) { return set.members.empty(); });
+            };
+
+            const auto flush_planner = [&](FlatHashSet<CacheBlockLocation>* victim_locs) {
+                if (!planner) {
+                    return;
+                }
+                last_unit_victim_candidates_ += planner->GetStats().block_candidates;
+                planner->Minimize(accepted_demand);
+                std::vector<TierEvictionPlanner::VictimSet> kept = planner->TakeVictims();
+                if (victim_locs != nullptr) {
+                    for (const auto& set : kept) {
+                        for (const auto& member : set.members) {
+                            victim_locs->insert(member.location);
+                        }
+                    }
+                }
+                victims.insert(victims.end(), std::make_move_iterator(kept.begin()),
+                               std::make_move_iterator(kept.end()));
+                planner.reset();
+            };
+            const auto notify_accepted = [&](std::size_t u) {
+                if (pin_hooks != nullptr && pin_hooks->on_unit_accepted) {
+                    pin_hooks->on_unit_accepted(u);
+                }
+            };
+            std::vector<std::pair<std::uint32_t, CacheBlockLocation>> unpinned_blocks;
+            const auto notify_rejected = [&](std::size_t u) {
+                unpinned_blocks.clear();
+                if (pin_hooks != nullptr && pin_hooks->on_unit_rejected &&
+                    pin_hooks->on_unit_rejected(u, &unpinned_blocks)) {
+                    any_pins_released = true;
+                    failed_demands = FailedDemandCache{store_};
+                    if (planner && !planner_needs_rebuild) {
+                        for (const auto& [group_id, location] : unpinned_blocks) {
+                            if (!planner->NotifyUnpinned(group_id, location)) {
+                                planner_needs_rebuild = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (reachable_state) {
+                        for (const auto& [group_id, location] : unpinned_blocks) {
+                            on_reachable_unpinned(group_id, location);
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            };
+
+            for (std::size_t u = 0; u < units.size(); ++u) {
+                const HostPlacementUnit& unit = units[u];
+                if (unit.parent_unit != HostPlacementUnit::kNoParentUnit && !unit_placed[unit.parent_unit]) {
+                    continue;
+                }
+                if (unit.first_row == unit.past_end_row) {
+                    unit_placed[u] = 1;
+                    notify_accepted(u);
+                    continue;
+                }
+                const std::size_t unit_len = unit.past_end_row - unit.first_row;
+                std::vector<FailedDemandCache::BucketCount> delta = FailedDemandCache::BuildDelta(
+                    group_ids.subspan(unit.first_row, unit_len), buckets.subspan(unit.first_row, unit_len));
+                if (permanent_failed.IsKnownInfeasible(delta) || failed_demands.IsKnownInfeasible(delta)) {
+                    notify_rejected(u);
+                    continue;
+                }
+
+                for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                    ++accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                }
+                if (optimistic_shadow && !optimistic_shadow->Fits(accepted_demand)) {
+                    for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                        --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                    }
+                    permanent_failed.RecordFailure(std::move(delta));
+                    notify_rejected(u);
+                    continue;
+                }
+                if (reachable_state && !reachable_state->shadow.Fits(accepted_demand)) {
+                    for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                        --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                    }
+                    if (!notify_rejected(u)) {
+                        failed_demands.RecordFailure(std::move(delta));
+                    }
+                    continue;
+                }
+                // If an earlier rolled-back planner already satisfies the new
+                // demand using free space + previously committed victims, no
+                // rebuild is needed.
+                if (planner && planner->Fits(accepted_demand)) {
+                    unit_placed[u] = 1;
+                    notify_accepted(u);
+                    continue;
+                }
+                if (!planner || planner_needs_rebuild) {
+                    if (planner) {
+                        for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                            --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                        }
+                        flush_planner(nullptr);
+                        for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                            ++accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                        }
+                    }
+                    planner.emplace(store_, history_, host_pool, CacheTier::kHost);
+                    ++last_unit_planner_builds_;
+                    for (const auto& set : victims) {
+                        for (const auto& [group_id, location] : set.members) {
+                            planner->Seed(group_id, location);
+                            ++last_unit_planner_seeds_;
+                        }
+                    }
+                    planner_needs_rebuild = false;
+                }
+                const std::size_t victims_before = planner->Victims().size();
+                ++last_unit_fit_calls_;
+                if (planner->Fit(accepted_demand)) {
+                    unit_placed[u] = 1;
+                    notify_accepted(u);
+                } else {
+                    if (!optimistic_shadow && pin_hooks != nullptr && pin_hooks->for_each_temporary_pin) {
+                        optimistic_shadow.emplace(host_pool, groups);
+                        optimistic_shadow->CopyFrom(planner->Shadow());
+                        remove_extra_pins_into_shadow(*optimistic_shadow, planner->TakenLocations(),
+                                                      pin_hooks->for_each_temporary_pin);
+                    }
+                    reachable_state.emplace(host_pool, groups);
+                    reachable_state->shadow.CopyFrom(planner->Shadow());
+                    planner->CopyTakenAndClosureState(reachable_state->removed, reachable_state->nodes);
+                    const bool exceeds_optimistic_bound =
+                        optimistic_shadow && !optimistic_shadow->Fits(accepted_demand);
+                    for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                        --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                    }
+                    if (!planner->RollbackVictimsInPlace(victims_before)) {
+                        planner_needs_rebuild = true;
+                    }
+                    const bool released_pins = notify_rejected(u);
+                    if (exceeds_optimistic_bound) {
+                        permanent_failed.RecordFailure(std::move(delta));
+                    } else if (!released_pins) {
+                        failed_demands.RecordFailure(std::move(delta));
+                    }
+                }
+            }
+            flush_planner(nullptr);
+            minimize_accumulated_victims(victims, accepted_demand);
+
+            // If rejecting a unit freed Host dependency pins, earlier units
+            // that failed while those pins were held may now fit. Only accepted
+            // units keep permanent pins here, so one retry pass suffices.
+            // Keep `reachable_state` alive across Pass 2: every Pass-1 rejected
+            // pin has already been removed from it, so adjusting it temporarily
+            // for each retry unit's own pins and their closed ancestors skips
+            // infeasible retries in O(depth) without taking and rolling back
+            // sibling victims in planner->Fit().
+            if (any_pins_released && std::ranges::any_of(unit_placed, [](std::uint8_t p) { return p == 0; })) {
+                std::pmr::monotonic_buffer_resource victim_scratch;
+                FlatHashSet<CacheBlockLocation> committed_victim_locs{&victim_scratch};
+                for (const auto& set : victims) {
+                    for (const auto& member : set.members) {
+                        committed_victim_locs.insert(member.location);
+                    }
+                }
+                FailedDemandCache retry_failed{store_};
+                std::unordered_map<std::size_t, FailedDemandCache> retry_failed_by_pin_group;
+                std::unordered_set<std::size_t> blocked_pin_groups;
+                planner_needs_rebuild = false;
+                const auto is_planned_victim = [&](CacheBlockLocation loc) {
+                    return committed_victim_locs.contains(loc) || (planner && planner->TakenLocations().contains(loc));
+                };
+                const auto restore_retry_pins_into_reachable =
+                    [&](const auto& visit_pins, std::vector<std::pair<std::uint32_t, CacheBlockLocation>>& restored) {
+                        restored.clear();
+                        if (!reachable_state) {
+                            return;
+                        }
+                        std::pmr::monotonic_buffer_resource pin_scratch;
+                        FlatHashSet<CacheBlockLocation> restored_set{&pin_scratch};
+                        FlatHashSet<const BoundaryTree::Node*> visited_ancestors{&pin_scratch};
+                        std::vector<const BoundaryTree::Node*> pin_nodes;
+                        visit_pins(
+                            [&](std::uint32_t group_id, CacheBlockLocation location, const BoundaryTree::Node* node) {
+                                if (reachable_state->removed.contains(location) && restored_set.insert(location)) {
+                                    reachable_state->shadow.Restore(group_id, location);
+                                    restored.emplace_back(group_id, location);
+                                }
+                                if (enforce_closure && node != nullptr && node->parent != nullptr) {
+                                    pin_nodes.push_back(node->parent);
+                                }
+                            });
+                        if (!enforce_closure) {
+                            return;
+                        }
+                        for (const BoundaryTree::Node* start : pin_nodes) {
+                            for (const BoundaryTree::Node* anc = start;
+                                 anc != nullptr && anc->OnHost() && visited_ancestors.insert(anc); anc = anc->parent) {
+                                ++last_unit_ancestor_pin_walks_;
+                                bool had_closed_entry = false;
+                                bool restored_any_on_anc = false;
+                                store_.ForEachClosedBoundaryKey(*anc, [&](std::size_t pg, const CacheKey& key) {
+                                    const auto loc = groups[pg].Index().LocationOf(host_pool, key);
+                                    if (!loc) {
+                                        return;
+                                    }
+                                    had_closed_entry = true;
+                                    if (reachable_state->removed.contains(*loc) && restored_set.insert(*loc)) {
+                                        reachable_state->shadow.Restore(groups[pg].Id(), *loc);
+                                        restored.emplace_back(groups[pg].Id(), *loc);
+                                        restored_any_on_anc = true;
+                                    }
+                                });
+                                if (had_closed_entry && !restored_any_on_anc) {
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                std::vector<std::pair<std::uint32_t, CacheBlockLocation>> retry_restored;
+
+                for (std::size_t u = 0; u < units.size(); ++u) {
+                    if (unit_placed[u]) {
+                        continue;
+                    }
+                    const HostPlacementUnit& unit = units[u];
+                    if (unit.parent_unit != HostPlacementUnit::kNoParentUnit && !unit_placed[unit.parent_unit]) {
+                        continue;
+                    }
+                    if (unit.first_row == unit.past_end_row) {
+                        unit_placed[u] = 1;
+                        continue;
+                    }
+                    const std::size_t unit_len = unit.past_end_row - unit.first_row;
+                    std::vector<FailedDemandCache::BucketCount> delta = FailedDemandCache::BuildDelta(
+                        group_ids.subspan(unit.first_row, unit_len), buckets.subspan(unit.first_row, unit_len));
+                    if (permanent_failed.IsKnownInfeasible(delta) || retry_failed.IsKnownInfeasible(delta)) {
+                        continue;
+                    }
+                    const std::size_t pin_group = (pin_hooks != nullptr && pin_hooks->retry_pin_group_key)
+                                                      ? pin_hooks->retry_pin_group_key(u)
+                                                      : HostUnitPinHooks::kNoRetryPinGroup;
+                    if (pin_group != HostUnitPinHooks::kNoRetryPinGroup) {
+                        if (blocked_pin_groups.contains(pin_group)) {
+                            continue;
+                        }
+                        if (const auto it = retry_failed_by_pin_group.find(pin_group);
+                            it != retry_failed_by_pin_group.end() && it->second.IsKnownInfeasible(delta)) {
+                            continue;
+                        }
+                    }
+                    if (optimistic_shadow) {
+                        for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                            ++accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                        }
+                        const bool fits_bound = optimistic_shadow->Fits(accepted_demand);
+                        for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                            --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                        }
+                        if (!fits_bound) {
+                            permanent_failed.RecordFailure(std::move(delta));
+                            continue;
+                        }
+                    }
+
+                    HostUnitPinHooks::RetryPinStatus pin_status = HostUnitPinHooks::RetryPinStatus::kReadyNoNewPins;
+                    if (pin_hooks != nullptr && pin_hooks->acquire_retry_pins) {
+                        pin_status = pin_hooks->acquire_retry_pins(u, is_planned_victim);
+                        if (pin_status == HostUnitPinHooks::RetryPinStatus::kBlocked) {
+                            if (pin_group != HostUnitPinHooks::kNoRetryPinGroup) {
+                                blocked_pin_groups.insert(pin_group);
+                            }
+                            continue;
+                        }
+                    }
+
+                    retry_restored.clear();
+                    if (reachable_state && pin_status == HostUnitPinHooks::RetryPinStatus::kReadyPinnedNew &&
+                        pin_hooks != nullptr && pin_hooks->for_each_current_retry_pin) {
+                        restore_retry_pins_into_reachable(pin_hooks->for_each_current_retry_pin, retry_restored);
+                    }
+
+                    for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                        ++accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                    }
+                    if (reachable_state && !reachable_state->shadow.Fits(accepted_demand)) {
+                        for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                            --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                        }
+                        for (const auto& [g, loc] : retry_restored) {
+                            reachable_state->shadow.Remove(g, loc);
+                        }
+                        if (pin_hooks != nullptr && pin_hooks->finish_retry_pins) {
+                            pin_hooks->finish_retry_pins(u, /*accepted=*/false, /*newly_unpinned=*/nullptr);
+                        }
+                        if (retry_restored.empty()) {
+                            retry_failed.RecordFailure(std::move(delta));
+                        } else if (pin_group != HostUnitPinHooks::kNoRetryPinGroup) {
+                            auto [it, inserted] = retry_failed_by_pin_group.try_emplace(pin_group, store_);
+                            (void)inserted;
+                            it->second.RecordFailure(std::move(delta));
+                        }
+                        continue;
+                    }
+
+                    if (pin_status == HostUnitPinHooks::RetryPinStatus::kReadyPinnedNew && planner &&
+                        !planner_needs_rebuild) {
+                        planner->NotifyPinned();
+                    }
+
+                    if (planner && !planner_needs_rebuild && planner->Fits(accepted_demand)) {
+                        unit_placed[u] = 1;
+                        retry_failed_by_pin_group.clear();
+                        if (reachable_state) {
+                            for (const auto& [g, loc] : retry_restored) {
+                                (void)g;
+                                reachable_state->removed.Erase(loc);
+                            }
+                        }
+                        if (pin_hooks != nullptr && pin_hooks->finish_retry_pins) {
+                            pin_hooks->finish_retry_pins(u, /*accepted=*/true, /*newly_unpinned=*/nullptr);
+                        }
+                        continue;
+                    }
+                    if (!planner || planner_needs_rebuild) {
+                        if (planner) {
+                            for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                                --accepted_demand[group_ids[row]]
+                                      .blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                            }
+                            flush_planner(&committed_victim_locs);
+                            for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                                ++accepted_demand[group_ids[row]]
+                                      .blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                            }
+                        }
+                        planner.emplace(store_, history_, host_pool, CacheTier::kHost);
+                        ++last_unit_planner_builds_;
+                        for (const auto& set : victims) {
+                            for (const auto& [group_id, location] : set.members) {
+                                planner->Seed(group_id, location);
+                                ++last_unit_planner_seeds_;
+                            }
+                        }
+                        planner_needs_rebuild = false;
+                    }
+                    const std::size_t victims_before = planner->Victims().size();
+                    ++last_unit_fit_calls_;
+                    if (planner->Fit(accepted_demand)) {
+                        unit_placed[u] = 1;
+                        retry_failed_by_pin_group.clear();
+                        if (reachable_state) {
+                            for (const auto& [g, loc] : retry_restored) {
+                                (void)g;
+                                reachable_state->removed.Erase(loc);
+                            }
+                        }
+                        if (pin_hooks != nullptr && pin_hooks->finish_retry_pins) {
+                            pin_hooks->finish_retry_pins(u, /*accepted=*/true, /*newly_unpinned=*/nullptr);
+                        }
+                    } else {
+                        bool infeasible_without_unit_pins =
+                            (pin_status == HostUnitPinHooks::RetryPinStatus::kReadyNoNewPins);
+                        if (!infeasible_without_unit_pins && pin_hooks != nullptr &&
+                            pin_hooks->for_each_current_retry_pin) {
+                            ShadowOccupancy trial{host_pool, groups};
+                            trial.CopyFrom(planner->Shadow());
+                            remove_extra_pins_into_shadow(trial, planner->TakenLocations(),
+                                                          pin_hooks->for_each_current_retry_pin);
+                            infeasible_without_unit_pins = !trial.Fits(accepted_demand);
+                        }
+                        for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
+                            --accepted_demand[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+                        }
+                        if (reachable_state) {
+                            for (const auto& [g, loc] : retry_restored) {
+                                reachable_state->shadow.Remove(g, loc);
+                            }
+                        }
+                        if (!planner->RollbackVictimsInPlace(victims_before)) {
+                            planner_needs_rebuild = true;
+                        }
+                        unpinned_blocks.clear();
+                        if (pin_hooks != nullptr && pin_hooks->finish_retry_pins) {
+                            pin_hooks->finish_retry_pins(u, /*accepted=*/false, &unpinned_blocks);
+                        }
+                        if (planner && !planner_needs_rebuild) {
+                            for (const auto& [group_id, location] : unpinned_blocks) {
+                                if (!planner->NotifyUnpinned(group_id, location)) {
+                                    planner_needs_rebuild = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (infeasible_without_unit_pins) {
+                            retry_failed.RecordFailure(std::move(delta));
+                        } else if (pin_group != HostUnitPinHooks::kNoRetryPinGroup) {
+                            auto [it, inserted] = retry_failed_by_pin_group.try_emplace(pin_group, store_);
+                            (void)inserted;
+                            it->second.RecordFailure(std::move(delta));
+                        }
+                    }
+                }
+                flush_planner(&committed_victim_locs);
+                minimize_accumulated_victims(victims, accepted_demand);
+            }
+            reachable_state.reset();
+        }
+    }
+
+    BlockPool& host = *store_.HostPool();
+    for (const auto& set : victims) {
+        for (const auto& [group_id, location] : set.members) {
+            if (store_.Groups()[group_id].Index().Contains(host, location)) {
+                FatalCheck(evictor_.EvictHostCachedBlock(group_id, location, &CacheEvictor::HostEvictionStats::lru),
+                           "a planned Host victim became pinned");
+            }
+        }
+    }
+    for (std::uint32_t group_id = 0; group_id < store_.Groups().size(); ++group_id) {
+        std::vector<std::size_t> rows;
+        std::vector<std::int32_t> group_buckets;
+        for (std::size_t u = 0; u < units.size(); ++u) {
+            if (!unit_placed[u]) {
+                continue;
+            }
+            for (std::size_t row = units[u].first_row; row < units[u].past_end_row; ++row) {
+                if (group_ids[row] == group_id) {
+                    rows.push_back(row);
+                    group_buckets.push_back(buckets[row]);
+                }
+            }
+        }
+        if (rows.empty()) {
+            continue;
+        }
+        std::vector<CacheBlockRef> blocks = host.AcquireBlocksInBuckets(group_id, group_buckets);
+        FatalCheck(blocks.size() == rows.size(), "a planned Host unit placement did not fit");
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            batch.blocks[rows[j]] = std::move(blocks[j]);
+        }
+        batch.stats.allocated += rows.size();
+    }
+    batch.stats.unallocated = batch.stats.requested - batch.stats.allocated;
+    return batch;
+}
+
 HostCache::HostAllocationBatch HostCache::AcquireHostLanding(std::span<const std::uint32_t> groups,
                                                              std::span<const std::int32_t> buckets) {
     if (store_.UsesGds()) return acquireGdsBlocks(groups, buckets, true, true);
@@ -189,9 +1004,19 @@ HostCache::HostAllocationBatch HostCache::AcquireHostLanding(std::span<const std
         TierEvictionPlanner planner{store_, history_, *store_.HostPool(), CacheTier::kHost};
         auto demand = EmptyBlockDemands(store_);
         for (std::size_t i = 0; i < groups.size(); ++i) ++demand[groups[i]].blocks_by_bucket[buckets[i]];
-        if (!planner.FitWhole(demand)) return batch;
+        if (!planner.FitWhole(demand)) {
+            const TierEvictionPlanner::Stats stats = planner.GetStats();
+            batch.stats.group_scans = stats.group_scans;
+            batch.stats.block_candidates = stats.block_candidates;
+            batch.stats.parent_candidates = stats.parent_candidates;
+            return batch;
+        }
         planner.Minimize(demand);
         victims = planner.TakeVictims();
+        const TierEvictionPlanner::Stats stats = planner.GetStats();
+        batch.stats.group_scans = stats.group_scans;
+        batch.stats.block_candidates = stats.block_candidates;
+        batch.stats.parent_candidates = stats.parent_candidates;
     }
     for (const auto& set : victims)
         for (const auto& [group, location] : set.members)
@@ -326,9 +1151,11 @@ HostCache::HostPlacementPlan HostCache::planHostBoundaries(std::span<const std::
     for (const HostSegmentRows& boundary : boundaries.subspan(plan.num_placed)) {
         for (std::size_t row = boundary.first_row; row < boundary.past_end_row; ++row)
             ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+        const std::size_t victims_before = incremental_planner.Victims().size();
         if (!incremental_planner.Fit(block_demands)) {
             for (std::size_t row = boundary.first_row; row < boundary.past_end_row; ++row)
                 --block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+            incremental_planner.RollbackVictimsTo(victims_before);
             break;
         }
         ++plan.num_placed;
@@ -381,8 +1208,23 @@ std::int32_t HostCache::NumPinnedHostCachedBlocks() const {
     return count;
 }
 
-void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
-                               std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata) {
+void HostCache::resolveSlruLogicalBlockIndex(const CacheKey& key, BoundaryTree::Node*& node,
+                                             std::int32_t& logical_block_index) {
+    if (logical_block_index >= 0 || store_.GroupIsState(key.group_id)) {
+        return;
+    }
+    node = store_.Boundaries().Find(key.content_hash);
+    if (node != nullptr && node->boundary_tokens > 0) {
+        const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store_.PrefixGranularity();
+        const std::int32_t page_start_tokens = node->boundary_tokens - span;
+        const std::int32_t block_granularity = store_.Geometry()[key.group_id].BlockGranularity();
+        logical_block_index = page_start_tokens / block_granularity + key.page_offset;
+    }
+}
+
+bool HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
+                               std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata,
+                               CacheStore::PublishBatchContext* batch) {
     _assert(store_.HostPool() != nullptr, "CacheHostBlock requires a host pool");
     _assert(key.group_id < store_.Groups().size(), "CacheHostBlock group id out of range");
     PrefixCacheIndex& index = store_.Groups()[key.group_id].Index();
@@ -402,23 +1244,63 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     } else {
         metadata.eviction.last_access_epoch = history_.IssueAccessEpoch();
     }
+    BoundaryTree::Node* node = nullptr;
+    if (store_.UsesSlru()) [[unlikely]] {
+        resolveSlruLogicalBlockIndex(key, node, metadata.eviction.logical_block_index);
+        if (store_.HasPrefixClosedGroups() && !store_.HostPrefixAllowsPublish(key, node, batch)) {
+            return false;
+        }
+    }
     // The entry holds the node of its hash: a store's the node its Device
     // publication linked, while either tier holds the hash; an L3 GET's, or a
     // store's whose Device entry left before the ACK, one it starts without a
     // parent, until a publication through its hash gives it its boundary (and,
-    // past page 0, links it).
+    // past page 0, links it). Host SLRU evicts by those links, so there a GET
+    // links its boundaries first and a store holds its own until the ACK.
     const std::uint64_t prev_membership = index.Membership(*store_.HostPool());
     index.Register(*store_.HostPool(), block_ref, key, metadata.eviction.last_access_epoch,
                    metadata.eviction.logical_block_index, metadata.eviction.boundary_kind, /*newly_cached=*/nullptr,
                    metadata.session);
+    if (store_.UsesSlru() && store_.HasPrefixClosedGroups() && store_.Groups()[key.group_id].Matcher().IsPrefixClosed())
+        [[unlikely]] {
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
+        if (node != nullptr && node->boundary_tokens > 0) {
+            const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store_.PrefixGranularity();
+            const bool valid_root = node->parent != nullptr || node->boundary_tokens <= span;
+            if (valid_root &&
+                node->ClosedEntries(BoundaryTree::kHost) == store_.NumClosedBoundaryKeys(node->tail_tokens)) {
+                // Only record persistent Host verification when the parent is
+                // already Host-verified (or root), never for Device-only
+                // coverage.
+                if (node->parent == nullptr || store_.Boundaries().IsHostClosedPrefixVerified(*node->parent)) {
+                    store_.Boundaries().MarkHostClosedPrefixVerified(*node);
+                }
+                if (batch != nullptr) {
+                    batch->covered.insert(node);
+                }
+            }
+        }
+    }
+#ifndef NDEBUG
+    if (store_.UsesSlru() && store_.HasPrefixClosedGroups()) {
+        const std::size_t saved_visits = batch != nullptr ? batch->ancestor_visits : 0;
+        _assert(store_.HostPrefixAllowsPublish(key, node, batch), "Host SLRU publish violated prefix closure");
+        if (batch != nullptr) {
+            batch->ancestor_visits = saved_visits;
+        }
+    }
+#endif
     // A copy a demotion reached on its way (TierTransferManager::
     // DemoteInFlightEvictions) lands demoted, unless the entry is newer.
     if (metadata.demoted) {
         index.MarkDemoted(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch);
     }
-    BoundaryTree::Node* node = nullptr;
     if (store_.GroupIsState(key.group_id)) {
-        node = store_.Boundaries().Find(key.content_hash);
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         store_.Boundaries().RaiseLatestStateAccessEpoch(
             *node, std::max(metadata.eviction.last_access_epoch, metadata.max_access_epoch));
@@ -460,6 +1342,7 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
             }
         }
     }
+    return true;
 }
 
 void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
@@ -475,7 +1358,7 @@ void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
             continue;
         }
         index.TouchExisting(*store_.HostPool(), std::span{&key, 1}, std::span{&block, 1}, access_epoch,
-                            /*session=*/nullptr);
+                            /*session=*/nullptr, /*promote_slru=*/true);
         // A hit keeps its tail young under the per-prior cap.
         store_.Boundaries().TouchTail(key.content_hash);
     }
@@ -505,27 +1388,36 @@ void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& t
 std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment segment,
                                                              bool placed_on_host) {
     std::vector<HostPublication> published;
-    // In eviction order, each hold dropped as soon as its member is decided: a
-    // checkpoint boundary is decided before the pages above it, which judge it
-    // as the Host then holds it. Within a boundary the order does not matter:
-    // its members are cancelled alike, and while one of its checkpoints is
-    // still held or was published the boundary is a checkpoint boundary on the
-    // Host.
-    for (CacheEvictor::EvictedBlock& member : segment.members) {
+    const bool slru_prefix_order = store_.UsesSlru() && store_.HasPrefixClosedGroups();
+    // Pass 1 (eviction order, child before parent): decide cancellation for
+    // each member while dropping cancelled holds immediately so ancestors judge
+    // live checkpoint residency accurately. Surviving members keep their
+    // pending holds through Pass 2 so Host SLRU can publish parents before
+    // children and closed groups before non-closed groups.
+    std::vector<std::size_t> to_publish;
+    if (slru_prefix_order && placed_on_host) {
+        to_publish.reserve(segment.members.size());
+    }
+    for (std::size_t i = 0; i < segment.members.size(); ++i) {
+        CacheEvictor::EvictedBlock& member = segment.members[i];
         const ContentHash& hash = member.key.content_hash;
         _assert(static_cast<bool>(member.pending), "a recorded store holds its tree node until it settles");
         BoundaryTree::Node& node = member.pending.node();
-        // The cap dropped the tail's hint while the copy was out, or no
-        // checkpoint boundary at or under the boundary is left on either tier:
-        // no probe could resume from it on the Host.
         const bool cancelled = (node.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(hash)) ||
                                (store_.NumStateGroups() > 0 && !node.HasCheckpointBoundaryInSubtree());
         const bool publishes = placed_on_host && !cancelled;
+        if (publishes && slru_prefix_order) {
+            to_publish.push_back(i);
+            continue;
+        }
         if (publishes) {
             _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
-            CacheHostBlock(member.host_block, member.key, member.metadata);
-            node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
-            published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
+            if (CacheHostBlock(member.host_block, member.key, member.metadata)) {
+                node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
+                published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
+            } else {
+                member.host_block.reset();
+            }
         } else if (placed_on_host && member.host_block &&
                    store_.Groups()[member.key.group_id].Index().Contains(*store_.HostPool(),
                                                                          member.host_block->Location())) {
@@ -538,11 +1430,42 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             member.host_block.reset();
         }
         member.preservation_holds.reset();
-        // The node may leave here; it is not read below.
         member.pending.reset();
-        // What was not published is judged again by the next collection.
         if (!publishes) {
             store_.Boundaries().QueueDeadCandidate(hash);
+        }
+    }
+    if (!to_publish.empty()) {
+        std::ranges::stable_sort(to_publish, [&](std::size_t a, std::size_t b) {
+            const CacheEvictor::EvictedBlock& ma = segment.members[a];
+            const CacheEvictor::EvictedBlock& mb = segment.members[b];
+            const std::int32_t ta = ma.pending.node().boundary_tokens;
+            const std::int32_t tb = mb.pending.node().boundary_tokens;
+            if (ta != tb) {
+                return ta < tb;
+            }
+            const bool closed_a = store_.Groups()[ma.key.group_id].Matcher().IsPrefixClosed();
+            const bool closed_b = store_.Groups()[mb.key.group_id].Matcher().IsPrefixClosed();
+            return closed_a && !closed_b;
+        });
+        CacheStore::PublishBatchContext batch;
+        for (const std::size_t i : to_publish) {
+            CacheEvictor::EvictedBlock& member = segment.members[i];
+            const ContentHash hash = member.key.content_hash;
+            BoundaryTree::Node& node = member.pending.node();
+            _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
+            const bool ok = CacheHostBlock(member.host_block, member.key, member.metadata, &batch);
+            if (ok) {
+                node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
+                published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
+            } else {
+                member.host_block.reset();
+            }
+            member.preservation_holds.reset();
+            member.pending.reset();
+            if (!ok) {
+                store_.Boundaries().QueueDeadCandidate(hash);
+            }
         }
     }
     // Parameter destruction timing is ABI-defined (under the Itanium ABI, the

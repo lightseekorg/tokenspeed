@@ -74,6 +74,11 @@ State checkpoints before other dirty Host-only entries during segment
 placement. This favors page-aligned resume points over exact tails. By
 default both use the same Host retention order.
 
+For local Host L2 caches (leaving `--disable-kvstore` unset, both pure-KV and
+hybrid models), `--prefix-cache-evict-policy slru` enables scan-resistant
+2-tier Segmented LRU on Host L2 while keeping Device L1 and Disk LRU. A shared
+L2 pool evicts by LRU only: `slru` with `--shared-l2-config` is an error.
+
 For hybrid models, `--prefix-cache-evict-policy gds` with explicit
 `--prefix-cache-gds-prefill-cost D E` coordinates Device and Host logical
 retention. It requires prefix caching after role resolution; the vision-only

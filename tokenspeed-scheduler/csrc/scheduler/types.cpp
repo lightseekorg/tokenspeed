@@ -66,7 +66,7 @@ CheckpointConfig SchedulerConfig::ResolveCheckpoints() const {
         .publication = {.filter_covered_endpoints = produces,
                         .drop_short_prompt_end = drop_short_prompt_end_checkpoints},
         .retention = {.demote_superseded = demote_superseded_state_checkpoints && role != Role::kD &&
-                                           prefix_cache_evict_policy == "lru"},
+                                           prefix_cache_evict_policy != "gds"},
     };
 }
 
@@ -91,9 +91,9 @@ void SchedulerConfig::Validate() const {
         const auto& tails = *host_tails;
         if (tails.group >= cache_groups.size() || tails.parts <= 0 || tails.tail_slots_per_parent <= 0)
             throw std::invalid_argument("Scheduler: invalid Host tail group or packing");
-        // Remote writers and joint GDS placements do not carry tail reservations.
+        // Remote writers and non-LRU placements do not carry tail reservations.
         if (host_write_policy != HostWritePolicy::kWriteBack || HasDiskCache() || peer_config || shared_l2_config ||
-            eviction.policy == PrefixCacheEvictionConfig::Policy::kGds || cache_groups[tails.group].shard_count != 1 ||
+            eviction.policy != PrefixCacheEvictionConfig::Policy::kLru || cache_groups[tails.group].shard_count != 1 ||
             cache_groups[tails.group].attn_kind != AttnKind::kFull)
             throw std::invalid_argument("Scheduler: Host tails require local unsharded full KV with LRU write-back");
         if (HasSnapshotPool() && snapshot_group_packing.empty())
@@ -117,6 +117,17 @@ void SchedulerConfig::Validate() const {
                 return group.attn_kind == AttnKind::kState && !group.replayable;
             })) {
             throw std::invalid_argument("Scheduler: " + policy + " requires a cacheable State group");
+        }
+    }
+    if (eviction.policy == PrefixCacheEvictionConfig::Policy::kSlru) {
+        if (disable_prefix_cache) {
+            throw std::invalid_argument("Scheduler: slru requires prefix caching");
+        }
+        if (shared_l2_config.has_value()) {
+            throw std::invalid_argument("Scheduler: slru is not supported with a shared L2 pool; use lru");
+        }
+        if (!HasHostCache()) {
+            throw std::invalid_argument("Scheduler: slru requires a Host L2 cache");
         }
     }
     if (has_l1_mapped_host_pool && HasHostCache()) {

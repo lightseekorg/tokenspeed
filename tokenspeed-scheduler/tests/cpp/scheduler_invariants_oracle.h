@@ -299,7 +299,20 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
 
     detail::CheckCheckpointTreeDistances(coordinator, violations);
 
-    if (!scheduler.StoragePending() && CacheCoordinatorTestAccess::HasRecoveryMetadataHolds(coordinator)) {
+    if (store.UsesSlru()) {
+        const std::vector<std::string> unlinked = CacheCoordinatorTestAccess::UnlinkedHostRows(coordinator);
+        violations.insert(violations.end(), unlinked.begin(), unlinked.end());
+        if (store.HasPrefixClosedGroups() && !store.WritesBackEvictions()) {
+            const std::vector<std::string> closure = store.HostPrefixClosureViolations();
+            violations.insert(violations.end(), closure.begin(), closure.end());
+        }
+    }
+
+    // A Host SLRU write-back holds its boundaries until its ACK.
+    const bool stores_hold_boundaries =
+        store.UsesSlru() && SchedulerTestAccess::TierTransfers(scheduler).HasAnyInFlight();
+    if (!scheduler.StoragePending() && !stores_hold_boundaries &&
+        CacheCoordinatorTestAccess::HasRecoveryMetadataHolds(coordinator)) {
         violations.push_back("recovery metadata holds remain after storage drained");
     }
 
