@@ -65,8 +65,11 @@ drop leaves the rest on each other's, that key's line is dropped (it reads
 between its neighbours); with three or four keys and no such key, or where
 that key, the only one off, reads fast between and near the lines of the
 two keys on either side and not far below the key before it, the lines are
-kept (a knee or a wiggle cannot be told); otherwise the fit refuses, naming
-the keys to measure again.
+kept (a knee or a wiggle cannot be told); so are they where the keys off
+are of two side by side, each on the line of the two keys beyond it, those
+lines crossing between them (a roofline turning there). Otherwise the fit
+refuses, naming the keys to measure again and, where one key only is beyond
+such a pair, another batch size near it to measure should they read alike.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -534,13 +537,14 @@ def _below(m: tuple, a: tuple, b: tuple) -> bool:
 
 
 def _knee(nodes: list[tuple], i: int) -> bool:
-    """Whether the ``i``-th of ``nodes`` is between the lines of the two keys
-    before it and the two after it (past them), within twice
-    ``_OFF_NEIGHBOURS`` of the line before it, and of the line after it over
-    the larger of the two values (that rising line, read back past its keys,
-    carries their noise further), and not below the key before it by more
-    than ``_OFF_NEIGHBOURS``, at every anchor context, as a roofline's knee
-    is."""
+    """Whether the ``i``-th of ``nodes`` is, at every anchor context, between
+    the lines of the two keys before it and the two after it (past them), not
+    below the key before it by more than ``_OFF_NEIGHBOURS``, with the line
+    after it within twice ``_OFF_NEIGHBOURS`` of its value and it within that
+    of the line before it, as a roofline's knee is. Where the line before it
+    reads below the key before it (read on across a gap in the batch sizes)
+    and it is within ``_OFF_NEIGHBOURS`` of that key, that line may instead
+    be within twice ``_OFF_NEIGHBOURS`` of its value."""
     if not 2 <= i < len(nodes) - 2:
         return False
     key, ys = nodes[i]
@@ -549,10 +553,38 @@ def _knee(nodes: list[tuple], i: int) -> bool:
         min(l, r) <= y <= max(l, r)
         and y >= p * (1 - _OFF_NEIGHBOURS)
         and l > 0
-        and abs(y / l - 1) <= 2 * _OFF_NEIGHBOURS
-        and r > 0
-        and abs(y - r) <= 2 * _OFF_NEIGHBOURS * max(y, r)
+        and (
+            abs(y / l - 1) <= 2 * _OFF_NEIGHBOURS
+            or l < p
+            and abs(y / p - 1) <= _OFF_NEIGHBOURS
+            and abs(l / y - 1) <= 2 * _OFF_NEIGHBOURS
+        )
+        and abs(r / y - 1) <= 2 * _OFF_NEIGHBOURS
         for y, p, l, r in zip(ys, nodes[i - 1][1], left, right)
+    )
+
+
+def _turn(nodes: list[tuple], i: int) -> bool:
+    """Whether, at every anchor context, the ``i``-th of ``nodes`` is on the
+    line of the two keys before it, the next on the line of the two keys
+    after it (past them), and those lines cross between the two, the line
+    after rising above the line before, as a roofline turning between them
+    does. With one key only on a side, that side's line is the one across it
+    and the pair's key (which the data cannot check)."""
+    before = nodes[i - 2 : i] if i >= 2 else nodes[max(i - 1, 0) : i + 1]
+    after = nodes[i + 2 : i + 4] if i + 4 <= len(nodes) else nodes[i + 1 : i + 3]
+    if len(before) < 2 or len(after) < 2:
+        return False
+    (a, _), (b, _) = nodes[i : i + 2]
+    return (
+        _on(nodes[i], *before)
+        and _on(nodes[i + 1], *after)
+        and all(
+            la > ra and lb < rb
+            for la, ra, lb, rb in zip(
+                _at(a, *before), _at(a, *after), _at(b, *before), _at(b, *after)
+            )
+        )
     )
 
 
@@ -590,11 +622,14 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
     key from a roofline's knee or a wiggle, and their lines are kept, with a
     warning; so are those of a candidate, the only key off, below that line
     but between and near the lines of the two keys on either side and not far
-    below the key before it (:func:`_knee`).
+    below the key before it (:func:`_knee`), and those of keys off that are
+    of two keys a roofline turns between (:func:`_turn`).
 
     Raises:
-        ValueError: Of more keys, no candidate to drop (but a knee), or more
-            than one: names the keys to measure again.
+        ValueError: Of more keys, no candidate to drop (but a knee or a
+            turn), or more than one: names the keys to measure again and,
+            where one key only is beyond a turn, another batch size near it
+            to measure should they read alike.
     """
     for term in _terms(graph):
         name = term if term == "depth" else f"width {term}"
@@ -627,12 +662,25 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
         drop, knee = cands[0] if len(cands) == 1 else None, False
         if drop is not None and _below(nodes[drop], *(nodes[j] for j in beside[drop])):
             drop, knee = None, off == [keys[drop]] and _knee(nodes, drop)
-        if drop is None and (n <= 4 or knee):
+        # A roofline turning between two keys (:func:`_turn`) leaves them off,
+        # or, with one key only beyond a side, keys beside them.
+        turns = [
+            i
+            for i in range(1, n - 2)
+            if set(off) <= set(keys[i - 1 : i + 3]) and _turn(nodes, i)
+        ]
+        sure = [i for i in turns if 2 <= i < n - 3 and set(off) <= set(keys[i : i + 2])]
+        if drop is None and (n <= 4 or knee or sure):
             why = (
                 f"batch size {keys[cands[0]]}'s line reads as a roofline's knee"
                 if knee
-                else "of too few batch sizes to tell a disturbed one from a "
-                "roofline's knee"
+                else (
+                    f"the lines beside batch sizes {keys[sure[0]]} and "
+                    f"{keys[sure[0] + 1]} cross between them, at a roofline's knee"
+                    if sure
+                    else "of too few batch sizes to tell a disturbed one from a "
+                    "roofline's knee"
+                )
             )
             logger.warning(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
@@ -657,10 +705,19 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
                 hi = min(n, hi + 2)
             elif hi == n:
                 lo = max(0, lo - 2)
+            # With one key only beyond a side, a turn reads as a disturbed key
+            # there, and alike when measured again.
+            ends = [keys[i : i + 2] for i in turns if not 2 <= i < n - 3]
             raise ValueError(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
                 f"{off} are off their neighbours', and no one batch size's line is "
                 f"clearly the one to drop: measure batch sizes {keys[lo:hi]} again"
+                + (
+                    "; should they read alike, measure another batch size near "
+                    f"{ends[0][0]} and {ends[0][1]} (a roofline may turn there)"
+                    if ends
+                    else ""
+                )
             )
         key = keys[drop]
         logger.warning(
