@@ -393,6 +393,15 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         ((1, 2, 4, 8, 16, 32, 64, 128), _roofline, (16, 32, 64), 1.5),
         (_EIGHT, _flat, (16, 24, 32), 1.3),
         (_LADDER, _roofline, (16,), 1.25),
+        # A roofline turning at batch 12; _roofline through a few percent of
+        # noise: fast keys near the knee are no knee.
+        (_LADDER, lambda key: max(1.0, key / 12.0), (1, 2, 4), 1.5),
+        (
+            _LADDER,
+            lambda key: _roofline(key) * {4: 1.02, 8: 0.98, 16: 1.04}.get(key, 1.0),
+            (24,),
+            1.15,
+        ),
     ],
 )
 def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
