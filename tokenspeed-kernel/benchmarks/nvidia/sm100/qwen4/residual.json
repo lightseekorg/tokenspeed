@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "qwen4_tp1",
+    "dtype": "bfloat16"
+  },
+  "cases": [
+    {
+      "id": "nvidia.sm100.qwen4.residual.hyperconnection_mix/tp1-decode-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "residual",
+        "mode": "hyperconnection_mix",
+        "parameters": {
+          "tokens": [1, 4, 8, 16, 32, 64, 128, 256],
+          "inject": [true, false],
+          "hc_count": 4,
+          "hidden_size": 2048,
+          "lowrank": 256
+        },
+        "cold_cache": true,
+        "seed": 5810
+      },
+      "policy": {
+        "max_regression_relative": 0.08,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

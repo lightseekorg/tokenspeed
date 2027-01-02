@@ -38,6 +38,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     ScheduledIndexCandidates,
 )
 from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+    combine_topk_weights,
     mxfp4_scoring_weights,
     quantize_index_query_weights,
 )
@@ -171,7 +172,8 @@ def _trtllm_paged_logits(
         q_len_per_req=q_len_per_req,
         max_seq_len=block_table.shape[1] * page_size,
         logits_dtype=logits_dtype,
-        num_sms=current_platform().sm_count,
+        # One CTA per interval of the schedule, including reduced grids.
+        num_sms=schedule_meta.shape[0] - 1,
         enable_pdl=pdl_enabled(),
         arch=_trtllm_arch_tag(),
         schedule_meta=schedule_meta,
@@ -224,12 +226,16 @@ if _paged_mqa is not None:
         return _paged_schedule(seq_lens_2d, config.topk if use_gvr else 0, out)
 
     def _paged_schedule(
-        seq_lens_2d: torch.Tensor, skip_scoring_up_to: int, out: torch.Tensor | None
+        seq_lens_2d: torch.Tensor,
+        skip_scoring_up_to: int,
+        out: torch.Tensor | None,
+        *,
+        num_sms: int | None = None,
     ) -> torch.Tensor:
         """A complete 32-head window shares one KV pass, including Q=8."""
         return _paged_mqa.compute_paged_mqa_schedule(
             seq_lens_2d[:, -1],
-            num_sms=current_platform().sm_count,
+            num_sms=current_platform().sm_count if num_sms is None else num_sms,
             num_atoms=1,
             next_n_atom=seq_lens_2d.shape[1],
             skip_scoring_up_to=skip_scoring_up_to,
@@ -353,6 +359,49 @@ if _paged_mqa is not None:
             out=None,
         )
 
+    def _trtllm_candidate_logits(
+        q: torch.Tensor,
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        pages: DSAIndexCandidatePages,
+        *,
+        query_group_size: int,
+        page_size: int,
+        softmax_scale: float,
+        logits_dtype: torch.dtype,
+        q_scales: torch.Tensor | None,
+        schedule: torch.Tensor,
+    ) -> torch.Tensor:
+        """Score compact KVP pages for either local or multicast selection."""
+        if q_scales is None:
+            q, weights = _prepare_fp8_decode_inputs(
+                q, weights, softmax_scale, logits_dtype
+            )
+        elif q.dtype == torch.float8_e4m3fn:
+            # Per-head E4M3 scales fold into the weights, as the decode front folds them.
+            folded = torch.empty(weights.shape, dtype=logits_dtype, device=q.device)
+            scales = q_scales.contiguous()
+            weights = combine_topk_weights(weights, scales, softmax_scale, out=folded)
+            q_scales = None
+        else:
+            weights = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)
+        # Only scoring shares pages. Selection uses every row's local length.
+        group = query_group_size
+        table = pages.pages[group - 1 :: group]
+        ends = pages.lengths[group - 1 :: group, 0]
+        return _trtllm_paged_logits(
+            q,
+            weights,
+            q_scales,
+            index_k_cache,
+            table,
+            ends,
+            page_size=page_size,
+            q_len_per_req=group,
+            logits_dtype=logits_dtype,
+            schedule_meta=schedule,
+        )
+
     def _trtllm_index_candidates(
         q: torch.Tensor,
         weights: torch.Tensor,
@@ -370,27 +419,17 @@ if _paged_mqa is not None:
         schedule: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Score compact KVP pages with the paged decode scorer, then select locally."""
-        if q_scales is None:
-            q, weights = _prepare_fp8_decode_inputs(
-                q, weights, softmax_scale, logits_dtype
-            )
-        else:
-            weights = mxfp4_scoring_weights(weights, softmax_scale, logits_dtype)
-        # Only scoring shares pages. Selection uses every row's local length.
-        group = query_group_size
-        table = pages.pages[group - 1 :: group]
-        ends = pages.lengths[group - 1 :: group, 0]
-        logits = _trtllm_paged_logits(
+        logits = _trtllm_candidate_logits(
             q,
             weights,
-            q_scales,
             index_k_cache,
-            table,
-            ends,
+            pages,
+            query_group_size=query_group_size,
             page_size=page_size,
-            q_len_per_req=group,
+            softmax_scale=softmax_scale,
             logits_dtype=logits_dtype,
-            schedule_meta=schedule,
+            q_scales=q_scales,
+            schedule=schedule,
         )
         return gvr_index_candidates(
             logits,
@@ -414,7 +453,12 @@ if _paged_mqa is not None:
         name="trtllm_cutedsl_dsa_decode_index_candidates_fp8",
         solution="trtllm_cutedsl",
         capability=_TRTLLM_CUTEDSL_CAPABILITY,
-        signatures=frozenset({format_signature(q=dense_tensor_format(torch.bfloat16))}),
+        # BF16 queries, or E4M3 ones with per-head scales or with them folded.
+        signatures=frozenset(
+            format_signature(q=dense_tensor_format(dtype))
+            for dtype in (torch.bfloat16, torch.float8_e4m3fn)
+        ),
+        features=frozenset({"folded_query_weights"}),
         traits={
             **_CANDIDATE_TRAITS,
             "index_k_format": frozenset({"fp8_scaled"}),

@@ -129,10 +129,11 @@ def _sampler(
         runtime_states=states,
         input_buffers=buffers,
         spec_num_tokens=N,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         vocab_map=vocab_map,
         device="cuda",
     )
+    sampler.prepare_round(torch.zeros_like(slots, dtype=torch.int32), num_extends=0)
     return sampler, states
 
 

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon
+from tokenspeed_kernel_amd.launch_cache import cached_launch
 
 __all__ = ["launch_gluon_hadamard_transform_128_gfx950"]
 
@@ -63,6 +64,7 @@ def _hadamard_128_butterfly_stage(
     return values.permute((0, 2, 1)).reshape((128,))
 
 
+@cached_launch
 @gluon.jit(launch_metadata=_hadamard_launch_metadata)
 def gluon_hadamard_transform_128_gfx950(
     x,

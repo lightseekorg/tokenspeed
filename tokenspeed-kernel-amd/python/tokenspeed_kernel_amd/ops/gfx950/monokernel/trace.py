@@ -41,7 +41,7 @@ from __future__ import annotations
 
 from tokenspeed_kernel_amd._triton import gl, gluon
 
-EVENTS = gl.constexpr(128)  # 4 points of up to 32 stages
+EVENTS = gl.constexpr(256)  # 4 points of up to 64 stages
 # The points of a stage that each of its tasks stamps (Mailbox.stamp).
 START = gl.constexpr(0)  # the task starts
 READY = gl.constexpr(1)  # the task polled its inputs

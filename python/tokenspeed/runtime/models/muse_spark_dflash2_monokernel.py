@@ -65,7 +65,9 @@ stores its output, the whole rows on every rank.
 
 from __future__ import annotations
 
+import functools
 import logging
+from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
@@ -75,10 +77,14 @@ from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
     muse_spark_draft_head_decode,
     muse_spark_draft_head_scratch_pairs,
     muse_spark_draft_layer_decode,
+    muse_spark_target_head_decode,
+    muse_spark_target_head_scratch_pairs,
     prepare_muse_spark_draft_context,
     prepare_muse_spark_draft_head,
     prepare_muse_spark_draft_layer,
+    prepare_muse_spark_target_head,
 )
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.execution.context import ForwardContext
 from tokenspeed.runtime.layers.attention.configs.mha import mha_kv_cache_dtype
@@ -268,16 +274,8 @@ def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
 
 
 def request_seq_lens(leaf, bs: int) -> torch.Tensor:
-    """Each request's length after its block, int32 ``[bs]``, from a block
-    decode leaf's cache-seqlens buffer. Under block decode the buffer holds
-    ``block_decode_expansion`` entries a request (every block position, all
-    the block-end length; ``fill_block_decode_seq_lens``), so request ``q``'s
-    length is entry ``q * expansion``, not entry ``q``. One request's is a
-    one-element view (no copy); more requests' are gathered into a
-    contiguous tensor, as the launch reads ``seq_len + q``."""
-    expansion = leaf.block_decode_expansion
-    lengths = leaf.decode_seq_lens_buffer[: bs * expansion].view(bs, expansion)
-    return lengths[:, 0].contiguous()
+    """Use the MHA leaf's contiguous block ends across all draft layers."""
+    return leaf.block_request_lengths(bs)
 
 
 def mailbox_scratches(
@@ -330,9 +328,8 @@ class DFlash2MonokernelState(MonokernelState):
             before it).
         rank: This process's rank in the TP8 group, which every piece is
             packed for.
-        compiled: Which binaries every rank compiled, by ``(last, rows)``:
-            the last layer's (True) and the others' (False), at each row
-            count.
+        compiled: Binaries compiled on each rank by ``(last, rows)``: the
+            last layer's (True) and the others' (False), at each row count.
         block_pending: Whether the layers' launches ran a block whose head
             has not run yet (the head reads their step counter).
         packed_head: The packed draft head, from :meth:`pack_head` (None
@@ -373,13 +370,18 @@ class DFlash2MonokernelState(MonokernelState):
         self.compiled: set[tuple[bool, int]] = set()
         self.block_pending = False
         self.context_compiled: set[int] = set()
-        # The current block's positions as int32 (start_step resets it).
-        self.positions: torch.Tensor | None = None
         self.packed_head: FusedDecodeLayer | None = None
         self.head_scale: float | None = None
         self.head_softcap: float | None = None
         self.head: DraftHeadMonokernel | None = None
         self.head_scratch: torch.Tensor | None = None
+        self.target_scratch: torch.Tensor | None = None
+        # Target verification and proposal generation can run independently.
+        # Neither may see a tag left by the other's mailbox.
+        self.target_pairs = max(
+            muse_spark_target_head_scratch_pairs(max_rows=rows) or 0
+            for rows in (BLOCK_ROWS, 2 * BLOCK_ROWS)
+        )
         # What prepare() allocates on the Iris heap (the head's scratch too),
         # reserved before the heap exists.
         from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
@@ -390,17 +392,26 @@ class DFlash2MonokernelState(MonokernelState):
     def heap_bytes(self) -> int:
         """The Iris heap bytes the draft's monokernels allocate, at the heap
         allocator's alignment: the int64 mailbox scratch of the layers
-        (:meth:`prepare`), the context write (:meth:`prepare`) and the head
+        (:meth:`prepare`), the context write (:meth:`prepare`) and both heads
         (:meth:`prepare`; none when no head monokernel serves here)."""
         from tokenspeed_kernel.ops.communication.iris import iris_heap_bytes
 
-        pairs = (self.scratch_pairs, self.context.scratch_pairs, self.head_pairs)
-        return sum(iris_heap_bytes((n,), torch.int64) for n in pairs if n)
+        return sum(
+            iris_heap_bytes((n,), torch.int64) for n in self._scratch_sizes() if n
+        )
+
+    def _scratch_sizes(self) -> tuple[int, ...]:
+        return (
+            self.scratch_pairs,
+            self.context.scratch_pairs,
+            self.head_pairs,
+            self.target_pairs,
+        )
 
     def prepare(
         self, group: dist.ProcessGroup, cpu_group: dist.ProcessGroup, rank: int
     ) -> None:
-        """Allocate the layers', the context write's and the head's scratch on
+        """Allocate the layers', the context write's and both heads' scratch on
         the Iris heap of ``group`` (the TP8 device
         process group; ``cpu_group`` its CPU twin, ``rank`` this process's
         rank in it, the rank every piece was packed for). Call once, before
@@ -411,19 +422,19 @@ class DFlash2MonokernelState(MonokernelState):
                 f"but prepared on rank {rank}"
             )
         if self.bases is None:
-            (self.scratch, self.context_scratch, self.head_scratch), self.bases = (
-                mailbox_scratches(
-                    group,
-                    rank,
-                    (self.scratch_pairs, self.context.scratch_pairs, self.head_pairs),
-                )
+            scratches, self.bases = mailbox_scratches(
+                group,
+                rank,
+                self._scratch_sizes(),
             )
+            (
+                self.scratch,
+                self.context_scratch,
+                self.head_scratch,
+                self.target_scratch,
+            ) = scratches
             self.device_group = group
             self.cpu_group = cpu_group
-
-    def start_step(self) -> None:
-        super().start_step()
-        self.positions = None
 
     def finish_step(self) -> torch.Tensor | None:
         """Give the next block's launches a new tag after a block that
@@ -548,6 +559,30 @@ class DFlash2MonokernelState(MonokernelState):
         self.head_scale = scale
         self.head_softcap = softcap
 
+    def target_argmax(
+        self, *, scale: float, softcap: float | None
+    ) -> TargetHeadMonokernel | None:
+        """Borrow the draft's packed shard, retaining the target's logit transform."""
+        if self.target_scratch is None or self.packed_head is None or not softcap:
+            return None
+        heads = {}
+        for rows in (BLOCK_ROWS, 2 * BLOCK_ROWS):
+            head = prepare_muse_spark_target_head(
+                draft_head=self.packed_head,
+                max_rows=rows,
+                scale=scale,
+                softcap=softcap,
+            )
+            if head is not None:
+                if head.scratch_pairs > self.target_pairs:
+                    raise RuntimeError("Target head exceeds the reserved Iris scratch")
+                heads[rows] = head
+        if not heads:
+            return None
+        return TargetHeadMonokernel(
+            heads, self.target_scratch, self.bases, self.cpu_group
+        )
+
     def enable_head(self, *, top_k_exact: bool, scale: float, softcap: float) -> None:
         """Make the packed head (:meth:`pack_head`) a launch once the drafter
         is wired to the target, after :meth:`prepare`. ``top_k_exact``:
@@ -645,9 +680,6 @@ class DFlash2MonokernelLayer(MonokernelLayer):
         k_cache, v_cache = ctx.token_to_kv_pool.get_kv_buffer(attn.layer_id)
         leaf = backend.leaves[attn.group_id]
         rows = hidden_states.shape[0]
-        if state.positions is None:
-            # One cast a block forward, not one a layer launch.
-            state.positions = positions.to(torch.int32)
         out = torch.empty_like(hidden_states)
         res_out = torch.empty_like(residual)
         last = self.last
@@ -659,7 +691,7 @@ class DFlash2MonokernelLayer(MonokernelLayer):
             final_gain=state.final_gain if last else None,
             normed=out if last else None,
             seq_len=request_seq_lens(leaf, ctx.bs),
-            positions=state.positions,
+            positions=positions,
             slots=backend.write_locations(attn, ctx.forward_mode)[:rows],
             page_table=view.page_table[: ctx.bs],
             k_cache=k_cache.view(-1, 1, k_cache.shape[-1]),
@@ -669,15 +701,19 @@ class DFlash2MonokernelLayer(MonokernelLayer):
             step=state.step[:1],
             peer_bases=state.bases,
             layer_index=self.layer_id,
+            # A packed draft launches all five layers, in order, and passes
+            # each partial on unchanged.
+            chained=True,
         )
-        if (last, rows) not in state.compiled:
+        key = (last, rows)
+        if key not in state.compiled:
             # A launch traps when its peers' values do not come within about
             # a minute, and a first launch compiles for longer on some ranks
             # than on others: every rank compiles, then the ranks meet. The
             # layers before the last share one binary.
             muse_spark_draft_layer_decode(self.fused, compile_only=True, **operands)
             dist.barrier(group=state.cpu_group)
-            state.compiled.add((last, rows))
+            state.compiled.add(key)
         muse_spark_draft_layer_decode(self.fused, compile_only=False, **operands)
         if last:
             state.lm_head_input = out
@@ -725,6 +761,66 @@ def takes_head(rows: int) -> bool:
     monokernel: those of up to ``MAX_REQUESTS`` requests. More requests keep
     the regular path."""
     return rows % STEPS == 0 and 1 <= rows // STEPS <= MAX_REQUESTS
+
+
+class TargetHeadMonokernel:
+    """Greedy target verification on one or two whole DFlash2 blocks."""
+
+    def __init__(
+        self,
+        heads: dict[int, FusedDecodeLayer],
+        scratch: torch.Tensor,
+        bases: torch.Tensor,
+        cpu_group: dist.ProcessGroup,
+    ) -> None:
+        self.heads = heads
+        self.scratch = scratch
+        self.bases = bases
+        self.cpu_group = cpu_group
+        self.step = torch.zeros(1, dtype=torch.int32, device=scratch.device)
+        self.compiled: set[tuple[int, bool]] = set()
+
+    def __call__(
+        self, hidden: torch.Tensor
+    ) -> Callable[[torch.Tensor | None], torch.Tensor] | None:
+        """Bind only supported rows, leaving other projections in the forward."""
+        rows = hidden.shape[0]
+        if (
+            rows not in self.heads
+            or hidden.shape != (rows, HIDDEN)
+            or hidden.dtype != torch.bfloat16
+            or not hidden.is_contiguous()
+        ):
+            return None
+        return functools.partial(self._select, hidden)
+
+    def _select(
+        self, hidden: torch.Tensor, vocab_mask: torch.Tensor | None
+    ) -> torch.Tensor:
+        rows = hidden.shape[0]
+        head = self.heads[rows]
+        ids = torch.empty(rows, device=hidden.device, dtype=torch.int64)
+        operands = dict(
+            x=hidden,
+            out_ids=ids,
+            vocab_mask=vocab_mask,
+            scratch=self.scratch,
+            step=self.step,
+            peer_bases=self.bases,
+        )
+        # Masked and unmasked launches have different compiled code.
+        key = (rows, vocab_mask is not None)
+        if key not in self.compiled:
+            logger.info(
+                f"DFlash2 greedy target head preparing {rows} decode rows, "
+                f"vocabulary mask present={vocab_mask is not None}"
+            )
+            muse_spark_target_head_decode(head, compile_only=True, **operands)
+            dist.barrier(group=self.cpu_group)
+            self.compiled.add(key)
+        self.step.add_(1)
+        muse_spark_target_head_decode(head, compile_only=False, **operands)
+        return ids
 
 
 class DraftHeadMonokernel:
@@ -860,6 +956,12 @@ def enable_draft_monokernels(model: torch.nn.Module) -> None:
         layer.monokernel_state = state
     model.layers[-1].last = True
     model.monokernel_state = state
+    with persistent_workspace_region():
+        model._const_zero_residual = torch.zeros(
+            (LAYER_ROWS, int(model.config.hidden_size)),
+            dtype=model.norm.weight.dtype,
+            device=model.norm.weight.device,
+        )
     logger.info(
         f"Decode monokernel: {len(fused)} of {len(model.layers)} {name} layers, and the "
         "context write"

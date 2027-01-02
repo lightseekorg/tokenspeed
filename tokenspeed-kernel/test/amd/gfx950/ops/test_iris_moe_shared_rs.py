@@ -103,6 +103,9 @@ def test_moe_shared_rs_codegen(topk, tmp_path):
     assembly = kernel.asm["amdgcn"]
     (tmp_path / f"moe-shared-rs-topk{topk}.amdgcn").write_text(assembly)
     assert re.search(r"\.amdhsa_private_segment_fixed_size\s+0\b", assembly)
+    if topk:
+        # Two groups of four shards each read a 16-byte vector per slot.
+        assert len(re.findall(r"^\s*buffer_load_dwordx4\b", assembly, re.M)) == 2 * topk
     # Group system-scope peer loads by the loop that LLVM reports for them.
     loops = {}
     header = None

@@ -497,6 +497,15 @@ It rechecks the reference count on reuse and clears the path on removal.
 A peer CLOSE releases the offer under the scheduler lock. The next scan
 can evict the subtree once no other owner holds its blocks.
 
+For Host L2 write-back placement on hybrid models under LRU eviction (disabled
+under GDS), `BoundaryTree` indexes Host State checkpoints by victim bucket and
+State LRU/aged rank alongside bounded lists for checkpointless Host leaves and
+the higher-priority dead and Device-covered classes. `HostCache::planHostSegments`
+seeds those priority classes and lazily pulls only the lowest-ranked remaining
+checkpoints it needs instead of scanning every Host State entry, keeping the
+same victim order as a full scan. `acquireHostPlacement` lazily suspends pinned
+Host State boundaries until their last external holder drops.
+
 Set both parameters to enable proactive eviction or omit both to keep it
 disabled. For example,
 `--kv-cache-proactive-eviction-watermark 0.95` targets 5% free Device KV
@@ -1147,7 +1156,9 @@ submission: the stream whose completed work the copy must observe. Writeback
 runs on the executor's write stream, ordered after the model executor's
 execution stream, where the forwards wrote the source pages. (Page zeroing
 likewise orders itself behind that stream inside `zero_cache_pages`; there is
-no caller-side fence to remember.)
+no caller-side fence to remember. A plan with no block copy, cache operation
+or remote prefill zeroes on the execution stream itself, behind whatever is
+still pending on the default stream.)
 Each op says how the scheduler guards its Device sources
 (`source_pinned`, see `scheduler.md` §2). A pinned op's sources stay cached
 and unevictable until the ACK, so its copy overlaps page zeroing and ordinary
@@ -1159,7 +1170,8 @@ stream the caller names --
 the default stream, where the plan's page zeroing runs -- waits on its
 completion event before the zeroing is enqueued — the zeroing, load-backs,
 forwards and RDMA triggers behind it inherit the fence (the forward by
-waiting on the default stream in its prologue; that wait is one-way, the
+waiting on the default stream in its prologue, a wait it skips when nothing
+is pending there, except on Ascend; that wait is one-way, the
 zeroing's and the writeback's own waits are what order the default and write
 streams behind the forwards). A load-back's prerequisite stream is the
 default stream, where its start event is recorded rather than on whatever
@@ -1244,8 +1256,9 @@ The forward stall check uses its own signal lane when async completion is enable
 A failed submission drains without acknowledging
 a partial copy.
 
-`HuffmanPool` orders K/V pairs by consumer. Each direction has bounded scratch
-in the memory saver's `cache_transfer` region. Each load copies ordinary
+`HuffmanPool` orders K/V pairs by consumer. Reads use bounded scratch in the
+memory saver's `cache_transfer` region. Only online calibration and staged
+writes require separate write scratch in that region. Each load copies ordinary
 fields first, using the transfer lane for its tracker index. This keeps
 in-flight block IDs separate while the codec reuses scratch in stream order.
 The load publishes each consumer after its last scatter, including consumers
@@ -1332,8 +1345,7 @@ next step's inputs and the verifier's recorded draft distributions
 (`RuntimeStates`), the MTP stash, DSpark's context windows, Eagle's draft
 history frontier, the Inkling conv ring and its pending-hydration bit, the
 DSA KPool tail, and the sampling backend's per-request state (the sampling
-scalars, the penalty token counts and logit bias of the `*_full` backends,
-the FlashInfer backends' per-slot coin generator) — everything its rid-flip
+scalars, the per-request seed, penalty token counts and logit bias) — everything its rid-flip
 reset would otherwise reinitialize, so the import claims the new slot for
 the request and penalties and seeded sampling continue exactly. Each owner
 implements `SlotStateExporter` (`execution/slot_state.py`) by listing its
@@ -2194,20 +2206,25 @@ Its responsibilities:
   * *Cleaning* copies dirty Host entries (those the Disk lacks) to Disk ahead
     of need whenever Host's empty plus legally reclaimable Disk-clean whole
     parents fall below the reserve target (derived from `max_write_host_blocks`
-    converted to whole LCM parents). Both GDS and LRU discover dirty candidates
-    from current residency in their active Host eviction order rather than
-    queuing write-back ACKs; each plan writes each candidate's dirty history
-    before State into Disk blocks `DiskCache` places (free capacity, then the
-    Disk's LRU through the shared `TierEvictionPlanner`, stopping at the first
-    infeasible row so discarded rows never trigger Disk evictions). The write
-    holds its Host sources, required Disk prerequisites, and Disk destinations
-    until every owner finishes it, then revalidates its dependencies and
-    publishes the Disk entries with the Host entries' metadata; a Host
-    placement can then drop the Host copy without loss. The write-back segment
-    plan (`AcquireHostSegments`) ranks a victim as clean only when Disk holds
-    every entry its expansion takes, and counts these evictions separately.
-    Block-by-block Host placement also reclaims safe Disk-backed copies
-    before ordinary dirty candidates. Cleaning never removes a Host entry.
+    converted to whole LCM parents). Candidate selection runs through
+    `CacheCoordinator::VisitHostCleaningBranches` (`cleaning_planner.h` /
+    `cleaning_planner.cpp`), which discovers dirty candidates under both GDS
+    and LRU from current residency in their active Host eviction order rather
+    than queuing write-back ACKs; `CleaningTicketBuilder`
+    (`cleaning_ticket_builder.h` / `cleaning_ticket_builder.cpp`) then turns
+    the yielded branches into one transaction, writing each candidate's dirty
+    history before State into Disk blocks `DiskCache` places (free capacity,
+    then the Disk's LRU through the shared `TierEvictionPlanner`, stopping at
+    the first infeasible row so discarded rows never trigger Disk evictions).
+    The write holds its Host sources, required Disk prerequisites, and Disk
+    destinations until every owner finishes it, then revalidates its
+    dependencies and publishes the Disk entries with the Host entries'
+    metadata; a Host placement can then drop the Host copy without loss. The
+    write-back segment plan (`AcquireHostSegments`) ranks a victim as clean
+    only when Disk holds every entry its expansion takes, and counts these
+    evictions separately. Block-by-block Host placement also reclaims safe
+    Disk-backed copies before ordinary dirty candidates. Cleaning never removes
+    a Host entry.
   * *Prefetch* reads a waiting prompt's Disk-only prefix into Host before
     admission: the Disk's keys of the prompt stand in as Host hits for
     `ReserveDiskPrefix` (the Host-suffix rule picks the boundary and the

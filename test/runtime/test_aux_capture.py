@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 
 # CPU-only test scheduled in runtime-1gpu because it imports the full runtime.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -243,6 +244,29 @@ def test_final_tap_gathers_where_the_last_layer_scattered(
     # The last layer's own MLP layout decides, not the previous layer's.
     expected = torch.cat([x, _PEER_ROWS]) if is_moe else x
     torch.testing.assert_close(aux[0], expected, rtol=0, atol=0)
+
+
+def test_final_tap_of_a_last_layer_that_adds_its_residual(monkeypatch):
+    """A launch of a whole layer returns complete rows and no residual."""
+
+    def layer(positions, hidden_states, ctx, residual, aux_hidden_states=None):
+        return hidden_states, None
+
+    layer.comm_manager, ctx = _last_layer_comm(monkeypatch, 3, True, False)
+    model = object.__new__(BaseTransformerModel)
+    nn.Module.__init__(model)
+    model.layers = [layer]
+    model.layers_to_capture = [2]
+    model._dflash_capture_idx_map = {}
+    model.norm = torch.neg
+    x = torch.randn(2, 8)
+
+    hidden, aux = model.forward(
+        torch.zeros(2, dtype=torch.long), None, ctx, input_embeds=x
+    )
+
+    assert torch.equal(hidden, -x)
+    assert len(aux) == 1 and torch.equal(aux[0], x)
 
 
 @_LAST_LAYER_LAYOUTS
@@ -578,6 +602,7 @@ def test_last_layer_is_tapped_at_the_final_norm(model_cls):
     # A backbone of the entry's class with 4 layers: the setter checks the ids.
     lm.model = object.__new__(model_cls.model_cls)
     nn.Module.__init__(lm.model)
+    lm.model.config = PretrainedConfig(decode_monokernel=False)
     lm.model.layers = nn.ModuleList(nn.Identity() for _ in range(4))
 
     lm.set_dflash_layers_to_capture([3, 1])

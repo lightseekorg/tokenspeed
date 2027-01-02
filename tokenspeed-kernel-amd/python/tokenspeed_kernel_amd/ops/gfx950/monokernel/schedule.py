@@ -45,6 +45,28 @@ def rows(plan):
 
 
 @gluon.constexpr_function
+def token_parallel(plan):
+    """Whether each rank runs the per-row stages on its own rows."""
+    return plan.plan.token_parallel
+
+
+@gluon.constexpr_function
+def owner_rows(plan):
+    """Rows a rank owns in a token-parallel launch (``plan`` the launch's
+    plan), else the launch's rows."""
+    p = plan.plan
+    return p.rows // p.world if p.token_parallel else p.rows
+
+
+@gluon.constexpr_function
+def own_plan(plan):
+    """The plan of a rank's own rows (a mailbox of it at the rank's first
+    row addresses them), or ``plan`` itself without token parallel."""
+    p = plan.plan
+    return p.with_rows(p.rows // p.world).key if p.token_parallel else plan
+
+
+@gluon.constexpr_function
 def poll_check(plan):
     """Retries between tagged-poll clock checks."""
     return plan.plan.poll_check
@@ -155,6 +177,18 @@ def has_stage(plan, name):
 
 
 @gluon.constexpr_function
+def reads(plan, stage, region):
+    """Whether stage ``stage`` of the plan reads region ``region``."""
+    return plan.plan.has_stage(stage) and region in plan.plan.stage(stage).reads
+
+
+@gluon.constexpr_function
+def writes(plan, stage, region):
+    """Whether stage ``stage`` of the plan writes region ``region``."""
+    return plan.plan.has_stage(stage) and region in plan.plan.stage(stage).writes
+
+
+@gluon.constexpr_function
 def stage_event(plan, name, point):
     """Trace slot of ``point`` (``trace.START`` .. ``trace.END``)
     of stage ``name``."""
@@ -195,6 +229,16 @@ def share_ctas(plan, first, second):
         for stage in (plan.plan.stage(first), plan.plan.stage(second))
     ]
     return not ctas[0].isdisjoint(ctas[1])
+
+
+@gluon.constexpr_function
+def share_rounds(plan, once, rounds):
+    """Whether some CTA hosts a task of ``once`` and two or more of
+    ``rounds``, a stage of more tasks than CTAs."""
+    grid = plan.plan.grid
+    a, b = plan.plan.stage(once), plan.plan.stage(rounds)
+    more = {(b.base + i) % grid for i in range(max(b.tasks - grid, 0))}
+    return not more.isdisjoint((a.base + i) % grid for i in range(a.tasks))
 
 
 @gluon.jit
@@ -270,6 +314,7 @@ __all__ = [
     "row_task",
     "rows",
     "share_ctas",
+    "share_rounds",
     "stage_base",
     "stage_event",
     "stage_rounds",

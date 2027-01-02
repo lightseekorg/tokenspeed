@@ -11,22 +11,22 @@ namespace futuretensor::nccl {
 namespace {
 
 Result<Api> Bind() {
-  dl::DynamicLibrary library = dl::DynamicLibrary::FindLoaded("nccl");
+  // NCCL and RCCL share an ABI and symbol names. The device runtime determines which owns the communicator.
+  const bool hip = cuda::IsHip();
+  const auto library = dl::DynamicLibrary::FindLoaded(hip ? "rccl" : "nccl");
   if (!library) {
-    library = dl::DynamicLibrary::FindLoaded("rccl");
+    return Unavailable("{} is not loaded", hip ? "RCCL" : "NCCL");
   }
-  if (!library) {
-    return Unavailable("NCCL or RCCL is not loaded");
-  }
+  const bool prefer_global = !dl::DynamicLibrary::FindLoaded(hip ? "nccl" : "rccl");
   Api api;
-  library.BindOptionalPreferGlobal(api.mem_alloc, "ncclMemAlloc");
-  library.BindOptionalPreferGlobal(api.mem_free, "ncclMemFree");
-  library.BindOptionalPreferGlobal(api.window_register, "ncclCommWindowRegister");
-  library.BindOptionalPreferGlobal(api.window_deregister, "ncclCommWindowDeregister");
-  library.BindOptionalPreferGlobal(api.put_signal, "ncclPutSignal");
-  library.BindOptionalPreferGlobal(api.signal, "ncclSignal");
-  library.BindOptionalPreferGlobal(api.wait_signal, "ncclWaitSignal");
-  library.BindOptionalPreferGlobal(api.get_error_string, "ncclGetErrorString");
+  library.BindOptional(api.mem_alloc, "ncclMemAlloc", prefer_global);
+  library.BindOptional(api.mem_free, "ncclMemFree", prefer_global);
+  library.BindOptional(api.window_register, "ncclCommWindowRegister", prefer_global);
+  library.BindOptional(api.window_deregister, "ncclCommWindowDeregister", prefer_global);
+  library.BindOptional(api.put_signal, "ncclPutSignal", prefer_global);
+  library.BindOptional(api.signal, "ncclSignal", prefer_global);
+  library.BindOptional(api.wait_signal, "ncclWaitSignal", prefer_global);
+  library.BindOptional(api.get_error_string, "ncclGetErrorString", prefer_global);
   if (api.get_error_string == nullptr) {
     return dl::DynamicLibrary::MissingSymbol("ncclGetErrorString");
   }

@@ -112,6 +112,15 @@ the all-gather slots and applies the boundary, avoiding a separate write
 and read of the reduced tensor. The fused kernel has its own mailboxes
 and per-sender and per-row stage counters.
 
+For Muse's MLP boundary at TP8 (`gemv_all_gather_boundary`), each rank projects
+only its 1,024-column shard of the replicated `[8192, 4096]` post-expert weight
+and gathers the columns through the one-shot Lamport mailbox (sized by
+`lamport_capacity`) fused with the residual update and normalization for up to
+64 rows: 1-8 rows fuse the column GEMV into the senders, 9-32 rows run the
+bitwise column-shard decode GEMM first, and 33-64 rows run `gemm.mm` on the
+column shard (changing the GEMM summation order relative to the replicated
+full-width projection).
+
 Kimi K3 decode layers past the 32-row fused AttnRes path reduce the attention
 output and mix AttnRes in one launch (`iris_k3attn_bank_twoshot`): the
 partials reduce into the bank's own Lamport mailbox, and per-row finishers
@@ -122,6 +131,21 @@ up to 288 rows, as far as the producer-direct heap allows, and stays off from
 faster. The gathered MoE tail's finishers likewise mix the next layer's
 attention input over its snapshots and store the residual into the snapshot a
 block-write layer owes, so that layer skips its own mix.
+
+For the TP8 K3 decode two-shot, a wave sums the expert slots for
+four routed shards together. Sixteen lanes per shard read eight BF16
+elements each. After summing slots in order and rounding once, the
+wave redistributes the results into the usual 32-bit mailbox words.
+Peer polling, rank order and shared-expert reduce-scatter stay the same.
+
+The K3 decode MoE gather projects a rank's output columns in 16-row
+tiles. A group of senders reuses one set of projection weights across
+up to three tiles. The gather distributes whole tiles evenly and puts
+shorter runs first. With 150 rows the runs have 2, 2, 3 and 3 tiles.
+The first two groups can publish their rows and free compute units for
+the attention mix while the last two groups finish projecting. After
+the RMS sum of squares, a sender prefetches the next tile's latent
+while it scales and projects the current one.
 
 A row-sharded Kimi K3 prefill MoE tail that projects its gathered AttnRes mix
 by the next layer's column-sharded weight (the KDA input projection) gathers
@@ -236,7 +260,13 @@ finalize and the reduction as two launches.
 Muse Spark prepares its collectives for TP4/EP4 or TP8/EP8 on gfx950; its own
 ordinary all-reduces use the same `reduce_ordinary` policy. Its pre-expert
 gather can also route the rows: the Lamport gather, RMSNorm and MXFP4 programs
-share one launch with independent per-row top-k programs. Both
+share one launch with independent per-row top-k programs. TP4 decode batches of
+33 to 96 rows fold the router and the pre-expert GEMM in as well
+(`route_and_quantize`): one launch stores both kernels' split-K parts, and the
+next one sums the GEMM's parts into the mailboxes and the router's parts ahead
+of each row's top-k. The launch boundary between them completes the parts, so
+no program waits for one, and the rows keep the separate launches' bits. Past 96
+rows the router is hipBLASLt, which rounds differently. Both
 topologies keep the same global token cutoffs for Lamport, push, pull, and
 owned-row paths. Owned rows use ceil(global rows / world size), with padded
 rows masked; QKVG exchange derives each rank's head widths from the group size.
@@ -262,14 +292,44 @@ waits", lists the regions; the state raises on a write that breaks it). The
 residual boundary writes the next layer's input rows straight into the row
 gather's pull scratch with write-through stores, so the gather skips its
 staging copy and release. Startup compiles these exit-free variants
-(`warmup_owned_exit_free`), since decode capture may not reach the owned-row
+(`warmup_owned_rows`), since decode capture may not reach the owned-row
 window. Prefill, the QKVG all-to-all rows, INT8 payloads, draft taps, the
 column-split intermediate exchange and each forward's last gather keep their
 exit waits.
 
-The MoE input gather copies a 2048-byte packet tile with two 64-lane
+On gfx950, the four-rank fused top-k gather takes priority for eligible
+owned batches up to 512 rows. For other owned batches with prequantized
+MXFP4 experts, `gluon_rmsnorm_mxfp4_packet_gfx950` normalizes
+each owner's 4096 BF16 features and quantizes them directly into the Iris
+packet. One workgroup writes 2048 E2M1 bytes, 128 E8M0 scales in group
+order, eight int32 expert IDs and eight FP32 weights. It zeroes padding on
+the last rank. Both producers use the same RMSNorm and MXFP4 quantizer.
+The gather restores the CDNA4 scale layout at the destination.
+
+The write-through producer saves a packing launch and a round trip through
+local quantized tensors. The gather waits at entry. Its exit wait or the
+following expert collective closes the packet before the post-expert
+projection reuses its storage. Unquantized BF16 inputs keep the separate
+packer.
+
+The separate MoE input gather copies a 2048-byte packet tile with two 64-lane
 subgroups at 16 bytes per lane on TP4 and for TP8 MXFP4. TP8 BF16 retains
 four subgroups. Both launches use the same packet layout and peer waits.
+
+Two launches fuse the row-local work of an owned-row layer with the gather
+behind it, with the same bits as the separate kernels:
+
+- **MoE input gather, four ranks with up to 128 rows a rank:** RMSNorm, MXFP4 quantization and
+  top-k of the owned rows, then the packet gather.
+- **MLP boundary and row gather, up to 64 rows a rank:** post-norm, gated
+  residual and the next layer's pre-norm, then the gather of its input rows.
+
+Each program writes its rows into a symmetric source, meets the same program
+of every other rank, and reads the same rows from them: the MoE packet goes to
+the producer's post-expert region, as in the separate MoE input gather, and the
+MLP rows go to the pull scratch. Without exit waits each source must stay intact
+until the next collective enters, as for the separate kernels. Larger batches
+and TP8 keep the separate kernels.
 
 The column-owned path completes routes in one launch with its own mailboxes
 and per-(token, owner) stages. Rank q sums
@@ -279,6 +339,22 @@ and sums all columns. The final BF16 sum preserves the sign of zero through
 the two-shot window (up to 43 rows). Only a full two-shot heap serves larger
 batches on this path. For rows 44 through 64, it converts negative zero to
 positive zero to match the token-owner gather.
+
+At TP4 with EP4 and TP8 with EP8, one launch normalizes and sums each token's
+local routes and reduces the sums across the ranks with a Lamport two-shot. At
+TP4 it serves rows past the one-shot window, from 44 through 256 in multiples
+of 4 (at most 12 MiB of separate mailboxes per GPU); at TP8 it serves 24
+through 64 rows in multiples of 8 (at most 3 MiB per GPU). Other counts keep
+the one-shot or separate sum and all-reduce. It adds the ranks in the order of
+the collective it replaces, so the result is the same bit for bit: in pairs
+like the TP4 plain two-shot, or in rank order like the TP8 all-reduce and the
+TP4 pull reduce-scatter for owned rows, except that a negative zero from the
+pull becomes zero here. Owned-row TP4 layers (from 192 rows) run only the
+reduce-scatter phase and ignore `exit_wait`. The launch pushes its sums
+into the peers' mailboxes, so no peer reads its buffers. Every rank owns at
+least one row and returns only after the parts of all its peers have arrived.
+A peer sends its part after its earlier launches, so its reads of the MoE-input
+packet have ended by then.
 
 For TP4 prefill with BF16 exchanges and FP8 attention, Muse can offer a
 return destination when all four ranks own the same number of rows.
@@ -302,6 +378,27 @@ to BF16 before their unchanged arithmetic, at 1.25 bytes an element. Both
 modes share each kernel; the int8 reduce-scatter runs a wider grid on its own
 ready flags.
 
+With the `bf16` payload and unit-scale FP8 KV, large cached TP4 prefills
+on equal shards can instead exchange FP8 Q/K/V when returning heads to
+token owners. Token owners normalize Q and K only and apply rotary
+embeddings to them where configured. Q rounds through BF16 before the
+FP8 cast. The packet borrows the return region until the exchange's exit
+wait. Each head owner receives FP8 Q/K/V and writes K and V to its cache.
+
+For TP4 decode post-expert tails (`moetail.py`), each rank projects only its
+2,048-column shard of the replicated `[8192, 4096]` `post_expert_proj` weight
+(16 MiB vs 64 MiB) and gathers columns through the existing one-shot
+Lamport mailbox (`lamport_capacity = 327,680`, room for 160 rows, so no
+extra heap) fused with `post_norm_residual_pre_norm`: 1-8 rows use
+the fused column GEMV, 9-32 rows use the bitwise column-shard decode GEMM, and
+33-152 rows run `launch_gluon_mm_a16w16_skinny_parts_gfx950` (`SPLIT_K=8`) into
+`iris_parts_lamport_allgather_muse_moetail` (64-row sender blocks, <= 256 CTAs),
+which can also write the next attention input's FP8 rows (`WRITE_FP8=True`,
+bit-exact with `fp8_row_codes`). Short prompt chunks of these row counts take
+the same path.
+At 33-152 rows (more were slower) the column-shard `SPLIT_K=8` GEMM changes summation order
+relative to the replicated full-width projection.
+
 ## Heap configuration
 
 Configure the allocator and optional heap capacity on every rank before the
@@ -317,6 +414,14 @@ configure_iris(heap_size=None, allocator_type="torch")
 `vmem_chunked` when the world spans hosts and Iris's `torch` default otherwise.
 Names pass through to Iris; `IRIS_ALLOCATOR` takes precedence. A live context
 cannot be reconfigured.
+
+One owner can reserve the first buffer of the heap with
+`reserve_iris_leading_buffer`. A heap of automatic size with the `torch`
+allocator, whose ranks all begin at the same offset within 64 MiB of address
+space, leaves a gap of less than 64 MiB before this buffer. The place of the
+buffer within 64 MiB then does not depend on where the heap begins. Other heaps
+leave no gap. If only the offsets of the ranks rule it out, a warning lists the
+gaps they need.
 
 The heap spans the world. `discover_iris_world()`, called once during
 distributed initialization, decides whether one heap can map every rank: a

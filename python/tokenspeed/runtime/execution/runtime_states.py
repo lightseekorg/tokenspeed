@@ -33,12 +33,15 @@ from tokenspeed_kernel.ops.metadata import (
     SparseDraftRows,
     apply_stop_conditions,
     bind_stop_rows,
+    commit_drafted_rows,
     fuses_admission_rows,
     invalid_draft_rows,
     prepare_draft_handoff,
+    publish_point_window,
     reset_request_rows,
 )
 
+from tokenspeed.runtime.execution.cache_loc_kernel import mask_stopped_state_tables
 from tokenspeed.runtime.execution.request_token_history import RequestTokenHistoryView
 from tokenspeed.runtime.execution.slot_state import (
     pack_slot_rows,
@@ -134,10 +137,14 @@ class RuntimeStates:
         # Only a deterministic producer and a greedy verifier can share this representation.
         self.point_proposals = False
         self.context_only_prefill = False
+        self.validate_local_drafts = False
         # A local verifier may already own and snapshot its proposal storage.
         self.local_draft_mass: (
             Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None
         ) = None
+        self.validate_remote_draft: Callable[[list[int], np.ndarray], bool] | None = (
+            None
+        )
         self.draft_probs_sentinel: float = 0.0
         # Token id of draft_probs column 0: this rank's shard start when it holds its columns only.
         self.draft_probs_vocab_start: int = 0
@@ -215,8 +222,9 @@ class RuntimeStates:
         )
         # A caller can allocate proposal storage independently of its decode
         # window. Only matching windows have a draw for every candidate.
-        if self.context_only_prefill or spec_num_tokens != self.future_input_map.size(
-            1
+        if (
+            not self.uses_explicit_chain_handoff
+            or spec_num_tokens != self.future_input_map.size(1)
         ):
             self.draft_handoff = None
             return
@@ -244,10 +252,11 @@ class RuntimeStates:
 
     @property
     def uses_explicit_chain_handoff(self) -> bool:
-        """Context-only prefill must check local rows even without an anchor."""
+        """Only skip local rows when the verifier does not require their validation."""
         return (
             self.draft_sample_ids is not None
             and not self.context_only_prefill
+            and not self.validate_local_drafts
             and self.future_input_map.size(1) > 1
         )
 
@@ -647,11 +656,17 @@ class RuntimeStates:
             self.future_draft_q.slot.index_fill_(0, extend_request_pool_indices, -1)
 
     def warmup_admission_kernels(self, padding_index: int) -> None:
-        """Warm the configured handoff, slot reset and stop binding before serving.
+        """Warm the handoff, slot reset, stop binding and state-table mask before serving.
 
         The reset and stop binding restore the padding slot's initial values.
         The reset takes int64 lengths, as a served reset's packet supplies them.
         """
+        if torch.device(self.device).type != "cpu":
+            mask_stopped_state_tables(
+                self.stopped,
+                torch.tensor([padding_index], dtype=torch.int64, device=self.device),
+                torch.zeros((1, 1, 1), dtype=torch.int32, device=self.device),
+            )
         reset = fuses_admission_rows(self.device)
         warm_handoff = (
             self.uses_explicit_chain_handoff and self.draft_handoff is not None
@@ -832,10 +847,13 @@ class RuntimeStates:
         tables end to end, so one launch pads them all; tables laid out any
         other way take one launch each.
         """
-        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         tables = block_tables
         state_tables = [tables[group_id] for group_id in state_group_ids]
         stacked = _stacked_view(state_tables)
+        if stacked is not None and stacked.is_cuda:
+            mask_stopped_state_tables(self.stopped, req_pool_indices, stacked)
+            return tables
+        stopped_rows = self.stopped.index_select(0, req_pool_indices)[:, None]
         if stacked is not None:
             stacked.masked_fill_(stopped_rows, -1)
             return tables
@@ -847,11 +865,27 @@ class RuntimeStates:
         self, slots: torch.Tensor, window: torch.Tensor, *, proposed: bool
     ) -> None:
         """Publish to the slots captured before the draft tail released the stream."""
-        ids = window.to(torch.int32)
         if proposed and self.point_proposals:
-            self.record_draft_samples(slots, ids[:, 1:], step=0)
-        self.future_input_map[slots] = ids
-        if proposed:
+            assert self.draft_sample_ids is not None
+            publish_point_window(
+                slots,
+                window.to(torch.int32),
+                self.future_input_map,
+                self.draft_sample_ids,
+                self.spec_candidates_ready,
+                self.vocab_size,
+            )
+            return
+        commit_drafted_rows(
+            window,
+            slots,
+            self.future_input_map,
+            self.spec_candidates_ready if proposed and window.is_cuda else None,
+            None,
+            self.vocab_size,
+            bound_draws=not self.point_proposals,
+        )
+        if proposed and not window.is_cuda:
             self.mark_spec_candidates_drafted(slots)
 
     def mark_spec_candidates_drafted(self, req_pool_indices: torch.Tensor) -> None:
@@ -926,21 +960,25 @@ class RuntimeStates:
                 width - 1, self.vocab_size
             )
             if self.point_proposals:
-                # A stochastic proposal cannot be consumed by exact match.
-                # Leave an invalid landing unpublished for per-request isolation.
-                if any(
-                    not 0 <= token < self.vocab_size
-                    or row[token] != 1.0
-                    or np.count_nonzero(row) != 1
+                valid = all(
+                    0 <= token < self.vocab_size
+                    and row[token] == 1.0
+                    and np.count_nonzero(row) == 1
                     for row, token in zip(rows, candidate_ids[1:], strict=True)
-                ):
-                    # N-gram preparation reads the window before the invalid
-                    # request is isolated. Never expose the previous occupant.
-                    self.future_input_map[req_pool_idx].zero_()
-                    self.draft_sample_ids[req_pool_idx].fill_(-2)
-                    self.spec_candidates_ready[req_pool_idx].fill_(False)
-                    return
+                )
             else:
+                valid = (
+                    self.validate_remote_draft is None
+                    or self.validate_remote_draft(candidate_ids, rows)
+                )
+            if not valid:
+                # Leave a failed landing unpublished. -2 distinguishes it
+                # from a fresh context-only slot, and n-gram reads see safe IDs.
+                self.future_input_map[req_pool_idx].zero_()
+                self.draft_sample_ids[req_pool_idx].fill_(-2)
+                self.spec_candidates_ready[req_pool_idx].fill_(False)
+                return
+            if not self.point_proposals:
                 start = self.draft_probs_vocab_start
                 columns = (
                     self.vocab_size

@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "model_profile": "glm53_flash_tp4",
+    "num_experts": 288,
+    "topk": 8,
+    "router_logits_dtype": "bfloat16",
+    "routed_scaling_factor": 2.5,
+    "normalize_topk_weights": true
+  },
+  "cases": [
+    {
+      "id": "nvidia.sm100.glm53_flash.moe.sigmoid_bias_topk/decode-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "moe",
+        "mode": "sigmoid_bias_topk",
+        "parameters": {
+          "tokens": [1, 4, 16, 64],
+          "weights_dtype": "float32"
+        },
+        "cold_cache": true,
+        "seed": 3101
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.glm53_flash.moe.sigmoid_bias_topk/prefill-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "moe",
+        "mode": "sigmoid_bias_topk",
+        "parameters": {
+          "tokens": [4096, 8192],
+          "weights_dtype": "float32"
+        },
+        "cold_cache": true,
+        "seed": 3103
+      },
+      "policy": {
+        "max_regression_relative": 0.06,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.glm53_flash.moe.apply/ep4-decode-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "moe",
+        "mode": "apply",
+        "parameters": {
+          "tokens": [4, 16, 64],
+          "hidden_size": 4096,
+          "intermediate_size": 2048,
+          "num_local_experts": 72,
+          "tp_size": 1,
+          "ep_size": 4,
+          "ep_rank": 2,
+          "input_dtype": "bfloat16",
+          "weight_dtype": "fp8",
+          "activation": "swiglu",
+          "swiglu_limit": 10.0,
+          "routing_mode": "precomputed_topk",
+          "route_scope": "global",
+          "route_distribution": "router",
+          "token_count_scope": "global",
+          "fp8_scale_block_shape": [[128, 128]],
+          "internal_activation_dtype": "input"
+        },
+        "cold_cache": true,
+        "seed": 3301
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 2.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.glm53_flash.moe.apply/ep4-prefill-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 10,
+      "definition": {
+        "family": "moe",
+        "mode": "apply",
+        "parameters": {
+          "tokens": [4096, 8192],
+          "hidden_size": 4096,
+          "intermediate_size": 2048,
+          "num_local_experts": 72,
+          "tp_size": 1,
+          "ep_size": 4,
+          "ep_rank": 2,
+          "input_dtype": "bfloat16",
+          "weight_dtype": "fp8",
+          "activation": "swiglu",
+          "swiglu_limit": 10.0,
+          "routing_mode": "precomputed_topk",
+          "route_scope": "global",
+          "route_distribution": "router",
+          "token_count_scope": "global",
+          "fp8_scale_block_shape": [[128, 128]],
+          "internal_activation_dtype": "input"
+        },
+        "cold_cache": true,
+        "seed": 3303
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 20.0
+      }
+    }
+  ]
+}

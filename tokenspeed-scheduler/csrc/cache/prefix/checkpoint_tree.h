@@ -40,6 +40,8 @@
 
 namespace tokenspeed {
 
+struct CacheCoordinatorTestAccess;
+
 struct CheckpointUseEvent {
     enum class Cause { kAcquire, kPeerUse, kLastRelease };
     ContentHash hash;
@@ -185,6 +187,14 @@ public:
     std::int32_t AgedDistance(const ContentHash& hash, CacheTier tier) const {
         const auto it = nodes_.find(hash);
         return it == nodes_.end() ? 0 : it->second.aged_distance[static_cast<std::size_t>(tier)];
+    }
+
+    // Registers a lightweight observer notified whenever a checkpoint's Host
+    // aged distance changes (0 when unaged or incomplete on Host).
+    using HostAgedDistanceFn = void (*)(void*, const ContentHash&, std::int32_t);
+    void SetHostAgedDistanceObserver(HostAgedDistanceFn fn, void* context) noexcept {
+        host_aged_observer_ = fn;
+        host_aged_observer_context_ = context;
     }
 
     // Visits the hashes AgedDistance(hash, tier) == distance, in no order.
@@ -415,6 +425,8 @@ public:
     bool Contains(const ContentHash& hash) const { return nodes_.contains(hash); }
 
 private:
+    friend struct CacheCoordinatorTestAccess;
+
     // One full page of tokens, shared by every checkpoint whose prefix holds it.
     struct PrefixSegment {
         ContentHash hash;
@@ -528,6 +540,9 @@ private:
                 aged_[tier][static_cast<std::size_t>(wanted)].insert(&node);
             }
             current = wanted;
+            if (tier == static_cast<std::size_t>(CacheTier::kHost) && host_aged_observer_ != nullptr) {
+                host_aged_observer_(host_aged_observer_context_, *node.hash, wanted);
+            }
         }
     }
 
@@ -777,6 +792,8 @@ private:
     std::uint64_t generation_{0};
     bool gds_enabled_{false};
     PrefixMutationSink* prefix_mutation_sink_{nullptr};
+    HostAgedDistanceFn host_aged_observer_{nullptr};
+    void* host_aged_observer_context_{nullptr};
     double watermark_{0};
     double host_watermark_{0};
     std::uint64_t publication_sequence_{0};

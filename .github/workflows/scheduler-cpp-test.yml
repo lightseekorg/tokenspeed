@@ -166,7 +166,7 @@ jobs:
         run: |
           python - <<'PY'
           import concurrent.futures
-          import json
+          import xml.etree.ElementTree as ET
           import os
           import subprocess
           import sys
@@ -183,20 +183,18 @@ jobs:
 
           def run_shard(index: int, tmpdir: Path) -> dict[str, object]:
               log_path = tmpdir / f"shard_{index}.log"
-              json_path = tmpdir / f"shard_{index}.json"
-              status_path = tmpdir / f"shard_{index}.status"
-              env = os.environ.copy()
-              env["GTEST_TOTAL_SHARDS"] = str(shards)
-              env["GTEST_SHARD_INDEX"] = str(index)
-              env["GTEST_SHARD_STATUS_FILE"] = str(status_path)
+              xml_path = tmpdir / f"shard_{index}.xml"
               start = time.monotonic()
               timed_out = False
               returncode = -1
               with log_path.open("wb") as log_file:
                   try:
                       completed = subprocess.run(
-                          [str(binary), f"--gtest_output=json:{json_path}"],
-                          env=env,
+                          [
+                              str(binary), "--order", "rand", "--rng-seed", "1234",
+                              "--shard-count", str(shards), "--shard-index", str(index),
+                              "--reporter", "console", "--reporter", f"xml::out={xml_path}",
+                          ],
                           stdout=log_file,
                           stderr=subprocess.STDOUT,
                           timeout=timeout_seconds,
@@ -212,12 +210,16 @@ jobs:
                   "timed_out": timed_out,
                   "elapsed": elapsed,
                   "log_path": log_path,
-                  "json_path": json_path,
-                  "status_ok": status_path.exists(),
+                  "xml_path": xml_path,
               }
 
           wall_start = time.monotonic()
-          with tempfile.TemporaryDirectory(prefix="scheduler-gtest-shards-") as tmp:
+          listing = subprocess.check_output(
+              [str(binary), "--list-tests", "--verbosity", "quiet"], text=True
+          )
+          expected = set(listing.splitlines())
+          seen = set()
+          with tempfile.TemporaryDirectory(prefix="scheduler-catch2-shards-") as tmp:
               tmpdir = Path(tmp)
               with concurrent.futures.ThreadPoolExecutor(max_workers=shards) as pool:
                   futures = [pool.submit(run_shard, i, tmpdir) for i in range(shards)]
@@ -232,38 +234,31 @@ jobs:
                   shard_tests = 0
                   report_ok = False
                   report_error = ""
-                  if res["json_path"].exists():
+                  if res["xml_path"].exists():
                       try:
-                          report = json.loads(
-                              res["json_path"].read_text(encoding="utf-8", errors="replace")
-                          )
-                          if not isinstance(report, dict):
-                              raise ValueError("unexpected JSON report root")
-                          shard_tests = int(report.get("tests", 0))
+                          report = ET.parse(res["xml_path"]).getroot()
+                          cases = report.findall("TestCase")
+                          shard_tests = len(cases)
                           total_tests += shard_tests
-                          report_ok = (
-                              int(report.get("failures", 0)) == 0
-                              and int(report.get("errors", 0)) == 0
-                          )
-                          if require_passed:
-                              for suite in report.get("testsuites", []):
-                                  for case in suite.get("testsuite", []):
-                                      full_name = f"{case.get('classname')}.{case.get('name')}"
-                                      if full_name == require_passed:
-                                          if case.get("status") != "RUN":
-                                              status = str(case.get("status", "UNKNOWN"))
-                                          elif case.get("failures"):
-                                              status = "FAILED"
-                                          else:
-                                              status = str(case.get("result", "UNKNOWN"))
-                                          required_statuses.append(status)
-                      except (ValueError, TypeError, AttributeError) as exc:
+                          report_ok = report.find("OverallResultsCases").get("failures") == "0"
+                          for case in cases:
+                              name = case.attrib["name"]
+                              if name in seen:
+                                  raise ValueError(f"duplicate test {name}")
+                              seen.add(name)
+                              outcome = case.find("OverallResult")
+                              if outcome.get("success") != "true":
+                                  report_ok = False
+                              if name == require_passed:
+                                  required_statuses.append(
+                                      "COMPLETED" if outcome.get("skips") == "0" else "SKIPPED"
+                                  )
+                      except (ET.ParseError, KeyError, ValueError, AttributeError) as exc:
                           report_ok = False
                           report_error = f"unparseable report ({exc})"
                   ok = (
                       not res["timed_out"]
                       and res["returncode"] == 0
-                      and res["status_ok"]
                       and report_ok
                   )
                   if ok:
@@ -275,7 +270,7 @@ jobs:
                       reason = (
                           f"timed out after {timeout_seconds}s"
                           if res["timed_out"]
-                          else f"exit={res['returncode']}, shard_status={res['status_ok']}, report_ok={report_ok}"
+                          else f"exit={res['returncode']}, report_ok={report_ok}"
                       )
                       if report_error:
                           reason = f"{reason}, {report_error}"
@@ -300,6 +295,8 @@ jobs:
               )
               if failed:
                   raise SystemExit(f"{len(failed)}/{shards} shards failed")
+              if seen != expected:
+                  raise SystemExit(f"missing tests {expected - seen}, unexpected tests {seen - expected}")
               if total_tests == 0:
                   raise SystemExit("no tests ran across any shard")
               if require_passed:

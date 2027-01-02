@@ -1597,25 +1597,43 @@ def test_prepare_row_junction(
     monkeypatch.setattr(
         module, "_get_process_group", lambda ranks: SimpleNamespace(group_name="tp")
     )
-    built = []
+    built, lent = [], []
 
     class BuiltJunction(module.AttnResRowJunction):
         def __init__(self, group, max_rows, hidden_size, *, timeout_ns):
             built.append((group.group_name, max_rows, hidden_size, timeout_ns))
             self.max_rows = max_rows
+            self.gathered, self.gathered_peers, self.gathered_handle = (
+                object(),
+                object(),
+                object(),
+            )
 
     monkeypatch.setattr(module, "AttnResRowJunction", BuiltJunction)
+    monkeypatch.setattr(
+        module, "lend_head_row_workspace", lambda *args: lent.append(args)
+    )
     monkeypatch.setitem(
         module.global_server_args_dict, "distributed_timeout_seconds", timeout_s
     )
     assert comm.prepare_row_junction() == prepared
     if not prepared:
-        assert not built and module.K3AttnComm.row_junction is None
+        assert not built and not lent and module.K3AttnComm.row_junction is None
         return
     # Window waits end before the process group's timeout: 30 s before, or at half a short one.
     assert built == [("tp", 8192, 7168, timeout_ns)]
+    # The DSA prefill's inverse row exchange over the attention group borrows the gather buffer.
+    junction = module.K3AttnComm.row_junction
+    assert lent == [
+        (
+            tuple(range(8)),
+            junction.gathered,
+            junction.gathered_peers,
+            junction.gathered_handle,
+        )
+    ]
     # Later layers share the buffers; a wider staging buffer cannot grow them.
-    assert comm.prepare_row_junction() and len(built) == 1
+    assert comm.prepare_row_junction() and len(built) == len(lent) == 1
     monkeypatch.setattr(module.K3AttnComm, "staged_projection", ("tp", 16384))
     with pytest.raises(RuntimeError, match="Cannot grow"):
         comm.prepare_row_junction()

@@ -56,6 +56,8 @@
 #include "scheduler/kv_event_reconciler.h"
 #include "scheduler/lone_request_recovery.h"
 #include "scheduler/operations/cache.h"
+#include "scheduler/peer_target_leases.h"
+#include "scheduler/prefill_decode_pacer.h"
 #include "scheduler/prefill_policy.h"
 #include "scheduler/request.h"
 #include "scheduler/types.h"
@@ -307,10 +309,7 @@ public:
     std::optional<PeerFetchOperation> ReservePeerHost(const PeerLeaseId& lease, std::int32_t num_tokens, bool& retry);
     bool PinPeerOffer(const cache::PeerLookup& checkpoint, const PeerAnswer& answer, std::int64_t now_us);
     bool ClosePeerOffer(const PeerLeaseId& lease, std::int64_t now_us);
-    void RetirePeerTarget(const PeerLeaseId& lease) {
-        peer_target_holds_.erase(lease);
-        peer_frozen_targets_.erase(lease);
-    }
+    void RetirePeerTarget(const PeerLeaseId& lease) { peer_target_leases_.Retire(lease); }
 
     // Lifecycle counters read the current FSM state; they do not schedule work.
     std::size_t BootstrappingSize() const;
@@ -485,7 +484,8 @@ private:
         std::vector<BlockedRequest> capacity_blocked;
         // Set by a local prefill admission whose chunk the yield
         // (prefill_chunk_yield_tokens) cut shorter than the budget allowed;
-        // the phases clear it before each attempt.
+        // the phases clear it before each attempt and read it only after a
+        // successful admission.
         bool chunk_gave_way{false};
         // Set by the restore phase when a landed image waited for capacity
         // (scheduleReadmission). Like capacity_blocked, it makes the plan
@@ -530,6 +530,22 @@ private:
         bool state_prefix_cached{false};
         std::optional<fsm::SchedulePrefillFirstChunkEvent> event;
     };
+    // Bundled result of a successful first-chunk admission (ordinary or
+    // cold-start recovery) handed to finalizeFirstChunkAdmission.
+    struct AdmittedFirstChunk {
+        AdmissionResult admission;
+        std::vector<BlockTable> tables;
+        std::int32_t tokens{0};
+        std::int32_t hit_tokens{0};
+        std::int32_t junction_tokens{0};
+        std::int32_t host_gain_tokens{0};
+        std::int32_t probed_device_full_page_tokens{0};
+        std::int32_t state_checkpoint{0};
+        bool writes_checkpoint{false};
+        std::span<const std::string> prefix_hashes;
+        std::span<const std::string> extension_hashes;
+        std::string prefix_diagnostic;
+    };
     // `yield_tokens`: what a chunk that cannot finish gives up for whole
     // prompts behind it (YieldingChunkBudget). `must_complete`: admit only a
     // first chunk that completes the prompt -- a whole prompt carried in such
@@ -540,6 +556,10 @@ private:
                                                 std::int32_t remaining, std::int32_t decode_input_tokens,
                                                 std::int64_t kv_token_limit, std::int32_t yield_tokens,
                                                 bool must_complete);
+    FirstChunkOutcome finalizeFirstChunkAdmission(ExecutionPlan& plan, Request& request, fsm::PrefillSource source,
+                                                  std::int32_t decode_input_tokens,
+                                                  std::span<const std::string> candidate_prefix_hashes,
+                                                  AdmittedFirstChunk admitted);
     std::optional<fsm::SchedulePrefillEvent> schedulePrefill(ExecutionPlan& plan, AdmissionFeedback& feedback,
                                                              Request* request, std::int32_t remaining,
                                                              std::int32_t reserve_num_tokens_in_next_schedule_event,
@@ -594,15 +614,25 @@ private:
     // hit does not fit a 1x-sized pool:
     // - Lone first chunk whose prefix hit needs both slot 0 and slot 1 retries
     //   as a cold start (evicting cached checkpoints so slot 1 fits).
-    struct ColdFirstChunkAdmission {
-        AdmissionResult admission;
-        std::int32_t tokens{0};
+    struct FirstChunkColdStartInputs {
+        fsm::PrefillSource source;
+        std::int32_t unyielded_budget;
+        std::int32_t decode_input_tokens;
+        std::int64_t kv_token_limit;
+        std::int32_t yield_tokens;
+        std::int32_t headroom;
+        std::int32_t state_checkpoint;
+        std::span<const std::string> candidate_prefix_hashes;
+        // Reported via feedback if the cold chunk aligns to zero tokens.
+        AdmissionShortfall prior_shortfall;
     };
-    using ColdFirstChunkOutcome = std::variant<ColdFirstChunkAdmission, AdmissionShortfall>;
-    std::optional<ColdFirstChunkOutcome> tryAdmitLoneFirstChunkWithoutPrefixHit(
-        ExecutionPlan& plan, Request& request, fsm::PrefillSource source, std::vector<BlockTable>& tables,
-        std::int32_t unyielded_budget, std::int32_t decode_input_tokens, std::int64_t kv_token_limit,
-        std::int32_t yield_tokens, std::int32_t headroom, std::int32_t state_checkpoint);
+    // Whether a lone, quiescent first-chunk admission matching a cached State
+    // checkpoint may fall back to a cold start (see
+    // tryAdmitLoneFirstChunkWithoutPrefixHit).
+    bool canRetryLoneFirstChunkColdStart(bool others_hold_pages, bool must_complete, bool had_state_hit,
+                                         AdmissionShortfall shortfall) const;
+    FirstChunkOutcome tryAdmitLoneFirstChunkWithoutPrefixHit(ExecutionPlan& plan, AdmissionFeedback& feedback,
+                                                             Request& request, const FirstChunkColdStartInputs& inputs);
     // - Intermediate chunk whose junction/checkpoint rotation cannot fit
     //   degrades to in-place evolution (kRelease, kChunk), skipping State
     //   publication at that boundary.
@@ -745,7 +775,7 @@ private:
     // admission (Prefetching), and holds what it read until then.
     void prepareDisk(Request& request);
     // Transition an already-completed Disk or L3 Prefetching read into
-    // Submitted + storage_hold so StorageTick cannot falsely expire it.
+    // its continuation with a Ready hold before checking timeouts.
     bool settleCompletedPrefetch(Request& request);
     // Reconcile Disk/L3 Prefetching settlement and timeout expiry after all
     // cancellations and completions in the current Advance() batch ran.
@@ -934,16 +964,27 @@ private:
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
     VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
                               AdmissionShortfall shortfall) const;
+    // Decode headroom every admission secures up front, and again per
+    // retraction the request has suffered, until it reaches the request's own
+    // generation budget. Large enough that a request escapes the
+    // retract/readmit cycle within a couple of rounds rather than inching
+    // toward safety.
+    static constexpr std::int32_t kRetractionSafeSteps{4096};
+    // The State slot a decode step writes in place
+    // (GroupAllocator::AcquireStateLive).
+    static constexpr std::size_t kLiveStateSlot{1};
+
     // The first half of a retraction: publishes the pages the victim completed
-    // since its last admission (see forward.cpp). `live_state` is the
-    // victim's liveDeferredStatePages, taken before the publication.
+    // since its last admission (see operations/retraction.cpp). `live_state`
+    // is the victim's liveDeferredStatePages, taken before the publication.
     void publishCompletedPrefix(Request& victim, const StateCommitPages& live_state);
     // Why the host budgets cannot hold the request's image right now
-    // (projected, nothing mutated), unset when they can (see forward.cpp).
+    // (projected, nothing mutated), unset when they can (see
+    // operations/retraction.cpp).
     std::optional<ImageShortfall> imageShortfall(const Request& request) const;
     // Images the victim and suspends it, or returns the shortfall before
     // anything is acquired or evicted for the image; past the blob-slot check
-    // its completed pages stay published (see forward.cpp).
+    // its completed pages stay published (see operations/retraction.cpp).
     std::optional<ImageShortfall> retractVictim(Request& victim, PlanBuild& build,
                                                 std::vector<WriteBackOperation>& write_back_operations);
     // The one site of the last-resort policy: a capacity retraction whose
@@ -979,23 +1020,6 @@ private:
                                std::vector<WriteBackOperation>& write_back_operations);
     void buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                         std::vector<WriteBackOperation>& write_back_operations);
-    // True when a local-prefill candidate has been held back by the
-    // prefill/decode interval for prefill_decode_interval rounds: in total,
-    // or since its last chunk ran under max_consecutive_prefill_rounds
-    // (docs/design/scheduler.md §3.3).
-    bool prefillDeferralExhausted(std::span<Request* const> candidates) const;
-    // Whether an overdue prompt may suspend the interval this round:
-    // always without max_consecutive_prefill_rounds; with it, only until a
-    // run of back-to-back prefill rounds reaches the cap.
-    bool prefillSuspensionAllowed() const;
-    // Whether enough candidates are ready to decode (PrefillDone or
-    // Decoding) for the interval to be owed this round: always without
-    // prefill_interval_min_decoding; with it, at least that many.
-    bool intervalDecodingThresholdMet(std::span<Request* const> candidates) const;
-    // Below the threshold, whether the round owes a decode round anyway:
-    // once the run of back-to-back prefill rounds holding a decode back has
-    // reached max_consecutive_prefill_rounds.
-    bool prefillRunCappedBelowThreshold() const;
     bool belowPrefillWatermark() const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
@@ -1039,9 +1063,7 @@ private:
     // Peer prefix sharing, when configured: the holder's leases, the peer
     // clock, the reader's lease counter and what goes out to other replicas.
     std::unique_ptr<PeerExports> peer_offer_tickets_;
-    std::unordered_map<std::string, PeerLeaseId> peer_target_attempts_;
-    std::unordered_map<PeerLeaseId, std::vector<CacheBlockRef>, PeerLeaseIdHash> peer_target_holds_;
-    std::unordered_set<PeerLeaseId, PeerLeaseIdHash> peer_frozen_targets_;
+    PeerTargetLeases peer_target_leases_;
     // A reader's landings into Host, with PeerLandingTier::kHost; null
     // otherwise. The fetches started since the last plan go out with it.
     std::unique_ptr<PeerHostLandings> peer_host_landings_;
@@ -1053,7 +1075,6 @@ private:
     std::uint64_t peer_landed_tokens_{0};
     std::uint64_t peer_failed_landings_{0};
     std::uint64_t peer_unused_host_landings_{0};
-    std::uint64_t peer_frozen_landings_{0};
     std::int64_t storage_now_us_{0};
     std::uint64_t storage_wait_timeouts_{0};
     std::uint64_t storage_ready_expirations_{0};
@@ -1091,19 +1112,14 @@ private:
     std::int64_t plan_calls_{0};
     std::string forced_victim_id_;
 
-    // prefill_decode_interval: reset by a prefill round, counted down by a
-    // decode round. Derived from the plans alone, so mirrored ranks agree.
-    std::int32_t prefill_deferral_rounds_left_{0};
-    // prefill_decode_min_interval: the same clock, but no overdue prompt
-    // suspends it.
-    std::int32_t prefill_min_rounds_left_{0};
-    // max_consecutive_prefill_rounds: back-to-back prefill rounds that held
-    // a decode back (saturating at the cap), and whether the current
-    // interval was owed by a run that reached the cap (no overdue prompt
-    // suspends it until it has been paid). Derived from the plans and the
-    // candidates, identical on every rank, like the interval.
-    std::int32_t consecutive_prefill_rounds_{0};
-    bool prefill_interval_held_{false};
+    // Fused-role prefill/decode pacing state (docs/design/scheduler.md §3.3).
+    // Derived from round states and outcomes alone, so mirrored ranks agree.
+    PrefillDecodePacer pacer_{PrefillDecodePacer::Config{
+        .prefill_decode_interval = config_.prefill_decode_interval,
+        .prefill_decode_min_interval = config_.prefill_decode_min_interval,
+        .max_consecutive_prefill_rounds = config_.max_consecutive_prefill_rounds,
+        .prefill_interval_min_decoding = config_.prefill_interval_min_decoding,
+    }};
 
     // Consecutive stalled rounds (trackStalledRounds); 0 after any round
     // that schedules work, leaves work in flight or aborts a request (the

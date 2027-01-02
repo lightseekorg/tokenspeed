@@ -66,7 +66,10 @@ inline void RetractForTest(Request& request, CacheCoordinator& coordinator, Snap
     std::optional<CacheCoordinator::ImageTaken> taken =
         coordinator.TakeImage(request.BlockTablesRef(), num_tokens,
                               std::vector<std::vector<ImageSlot>>(static_cast<std::size_t>(coordinator.NumGroups())));
-    ASSERT_TRUE(taken) << "the test's snapshot pool must hold the image";
+    {
+        INFO("the test's snapshot pool must hold the image");
+        REQUIRE(taken);
+    }
     taken->store_pairs.clear();
     request.Apply(fsm::SnapshotRetractEvent{&coordinator, epoch, request.HasGeneratedOutput(), std::move(taken->image),
                                             /*kv_event_tails=*/{},

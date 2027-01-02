@@ -67,7 +67,7 @@ DATASETS = {
         "dataset_args": {"dataset_id": "math-ai/aime25"},
     },
     "aime26": {
-        "count": 17,
+        "count": 19,
         "dataset_args": {"dataset_id": "math-ai/aime26"},
     },
     "gpqa_diamond": {
@@ -392,6 +392,7 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         assert flag_value(server_tokens, "--max-cudagraph-capture-size") == "32"
         assert "--disable-kvstore" in server_tokens
         assert "--trust-remote-code" in server_tokens
+        assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
         # Both gates exercise the split prefill graph (encoder and decoder
         # graphs around the eager narrowing layer).
         assert "--disable-prefill-graph" not in server_tokens
@@ -408,6 +409,61 @@ def test_deepseek_v41_flash_runs_tp4_gsm8k_on_b200_and_mi35x():
         else:
             assert "--enable-expert-parallel" not in server_tokens
             assert "--moe-backend" not in server_tokens
+            assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
+
+
+@pytest.mark.parametrize(
+    ("filename", "name", "label"),
+    [
+        (
+            "deepseek-v4.1-flash-dspark-evalscope-aime26.yaml",
+            "eval-deepseek-v4.1-flash-dspark-aime26",
+            "b200-4gpu",
+        ),
+        (
+            "deepseek-v4.1-flash-dspark-evalscope-aime26-amd.yaml",
+            "eval-deepseek-v4.1-flash-dspark-aime26-amd",
+            "amd-mi350-4gpu",
+        ),
+    ],
+)
+def test_deepseek_v41_flash_dspark_aime26_uses_deepinfer_sampling(
+    filename, name, label
+):
+    path = EVAL_CONFIG_DIR / filename
+    task = yaml.safe_load(path.read_text(encoding="utf-8"))
+    server_tokens = shlex.split(task["server"]["command"])
+    eval_tokens = shlex.split(task["eval"]["command"])
+    generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
+
+    assert task["name"] == name
+    assert task["triggers"] == ["manual", "nightly"]
+    assert task["retries"] == 1
+    assert task["runner"]["labels"] == [label]
+    assert (
+        flag_value(server_tokens, "--model") == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    )
+    assert flag_value(server_tokens, "--speculative-algorithm") == "DSPARK"
+    assert flag_value(server_tokens, "--sampling-backend") == "deepinfer"
+    assert flag_value(server_tokens, "--reasoning-parser") == "deepseek_v41"
+    assert flag_value(server_tokens, "--tensor-parallel-size") == "4"
+    if label == "b200-4gpu":
+        assert "--enable-expert-parallel" in server_tokens
+        assert flag_value(server_tokens, "--moe-backend") == "mega_moe"
+    else:
+        assert "--enable-expert-parallel" not in server_tokens
+        assert "--moe-backend" not in server_tokens
+        assert (
+            flag_value(server_tokens, "--deepseek-v41-indexer-query-parallel-size")
+            == "4"
+        )
+    assert flag_value(eval_tokens, "--datasets") == "aime26"
+    assert flag_value(eval_tokens, "--eval-batch-size") == "32"
+    assert "--stream" in eval_tokens
+    assert generation_config["do_sample"] is True
+    assert generation_config["temperature"] == 1.0
+    assert generation_config["top_p"] == 0.95
+    assert task["score_threshold"] == 0.80
 
 
 KIMI_K31_AMD_RECIPE_CONFIGS = (

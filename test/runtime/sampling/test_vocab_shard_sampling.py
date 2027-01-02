@@ -54,9 +54,24 @@ from tokenspeed_kernel.ops.sampling._cute_dsl.vocab_topk import (  # noqa: E402
     _pack_vocab_topk,
     _refine_vocab_cutoff,
 )
+from tokenspeed_kernel.ops.sampling.triton.generic import (  # noqa: E402
+    _gumbel_sample_generic_pool_kernel,
+)
+from tokenspeed_kernel.ops.sampling.triton.gumbel import (  # noqa: E402
+    _gumbel_sample_compact_pool_kernel,
+    _gumbel_sample_pool_stage1_kernel,
+    _gumbel_sample_stage2_kernel,
+)
 from tokenspeed_kernel.ops.sampling.triton.topk_topp import (  # noqa: E402
     _top_k_top_p_candidates_stage1_kernel,
     _top_k_top_p_gumbel_stage2_kernel,
+)
+from tokenspeed_kernel.ops.sampling.triton.topp import (  # noqa: E402
+    _top_p_parallel_repair_kernel,
+    _top_p_parallel_stage1_kernel,
+    _top_p_parallel_stage2_kernel,
+    _top_p_parallel_stage3_kernel,
+    _top_p_parallel_stage4_kernel,
 )
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (  # noqa: E402
     _vocab_shard_topk_kernel,
@@ -81,9 +96,6 @@ from tokenspeed.runtime.sampling.backends.base import (  # noqa: E402
 from tokenspeed.runtime.sampling.backends.triton import (  # noqa: E402
     TritonSamplingBackend,
 )
-from tokenspeed.runtime.sampling.backends.triton_full import (  # noqa: E402
-    TritonFullSamplingBackend,
-)
 from tokenspeed.runtime.sampling.sampling_batch_info import (  # noqa: E402
     SamplingBatchInfo,
 )
@@ -107,7 +119,7 @@ POOL = 8
 def _config() -> SamplingBackendConfig:
     return SamplingBackendConfig(
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         max_bs=BS,
         max_draft_tokens_per_req=N,
@@ -198,7 +210,7 @@ class _Group:
             softcap_form="sigmoid",
             tp_size=RANKS,
             tp_group=tuple(range(RANKS)),
-            gather_full=lambda logits: self.whole.clone(),
+            gather_full=lambda logits: self.whole[: logits.shape[0]].clone(),
         )
 
     def all_gather_single(self, landing, staged, group):
@@ -329,20 +341,56 @@ def test_other_routes_gather_whole_rows(monkeypatch) -> None:
     assert bool(((sampled >= 0) & (sampled < VOCAB)).all())
 
 
-@requires_cuda
-def test_full_backend_keeps_whole_rows_under_tp() -> None:
-    # Its sample() and verify() read next_token_logits; shard selection would
-    # leave the processor's whole rows unset.
-    assert TritonSamplingBackend(_config()).vocab_shard_top_k() is not None
-    assert TritonFullSamplingBackend(_config()).vocab_shard_top_k() is None
-
-
 def _kernel_test_utils():
     helper = Path(__file__).resolve().parents[3] / "tokenspeed-kernel/test/utils.py"
     spec = importlib.util.spec_from_file_location("kernel_test_utils", helper)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _assert_first_tokens_compile_nothing(
+    backend: TritonSamplingBackend,
+    logits_output: LogitsProcessorOutput,
+    vocab: int,
+    admission_start: int,
+) -> None:
+    """Sample first tokens of requests that are not all limited to a top_k.
+
+    Those routes read whole logit rows with kernels of their own. A verify,
+    which every decode step runs when there is a draft, launches none of them.
+    """
+    kernels = (
+        _gumbel_sample_compact_pool_kernel,
+        _gumbel_sample_pool_stage1_kernel,
+        _gumbel_sample_stage2_kernel,
+        _gumbel_sample_generic_pool_kernel,
+        _top_p_parallel_stage1_kernel,
+        _top_p_parallel_stage2_kernel,
+        _top_p_parallel_stage3_kernel,
+        _top_p_parallel_stage4_kernel,
+        _top_p_parallel_repair_kernel,
+    )
+    with _kernel_test_utils().assert_no_triton_compile(*kernels):
+        for step, (top_k, top_p) in enumerate(
+            (
+                ([-1, -1, -1], [1.0, 1.0, 1.0]),
+                ([-1, -1, -1], [0.95, 0.95, 1.0]),
+                ([-1, 20, 100], [0.95, 1.0, 1.0]),
+            )
+        ):
+            req_pool_indices = _prepare(
+                backend,
+                top_k,
+                top_p,
+                1,
+                f"first{step}r",
+                admission_start=admission_start + step * BS,
+            )
+            info = _info(req_pool_indices, None, None)
+            info.vocab_size = vocab
+            sampled, _ = backend.sample(logits_output, info)
+            assert bool(((sampled >= 0) & (sampled < vocab)).all())
 
 
 @requires_cuda
@@ -369,7 +417,8 @@ def test_shard_warmup_without_chain_verification(monkeypatch, width, tree):
 @pytest.mark.parametrize("with_q,shard", [(False, 3000), (True, 900), (False, 50512)])
 def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> None:
     """After the startup warmup, sample and verify compile nothing at either
-    candidate count, with or without a grammar mask.
+    candidate count, with or without a grammar mask, and neither does the
+    first token of requests without a top_k.
 
     Graph capture records 128 candidates per row, but an eager step whose
     top_k all fit in 64 selects 64. Each case's head (four ranks, no scale or
@@ -392,7 +441,7 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
             softcap_form=None,
             tp_size=ranks,
             tp_group=tuple(range(ranks)),
-            gather_full=lambda logits: raw[:rows].clone(),
+            gather_full=lambda logits: raw[: logits.shape[0]].clone(),
         )
 
     def all_gather_single(landing, staged, group):
@@ -489,12 +538,19 @@ def test_warmup_compiles_every_candidate_count(monkeypatch, with_q, shard) -> No
                     tree=None,
                 )
                 assert bool(((accept_length >= 1) & (accept_length <= N)).all())
+    _assert_first_tokens_compile_nothing(
+        backend,
+        LogitsProcessorOutput(next_token_logits=None, vocab_shard=shard_of(BS)),
+        vocab,
+        admission_start=1 + 4 * BS,
+    )
 
 
 @requires_cuda
 def test_warm_verify_compiles_the_eager_full_logit_routes() -> None:
     """After a verify in the startup warm-up, eager sample and verify on whole
-    logit rows compile nothing at either candidate count.
+    logit rows compile nothing at either candidate count, and neither does the
+    first token of requests without a top_k.
 
     The warm decode and graph capture verify at 128 candidates; an eager step
     whose top_k all fit in 64 selects 64, and the first token after a prefill
@@ -553,3 +609,9 @@ def test_warm_verify_compiles_the_eager_full_logit_routes() -> None:
                 tree=None,
             )
             assert bool(((accept_length >= 1) & (accept_length <= N)).all())
+    _assert_first_tokens_compile_nothing(
+        backend,
+        LogitsProcessorOutput(next_token_logits=logits[:BS]),
+        vocab,
+        admission_start=1 + 3 * BS,
+    )

@@ -134,6 +134,8 @@ def test_normalized_dot_gate_no_recompile_and_graph_replay():
             (7, 1e-6, 3),
             (16, 1e-20, 0),
             (17, 1e-5, 2),
+            (32, 1e-20, 4),
+            (64, 1e-6, 1),
             (288, 1e-20, 5),
         ):
             h = torch.randn((tokens, hc, dim), dtype=torch.bfloat16, device="cuda")

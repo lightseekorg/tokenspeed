@@ -111,11 +111,6 @@ def test_blockwise_order_logprob_form(dtype, order, block, form):
 
 @pytest.mark.parametrize("order,block,form", ORDER_CASES)
 def test_flashinfer_backend_reports_blockwise_logprobs(monkeypatch, order, block, form):
-    def fake_gumbel(logits, req_pool_indices, *pools, min_p_pool=None, **_):
-        out = pools[-1]
-        out[: logits.shape[0]].copy_(torch.tensor([7, 60001], dtype=torch.int32))
-        return out[: logits.shape[0]]
-
     def fake_gather(req_pool_indices, **pools):
         order = ("temperature", "top_k", "top_p", "min_p", "seed", "offsets")
         return tuple(
@@ -123,14 +118,17 @@ def test_flashinfer_backend_reports_blockwise_logprobs(monkeypatch, order, block
         )
 
     monkeypatch.setattr(flashinfer_module, "_FUSED_TOPK_TOPP_AVAILABLE", False)
+    monkeypatch.setattr(flashinfer_module, "softmax", lambda logits, **_: logits)
     monkeypatch.setattr(
-        flashinfer_module, "gumbel_sample_from_pools_generic", fake_gumbel
+        flashinfer_module,
+        "top_k_top_p_sampling_from_probs",
+        lambda *_, **__: torch.tensor([7, 60001], dtype=torch.int32),
     )
     monkeypatch.setattr(flashinfer_module, "gather_and_expand_scalars", fake_gather)
     backend = FlashInferSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="per-request",
+            sampling_stream="batch",
             logprob_order=order,
             enable_output_logprobs=True,
             max_bs=2,
