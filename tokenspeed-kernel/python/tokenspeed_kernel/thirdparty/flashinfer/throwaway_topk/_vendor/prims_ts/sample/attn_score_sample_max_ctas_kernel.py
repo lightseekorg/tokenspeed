@@ -13,18 +13,7 @@
 # limitations under the License.
 # Modified for TokenSpeed Kimi prefill. See the adjacent NOTICE.
 
-"""K1 decode samplers outside the K2 scorer template, and the threshold proposals.
-
-The ``max_ctas`` sampler (DecodeSamplerMaxCtas, SamplePipelineMaxCtas) is a
-hand-scheduled K1 kernel that does not derive from the K2 scorer. The proposal
-kernels (ParallelSampleProposal and its variants, StandaloneSampleProposal,
-DecodeProposalPipeline) turn a sampler's score plane into the per-row threshold
-that K2 reads. This module also validates sampler tactics and sizes their work
-items.
-
-attn_score_sample_kernel.py holds the other K1 implementation: the ``pipeline``
-sampler and the prefill sampler, built from the K2 scorer template.
-"""
+"""Sample scores and propose per-row thresholds for the candidate filter."""
 
 from __future__ import annotations
 
@@ -51,21 +40,21 @@ from cutlass.experimental.task_scheduling.memory import (
     TmemAllocator,
 )
 from cutlass.experimental.task_scheduling.resources import PipelineConfig
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_policy import (
-    proposal_rank,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
-    subset_barrier,
-)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.proposal_parallel import (
     _increment_histogram,
     _proposal_bucket,
     propose,
 )
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sample_policy import (
+    proposal_rank,
+)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     key_score,
     runtime_samples,
     score_key,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
+    subset_barrier,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts import (
     attn_score_decode_binding as sampler_binding,

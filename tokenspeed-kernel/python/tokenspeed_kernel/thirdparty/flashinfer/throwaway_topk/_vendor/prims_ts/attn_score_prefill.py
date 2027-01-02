@@ -22,7 +22,6 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts imp
     attn_score_prefill_binding as prefill_binding,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.attn_score_compile_cache import (
-    _decode_compile_spec,
     candidate_signature,
     compile_or_load,
     signature_arguments,
@@ -80,76 +79,6 @@ def select_prefill_candidate(engine, choice):
         ]
     if bind_rows := getattr(engine, "_bind_candidate_rows", None):
         bind_rows()
-
-
-def _select_prefill_offer(engine, *, lookup_only):
-    from flashinfer.autotuner import AutoTuner
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.runner import (
-        PrimsTsAttnScoreRunner,
-    )
-
-    tuner = AutoTuner.get()
-    rows, keys, device = engine._candidate_workload
-    choices = prefill_binding.prefill_tuning_tactics(
-        engine._candidate_choices, engine.max_partitions
-    )
-    choice = choices[0]
-    if len(choices) > 1:
-        trial = None
-        trial_choices = ()
-
-        def prepare_trial(index):
-            nonlocal trial, trial_choices
-            if trial is None:
-                trial = engine._capacity_profile()
-                trial_choices = prefill_binding.prefill_tuning_tactics(
-                    trial._candidate_choices,
-                    trial.max_partitions,
-                )
-                assert tuple(plan.key() for plan in trial_choices) == tuple(
-                    plan.key() for plan in choices
-                ), "capacity profile changed prefill tactic keys"
-            chain, _ = _prepare_prefill_chain(trial, trial_choices[index])
-
-            def launch():
-                for _, stage in chain:
-                    stage.run()
-
-            return launch
-
-        runner = PrimsTsAttnScoreRunner(
-            "prims_ts_prefill_chain",
-            choices,
-            prepare_trial,
-            (
-                engine._candidate_key.as_tuple(),
-                engine.max_partitions,
-                rows,
-                keys,
-                *engine._candidate_context,
-                "max-keys",
-            ),
-            tactic_indices=tuple(
-                getattr(engine, "_table_candidate_indices", {}).get(plan, index)
-                for index, plan in enumerate(choices)
-            ),
-        )
-        try:
-            choice = runner.tactic(
-                runner.choose_index(tuner, device, lookup_only=lookup_only)
-            )
-        finally:
-            trial = None
-    select_prefill_candidate(engine, choice)
-
-
-def run_prefill_candidate(engine, *, lookup_only=False):
-    """Select a joint sampler and candidate plan with recovery included in tuning."""
-    if not torch.cuda.is_current_stream_capturing() and engine._candidate_choices:
-        _select_prefill_offer(engine, lookup_only=lookup_only)
-    for _, stage in engine.stages:
-        stage.run()
-    return engine.output
 
 
 def direct_prefill_shape_supported(heads):
@@ -267,15 +196,7 @@ def _compile_prefill_candidate(kernel, arguments, arch):
             kernel, *signature_arguments(signature), stream, options=options
         )
 
-    return compile_or_load(
-        kernel,
-        (stream,),
-        options,
-        arch.name,
-        compile_kernel,
-        enable_tvm_ffi=True,
-        tensor_specs=_decode_compile_spec(kernel, signature)[1:],
-    )
+    return compile_or_load(kernel, signature, options, arch.name, compile_kernel)
 
 
 def build_pooled_prefill_candidate(

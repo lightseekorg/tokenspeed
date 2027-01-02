@@ -12,15 +12,15 @@
 
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_bucket import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.sample_bucket import (
     unsigned_bucket_index,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
-    subset_barrier,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     key_score,
     score_key,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
+    subset_barrier,
 )
 
 
@@ -370,10 +370,10 @@ def propose(
                 )
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.proposal_short import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.proposal_short import (
     propose_short,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.proposal_top16 import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.proposal_top16 import (
     propose_top16,
     propose_top16_256,
 )

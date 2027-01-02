@@ -14,7 +14,7 @@
 
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.policy_qwen import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.policy_qwen import (
     sample_hash_u32,
 )
 

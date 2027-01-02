@@ -14,14 +14,12 @@ import functools
 
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.api import DTYPES
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-    disk_cached_compile,
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.api import (
+    DTYPES,
 )
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("filter")
 def compile_filter(
     qkv,
     k,
@@ -47,7 +45,6 @@ def compile_filter(
     glm_dual_kv=False,
     glm_prepare_sf=False,
     packed_store_enabled=False,
-    glm_mx_tiny=False,
     q8192_flash_epi=False,
     q8192_glm_dual_kv=False,
     q8192_pair_queries=False,
@@ -99,42 +96,14 @@ def compile_filter(
     ):
         raise ValueError("unsupported block-scaled shared KV configuration")
     if shared_fp8_queries:
-        if not (
-            qkv == "fp8"
-            and heads == 64
-            and native_fp16
-            and dtype == cutlass.Float16
-            and not safe
-        ):
-            raise ValueError("shared FP8 query pairs require H64 native_fp16")
-        from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_shared_kv_safe_filter import (
-            compile_shared_filter,
-        )
-
-        return compile_shared_filter(k, cap, sms, signature, pdl)
+        raise ValueError("Shared FP8 queries require 64 heads")
     if qkv == "mxfp4":
-        if publish_blocks:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_safe_filter import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
-        elif shared_kv_queries and heads == 32:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_h32_shared_filter import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
-        elif shared_kv_queries:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_shared_kv_safe_filter import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
-        elif block_fp8 or ((native_bf16 or native_fp16) and heads in (4, 32)):
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_safe_filter import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
-        elif glm_mx_tiny or heads == 32 and k == 512 and glm_short_tile:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_glm_fulltile_filter import (
+        if shared_kv_queries and not publish_blocks:
+            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp4_h32_shared_filter import (
                 FP4PrefillMQALogitsKernel as GEMM,
             )
         else:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_safe_filter import (
+            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp4_safe_filter import (
                 FP4PrefillMQALogitsKernel as GEMM,
             )
         tune = dict(
@@ -147,30 +116,12 @@ def compile_filter(
             store_registers=32,
         )
     else:
-        if q8192_pair_queries or ((native_bf16 or native_fp16) and heads in (4, 32)):
-            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp8_safe_filter import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
-        elif heads == 4 and DTYPES[signature[-2][0]] == cutlass.Int32:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_qwen_packed_filter import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
-        elif heads == 32 and k == 2048 and dense_candidates and glm_short_tile:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_glmfull_fulltile_filter import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
-        elif (
-            heads == 32
-            and k == 512
-            and dense_candidates
-            and not glm_short_tile
-            and dtype in (cutlass.Float16, cutlass.BFloat16)
+        if (
+            dense_candidates
+            and glm_short_tile
+            and not (q8192_pair_queries or native_bf16 or native_fp16)
         ):
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_glm_mid_loop_filter import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
-        elif heads == 32 and k == 512 and dense_candidates:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_fulltile_filter import (
+            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp8_glmfull_fulltile_filter import (
                 FP8PrefillMQALogitsKernel as GEMM,
             )
         else:
@@ -228,11 +179,11 @@ def compile_filter(
             and qkv == "mxfp4"
             and heads == 32
             and native_bf16
-            and k == 512
+            and k in (512, 2048)
             and not publish_blocks
         ):
             raise ValueError(
-                "custom native unrolling requires shared H32 native BF16 MXFP4 with K=512"
+                "custom native unrolling requires shared H32 native BF16 MXFP4 with K=512 or 2048"
             )
         attrs.update(native_loop_unroll=native_loop_unroll)
     if row_readiness:
@@ -417,7 +368,7 @@ def compile_filter(
 
             attrs.pop("glm_full_tiles", None)
         elif not shared_kv_queries:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_safe_filter import (
+            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp4_safe_filter import (
                 FP4PrefillMQALogitsKernel as GEMM,
             )
         attrs["weight_dtype"] = weight_dtype
@@ -484,15 +435,16 @@ def compile_filter(
         # H64 reads the whole tile in one TMEM load.
         if heads == 64:
             attrs.update(num_epi_subtiles=1)
-    if prims_mx_stages:
-        if shared_kv_queries:
+    if qkv == "mxfp4":
+        if prims_mx_stages:
             from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.prims_mxfp4 import (
-                PrimsMXFP4Filter as GEMM,
+                run_filter_tasks,
             )
+
+            attrs["task_scheduler"] = run_filter_tasks
         else:
-            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.prims_mxfp4_split import (
-                PrimsMXFP4SplitFilter as GEMM,
-            )
+            attrs["task_scheduler"] = None
+    if prims_mx_stages:
         attrs["num_kv_stages"] = prims_mx_stages
         if prims_mx_registers:
             attrs["math_registers"] = prims_mx_registers

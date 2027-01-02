@@ -14,14 +14,12 @@ import functools
 
 import cutlass
 import cutlass.cute as cute
-from flashinfer.experimental.attn_scores.kernels.selective_topk.api import DTYPES
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-    disk_cached_compile,
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.api import (
+    DTYPES,
 )
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("queue_gemm", omit_defaults=("runtime_grid",))
 def _compile_gemm(
     qkv_dtype,
     mode,
@@ -66,23 +64,13 @@ def _compile_gemm(
     if mode != "recover":
         raise ValueError("only recovery GEMM is supported")
     if qkv_dtype == "fp8":
-        if glm_mid_idle and not (native_bf16 or native_fp16):
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_glmflash_queue_recovery import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
-        else:
-            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp8_queue_recovery import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp8_queue_recovery import (
+            FP8PrefillMQALogitsKernel as GEMM,
+        )
     else:
-        if glm_short_recovery and not block_fp8 and not (native_bf16 or native_fp16):
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_glmflash_queue_recovery import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
-        else:
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_queue_recovery import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
+        from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp4_queue_recovery import (
+            FP4PrefillMQALogitsKernel as GEMM,
+        )
     attrs = dict(
         pdl=pdl,
         num_heads=heads,
@@ -126,27 +114,9 @@ def _compile_gemm(
         attrs.update(input_dtype=cutlass.Float8E4M3FN, num_kv_stages=4)
     weight_dtype = DTYPES[signature[4 if qkv_dtype == "mxfp4" else 3][0]]
     if weight_dtype == cutlass.BFloat16:
-        if qkv_dtype == "mxfp4":
-            from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_queue_recovery import (
-                FP4PrefillMQALogitsKernel as GEMM,
-            )
-        else:
-            from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp8_queue_recovery import (
-                FP8PrefillMQALogitsKernel as GEMM,
-            )
         attrs["weight_dtype"] = weight_dtype
     if single_row_tasks:
-        if (
-            qkv_dtype != "mxfp4"
-            or block_fp8
-            or not native_bf16
-            or heads != 32
-            or k != 512
-        ):
-            raise ValueError("single-row recovery requires native H32 MXFP4 Top512")
-        from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.single_row_recovery import (
-            FP4PrefillMQALogitsKernel as GEMM,
-        )
+        raise ValueError("Single-row recovery requires top_k=512")
     kernel = GEMM(**attrs, deterministic=deterministic, sort=sort)
     # Fix contiguous head/feature dimensions for TMA and MMA, while rows remain dynamic.
     tensors = []

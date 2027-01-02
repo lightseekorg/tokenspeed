@@ -12,32 +12,32 @@
 
 from cutlass._mlir.dialects import arith, llvm
 from cutlass.cutlass_dsl import dsl_user_op
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     tensor_utils as indexer_tensor_utils,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.ordering import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.ordering import (
     PipelineTmaAsync as IndexerPipelineTmaAsync,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     add_packed_f32x2 as indexer_add_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     fma_packed_f32x2 as indexer_fma_packed_f32x2,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.half_filter_boundary import (
-    filter_boundary,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
-    pack_half_index,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
-    publish as fused_publish,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
     pdl_prologue,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.half_filter_boundary import (
+    filter_boundary,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
+    pack_half_index,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
+    publish as fused_publish,
 )
 
 
@@ -91,7 +91,7 @@ def predicated_store32(ptr, value, predicate, *, loc=None, ip=None):
     )
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
     subset_barrier,
 )
 
@@ -110,7 +110,7 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.integer_relu_fast import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.integer_relu_fast import (
     integer_relu4,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
@@ -960,19 +960,8 @@ class FP8PrefillMQALogitsKernel:
 
         storage = smem.allocate(SharedStorage)
         if cutlass.const_expr(self.rescale_q):
-            # One more barrier per Q stage: the Q tile of the stage has been rescaled.
-            # This is not a second pipeline and needs no "empty" side: the rescale is in place, inside the lifetime
-            # of the stage that q_pipeline guards.
-            #   write:  the rescaling threads wait for the stage's full barrier first (the load is complete), store,
-            #           fence, and only then are the 64 arrivals made.
-            #   read:   the MMA warp waits for the full barrier and then for this one before the first MMA of the
-            #           Q block.
-            #   reload: the next load into the stage needs q_pipeline's empty barrier, i.e. every math thread has
-            #           released the block. A math warp releases only after it has waited for a UMMA barrier of a
-            #           tile of the block (the dummy tile of an empty block included), and that MMA came after this
-            #           barrier.
-            # The barrier completes once per load of the stage and starts in the phase of the full barrier, so the
-            # MMA warp waits for it with the phase of its Q consumer state.
+            # Rescale Q in place after the load. MMA waits for all 64 writers
+            # in the consumer phase. The Q pipeline already guards stage reuse.
             qs_mbar = smem.allocate_tensor(
                 element_type=cutlass.Int64,
                 layout=cute.make_layout(self.num_q_stages),
@@ -5928,10 +5917,10 @@ def publish_bank(
     return next_cursor
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp4_safe_filter import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fp4_safe_filter import (
     _uniform_weight,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
     publish_pair as fused_publish_pair,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.weighted_heads import (
@@ -5972,17 +5961,17 @@ def interleaved_partial(
     return acc
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.native_heads import (
-    head_sum,
-    head_zero,
-    native_head_fma4,
-    native_weight_pair,
-)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_publication import (
     _prefetch_l2,
     lds128_i32,
     smem_atom_i32_128,
     sts128_i32,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.native_heads import (
+    head_sum,
+    head_zero,
+    native_head_fma4,
+    native_weight_pair,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.native_lowp_math import (
     e4m3x4_shift9,

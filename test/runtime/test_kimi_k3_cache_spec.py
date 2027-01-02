@@ -314,6 +314,14 @@ def test_the_amd_kvp_prefill_reserves_its_gather_workspace(monkeypatch) -> None:
         recipe.attn_config, max_model_len=DSA_KVP_HISTORY_TOKENS
     )
     assert recipe.workspace_bytes() > verify
+    with monkeypatch.context() as patch:
+        patch.setitem(global_server_args_dict, "enable_prefill_throwaway", True)
+        assert (
+            dsa_history_gather_workspace_bytes(
+                long_context, max_model_len=long_context.context_len
+            )
+            == capped
+        )
     on(is_amd=True)
     assert not dsa_configs.dsa_kvp_history_rows_sharded(recipe.attn_config)
     assert (

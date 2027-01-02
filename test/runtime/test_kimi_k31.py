@@ -854,7 +854,6 @@ def test_prefill_index_topk_warmup_covers_a_long_prefill() -> None:
         ]
         attention._score_prefill_topk_rows(
             query=q,
-            max_visible_keys=int(ends_cpu.max()),
             weights=weights,
             kv_workspace_slots=kv_slots,
             row_starts=torch.zeros(rows, device="cuda", dtype=torch.int32),
@@ -4929,13 +4928,17 @@ def test_two_k31_dsa_breaks_in_one_padded_capture_match_eager(
 @pytest.mark.parametrize(
     "last_key,enabled,selective",
     [
-        (65535, True, False),
+        (2049, True, True),
+        (8192, True, True),
+        (65535, True, True),
         (65536, True, True),
         (73725, True, True),
+        (1048576, True, True),
+        (1048577, True, True),
         (73725, False, False),
     ],
 )
-def test_prefill_throwaway_tp1_crosses_threshold(
+def test_prefill_throwaway_tp1_routes_all_kv_lengths(
     monkeypatch, tmp_path, last_key, enabled, selective
 ):
     from tokenspeed_kernel.ops.attention.dsa import (
@@ -4957,7 +4960,7 @@ def test_prefill_throwaway_tp1_crosses_threshold(
     }.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
     attention = _indexer_attention(index_topk=2048)
-    rows, page, topk = 8192, 64, 2048
+    rows, page, topk = min(8192, last_key - 2047), 64, 2048
     ends = torch.arange(last_key - rows + 1, last_key + 1, dtype=torch.int32)
     pages = (int(ends[-1]) + page - 1) // page
     keys = torch.full((pages * page, 1, 128), -1.0, device="cuda", dtype=torch.bfloat16)
@@ -5003,3 +5006,18 @@ def test_prefill_throwaway_tp1_crosses_threshold(
     assert torch.equal(
         selected.sort(1).values, torch.arange(topk, device="cuda").expand(rows, -1)
     )
+
+
+def test_throwaway_packed_history_splits_at_request_boundaries():
+    from tokenspeed_kernel.ops.attention.dsa import PREFILL_THROWAWAY_MAX_KEYS
+
+    from tokenspeed.runtime.models.glm5 import _prefill_request_groups
+
+    limit = PREFILL_THROWAWAY_MAX_KEYS
+    length = limit // 8
+    extends = torch.tensor([2] * 8 + [1, 3])
+    candidates = torch.tensor([length - 1, length] * 8 + [4096, 65533, 65534, 65535])
+    assert _prefill_request_groups(extends, candidates) == [
+        (slice(0, 16), slice(0, limit)),
+        (slice(16, 20), slice(limit, limit + 4096 + 65535)),
+    ]

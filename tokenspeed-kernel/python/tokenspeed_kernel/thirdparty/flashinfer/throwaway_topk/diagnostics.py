@@ -253,11 +253,7 @@ def record_prefill_dispatch(directory, kernel, lengths, rows, workspace_keys):
     elif workspace_keys > MAX_KEY_ROWS:
         route = "workspace_capacity"
     else:
-        route = (
-            "below_64k"
-            if lengths is not None and int(lengths.max()) < 65536
-            else "standard"
-        )
+        route = "standard"
     record = dict(
         time_unix_ns=time.time_ns(),
         kernel=kernel,
@@ -289,17 +285,20 @@ def run_with_diagnostics(
     root = Path(directory)
     # Skip startup traffic until collection is explicitly enabled.
     if not (root / "collect").is_file():
-        plan.run() if inputs is None else plan.run(inputs)
+        plan.run() if inputs is None else plan.run(inputs, live_rows=live_rows)
         return
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Throwaway recovery diagnostics require eager prefill")
-    topk = plan.output.shape[1] if inputs is None else inputs[-1].shape[1]
+    if inputs is not None:
+        inputs = plan.bind_inputs(inputs, live_rows=live_rows)
+    topk = plan.output.shape[1] if inputs is None else plan.topk
     for name, stage in plan.stages:
         if name == "K4":
             # K2 subtracts 2**24 from the count for each overflowing candidate
             # bank. Other nonnegative short counts missed the sampled cutoff.
-            counts = plan.counts.cpu()
-            spans = (ends - starts).cpu()
+            scored_rows = len(query) if inputs is None else live_rows
+            counts = plan.counts[:scored_rows].cpu()
+            spans = (ends[:scored_rows] - starts[:scored_rows]).cpu()
             needs = (spans > topk) & (counts < topk)
             queue = plan.recovery_queue.cpu()
             queued = queue[1 : 1 + int(queue[0])].tolist()
@@ -348,4 +347,4 @@ def run_with_diagnostics(
             worker = f"{socket.gethostname()}-{os.getpid()}"
             with (root / f"{worker}.jsonl").open("a") as stream:
                 stream.write(json.dumps(record) + "\n")
-        stage.run() if inputs is None else stage.run(inputs)
+        stage.run() if inputs is None else stage.run(inputs, live_rows=live_rows)

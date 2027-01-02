@@ -18,33 +18,11 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.api import DTYPES
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.boundary_extremes import (
-    select_extreme,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
-    CROSSING_PENDING,
-    emit_staged,
-    floor_may_hide_ties,
-    radix_ids,
-    rank_crossing,
-    recovery_row_group,
-    rescue_ties,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.half_bucket_uniform import (
-    uniform_half_bucket,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.short_domain import (
-    candidate_bounds,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.small_crossing import (
-    refine_quantized,
-)
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-    disk_cached_compile,
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.api import (
+    DTYPES,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
     pdl_prologue,
@@ -54,6 +32,9 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.sele
     emit_selected_scores,
     scored_output_layout,
     selection_index,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.boundary_extremes import (
+    select_extreme,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_streaming import (
     pooled_bank_count,
@@ -65,11 +46,29 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.sele
     enqueue_request,
     request_recovery_arguments,
 )
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.deterministic import (
+    CROSSING_PENDING,
+    emit_staged,
+    floor_may_hide_ties,
+    radix_ids,
+    rank_crossing,
+    recovery_row_group,
+    rescue_ties,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.half_bucket_uniform import (
+    uniform_half_bucket,
+)
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     bits32,
     candidate_score,
     float32,
     score_key,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.short_domain import (
+    candidate_bounds,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.small_crossing import (
+    refine_quantized,
 )
 
 
@@ -1092,7 +1091,6 @@ class Crossing:
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("selector_precounted_mxfp4", omit_defaults=("arena_cols",))
 def compile_selector(
     k,
     dtype,

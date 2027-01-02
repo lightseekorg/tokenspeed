@@ -254,20 +254,28 @@ table:
 
 The following constraints apply across deployment topologies:
 
-- **Prefill throwaway**: On NVIDIA SM100 and SM103,
-  `--enable-prefill-throwaway` enables selective top-k for prefill. It runs
-  for a scoring batch or gathered KV-parallel history group when any query
-  sees at least 65,536 keys and the group holds at most 1,048,576 keys. With
-  row-sharded KV parallelism, it keeps the ordinary distributed scorer if
-  total history exceeds 48 tokens per new query row, or if a request's
-  history exceeds the gather workspace of up to 128K tokens. The option is
-  off by default and requires non-bitwise numerics with FP8 index Q/K and
-  FP32 logits, or `--dsa-index-k-format mxfp4 --indexer-logits-dtype
-  bfloat16`. For DWDP16 prefill with DEP16 decode, add it only to the prefill
-  command and use the same index-K format on both. To use PrimsTS instead of
-  the default CuTeDSL backend on
-  [eligible tiles](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md),
-  set `TOKENSPEED_THROWAWAY_PRIMSTS=1`.
+- **Throwaway top-k** is opt-in on NVIDIA SM100 and SM103. Both flags
+  require non-bitwise numerics and `--dsa-slot-order selection`. In a
+  disaggregated deployment, set each flag only on the corresponding worker
+  and use the same index-K format on both workers.
+  - **Prefill** with `--enable-prefill-throwaway` uses selective top-k at
+    every KV length that needs scoring on unsharded or gathered keys.
+    If all rows have at most 2,048 candidates, prefill returns them
+    directly. Batches with more than
+    8,388,608 packed keys split at request boundaries. With KV parallelism,
+    only the gathered-history path uses throwaway. Row-sharded prefill
+    gathers at most 48 history tokens per new token across the batch and
+    reserves up to 128K tokens. If a request would exceed the workspace
+    after page-owner padding, the batch keeps sharded KV. Use FP8 index
+    Q/K with FP32 logits or MXFP4 index Q/K with BF16 logits.
+    CuTeDSL is the default.
+    Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use PrimsTS on
+    [eligible tiles](https://github.com/lightseekorg/tokenspeed/blob/main/tokenspeed-kernel/python/tokenspeed_kernel/ops/attention/dsa/README.md).
+  - **Decode** with `--enable-decode-throwaway` requires unsharded index
+    keys (KVP1), `--dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16`
+    and six-token DSpark verification (`--speculative-algorithm DSPARK`
+    with `--speculative-num-draft-tokens 6`). Use it on a decode or combined
+    worker. Other query widths use the ordinary decode path.
 - **MegaMoE**: Under attention DP with MoE EP, use
   `--moe-backend mega_moe --all2all-backend none` to run the MXFP4 routed
   experts through FlashInfer's Kimi K3 MegaMoE.

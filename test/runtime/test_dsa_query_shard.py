@@ -771,6 +771,31 @@ def test_a_batch_whose_gathers_overflow_the_workspace_keeps_the_sharded_arm():
         assert backend.prefill_index_columns() is not None
 
 
+@pytest.mark.parametrize("rows_sharded", [False, True])
+def test_throwaway_kvp_checks_owner_padding_before_gather(rows_sharded):
+    for rank in range(2):
+        # Three pages per request need four gathered pages after owner padding.
+        backend = _row_sharded_pair(rank, 3 * PAGE)
+        backend._selective_history = True
+        backend._history_rows_sharded = rows_sharded
+        _init_history(backend)
+        assert backend.history_prefill_plan() is None
+        assert backend.prefill_index_columns() is not None
+        backend.preallocate_history_gather_workspace(4 * PAGE)
+        _init_history(backend)
+        assert backend.history_prefill_plan() is not None
+
+
+def test_throwaway_row_sharded_kvp_respects_history_budget():
+    backend = _row_sharded_pair(0, 64)
+    backend._selective_history = True
+    rows = torch.tensor([1024], dtype=torch.int32)
+    limit = rows * dsa._ROW_SHARD_HISTORY_TOKENS_PER_ROW
+    assert backend._gather_prefill_history(rows, limit - rows)
+    assert not backend._gather_prefill_history(rows, limit - rows + 1)
+    assert not backend._gather_prefill_history(rows, torch.tensor([1 << 20]))
+
+
 def test_the_row_sharded_arm_keeps_its_rows_of_a_selection_over_every_row(
     monkeypatch,
 ):

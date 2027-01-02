@@ -37,49 +37,147 @@ without a matching native registration.
 ## Kimi-K3.1-Pro selective prefill
 
 On SM100/103, `--enable-prefill-throwaway` selects the Kimi H32 prefill
-scorer when any query in the scoring batch sees at least 65,536 keys.
-The decision precedes TP row splitting and applies to the whole batch
-or gathered KVP history group. Each group gathers only its own slots.
-Row-sharded KVP retains the ordinary distributed scorer when gathering
-would exceed the history budget or the per-request workspace.
-Short batches and packed workspaces over
-1,048,576 keys keep the ordinary scorer. Each rank reuses a plan across
-layers for a given tile shape. The scorer returns request-relative positions
-with `-1` padding.
+scorer for unsharded or gathered keys. If every row has at most 2,048
+candidates, the model returns them directly. KVP keeps the distributed
+scorer when gathering would exceed the workspace after owner padding.
+Row-sharded KVP also checks the history-to-query ratio before gathering
+and caps the workspace at 128K tokens. Above
+1,048,576 packed keys, the scorer stores indices separately from the
+score prefix. A plan covers up to 8,388,608 keys. Larger batches split at
+request boundaries so that each top-k still sees the full causal history.
+Within a forward, each stream caches plans by tile shape, key capacity
+and sampling bound. Sequential groups share key and candidate storage.
+Growing a buffer invalidates plans bound to its previous address.
+For aligned MXFP4 batches, the scorer packs longer causal runs first
+when this lowers the sum of the longest scan lengths across query tiles.
+It scatters the selected indices back to the original rows. Each launch
+passes the live query count. The recovery grid is bounded by the number
+of query blocks that fit in scratch at launch. This lets larger pools reuse
+the first wide-index plan compiled at startup.
+H32 MMA consumes groups of eight query rows. Only live results reach
+the caller, as request-relative positions with `-1` padding.
 
 CuTe DSL is the default. Set `TOKENSPEED_THROWAWAY_PRIMSTS=1` to use
-PrimsTS on the following 1,024-row tiles. All other tiles use CuTe DSL.
+PrimsTS for the following prepared shapes. Other tiles use CuTe DSL.
 
-| Index Q/K | Logits | PrimsTS KV capacity |
-| --- | --- | --- |
-| FP8 | FP32 | 64K through 256K |
-| MXFP4 | BF16 | 128K or above 256K |
+| Index Q/K | Logits | Tile rows | KV capacity |
+| --- | --- | --- | --- |
+| FP8 | FP32 | 1,024 | 64K through 256K |
+| MXFP4 | BF16 | 1,024 | 128K or above 256K |
+| MXFP4 | BF16 | Above 1,024 | All supported capacities |
 
 The [vendored prefill kernels](../../../thirdparty/flashinfer/throwaway_topk/_vendor/NOTICE)
-use the pinned FlashInfer package without local patches. Aligned full
-tiles bind live queries, scales, weights, causal bounds and output at launch.
-Only partial tiles and unaligned bounds need staging. Gathered K and its
-scales keep the same addresses across layers.
+include the sampler, filter, selector and exact recovery stages. Both
+backends compile these stages from local sources with CuTe DSL. They do
+not require FlashInfer's experimental selective top-k implementation.
+Other operators retain their existing FlashInfer dependencies.
 
-Both MXFP4 backends use 2,048 samples and rank sigma 5. The candidate cap
-is 15 times top-k for 1,024 rows and 24 otherwise. FP8 with FP32 logits
-uses a factor of 8 for long tiles. The plan borrows frozen stream-local
-scratch for any tile whose entire candidate arena fits.
-Capture, a different stream, or insufficient capacity requires a private
-arena. The plan reacquires the same address before each reuse. It never
-grows the shared pool.
+Aligned slices bind directly. For packed MXFP4 batches, the CPU mirror
+of visible lengths identifies causal runs. If a request boundary falls
+inside an eight-row group, the filter can end up scanning both histories.
+The plan aligns the runs, groups longer scans together, and scatters
+the results back in query order. Above 64K keys, mapped MXFP4 runs
+schedule eight-row groups from the longest scan to the shortest. The
+rows within each group stay in causal order. The filter checks the first
+block of each unrolled span for a partial start, so an unaligned request
+can still use the fast loop. The plan reuses a tile-sized output buffer.
+Empty padding rows never write to the caller. The original GPU bounds
+determine visibility even when the CPU lengths hide a boundary.
 
-FlashInfer accepts up to 1,048,576 contiguous keys. For 64K or more keys,
-FP8 with FP32 logits uses up to 1,024 queries per tile. MXFP4 with BF16
-logits uses up to 2,048 queries at 64K keys and 1,024 above 64K.
-Empty intervals pad partial tiles.
-Only live rows with too few candidates or an overflow require exact recovery.
+The row map is reused for the same view of the host lengths within a
+forward. It adds at most 12.5% padding.
+Recovery diagnostics preserve the input order for request accounting.
+Without a CPU mirror, or when first binding inside graph capture, the
+operator keeps contiguous tiles.
+
+Both MXFP4 backends share the filter bodies for loading tiles, computing
+scores and publishing candidates. CuTeDSL assigns these operations to warps
+directly. PrimsTS schedules the same operations as tasks. The schedule is
+fixed at compile time.
+
+Both backends use the same MXFP4 sampling and storage limits. Aligned K
+pages are gathered in 32-bit words. Tiles with at least 1,024 queries
+share K across eight queries. Through 64K keys the sampler takes one
+key per 64 positions with rank sigma 4.25. The minimum is 128 samples
+for tiles of at most 2,048 queries or capacities up to 8K, and 512
+otherwise. Above 64K through 256K the sampler takes 1,024 keys per row.
+Rank sigma increases from 4.5 to 5 above 128K to limit underfilled rows.
+Longer histories use 2,048 samples and rank sigma 5.
+For MXFP4 tiles with at least 1,024 rows and more than 64K keys, the
+sampler gathers keys asynchronously and tracks extrema while reducing
+the sampled scores.
+The selector can copy a full cache of candidates in 128-bit transfers
+when every bank has reserved enough space. It only scores valid entries.
+In the compact sampled path, a row with up to 128 more visible keys than
+top-k retains every key. This avoids expensive recovery when the sampler
+drops even a few candidates. Other underfilled or overflowing rows go
+through exact recovery.
+
+MXFP4 with BF16 logits uses up to 8,192 rows through 64K keys. For longer
+contexts, a wave has one group of eight queries per SM, bounded by the
+candidate budget. A tile holds two waves through 256K keys and one wave
+above that. For packed pools larger than 512K, two waves can also cover
+histories up to 512K each. This reduces launch overhead while keeping the
+larger sample for histories above 256K. The packed plan uses the longest
+visible history when CPU lengths are available and there are at least
+1,024 queries. Addressing and recovery storage cover the full pool.
+Startup prepares both wave counts and the smaller power-of-two tiles.
+Candidate records use four bytes through 64K and eight bytes above it.
+Sampled rows target a 256 MiB arena including row headers. At 8K keys,
+storing every candidate for 8K queries also needs 256 KiB of headers.
+FP8 with FP32 logits uses at most 1,024 query rows at every key capacity.
+At 1,024 rows the candidate factor is 8, so even 16,384 candidates per
+row plus headers fit in 129 MiB.
+The plan borrows frozen stream-local scratch when the arena fits and
+reacquires the same address before each reuse. Capture, a different stream
+or insufficient capacity requires a private arena.
 
 For diagnostics, set `TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR` and create
 an empty `collect` file there after startup. Each layer counts recovery
 rows per request across tiles and TP or KVP row shards. Four or more rows trigger
 a dump of that request’s Q/K, scales, weights and causal bounds. Keep
 diagnostics disabled for performance measurements.
+
+## Kimi-K3.1-Pro selective decode
+
+On SM100/103, add the following options to a Kimi-K3.1-Pro DSpark
+launch with unsharded index keys (KVP1). The decode flag defaults to off
+and operates independently of selective prefill.
+
+```sh
+--speculative-algorithm DSPARK --speculative-num-steps 5 \
+--speculative-num-draft-tokens 6 --speculative-eagle-topk 1 \
+--dsa-index-k-format mxfp4 --indexer-logits-dtype bfloat16 \
+--dsa-slot-order selection --enable-decode-throwaway
+```
+
+The `cuda_throwaway` solution handles six causal queries per request,
+32 index heads of width 128, 64-token pages and top-2048. Other query
+widths use the ordinary decode path. The implementation is local to
+TokenSpeed and uses the FlashInfer JIT build utility and CUTLASS headers.
+
+The plan balances 256-key tiles across SMs once per forward. The scorer
+reuses each key for all six rows. Row `j` sees `max(0, length - 5 + j)`
+keys. Rows of at most 2048 keys pass through directly. A page table
+covering at most 2048 keys skips the scoring launch. Up to 8192 keys,
+the selector finds the cutoff with two radix passes. When a two-block
+cluster handles a request of at most 8192 keys, its blocks select adjacent
+rows independently to avoid cross-block synchronization.
+For longer rows, a cluster samples BF16 logits to estimate a threshold.
+Each thread compares four BF16 pairs directly against the
+threshold and retains both scores of a pair if either qualifies.
+Clusters with fewer blocks expand the sample on long rows to keep the
+candidate count within the shared buffer. Each block appends score pairs to
+four interleaved queues in shared memory to reduce atomic contention.
+A radix histogram gives the exact cutoff. If any queue overflows or the
+sample leaves too few candidates, the cluster rescans the row. Output
+entries are physical slots with -1 padding. Equal scores at
+the cutoff may yield different valid subsets, so bitwise mode is unsupported.
+
+The scorer materializes a temporary BF16 matrix with one row per query
+and one column per key in the page-table capacity. CUDA graph replay
+reads the current lengths and page IDs. The selector retains no per-request
+state and needs no global candidate buffer.
 
 ## FlashInfer Prims-TS FP8 D576
 

@@ -14,12 +14,10 @@
 # Modified for TokenSpeed Kimi prefill. See the adjacent NOTICE.
 
 """
-Utilities for the FlashInfer Prims-TS integration.
+Prims-TS compile options.
 """
 
-import importlib.util
 import os
-from pathlib import Path
 
 
 def prims_ts_debug_checks_enabled() -> bool:
@@ -28,7 +26,7 @@ def prims_ts_debug_checks_enabled() -> bool:
     Matching is case-insensitive; unset leaves production checks disabled.
     Any other value, including empty, enables the checks.
     """
-    return os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0").lower() not in {
+    return os.environ.get("TOKENSPEED_PRIMS_TS_DEBUG_CHECKS", "0").lower() not in {
         "0",
         "false",
         "no",
@@ -36,39 +34,5 @@ def prims_ts_debug_checks_enabled() -> bool:
     }
 
 
-def configure_cute_dsl_cache_dir() -> str:
-    """Set a stable CuTe DSL file-cache directory if the user did not choose one."""
-    cache_dir = os.environ.get("CUTE_DSL_CACHE_DIR")
-    if cache_dir:
-        return cache_dir
-
-    workspace_base = Path(
-        os.environ.get("FLASHINFER_WORKSPACE_BASE", Path.home().as_posix())
-    ).expanduser()
-    cache_dir = str(workspace_base / ".cache" / "flashinfer" / "cute_dsl")
-    os.environ["CUTE_DSL_CACHE_DIR"] = cache_dir
-    return cache_dir
-
-
-def is_prims_ts_available() -> bool:
-    try:
-        return (
-            importlib.util.find_spec("cutlass") is not None
-            and importlib.util.find_spec("cutlass.cute") is not None
-            and importlib.util.find_spec("cutlass.experimental.primitives") is not None
-            and importlib.util.find_spec("cutlass.experimental.task_scheduling")
-            is not None
-        )
-    except ModuleNotFoundError:
-        return False
-
-
-def is_prims_ts_arch_available(major: int, minor: int) -> bool:
-    """Whether the installed CuTe DSL can natively target ``sm_{major}{minor}``."""
-    from flashinfer.cute_dsl.availability import is_cute_dsl_arch_supported
-
-    return is_cute_dsl_arch_supported(major, minor, native_only=True)
-
-
 def get_prims_ts_compile_options() -> str:
-    return os.environ.get("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
+    return os.environ.get("TOKENSPEED_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")

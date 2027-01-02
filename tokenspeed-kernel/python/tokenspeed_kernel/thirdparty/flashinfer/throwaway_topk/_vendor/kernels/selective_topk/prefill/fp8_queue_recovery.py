@@ -24,23 +24,20 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     tensor_utils as indexer_tensor_utils,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.ordering import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.ordering import (
     PipelineTmaAsync as IndexerPipelineTmaAsync,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     add_packed_f32x2 as indexer_add_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     fma_packed_f32x2 as indexer_fma_packed_f32x2,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
-    subset_barrier,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
     pdl_prologue,
@@ -48,6 +45,9 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.sele
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     propose,
     sample_tile,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
+    subset_barrier,
 )
 
 _RND_RN = "rn"
@@ -515,6 +515,9 @@ class FP8PrefillMQALogitsKernel:
             self.num_sms if cutlass.const_expr(launch_ctas is None) else launch_ctas
         )
         num_ctas = min(num_q_blocks, max(1, launch_sms // self.splits)) * self.splits
+        if cutlass.const_expr(self.mode == "recover"):
+            # Each active split group owns one block of recovery scratch.
+            num_ctas = min(num_ctas, (logits.shape[0] // self.block_q) * self.splits)
         if cutlass.const_expr(
             self.mode == "filter" or (self.mode == "sample" and self.persistent_sample)
         ):
@@ -3293,10 +3296,10 @@ def publish_bank(
     return cursor + total
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.deterministic import (
     finite_retry_bound,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fused_recovery_emit import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.fused_recovery_emit import (
     emit,
     finish_recovery,
     prepare_threshold,

@@ -18,13 +18,15 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""FlashInfer selective MQA scoring on the packed Kimi index-K plane."""
+"""Selective MQA scoring on the packed Kimi index-K plane."""
 
 import os
 from functools import cache
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel.ops.attention.dsa import (
+    CANDIDATE_LENS_CPU_FEATURE,
     MXFP4_INDEX_QUERY_FORMAT,
     current_dsa_prefill_workspaces,
 )
@@ -55,6 +57,8 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk import (
     MAX_KEY_ROWS,
     MAX_QUERY_TILE,
     MIN_KEY_ROWS,
+    PACKED_TWO_WAVE_KEYS,
+    TWO_WAVE_KEYS,
     prepare_kimi_prefill,
     query_tile_limit,
     serving_candidate_factor,
@@ -73,10 +77,33 @@ PREFILL_THROWAWAY_MAX_KEYS = MAX_KEY_ROWS
 _CAPTURE_DIR = os.environ.get("TOKENSPEED_THROWAWAY_TOPK_CAPTURE_DIR")
 
 
-class _CandidateWorkspace:
-    """Borrow only frozen scratch whose address is stable for the bound plan."""
+class _PrefillGeometry(NamedTuple):
+    tile: int
+    capacity: int
+    topk: int
+    logits_dtype: torch.dtype
+    heads: int
+    width: int
+    max_row_keys: int | None
 
-    def __init__(self):
+
+class _PrefillStorage:
+    """Share gathered keys and candidate scratch across sequential groups."""
+
+    def __init__(self, capacity, width, device):
+        mxfp4 = width == 64
+        dtype = torch.uint8 if mxfp4 else torch.float8_e4m3fn
+        self.k = torch.empty((capacity, width), dtype=dtype, device=device)
+        self.k_scales = (
+            torch.empty((capacity, 4), dtype=torch.uint8, device=device)
+            if mxfp4
+            else torch.empty(capacity, dtype=torch.float32, device=device)
+        )
+        self.padding = None
+        self.mapped_output = None
+        self.plans: dict[_PrefillGeometry, PrefillPlan] = {}
+        self.mappings = {}
+        self.private = None
         self.pool = None
         self.pointer = 0
 
@@ -97,45 +124,105 @@ class _CandidateWorkspace:
                     self.pool = pool
                     self.pointer = arena.data_ptr()
                     return arena
-        return torch.empty(words, dtype=torch.int64, device=device)
+        if self.private is None or self.private.numel() < words:
+            # A larger private arena invalidates the views bound by earlier plans.
+            if self.private is not None:
+                self.plans.clear()
+            self.private = torch.empty(words, dtype=torch.int64, device=device)
+        return self.private[:words]
 
     def reacquire(self) -> None:
         if self.pool is not None:
             self.pool.reacquire_frozen(self.pointer)
 
 
+def _tile_scan_cost(runs, tile):
+    """Estimate filter work from the longest causal run in each query tile."""
+    offset = peak = cost = 0
+    for begin, end, length in runs:
+        peak = max(peak, length)
+        offset += (end - begin + 7) // 8 * 8
+        if offset >= tile:
+            cost += peak + (offset // tile - 1) * length
+            offset %= tile
+            peak = length if offset else 0
+    return cost + peak
+
+
+def _aligned_query_rows(lengths, device, *, tile, reverse_groups):
+    """Keep each eight-row MMA group inside one causal run where possible."""
+    # Lengths normally increase by one. A missed boundary only affects work
+    # balance, since K2 still checks every row's actual start and end.
+    cuts = (lengths[1:] != lengths[:-1] + 1).nonzero().flatten() + 1
+    if not len(cuts) or len(cuts) * 8 > len(lengths):
+        return None
+    ends = [*cuts.tolist(), len(lengths)]
+    aligned = all(end % 8 == 0 for end in ends[:-1])
+    if aligned and len(lengths) <= tile:
+        return None
+    runs = [
+        (begin, end, int(lengths[end - 1]))
+        for begin, end in zip([0, *ends[:-1]], ends, strict=True)
+    ]
+    padded = sum((end - begin + 7) // 8 * 8 for begin, end, _ in runs)
+    if padded * 8 > len(lengths) * 9:
+        return None
+    ordered = sorted(runs, key=lambda run: run[2], reverse=True)
+    if aligned and (
+        runs == ordered or _tile_scan_cost(ordered, tile) >= _tile_scan_cost(runs, tile)
+    ):
+        return None
+    rows = torch.empty(padded, dtype=torch.int32, device="cpu", pin_memory=True)
+    base = 0
+    for begin, end, _ in ordered:
+        start = base
+        stop = base + end - begin
+        torch.arange(begin, end, out=rows[base:stop])
+        base = (stop + 7) // 8 * 8
+        rows[stop:base] = -end
+        # Schedule long scans first without changing causal order within an MMA group.
+        if reverse_groups:
+            groups = rows[start:base].view(-1, 8)
+            groups.copy_(groups.flip(0))
+    return rows.to(device, non_blocking=True)
+
+
 class _PrefillWorkspace:
-    """Own one prepared tile on one stream for the lifetime of one forward."""
+    """Bind one group's geometry to the shared storage for this forward."""
 
-    def __init__(self, tile, capacity, topk, device, dtype, heads, width):
-        self.shape = (tile, capacity, topk, dtype, heads, width)
-        self.mxfp4 = width == 64
-        storage = torch.uint8 if self.mxfp4 else torch.float8_e4m3fn
-        self.padding = None
-        self.k = torch.empty((capacity, width), dtype=storage, device=device)
-        self.k_scales = (
-            torch.empty((capacity, 4), dtype=torch.uint8, device=device)
-            if self.mxfp4
-            else torch.empty(capacity, dtype=torch.float32, device=device)
-        )
-        self.candidate_workspace = _CandidateWorkspace()
-        self.plan = None
+    def __init__(self, shape: _PrefillGeometry, storage: _PrefillStorage):
+        self.shape = shape
+        self.mxfp4 = shape.width == 64
+        self.k = storage.k[: shape.capacity]
+        self.k_scales = storage.k_scales[: shape.capacity]
+        self.storage = storage
 
-    def _padded_tile(self, q, scales, weights, starts, ends, pdl):
-        tile, _, topk, dtype, heads, width = self.shape
-        if self.padding is None:
+    @property
+    def plan(self):
+        return self.storage.plans.get(self.shape)
+
+    def _tile_storage(self, q, rows):
+        tile = self.shape.tile
+        heads, width = q.shape[1:]
+        padding = self.storage.padding
+        if padding is None or len(padding[0]) < tile:
 
             def alloc(*shape, dtype):
                 return torch.empty(shape, dtype=dtype, device=q.device)
 
-            self.padding = (
+            self.storage.padding = (
                 alloc(tile, heads, width, dtype=q.dtype),
                 alloc(tile, heads, dtype=torch.int32) if self.mxfp4 else None,
-                alloc(tile, heads, dtype=dtype),
+                alloc(tile, heads, dtype=self.shape.logits_dtype),
                 alloc(tile, dtype=torch.int32),
                 alloc(tile, dtype=torch.int32),
-                alloc(tile, topk, dtype=torch.int32),
             )
+        return tuple(t[:rows] if t is not None else None for t in self.storage.padding)
+
+    def _padded_tile(self, q, scales, weights, starts, ends, pdl, row_map):
+        # H32 packs eight query rows into a 256-head sampler tile.
+        aligned = len(row_map) if row_map is not None else (len(q) + 7) // 8 * 8
+        buffers = self._tile_storage(q, aligned)
         if self.mxfp4:
             bind_mxfp4_index_queries(
                 q,
@@ -143,11 +230,12 @@ class _PrefillWorkspace:
                 weights,
                 starts,
                 ends,
-                outputs=self.padding[:5],
+                outputs=buffers,
+                row_map=row_map,
                 enable_pdl=pdl,
             )
         else:
-            values, _, factors, lo, hi, _ = self.padding
+            values, _, factors, lo, hi = buffers
             rows = len(q)
             values[:rows].copy_(q)
             factors[:rows].copy_(weights)
@@ -157,12 +245,54 @@ class _PrefillWorkspace:
             factors[rows:].zero_()
             lo[rows:].copy_(ends[-1:])
             hi[rows:].copy_(ends[-1:])
-        return self.padding
+        return buffers
+
+    def _prepare_plan(self, inputs, pdl):
+        tile, capacity = self.shape.tile, self.shape.capacity
+        dtype = self.shape.logits_dtype
+        if len(inputs[-1]) < tile:
+            # Only plan construction needs a full-size output for a short first tile.
+            inputs = (
+                *self._tile_storage(inputs[0], tile),
+                inputs[-1].new_empty((tile, self.shape.topk)),
+            )
+        q, scales, weights, starts, ends, out = inputs
+        key_format = "mxfp4" if self.mxfp4 else "fp8_scaled"
+        prepared = prepare_kimi_prefill(
+            q,
+            self.k,
+            self.k_scales,
+            weights,
+            starts,
+            ends,
+            out,
+            logits_dtype=dtype,
+            enable_pdl=pdl,
+            candidate_max_factor=serving_candidate_factor(
+                tile, key_format, dtype, key_capacity=capacity
+            ),
+            query_scales=scales,
+            candidate_workspace=self.storage,
+            max_row_keys=self.shape.max_row_keys,
+        )
+        return PrefillPlan(prepared, inputs)
 
     def select(
-        self, q, q_scales, weights, starts, ends, pages, slots, page_size, out, lengths
+        self,
+        q,
+        q_scales,
+        weights,
+        starts,
+        ends,
+        pages,
+        slots,
+        page_size,
+        out,
+        lengths,
+        *,
+        candidate_lens_cpu=None,
     ):
-        tile, _, _, dtype, _, _ = self.shape
+        tile = self.shape.tile
         pdl = pdl_enabled()
         gather = (
             gather_mxfp4_index_k_workspace_into
@@ -171,50 +301,64 @@ class _PrefillWorkspace:
         )
         gather(pages, slots, page_size=page_size, codes=self.k, scales=self.k_scales)
         binding = object() if _CAPTURE_DIR and not is_warming_up() else None
-        for begin in range(0, len(q), tile):
-            span = slice(begin, min(begin + tile, len(q)))
+        mapping = None
+        if candidate_lens_cpu is not None and binding is None and tile >= 1024:
+            # One forward can contain equally sized groups with different boundaries.
+            cached = self.storage.mappings.get(self.shape)
+            if cached is not None and cached[0].is_set_to(candidate_lens_cpu):
+                mapping = cached[1]
+            elif not torch.cuda.is_current_stream_capturing():
+                mapping = _aligned_query_rows(
+                    candidate_lens_cpu,
+                    q.device,
+                    tile=tile,
+                    reverse_groups=self.mxfp4 and self.shape.capacity > 65536,
+                )
+                self.storage.mappings[self.shape] = (candidate_lens_cpu, mapping)
+        total = len(q) if mapping is None else len(mapping)
+        plan = self.plan
+        for begin in range(0, total, tile):
+            span = slice(begin, min(begin + tile, total))
             rows = span.stop - begin
-            values = q[span]
-            scales = q_scales[span] if self.mxfp4 else None
-            factors, lo, hi, ids = weights[span], starts[span], ends[span], out[span]
-            # The compiled bounds vectors require 16-byte alignment.
-            padded = rows != tile or lo.data_ptr() % 16 or hi.data_ptr() % 16
-            if padded:
-                values, scales, factors, lo, hi, ids = self._padded_tile(
-                    values, scales, factors, lo, hi, pdl
+            indices = None if mapping is None else mapping[span]
+            if indices is not None:
+                mapped = self.storage.mapped_output
+                if mapped is None or len(mapped) < tile:
+                    self.storage.mapped_output = out.new_empty((tile, out.shape[1]))
+                ids = self.storage.mapped_output[:rows]
+                destination, lens = out, lengths
+                values, scales, factors, lo, hi = self._padded_tile(
+                    q, q_scales, weights, starts, ends, pdl, indices
                 )
-            inputs = values, scales, factors, lo, hi, ids
-            if self.plan is None:
-                key_format = "mxfp4" if self.mxfp4 else "fp8_scaled"
-                prepared = prepare_kimi_prefill(
-                    values,
-                    self.k,
-                    self.k_scales,
-                    factors,
-                    lo,
-                    hi,
-                    ids,
-                    logits_dtype=dtype,
-                    enable_pdl=pdl,
-                    candidate_max_factor=serving_candidate_factor(
-                        tile, key_format, dtype
-                    ),
-                    query_scales=scales,
-                    candidate_workspace=self.candidate_workspace,
-                )
-                self.plan = PrefillPlan(prepared, inputs)
-                del prepared
             else:
-                self.candidate_workspace.reacquire()
+                values = q[span]
+                scales = q_scales[span] if self.mxfp4 else None
+                factors, lo, hi, ids = (
+                    weights[span],
+                    starts[span],
+                    ends[span],
+                    out[span],
+                )
+                destination, lens = ids, lengths[span]
+                if rows % 8 or lo.data_ptr() % 16 or hi.data_ptr() % 16:
+                    values, scales, factors, lo, hi = self._padded_tile(
+                        values, scales, factors, lo, hi, pdl, None
+                    )
+            inputs = values, scales, factors, lo, hi, ids
+            if plan is None:
+                plan = self._prepare_plan(inputs, pdl)
+                self.storage.plans[self.shape] = plan
+            else:
+                self.storage.reacquire()
             if binding is None:
-                self.plan.run(inputs)
+                plan.run_tile(inputs, live_rows=rows, first_tile=begin == 0)
             else:
                 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk.diagnostics import (
                     run_with_diagnostics,
                 )
 
                 run_with_diagnostics(
-                    self.plan,
+                    plan,
                     values,
                     self.k,
                     self.k_scales,
@@ -229,38 +373,62 @@ class _PrefillWorkspace:
                     inputs=inputs,
                 )
             store_throwaway_positions(
-                ids, lo, hi, out[span], lengths[span], enable_pdl=pdl
+                ids, lo, hi, destination, lens, enable_pdl=pdl, row_map=indices
             )
 
 
-def _forward_workspace(q, capacity, topk, logits_dtype):
+def _forward_workspace(q, capacity, topk, logits_dtype, *, candidate_lens_cpu=None):
     owners = current_dsa_prefill_workspaces()
     if owners is None or torch.cuda.is_current_stream_capturing():
         owners = {}
     stream = (q.device, torch.cuda.current_stream(q.device).cuda_stream)
+    max_row_keys = None
+    if (
+        capacity > TWO_WAVE_KEYS
+        and q.dtype == torch.uint8
+        and candidate_lens_cpu is not None
+        and len(q) >= 1024
+    ):
+        longest = int(candidate_lens_cpu.max())
+        if longest <= TWO_WAVE_KEYS:
+            max_row_keys = TWO_WAVE_KEYS
+        elif capacity > PACKED_TWO_WAVE_KEYS and longest <= PACKED_TWO_WAVE_KEYS:
+            max_row_keys = PACKED_TWO_WAVE_KEYS
     limit = query_tile_limit(
-        capacity, logits_dtype, "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled"
+        TWO_WAVE_KEYS if max_row_keys is not None else capacity,
+        logits_dtype,
+        "mxfp4" if q.dtype == torch.uint8 else "fp8_scaled",
+        num_sms=torch.cuda.get_device_properties(q.device).multi_processor_count,
     )
-    rows = min(limit, len(q))
-    tile = max(8, 1 << (rows - 1).bit_length())
-    shape = (tile, capacity, topk, logits_dtype, q.shape[1], q.shape[2])
+    tile = min(limit, max(8, 1 << (len(q) - 1).bit_length()))
+    shape = _PrefillGeometry(
+        tile, capacity, topk, logits_dtype, q.shape[1], q.shape[2], max_row_keys
+    )
     owner = owners.get(stream)
-    if owner is None or owner.shape != shape:
+    if owner is not None and owner.shape == shape:
+        return owner
+    if (
+        owner is None
+        or owner.shape.width != shape.width
+        or owner.shape.logits_dtype != logits_dtype
+        or len(owner.storage.k) < capacity
+    ):
+        # Plans bind the key addresses. Release the old views before growing.
         owners.pop(stream, None)
         del owner
-        owner = _PrefillWorkspace(
-            tile, capacity, topk, q.device, logits_dtype, q.shape[1], q.shape[2]
-        )
-        owners[stream] = owner
+        storage = _PrefillStorage(capacity, shape.width, q.device)
+    else:
+        storage = owner.storage
+    owner = _PrefillWorkspace(shape, storage)
+    owners[stream] = owner
     return owner
 
 
 def _accepts(*, workspace_capacity, page_size):
-    # The raw selective operator addresses at most 2**20 continuous keys.
     return (
         page_size is not None
         and page_size > 0
-        and 2048 < workspace_capacity <= MAX_KEY_ROWS
+        and MIN_KEY_ROWS <= workspace_capacity <= MAX_KEY_ROWS
     )
 
 
@@ -281,24 +449,49 @@ def supports_prefill_throwaway(platform: PlatformInfo) -> bool:
 
 @cache
 def _warmup_query_binding(device, enable_pdl):
+    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._scales import (
+        prepare_filter_inputs,
+    )
+
     q = torch.zeros((8, 32, 64), dtype=torch.uint8, device=device)
     scales = torch.zeros((8, 32), dtype=torch.int32, device=device)
     weights = torch.zeros((8, 32), dtype=torch.bfloat16, device=device)
     bounds = torch.zeros(8, dtype=torch.int32, device=device)
-    bind_mxfp4_index_queries(
-        q,
-        scales,
-        weights,
+    prepare_filter_inputs(
+        torch.empty_like(scales).view(-1),
+        scales.view(-1),
+        torch.empty_like(bounds, dtype=torch.float32),
         bounds,
         bounds,
-        outputs=(
-            torch.empty_like(q),
-            torch.empty_like(scales),
-            torch.empty_like(weights),
-            torch.empty_like(bounds),
-            torch.empty_like(bounds),
-        ),
+        2048,
+    )
+    mapping = torch.arange(8, device=device, dtype=torch.int32)
+    for indices in (None, mapping):
+        bind_mxfp4_index_queries(
+            q,
+            scales,
+            weights,
+            bounds,
+            bounds,
+            outputs=(
+                torch.empty_like(q),
+                torch.empty_like(scales),
+                torch.empty_like(weights),
+                torch.empty_like(bounds),
+                torch.empty_like(bounds),
+            ),
+            enable_pdl=enable_pdl,
+            row_map=indices,
+        )
+    ids = torch.zeros((8, 2048), device=device, dtype=torch.int32)
+    store_throwaway_positions(
+        ids,
+        bounds,
+        bounds,
+        torch.empty_like(ids),
+        torch.empty_like(bounds),
         enable_pdl=enable_pdl,
+        row_map=mapping,
     )
 
 
@@ -311,7 +504,11 @@ def _warmup_index_gather(device, page_size, index_k_format, enable_pdl):
         (1, page_size * (68 if mxfp4 else 132)), dtype=torch.uint8, device=device
     )
     slots = torch.arange(page_size, device=device, dtype=torch.int64)
-    gather(pages, slots, page_size=page_size, capacity=page_size)
+    codes, scales = gather(pages, slots, page_size=page_size, capacity=page_size)
+    if mxfp4:
+        gather_mxfp4_index_k_workspace_into(
+            pages, slots, page_size=page_size, codes=codes, scales=scales
+        )
     ids = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
     bounds = torch.zeros(1, dtype=torch.int32, device=device)
     store_throwaway_positions(
@@ -326,11 +523,7 @@ def warmup_dsa_prefill_topk(
     *,
     page_size: int,
 ) -> None:
-    """Prepare the opted-in model's long-context kernels during startup.
-
-    The startup queries themselves can have fewer than 65,536 visible keys.
-    The compiled shapes use dummy data and retain no device storage.
-    """
+    """Compile prefill plans at startup without retaining device storage."""
     if not is_warming_up():
         return
     if supports_prefill_throwaway(current_platform()):
@@ -358,6 +551,7 @@ def _select_prefill(
     topk,
     out,
     lens_out,
+    candidate_lens_cpu,
 ):
     out, lens_out = _check_out(out, lens_out, tokens=len(q), topk=topk, device=q.device)
     if not all(t.is_contiguous() for t in (q, combined, starts, ends, out, lens_out)):
@@ -367,9 +561,21 @@ def _select_prefill(
     if query_scales is not None and not query_scales.is_contiguous():
         raise ValueError("MXFP4 query scales must be contiguous")
     capacity = 1 << (slots.numel() - 1).bit_length()
-    workspace = _forward_workspace(q, capacity, topk, combined.dtype)
+    workspace = _forward_workspace(
+        q, capacity, topk, combined.dtype, candidate_lens_cpu=candidate_lens_cpu
+    )
     workspace.select(
-        q, query_scales, combined, starts, ends, pages, slots, page_size, out, lens_out
+        q,
+        query_scales,
+        combined,
+        starts,
+        ends,
+        pages,
+        slots,
+        page_size,
+        out,
+        lens_out,
+        candidate_lens_cpu=candidate_lens_cpu,
     )
     return out, lens_out
 
@@ -397,6 +603,7 @@ if supports_prefill_throwaway(current_platform()):
                 {traits_problem_filter(_accepts, "workspace_capacity", "page_size")}
             ),
         },
+        features={CANDIDATE_LENS_CPU_FEATURE},
         priority=Priority.PERFORMANT + 2,
     )
     def flashinfer_throwaway_dsa_prefill_topk_mxfp4(
@@ -416,6 +623,7 @@ if supports_prefill_throwaway(current_platform()):
         lens_out,
         index_k_format,
         q_scales=None,
+        candidate_lens_cpu=None,
     ):
         """Select request-relative positions and lengths from packed E2M1 queries and keys."""
         if (
@@ -440,6 +648,7 @@ if supports_prefill_throwaway(current_platform()):
             topk,
             out,
             lens_out,
+            candidate_lens_cpu,
         )
 
     @register_kernel(
@@ -505,4 +714,5 @@ if supports_prefill_throwaway(current_platform()):
             topk,
             out,
             lens_out,
+            None,
         )

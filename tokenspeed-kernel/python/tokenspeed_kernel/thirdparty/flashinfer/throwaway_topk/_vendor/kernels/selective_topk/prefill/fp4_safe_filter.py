@@ -12,32 +12,32 @@
 
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     tensor_utils as indexer_tensor_utils,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.ordering import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.ordering import (
     PipelineTmaAsync as IndexerPipelineTmaAsync,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     add_packed_f32x2 as indexer_add_packed_f32x2,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.packed import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.packed import (
     fma_packed_f32x2 as indexer_fma_packed_f32x2,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.half_filter_boundary import (
-    filter_boundary,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
-    pack_half_index,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
-    publish as fused_publish,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
     pdl_prologue,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.half_filter_boundary import (
+    filter_boundary,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
+    pack_half_index,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
+    publish as fused_publish,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.weighted_heads import (
     weighted_heads_cached,
@@ -78,10 +78,10 @@ def predicated_store32(ptr, value, predicate, *, loc=None, ip=None):
     )
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.integer_relu_fast import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.integer_relu_fast import (
     finite_integer_relu,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.subset_barrier import (
     subset_barrier,
     tmem_thread_fence,
 )
@@ -105,11 +105,11 @@ from cutlass.cute.arch import get_max_tmem_alloc_cols
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
-from flashinfer.experimental.attn_scores.kernels.selective_topk.mqa_logits_util import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.mqa_logits_util import (
     ld_shared_b32,
     st_shared_b32,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.integer_relu_fast import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.integer_relu_fast import (
     finite_integer_relu4,
     integer_relu4,
 )
@@ -154,46 +154,7 @@ def _target_is_rubin() -> bool:
     return arch.major == 10 and arch.minor >= 7
 
 
-from dataclasses import dataclass
-
-from cutlass.experimental.task_scheduling.resources import MemoryResource, consumer_work
-from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
-from cutlass.experimental.task_scheduling.task import Task
-from cutlass.experimental.task_scheduling.task_manager import TaskManager
-
-
-@dataclass(kw_only=True)
-class TileStream(MemoryResource):
-    # Each work item owns a full persistent stream. The native block-scale
-    # pipelines below order individual KV and accumulator stages within it.
-    body: cutlass.Constexpr
-
-    @consumer_work
-    @cute.jit
-    def process_tiles(self, stage_info):
-        self.body()
-
-
-@schedule
-def stream_schedule(stream):
-    with domain_loop(1):
-        stream.process_tiles()
-
-
-def schedule_stream(name, start, count, registers, body):
-    stream = TileStream(name=name + "Tiles", body=body)
-    return Task(
-        src_resources=[stream],
-        dst_resources=[],
-        warp_idx=start,
-        num_warps=count,
-        schedule=stream_schedule(stream),
-        num_registers=registers,
-        name=name,
-    )
-
-
-class PrimsMXFP4SplitFilter:
+class FP4PrefillMQALogitsKernel:
     """Contiguous MXFP4 MQA stages over grid-strided query/KV tiles.
 
     Two math warp groups share Q and process adjacent KV blocks. UMMA consumes
@@ -205,6 +166,7 @@ class PrimsMXFP4SplitFilter:
 
     def __init__(
         self,
+        task_scheduler,
         block_kv: int = 128,
         publish_blocks: bool = False,
         local_blocks: bool = False,
@@ -328,6 +290,7 @@ class PrimsMXFP4SplitFilter:
         self.qsa_unit_scale = qsa_unit_scale
         self.persistent_sample = persistent_sample
         self.math_registers, self.store_registers = math_registers, store_registers
+        self.task_scheduler = task_scheduler
         self.block_kv = block_kv
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -1491,6 +1454,12 @@ class PrimsMXFP4SplitFilter:
         # ===== WARP-SPECIALIZED EXECUTION =====
 
         def load_tiles(
+            _kv_lo_for_block=_kv_lo_for_block,
+            self=self,
+            tAgA_0=tAgA_0,
+            tSF_Q_gSF_Q=tSF_Q_gSF_Q,
+            tSgSF_KV_0=tSgSF_KV_0,
+            tWgW=tWgW,
             NUM_MATH_WG=NUM_MATH_WG,
             a_mcast_mask=a_mcast_mask,
             b_mcast_mask=b_mcast_mask,
@@ -1673,6 +1642,10 @@ class PrimsMXFP4SplitFilter:
                 has_work = next_q_block_idx < num_q_blocks
 
         def load_odd(
+            _kv_lo_for_block=_kv_lo_for_block,
+            self=self,
+            tAgA_1=tAgA_1,
+            tSgSF_KV_1=tSgSF_KV_1,
             NUM_MATH_WG=NUM_MATH_WG,
             a_mcast_mask=a_mcast_mask,
             block_kv_val=block_kv_val,
@@ -1783,6 +1756,8 @@ class PrimsMXFP4SplitFilter:
                 has_work = next_q_block_idx < num_q_blocks
 
         def mma_first(
+            _kv_lo_for_block=_kv_lo_for_block,
+            self=self,
             NUM_MATH_WG=NUM_MATH_WG,
             block_kv_val=block_kv_val,
             block_q_val=block_q_val,
@@ -2024,6 +1999,8 @@ class PrimsMXFP4SplitFilter:
                     has_work = next_q_block_idx < num_q_blocks
 
         def mma_second(
+            _kv_lo_for_block=_kv_lo_for_block,
+            self=self,
             NUM_MATH_WG=NUM_MATH_WG,
             block_kv_val=block_kv_val,
             block_q_val=block_q_val,
@@ -2217,6 +2194,8 @@ class PrimsMXFP4SplitFilter:
                     has_work = next_q_block_idx < num_q_blocks
 
         def reduce_publish(
+            _kv_lo_for_block=_kv_lo_for_block,
+            self=self,
             candidates=candidates,
             cols_per_group=cols_per_group,
             copy_atom_t2r=copy_atom_t2r,
@@ -5636,23 +5615,38 @@ class PrimsMXFP4SplitFilter:
             subset_barrier(barrier_id=1, number_of_threads=self.num_math_threads)
             tmem.free(tmem_ptr)
 
-        math = self.num_math_warps
-        tasks = [
-            schedule_stream("LoadMX", math, 1, self.store_registers, load_tiles),
-            schedule_stream("LoadOdd", math + 1, 1, self.store_registers, load_odd),
-            schedule_stream("MmaMX0", math + 2, 1, self.store_registers, mma_first),
-            schedule_stream("MmaMX1", math + 3, 1, self.store_registers, mma_second),
-            schedule_stream(
-                "PublishBF16", 0, math, self.math_registers, reduce_publish
-            ),
-        ]
-        manager = TaskManager(
-            tasks=tasks,
-            resource_dependency_graph={t.src_resources[0]: [] for t in tasks},
-            verbose=False,
-        )
-        manager.setup_resources_and_tasks()
-        manager.run()
+        if cutlass.const_expr(self.task_scheduler is not None):
+            self.task_scheduler(
+                self.num_math_warps,
+                self.math_registers,
+                self.store_registers,
+                load_tiles,
+                load_odd,
+                mma_first,
+                mma_second,
+                reduce_publish,
+            )
+        else:
+            if is_tma_warp_0:
+                cute.arch.warpgroup_reg_dealloc(self.store_registers)
+                load_tiles()
+            elif is_tma_warp_1 and cutlass.const_expr(self.num_groups == 2):
+                cute.arch.warpgroup_reg_dealloc(self.store_registers)
+                load_odd()
+            elif is_umma_warp_0:
+                cute.arch.warpgroup_reg_dealloc(self.store_registers)
+                mma_first()
+            elif is_umma_warp_1 and cutlass.const_expr(self.num_groups == 2):
+                cute.arch.warpgroup_reg_dealloc(self.store_registers)
+                mma_second()
+            elif is_math_warp:
+                cute.arch.warpgroup_reg_alloc(self.math_registers)
+                reduce_publish()
+            else:
+                if cutlass.const_expr(self.store_registers >= 128):
+                    cute.arch.warpgroup_reg_alloc(self.store_registers)
+                else:
+                    cute.arch.warpgroup_reg_dealloc(self.store_registers)
 
 
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
@@ -5718,7 +5712,7 @@ def publish_bank(
     return next_cursor
 
 
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.qsa_publish import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.qsa_publish import (
     publish_pair as fused_publish_pair,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.weighted_heads import (
@@ -5801,12 +5795,12 @@ def utccp_interleaved_qsf(smem_ptr):
 
 
 from cutlass import Float4E2M1FN as Float4E2M1FN
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.candidate_blocks import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_blocks import (
     write_block_pair,
     write_block_pair_interior,
     write_local_block_pair,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.native_heads import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.native_heads import (
     head_sum,
     head_zero,
     native_head_fma4,

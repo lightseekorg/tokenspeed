@@ -13,34 +13,15 @@
 # limitations under the License.
 # Modified for TokenSpeed Kimi prefill. See the adjacent NOTICE.
 
-"""Persistent compile cache of the PrimsTS attention-score kernels.
-
-Compiled CANDIDATE scorers are written to the FlashInfer JIT
-directory (module ``prims_ts_attn_score``, as the Prims-TS MoE GEMMs in
-``prims_ts_moe_gemm``) and loaded from there by later processes, so a tuning
-pass, a gate or a server start compiles each kernel once per machine. The
-module is invalidated as a whole when the attention-score sources (with every
-module they import), the CuTe-DSL stack or the compile architecture change; within it a kernel is named
-after everything else its code depends on (:func:`_disk_kernel_name`): its
-class, its full AttnScoreConfig (tactic and static arch fields included),
-its grid size, the compile-time types of its launch arguments, the compile
-options and the debug-check setting. Each prepared binding keeps its loaded
-launchers, and preparation runs outside CUDA graph capture, so a capture never
-reads the disk. Every new binding reloads its stages from this cache.
-"""
+"""Build dynamic CuTe signatures and reuse compiled prefill stages."""
 
 from __future__ import annotations
 
 import dataclasses
-import functools
-import hashlib
 import json
 import os
 from copy import copy
-from pathlib import Path
 from typing import Any, Callable
-
-_DISK_MODULE_NAME = "prims_ts_attn_score"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -248,207 +229,7 @@ def ptxas_register_flags(kernel):
     return f" --ptxas-options=--maxrregcount={cap}" if cap is not None else ""
 
 
-def _kernel_closure():
-    """Import closure of attn_score_kernel.py (_cute_dsl_source, as the strict
-    CuTe-DSL cache key builds it, whatever FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY
-    says): the device code inlines helpers of the modules it imports (e.g.
-    selective_score_f32 and abs_f32 from attn_score_math.py), so their edits
-    must invalidate."""
-    from flashinfer.jit._cute_dsl_source import _import_closure
-
-    return _import_closure(Path(__file__).resolve().parent / "attn_score_kernel.py")
-
-
-@functools.cache
-def _kernel_source_files() -> tuple[str, ...]:
-    """Sources whose content invalidates every persisted scorer: the
-    attention-score package, every module the kernel imports (its import
-    closure) and the CuTe-DSL bootstrap of Prims-TS. The selective-logits
-    wrapper only builds the launch arguments, whose types are part of each
-    kernel's name instead."""
-    package = Path(__file__).resolve().parent
-    from importlib.util import find_spec
-
-    from flashinfer.jit._cute_dsl_source import _import_closure
-
-    sample_closure = _import_closure(
-        package / "sample" / "attn_score_sample_max_ctas_kernel.py"
-    )
-    files = {
-        *(Path(f) for f in sample_closure.files),
-        *package.glob("*.py"),
-        Path(find_spec("flashinfer.prims_ts.cutlass_dsl").origin),
-        *(Path(f) for f in _kernel_closure().files),
-    }
-    return tuple(sorted(str(path) for path in files))
-
-
-@functools.cache
-def _kernel_source_sha256() -> str:
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-        _source_sha256,
-    )
-
-    return _source_sha256()
-
-
-def _disk_kernel_name(
-    kernel: Any, args: tuple, options: str, arch: str, *, tensor_specs: tuple = ()
-) -> str:
-    """Name of a scorer in the persistent module: everything its code
-    depends on besides the module-level sources and CuTe-DSL stack."""
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts._compile_key import (
-        _arg_type_key,
-    )
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.attn_score_utils import (
-        iket_compiler_opt,
-    )
-
-    properties = {
-        "kernel": type(kernel).__qualname__,
-        "cfg": (
-            kernel.compile_spec
-            if hasattr(kernel, "compile_spec")
-            else kernel.cfg.cache_fields()
-        ),
-        "num_sms": kernel.num_sms,
-        # The stream is the last compile argument; scalars contribute
-        # their type only (they are dynamic kernel arguments).
-        "args": [_arg_type_key(arg) for arg in args[:-1]],
-        "options": options,
-        "debug_checks": os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
-        "compiler_opt": iket_compiler_opt(),
-    }
-    if tensor_specs:
-        properties["tensor_specs"] = tensor_specs
-
-    def encode(value):
-        if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            return (
-                type(value).__module__,
-                type(value).__qualname__,
-                {
-                    field.name: getattr(value, field.name)
-                    for field in dataclasses.fields(value)
-                    if field.repr
-                },
-            )
-        return str(value)
-
-    identity = json.dumps(properties, sort_keys=True, default=encode)
-    digest = hashlib.sha256(identity.encode()).hexdigest()
-    # The digest names the kernel uniquely; the variant is a readable prefix,
-    # bounded so lock and temporary files stay within a 255-byte basename.
-    return f"{kernel.cfg.variant_name[:150]}_{arch}_{digest}"
-
-
-def _compile_with_cache(
-    compile_fn: Callable[[], Any],
-    identity: tuple[str, str, str] | None = None,
-    *,
-    enable_tvm_ffi: bool = True,
-) -> Any:
-    """Load a cached kernel without locking; compile a miss once under the kernel lock."""
-    from flashinfer.jit.core import MissingJITCacheError
-    from flashinfer.jit.cute_dsl_core import (
-        _compile_in_process,
-        build_and_load_cute_dsl_kernel,
-        cute_dsl_cache_disabled,
-    )
-
-    if identity is None:
-        if not cute_dsl_cache_disabled() and os.environ.get("FLASHINFER_DISABLE_JIT"):
-            raise MissingJITCacheError(
-                "JIT compilation is disabled via FLASHINFER_DISABLE_JIT, "
-                "but the required kernel is not found in the JIT cache.",
-                spec=None,
-            )
-        return _compile_in_process(compile_fn)
-    module_name, kernel_name, source_sha256 = identity
-    return build_and_load_cute_dsl_kernel(
-        module_name,
-        kernel_name,
-        compile_fn,
-        enable_tvm_ffi=enable_tvm_ffi,
-        source_sha256=source_sha256,
-    )
-
-
-_live_kernels = {}
-
-
-def compile_or_load(
-    kernel: Any,
-    args: tuple,
-    options: str,
-    arch: str,
-    compile_fn: Callable[[], Any],
-    *,
-    enable_tvm_ffi: bool = False,
-    tensor_specs: tuple = (),
-) -> Any:
-    """Load or compile a prefill scorer, with separate TVM-FFI and raw modules."""
-    from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
-
-    source_sha256 = _kernel_source_sha256()
-    if cute_dsl_cache_disabled():
-        return _compile_with_cache(compile_fn)
-    if source_sha256 is None:
-        identity = (
-            _disk_kernel_name(kernel, args, options, arch, tensor_specs=tensor_specs),
-            enable_tvm_ffi,
-        )
-        if identity not in _live_kernels:
-            _live_kernels[identity] = _compile_with_cache(compile_fn)
-        return _live_kernels[identity]
-    identity = (
-        _DISK_MODULE_NAME + ("_tvm_ffi" if enable_tvm_ffi else ""),
-        _disk_kernel_name(kernel, args, options, arch, tensor_specs=tensor_specs),
-        source_sha256,
-    )
-    return _compile_with_cache(compile_fn, identity, enable_tvm_ffi=enable_tvm_ffi)
-
-
-@functools.cache
-def _decode_source_files() -> tuple[str, ...]:
-    from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-        _source_files,
-    )
-
-    return tuple(
-        sorted(
-            {
-                str(path)
-                for path in (
-                    *_kernel_source_files(),
-                    *_kernel_closure().initializers,
-                    *_source_files(),
-                )
-            }
-        )
-    )
-
-
-@functools.cache
-def _decode_source_sha256() -> str | None:
-    """Hash the decode stage sources once per process; None bypasses the disk cache."""
-    from flashinfer.attention.prims_ts.compile_cache import (
-        kernel_source_files as attention_source_files,
-    )
-    from flashinfer.jit._cute_dsl_source import _hash_source_files
-    from flashinfer.jit.core import logger
-
-    try:
-        return _hash_source_files((*attention_source_files(), *_decode_source_files()))
-    except (OSError, TypeError, SyntaxError, ValueError) as exc:
-        logger.warning(
-            f"Cannot hash the PrimsTS decode-stage sources ({exc}); compiled "
-            "stages are not persisted."
-        )
-        return None
-
-
-def _decode_compile_spec(kernel: Any, arguments: tuple) -> tuple:
+def _compile_spec(kernel: Any, arguments: tuple) -> tuple:
     """Static entry, configuration and tensor layouts without device addresses.
 
     Scalar arguments are runtime parameters, never compile-time constants.
@@ -460,11 +241,15 @@ def _decode_compile_spec(kernel: Any, arguments: tuple) -> tuple:
     owner = getattr(kernel, "__self__", kernel)
     entry = getattr(getattr(kernel, "__func__", None), "__name__", "__call__")
     if hasattr(owner, "compile_spec"):
-        config = owner.compile_spec
+        config = (owner.compile_spec, owner.num_sms)
     elif getattr(owner, "single_request_schedule", False):
         config = (owner.cfg, owner.num_sms, "single_request_schedule")
     elif hasattr(owner, "cfg"):
-        config = (owner.cfg, owner.num_sms)
+        config = (
+            (owner.cfg.cache_fields(), owner.num_sms)
+            if hasattr(owner.cfg, "cache_fields")
+            else (owner.cfg, owner.num_sms)
+        )
     else:
         config = tuple(sorted(vars(owner).items()))
 
@@ -489,46 +274,42 @@ def _decode_compile_spec(kernel: Any, arguments: tuple) -> tuple:
     )
 
 
-def compile_decode_stage(
+_live_kernels = {}
+
+
+def compile_or_load(
     kernel: Any,
     arguments: tuple,
     options: str,
     arch: str,
     compile_fn: Callable[[], Any],
 ) -> Any:
-    """Load or compile a paged sampler, scorer or recovery entry."""
-    import torch
-    from flashinfer.attention.prims_ts.compile_cache import (
-        compile_cache_key as _compile_cache_key,
-    )
-    from flashinfer.jit.cute_dsl_core import cute_dsl_cache_disabled
+    """Reuse compiled stages without retaining input tensors or streams."""
     from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.prims_ts.attn_score_utils import (
         iket_compiler_opt,
     )
 
-    if cute_dsl_cache_disabled():
-        return _compile_with_cache(compile_fn)
-    owner = getattr(kernel, "__self__", kernel)
-    kind = getattr(owner, "variant_name", None)
-    if kind is None:
-        kind = owner.cfg.variant_name if hasattr(owner, "cfg") else "stage"
-    key = _compile_cache_key(
-        _decode_compile_spec(kernel, arguments),
-        options,
-        (
-            arch,
-            os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
-            iket_compiler_opt(),
-        ),
-        sort_fields=True,
-    )
-    if key is None:
-        return _compile_with_cache(compile_fn)
+    def encode(value):
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            return (
+                type(value).__module__,
+                type(value).__qualname__,
+                {
+                    field.name: getattr(value, field.name)
+                    for field in dataclasses.fields(value)
+                    if field.repr
+                },
+            )
+        return str(value)
 
-    major, minor = torch.cuda.get_device_capability()
-    module_name = "prims_ts_decode_scores"
-    kernel_name = f"{kind}_sm{major}{minor}_{key}"
-    source_sha256 = _decode_source_sha256()
-    if source_sha256 is None:
-        return _compile_with_cache(compile_fn)
-    return _compile_with_cache(compile_fn, (module_name, kernel_name, source_sha256))
+    spec = json.dumps(_compile_spec(kernel, arguments), default=encode, sort_keys=True)
+    key = (
+        arch,
+        options,
+        iket_compiler_opt(),
+        os.environ.get("TOKENSPEED_PRIMS_TS_DEBUG_CHECKS"),
+        spec,
+    )
+    if key not in _live_kernels:
+        _live_kernels[key] = compile_fn()
+    return _live_kernels[key]

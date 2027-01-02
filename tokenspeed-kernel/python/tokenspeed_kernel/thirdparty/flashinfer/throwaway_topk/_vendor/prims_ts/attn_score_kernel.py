@@ -13,38 +13,10 @@
 # limitations under the License.
 # Modified for TokenSpeed Kimi prefill. See the adjacent NOTICE.
 
-"""PrimsTS (task-scheduled) selective-logits candidate scorers.
+"""PrimsTS selective scoring publishes packed scores, indices and counts.
 
-Every scorer writes packed ``(float_bits << 32) | logical_index`` records and
-per-segment (or per-row) counts. ``epi_wg_q x epi_wg_kv`` math warpgroups score
-a work item: ``epi_wg_q`` query warpgroups by ``epi_wg_kv`` KV streams, with
-KV blocks dealt to the streams round robin. Publication is one of:
-
-- direct: math warpgroups write their warp-ranked or banked segments, or
-  pooled rows, to GMEM;
-- store warpgroup: math writes SmemScore and a StoreTask publishes
-  lane-local, striped or pooled segments;
-- publication pipeline: math (or the store warpgroup) fills SmemOut and
-  GlobalPoolStoreTask copies the records to GMEM.
-
-Dataflow (resources are TS ``MemoryResource`` objects; tasks own warps)::
-
-    Q, weights --LoadTask(TMA)--> SmemQ, SmemW         (QWFork unless split)
-    KV pages   --LoadTask(TMA)--> SmemKV               (kv_banks rings)
-    KV scales  --MmaTask(TMA)  or LoadSfKTask(TMA)--> SmemSfK
-                 (k_scale_load_role mma or load)
-    SmemQ + SmemKV --MmaTask(tcgen05)--> TmemAcc       (accumulator_banks)
-    TmemAcc + SmemSfK + SmemW --math--> GMEM | SmemScore | SmemOut
-    SmemScore --StoreTask--> GMEM | SmemOut
-    SmemOut   --GlobalPoolStoreTask--> GMEM
-
-KV and per-token scales use separate TMA rings. Load-owned scales have their
-own producer warp and ring (``resolved_num_scale_stages``), so scale lookahead
-does not acquire KV slots; MMA-owned scales are loaded by the MMA warp per
-accumulator stage. The MMA releases its KV stage when UMMA completes, and math
-tasks release the scale stages. Each work item reloads its query and weights.
-The work queue hands out items by the selected schedule: grid-strided query
-tiles, CLC claims, a BALANCE-prepared schedule or metadata ranges.
+The MMA warp releases KV after UMMA completes. Math warps release the
+independent scale stages and publish directly or through store tasks.
 """
 
 from dataclasses import replace
@@ -149,7 +121,7 @@ class _ProductionTaskManager(TaskManager):
 
     The simulator substitutes a domain of one for dynamic per-item domains,
     which breaks the even/odd KV-block interleave and reports false blocks.
-    Set ``FLASHINFER_PRIMS_TS_DEBUG_CHECKS=1`` to run it anyway.
+    Set ``TOKENSPEED_PRIMS_TS_DEBUG_CHECKS=1`` to run it anyway.
     """
 
     def print_and_verify(self) -> None:
@@ -466,51 +438,10 @@ class _PrimsTSCandidateKernelBase:
         kv_per_work_item: Optional[cutlass.Int32],
         stream: cuda_driver.CUstream,
     ):
-        """Launch the scorer on ``stream``.
+        """Score scheduled tiles and publish candidates on the supplied stream.
 
-        Args:
-            kv_fused: Fused KV pages as uint8 ``[num_phys_blocks, page_size *
-                            (head_dim + 4)]`` (with one FP32 scale per key); contiguous KV (``page_size`` 0): FP8 key rows as
-                            uint8 ``[tokens, head_dim]``.
-            q: FP8 E4M3 queries as uint8 ``[rows * num_heads, head_dim, 1]``.
-            weights: FP32 head weights ``[rows, num_heads]``.
-            values: CANDIDATE: int64 ``[rows, capacity]`` packed candidates (FP32
-                            score bits in the high word, request-local key index in
-                            the low word), segment s at ``s * segment_capacity``;
-                            global publication instead uses eight header words
-                            followed by a dense prefix of 8-byte records. Its
-                            base and even row stride must be 16-byte aligned.
-            block_table: int32 ``[batches, max_pages_per_request]``: physical page
-                            of each request's logical page; contiguous KV: ``[batches,
-                            1]``, the token offset of each request's first key (a
-                            multiple of 4).
-            index_counts: int32 ``[rows, 1 + num_count_segments]``: column
-                            ``1 + s`` receives segment s's candidate count (CANDIDATE).
-                            Global publication requires contiguous ``[rows, 2]``;
-                            column 1 must be zero before launch (the paged K1
-                            resets it). Reservations count real records exactly.
-            context_lens: int32 ``[num_tiles]``: KV tokens each query tile scans.
-            schedule_meta: int32 request lengths for inline balanced.
-                Otherwise int32 ``[num_sms + 1, 2 or 8]``: each CTA's (tile, KV pair)
-                            range start; row ``num_sms`` holds the end of the planned
-                            (non-empty) tile prefix.
-            tile_meta: int32 ``[num_tiles, 4 + 2 * tile_q]``: per tile its output
-                            row, request, valid query rows and causal base, then each
-                            row's KV start and end (tokens).
-            policy_values: float32 ``[rows]`` for banked publication; otherwise
-                            int32 ``[rows]`` containing each FP32 threshold as bits.
-                            None admits every visible key with buffered pooled publication.
-            key_scales: The launch ABI's auxiliary slot: the FP32
-                            key scales as a ``[1, tokens]`` view; otherwise None.
-            num_phys_blocks: Physical KV pages, or key rows for contiguous KV.
-            num_tiles: Query tiles of the prepared schedule (including padding).
-            capacity: Positions per output row (a launch argument: kernels that
-                            differ only in capacity are one binary).
-            segment_capacity: Positions per count segment, ``capacity //
-                            num_count_segments``, precomputed on the host.
-            kv_per_work_item: Runtime scheduler quantum in keys. Samplers keep
-                            their fixed draw geometry and pass None.
-            stream: CUDA stream of the launch.
+        Paged keys embed their scales. Contiguous keys use key_scales.
+        Row and segment capacities are runtime bounds on the output buffers.
         """
         cfg = self.cfg
         auxiliary = key_scales

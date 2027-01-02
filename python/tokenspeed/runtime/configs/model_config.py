@@ -190,12 +190,16 @@ def configure_deepseek_v41_attention(model_config, server_args: ServerArgs) -> N
     model_config.scaling = hf.head_dim**-0.5
 
 
-def _validate_prefill_throwaway(
+def _validate_throwaway(
     config: PretrainedConfig, text: PretrainedConfig, args: ServerArgs
 ) -> None:
     from tokenspeed_kernel.ops.attention.dsa import supports_prefill_throwaway
 
-    flag = "--enable-prefill-throwaway"
+    flag = (
+        "--enable-decode-throwaway"
+        if args.enable_decode_throwaway
+        else "--enable-prefill-throwaway"
+    )
     if (
         resolve_architecture(config) != "KimiK31ForConditionalGeneration"
         or config.model_type != "kimi_k31"
@@ -207,8 +211,22 @@ def _validate_prefill_throwaway(
         raise ValueError(f"{flag} requires a Kimi-K3.1-Pro checkpoint")
     if not supports_prefill_throwaway(current_platform()):
         raise ValueError(f"{flag} requires NVIDIA SM100 or SM103")
-    if args.disaggregation_mode == "decode":
-        raise ValueError(f"{flag} cannot be set on a decode-only worker")
+    if args.enable_prefill_throwaway and args.disaggregation_mode == "decode":
+        raise ValueError(
+            "--enable-prefill-throwaway cannot be set on a decode-only worker"
+        )
+    if args.enable_decode_throwaway:
+        if args.disaggregation_mode == "prefill":
+            raise ValueError(f"{flag} cannot be set on a prefill-only worker")
+        if args.kv_parallel_size != 1:
+            raise ValueError(f"{flag} requires unsharded index keys (KVP1)")
+        if args.dsa_index_k_format != "mxfp4":
+            raise ValueError(f"{flag} requires --dsa-index-k-format mxfp4")
+        if (
+            args.speculative_algorithm != "DSPARK"
+            or args.speculative_num_draft_tokens != 6
+        ):
+            raise ValueError(f"{flag} requires DSPARK with six verify tokens")
     if args.dsa_slot_order != "selection":
         raise ValueError(f"{flag} requires --dsa-slot-order selection")
     if args.numerics in BITWISE_ENVELOPES:
@@ -1128,11 +1146,12 @@ class ModelConfig:
         if (
             not is_draft_worker
             and server_args is not None
-            and server_args.enable_prefill_throwaway
-        ):
-            _validate_prefill_throwaway(
-                self.hf_config, self.hf_text_config, server_args
+            and (
+                server_args.enable_prefill_throwaway
+                or server_args.enable_decode_throwaway
             )
+        ):
+            _validate_throwaway(self.hf_config, self.hf_text_config, server_args)
         # A profile's own hook answers for the flags it reads, and the target
         # answers for the launch its drafts share.
         if (

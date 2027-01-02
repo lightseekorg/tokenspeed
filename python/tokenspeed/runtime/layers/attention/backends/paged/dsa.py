@@ -31,8 +31,6 @@ import torch
 from tokenspeed_kernel.ops.attention import attn_merge_state
 from tokenspeed_kernel.ops.attention.dsa import (
     MXFP4_INDEX_QUERY_FORMAT,
-    PREFILL_THROWAWAY_MAX_KEYS,
-    PREFILL_THROWAWAY_MIN_KEYS,
     DSADecodeTopKConfig,
     dsa_decode,
     dsa_decode_dcp_records,
@@ -407,6 +405,7 @@ class DSABackend(PagedAttentionBackend):
     _history_prefill: bool = False
     _history_rows_sharded: bool = False
     _row_shard_prefill: bool = False
+    _selective_history: bool = False
     history_prefill: HistoryPrefillPlan | None = None
 
     def __init__(self, config: AttnConfig, spec: DSAConfig, *, kernel_page_size: int):
@@ -640,6 +639,9 @@ class DSABackend(PagedAttentionBackend):
             else None
         )
         # KVP schedules its own candidate tiles. KPool scores pooled keys.
+        self.enable_decode_throwaway = (
+            global_server_args_dict["enable_decode_throwaway"] and not config.is_draft
+        )
         self.indexer_config: DSADecodeTopKConfig | None = None
         self.indexer_kernel_plan: KernelPlan | None = None
         if len(self.kvp_group) <= 1 and self.kpool_runtime is None and self.index_topk:
@@ -694,12 +696,12 @@ class DSABackend(PagedAttentionBackend):
         # inside the break and narrows the captured segments to live rows.
         self._history_prefill: bool = dsa_kvp_history_prefill(config)
         self._history_rows_sharded: bool = dsa_kvp_history_rows_sharded(config)
-        if (
+        self._selective_history = (
             global_server_args_dict["enable_prefill_throwaway"]
             and not config.is_draft
             and config.kvp_size > 1
-            and not self._history_prefill
-        ):
+        )
+        if self._selective_history and not self._history_prefill:
             raise ValueError(
                 "--enable-prefill-throwaway with KVP requires gathered-history prefill"
             )
@@ -1624,6 +1626,11 @@ class DSABackend(PagedAttentionBackend):
             metadata._dsa_plan = dsa_plan(
                 config=self.indexer_config,
                 kernel_plan=self.indexer_kernel_plan,
+                solution=(
+                    "cuda_throwaway"
+                    if self.enable_decode_throwaway and seq_lens_2d.shape[1] == 6
+                    else None
+                ),
                 seq_lens_2d=seq_lens_2d,
                 out=plan,
             )
@@ -1738,9 +1745,8 @@ class DSABackend(PagedAttentionBackend):
                     extend_seq_lens_cpu=extend_seq_lens_cpu,
                     extend_prefix_lens_cpu=extend_prefix_lens_cpu,
                 )
-                if not self._history_rows_sharded or self._history_fits_workspace(
-                    histories
-                ):
+                bounded = self._history_rows_sharded or self._selective_history
+                if not bounded or self._history_fits_workspace(histories):
                     self.history_prefill = self._plan_history_prefill(histories)
         # Target mixed batches carry decode rows needing the per-token plan.
         # A draft's plan is rebuilt by the wrapper's refresh_decode_metadata
@@ -1828,13 +1834,6 @@ class DSABackend(PagedAttentionBackend):
             return self._row_shards_kvp_extend(
                 rows=int(extend.sum()), history_tokens=int((prefix + extend).sum())
             )
-        if global_server_args_dict["enable_prefill_throwaway"]:
-            # With local heads on NVIDIA, gather only for a selective batch.
-            lengths = prefix + extend
-            return (
-                int(lengths.max()) >= PREFILL_THROWAWAY_MIN_KEYS
-                and int(lengths.sum()) <= PREFILL_THROWAWAY_MAX_KEYS
-            )
         return True
 
     def _row_shards_kvp_extend(self, *, rows: int, history_tokens: int) -> bool:
@@ -1851,7 +1850,7 @@ class DSABackend(PagedAttentionBackend):
     def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
         """Whether every request's gather of a pure KVP extend over
         ``histories`` fits the workspace, which holds
-        ``min(max_model_len, DSA_KVP_HISTORY_TOKENS)`` tokens: each gather,
+        at most ``DSA_KVP_HISTORY_TOKENS`` tokens when rows are sharded. Each gather,
         ``degree`` times its largest owner's page count as the planner sizes
         it, must fit, since the planner groups requests but never splits one."""
         workspace = self._history_workspace

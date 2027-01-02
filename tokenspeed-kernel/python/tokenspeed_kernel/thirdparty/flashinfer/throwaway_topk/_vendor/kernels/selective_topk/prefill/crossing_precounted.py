@@ -18,18 +18,35 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync
-from flashinfer.experimental.attn_scores.kernels.selective_topk import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk import (
     memory as indexer_memory,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.api import DTYPES
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.candidate_readiness import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.api import (
+    DTYPES,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
+    pdl_prologue,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.bank_local_index import (
+    emit_selected_scores,
+    scored_output_layout,
+    selection_index,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_readiness import (
     READY_MASK,
     READY_VALUE,
     acquire_count,
     exchange_count,
     load_count,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_streaming import (
+    select_stream,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.decode_queue_recovery import (
+    enqueue_request,
+    request_recovery_arguments,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.deterministic import (
     CROSSING_PENDING,
     emit_staged,
     find_crossing,
@@ -42,29 +59,8 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.determin
     rescue_ties,
     select_entries,
 )
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.half_bucket_uniform import (
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.half_bucket_uniform import (
     uniform_half_bucket,
-)
-from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.small_crossing import (
-    refine_quantized,
-)
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor._compile_cache import (
-    disk_cached_compile,
-)
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.pdl import (
-    pdl_prologue,
-)
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.bank_local_index import (
-    emit_selected_scores,
-    scored_output_layout,
-    selection_index,
-)
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.candidate_streaming import (
-    select_stream,
-)
-from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.decode_queue_recovery import (
-    enqueue_request,
-    request_recovery_arguments,
 )
 from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.selection import (
     bits32,
@@ -73,6 +69,9 @@ from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.sele
     float32,
     key_score,
     score_key,
+)
+from tokenspeed_kernel.thirdparty.flashinfer.throwaway_topk._vendor.kernels.selective_topk.prefill.small_crossing import (
+    refine_quantized,
 )
 
 
@@ -228,12 +227,12 @@ class Crossing:
             self.half_threads = False
 
         if self.copy_full_cache:
-            if not (
-                k == 512 and packed and self.half_threads and dtype == cutlass.BFloat16
+            if dtype != cutlass.BFloat16 or not (
+                (packed and k == 512 and self.half_threads)
+                or (packed and k == 2048 and glm_short and self.threads == 256)
+                or (not packed and k == 2048 and self.threads == 512)
             ):
-                raise ValueError(
-                    "full cache copy requires the packed half-thread BF16 K=512 selector"
-                )
+                raise ValueError("unsupported BF16 selector for full cache copy")
             if not ((candidate_cols - 8) // 4 >= self.bank_cache):
                 raise ValueError("candidate storage is too small for a full bank cache")
 
@@ -761,8 +760,12 @@ class Crossing:
                     self.entry_type,
                     num_bits_per_copy=128,
                 )
-                for group in cutlass.range_constexpr(self.cache_items // 4):
-                    offset = group * (self.bank_threads * 4) + local * 4
+                copy_entries = 128 // self.entry_type.width
+                for group in cutlass.range_constexpr(self.cache_items // copy_entries):
+                    offset = (
+                        group * (self.bank_threads * copy_entries)
+                        + local * copy_entries
+                    )
                     cache_src = cute.make_tensor(
                         (
                             records.iterator
@@ -771,11 +774,11 @@ class Crossing:
                             + record_bank * span
                             + offset
                         ).align(16),
-                        cute.make_layout(4),
+                        cute.make_layout(copy_entries),
                     )
                     cache_dst = cute.make_tensor(
                         (cached.iterator + bank * self.bank_cache + offset).align(16),
-                        cute.make_layout(4),
+                        cute.make_layout(copy_entries),
                     )
                     cute.copy(cache_atom, cache_src, cache_dst)
             elif cutlass.const_expr(self.packed):
@@ -1650,7 +1653,6 @@ class Crossing:
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("selector_precounted", omit_defaults=("arena_cols",))
 def compile_selector(
     k,
     dtype,

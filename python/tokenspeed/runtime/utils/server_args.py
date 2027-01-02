@@ -1038,6 +1038,7 @@ class ServerArgs:
     dsa_index_k_format: str | None = None
     indexer_logits_dtype: str = "float32"
     enable_prefill_throwaway: bool = False
+    enable_decode_throwaway: bool = False
     low_latency_max_num_tokens_per_gpu: int = 256
     max_cudagraph_capture_size: int | None = None
     disable_prefill_graph: bool | None = False
@@ -7234,9 +7235,15 @@ class ServerArgs:
         parser.add_argument(
             "--enable-prefill-throwaway",
             action="store_true",
-            help="Enable Kimi-K3.1-Pro throwaway top-k for prefill batches where "
-            "any query sees at least 65,536 keys on NVIDIA SM100/103. Disabled by "
+            help="Enable Kimi-K3.1-Pro throwaway top-k for all prefill KV "
+            "lengths on NVIDIA SM100/103. Disabled by "
             "default. In disaggregated serving, set only on the prefill worker.",
+        )
+        parser.add_argument(
+            "--enable-decode-throwaway",
+            action="store_true",
+            help="Enable Kimi-K3.1-Pro sampled top-k for six-token DSPARK verify "
+            "with MXFP4 index Q/K and BF16 logits on NVIDIA SM100/103.",
         )
         parser.add_argument(
             "--indexer-logits-dtype",
