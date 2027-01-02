@@ -274,6 +274,27 @@ def test_fit_round_costs_drops_a_first_or_last_key_off_its_neighbours() -> None:
         costs = RoundCosts({"version": 1, **fitted})
         for key in (8, 16, 24, 32):
             assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
+    # A limit: of four keys, two slow at one end read as one off at the other.
+    records = sum((_scaled(k, 1.1 if k < 4 else 1.0) for k in (1, 2, 4, 8)), [])
+    fitted = fit_round_costs(records)
+    assert [k for k, e in fitted["graph"].items() if not e["verify"]] == ["8"]
+
+
+def test_fit_round_costs_writes_a_fit_through_a_few_percent_of_noise() -> None:
+    """A few percent of noise on two keys throws the line extrapolated to the
+    end key beside them off, where the keys between are on their
+    neighbours' lines: those are no candidates, and the fit drops the end
+    key's lines or, of four keys, keeps them, with a warning."""
+    for scales, dropped in (
+        ({1: 0.97, 2: 0.97, 4: 1.03, 8: 0.97}, []),
+        ({1: 0.96, 2: 0.96, 4: 0.96, 8: 0.96, 16: 1.04, 24: 0.96, 32: 1.04}, ["32"]),
+    ):
+        records = sum((_scaled(key, scale) for key, scale in scales.items()), [])
+        fitted = fit_round_costs(records)
+        assert [k for k, e in fitted["graph"].items() if not e["verify"]] == dropped
+        costs = RoundCosts({"version": 1, **fitted})
+        for key in scales:
+            assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000), rel=0.05)
 
 
 def _roofline(key: int) -> float:
@@ -293,18 +314,19 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     costs = RoundCosts({"version": 1, **fitted})
     for key in keys:
         assert costs.verify(key, 2000, 8) == pytest.approx(_roofline(key) * _f(8, 2000))
-    records = []
-    for key in keys:
-        records += _scaled(key, _roofline(key) * (2.0 if key == 16 else 1.0))
-    fitted = fit_round_costs(records)
-    assert [k for k, e in fitted["graph"].items() if not e["verify"]] == ["16"]
-    assert fitted["graph"]["16"]["depth"] is None
-    costs = RoundCosts({"version": 1, **fitted})
-    for key in keys:
-        if key != 16:
-            assert costs.verify(key, 2000, 8) == pytest.approx(
-                _roofline(key) * _f(8, 2000)
-            )
+    for scale in (1.5, 2.0):
+        records = []
+        for key in keys:
+            records += _scaled(key, _roofline(key) * (scale if key == 16 else 1.0))
+        fitted = fit_round_costs(records)
+        assert [k for k, e in fitted["graph"].items() if not e["verify"]] == ["16"]
+        assert fitted["graph"]["16"]["depth"] is None
+        costs = RoundCosts({"version": 1, **fitted})
+        for key in keys:
+            if key != 16:
+                assert costs.verify(key, 2000, 8) == pytest.approx(
+                    _roofline(key) * _f(8, 2000)
+                )
 
 
 @pytest.mark.parametrize(
@@ -313,12 +335,15 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
         {1: 1.0, 8: 1.0, 64: 4.0},
         {1: 1.0, 2: 1.0, 64: 3.0, 128: 6.0},
         {8: 1.0, 16: 2.0, 24: 1.0},
+        # _rising, one key 1.1 times as slow.
+        {8: 1.4, 16: 1.8 * 1.1, 24: 2.2, 32: 2.6},
+        {1: 1.05, 2: 1.1 * 1.1, 4: 1.2, 8: 1.4},
     ],
 )
 def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None:
-    """Three keys, or four no one key's drop leaves on each other's lines
-    (a roofline's knee, or a key disturbed), cannot tell which: every line
-    is kept, with a warning. Two keys are not checked."""
+    """Three keys, or four with no key clearly to drop (a roofline's knee, a
+    key disturbed a little, or a wiggle), cannot tell which: every line is
+    kept, with a warning. Two keys are not checked."""
     records = sum((_scaled(key, scale) for key, scale in scales.items()), [])
     with caplog.at_level(logging.WARNING):
         costs = RoundCosts({"version": 1, **fit_round_costs(records)})
@@ -352,27 +377,37 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         ((1, 2, 4, 8, 16, 32, 64, 128), _rising, (32, 64, 128), 1.5),
         (_EIGHT, _flat, (8, 16, 24), 2.0),
         (_EIGHT, _rising, (48, 56, 64), 2.0),
-        ((8, 16, 24, 32), _rising, (16,), 1.1),
+        (_LADDER, _flat, (24, 32), 1.25),
+        (_LADDER, _flat, (16,), 1.15),
+        ((1, 2, 4, 8, 16, 32, 64, 128), _roofline, (16, 32, 64), 1.5),
+        (_EIGHT, _flat, (16, 24, 32), 1.3),
     ],
 )
 def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
     keys, shape, slow, scale
 ) -> None:
-    """Keys side by side one run measured disturbed alike: no one key's drop
-    leaves the rest on each other's lines (the clean key beside them, whose
-    drop would, is on its other side's line); or a key disturbed so little
-    that its neighbour's drop does too: the fit refuses, naming the keys
-    from the first off its neighbours' or whose drop does to the last, and
-    through the nearer end when the key beyond on one side is off the line
-    of the two beyond on the other (a disturbed end block): the disturbed
-    ones among them."""
+    """Keys side by side one run measured disturbed alike, or a key
+    disturbed so little it is on its side's line: no key is clearly the one
+    to drop (a clean key whose drop leaves the rest on each other's lines is
+    on its other side's line, or below the line of the keys beside it, as no
+    slower key is): the fit refuses, naming the keys from the first off its
+    neighbours', whose drop does or beside a candidate to the last, through
+    the nearer end when the key beyond on one side is off the line of the
+    two beyond on the other (a disturbed end block), and from an end two
+    keys further: the disturbed ones among them. Measured again in a newer
+    file, they clear it."""
     records = []
     for key in keys:
         records += _scaled(key, shape(key) * (scale if key in slow else 1.0))
     with pytest.raises(ValueError, match="again") as raised:
         fit_round_costs(records)
     named = re.search(r"measure batch sizes \[([\d, ]+)\] again", str(raised.value))
-    assert set(slow) <= {int(key) for key in named.group(1).split(", ")}
+    again = [int(key) for key in named.group(1).split(", ")]
+    assert set(slow) <= set(again)
+    newer = _file(1.0, *(_scaled(key, shape(key)) for key in again))
+    costs = RoundCosts({"version": 1, **fit_round_costs(records + newer)})
+    for key in keys:
+        assert costs.verify(key, 2000, 8) == pytest.approx(shape(key) * _f(8, 2000))
 
 
 def test_round_costs_interpolate_between_keys() -> None:
