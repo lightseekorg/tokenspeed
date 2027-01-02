@@ -158,6 +158,7 @@ def _bind_engram_tables(model, weights, tmp_path):
 def _config():
     return SimpleNamespace(
         decode_monokernel=False,
+        is_draft=False,
         vocab_size=128,
         max_position_embeddings=131072,
         hidden_size=128,
@@ -1059,6 +1060,8 @@ def test_model_constructor_accepts_supported_parallel_layouts(
     )
     monkeypatch.setattr("tokenspeed.runtime.layers.moe.utils.MOE_BACKEND", backend)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 128)
+    monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 8)
     monkeypatch.setitem(
         global_server_args_dict, "disable_prefill_graph", disable_prefill_graph
     )
@@ -4976,7 +4979,7 @@ def _assert_decode_graph_matches_eager(adapter, backend, tables, device, steps):
                     graph.replay()
                     torch.testing.assert_close(captured, expected, rtol=0, atol=0)
                     torch.testing.assert_close(arena, expected_cache, rtol=0, atol=0)
-                    assert captured.dtype == torch.float32
+                    assert captured.dtype == adapter.lm_head.weight.dtype
                     assert torch.isfinite(captured).all()
     finally:
         # Release captured collectives before process-group teardown, even on failure.
@@ -5039,6 +5042,9 @@ def test_distributed_attention_tp4(monkeypatch, tmp_path):
         monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
         monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 128)
         monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 8)
+        monkeypatch.setitem(
+            global_server_args_dict, "disable_deepseek_v41_token_blacklist", True
+        )
         config = _loader_config()
         config.hidden_size = 512
         config.moe_intermediate_size = 256
@@ -5109,9 +5115,9 @@ def _loader_config():
 def _mock_loader_hardware(monkeypatch, mapping):
     # Keep standard MXFP4 allocation and per-expert loading; only hardware
     # planning and processing are mocked in CPU/meta checkpoint tests.
-    monkeypatch.setattr(v4, "get_moe_backend", lambda: MoeBackend.MEGA_MOE)
-    monkeypatch.setattr(v41, "get_moe_backend", lambda: MoeBackend.MEGA_MOE)
-    monkeypatch.setattr(expert_module, "get_moe_backend", lambda: MoeBackend.MEGA_MOE)
+    monkeypatch.setattr(
+        "tokenspeed.runtime.layers.moe.utils.MOE_BACKEND", MoeBackend.MEGA_MOE
+    )
     monkeypatch.setattr(
         expert_module,
         "kernel_moe_plan",
@@ -5129,6 +5135,9 @@ def _mock_loader_hardware(monkeypatch, mapping):
     monkeypatch.setattr(MoELayer, "process_weights_after_loading", Mock())
     monkeypatch.setitem(global_server_args_dict, "ep_num_redundant_experts", 0)
     monkeypatch.setitem(global_server_args_dict, "mapping", mapping)
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 128)
+    monkeypatch.setitem(global_server_args_dict, "max_num_seqs", 8)
+    monkeypatch.setitem(global_server_args_dict, "speculative_num_draft_tokens", 6)
 
 
 @pytest.mark.parametrize(
@@ -5864,6 +5873,8 @@ def test_snapshot_full_text_manifest_and_wo_a_dtype(monkeypatch):
     platform = v41.current_platform()
     routed_width = 2304 if platform.is_blackwell or platform.is_ascend_950 else 2560
     union = set()
+    platform = current_platform()
+    routed_width = 2304 if platform.is_blackwell or platform.is_ascend_950 else 2560
     for rank in range(4):
         model = _loader_model(monkeypatch, config, rank, "meta")
         union.update(model._checkpoint_targets())
@@ -6459,7 +6470,9 @@ def test_captured_target_and_draft_read_migrated_experts(monkeypatch):
             mapping=mapping,
             ep_dispatch_algorithm="static",
             enable_eplb=True,
-            deepseek_v4_mega_moe_max_num_tokens=32,
+            disaggregation_mode="decode",
+            max_num_seqs=32,
+            speculative_algorithm=None,
         ).items():
             monkeypatch.setitem(global_server_args_dict, name, value)
         banks = [_native_eplb_layer(monkeypatch, mapping, n) for n in (8, 4)]

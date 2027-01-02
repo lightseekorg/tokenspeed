@@ -543,7 +543,7 @@ class GlmLoopDecoderLayer(GlmMoeDsaDecoderLayer):
                 prefix=add_prefix("mlp", prefix),
                 alt_stream=self.alt_stream,
                 float32_router_logits=float32_logits,
-                mega_moe_capacity=mega_moe_capacity(mapping.attn.dp_size),
+                mega_moe_capacity=mega_moe_capacity(is_dspark_draft=False),
             )
         if float32_logits:
             # The fused router/top-k rounds the logits to the gate weight dtype.

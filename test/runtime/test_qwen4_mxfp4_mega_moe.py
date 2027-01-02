@@ -46,43 +46,46 @@ from tokenspeed.runtime.utils.env import global_server_args_dict
 
 
 @pytest.mark.parametrize(
-    "prefill,graph,requests,verify,expected",
+    "role,prefill,requests,verify,expected",
     [
-        (8192, 64, 256, 8, 8192),
-        (128, 64, 256, 8, 512),
-        (128, 16, 256, 8, 512),
-        (128, 16, 64, 1, 128),
-        (0, 16, 64, 8, 3072),
+        ("null", 8192, 256, 8, 8192),
+        ("null", 128, 256, 8, 512),
+        ("null", 0, 64, 8, 3072),
+        ("prefill", 128, 256, 8, 128),
+        ("decode", 8192, 64, 8, 128),
+        ("decode", -1, 65, None, 16),
     ],
 )
 def test_capacity_includes_prefill_and_verify(
-    monkeypatch, prefill, graph, requests, verify, expected
+    monkeypatch, role, prefill, requests, verify, expected
 ):
     mapping = Mapping(
         rank=0, world_size=8, attn_tp_size=2, moe_tp_size=1, moe_ep_size=8
     )
     for key, value in {
+        "mapping": mapping,
+        "disaggregation_mode": role,
         "chunked_prefill_size": prefill,
-        "prefill_graph_max_tokens": 0,
+        "prefill_graph_max_tokens": 1024,
         "max_num_seqs": requests,
-        "max_cudagraph_capture_size": graph,
-        "speculative_num_draft_tokens": verify,
-        "max_prefill_tokens": 1024,
+        "max_cudagraph_capture_size": 32,
+        "speculative_algorithm": "MTP" if verify is not None else None,
+        # ServerArgs can carry a token count even when speculation is off.
+        "speculative_num_draft_tokens": verify if verify is not None else 4,
+        "max_prefill_tokens": max(1024, prefill),
         "max_model_len": 2048,
     }.items():
         monkeypatch.setitem(global_server_args_dict, key, value)
-    assert mega_moe_capacity(mapping.attn.dp_size) == expected
+    assert mega_moe_capacity(is_dspark_draft=False) == expected
 
 
 @pytest.mark.parametrize("max_model_len", [None, 0])
 def test_unchunked_mxfp4_megamoe_requires_max_model_len(monkeypatch, max_model_len):
-    mapping = Mapping(
-        rank=0, world_size=8, attn_tp_size=2, moe_tp_size=1, moe_ep_size=8
-    )
+    monkeypatch.setitem(global_server_args_dict, "disaggregation_mode", "prefill")
     monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", -1)
     monkeypatch.setitem(global_server_args_dict, "max_model_len", max_model_len)
     with pytest.raises(ValueError, match="--max-model-len"):
-        mega_moe_capacity(mapping.attn.dp_size)
+        mega_moe_capacity(is_dspark_draft=False)
 
 
 @pytest.mark.parametrize(

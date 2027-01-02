@@ -870,7 +870,6 @@ class ServerArgs:
     deepseek_v41_attention_query_min_tokens: int = 1024
     deepseek_v41_attention_query_parallel_size: int = 1
     deepseek_v41_indexer_query_parallel_size: int = 1
-    deepseek_v4_mega_moe_max_num_tokens: int = 0
     deepseek_v4_indexer_prefill_max_logits_mb: int = 512
     # DeepSeek V4.1 Engram host tables. Off by default (GPU-sharded).
     engram_host_table: bool = False
@@ -6050,15 +6049,6 @@ class ServerArgs:
             const=True,
             default=ServerArgs.use_trtllm_ragged_deepseek_prefill,
             help="Use ragged prefill for DeepSeek MLA attention.",
-        )
-        parser.add_argument(
-            "--deepseek-v4-mega-moe-max-num-tokens",
-            type=int,
-            default=ServerArgs.deepseek_v4_mega_moe_max_num_tokens,
-            help=(
-                "DeepSeek V4.1 MegaMoE staging-buffer cap on tokens per forward "
-                "(0 = derive from chunked-prefill / cuda-graph budgets)."
-            ),
         )
         parser.add_argument(
             "--deepseek-v4-indexer-prefill-max-logits-mb",

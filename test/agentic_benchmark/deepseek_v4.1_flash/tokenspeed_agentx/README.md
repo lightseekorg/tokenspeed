@@ -37,7 +37,7 @@ with `SPEC_MODE`:
   `--kvstore-release-checkpoint-cache`, serialized 16 GiB host-memory
   registration chunks, 32K chunked prefill budget, and 8,192-token prefill CUDA
   graphs.
-* **Decode**: MegaMoE (`--deepseek-v4-mega-moe-max-num-tokens 2560`), EPLB
+* **Decode**: MegaMoE, EPLB
   with draft balancing and window size 3,000, DP-local CUDA graphs with dense
   capture sizes `1..DECODE_MAX_CG`, shared HBM Engram across all decode ranks,
   and `--stream-interval 32`.

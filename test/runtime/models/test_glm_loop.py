@@ -1017,7 +1017,7 @@ def test_router_logits_are_fp32_on_both_moe_routes(target, monkeypatch, mega_moe
     )
     backend = SimpleNamespace(is_mega_moe=lambda: mega_moe)
     monkeypatch.setattr(glm_loop, "get_moe_backend", lambda: backend)
-    monkeypatch.setattr(glm_loop, "mega_moe_capacity", lambda dp_size: 1024)
+    monkeypatch.setattr(glm_loop, "mega_moe_capacity", lambda *, is_dspark_draft: 1024)
     if mega_moe:
         layer.mapping = Mapping(
             rank=0, world_size=8, attn_dp_size=8, dense_tp_size=1, moe_ep_size=8

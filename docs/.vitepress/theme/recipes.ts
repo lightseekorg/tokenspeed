@@ -1180,7 +1180,6 @@ const dsv41FlashPd: Variant = {
         "--data-parallel-size 16",
         "--ep-size 16",
         "--gpu-memory-utilization 0.85",
-        "--deepseek-v4-mega-moe-max-num-tokens 1920",
         "--disable-kvstore",
         "--disable-prefill-graph",
         "--disable-prefix-caching",
