@@ -58,13 +58,16 @@ request's ring, and writes its raw row to the ring and, at the request's last
 row, the published window. A decode chunk's rows persist at ring rows its
 taps never read, so the programs need no ordering.
 
-Under PDL, `rel_mha_head_norms`, `rel_mha_gate_sink`, the decode split pass
-and the FA4 decode's split reduction trigger their dependents before their own
-wait: their successors read before waiting only constant operands or data
-older than the projection at the head of the chain, so a weight-streaming
-projection after them prefetches across the chain. The FA4 decode loads a
-paged cache's earlier rounds before its wait; its split reduction loads the
-gate and sink before its own, so the decode releases it only after waiting.
+Under PDL, `rel_mha_head_norms`, `rel_mha_gate_sink` and the FA4 decode's
+split reduction can trigger their dependents before their own wait, allowing
+the output projection to prefetch weights across the chain. The decode split
+pass can prefetch older KV pages before waiting. It waits before releasing
+the reduction because the reduction reads gate and sink before its own wait.
+
+Consecutive decodes can reuse the same split workspace. Each inactive split
+still writes its maximum and sum, so it must wait for the previous reduction
+to finish reading them. A wait in split 0 alone cannot order those writes.
+
 After its wait the reduction stages every split's maximum, sum and output row
 in shared memory in one batch of asynchronous copies (one L2 round trip), then
 merges them in split order.
