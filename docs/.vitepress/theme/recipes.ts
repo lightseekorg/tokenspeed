@@ -490,13 +490,17 @@ const kimiK31Amd = (dflash: boolean): Variant => {
       {
         id: "mm",
         label: "Multimodal requests",
-        help: "Loads the vision encoder at TP1 on each rank. Install ffmpeg before you start the server.",
-        default: "off",
-        on: {
-          set: ["--mm-encoder-tp-mode data"],
-          setup: ["apt-get update && apt-get install -y ffmpeg"]
-        },
-        off: { set: ["--language-model-only"] }
+        help: "On loads the vision encoder at TP1 on each rank. Off serves text-only requests. Install ffmpeg for multimodal requests.",
+        default: "on",
+        choices: [
+          {
+            id: "on",
+            label: "On",
+            set: ["--mm-encoder-tp-mode data"],
+            setup: ["apt-get update && apt-get install -y ffmpeg"]
+          },
+          { id: "off", label: "Off", set: ["--language-model-only"] }
+        ]
       }
     ],
     verify: readiness,
