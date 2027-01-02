@@ -3121,8 +3121,8 @@ def _mxfp4_decode_query(
     q,
     weights,
     q_scales,
-    request_id,
-    q_len_per_req,
+    first_row,
+    num_rows,
     head_offset: gl.constexpr,
     stride_q_row,
     stride_q_head,
@@ -3141,7 +3141,9 @@ def _mxfp4_decode_query(
     takes it in."""
     m = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, dot_a_layout))
     dims = gl.arange(0, HEAD_DIM // 2, layout=gl.SliceLayout(0, dot_a_layout))
-    rows = request_id * q_len_per_req + m // 32
+    rows = first_row + m // 32
+    # Every split reads the same query. Keep its operands cacheable and
+    # issue the scale loads before the head weights cross the LDS barrier.
     query = gl.amd.cdna4.buffer_load(
         ptr=q,
         offsets=(
@@ -3149,40 +3151,37 @@ def _mxfp4_decode_query(
             + (head_offset + m[:, None] % 32) * stride_q_head
             + dims[None, :] * stride_q_dim
         ).to(gl.int32),
-        mask=(m // 32 < q_len_per_req)[:, None],
+        mask=(m // 32 < num_rows)[:, None],
         other=0,
-        cache=".cg",
+    )
+    scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_a_layout, [ROWS * 32, HEAD_DIM // 32]
+    )
+    s_m = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, scale_layout))
+    s_rows = first_row + s_m // 32
+    words = gl.amd.cdna4.buffer_load(
+        ptr=q_scales,
+        offsets=(s_rows * stride_qs_row + (head_offset + s_m % 32) * stride_qs_head).to(
+            gl.int32
+        ),
+        mask=s_m // 32 < num_rows,
+        other=0,
     )
     # Each weight loads once, then reaches the 32 lanes holding its row in
     # the MFMA's layout through LDS.
     compact: gl.constexpr = gl.BlockedLayout([1], [64], [gl.num_warps()], [0])
     w_m = gl.arange(0, ROWS * 32, layout=compact)
-    w_rows = request_id * q_len_per_req + w_m // 32
+    w_rows = first_row + w_m // 32
     head_weights = gl.convert_layout(
         gl.amd.cdna4.buffer_load(
             ptr=weights,
             offsets=(
                 w_rows * stride_w_row + (head_offset + w_m % 32) * stride_w_head
             ).to(gl.int32),
-            mask=w_m // 32 < q_len_per_req,
+            mask=w_m // 32 < num_rows,
             other=0.0,
-            cache=".cg",
         ).to(gl.float32),
         gl.SliceLayout(1, mfma_layout),
-    )
-    scale_layout: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
-        dot_a_layout, [ROWS * 32, HEAD_DIM // 32]
-    )
-    s_m = gl.arange(0, ROWS * 32, layout=gl.SliceLayout(1, scale_layout))
-    s_rows = request_id * q_len_per_req + s_m // 32
-    words = gl.amd.cdna4.buffer_load(
-        ptr=q_scales,
-        offsets=(s_rows * stride_qs_row + (head_offset + s_m % 32) * stride_qs_head).to(
-            gl.int32
-        ),
-        mask=s_m // 32 < q_len_per_req,
-        other=0,
-        cache=".cg",
     )
     shifts = (
         gl.arange(0, HEAD_DIM // 32, layout=gl.SliceLayout(0, scale_layout))[None, :]
@@ -3218,63 +3217,127 @@ def _mxfp4_decode_key_tile(
 
 @gluon.jit
 def _mxfp4_decode_tile(
-    query_0,
-    weight_0,
-    query_scale_0,
-    query_1,
-    weight_1,
-    query_scale_1,
+    groups,
     key,
     words,
     scale_shifts,
     logits,
-    row_offsets,
-    ends,
-    columns,
     tile_start,
     model_scale,
     mfma_layout: gl.constexpr,
-    ROWS: gl.constexpr,
     BLOCK_N: gl.constexpr,
-    NUM_HEADS: gl.constexpr,
     NONFINITE_TO_NEG_INF: gl.constexpr,
 ):
     """Score one key tile and store the rows' scores inside their ends."""
     key_scales = ((words[:, None] >> scale_shifts) & 255).to(gl.uint8)
-    scores = _score_rows_key_tile(
-        query_0,
-        weight_0,
-        key,
-        mfma_layout,
-        ROWS,
-        BLOCK_N,
-        "mxfp4",
-        query_scale_0,
-        key_scales,
-    )
-    if NUM_HEADS == 64:
-        scores += _score_rows_key_tile(
-            query_1,
-            weight_1,
-            key,
-            mfma_layout,
-            ROWS,
-            BLOCK_N,
-            "mxfp4",
-            query_scale_1,
-            key_scales,
+    for part in gl.static_range(len(groups)):
+        heads, row_offsets, ends, columns = groups[part]
+        for block in gl.static_range(len(heads)):
+            query, weight, query_scale = heads[block]
+            subtotal = _score_rows_key_tile(
+                query,
+                weight,
+                key,
+                mfma_layout,
+                query.shape[0] // 32,
+                BLOCK_N,
+                "mxfp4",
+                query_scale,
+                key_scales,
+            )
+            if block == 0:
+                scores = subtotal
+            else:
+                scores += subtotal
+        scores = scores * model_scale
+        if NONFINITE_TO_NEG_INF:
+            finite = (scores == scores) & (gl.abs(scores) != float("inf"))
+            scores = gl.where(finite, scores, -float("inf"))
+        positions = tile_start + columns
+        gl.amd.cdna4.buffer_store(
+            scores,
+            ptr=logits,
+            offsets=row_offsets[:, None] + positions[None, :],
+            mask=positions[None, :] < ends[:, None],
         )
-    scores = scores * model_scale
-    if NONFINITE_TO_NEG_INF:
-        finite = (scores == scores) & (gl.abs(scores) != float("inf"))
-        scores = gl.where(finite, scores, -float("inf"))
-    positions = tile_start + columns
-    gl.amd.cdna4.buffer_store(
-        scores,
-        ptr=logits,
-        offsets=row_offsets[:, None] + positions[None, :],
-        mask=positions[None, :] < ends[:, None],
-    )
+
+
+@gluon.jit
+def _mxfp4_query_group(
+    q,
+    q_scales,
+    weights,
+    seq_len,
+    row_ends,
+    stride_q_row,
+    stride_q_head,
+    stride_q_dim,
+    stride_w_row,
+    stride_w_head,
+    stride_qs_row,
+    stride_qs_head,
+    logits_stride,
+    num_candidates,
+    request_id,
+    q_len_per_req,
+    start: gl.constexpr,
+    mfma_layout: gl.constexpr,
+    dot_a_layout: gl.constexpr,
+    NUM_HEADS: gl.constexpr,
+    HEAD_DIM: gl.constexpr,
+    ROWS: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    EXPLICIT_ROW_LENS: gl.constexpr,
+):
+    """Query operands and per-row store bounds for one power-of-two row tile."""
+    # The head sum's layout: scores store from it.
+    sum_layout: gl.constexpr = gl.sum(
+        gl.reshape(
+            gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=mfma_layout),
+            [ROWS, 32, BLOCK_N],
+        ),
+        axis=1,
+    ).type.layout
+
+    local_rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, sum_layout))
+    first_row = request_id * q_len_per_req + start
+    row_valid = local_rows + start < q_len_per_req
+    rows = first_row + local_rows
+    if EXPLICIT_ROW_LENS:
+        ends = gl.amd.cdna4.buffer_load(
+            ptr=row_ends, offsets=rows, mask=row_valid, other=0
+        ).to(gl.int32)
+        ends = gl.minimum(gl.maximum(ends, 0), num_candidates)
+    else:
+        ends = gl.minimum(
+            seq_len - (q_len_per_req - 1) + start + local_rows, num_candidates
+        )
+    ends = gl.where(row_valid, ends, 0)
+    heads = ()
+    for head in gl.static_range(0, NUM_HEADS, 32):
+        heads += (
+            _mxfp4_decode_query(
+                q,
+                weights,
+                q_scales,
+                first_row,
+                q_len_per_req - start,
+                head,
+                stride_q_row,
+                stride_q_head,
+                stride_q_dim,
+                stride_w_row,
+                stride_w_head,
+                stride_qs_row,
+                stride_qs_head,
+                mfma_layout,
+                dot_a_layout,
+                ROWS,
+                HEAD_DIM,
+            ),
+        )
+    columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, sum_layout))
+    return heads, rows * logits_stride, ends, columns
 
 
 @gluon.jit
@@ -3312,8 +3375,8 @@ def _mxfp4_decode_rows(
     NONFINITE_TO_NEG_INF: gl.constexpr,
 ):
     """``_multi_row_index_k_scores_body``'s mxfp4 decode scores, every operand
-    loaded straight into registers, so nothing goes through LDS and no wave
-    waits on another. Program ``(i, j)`` scores request ``i``'s tiles ``j``,
+    except the head weights loaded straight into registers. Program
+    ``(i, j)`` scores request ``i``'s tiles ``j``,
     ``j + P``, ... (``P`` programs per request): its first pages are known
     before the request's length, so their keys load alongside it. A page's id
     is a scalar load two tiles ahead of its keys; past the span both re-read
@@ -3333,15 +3396,6 @@ def _mxfp4_decode_rows(
     dot_b_layout: gl.constexpr = gl.DotOperandLayout(
         operand_index=1, parent=mfma_layout, k_width=16
     )
-    # The head sum's layout: scores store from it.
-    sum_layout: gl.constexpr = gl.sum(
-        gl.reshape(
-            gl.zeros([ROWS * 32, BLOCK_N], gl.float32, layout=mfma_layout),
-            [ROWS, 32, BLOCK_N],
-        ),
-        axis=1,
-    ).type.layout
-
     key_offsets = (
         gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, dot_b_layout))[None, :]
         * (HEAD_DIM // 2)
@@ -3375,73 +3429,56 @@ def _mxfp4_decode_rows(
     page_2 = gl.load(pages + gl.minimum(split + 2 * programs, last_page))
     page_3 = gl.load(pages + gl.minimum(split + 3 * programs, last_page))
 
-    local_rows = gl.arange(0, ROWS, layout=gl.SliceLayout(1, sum_layout))
-    row_valid = local_rows < q_len_per_req
-    rows = request_id * q_len_per_req + local_rows
     if EXPLICIT_ROW_LENS:
+        seq_len = 0
         # Every lane holds all the rows' ends, so their max stays in registers.
-        own: gl.constexpr = gl.BlockedLayout([ROWS], [64], [WARPS_M * WARPS_N], [0])
-        own_rows = gl.arange(0, ROWS, layout=own)
+        padded: gl.constexpr = 8 if ROWS == 6 else ROWS
+        own: gl.constexpr = gl.BlockedLayout([padded], [64], [WARPS_M * WARPS_N], [0])
+        own_rows = gl.arange(0, padded, layout=own)
         own_ends = gl.load(
             row_ends + request_id * q_len_per_req + own_rows,
             mask=own_rows < q_len_per_req,
             other=0,
         ).to(gl.int32)
         span_end = gl.max(gl.minimum(gl.maximum(own_ends, 0), num_candidates), axis=0)
-        ends = gl.amd.cdna4.buffer_load(
-            ptr=row_ends, offsets=rows, mask=row_valid, other=0
-        ).to(gl.int32)
-        ends = gl.minimum(gl.maximum(ends, 0), num_candidates)
     else:
-        # Row j sees seq_len - (q_len - 1) + j keys, the last row the most.
         seq_len = gl.load(seq_lens + request_id).to(gl.int32)
-        ends = gl.minimum(seq_len - (q_len_per_req - 1) + local_rows, num_candidates)
         span_end = gl.maximum(gl.minimum(seq_len, num_candidates), 0)
-    ends = gl.where(row_valid, ends, 0)
 
-    query_0, weight_0, query_scale_0 = _mxfp4_decode_query(
-        q,
-        weights,
-        q_scales,
-        request_id,
-        q_len_per_req,
-        0,
-        stride_q_row,
-        stride_q_head,
-        stride_q_dim,
-        stride_w_row,
-        stride_w_head,
-        stride_qs_row,
-        stride_qs_head,
-        mfma_layout,
-        dot_a_layout,
-        ROWS,
-        HEAD_DIM,
-    )
-    query_1 = query_0
-    weight_1 = weight_0
-    query_scale_1 = query_scale_0
-    if NUM_HEADS == 64:
-        query_1, weight_1, query_scale_1 = _mxfp4_decode_query(
-            q,
-            weights,
-            q_scales,
-            request_id,
-            q_len_per_req,
-            32,
-            stride_q_row,
-            stride_q_head,
-            stride_q_dim,
-            stride_w_row,
-            stride_w_head,
-            stride_qs_row,
-            stride_qs_head,
-            mfma_layout,
-            dot_a_layout,
-            ROWS,
-            HEAD_DIM,
+    # Four waves split each page into two 32-key halves for a six-row tile.
+    # Keep the four-row and two-row MFMA operands in registers and reuse each
+    # half for both. This saves scoring two padding rows on every page.
+    parts: gl.constexpr = ((0, 4), (4, 2)) if ROWS == 6 else ((0, ROWS),)
+    groups = ()
+    for part in gl.static_range(len(parts)):
+        groups += (
+            _mxfp4_query_group(
+                q,
+                q_scales,
+                weights,
+                seq_len,
+                row_ends,
+                stride_q_row,
+                stride_q_head,
+                stride_q_dim,
+                stride_w_row,
+                stride_w_head,
+                stride_qs_row,
+                stride_qs_head,
+                logits_stride,
+                num_candidates,
+                request_id,
+                q_len_per_req,
+                parts[part][0],
+                mfma_layout,
+                dot_a_layout,
+                NUM_HEADS,
+                HEAD_DIM,
+                parts[part][1],
+                BLOCK_N,
+                EXPLICIT_ROW_LENS,
+            ),
         )
-
     tile_count = tl.cdiv(tl.cdiv(span_end, BLOCK_N) - split, programs)
     if tile_count <= 0:
         return
@@ -3450,8 +3487,6 @@ def _mxfp4_decode_rows(
         gl.arange(0, HEAD_DIM // 32, layout=gl.SliceLayout(0, scale_layout))[None, :]
         * 8
     )
-    columns = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, sum_layout))
-    row_offsets = rows * logits_stride
     # Three tiles a trip, so the key buffers rotate without moves.
     for tile in range(0, tile_count, 3):
         key_2, words_2 = _mxfp4_decode_key_tile(
@@ -3466,25 +3501,15 @@ def _mxfp4_decode_rows(
         )
         page_4 = gl.load(pages + gl.minimum(split + (tile + 4) * programs, last_page))
         _mxfp4_decode_tile(
-            query_0,
-            weight_0,
-            query_scale_0,
-            query_1,
-            weight_1,
-            query_scale_1,
+            groups,
             key_0,
             words_0,
             scale_shifts,
             logits,
-            row_offsets,
-            ends,
-            columns,
             (split + tile * programs) * BLOCK_N,
             model_scale,
             mfma_layout,
-            ROWS,
             BLOCK_N,
-            NUM_HEADS,
             NONFINITE_TO_NEG_INF,
         )
         key_0, words_0 = _mxfp4_decode_key_tile(
@@ -3500,25 +3525,15 @@ def _mxfp4_decode_rows(
         page_2 = gl.load(pages + gl.minimum(split + (tile + 5) * programs, last_page))
         if tile + 1 < tile_count:
             _mxfp4_decode_tile(
-                query_0,
-                weight_0,
-                query_scale_0,
-                query_1,
-                weight_1,
-                query_scale_1,
+                groups,
                 key_1,
                 words_1,
                 scale_shifts,
                 logits,
-                row_offsets,
-                ends,
-                columns,
                 (split + (tile + 1) * programs) * BLOCK_N,
                 model_scale,
                 mfma_layout,
-                ROWS,
                 BLOCK_N,
-                NUM_HEADS,
                 NONFINITE_TO_NEG_INF,
             )
         key_1, words_1 = _mxfp4_decode_key_tile(
@@ -3534,25 +3549,15 @@ def _mxfp4_decode_rows(
         page_3 = gl.load(pages + gl.minimum(split + (tile + 6) * programs, last_page))
         if tile + 2 < tile_count:
             _mxfp4_decode_tile(
-                query_0,
-                weight_0,
-                query_scale_0,
-                query_1,
-                weight_1,
-                query_scale_1,
+                groups,
                 key_2,
                 words_2,
                 scale_shifts,
                 logits,
-                row_offsets,
-                ends,
-                columns,
                 (split + (tile + 2) * programs) * BLOCK_N,
                 model_scale,
                 mfma_layout,
-                ROWS,
                 BLOCK_N,
-                NUM_HEADS,
                 NONFINITE_TO_NEG_INF,
             )
 
