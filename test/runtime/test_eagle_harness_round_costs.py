@@ -498,6 +498,18 @@ def test_fit_round_costs_keeps_a_knee_whose_next_key_meets_the_line_before(
     _assert_kept(caplog, keys, short, long, seed)
 
 
+@pytest.mark.parametrize("seed", range(8))
+def test_fit_round_costs_keeps_a_roofline_turning_at_a_key(caplog, seed) -> None:
+    """Rooflines turning at batch 24 at the shorter context and at 10 at the
+    longer one, past a gap in the batch sizes: the lines beside batches 8
+    and 24 cross at batch 24 at the shorter context, kept through the fit's
+    rounding for any sampled contexts."""
+    keys = (1, 2, 4, 8, 24, 32, 40, 48)
+    short = tuple(max(1, k / 24) for k in keys)
+    long = tuple(max(1, k / 10) for k in keys)
+    _assert_kept(caplog, keys, short, long, seed)
+
+
 def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
     """Fit ``_two``'s records of ``keys`` (of ``seed``): the knee is kept,
     with a warning, and each key's cost is on its contexts' lines."""
@@ -602,21 +614,44 @@ def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
         fit_round_costs(records)
 
 
+# Batch sizes past a gap after batch 32, through 56 and 64.
+_GAP_56 = (1, 2, 4, 8, 16, 24, 32, 48, 56)
+_GAP_64 = (*_GAP_56, 64)
+
+
 @pytest.mark.parametrize(
-    "short",
+    "keys, short",
     [
-        (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.2, 1.2),
-        (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.201, 1.2),
+        # From the key after the next, flat or up a little at its second key.
+        ((1, 2, 4, 8, 16, 24, 32, 40, 48), (1.0,) * 6 + (1.2, 1.2, 1.2)),
+        ((1, 2, 4, 8, 16, 24, 32, 40, 48), (1.0,) * 6 + (1.2, 1.201, 1.2)),
+        ((1, 2, 4, 8, 16, 24, 32, 40), (1.0,) * 6 + (1.2, 1.2)),
+        ((1, 2, 4, 8, 16, 24, 32, 40), (1.0,) * 6 + (1.2, 1.201)),
+        # Past a key a little slow, flat or up a little at its second key
+        # (by the fit's rounding or by less than 1%), with a key past it on
+        # the block or not.
+        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.8, 1.8)),
+        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.8000000001, 1.8)),
+        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.801, 1.8)),
+        (_GAP_56, (1.0,) * 6 + (1.16, 1.75, 1.75)),
+        (_GAP_56, (1.0,) * 6 + (1.16, 1.75, 1.76)),
+        (_GAP_56, (1.0,) * 6 + (1.18, 1.75, 1.75)),
+        (_GAP_64, (1.0,) * 6 + (1.16, 1.75, 1.75, 1.75)),
+        (_GAP_64, (1.0,) * 6 + (1.16, 1.75, 1.76, 1.75)),
+        # Up 1% at its second key, from each key past the knee through the
+        # fourth, past a key a little slow or not.
+        (_GAP_64, (1.0,) * 5 + (1.8, 1.818, 1.8, 1.8, 1.8)),
+        (_GAP_64, (1.0,) * 5 + (1.18, 1.8, 1.818, 1.8, 1.8)),
+        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.818, 1.8)),
+        (_GAP_64, (1.0,) * 7 + (1.18, 1.8, 1.818)),
     ],
 )
-@pytest.mark.parametrize(
-    "keys", [(1, 2, 4, 8, 16, 24, 32, 40, 48), (1, 2, 4, 8, 16, 24, 32, 40)]
-)
 def test_fit_round_costs_refuses_a_flat_slow_end_block_past_a_knee(keys, short) -> None:
-    """A slow end block from the key after the next past a knee at the
-    longer context (max(150, 10.875 * key) / 150), flat at the shorter one
-    or up a little at its second key, is no roofline turning there, whatever
-    the fit's rounding of the sampled contexts: the fit refuses."""
+    """A slow end block past a knee at the longer context (max(150, 10.875
+    * key) / 150), from any key after it, flat at the shorter one or up a
+    little at its second key, is no roofline turning there, a key a little
+    slow before it or not, whatever the fit's rounding of the sampled
+    contexts: the fit refuses."""
     long = tuple(max(150, 10.875 * k) / 150 for k in keys)
     for seed in range(20):
         records = sum((_two(k, s, l, seed) for k, s, l in zip(keys, short, long)), [])
