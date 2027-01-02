@@ -26,11 +26,15 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 from tokenspeed_kernel.ops.metadata import (
+    DecodeHandoffIsolation,
     PrefillAdmission,
     PrefillTokenIds,
     PrepTape,
     Reg,
+    clear_verify_masks,
     prefill_input_rows,
+    prepare_decode_handoff_chain,
+    prepare_decode_handoff_nonchain,
     stages_packed_prefill_inputs,
 )
 from tokenspeed_kernel.ops.metadata.ngram import NGramHashParams, prepare_ngram_inputs
@@ -1174,6 +1178,126 @@ class InputBuffers:
             self._pad_tape.run({Reg.TOKENS: 0, Reg.BS: 0})
             self._dirty_tokens = 0
             self._dirty_bs = 0
+        clear_verify_masks(self.force_single_token_verify_buf, self.invalid_drafts_buf)
+
+    def warmup_decode_handoff(
+        self,
+        runtime_states: RuntimeStates,
+        *,
+        isolate_inline: bool,
+        synthetic_lengths: torch.Tensor | None,
+    ) -> None:
+        """Compile the fused decode handoff kernel used during serving.
+
+        Runs against tiny scratch tensors (reading only the padding slot of
+        any read-only proposal table) so live request state stays untouched.
+
+        Args:
+            runtime_states: Executor runtime states supplying proposal tables.
+            isolate_inline: Whether TP=1 inline mask isolation is active.
+            synthetic_lengths: Optional synthetic acceptance length buffer.
+        """
+        device = torch.device(self.device)
+        if device.type != "cuda":
+            return
+        if runtime_states.local_draft_mass is not None:
+            return
+        if (
+            runtime_states.draft_sample_ids is not None
+            and not runtime_states.point_proposals
+            and runtime_states.draft_probs is None
+            and runtime_states.future_draft_q is None
+        ):
+            return
+        width = runtime_states.future_input_map.shape[1]
+        slots = torch.zeros((1,), dtype=torch.int64, device=device)
+        ids = torch.zeros((1,), dtype=torch.int32, device=device)
+        ready_scratch = torch.zeros((1,), dtype=torch.bool, device=device)
+        window_scratch = torch.zeros((1, width), dtype=torch.int32, device=device)
+        stopped_scratch = torch.zeros((1,), dtype=torch.bool, device=device)
+        force_scratch = torch.zeros((1,), dtype=torch.bool, device=device)
+        invalid_scratch = torch.zeros((1,), dtype=torch.bool, device=device)
+        synth_scratch = (
+            torch.ones((1,), dtype=torch.int32, device=device)
+            if synthetic_lengths is not None
+            else None
+        )
+        parents_scratch = (
+            torch.zeros((1, width), dtype=torch.int32, device=device)
+            if runtime_states.future_parent_map is not None
+            else None
+        )
+        q = runtime_states.future_draft_q
+        q_slot_scratch = (
+            torch.zeros((1, width), dtype=torch.int32, device=device)
+            if q is not None
+            else None
+        )
+        if runtime_states.draft_sample_ids is not None:
+            sample_scratch = torch.full(
+                (1, max(width - 1, 0)),
+                -1,
+                dtype=torch.int32,
+                device=device,
+            )
+            id_variants: tuple[torch.Tensor | None, ...] = (
+                (ids, None)
+                if (
+                    runtime_states.context_only_prefill
+                    or runtime_states.validate_local_drafts
+                )
+                else (ids,)
+            )
+            for warm_ids in id_variants:
+                warm_isolation = (
+                    DecodeHandoffIsolation(
+                        invalid_drafts=invalid_scratch,
+                        force_single=force_scratch,
+                        synthetic_lengths=(
+                            synth_scratch if warm_ids is not None else None
+                        ),
+                    )
+                    if isolate_inline
+                    else None
+                )
+                prepare_decode_handoff_chain(
+                    slots,
+                    warm_ids,
+                    ready_scratch,
+                    window_scratch,
+                    sample_scratch,
+                    stopped_scratch,
+                    vocab_size=runtime_states.vocab_size,
+                    point_proposals=runtime_states.point_proposals,
+                    draft_probs=runtime_states.draft_probs,
+                    draft_probs_vocab_start=runtime_states.draft_probs_vocab_start,
+                    future_draft_q_q=None if q is None else q.q,
+                    future_draft_q_ids=None if q is None else q.q_ids,
+                    future_draft_q_slot=q_slot_scratch,
+                    future_draft_q_pos=None if q is None else q.pos,
+                    future_parent_map=parents_scratch,
+                    context_only_prefill=runtime_states.context_only_prefill,
+                    validate_local_drafts=runtime_states.validate_local_drafts,
+                    force_single_buf=force_scratch,
+                    invalid_drafts_buf=invalid_scratch,
+                    num_extends=0,
+                    clear_dirty=False,
+                    isolation=warm_isolation,
+                )
+        else:
+            prepare_decode_handoff_nonchain(
+                slots,
+                ids,
+                ready_scratch,
+                window_scratch,
+                future_parent_map=parents_scratch,
+                future_draft_q_slot=q_slot_scratch,
+                force_single_buf=force_scratch,
+                invalid_drafts_buf=invalid_scratch,
+                num_extends=0,
+                clear_dirty=False,
+                synthetic_lengths=synth_scratch if isolate_inline else None,
+            )
 
     def _prepare_decode_handoff(
         self,
@@ -1181,17 +1305,115 @@ class InputBuffers:
         slots: torch.Tensor,
         decode_input_ids: list[int] | None,
         num_extends: int,
-    ) -> torch.Tensor | None:
-        """Apply explicit anchors and check recorded proposals before clamping IDs."""
+        *,
+        clear_dirty: bool,
+        isolation: DecodeHandoffIsolation | None,
+    ) -> tuple[torch.Tensor | None, bool]:
+        """Apply explicit anchors and check recorded proposals before clamping.
+
+        Args:
+            runtime_states: Persistent runtime states for the request pool.
+            slots: ``[count]`` decode request-pool slot indices.
+            decode_input_ids: Optional per-decode-row explicit anchor IDs.
+            num_extends: Leading extend row count in batch mask buffers.
+            clear_dirty: Whether stale verify masks must be cleared.
+            isolation: Optional TP=1 buffers populated inline by handoff.
+
+        Returns:
+            ``(invalid, ran)`` where ``invalid`` is the per-decode-row failure
+            mask (or ``None``) and ``ran`` is whether a handoff wrote masks.
+        """
         count = slots.numel()
         chain = runtime_states.draft_sample_ids is not None
+        if decode_input_ids is not None and len(decode_input_ids) != count:
+            raise RuntimeError(
+                f"decode_input_ids length mismatch: got {len(decode_input_ids)}, expected {count}"
+            )
+        if (
+            chain
+            and not runtime_states.context_only_prefill
+            and not runtime_states.validate_local_drafts
+            and decode_input_ids is not None
+            and all(token == -1 for token in decode_input_ids)
+        ):
+            if clear_dirty:
+                clear_verify_masks(
+                    self.force_single_token_verify_buf, self.invalid_drafts_buf
+                )
+            return None, False
+
+        use_fused_cuda = slots.is_cuda and (
+            not chain or runtime_states.local_draft_mass is None
+        )
+        if use_fused_cuda:
+            ids_dev = (
+                torch.tensor(
+                    decode_input_ids, dtype=torch.int32, device="cpu", pin_memory=True
+                ).to(slots.device, non_blocking=True)
+                if decode_input_ids is not None
+                else None
+            )
+            q = runtime_states.future_draft_q
+            if chain:
+                assert runtime_states.draft_sample_ids is not None
+                invalid = prepare_decode_handoff_chain(
+                    slots,
+                    ids_dev,
+                    runtime_states.spec_candidates_ready,
+                    runtime_states.future_input_map,
+                    runtime_states.draft_sample_ids,
+                    runtime_states.stopped,
+                    vocab_size=runtime_states.vocab_size,
+                    point_proposals=runtime_states.point_proposals,
+                    draft_probs=runtime_states.draft_probs,
+                    draft_probs_vocab_start=runtime_states.draft_probs_vocab_start,
+                    future_draft_q_q=None if q is None else q.q,
+                    future_draft_q_ids=None if q is None else q.q_ids,
+                    future_draft_q_slot=None if q is None else q.slot,
+                    future_draft_q_pos=None if q is None else q.pos,
+                    future_parent_map=runtime_states.future_parent_map,
+                    context_only_prefill=runtime_states.context_only_prefill,
+                    validate_local_drafts=runtime_states.validate_local_drafts,
+                    force_single_buf=self.force_single_token_verify_buf,
+                    invalid_drafts_buf=self.invalid_drafts_buf,
+                    num_extends=num_extends,
+                    clear_dirty=clear_dirty,
+                    isolation=isolation,
+                )
+                return invalid, True
+            assert ids_dev is not None
+            prepare_decode_handoff_nonchain(
+                slots,
+                ids_dev,
+                runtime_states.spec_candidates_ready,
+                runtime_states.future_input_map,
+                future_parent_map=runtime_states.future_parent_map,
+                future_draft_q_slot=None if q is None else q.slot,
+                force_single_buf=(
+                    self.force_single_token_verify_buf
+                    if isolation is None
+                    else isolation.force_single
+                ),
+                invalid_drafts_buf=(
+                    self.invalid_drafts_buf
+                    if isolation is None
+                    else isolation.invalid_drafts
+                ),
+                num_extends=num_extends,
+                clear_dirty=clear_dirty,
+                synthetic_lengths=(
+                    None if isolation is None else isolation.synthetic_lengths
+                ),
+            )
+            return None, True
+
+        if clear_dirty:
+            clear_verify_masks(
+                self.force_single_token_verify_buf, self.invalid_drafts_buf
+            )
         rows = None
         ids = None
         if decode_input_ids is not None:
-            if len(decode_input_ids) != count:
-                raise RuntimeError(
-                    f"decode_input_ids length mismatch: got {len(decode_input_ids)}, expected {count}"
-                )
             # The host knows which rows came from PD or restore. Pack their
             # indices with the anchors to keep one H2D and avoid GPU nonzero.
             if (
@@ -1205,8 +1427,6 @@ class InputBuffers:
                     for i, token in enumerate(decode_input_ids)
                     if token != -1
                 ]
-                if not explicit:
-                    return None
                 packed = torch.tensor(
                     explicit, dtype=torch.int32, device="cpu", pin_memory=True
                 )
@@ -1268,7 +1488,16 @@ class InputBuffers:
                     lanes[slots] = torch.where(force_single[:, None], -1, lanes[slots])
             window[slots, 0] = ids
             runtime_states.spec_candidates_ready.index_fill_(0, slots, False)
-        return invalid
+        if isolation is not None:
+            decode_slice = slice(num_extends, num_extends + count)
+            if invalid is not None:
+                isolation.invalid_drafts[decode_slice].copy_(invalid)
+                isolation.force_single[decode_slice] |= invalid
+            if isolation.synthetic_lengths is not None:
+                isolation.synthetic_lengths[decode_slice].masked_fill_(
+                    isolation.force_single[decode_slice], 1
+                )
+        return invalid, True
 
     @nvtx_range("input_prep_load", color="cyan")
     def load_round_inputs(
@@ -1280,17 +1509,31 @@ class InputBuffers:
         *,
         ngram_inputs: NGramInputs | None,
         raw_ids: torch.Tensor | None = None,
+        isolation: DecodeHandoffIsolation | None = None,
     ) -> torch.Tensor | None:
-        """The inputs the previous draft round writes (decode ids, n-gram
-        inputs), after ``fill_input_buffers`` and once that round completes.
+        """Load decode IDs and n-gram inputs from the previous draft round.
 
-        Contract: every decode row loads the full native draft width
+        Runs after ``fill_input_buffers`` once the pending round completes.
+        Every decode row loads the full native draft width
         ``W = runtime_states.future_input_map.shape[1]`` (so on pure decode
         ``total_tokens == batch_size * W``, and on mixed batches
         ``total_tokens == prefill_tokens + (batch_size - num_extends) * W``).
         Any adaptive-verify prefix narrowing compacts the full-width input
         buffer later inside the target forward (see
         ``docs/design/adaptive-verify.md``).
+
+        Args:
+            forward_op: Scheduled forward operation for the current step.
+            runtime_states: Executor runtime states holding draft windows.
+            total_tokens: Total packed tokens in the forward batch.
+            decode_input_ids: Optional explicit decode anchor IDs per row.
+            ngram_inputs: Optional Engram n-gram inputs for this step.
+            raw_ids: Optional separate destination for unclamped token IDs.
+            isolation: Optional TP=1 buffers populated inline during handoff.
+
+        Returns:
+            Per-decode-row boolean mask of invalid draft proposals, or
+            ``None`` when no chain handoff ran.
         """
         batch_size = len(forward_op.request_ids)
         num_extends = forward_op.num_extends()
@@ -1299,22 +1542,27 @@ class InputBuffers:
         target = self.input_ids_buf if raw_ids is None else raw_ids
         # A graph reads the whole padded bucket. Clear a preceding handoff's
         # masks once, even if the next batch is smaller or entirely local.
-        if self._verify_masks_dirty:
-            self.force_single_token_verify_buf.zero_()
-            self.invalid_drafts_buf.zero_()
-            self._verify_masks_dirty = False
+        was_dirty = self._verify_masks_dirty
+        self._verify_masks_dirty = False
         invalid = None
         if num_extends < batch_size and (
             decode_input_ids is not None
             or runtime_states.context_only_prefill
             or runtime_states.validate_local_drafts
         ):
-            self._verify_masks_dirty = runtime_states.future_input_map.shape[1] > 1
-            invalid = self._prepare_decode_handoff(
+            invalid, ran = self._prepare_decode_handoff(
                 runtime_states,
                 req_pool_indices_device[num_extends:],
                 decode_input_ids,
                 num_extends,
+                clear_dirty=was_dirty,
+                isolation=isolation,
+            )
+            if ran:
+                self._verify_masks_dirty = runtime_states.future_input_map.shape[1] > 1
+        elif was_dirty:
+            clear_verify_masks(
+                self.force_single_token_verify_buf, self.invalid_drafts_buf
             )
 
         width = runtime_states.future_input_map.shape[1]

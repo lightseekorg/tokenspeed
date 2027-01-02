@@ -25,6 +25,10 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.attention._signature import attention_format_signature
+from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
+    refresh_decode_page_tables_2w2s,
+    scatter_slot_block_table_runs_pair,
+)
 from tokenspeed_kernel.ops.gemm import bmm as gemm_bmm
 from tokenspeed_kernel.ops.gemm.flashinfer import autotune_bf16_gemm
 from tokenspeed_kernel.platform import current_platform
@@ -1877,4 +1881,6 @@ __all__ = [
     "supports_mla_decode_query_rows",
     "mla_decode_with_kvcache",
     "mla_decode_query_rows",
+    "refresh_decode_page_tables_2w2s",
+    "scatter_slot_block_table_runs_pair",
 ]

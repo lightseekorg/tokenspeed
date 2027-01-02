@@ -1025,7 +1025,9 @@ def test_remote_dflash_rejects_corrupt_row_before_verify(device, bad_row):
     assert torch.equal(states.draft_probs[2, :-1].cpu(), q)
     q[2, : len(bad_row)] = torch.tensor(bad_row)
     states.write_remote_spec_candidate_ids(1, [0] * 8, q.numpy().tobytes())
-    invalid = buffers._prepare_decode_handoff(states, slots, [0, 0], num_extends=0)
+    invalid, _ = buffers._prepare_decode_handoff(
+        states, slots, [0, 0], num_extends=0, clear_dirty=False, isolation=None
+    )
     assert invalid.tolist() == [True, False]
     guard = NanGuard.create(False, 4, device)
     guard.reset(2)

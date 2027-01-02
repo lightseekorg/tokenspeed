@@ -31,6 +31,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
+from tokenspeed_kernel.ops.metadata import bind_sampling_scalar_slots
 from tokenspeed_kernel.ops.sampling import (
     SELECTED_LOGPROBS_BLOCK,
 )
@@ -784,6 +785,57 @@ class TritonSamplingBackend(SamplingBackend):
                 return _SAMPLE_ROUTE_GUMBEL_TOP_K
             return _SAMPLE_ROUTE_GUMBEL_TOP_K_TOP_P
         return _SAMPLE_ROUTE_GUMBEL_GENERIC
+
+    def _reset_slots(self, flipped: list[tuple[int, SamplingParams]]) -> None:
+        """Batch newly-assigned scalar pool resets into one upload/scatter.
+
+        Args:
+            flipped: ``(pool_idx, sampling_params)`` pairs whose slot owner
+                changed on this step.
+        """
+        if (
+            type(self)._reset_slot is not TritonSamplingBackend._reset_slot
+            or not self._temperature_pool.is_cuda
+        ):
+            super()._reset_slots(flipped)
+            return
+        bind_sampling_scalar_slots(
+            [pool_idx for pool_idx, _ in flipped],
+            [float(sp.temperature) for _, sp in flipped],
+            [int(sp.top_k) for _, sp in flipped],
+            [float(sp.top_p) for _, sp in flipped],
+            [int(sp.seed) for _, sp in flipped],
+            self._temperature_pool,
+            self._top_k_pool,
+            self._top_p_pool,
+            self._seed_pool,
+        )
+
+    def warmup_sampling_offsets(self, valid_cache_lengths: torch.Tensor) -> None:
+        """Compile sampling-offset and scalar-slot scatter kernels on row 0.
+
+        Args:
+            valid_cache_lengths: Pool-indexed valid cache lengths tensor on
+                this backend's device.
+        """
+        super().warmup_sampling_offsets(valid_cache_lengths)
+        if (
+            type(self)._reset_slot is TritonSamplingBackend._reset_slot
+            and self._temperature_pool.is_cuda
+        ):
+            # Rewrite padding row 0 with its neutral startup defaults
+            # (top_k=1 keeps padding rows on the single-max path).
+            bind_sampling_scalar_slots(
+                [0],
+                [1.0],
+                [1],
+                [1.0],
+                [0],
+                self._temperature_pool,
+                self._top_k_pool,
+                self._top_p_pool,
+                self._seed_pool,
+            )
 
     def _reset_slot(self, pool_idx: int, sp: SamplingParams) -> None:
         self._temperature_pool[pool_idx].fill_(float(sp.temperature))
