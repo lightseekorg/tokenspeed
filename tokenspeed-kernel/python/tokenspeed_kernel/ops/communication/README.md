@@ -380,16 +380,13 @@ where NCCL's takes 14 to 17 us.
 
 The column and row projection factories share a persistent BF16 GEMM on
 SM100/SM103. Peer tuples, owner counts and control storage derive from the
-projection group size. Both accept ordinary contiguous local inputs.
-Ordinary projection outputs are independently owned; column intermediates may
-borrow the owner's receive-buffer view until the next call. MLA/DSA and KDA use
-this intermediate path for their QKV/gate projections. Every rank supplies
-the same physical row counts, including empty owners. Calls are serialized on one
-stream, and consumers must finish before that workspace is reused. Input
-exchange runs inside the GEMM launch. Column input exchange uses NVLink multicast;
-borrowed intermediates avoid the copy into an independently owned output.
+projection group size. Each rank supplies contiguous local inputs and the
+same list of per-rank row counts, including zeros. Column projections require
+16-byte-aligned operands. Callers normally own the output. QKV, gate and
+LM head projections can borrow the receive buffer until the next call on
+that state. Serialize calls on one stream.
 
-`bf16_tp_projection.py` owns BF16 column/row buffers and preparation;
+`bf16_tp_projection.py` owns BF16 column/row buffers and preparation.
 `bf16_tp_projection_kernel.py` contains their shared GEMM and fused launches.
 `tp_projection_communication.py` holds shared publication and reduction methods.
 The `fused_tp_projection.py` / `fused_tp_projection_kernel.py` pair serves FP8.
@@ -399,10 +396,14 @@ Native projections and TP collectives follow the process PDL policy, including
 shared control state. Output writers signal dependent launches before workspace
 cleanup.
 
-Column projection multicasts input K groups while GEMM computes. Each group's
+Column projection multicasts input K groups over NVLink during GEMM. Each group's
 last sender publishes its ready epoch. Output subtiles go directly to each
-token owner's receive buffer; a local-grid join and cross-rank exit barrier
-complete its stores. Owner offsets align to 32 rows.
+token owner's receive buffer. A local-grid join and cross-rank exit barrier
+complete the stores.
+
+The shared `ColumnTilePlan` selects the MMA tile width and a 16- or 32-row
+TMA store width together. Padding each owner's rows to whole stores lets
+a tile span owners while keeping each store within one owner's buffer.
 
 Row projection retains its input all-to-all, row buckets, producer-major
 partial buffers and consumption acknowledgements. Each CTA enters the
@@ -414,12 +415,11 @@ readiness; producers canonicalize zero values before publication.
 A shape-derived wave rule picks the smallest token tile whose GEMM wave count
 equals that of the largest candidate tile. Row projections that fit one wave
 at width 256 consider widths up to 160, exposing partials earlier to reduction;
-larger row GEMMs and column projections retain candidates up to width 256.
+larger row GEMMs retain candidates up to width 256.
 All reachable variants compile and warm during preparation. Runtime row counts
 do not specialize the kernel.
-Prepare before graph capture and close collectively after destroying graphs;
-release/resume rebuilds the symmetric workspace through the communication
-lifecycle.
+Destroy graphs and drop borrowed views before closing the state collectively.
+DP Linear rebuilds its workspaces on resume.
 
 ### Six-route mHC input on MNNVL
 

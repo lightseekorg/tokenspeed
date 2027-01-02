@@ -337,11 +337,10 @@ def test_prepared_logits_exchange_survives_release_and_resume(tmp_path):
 
 
 @torch.inference_mode()
-def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
+def _decode_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
     from types import SimpleNamespace
 
     from tokenspeed_kernel.ops.communication.fabric import gather_fabric_map
-    from tokenspeed_kernel.ops.communication.triton import VocabProjection
     from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.distributed.comm_backend.auto import AutoBackend
@@ -397,9 +396,9 @@ def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
         disable_deepseek_v41_token_blacklist=False,
     )
     saver = TorchMemorySaverAdapter.create(enable=True, device=str(device))
-    register_workspace_region(partial(saver.named_region, "workspace"))
+    register_workspace_region(partial(saver.named_region, "kernel_state"))
     gen = torch.Generator().manual_seed(902)
-    vocab, width, max_rows = 4608, 128, 288
+    vocab, width, max_rows = 37248, 128, 288
     config = SimpleNamespace(
         text_config=SimpleNamespace(
             model_type="deepseek_v41", vocab_size=vocab, hidden_size=width
@@ -409,9 +408,11 @@ def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
     weight = torch.randint(-4, 5, (vocab, width), generator=gen).bfloat16()
     target = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     draft = DeepseekV41ForCausalLMDSpark.__new__(DeepseekV41ForCausalLMDSpark)
-    with saver.named_region("runtime_states"), set_default_torch_dtype(
-        torch.bfloat16
-    ), torch.device(device):
+    with (
+        saver.named_region("runtime_states"),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(device),
+    ):
         for model in (target, draft):
             torch.nn.Module.__init__(model)
             model.mapping = mapping
@@ -420,28 +421,44 @@ def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
         target.lm_head.weight.copy_(weight.chunk(degree)[rank])
         draft.lm_head = target.lm_head
         hidden = torch.empty(max_rows, width, dtype=torch.bfloat16)
+        # A single misaligned owner must use the same collective as the others.
+        offset = int(rank == 1)
+        middle = torch.empty(123 * width + offset, dtype=hidden.dtype)[offset:].view(
+            123, width
+        )
 
     target.logits_processor.prepare_decode_projection(target.lm_head, max_rows)
-    assert target.logits_processor._vocab_projection is None
+    assert target.logits_processor._decode_projection is None
     gather_fabric_map()
+    # An ineligible shard on just one rank must decline the entire group.
+    original = target.lm_head.weight
+    if rank == 1:
+        with saver.named_region("runtime_states"):
+            strided_weight = torch.nn.Parameter(
+                original.T.contiguous().T, requires_grad=False
+            )
+        target.lm_head.weight = strided_weight
+    target.logits_processor.prepare_decode_projection(target.lm_head, max_rows)
+    assert target.logits_processor._decode_projection is None
+    target.lm_head.weight = original
+
     for model, capacity in ((target, max_rows), (draft, 64)):
         prepare_logits_exchanges(model, max_tokens=max_rows)
         processor = model.logits_processor
         processor.prepare_decode_projection(model.lm_head, capacity)
-        assert processor._vocab_projection.output.shape[0] == capacity
+        assert processor._decode_projection is not None
+        assert processor._decode_projection.max_rows == capacity
 
-    # Even small batches need a shard that splits evenly into four tiles.
-    shard = target.lm_head.weight[:-2]
-    uneven = VocabProjection(dist.group.WORLD, shard, max_rows)
-    assert uneven.try_project(hidden[:1], shard, [1] * degree) is None
-    del uneven
+    projection = target.logits_processor._decode_projection
+    proposal = draft.logits_processor._decode_projection
+    assert projection.receive.data_ptr() != proposal.receive.data_ptr()
 
-    def project(model, states):
+    def project(model, states, counts=None):
         metadata = LogitsMetadata(
             forward_mode=ForwardMode.DECODE,
             query_shard=None,
             all_decode_or_idle=True,
-            global_num_tokens=[len(states)] * degree,
+            global_num_tokens=counts if counts is not None else [len(states)] * degree,
         )
         return model.logits_processor._get_logits(
             states, model.lm_head, metadata, require_full_vocab=True
@@ -450,30 +467,46 @@ def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
+    middle_graph = torch.cuda.CUDAGraph()
     large_graph = torch.cuda.CUDAGraph()
+    fallback_graph = torch.cuda.CUDAGraph()
+    counts = [n + 1 for n in group]
     with torch.cuda.stream(stream):
         hidden.zero_()
+        middle.zero_()
         with saver.named_region("runtime_states"):
             torch.cuda.current_blas_handle()
         # The shard mask must acquire its own persistent storage during eager warmup.
         project(target, hidden[-65:])
         project(draft, hidden[:64])
+        # Eager all-gather requires an aligned input, unlike the captured projection.
+        project(target, hidden[: len(middle)])
         project(target, hidden)
+        project(target, hidden[: counts[rank]], counts)
+        project(draft, hidden[:65])
         with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-            verified = project(target, hidden[-65:])
+            verified = project(target, hidden[-1:])
             proposed = project(draft, hidden[:64])
+        # A layout change after preparation must keep all ranks in the same kernel.
+        if rank == 1:
+            target.lm_head.weight = strided_weight
+        with saver.cuda_graph(middle_graph, pool=None, stream=stream, tag="cuda_graph"):
+            padded = project(target, middle)
+        target.lm_head.weight = original
         with saver.cuda_graph(large_graph, pool=None, stream=stream, tag="cuda_graph"):
             large = project(target, hidden)
+        with saver.cuda_graph(
+            fallback_graph, pool=None, stream=stream, tag="cuda_graph"
+        ):
+            uneven = project(target, hidden[: counts[rank]], counts)
+            oversized = project(draft, hidden[:65])
     stream.synchronize()
-    assert (
-        verified.data_ptr()
-        == target.logits_processor._vocab_projection.output.data_ptr()
-    )
+    assert verified.data_ptr() == projection.receive.data_ptr()
     assert large.data_ptr() == verified.data_ptr()
-    assert (
-        proposed.data_ptr()
-        == draft.logits_processor._vocab_projection.output.data_ptr()
-    )
+    assert padded.data_ptr() == verified.data_ptr()
+    assert proposed.data_ptr() == proposal.receive.data_ptr()
+    assert uneven.data_ptr() != verified.data_ptr()
+    assert oversized.data_ptr() != proposed.data_ptr()
     for _ in range(2):
         dist.barrier(group=barrier)
         torch.cuda.synchronize()
@@ -490,23 +523,38 @@ def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
             saver.resume()
         sample = torch.randint(-4, 5, (max_rows, width), generator=gen).bfloat16()
         hidden.copy_(sample + rank)
+        middle.copy_(hidden[: len(middle)])
         target.lm_head.weight.neg_()
+        if rank == 1:
+            strided_weight.copy_(original)
         weight.neg_()
+        assert verified.data_ptr() == projection.receive.data_ptr()
+        assert proposed.data_ptr() == proposal.receive.data_ptr()
         graph.replay()
         # Consume the borrowed rows before reusing them, with no host sync between replays.
         small = verified.clone()
+        middle_graph.replay()
+        uniform = padded.clone()
         large_graph.replay()
+        fallback_graph.replay()
         for model, inputs in ((target, sample), (draft, sample[:64])):
             torch.testing.assert_close(
-                model.logits_processor._vocab_projection.gathered.cpu(),
+                model.logits_processor._decode_projection.inputs.cpu(),
                 torch.cat([inputs + peer for peer in group]),
                 rtol=0,
                 atol=0,
             )
         expected = (sample + rank) @ weight.T
         torch.testing.assert_close(proposed.cpu(), expected[:64], rtol=0, atol=0)
+        torch.testing.assert_close(oversized.cpu(), expected[:65], rtol=0, atol=0)
         expected[:, [0, 2]] = -torch.inf
-        torch.testing.assert_close(small.cpu(), expected[-65:], rtol=0, atol=0)
+        torch.testing.assert_close(
+            uneven.cpu(), expected[: counts[rank]], rtol=0, atol=0
+        )
+        torch.testing.assert_close(small.cpu(), expected[-1:], rtol=0, atol=0)
+        torch.testing.assert_close(
+            uniform.cpu(), expected[: len(middle)], rtol=0, atol=0
+        )
         torch.testing.assert_close(large.cpu(), expected, rtol=0, atol=0)
         # Mixed rounds have no exact row table. Include an idle owner.
         mixed = LogitsMetadata(forward_mode=ForwardMode.DECODE, query_shard=None)
@@ -523,43 +571,32 @@ def _vocab_projection_worker(rank: int, degree: int, rendezvous: str) -> None:
             torch.cuda.set_sync_debug_mode(previous)
         torch.testing.assert_close(logits.cpu(), expected[:rank], rtol=0, atol=0)
         del logits
-        del small, expected
+        del small, uniform, expected
     graph.reset()
+    middle_graph.reset()
     large_graph.reset()
-    projection = target.logits_processor._vocab_projection
-    counts = [64] * degree
-    counts[-1] = 63
-    assert projection.try_project(hidden[:64], target.lm_head.weight, counts) is None
-    assert (
-        projection.try_project(hidden[:0], target.lm_head.weight, [0] * degree) is None
-    )
-    assert (
-        draft.logits_processor._vocab_projection.try_project(
-            hidden[:65], draft.lm_head.weight, [65] * degree
-        )
-        is None
-    )
-    valid = projection.try_project(hidden[:64], target.lm_head.weight, [64] * degree)
-    torch.testing.assert_close(
-        valid.cpu(), hidden[:64].cpu() @ weight.T, rtol=0, atol=0
-    )
+    fallback_graph.reset()
+    del verified, proposed, padded, large, uneven, oversized
+    projection.close()
+    proposal.close()
     register_workspace_region(None)
     set_global_backend(backend.nccl)
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("degree", [2, 3])
-def test_vocab_projection_replay_after_resume(degree, tmp_path):
+@pytest.mark.parametrize("degree", [2, 3, 4])
+def test_decode_projection_replay_after_resume(degree, tmp_path):
     if (
         torch.version.hip
         or torch.cuda.device_count() < degree
-        or torch.cuda.get_device_capability()[0] != 10
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
     ):
         pytest.skip(f"needs {degree} Blackwell GPUs")
+    pytest.importorskip("cutlass.cute")
     saver = pytest.importorskip("torch_memory_saver")
     with saver.configure_subprocess():
         mp.spawn(
-            _vocab_projection_worker,
+            _decode_projection_worker,
             args=(degree, f"file://{tmp_path / 'head-rendezvous'}"),
             nprocs=degree,
             join=True,
