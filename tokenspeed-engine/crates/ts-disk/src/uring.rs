@@ -42,7 +42,7 @@ use crate::{
     dispatch::{self, Chunk, Finished, Queues, RingWork, Shared},
     executor::{Direction, IoError, Pieces, RegistrationMode, PIECE_BYTES},
     file::{short_io, DiskFile, ALIGNMENT},
-    memory::{is_range_accessible, BounceMemory},
+    memory::{hugetlb_range_kinds, is_range_accessible, BounceMemory, HugeTlbKind},
 };
 
 /// The user data of the eventfd poll; data requests use their slot index.
@@ -345,6 +345,28 @@ impl Buffers {
         let mut bounce_pool = None;
         Self::register_with_pool(
             buffers,
+            None,
+            depth,
+            max_io_bytes,
+            &mut bounce_pool,
+            register,
+            unregister,
+        )
+    }
+
+    #[cfg(test)]
+    fn register_with_skip_fixed(
+        buffers: &[libc::iovec],
+        skip_fixed_pieces: &[bool],
+        depth: usize,
+        max_io_bytes: usize,
+        register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
+        unregister: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut bounce_pool = None;
+        Self::register_with_pool_and_skip_fixed(
+            buffers,
+            skip_fixed_pieces,
             depth,
             max_io_bytes,
             &mut bounce_pool,
@@ -355,6 +377,110 @@ impl Buffers {
 
     fn register_with_pool(
         buffers: &[libc::iovec],
+        known_skip_fixed: Option<&[bool]>,
+        depth: usize,
+        max_io_bytes: usize,
+        bounce_pool: &mut Option<Arc<BounceMemory>>,
+        register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
+        unregister: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let discovered;
+        let skip_fixed_pieces = match known_skip_fixed {
+            Some(flags) => flags,
+            None => {
+                let ranges: Vec<(usize, usize)> = buffers
+                    .iter()
+                    .map(|iov| (iov.iov_base as usize, iov.iov_len))
+                    .collect();
+                discovered = hugetlb_range_kinds(&ranges)
+                    .into_iter()
+                    .map(HugeTlbKind::skip_fixed_registration)
+                    .collect::<Vec<_>>();
+                &discovered
+            }
+        };
+        Self::register_with_pool_and_skip_fixed(
+            buffers,
+            skip_fixed_pieces,
+            depth,
+            max_io_bytes,
+            bounce_pool,
+            register,
+            unregister,
+        )
+    }
+
+    fn register_with_pool_and_skip_fixed(
+        buffers: &[libc::iovec],
+        skip_fixed_pieces: &[bool],
+        depth: usize,
+        max_io_bytes: usize,
+        bounce_pool: &mut Option<Arc<BounceMemory>>,
+        register: impl FnMut(&[libc::iovec]) -> io::Result<()>,
+        unregister: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        assert_eq!(skip_fixed_pieces.len(), buffers.len());
+        let skipped_fixed = skip_fixed_pieces.iter().filter(|&&skip| skip).count();
+        if skipped_fixed == 0 {
+            return Self::register_eligible(
+                buffers,
+                0,
+                depth,
+                max_io_bytes,
+                bounce_pool,
+                register,
+                unregister,
+            );
+        }
+        if skipped_fixed == buffers.len() {
+            tracing::info!(
+                fixed = 0,
+                direct_unfixed = buffers.len(),
+                bounce_fixed = 0,
+                bounce_unfixed = 0,
+                skipped_fixed,
+                "io_uring buffer routes"
+            );
+            return Ok(Self {
+                piece_routes: vec![PieceRoute::DirectUnfixed; buffers.len()],
+                bounce_pool: None,
+                bounce_route: PieceRoute::BounceUnfixed,
+                registered_fixed: false,
+            });
+        }
+
+        let mut eligible_indices = Vec::with_capacity(buffers.len() - skipped_fixed);
+        let mut eligible_buffers = Vec::with_capacity(buffers.len() - skipped_fixed);
+        for (index, (&buffer, &skip)) in buffers.iter().zip(skip_fixed_pieces).enumerate() {
+            if !skip {
+                eligible_indices.push(index);
+                eligible_buffers.push(buffer);
+            }
+        }
+        let eligible = Self::register_eligible(
+            &eligible_buffers,
+            skipped_fixed,
+            depth,
+            max_io_bytes,
+            bounce_pool,
+            register,
+            unregister,
+        )?;
+        let mut piece_routes = vec![PieceRoute::DirectUnfixed; buffers.len()];
+        for (index, route) in eligible_indices.into_iter().zip(eligible.piece_routes) {
+            piece_routes[index] = route;
+        }
+        Ok(Self {
+            piece_routes,
+            bounce_pool: eligible.bounce_pool,
+            bounce_route: eligible.bounce_route,
+            registered_fixed: eligible.registered_fixed,
+        })
+    }
+
+    fn register_eligible(
+        buffers: &[libc::iovec],
+        skipped_fixed: usize,
         depth: usize,
         max_io_bytes: usize,
         bounce_pool: &mut Option<Arc<BounceMemory>>,
@@ -374,9 +500,10 @@ impl Buffers {
                     .collect();
                 tracing::info!(
                     fixed = buffers.len(),
-                    direct_unfixed = 0,
+                    direct_unfixed = skipped_fixed,
                     bounce_fixed = 0,
                     bounce_unfixed = 0,
+                    skipped_fixed,
                     "io_uring buffer routes"
                 );
                 Ok(Self {
@@ -392,6 +519,7 @@ impl Buffers {
             {
                 Self::register_per_piece(
                     buffers,
+                    skipped_fixed,
                     depth,
                     max_io_bytes,
                     error,
@@ -404,8 +532,10 @@ impl Buffers {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_per_piece(
         buffers: &[libc::iovec],
+        skipped_fixed: usize,
         depth: usize,
         max_io_bytes: usize,
         error: io::Error,
@@ -551,9 +681,10 @@ impl Buffers {
         tracing::warn!(
             %error,
             fixed = fixed_count,
-            direct_unfixed = buffers.len() - fixed_count - bounce_count,
+            direct_unfixed = buffers.len() - fixed_count - bounce_count + skipped_fixed,
             bounce_fixed = if bounce_fixed { bounce_count } else { 0 },
             bounce_unfixed = if bounce_fixed { 0 } else { bounce_count },
+            skipped_fixed,
             "io_uring buffer routes after bulk registration failed"
         );
         Ok(Self {
@@ -1381,6 +1512,7 @@ impl Ring {
         let ring_ref = startup.ring.as_ref().expect("startup ring initialized");
         let buffers = Buffers::register_with_pool(
             &iovecs,
+            pieces.skip_fixed_flags(),
             depth,
             max_io_bytes,
             &mut startup.bounce_pool,
@@ -2657,6 +2789,418 @@ mod tests {
             [PieceRoute::Fixed(0), PieceRoute::Fixed(1)]
         );
         assert!(buffers.bounce_pool.is_none());
+    }
+
+    #[test]
+    fn all_hugetlb_pieces_route_direct_unfixed_without_registering() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+        ];
+        let buffers = Buffers::register_with_skip_fixed(
+            &input,
+            &[true, true],
+            DEPTH,
+            MAX_IO_BYTES,
+            |_| panic!("HugeTLB pieces must not invoke IORING_REGISTER_BUFFERS"),
+            || panic!("unregister must not be called when nothing was registered"),
+        )
+        .unwrap();
+        assert_eq!(
+            buffers.piece_routes,
+            [PieceRoute::DirectUnfixed, PieceRoute::DirectUnfixed]
+        );
+        assert!(!buffers.registered_fixed);
+        assert!(buffers.bounce_pool.is_none());
+    }
+
+    #[test]
+    fn mixed_hugetlb_and_ordinary_pieces_register_only_ordinary_subset() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+            test_iovec(16 * ALIGNMENT, PIECE_LEN),
+            test_iovec(24 * ALIGNMENT, PIECE_LEN),
+        ];
+        let mut seen = Vec::new();
+        let buffers = Buffers::register_with_skip_fixed(
+            &input,
+            &[true, false, true, false],
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                seen.push(
+                    iovecs
+                        .iter()
+                        .map(|i| i.iov_base as usize)
+                        .collect::<Vec<_>>(),
+                );
+                Ok(())
+            },
+            || panic!("bulk success leaves ordinary pieces registered"),
+        )
+        .unwrap();
+        assert_eq!(seen, vec![vec![8 * ALIGNMENT, 24 * ALIGNMENT]]);
+        assert_eq!(
+            buffers.piece_routes,
+            [
+                PieceRoute::DirectUnfixed,
+                PieceRoute::Fixed(0),
+                PieceRoute::DirectUnfixed,
+                PieceRoute::Fixed(1),
+            ]
+        );
+        assert!(buffers.registered_fixed);
+        assert!(buffers.bounce_pool.is_none());
+    }
+
+    #[test]
+    fn mixed_hugetlb_and_efault_piece_never_probes_hugetlb() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+            test_iovec(16 * ALIGNMENT, PIECE_LEN),
+        ];
+        let buffers = Buffers::register_with_skip_fixed(
+            &input,
+            &[true, false, false],
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                assert!(
+                    iovecs.iter().all(|i| i.iov_base != input[0].iov_base),
+                    "HugeTLB piece must never be probed or registered"
+                );
+                if iovecs.iter().any(|i| i.iov_base == input[1].iov_base) {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(buffers.piece_routes[0], PieceRoute::DirectUnfixed);
+        assert_eq!(buffers.piece_routes[1], PieceRoute::BounceFixed(1));
+        assert_eq!(buffers.piece_routes[2], PieceRoute::Fixed(0));
+        assert!(buffers.registered_fixed);
+        assert!(buffers.bounce_pool.is_some());
+    }
+
+    #[test]
+    fn mixed_hugetlb_and_ordinary_enomem_never_probes_hugetlb_and_handles_zero_fit() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+            test_iovec(16 * ALIGNMENT, 2 * PIECE_LEN),
+        ];
+        let buffers = Buffers::register_with_skip_fixed(
+            &input,
+            &[true, false, false],
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                assert!(
+                    iovecs.iter().all(|i| i.iov_base != input[0].iov_base),
+                    "HugeTLB piece must never be probed or registered under ENOMEM"
+                );
+                Err(io::Error::from_raw_os_error(libc::ENOMEM))
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            buffers.piece_routes,
+            [
+                PieceRoute::DirectUnfixed,
+                PieceRoute::DirectUnfixed,
+                PieceRoute::DirectUnfixed,
+            ]
+        );
+        assert!(!buffers.registered_fixed);
+        assert!(buffers.bounce_pool.is_none());
+    }
+
+    #[test]
+    fn demote_to_bounce_works_on_hugetlb_direct_unfixed_with_and_without_bounce_pool() {
+        let input = [
+            test_iovec(ALIGNMENT, PIECE_LEN),
+            test_iovec(8 * ALIGNMENT, PIECE_LEN),
+        ];
+        // Pure HugeTLB: no pre-existing bounce pool -> lazy BounceUnfixed.
+        let mut pure = Buffers::register_with_skip_fixed(
+            &input,
+            &[true, true],
+            DEPTH,
+            MAX_IO_BYTES,
+            |_| panic!("HugeTLB pieces must not register"),
+            || panic!("unregister must not be called"),
+        )
+        .unwrap();
+        pure.demote_to_bounce(0, DEPTH, MAX_IO_BYTES).unwrap();
+        assert_eq!(pure.piece_routes[0], PieceRoute::BounceUnfixed);
+        assert_eq!(pure.piece_routes[1], PieceRoute::DirectUnfixed);
+        assert!(pure.bounce_pool.is_some());
+
+        // Mixed HugeTLB + ordinary EFAULT: reuses the existing BounceFixed(0) pool.
+        let mut mixed = Buffers::register_with_skip_fixed(
+            &input,
+            &[true, false],
+            DEPTH,
+            MAX_IO_BYTES,
+            |iovecs| {
+                if iovecs.iter().any(|i| i.iov_base == input[1].iov_base) {
+                    return Err(io::Error::from_raw_os_error(libc::EFAULT));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(mixed.piece_routes[0], PieceRoute::DirectUnfixed);
+        assert_eq!(mixed.piece_routes[1], PieceRoute::BounceFixed(0));
+        mixed.demote_to_bounce(0, DEPTH, MAX_IO_BYTES).unwrap();
+        assert_eq!(mixed.piece_routes[0], PieceRoute::BounceFixed(0));
+    }
+
+    #[test]
+    fn real_hugetlb_mapping_routes_direct_unfixed_and_round_trips() {
+        let _fixed = FIXED_BUFFER_TESTS.lock();
+        let _hugetlb = crate::memory::HUGETLB_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const HUGE_LEN: usize = 4 << 20;
+
+        // SAFETY: anonymous MAP_HUGETLB mapping owned by this test and unmapped
+        // before return via the RAII guard below.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                HUGE_LEN,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB | libc::MAP_HUGE_2MB,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            // Host has no reserved 2 MiB HugeTLB pages.
+            eprintln!(
+                "skipping real_hugetlb_mapping_routes_direct_unfixed_and_round_trips: \
+                 mmap MAP_HUGETLB unavailable ({})",
+                io::Error::last_os_error()
+            );
+            return;
+        }
+        struct UnmapGuard(*mut libc::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                // SAFETY: unmapping the mapping created above after all rings close.
+                unsafe {
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
+        let _guard = UnmapGuard(ptr, HUGE_LEN);
+        let huge_base = ptr as usize;
+
+        // Unprefaulted HugeTLB VMA must already report VmFlags `ht`.
+        assert_eq!(
+            crate::memory::hugetlb_range_kinds(&[(huge_base, HUGE_LEN)]),
+            vec![HugeTlbKind::HugeTlb]
+        );
+
+        // Prefault both 2 MiB pages via `/dev/zero` `readv` so cgroup/NUMA
+        // exhaustion surfaces as an error instead of `SIGBUS`.
+        let base_nn = std::ptr::NonNull::new(ptr.cast::<u8>()).unwrap();
+        // SAFETY: `base_nn..base_nn + HUGE_LEN` is the writable 2 MiB-aligned
+        // mapping just created above and exclusively owned by `_guard`.
+        if let Err(error) = unsafe { crate::memory::prefault_hugetlb_pages(base_nn, HUGE_LEN) } {
+            eprintln!(
+                "skipping real_hugetlb_mapping_routes_direct_unfixed_and_round_trips: \
+                 HugeTLB prefault unavailable ({error})"
+            );
+            return;
+        }
+        assert_eq!(
+            crate::memory::hugetlb_range_kinds(&[(huge_base, HUGE_LEN)]),
+            vec![HugeTlbKind::HugeTlb]
+        );
+
+        let scratch = ScratchFile::new("real-hugetlb-unfixed");
+        let file = DiskFile::create(&scratch.0, (8 << 20) as u64).unwrap();
+        let pieces = Pieces::new(&[(huge_base, HUGE_LEN)]).unwrap();
+        let ring = Ring::with_buffer_registration(&file, &pieces, 4, 1 << 20, |_, _| {
+            panic!("HugeTLB piece must not invoke register_buffers")
+        })
+        .unwrap();
+        assert_eq!(ring.buffers.piece_routes, [PieceRoute::DirectUnfixed]);
+        assert!(!ring.buffers.registered_fixed);
+        assert_eq!(ring.registration_mode(), RegistrationMode::Unregistered);
+        drop(ring);
+
+        // Mixed HugeTLB + ordinary 4 KiB mapping: HugeTLB stays DirectUnfixed
+        // while ordinary memory still registers Fixed (when memlock permits).
+        let ordinary = Memory::map(2 * ALIGNMENT).unwrap();
+        assert_eq!(
+            crate::memory::hugetlb_range_kinds(&[
+                (huge_base, HUGE_LEN),
+                (ordinary.address(), ordinary.size()),
+            ]),
+            vec![HugeTlbKind::HugeTlb, HugeTlbKind::Ordinary]
+        );
+        let mixed_pieces =
+            Pieces::new(&[(huge_base, HUGE_LEN), (ordinary.address(), ordinary.size())]).unwrap();
+        // `Pieces::new` sorts regions by virtual address; resolve indices by address.
+        let (huge_idx, ord_idx) = if huge_base < ordinary.address() {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let mixed_ring = Ring::new(&file, &mixed_pieces, 4, 1 << 20).unwrap();
+        assert_eq!(
+            mixed_ring.buffers.piece_routes[huge_idx],
+            PieceRoute::DirectUnfixed
+        );
+        match mixed_ring.buffers.piece_routes[ord_idx] {
+            PieceRoute::Fixed(0) => {
+                assert_eq!(mixed_ring.registration_mode(), RegistrationMode::Fixed);
+            }
+            PieceRoute::DirectUnfixed => {
+                assert_eq!(
+                    mixed_ring.registration_mode(),
+                    RegistrationMode::Unregistered
+                );
+            }
+            other => panic!("unexpected route for ordinary piece: {other:?}"),
+        }
+        drop(mixed_ring);
+
+        // Full Executor round-trip across both HugeTLB and ordinary pieces.
+        let executor = crate::Executor::start(
+            file,
+            &[(huge_base, HUGE_LEN), (ordinary.address(), ordinary.size())],
+            crate::ExecutorConfig {
+                backend: crate::Backend::IoUring,
+                queue_depth: 4,
+                write_queue_depth: 2,
+                max_io_bytes: 1 << 20,
+                write_bytes_per_second: u64::MAX / 2,
+            },
+        )
+        .unwrap();
+        let pattern: Vec<u8> = (0..ALIGNMENT)
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+        // SAFETY: writing within the first ALIGNMENT bytes of our HugeTLB mapping.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pattern.as_ptr(), huge_base as *mut u8, ALIGNMENT);
+            std::ptr::write_bytes((huge_base + ALIGNMENT) as *mut u8, 0xCC, ALIGNMENT);
+        }
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(
+                crate::Job {
+                    direction: Direction::Write,
+                    ios: vec![crate::Io {
+                        file_offset: 0,
+                        address: huge_base,
+                        len: ALIGNMENT,
+                    }],
+                },
+                move |r| {
+                    let _ = tx.send(r);
+                },
+            )
+            .unwrap();
+        assert!(rx.recv().unwrap().outcome.is_ok());
+
+        let (tx, rx) = mpsc::channel();
+        executor
+            .submit(
+                crate::Job {
+                    direction: Direction::Read,
+                    ios: vec![
+                        crate::Io {
+                            file_offset: 0,
+                            address: huge_base + ALIGNMENT,
+                            len: ALIGNMENT,
+                        },
+                        crate::Io {
+                            file_offset: 0,
+                            address: ordinary.address(),
+                            len: ALIGNMENT,
+                        },
+                    ],
+                },
+                move |r| {
+                    let _ = tx.send(r);
+                },
+            )
+            .unwrap();
+        assert!(rx.recv().unwrap().outcome.is_ok());
+        assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
+
+        // SAFETY: reading back the completed ranges after job completion.
+        let (huge_out, ord_out) = unsafe {
+            (
+                std::slice::from_raw_parts((huge_base + ALIGNMENT) as *const u8, ALIGNMENT),
+                std::slice::from_raw_parts(ordinary.address() as *const u8, ALIGNMENT),
+            )
+        };
+        assert_eq!(huge_out, pattern.as_slice());
+        assert_eq!(ord_out, pattern.as_slice());
+        executor.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn preclassified_hugetlb_hints_bypass_register_buffers() {
+        let scratch = ScratchFile::new("preclassified-hugetlb-hints");
+        let file = DiskFile::create(&scratch.0, (16 * ALIGNMENT) as u64).unwrap();
+        let hinted_huge = Memory::map(2 * ALIGNMENT).unwrap();
+        let hinted_ordinary = Memory::map(2 * ALIGNMENT).unwrap();
+        let (huge_idx, ord_idx) = if hinted_huge.address() < hinted_ordinary.address() {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let pieces = Pieces::new_with_skip_fixed(&[
+            (hinted_huge.address(), hinted_huge.size(), true),
+            (hinted_ordinary.address(), hinted_ordinary.size(), false),
+        ])
+        .unwrap();
+        let mut seen = Vec::new();
+        let ring = Ring::with_buffer_registration(&file, &pieces, 4, 1 << 20, |_, iovecs| {
+            seen.push(
+                iovecs
+                    .iter()
+                    .map(|iov| (iov.iov_base as usize, iov.iov_len))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![vec![(hinted_ordinary.address(), hinted_ordinary.size())]]
+        );
+        assert_eq!(
+            ring.buffers.piece_routes[huge_idx],
+            PieceRoute::DirectUnfixed
+        );
+        assert_eq!(ring.buffers.piece_routes[ord_idx], PieceRoute::Fixed(0));
+        assert_eq!(ring.registration_mode(), RegistrationMode::Fixed);
+        drop(ring);
+
+        // All-HugeTLB hint skips `register_buffers` completely.
+        let all_huge =
+            Pieces::new_with_skip_fixed(&[(hinted_huge.address(), hinted_huge.size(), true)])
+                .unwrap();
+        let ring = Ring::with_buffer_registration(&file, &all_huge, 4, 1 << 20, |_, _| {
+            panic!("pre-classified HugeTLB pieces must not invoke register_buffers")
+        })
+        .unwrap();
+        assert_eq!(ring.buffers.piece_routes, [PieceRoute::DirectUnfixed]);
+        assert_eq!(ring.registration_mode(), RegistrationMode::Unregistered);
     }
 
     #[test]

@@ -62,7 +62,10 @@ pub enum Backend {
 /// How the ring registered its buffers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RegistrationMode {
-    /// The caller's buffers were registered directly.
+    /// At least one piece was registered directly as an `io_uring` fixed
+    /// buffer (including mixed setups where ordinary pieces are fixed while
+    /// HugeTLB or unverified pieces use unregistered `O_DIRECT`; startup logs
+    /// report `skipped_fixed` for mixed tables).
     Fixed,
     /// A separate anonymous mapping was registered to stage requests.
     BounceFixed,
@@ -347,18 +350,34 @@ pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) struct Pieces {
     /// (start, end) of each piece, sorted and disjoint.
     pieces: Vec<(usize, usize)>,
+    /// Optional per-piece flag marking pieces that bypass `io_uring`
+    /// fixed-buffer registration (HugeTLB or unverified backing) when the
+    /// caller already inspected its regions, avoiding a second
+    /// `/proc/self/maps` / `/proc/self/smaps` scan.
+    skip_fixed: Option<Vec<bool>>,
 }
 
 impl Pieces {
     pub(crate) fn new(memory: &[(usize, usize)]) -> Result<Self, StartError> {
+        let tagged: Vec<(usize, usize, bool)> = memory
+            .iter()
+            .map(|&(address, size)| (address, size, false))
+            .collect();
+        let mut pieces = Self::new_with_skip_fixed(&tagged)?;
+        pieces.skip_fixed = None;
+        Ok(pieces)
+    }
+
+    pub(crate) fn new_with_skip_fixed(memory: &[(usize, usize, bool)]) -> Result<Self, StartError> {
         if memory.is_empty() {
             return Err(StartError::Memory("at least one region is required"));
         }
         let mut regions = memory.to_vec();
-        regions.sort_unstable();
+        regions.sort_unstable_by_key(|&(address, size, _)| (address, size));
         let mut pieces = Vec::new();
+        let mut skip_fixed = Vec::new();
         let mut previous_end = 0;
-        for (address, size) in regions {
+        for (address, size, bypass_fixed) in regions {
             if size == 0 || address % ALIGNMENT != 0 || size % ALIGNMENT != 0 {
                 return Err(StartError::Memory(
                     "every region must be non-empty and aligned",
@@ -378,14 +397,22 @@ impl Pieces {
                 }
                 let piece_end = start + (end - start).min(PIECE_BYTES);
                 pieces.push((start, piece_end));
+                skip_fixed.push(bypass_fixed);
                 start = piece_end;
             }
         }
-        Ok(Self { pieces })
+        Ok(Self {
+            pieces,
+            skip_fixed: Some(skip_fixed),
+        })
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.pieces.iter().copied()
+    }
+
+    pub(crate) fn skip_fixed_flags(&self) -> Option<&[bool]> {
+        self.skip_fixed.as_deref()
     }
 
     /// The piece holding `address`: its index and end.
@@ -537,6 +564,40 @@ enum Shutdown {
     ReaperFailed,
 }
 
+/// Validate `(address, size)` regions with the same alignment, overflow,
+/// overlap, and piece-count rules as [`Executor::start`], cut them into
+/// executor pieces (at most 1 GiB each), and classify each piece's
+/// `VM_HUGETLB` overlap (pre-filtering via `/proc/self/maps` and falling back
+/// to a single `/proc/self/smaps` scan only when a file-backed VMA overlaps).
+///
+/// Unverified pieces (when `/proc/self/smaps` cannot be opened or read) are
+/// returned as [`crate::HugeTlbKind::Unknown`] so callers can keep ring
+/// allocations on ordinary pages while still bypassing `io_uring` fixed-buffer
+/// registration via [`crate::HugeTlbKind::skip_fixed_registration`].
+pub fn classify_hugetlb_pieces(
+    memory: &[(usize, usize)],
+) -> Result<Vec<(usize, usize, crate::memory::HugeTlbKind)>, StartError> {
+    classify_hugetlb_pieces_with(memory, crate::memory::hugetlb_range_kinds)
+}
+
+fn classify_hugetlb_pieces_with(
+    memory: &[(usize, usize)],
+    classify: impl FnOnce(&[(usize, usize)]) -> Vec<crate::memory::HugeTlbKind>,
+) -> Result<Vec<(usize, usize, crate::memory::HugeTlbKind)>, StartError> {
+    let pieces = Pieces::new(memory)?;
+    let ranges: Vec<(usize, usize)> = pieces
+        .iter()
+        .map(|(start, end)| (start, end - start))
+        .collect();
+    let kinds = classify(&ranges);
+    assert_eq!(kinds.len(), ranges.len());
+    Ok(ranges
+        .into_iter()
+        .zip(kinds)
+        .map(|((start, len), kind)| (start, len, kind))
+        .collect())
+}
+
 impl Executor {
     /// Start running jobs between `file` and `memory`, a list of `(address,
     /// size)` regions. Keep the registered regions valid and mapped until
@@ -551,6 +612,32 @@ impl Executor {
     pub fn start(
         file: DiskFile,
         memory: &[(usize, usize)],
+        config: ExecutorConfig,
+    ) -> Result<Self, StartError> {
+        Self::start_with_pieces(file, Pieces::new(memory)?, config)
+    }
+
+    /// Like [`Executor::start`], but accepts pre-classified `(address, size,
+    /// skip_fixed)` tuples so callers that already inspected their backing
+    /// regions (for example, via [`crate::classify_hugetlb_pieces`] and
+    /// [`crate::HugeTlbKind::skip_fixed_registration`], plus
+    /// [`crate::Memory::is_hugetlb`]) avoid a redundant `/proc/self/maps` /
+    /// `/proc/self/smaps` scan on `io_uring` startup.
+    ///
+    /// Each tuple's boolean flag is replicated across every 1 GiB piece split
+    /// from that tuple, so regions larger than 1 GiB that may mix HugeTLB and
+    /// ordinary VMAs should be pre-split with [`crate::classify_hugetlb_pieces`].
+    pub fn start_with_skip_fixed_flags(
+        file: DiskFile,
+        memory: &[(usize, usize, bool)],
+        config: ExecutorConfig,
+    ) -> Result<Self, StartError> {
+        Self::start_with_pieces(file, Pieces::new_with_skip_fixed(memory)?, config)
+    }
+
+    fn start_with_pieces(
+        file: DiskFile,
+        pieces: Pieces,
         config: ExecutorConfig,
     ) -> Result<Self, StartError> {
         if config.queue_depth == 0 || config.queue_depth > 4096 {
@@ -579,7 +666,6 @@ impl Executor {
             Backend::IoUring => crate::bounce::worker_count()?,
             Backend::Psync => 0,
         };
-        let pieces = Pieces::new(memory)?;
         if pieces
             .iter()
             .any(|(start, end)| !is_range_mapped(start, end - start))
@@ -1508,6 +1594,219 @@ mod tests {
             Pieces::new(&regions[..MAX_PIECES]).unwrap().iter().count(),
             MAX_PIECES
         );
+    }
+
+    #[test]
+    fn classify_hugetlb_pieces_validates_regions_like_pieces() {
+        assert!(classify_hugetlb_pieces(&[]).is_err());
+        assert!(classify_hugetlb_pieces(&[(ALIGNMENT, 0)]).is_err());
+        assert!(classify_hugetlb_pieces(&[(ALIGNMENT + 1, ALIGNMENT)]).is_err());
+        assert!(classify_hugetlb_pieces(&[(usize::MAX - ALIGNMENT + 1, 2 * ALIGNMENT)]).is_err());
+        assert!(
+            classify_hugetlb_pieces(&[(ALIGNMENT, 2 * ALIGNMENT), (2 * ALIGNMENT, ALIGNMENT)])
+                .is_err()
+        );
+        let too_many: Vec<_> = (1..=MAX_PIECES + 1)
+            .map(|piece| (piece * ALIGNMENT, ALIGNMENT))
+            .collect();
+        assert!(classify_hugetlb_pieces(&too_many).is_err());
+        assert!(classify_hugetlb_pieces(&[(ALIGNMENT, (MAX_PIECES + 1) * PIECE_BYTES)]).is_err());
+
+        use crate::memory::HugeTlbKind;
+
+        let mem = crate::Memory::map(2 * ALIGNMENT).unwrap();
+        let pieces = classify_hugetlb_pieces(&[(mem.address(), mem.size())]).unwrap();
+        assert_eq!(
+            pieces,
+            vec![(mem.address(), mem.size(), HugeTlbKind::Ordinary)]
+        );
+
+        // Untouched anonymous mapping larger than 1 GiB exercises multi-piece
+        // splitting against `/proc/self/maps` without committing physical RAM.
+        let multi = crate::Memory::map(PIECE_BYTES + 2 * ALIGNMENT).unwrap();
+        let multi_pieces = classify_hugetlb_pieces(&[(multi.address(), multi.size())]).unwrap();
+        assert_eq!(
+            multi_pieces,
+            vec![
+                (multi.address(), PIECE_BYTES, HugeTlbKind::Ordinary),
+                (
+                    multi.address() + PIECE_BYTES,
+                    2 * ALIGNMENT,
+                    HugeTlbKind::Ordinary
+                ),
+            ]
+        );
+
+        // Mixed Host range: synthetic HugeTLB VMA covering only one 1 GiB piece
+        // flags that piece while leaving the ordinary sibling eligible for fixed
+        // registration.
+        let base = 1usize << 40;
+        let len = PIECE_BYTES + 2 * ALIGNMENT;
+        let to_kinds = |mask: Vec<bool>| {
+            mask.into_iter()
+                .map(|is_huge| {
+                    if is_huge {
+                        HugeTlbKind::HugeTlb
+                    } else {
+                        HugeTlbKind::Ordinary
+                    }
+                })
+                .collect()
+        };
+        let first_huge = classify_hugetlb_pieces_with(&[(base, len)], |ranges| {
+            to_kinds(crate::memory::mark_overlapping_ranges(
+                ranges,
+                &[(base, base + PIECE_BYTES)],
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            first_huge,
+            vec![
+                (base, PIECE_BYTES, HugeTlbKind::HugeTlb),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, HugeTlbKind::Ordinary),
+            ]
+        );
+        let second_huge = classify_hugetlb_pieces_with(&[(base, len)], |ranges| {
+            to_kinds(crate::memory::mark_overlapping_ranges(
+                ranges,
+                &[(base + PIECE_BYTES, base + PIECE_BYTES + 2 * ALIGNMENT)],
+            ))
+        })
+        .unwrap();
+        assert_eq!(
+            second_huge,
+            vec![
+                (base, PIECE_BYTES, HugeTlbKind::Ordinary),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, HugeTlbKind::HugeTlb),
+            ]
+        );
+        let unknown_second = classify_hugetlb_pieces_with(&[(base, len)], |_| {
+            vec![HugeTlbKind::Ordinary, HugeTlbKind::Unknown]
+        })
+        .unwrap();
+        assert_eq!(
+            unknown_second,
+            vec![
+                (base, PIECE_BYTES, HugeTlbKind::Ordinary),
+                (base + PIECE_BYTES, 2 * ALIGNMENT, HugeTlbKind::Unknown),
+            ]
+        );
+    }
+
+    #[test]
+    fn pieces_new_with_skip_fixed_sorts_heterogeneous_flags_and_splits_over_1_gib() {
+        let low = 1usize << 40;
+        let high = low + 4 * PIECE_BYTES;
+        let pieces = Pieces::new_with_skip_fixed(&[
+            (high, 2 * ALIGNMENT, true),
+            (low, PIECE_BYTES + 2 * ALIGNMENT, false),
+        ])
+        .unwrap();
+        let spans: Vec<_> = pieces.iter().collect();
+        assert_eq!(
+            spans,
+            vec![
+                (low, low + PIECE_BYTES),
+                (low + PIECE_BYTES, low + PIECE_BYTES + 2 * ALIGNMENT),
+                (high, high + 2 * ALIGNMENT),
+            ]
+        );
+        assert_eq!(pieces.skip_fixed_flags(), Some(&[false, false, true][..]));
+    }
+
+    #[test]
+    fn start_with_skip_fixed_flags_round_trips_on_psync_and_io_uring() {
+        struct ScratchFile(std::path::PathBuf);
+        impl Drop for ScratchFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let dir = std::env::var_os("TS_DISK_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let pattern: Vec<u8> = (0..ALIGNMENT)
+            .map(|i| ((i * 41 + 9) & 0xff) as u8)
+            .collect();
+        for (idx, (backend, flag)) in [
+            (Backend::Psync, true),
+            (Backend::Psync, false),
+            (Backend::IoUring, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scratch = ScratchFile(dir.join(format!(
+                "ts-disk-start-with-flags-{}-{idx}",
+                std::process::id()
+            )));
+            let file = DiskFile::create(&scratch.0, (2 * ALIGNMENT) as u64).unwrap();
+            let mut src = crate::Memory::map(ALIGNMENT).unwrap();
+            let dst = crate::Memory::map(ALIGNMENT).unwrap();
+            src.write_at(0, &pattern);
+            let executor = Executor::start_with_skip_fixed_flags(
+                file,
+                &[
+                    (src.address(), src.size(), flag),
+                    (dst.address(), dst.size(), flag),
+                ],
+                ExecutorConfig {
+                    backend,
+                    queue_depth: 2,
+                    write_queue_depth: 1,
+                    max_io_bytes: ALIGNMENT,
+                    write_bytes_per_second: 1 << 30,
+                },
+            )
+            .unwrap();
+            if backend == Backend::IoUring && flag {
+                assert_eq!(
+                    executor.stats().uring_registration_mode,
+                    RegistrationMode::Unregistered
+                );
+            }
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Write,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: src.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| {
+                        let _ = tx.send(report.outcome);
+                    },
+                )
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+            let (tx, rx) = mpsc::channel();
+            executor
+                .submit(
+                    Job {
+                        direction: Direction::Read,
+                        ios: vec![Io {
+                            file_offset: 0,
+                            address: dst.address(),
+                            len: ALIGNMENT,
+                        }],
+                    },
+                    move |report| {
+                        let _ = tx.send(report.outcome);
+                    },
+                )
+                .unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+            let mut got = vec![0u8; ALIGNMENT];
+            dst.read_at(0, &mut got);
+            assert_eq!(got, pattern);
+            assert_eq!(executor.stats().actual_bounce_io_bytes_total, 0);
+            executor.close(Duration::from_secs(5)).unwrap();
+        }
     }
 
     use std::{

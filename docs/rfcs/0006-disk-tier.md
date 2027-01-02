@@ -125,10 +125,26 @@ backends reject an empty piece table, more than 16,384 pieces, or any piece
 with an unmapped address or a hole in its mapping. The backend is chosen
 explicitly.
 
-- **io_uring** uses one thread and registers the Host pool and peer push ring
-  as fixed buffers in pieces of at most 1 GiB. Each request stays within one
-  piece. If bulk registration fails with a policy or mapping error (`EFAULT`,
-  `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or `EOPNOTSUPP`), the executor probes
+- **io_uring** uses one thread and registers ordinary Host pool and peer push
+  ring regions as fixed buffers in pieces of at most 1 GiB. Pieces backed by
+  explicit Linux HugeTLB mappings (`VmFlags: ht`, 2 MiB or 1 GiB pages) bypass
+  `IORING_REGISTER_BUFFERS` and start on the unregistered direct `O_DIRECT`
+  path — avoiding Linux 5.10's quadratic kernel CPU stall across HugeTLB iovecs
+  at startup while retaining the bounce fallback if `O_DIRECT` later returns
+  `EFAULT`. This routing applies unconditionally across Linux kernels to keep a
+  single execution path without kernel-version gating, and `/proc/self/smaps` is
+  consulted only after `/proc/self/maps` shows a non-anonymous VMA
+  (`dev != 00:00` or `inode != 0`) overlapping the queried ranges so ordinary
+  anonymous Host pools skip page-table walks at startup. If `/proc/self/smaps` cannot be opened or read,
+  unverified pieces also route to unregistered `O_DIRECT` with a warning rather
+  than risking a fixed-buffer registration stall, while the staging ring stays
+  on ordinary pages. When the Host pool is HugeTLB-backed, the peer
+  push staging ring also allocates 2 MiB HugeTLB pages when available (falling
+  back to standard anonymous pages with a warning if the HugeTLB pool is
+  exhausted). Each
+  request stays within one piece. If bulk registration of non-HugeTLB pieces
+  fails with a policy or mapping error (`EFAULT`, `ENOMEM`, `EINVAL`, `E2BIG`, `EPERM`, or
+  `EOPNOTSUPP`), the executor probes
   the first 4 KiB of each piece, routes `EFAULT` pieces through a shared
   `memfd`-backed bounce pool (`queue_depth × max_io_bytes`), probes the bounce
   pool independently (so kernels rejecting `MAP_SHARED` fixed registration keep
