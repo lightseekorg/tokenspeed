@@ -881,6 +881,7 @@ def test_dsa_fp8_logits_empty_tiles_graph_replay(device, explicit_rows, page_siz
             row_bytes=dim + 4,
             page_stride_bytes=page_size * (dim + 4),
             max_seq_len=width,
+            block_base=0,
             num_heads=heads,
             head_dim=dim,
             UE8M0=index_k_scale_ue8m0(),
@@ -1886,3 +1887,252 @@ def test_triton_topk_lengths_and_strides_do_not_recompile(device, cols):
     ):
         for width, rows in zip(widths, (5, 3, 7), strict=True):
             run(width, rows, 2, 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_triton_fp8_prefill_topk_scores_keys_past_the_grid_y_limit() -> None:
+    """A workspace of more than 65,535 key blocks of 64 still scores every
+    key: the best key sits in the last block."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import dsa_prefill_topk_fp8
+
+    device, page_size = "cuda", 64
+    index_k = torch.zeros(2 * page_size, 128, device=device)
+    index_k[page_size] = 1.0
+    packed, _ = _pack_index_k_cache(index_k, page_size)
+    keys = 65_536 * 64 + 7
+    slots = torch.zeros(keys, dtype=torch.int64, device=device)
+    slots[-1] = page_size
+    q = torch.ones(1, 4, 128, dtype=torch.bfloat16, device=device)
+    positions, lens = dsa_prefill_topk_fp8(
+        q,
+        packed,
+        torch.ones(1, 4, device=device),
+        slots,
+        torch.zeros(1, dtype=torch.int32, device=device),
+        torch.full((1,), keys, dtype=torch.int32, device=device),
+        page_size=page_size,
+        topk=1,
+        softmax_scale=1.0,
+    )
+    assert lens.tolist() == [1]
+    assert positions.tolist() == [[keys - 1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize("cols", [64, 32_768])
+def test_triton_topk_rows_past_int32_element_offsets(cols: int) -> None:
+    """Row 2 of the FP32 logits starts at element 2**31; both the sort
+    (narrow) and radix (wide) selections, and the forced-candidate marking,
+    read and write it where it is.
+
+    The 2**30 row stride fits int32, as serving strides do, so row 2's offset
+    overflows unless the kernels widen the row index. FP32 is the only logits
+    dtype they take, so the span is 8 GB; only its three rows are touched,
+    and it is returned to the device before the test ends so no worker keeps
+    it cached.
+    """
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        _topk_with_padding,
+        mark_forced_initial_local_logits,
+    )
+
+    rows, row_stride, topk = 3, 2**30, 4
+    storage = torch.empty((rows - 1) * row_stride + cols, device="cuda")
+    logits = storage.as_strided((rows, cols), (row_stride, 1))
+    generator = torch.Generator(device="cuda").manual_seed(cols)
+    logits.copy_(
+        torch.rand(rows, cols, generator=generator, device="cuda")
+        .argsort(dim=1)
+        .float()
+    )
+    selected = _topk_with_padding(logits, topk, seq_lens=None, enable_pdl=False)
+    expected = logits.topk(topk, dim=1).indices.int()
+    assert torch.equal(selected.sort(dim=1).values, expected.sort(dim=1).values)
+    mark_forced_initial_local_logits(
+        logits,
+        torch.full((rows,), cols, dtype=torch.int32, device="cuda"),
+        initial_tokens=1,
+        local_tokens=1,
+    )
+    assert torch.isinf(logits[:, [0, -1]]).all()
+    torch.cuda.synchronize()
+    del storage, logits
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_triton_radix_sort_rows_past_int32_element_offsets() -> None:
+    """The radix selection's final sort reads and writes row 2 at element
+    2**31, as it does at row 2**20 of a topk-2048 decode batch.
+
+    Its selected values and indices share one row stride; here both live in
+    one 8 GB int32 span, the values at a row's start and the indices just
+    after, and the sort writes its output over the indices. Only the three
+    rows are touched, and the span is returned to the device before the test
+    ends so no worker keeps it cached.
+    """
+    from tokenspeed_kernel.ops.attention.dsa._triton import topk as impl
+
+    rows, stride, topk, cols = 3, 2**30, 4, 8
+    storage = torch.empty(
+        (rows - 1) * stride + 2 * topk, dtype=torch.int32, device="cuda"
+    )
+    values = storage.view(torch.float32).as_strided((rows, topk), (stride, 1))
+    indices = storage.as_strided((rows, topk), (stride, 1), topk)
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    expected_values = torch.rand(rows, topk, device="cuda", generator=generator)
+    selected = torch.rand(rows, cols, device="cuda", generator=generator).argsort(dim=1)
+    selected = selected[:, :topk].int()
+    values.copy_(expected_values)
+    indices.copy_(selected)
+    impl._dsa_radix_sort_selected_kernel[(rows,)](
+        values,
+        indices,
+        indices,
+        stride,
+        n_cols_padded=cols,
+        topk=topk,
+        ENABLE_PDL=False,
+        num_warps=1,
+    )
+    order = expected_values.argsort(dim=1, descending=True)
+    assert torch.equal(indices, selected.gather(1, order))
+    torch.cuda.synchronize()
+    del storage, values, indices
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_triton_fp8_decode_topk_queries_past_int32_element_offsets() -> None:
+    """With 64 heads of 128 channels, query row 262144 starts at element
+    2**31; its scores read that row, as a batch of only that row does.
+
+    The query is 4 GB of BF16 with only its last row nonzero, and it is
+    returned to the device before the test ends.
+    """
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import dsa_decode_topk_fp8
+
+    device, heads, dim, page_size, topk = "cuda", 64, 128, 64, 4
+    tokens = (1 << 31) // (heads * dim) + 1
+    q = torch.zeros((tokens, heads, dim), device=device, dtype=torch.bfloat16)
+    generator = torch.Generator(device=device).manual_seed(7)
+    q[-1] = torch.randn((heads, dim), device=device, generator=generator).to(q.dtype)
+    weights = torch.rand((tokens, heads), device=device, generator=generator)
+    packed, _ = _pack_index_k_cache(
+        torch.randn((page_size, dim), device=device, generator=generator).to(
+            torch.bfloat16
+        ),
+        page_size,
+    )
+    seq_lens = torch.zeros(tokens, device=device, dtype=torch.int32)
+    seq_lens[-1] = page_size
+    block_table = torch.zeros((tokens, 1), device=device, dtype=torch.int32)
+
+    def topk_of(rows: slice, q, weights):
+        slots, lens = dsa_decode_topk_fp8(
+            q[rows],
+            packed,
+            weights[rows],
+            seq_lens[rows],
+            block_table[rows],
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=dim**-0.5,
+        )
+        return slots[-1].sort().values, lens[-1]
+
+    expected = topk_of(slice(tokens - 1, tokens), q, weights)
+    actual = topk_of(slice(0, tokens), q, weights)
+    torch.cuda.synchronize()
+    assert int(actual[1]) == topk
+    assert torch.equal(actual[0], expected[0])
+    del q, weights
+    torch.cuda.empty_cache()
+
+
+def _big_offset_device() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_properties(0).total_memory >= 40 << 30
+    )
+
+
+@pytest.mark.skipif(not _big_offset_device(), reason="needs a 40 GB GPU")
+def test_local_topk_to_global_slots_rows_past_int32_offsets() -> None:
+    """Local top-k row 2, 2**30 int32 entries apart (an int32 row stride),
+    starts at element 2**31; its slots convert as a batch of that row alone.
+    Only the three rows are touched; the 8 GB span is freed on return."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import (
+        local_topk_to_global_slots,
+    )
+
+    rows, stride, topk = 3, 2**30, 4
+    storage = torch.full(
+        ((rows - 1) * stride + topk,), -1, dtype=torch.int32, device="cuda"
+    )
+    local = storage.as_strided((rows, topk), (stride, 1))
+    local.copy_(torch.tensor([[0, 1, 2, 3]] * rows, dtype=torch.int32))
+    block_table = torch.tensor([[5], [6], [7]], dtype=torch.int32, device="cuda")
+    slots, lens = local_topk_to_global_slots(
+        local_topk_offsets=local, block_table=block_table, block_size=64
+    )
+    alone, _ = local_topk_to_global_slots(
+        local_topk_offsets=local[2:].contiguous(),
+        block_table=block_table[2:],
+        block_size=64,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(slots[2], alone[0])
+    assert slots[2].tolist() == [7 * 64 + i for i in range(topk)]
+    assert lens.tolist() == [topk] * rows
+    del storage, local
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not _big_offset_device(), reason="needs a 40 GB GPU")
+def test_fp8_decode_topk_page_table_rows_past_int32_offsets() -> None:
+    """Request 32768 of a page table with an int32 row stride of 65536 starts
+    at element 2**31; its keys are scored from that row, as a batch of that
+    request alone does. A one-column view keeps the launch to one key block;
+    the 8 GB span is freed on return."""
+    from tokenspeed_kernel.ops.attention.dsa._triton.topk import dsa_decode_topk_fp8
+
+    device, heads, dim, page_size, topk = "cuda", 8, 128, 64, 4
+    rows, row_stride = 32769, 65536
+    storage = torch.empty(
+        ((rows - 1) * row_stride + 1,), dtype=torch.int32, device=device
+    )
+    table = storage.as_strided((rows, 1), (row_stride, 1))
+    table[-1, 0] = 0
+    q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device=device)
+    generator = torch.Generator(device=device).manual_seed(9)
+    q[-1] = torch.randn((heads, dim), device=device, generator=generator).to(q.dtype)
+    weights = torch.rand((rows, heads), device=device, generator=generator)
+    packed, _ = _pack_index_k_cache(
+        torch.randn((page_size, dim), device=device, generator=generator).to(
+            torch.bfloat16
+        ),
+        page_size,
+    )
+    seq_lens = torch.zeros(rows, dtype=torch.int32, device=device)
+    seq_lens[-1] = page_size
+
+    def topk_of(sl: slice, q, weights, table):
+        slots, _ = dsa_decode_topk_fp8(
+            q[sl],
+            packed,
+            weights[sl],
+            seq_lens[sl],
+            table[sl],
+            page_size=page_size,
+            topk=topk,
+            softmax_scale=dim**-0.5,
+        )
+        return slots[-1].sort().values
+
+    expected = topk_of(slice(rows - 1, rows), q, weights, table)
+    actual = topk_of(slice(0, rows), q, weights, table)
+    torch.cuda.synchronize()
+    assert torch.equal(actual, expected)
+    del storage, table, q, weights
+    torch.cuda.empty_cache()

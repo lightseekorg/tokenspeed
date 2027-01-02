@@ -298,6 +298,38 @@ def _mla_pool(
     )
 
 
+def _nemochonk_pool(
+    spec: CachePoolSpec,
+    config: AttnConfig,
+    arena: CacheArena,
+    *,
+    num_layers: int,
+    rank: int,
+    field_layer_offset: int,
+) -> CachePool:
+    from tokenspeed.runtime.layers.attention.kv_cache.hybrid_nemochonk import (
+        HybridNemoChonkTokenToKVPool,
+    )
+
+    softmax_attn = _softmax_config(config, spec.family, DSAConfig)
+    return HybridNemoChonkTokenToKVPool(
+        arena=arena,
+        dtype=config.kv_cache_dtype,
+        model_dtype=config.dtype,
+        quant_method=config.kv_cache_quant_method,
+        kv_lora_rank=softmax_attn.kv_lora_rank,
+        qk_rope_head_dim=softmax_attn.qk_rope_head_dim,
+        layer_num=num_layers,
+        rank=rank,
+        layer_types=spec.layer_types,
+        index_head_dim=softmax_attn.index_head_dim,
+        index_k_format=softmax_attn.index_k_format,
+        index_k_page_size=dsa_kernel_page_size(config),
+        field_layer_offset=field_layer_offset,
+        fp8_packed_scale_floor=softmax_attn.fp8_kv_cache_scale_floor,
+    )
+
+
 def _hybrid_kda_pool(
     spec: CachePoolSpec,
     config: AttnConfig,

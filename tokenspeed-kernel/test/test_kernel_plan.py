@@ -26,6 +26,7 @@ from tokenspeed_kernel.ops.attention.dsa import (
     DSADecodeTopKConfig,
     dsa_decode_topk,
     dsa_plan,
+    dsa_prefill_topk,
     plan_dsa_topk,
 )
 from tokenspeed_kernel.ops.attention.mla import (
@@ -677,3 +678,129 @@ def test_moe_apply_forwards_or_rejects_routing_staged(
     else:
         with pytest.raises(ValueError, match="staged routing"):
             moe_apply(plan, x, w, None, routing_staged=True)
+
+
+def _register_recording_prefill_topk(name, *, priority, traits, features, calls):
+    def prefill_topk(*, q, topk, **kwargs):
+        calls.append(name)
+        slots = torch.zeros((q.shape[0], topk), dtype=torch.int32)
+        return slots, torch.full((q.shape[0],), topk, dtype=torch.int32)
+
+    KernelRegistry.get().register(
+        KernelSpec(
+            name=name,
+            family="attention",
+            mode="dsa_prefill_topk",
+            features=features,
+            solution=name,
+            format_signatures=frozenset(
+                {
+                    format_signature(
+                        q=dense_tensor_format(torch.bfloat16),
+                        weights=dense_tensor_format(torch.float32),
+                    )
+                }
+            ),
+            priority=priority,
+            traits={"logits_dtype": frozenset({torch.float32}), **traits},
+        ),
+        prefill_topk,
+    )
+
+
+def _unplanned_prefill_topk(*, slot_order, batch_invariant):
+    rows = 4
+    return dsa_prefill_topk(
+        torch.zeros(rows, 2, 8, dtype=torch.bfloat16),
+        torch.ones(rows, 2),
+        torch.arange(8, dtype=torch.int64),
+        torch.zeros(rows, dtype=torch.int32),
+        torch.full((rows,), 8, dtype=torch.int32),
+        logits_dtype=torch.float32,
+        topk=3,
+        softmax_scale=1.0,
+        batch_invariant=batch_invariant,
+        index_k_cache=torch.zeros(8, 8, dtype=torch.bfloat16),
+        slot_order=slot_order,
+    )
+
+
+def test_unplanned_sorted_top_k_selects_a_leaf_that_declares_the_order():
+    """A faster leaf silent on slot_order serves "selection" but never
+    "sorted", which falls to the best leaf declaring the order."""
+    calls: list[str] = []
+    _register_recording_prefill_topk(
+        "own_order", priority=19, traits={}, features=frozenset(), calls=calls
+    )
+    _register_recording_prefill_topk(
+        "sorting",
+        priority=1,
+        traits={"slot_order": frozenset({"selection", "sorted"})},
+        features=frozenset(),
+        calls=calls,
+    )
+    _unplanned_prefill_topk(slot_order="selection", batch_invariant=False)
+    _unplanned_prefill_topk(slot_order="sorted", batch_invariant=False)
+    _unplanned_prefill_topk(slot_order="sorted", batch_invariant=False)
+    assert calls == ["own_order", "sorting", "sorting"]
+
+
+def test_unplanned_sorted_top_k_fallback_keeps_the_call_features():
+    """The sorted fallback requires every feature the call does: a faster
+    sorting leaf that cannot keep the selection batch invariant never
+    replaces the one that can."""
+    calls: list[str] = []
+    sorted_order = {"slot_order": frozenset({"selection", "sorted"})}
+    _register_recording_prefill_topk(
+        "own_order_invariant",
+        priority=19,
+        traits={},
+        features=frozenset({"batch_invariant"}),
+        calls=calls,
+    )
+    _register_recording_prefill_topk(
+        "sorting", priority=10, traits=sorted_order, features=frozenset(), calls=calls
+    )
+    _register_recording_prefill_topk(
+        "sorting_invariant",
+        priority=1,
+        traits=sorted_order,
+        features=frozenset({"batch_invariant"}),
+        calls=calls,
+    )
+    _unplanned_prefill_topk(slot_order="sorted", batch_invariant=False)
+    _unplanned_prefill_topk(slot_order="sorted", batch_invariant=True)
+    assert calls == ["sorting", "sorting_invariant"]
+
+
+def test_unplanned_sorted_top_k_honors_overrides_and_declared_orders():
+    """A leaf declaring only "selection" never serves "sorted", and a pinned
+    leaf that cannot sort is refused instead of replaced, even after an
+    unpinned sorted call cached its fallback."""
+    calls: list[str] = []
+    _register_recording_prefill_topk(
+        "selection_only",
+        priority=19,
+        traits={"slot_order": frozenset({"selection"})},
+        features=frozenset(),
+        calls=calls,
+    )
+    # Outranks the sorting leaf, so the unpinned sorted call caches a fallback.
+    _register_recording_prefill_topk(
+        "own_order", priority=10, traits={}, features=frozenset(), calls=calls
+    )
+    _register_recording_prefill_topk(
+        "sorting",
+        priority=1,
+        traits={"slot_order": frozenset({"selection", "sorted"})},
+        features=frozenset(),
+        calls=calls,
+    )
+    _unplanned_prefill_topk(slot_order="selection", batch_invariant=False)
+    _unplanned_prefill_topk(slot_order="sorted", batch_invariant=False)
+    assert calls == ["selection_only", "sorting"]
+    with kernel_override("attention", "dsa_prefill_topk", "selection_only"):
+        with pytest.raises(ValueError, match="cannot serve slot_order='sorted'"):
+            _unplanned_prefill_topk(slot_order="sorted", batch_invariant=False)
+    _unplanned_prefill_topk(slot_order="sorted", batch_invariant=False)
+    assert calls == ["selection_only", "sorting", "sorting"]
