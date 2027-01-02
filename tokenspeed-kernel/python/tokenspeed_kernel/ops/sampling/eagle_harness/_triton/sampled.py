@@ -279,6 +279,9 @@ def _tree_reject_nodes_kernel(
         row = tree + node
         p_row = probas_ptr + row * probas_stride
         child = _next_child(parents, idx, num_nodes, node, node)
+        # A node past the tree is never reached: its target row may be unset.
+        past_tree = (node > 0) & (tl.sum(tl.where(idx == node, parents, 0)) < 0)
+        child = tl.where(past_tree, -1, child)
         accepted = tl.full((), -1, tl.int32)
         greedy = tl.load(top_ks_ptr + row) == 1
         if HAS_Q:
