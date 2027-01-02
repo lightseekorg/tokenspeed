@@ -330,7 +330,7 @@ def test_measure_run_fit_pass_fits_every_part_of_the_newest_config(tmp_path) -> 
         _f,
         _file,
         _records,
-        _slow,
+        _scaled,
     )
 
     from tokenspeed.runtime.execution.drafter.eagle_harness import measure_run
@@ -361,9 +361,9 @@ def test_measure_run_fit_pass_fits_every_part_of_the_newest_config(tmp_path) -> 
         assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
     with open(path) as f:
         fitted = f.read()
-    # Batches 16 and 24 measured again, both disturbed.
-    write("again", _file(4.0, _slow(16), _slow(24)))
-    with pytest.raises(SystemExit, match=r"measure batch sizes \[.*16, 24.*\] again"):
+    # Batch 16 measured again 0.8 times as long: more than 15% below batch 8.
+    write("again", _file(4.0, _scaled(16, 0.8)))
+    with pytest.raises(SystemExit, match=r"measure batch sizes \[8, 16\] again"):
         measure_run.fit_rounds(str(tmp_path))
     with open(path) as f:
         assert f.read() == fitted
@@ -374,9 +374,9 @@ def test_measure_run_round_pass_cut_short_leaves_no_samples(
     tmp_path, monkeypatch
 ) -> None:
     """A round pass whose runs do not all finish removes its engine's sample
-    files (by the header's sweep id), which would read as its batch sizes'
-    newest rounds; another sweep's stay. The engine's header declares the
-    batch sizes the pass serves."""
+    files (by the header's sweep id), which hold a batch size's rounds of
+    some prompt lengths only; another sweep's stay. The engine's header
+    declares the batch sizes the pass serves."""
     import argparse
     import types
 

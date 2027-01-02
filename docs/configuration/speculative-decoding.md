@@ -187,11 +187,19 @@ The round pass times every verify cap per decode graph batch size and
 prompt length (`--round-contexts`) and fits `RUN/cost/round_costs.json`: a
 round of verify width `w` drafting `D` depths at mean context `ctx` takes
 `F_w(ctx) + D * dep(ctx)`. Measure it per (target, draft, GPU, draft shape,
-compute intensity, capture size). `--round-batch-sizes` splits a run across
-GPUs: each part writes its round samples only, and `--pass fit` then fits
-every part's into the file, refusing where more than one batch size's rounds
-were disturbed (it names the batch sizes to measure again). Before each
-decode graph's round the host picks the cap `C` maximizing
+compute intensity, capture size). Run the round pass two times at least,
+at the same `--round-contexts`: each pass writes its own round samples, and
+the fit reads every pass's, each batch size's fastest line per verify width
+and depth (another job on the host makes a pass slow, never fast), with a
+warning where a pass was more than 15% slower. The fit refuses a cost more
+than 15% below the batch size before it (a cost does not fall with the
+batch) and names the two batch sizes to measure again; where measuring them
+again reads the same, a line reads fast: run the round pass two times in a
+new run directory. After a code change that can alter the speed, use a new
+run directory: the fit also reads the older build's samples.
+`--round-batch-sizes` splits a run across GPUs: each part writes its round
+samples only, and `--pass fit` then fits every part's into the file. Before
+each decode graph's round the host picks the cap `C` maximizing
 
 ```text
 rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))

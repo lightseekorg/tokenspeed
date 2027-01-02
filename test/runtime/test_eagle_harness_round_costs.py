@@ -28,7 +28,6 @@ import json
 import logging
 import os
 import random
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -211,18 +210,8 @@ def _scaled(key: int, scale: float) -> list[dict]:
     ]
 
 
-# The default ladder's first keys, and eight keys 8 apart.
+# The default ladder's first keys.
 _LADDER = (1, 2, 4, 8, 16, 24, 32)
-_EIGHT = (8, 16, 24, 32, 40, 48, 56, 64)
-
-
-def _flat(key: int) -> float:
-    return 1.0
-
-
-def _rising(key: int) -> float:
-    """A cost per key, over the fixture's, rising linearly in the batch."""
-    return 1.0 + key / 20.0
 
 
 def test_fit_round_costs_trims_one_sided_slow_rounds() -> None:
@@ -241,142 +230,6 @@ def test_fit_round_costs_trims_one_sided_slow_rounds() -> None:
     for width, (a, b) in entry["verify"].items():
         assert a == pytest.approx(_f(int(width), 0.0), abs=0.02)
         assert b == pytest.approx(1.0, abs=0.01)
-
-
-def test_fit_round_costs_drops_a_key_off_its_neighbours(caplog) -> None:
-    # Batch 16's widths' lines read between batches 8 and 24 instead.
-    records = _records(8) + _slow(16) + _records(24) + _records(32)
-    with caplog.at_level(logging.WARNING):
-        fitted = fit_round_costs(records)
-    assert fitted["graph"]["16"]["verify"] == {}
-    assert fitted["graph"]["16"]["depth"] == pytest.approx([0.5, 0.1])
-    costs = RoundCosts({"version": 1, **fitted})
-    assert costs.verify(16, 2000, 8) == pytest.approx(_f(8, 2000))
-    for key in ("8", "24", "32"):
-        assert sorted(fitted["graph"][key]["verify"]) == ["16", "4", "8"]
-    dropped = [m for m in caplog.messages if "dropped batch size 16's width" in m]
-    assert len(dropped) == 3
-
-
-def test_fit_round_costs_drops_a_first_or_last_key_off_its_neighbours() -> None:
-    """A disturbed first or last key throws the clean keys beside it off the
-    line between their neighbours': it is the one dropped, and every key
-    reads the clean cost."""
-    for bad in (8, 32):
-        records = []
-        for key in (8, 16, 24, 32):
-            records += _slow(key) if key == bad else _records(key)
-        fitted = fit_round_costs(records)
-        widths = {k: sorted(e["verify"], key=int) for k, e in fitted["graph"].items()}
-        assert widths == {
-            str(k): [] if k == bad else ["4", "8", "16"] for k in (8, 16, 24, 32)
-        }
-        costs = RoundCosts({"version": 1, **fitted})
-        for key in (8, 16, 24, 32):
-            assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000))
-    # A limit: of four keys, two slow at one end read as one off at the other.
-    records = sum((_scaled(k, 1.1 if k < 4 else 1.0) for k in (1, 2, 4, 8)), [])
-    fitted = fit_round_costs(records)
-    assert [k for k, e in fitted["graph"].items() if not e["verify"]] == ["8"]
-
-
-def test_fit_round_costs_writes_a_fit_through_a_few_percent_of_noise() -> None:
-    """A few percent of noise on two keys throws the line extrapolated to the
-    end key beside them off, where the keys between are on their
-    neighbours' lines: those are no candidates, and the fit drops the end
-    key's lines or, of four keys, keeps them, with a warning."""
-    for scales, dropped in (
-        ({1: 0.97, 2: 0.97, 4: 1.03, 8: 0.97}, []),
-        ({1: 0.96, 2: 0.96, 4: 0.96, 8: 0.96, 16: 1.04, 24: 0.96, 32: 1.04}, ["32"]),
-    ):
-        records = sum((_scaled(key, scale) for key, scale in scales.items()), [])
-        fitted = fit_round_costs(records)
-        assert [k for k, e in fitted["graph"].items() if not e["verify"]] == dropped
-        costs = RoundCosts({"version": 1, **fitted})
-        for key in scales:
-            assert costs.verify(key, 2000, 8) == pytest.approx(_f(8, 2000), rel=0.05)
-
-
-def _roofline(key: int) -> float:
-    """A roofline's cost per key, over the fixture's: flat up to batch 16,
-    then rising half the batch-16 cost every 10 batches."""
-    return 1.0 + 0.05 * max(key - 16, 0)
-
-
-def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
-    """Where a roofline turns, the knee is off the line across its
-    neighbours' but on both lines of the two keys on either side of it:
-    every key is kept. Through a few percent of noise, a knee reading fast
-    is between those lines (at batch 16, at batch 8 of a roofline turning
-    there, and at batch 24 past a gap in the batch sizes): every key is
-    kept, with a warning. A disturbed knee is on neither: it is dropped."""
-    keys = (1, 2, 4, 8, 16, 32, 64, 128)
-    with caplog.at_level(logging.WARNING):
-        fitted = fit_round_costs(sum((_scaled(k, _roofline(k)) for k in keys), []))
-    assert not caplog.messages
-    costs = RoundCosts({"version": 1, **fitted})
-    for key in keys:
-        assert costs.verify(key, 2000, 8) == pytest.approx(_roofline(key) * _f(8, 2000))
-    noise = {1: 0.96, 2: 0.96, 4: 1.04, 8: 0.96, 16: 0.96, 24: 1.04, 32: 0.96}
-    knee8 = (1.0, 0.96, 1.04, 1.0, 0.96, 1.04, 1.0)
-    for costs_of in (
-        {k: _roofline(k) * s for k, s in noise.items()},
-        {k: (1.0 + 0.1 * max(k - 8, 0)) * s for k, s in zip(noise, knee8)},
-        dict(
-            zip(
-                (1, 2, 4, 8, 24, 32, 40, 48),
-                (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2),
-            )
-        ),
-    ):
-        caplog.clear()
-        records = sum((_scaled(k, c) for k, c in costs_of.items()), [])
-        with caplog.at_level(logging.WARNING):
-            costs = RoundCosts({"version": 1, **fit_round_costs(records)})
-        assert any(m.endswith("knee: kept") for m in caplog.messages)
-        for key, c in costs_of.items():
-            assert costs.verify(key, 2000, 8) == pytest.approx(c * _f(8, 2000))
-    for scale in (1.5, 2.0):
-        records = []
-        for key in keys:
-            records += _scaled(key, _roofline(key) * (scale if key == 16 else 1.0))
-        fitted = fit_round_costs(records)
-        assert [k for k, e in fitted["graph"].items() if not e["verify"]] == ["16"]
-        assert fitted["graph"]["16"]["depth"] is None
-        costs = RoundCosts({"version": 1, **fitted})
-        for key in keys:
-            if key != 16:
-                assert costs.verify(key, 2000, 8) == pytest.approx(
-                    _roofline(key) * _f(8, 2000)
-                )
-
-
-def test_fit_round_costs_keeps_a_roofline_turning_between_keys(caplog) -> None:
-    """A roofline turning between two keys leaves them off their neighbours'
-    lines, each on the line of the two keys beyond it, those lines crossing
-    between them: every key is kept, with a warning. With one key only
-    beyond them, a disturbed key reads the same: the fit refuses, naming the
-    keys to measure again and, should they read alike, another batch size
-    near them, and that batch size clears it."""
-    eight = (1, 2, 4, 8, 16, 32, 64, 128)
-    for keys, turn in ((_LADDER, 10), (eight, 20), (eight, 10)):
-        caplog.clear()
-        records = sum((_scaled(k, max(1.0, k / turn)) for k in keys), [])
-        with caplog.at_level(logging.WARNING):
-            costs = RoundCosts({"version": 1, **fit_round_costs(records)})
-        assert any(m.endswith("knee: kept") for m in caplog.messages)
-        for key in keys:
-            cost = max(1.0, key / turn) * _f(8, 2000)
-            assert costs.verify(key, 2000, 8) == pytest.approx(cost)
-    records = sum((_scaled(k, max(1.0, k / 48)) for k in eight), [])
-    with pytest.raises(ValueError, match="again; .* another batch size near 32 and 64"):
-        fit_round_costs(records)
-    costs = RoundCosts(
-        {"version": 1, **fit_round_costs(records + _file(1.0, _scaled(48, 1.0)))}
-    )
-    for key in (*eight, 48):
-        cost = max(1.0, key / 48) * _f(8, 2000)
-        assert costs.verify(key, 2000, 8) == pytest.approx(cost)
 
 
 def _two(key: int, short: float, long: float, seed: int = 0) -> list[dict]:
@@ -401,312 +254,15 @@ def _two(key: int, short: float, long: float, seed: int = 0) -> list[dict]:
     ]
 
 
-# A roofline turning between batches 8 and 16 on _LADDER (max(1, key / 10)),
-# and a knee at batch 24 past a gap in the batch sizes through a few percent
-# of noise.
-_TURN_10 = (1.0, 1.0, 1.0, 1.0, 1.6, 2.4, 3.2)
-_KNEE_24 = (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2)
-
-
-@pytest.mark.parametrize(
-    "keys, short, long",
-    [
-        # A turn at the longer context; the shorter one flat, a little slow
-        # at the first keys, or falling a little.
-        (_LADDER, (1.0,) * 7, _TURN_10),
-        (_LADDER, (1.02, 1.02, 1.015, 1.0, 1.0, 1.0, 1.0), _TURN_10),
-        (_LADDER, (1.04, 1.04, 1.03, 1.02, 1.01, 1.0, 0.998), _TURN_10),
-        # A knee at batch 24 past a gap in the batch sizes at the longer
-        # context; the shorter one flat, or through a few percent of noise.
-        ((1, 2, 4, 8, 24, 32, 40, 48), (1.0,) * 8, _KNEE_24),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            (1.0, 1.0, 1.03, 0.97, 1.0, 1.0, 1.0, 1.0),
-            _KNEE_24,
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.01, 1.0, 1.0, 1.0),
-            _KNEE_24,
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            (1.0, 1.0, 1.03, 0.97, 0.97, 1.0, 1.0, 1.0),
-            _KNEE_24,
-        ),
-        # Rooflines turning at other batches at the two contexts (about 29
-        # and 20, and 20 and 14): the knee at the longer context is on the
-        # line before it at the shorter one, which the line after it crosses
-        # before the next key.
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            tuple(max(12, 1 + 0.375 * k) / 12 for k in (1, 2, 4, 8, 24, 32, 40, 48)),
-            tuple(max(12, 0.75 * k - 3) / 12 for k in (1, 2, 4, 8, 24, 32, 40, 48)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            tuple(max(75, 3.75 * k) / 75 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-        ),
-        # The shorter context's roofline turning at the key after the knee
-        # at the longer one (24), or just past it (26): the line after the
-        # knee meets the line before it at that key.
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            tuple(max(1, 1 + 0.025 * (k - 24)) for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            tuple(max(1, k / 26) for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-        ),
-        # Past a gap in the batch sizes, the key after the line after the
-        # knee above that line (the shorter context turning at about 27, past
-        # the key after the knee), on a rising line with the key after it.
-        (
-            (1, 2, 4, 8, 16, 24, 32, 64, 96),
-            tuple(
-                1.01 if k == 4 else max(1, k / 27)
-                for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)
-            ),
-            tuple(max(1, 10.875 * k / 150) for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)),
-        ),
-    ],
-)
-def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
-    caplog, keys, short, long
-) -> None:
-    """A short context's cost is often flat in the batch (launch-bound)
-    where a longer context's roofline turns, or turns at another batch:
-    keys off their neighbours' lines at the longer context only, at a knee
-    or a turn there, are kept, with a warning."""
-    _assert_kept(caplog, keys, short, long)
-
-
-@pytest.mark.parametrize("seed", range(8))
-def test_fit_round_costs_keeps_a_knee_whose_next_key_meets_the_line_before(
-    caplog, seed
-) -> None:
-    """The shorter context's roofline turning past the key after the knee
-    at the longer one (about 34 and 20): the line after the knee meets the
-    line before it at that key, kept through the fit's rounding for any
-    sampled contexts."""
-    keys = (1, 2, 4, 8, 24, 32, 40, 48)
-    short = tuple(max(1, k / 34) for k in keys)
-    long = tuple(max(12, 0.75 * k - 3) / 12 for k in keys)
-    _assert_kept(caplog, keys, short, long, seed)
-
-
-@pytest.mark.parametrize("seed", range(8))
-def test_fit_round_costs_keeps_a_roofline_turning_at_a_key(caplog, seed) -> None:
-    """Rooflines turning at batch 24 at the shorter context and at 10 at the
-    longer one, past a gap in the batch sizes: the lines beside batches 8
-    and 24 cross at batch 24 at the shorter context, kept through the fit's
-    rounding for any sampled contexts."""
-    keys = (1, 2, 4, 8, 24, 32, 40, 48)
-    short = tuple(max(1, k / 24) for k in keys)
-    long = tuple(max(1, k / 10) for k in keys)
-    _assert_kept(caplog, keys, short, long, seed)
-
-
-@pytest.mark.parametrize(
-    "keys, short, long",
-    [
-        # The line after the knee at the shorter context below its value by
-        # _OFF_NEIGHBOURS exactly (17 / 20 and 25.5 / 30).
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            tuple(max(20, 23 * k / 32) / 20 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-            tuple(max(25, 29 * k / 16) / 25 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            tuple(v / 30 for v in (30, 30, 30, 30, 30, 30, 34.5, 39)),
-            tuple(v / 41.5 for v in (41.5, 41.5, 41.5, 41.5, 48, 72, 96, 120)),
-        ),
-        # Past a gap in the batch sizes, the key after the line after the
-        # knee above that line by _OFF_NEIGHBOURS exactly (at width 8).
-        (
-            (1, 2, 4, 8, 16, 24, 32, 64, 96),
-            (1.0,) * 6 + (1.233, 2.48975, 3.7465),
-            tuple(max(1, 10.875 * k / 150) for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)),
-        ),
-        # The shorter context's cost stepping down by _OFF_NEIGHBOURS exactly
-        # at the knee at the longer one (past a gap in the batch sizes), or
-        # at the key after a turn there.
-        ((1, 2, 4, 8, 24, 32, 40, 48), (1.0,) * 4 + (0.85,) * 4, _KNEE_24),
-        (_LADDER, (1.0,) * 4 + (0.85,) * 3, _TURN_10),
-    ],
-)
-def test_fit_round_costs_keeps_a_knee_at_the_bounds_of_its_checks(
-    caplog, keys, short, long
-) -> None:
-    """A roofline's knee or turn with its lines at the bounds of the checks
-    (``_OFF_NEIGHBOURS`` exactly) is kept, whatever the fit's rounding of
-    the sampled contexts."""
-    for seed in range(20):
-        caplog.clear()
-        _assert_kept(caplog, keys, short, long, seed)
-
-
-@pytest.mark.parametrize("top, key, scale", [(256, 248, 1.011), (128, 112, 1.025)])
-def test_fit_round_costs_keeps_a_knee_through_noise_at_a_high_key(
-    caplog, top, key, scale
-) -> None:
-    """Rooflines turning at about 26 at the shorter context and 14 at the
-    longer one on the default batch sizes up to ``top``, the shorter
-    context's cost at one high key a few percent slow: the knee's checks
-    read the keys near it only, and the fit keeps it."""
-    keys = (1, 2, 4, *range(8, top + 1, 8))
-    short = tuple(max(1, k / 26) * (scale if k == key else 1.0) for k in keys)
-    long = tuple(max(1, 10.875 * k / 150) for k in keys)
-    for seed in range(8):
-        caplog.clear()
-        _assert_kept(caplog, keys, short, long, seed)
-
-
-def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
-    """Fit ``_two``'s records of ``keys`` (of ``seed``): the knee is kept,
-    with a warning, and each key's cost is on its contexts' lines."""
-    records = sum((_two(k, s, l, seed) for k, s, l in zip(keys, short, long)), [])
-    with caplog.at_level(logging.WARNING):
-        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
-    assert any(m.endswith("knee: kept") for m in caplog.messages)
-    for key, s, l in zip(keys, short, long):
-        y0 = s * _f(8, 1000.0)
-        cost = y0 + (l * _f(8, 4000.0) - y0) / 3.0
-        assert costs.verify(key, 2000, 8) == pytest.approx(cost)
-
-
-@pytest.mark.parametrize(
-    "keys, short, long",
-    [
-        # The shorter context's cost falling by more than _OFF_NEIGHBOURS
-        # between or past the keys the longer context's roofline turns
-        # between (in a step, on a line, or past the turn), or past a knee
-        # there.
-        (_LADDER, (1.0, 1.0, 1.0, 1.0, 0.8, 0.8, 0.8), _TURN_10),
-        (_LADDER, tuple(1 - 0.02 * key for key in _LADDER), _TURN_10),
-        (_LADDER, (1.18, 1.18, 1.18, 1.18, 1.18, 0.99, 0.8), _TURN_10),
-        (_LADDER, (1.15, 1.15, 1.15, 1.15, 1.25, 1.05, 0.85), _TURN_10),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 0.84, 0.8, 0.8),
-            _KNEE_24,
-        ),
-        # In a step by a little more than _OFF_NEIGHBOURS (15.0001%), at the
-        # key after the turn or at the knee.
-        (_LADDER, (1.0,) * 4 + (0.849999,) * 3, _TURN_10),
-        ((1, 2, 4, 8, 24, 32, 40, 48), (1.0,) * 4 + (0.849999,) * 4, _KNEE_24),
-        # A slow flat block past a knee across a gap in the batch sizes at
-        # the longer context, the shorter one flat.
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            (1.0,) * 8,
-            (1.0, 1.0, 1.03, 0.97, 1.0, 1.29, 1.291, 1.29),
-        ),
-        # A slow end block past a knee at batch 24 at the longer context
-        # (max(1, key / 20)), a step at the shorter one.
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.2, 1.2),
-            (1.0, 1.0, 1.0, 1.0, 1.2, 1.92, 2.4, 2.88),
-        ),
-        # A knee at batch 16 at the longer context (max(150, 10.875 * key)
-        # / 150); at the shorter one, a cost falling into a dip past it, or
-        # a slow flat end block from the key after the next.
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            (1.18, 1.18, 1.18, 1.11, 1.0, 0.89, 1.0, 1.11),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.04, 1.33, 1.33, 1.33),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.02, 1.29, 1.29, 1.29),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-        ),
-        # A slow end block from the key after the next, a little up at its
-        # second key, or flat to the fit's rounding.
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.21, 1.2),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.21),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.04, 1.33, 1.38, 1.33),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 1.04, 1.33, 1.38),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            (1.0, 1.0, 1.0, 1.0, 1.0, 0.9999999999, 1.2, 1.2000000001, 1.2),
-            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
-        ),
-        # A knee at batch 16 at the longer context; at the shorter one, a
-        # cost falling by more than _OFF_NEIGHBOURS past the keys the knee's
-        # checks read (48 to 56, or to 56 and on to 64), the keys beside the
-        # fall within _OFF_NEIGHBOURS of their neighbours' lines.
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72),
-            (1.0,) * 6 + (1.2, 1.4, 1.52, 1.26, 1.26, 1.26),
-            tuple(
-                max(1, 0.0725 * k) for k in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72)
-            ),
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80),
-            tuple(v / 13 for v in (13,) * 6 + (15.6, 18.2, 19.76, 16.38, 13, 13, 13)),
-            tuple(
-                max(1, 10.875 * k / 150)
-                for k in (1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80)
-            ),
-        ),
-        # Three keys, the last at half the cost of the one before it.
-        ((8, 16, 24), (1.0, 2.0, 1.0), (1.0, 2.0, 1.0)),
-    ],
-)
-def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
-    keys, short, long
-) -> None:
-    """A cost does not fall with the batch, and a slow block is no knee, at
-    any context: where the longer context's roofline reads as turning, the
-    shorter context's cost falling by more than ``_OFF_NEIGHBOURS`` from key
-    to key there or past it, or the longer one's a slow flat block past a
-    knee, or the shorter one's stepping, falling into a dip or flat in a slow
-    block past a knee at the longer one, the fit refuses; as it does for a
-    cost falling by more than that of too few keys to tell a knee."""
-    records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
-    with pytest.raises(ValueError, match="again"):
-        fit_round_costs(records)
-
-
 @pytest.mark.parametrize("key", [128, 160, 200, 240])
 @pytest.mark.parametrize("context", ["short", "long"])
-def test_fit_round_costs_refuses_a_cost_falling_far_past_a_knee(
+def test_fit_round_costs_refuses_a_cost_falling_on_a_roofline(
     caplog, key, context
 ) -> None:
     """Rooflines turning at about 26 at the shorter context and 14 at the
     longer one on the default batch sizes up to 256, one context's cost
-    falling by 18% to ``key``, far past the keys the knee's checks read, and
-    rising on its roofline from there (no key off its neighbours' lines
-    there): the fit refuses, naming the two keys of the fall, and warns of
-    no knee kept."""
+    falling by 18% to ``key`` and rising on its roofline from there: the fit
+    refuses, naming the two keys of the fall, with no warning."""
     keys = (1, 2, 4, *range(8, 257, 8))
     shapes = {
         "short": lambda k: max(1, k / 26),
@@ -765,230 +321,6 @@ def test_fit_round_costs_keeps_a_cost_falling_by_off_neighbours_exactly(
         assert costs.verify(key, 8000, 8) == pytest.approx(long)
     with pytest.raises(ValueError, match=r"measure batch sizes \[8, 16\] again"):
         fit_round_costs(_at_two_contexts({8: first, 16: fallen}))
-
-
-# Batch sizes past a gap after batch 32, through 56 and 64.
-_GAP_56 = (1, 2, 4, 8, 16, 24, 32, 48, 56)
-_GAP_64 = (*_GAP_56, 64)
-
-
-@pytest.mark.parametrize(
-    "keys, short",
-    [
-        # From the key after the next, flat or up a little at its second key.
-        ((1, 2, 4, 8, 16, 24, 32, 40, 48), (1.0,) * 6 + (1.2, 1.2, 1.2)),
-        ((1, 2, 4, 8, 16, 24, 32, 40, 48), (1.0,) * 6 + (1.2, 1.201, 1.2)),
-        ((1, 2, 4, 8, 16, 24, 32, 40), (1.0,) * 6 + (1.2, 1.2)),
-        ((1, 2, 4, 8, 16, 24, 32, 40), (1.0,) * 6 + (1.2, 1.201)),
-        # Past a key a little slow, flat or up a little at its second key
-        # (by the fit's rounding or by less than 1%), with a key past it on
-        # the block or not.
-        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.8, 1.8)),
-        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.8000000001, 1.8)),
-        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.801, 1.8)),
-        (_GAP_56, (1.0,) * 6 + (1.16, 1.75, 1.75)),
-        (_GAP_56, (1.0,) * 6 + (1.16, 1.75, 1.76)),
-        (_GAP_56, (1.0,) * 6 + (1.18, 1.75, 1.75)),
-        (_GAP_64, (1.0,) * 6 + (1.16, 1.75, 1.75, 1.75)),
-        (_GAP_64, (1.0,) * 6 + (1.16, 1.75, 1.76, 1.75)),
-        # Up 1% at its second key, from each key past the knee through the
-        # fourth, past a key a little slow or not.
-        (_GAP_64, (1.0,) * 5 + (1.8, 1.818, 1.8, 1.8, 1.8)),
-        (_GAP_64, (1.0,) * 5 + (1.18, 1.8, 1.818, 1.8, 1.8)),
-        (_GAP_64, (1.0,) * 6 + (1.18, 1.8, 1.818, 1.8)),
-        (_GAP_64, (1.0,) * 7 + (1.18, 1.8, 1.818)),
-    ],
-)
-def test_fit_round_costs_refuses_a_flat_slow_end_block_past_a_knee(keys, short) -> None:
-    """A slow end block past a knee at the longer context (max(150, 10.875
-    * key) / 150), from any key after it, flat at the shorter one or up a
-    little at its second key, is no roofline turning there, a key a little
-    slow before it or not, whatever the fit's rounding of the sampled
-    contexts: the fit refuses."""
-    long = tuple(max(150, 10.875 * k) / 150 for k in keys)
-    for seed in range(20):
-        records = sum((_two(k, s, l, seed) for k, s, l in zip(keys, short, long)), [])
-        with pytest.raises(ValueError, match="again"):
-            fit_round_costs(records)
-
-
-@pytest.mark.parametrize(
-    "slow, scale", [((24, 32), 1.25), ((16,), 1.15), ((1,), 0.83), ((32,), 0.83)]
-)
-def test_fit_round_costs_reads_keys_disturbed_at_an_end_as_no_turn(slow, scale) -> None:
-    """Keys disturbed at or near an end of a flat cost, the keys beside them
-    on their neighbours' lines, are no roofline turning between keys: the fit
-    refuses, naming the keys to measure again, and no other batch size."""
-    records = sum((_scaled(k, scale if k in slow else 1.0) for k in _LADDER), [])
-    with pytest.raises(ValueError, match="again") as raised:
-        fit_round_costs(records)
-    assert "another batch size" not in str(raised.value)
-
-
-@pytest.mark.parametrize(
-    "scales",
-    [
-        {1: 1.0, 8: 1.0, 64: 4.0},
-        {1: 1.0, 2: 1.0, 64: 3.0, 128: 6.0},
-        # A wiggle, down by less than _OFF_NEIGHBOURS past its top.
-        {8: 1.0, 16: 2.0, 24: 1.8},
-        # _rising, one key 1.1 times as slow.
-        {8: 1.4, 16: 1.8 * 1.1, 24: 2.2, 32: 2.6},
-        {1: 1.05, 2: 1.1 * 1.1, 4: 1.2, 8: 1.4},
-    ],
-)
-def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None:
-    """Three keys, or four with no key clearly to drop (a roofline's knee, a
-    key disturbed a little, or a wiggle not falling by more than
-    ``_OFF_NEIGHBOURS``), cannot tell which: every line is kept, with a
-    warning. Two keys are not checked against each other's lines."""
-    records = sum((_scaled(key, scale) for key, scale in scales.items()), [])
-    with caplog.at_level(logging.WARNING):
-        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
-    assert any(m.endswith("knee: kept") for m in caplog.messages)
-    for key, scale in scales.items():
-        assert costs.verify(key, 2000, 8) == pytest.approx(scale * _f(8, 2000))
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        fitted = fit_round_costs(_records(8) + _slow(16))
-    assert not caplog.messages
-    costs = RoundCosts({"version": 1, **fitted})
-    assert costs.verify(16, 2000, 8) == pytest.approx(2 * _f(8, 2000))
-
-
-@pytest.mark.parametrize(
-    "keys, shape, slow, scale",
-    [
-        (_EIGHT, _flat, (24, 32), 2.0),
-        (_EIGHT, _flat, (56, 64), 2.0),
-        (_EIGHT, _flat, (24, 32, 40), 2.0),
-        (_EIGHT, _flat, (24, 32, 40), 3.0),
-        (_EIGHT, _rising, (16, 24), 2.0),
-        (_EIGHT, _rising, (32, 40, 48), 2.0),
-        (_LADDER, _flat, (8, 16, 24), 2.0),
-        (_LADDER, _flat, (24, 32), 1.5),
-        (_LADDER, _rising, (24, 32), 1.5),
-        (_LADDER, _flat, (1, 2, 4), 2.0),
-        (_LADDER, _rising, (16, 24, 32), 2.0),
-        (_LADDER, _flat, (16, 24, 32), 1.5),
-        ((*_LADDER, 48, 64), _flat, (32, 48, 64), 1.5),
-        ((1, 2, 4, 8, 16, 32, 64, 128), _rising, (32, 64, 128), 1.5),
-        (_EIGHT, _flat, (8, 16, 24), 2.0),
-        (_EIGHT, _rising, (48, 56, 64), 2.0),
-        (_LADDER, _flat, (24, 32), 1.25),
-        (_LADDER, _flat, (16,), 1.15),
-        (_LADDER, _flat, (8, 24), 1.15),
-        ((1, 2, 4, 8, 16, 32, 64, 128), _roofline, (16, 32, 64), 1.5),
-        (_EIGHT, _flat, (16, 24, 32), 1.3),
-        (_LADDER, _roofline, (16,), 1.25),
-        # A slow last key on a roofline and a fast key before it read as a
-        # roofline turning before them: measured again, they clear it.
-        (_LADDER, _roofline, (32,), 1.5),
-        (_LADDER, _roofline, (32,), 1.3),
-        (_LADDER, _roofline, (24,), 0.86),
-        # Two keys off a rising line (20 + key), one slow and one fast: the
-        # lines beside them are one line, which crosses no other.
-        (_LADDER, lambda key: (20 + key) / 21, (8, 16), (32 / 28, 31 / 36)),
-        # A slow first block, its cost falling into the clean keys, a key
-        # reading fast two keys past a slow one (no turn), and a slow flat
-        # block past a knee across a gap in the batch sizes (through a
-        # little noise too).
-        (_LADDER, _flat, (1, 2, 4), (1.56, 1.47, 1.45)),
-        (_LADDER, _flat, (1, 2, 4), (1.648, 1.552, 1.552)),
-        (_LADDER, _flat, (1, 2, 4), (2.2, 2.0, 1.6)),
-        (_LADDER, _roofline, (2, 8), (1.1, 0.8)),
-        (
-            (1, 2, 4, 8, 16, 32, 64, 128),
-            _flat,
-            (1, 2, 4, 8),
-            (1.45, 1.45 * 1.025, 1.45 * 0.975, 1.45),
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
-            (32, 40, 48),
-            1.29,
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
-            (32, 40, 48),
-            (1.28, 1.30, 1.29),
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
-            (32, 40, 48),
-            (1.29, 1.291, 1.29),
-        ),
-        # Fast keys near a roofline's knee are no knee: a dip beside it, a dip
-        # on a rising line, a roofline turning at batch 12, _roofline through
-        # a few percent of noise, and a key before a slow end block (past a
-        # gap in the batch sizes, of a shallower line, and on the default
-        # ladder's first keys).
-        (_LADDER, _roofline, (8,), 0.75),
-        (_LADDER, _rising, (8,), 0.75),
-        (_LADDER, lambda key: max(1.0, key / 12.0), (1, 2, 4), 1.5),
-        (
-            _LADDER,
-            lambda key: _roofline(key) * {4: 1.02, 8: 0.98, 16: 1.04}.get(key, 1.0),
-            (24,),
-            1.15,
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            lambda key: 1.0 + 0.02 * max(key - 8, 0),
-            (32, 40, 48),
-            1.35,
-        ),
-        (
-            (1, 2, 4, 8, 24, 32, 40, 48),
-            lambda key: 1.0 + 0.018 * max(key - 8, 0),
-            (32, 40, 48),
-            1.35,
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            lambda key: 1.0 + 0.02 * max(key - 8, 0),
-            (24, 32, 40, 48),
-            1.35,
-        ),
-        (
-            (1, 2, 4, 8, 16, 24, 32, 40, 48),
-            lambda key: 1.0 + 0.02 * max(key - 8, 0),
-            (24, 32, 40, 48),
-            1.4,
-        ),
-    ],
-)
-def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
-    keys, shape, slow, scale
-) -> None:
-    """Keys side by side one run measured disturbed alike, or a key
-    disturbed so little it is on its side's line: no key is clearly the one
-    to drop (a clean key whose drop leaves the rest on each other's lines is
-    on its other side's line, below the line of the keys beside it, as no
-    slower key is, or one of two such keys): the fit refuses, naming the
-    keys from the first off its neighbours', whose drop does or beside a
-    candidate to the last, through the nearer end when the key beyond on
-    one side is off the line of the two beyond on the other (a disturbed end
-    block), and from an end two keys further: the disturbed ones among
-    them. Measured again in a newer file, they clear it."""
-    scales = dict(
-        zip(slow, scale if isinstance(scale, tuple) else (scale,) * len(slow))
-    )
-    records = []
-    for key in keys:
-        records += _scaled(key, shape(key) * scales.get(key, 1.0))
-    with pytest.raises(ValueError, match="again") as raised:
-        fit_round_costs(records)
-    named = re.search(r"measure batch sizes \[([\d, ]+)\] again", str(raised.value))
-    again = [int(key) for key in named.group(1).split(", ")]
-    assert set(slow) <= set(again)
-    newer = _file(1.0, *(_scaled(key, shape(key)) for key in again))
-    costs = RoundCosts({"version": 1, **fit_round_costs(records + newer)})
-    for key in keys:
-        assert costs.verify(key, 2000, 8) == pytest.approx(shape(key) * _f(8, 2000))
 
 
 def test_round_costs_interpolate_between_keys() -> None:
@@ -1134,26 +466,37 @@ def _file(time: float, *parts: list[dict], **header) -> list[dict]:
     return [{"t": "h", "time": time, "config": _CONFIG, **header}, *rounds]
 
 
-def test_fit_round_costs_reads_each_line_from_its_newest_file() -> None:
-    """A key's line in more than one file reads its newest file's rounds, of
-    those pricing it, whatever order the files are read in: batch 16
-    measured again 1.05 times as long reads its new rounds, batch 24's few
-    new rounds price nothing, so it reads its old ones, and batch 32
-    measured again at cap 4 alone reads its new width 4 and depth and its
-    old widths 8 and 16 and their caps' priors."""
+def test_fit_round_costs_reads_each_line_from_its_fastest_file(caplog) -> None:
+    """Of a key's lines of one term in more than one file, the fit reads the
+    lowest, whatever order the files are read in, and each cap prior of a
+    key the newest file holding it: batch 16 measured again 0.95 times as
+    long reads its new lines, batch 24's few new rounds price nothing, and
+    batch 32 measured again at cap 4 alone, 1.05 times as long and two
+    depths deep, reads its old lines, its new cap 4's prior and its old caps
+    8 and 16's. No line is more than ``_OFF_NEIGHBOURS`` above another: no
+    warning."""
     old = _file(1.0, *(_records(key) for key in (8, 16, 24, 32)))
-    cap4 = [r for r in _scaled(32, 1.05) if r.get("cap") == 4]
-    new = _file(2.0, _scaled(16, 1.05), _scaled(24, 1.05)[1:6], cap4)
+    cap4 = [
+        {**r, "ds": r["ds"][:2], "cycle": r["cycle"] - r["ds"][2]}
+        for r in _scaled(32, 1.05)
+        if r.get("cap") == 4
+    ]
+    new = _file(2.0, _scaled(16, 0.95), _scaled(24, 0.95)[1:6], cap4)
     for records in (old + new, new + old):
-        fitted = fit_round_costs(records)
-        assert sorted(fitted["graph"]["32"]["caps"], key=int) == ["4", "8", "16"]
+        with caplog.at_level(logging.WARNING):
+            fitted = fit_round_costs(records)
+        assert not caplog.messages
+        caps = fitted["graph"]["32"]["caps"]
+        assert sorted(caps, key=int) == ["4", "8", "16"]
+        assert caps["4"]["depth"] == pytest.approx(2.0)
+        assert caps["4"]["mix"] == {"4": 1.0}
+        assert caps["8"]["depth"] == pytest.approx(5.0)
         costs = RoundCosts({"version": 1, **fitted})
         for key in (8, 16, 24, 32):
+            scale = 0.95 if key == 16 else 1.0
             for width in _CAPS:
-                scale = 1.05 if key == 16 or (key, width) == (32, 4) else 1.0
                 got = costs.verify(key, 2000, width)
                 assert got == pytest.approx(scale * _f(width, 2000))
-            scale = 1.05 if key in (16, 32) else 1.0
             assert costs.depth(key, 2000) == pytest.approx(scale * _dep(2000))
 
 
@@ -1162,10 +505,80 @@ def test_fit_round_costs_reads_a_file_at_its_batch_sizes_alone() -> None:
     a sweep's larger batches drain through smaller keys' graphs, whose
     rounds there leave those keys' own measured rounds read."""
     old = _file(1.0, *(_records(key) for key in (8, 16, 24, 32)))
-    new = _file(2.0, _scaled(32, 1.05), _scaled(8, 1.1), batch_sizes=[32])
+    new = _file(2.0, _scaled(32, 0.95), _scaled(8, 0.9), batch_sizes=[32])
     costs = RoundCosts({"version": 1, **fit_round_costs(old + new)})
     assert costs.verify(8, 2000, 8) == pytest.approx(_f(8, 2000))
-    assert costs.verify(32, 2000, 8) == pytest.approx(1.05 * _f(8, 2000))
+    assert costs.verify(32, 2000, 8) == pytest.approx(0.95 * _f(8, 2000))
+
+
+def test_fit_round_costs_keeps_a_roofline_knee_of_one_sweep(caplog) -> None:
+    """One sweep of a roofline, 20 * max(1, key / 24) ms at each context on
+    the default ladder's first keys, reads as measured, batch 32 at 26.7 ms:
+    no shape of the keys' lines tells a knee from a slow key."""
+    costs = {k: (20.0 * max(1.0, k / 24),) * 2 for k in _LADDER}
+    with caplog.at_level(logging.WARNING):
+        fitted = fit_round_costs(_at_two_contexts(costs))
+    assert not caplog.messages
+    read = RoundCosts({"version": 1, **fitted})
+    assert read.verify(32, 1000, 8) == pytest.approx(26.667, abs=1e-3)
+    for key, (short, long) in costs.items():
+        assert read.verify(key, 1000, 8) == pytest.approx(short)
+        assert read.verify(key, 8000, 8) == pytest.approx(long)
+
+
+@pytest.mark.parametrize("slow_file", [0, 1])
+def test_fit_round_costs_reads_a_key_slow_in_one_sweep_from_the_other(
+    tmp_path, caplog, slow_file
+) -> None:
+    """Of two sweeps, one measured batch 16 disturbed, its verify twice as
+    slow: each key reads the clean lines, whichever sweep is newer, with a
+    warning per width naming batch size 16 and the two files."""
+    paths = [str(tmp_path / f"samples_{i}.jsonl") for i in range(2)]
+    for i, path in enumerate(paths):
+        parts = [
+            _slow(k) if (k, i) == (16, slow_file) else _records(k)
+            for k in (8, 16, 24, 32)
+        ]
+        with open(path, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in _file(float(i), *parts))
+    with caplog.at_level(logging.WARNING):
+        fitted = fit_round_costs(read_round_samples(paths))
+    costs = RoundCosts({"version": 1, **fitted})
+    for key in (8, 16, 24, 32):
+        for width in _CAPS:
+            assert costs.verify(key, 2000, width) == pytest.approx(_f(width, 2000))
+    slow, clean = paths[slow_file], paths[1 - slow_file]
+    assert sorted(caplog.messages) == [
+        f"EAGLE-Harness round costs: batch size 16's width {w} line in {slow} is "
+        f"more than 15% above its line in {clean} (a sweep measured disturbed): "
+        "read the lower"
+        for w in sorted(str(w) for w in _CAPS)
+    ]
+
+
+def test_fit_round_costs_refuses_a_key_slow_in_both_sweeps() -> None:
+    """A key both sweeps measured disturbed reads slow: on a flat cost, the
+    key after it is far below it, and the fit refuses, naming those two keys
+    to measure again."""
+    parts = [_slow(16) if k == 16 else _records(k) for k in (8, 16, 24, 32)]
+    records = _file(1.0, *parts) + _file(2.0, *parts)
+    with pytest.raises(ValueError, match=r"measure batch sizes \[16, 24\] again"):
+        fit_round_costs(records)
+
+
+def test_fit_round_costs_reads_one_files_lines_as_fitted(caplog) -> None:
+    """Of one file, each key's lines read as fitted, with no warning: batch 16
+    measured 1.1 times as long reads so, and batch 24 after it, 9% below it,
+    is kept."""
+    parts = [_scaled(k, 1.1 if k == 16 else 1.0) for k in (8, 16, 24, 32)]
+    with caplog.at_level(logging.WARNING):
+        fitted = fit_round_costs(_file(1.0, *parts))
+    assert not caplog.messages
+    costs = RoundCosts({"version": 1, **fitted})
+    for key in (8, 16, 24, 32):
+        scale = 1.1 if key == 16 else 1.0
+        assert costs.verify(key, 2000, 8) == pytest.approx(scale * _f(8, 2000))
+        assert costs.depth(key, 2000) == pytest.approx(scale * _dep(2000))
 
 
 def test_fit_round_costs_refuses_rounds_of_no_or_mixed_configs() -> None:
@@ -1204,10 +617,11 @@ def test_write_round_costs_replaces_the_file_and_loads_its_config(tmp_path) -> N
         json.dump({"version": 1, "config": _CONFIG, "graph": {}}, f)
     with pytest.raises(ValueError, match="prices no decode graph"):
         load_round_costs(cost_dir, _CONFIG)
-    # Samples round-trip through the JSON lines.
+    # Samples round-trip through the JSON lines, the header with its path.
     path = tmp_path / "samples_1.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in _records()) + "\n")
-    assert read_round_samples([str(path)]) == _records()
+    header, *rounds = _records()
+    assert read_round_samples([str(path)]) == [{**header, "path": str(path)}, *rounds]
 
 
 def test_write_round_costs_leaves_the_file_whole_on_a_failed_write(tmp_path) -> None:
