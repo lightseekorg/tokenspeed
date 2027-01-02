@@ -18,16 +18,20 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Communication capacity is resolved before a first prefill can use it."""
+"""Communication capacity and free memory at distributed startup."""
 
 import os
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
+from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.distributed_initializer import (
@@ -37,7 +41,7 @@ from tokenspeed.runtime.execution.distributed_initializer import (
 )
 from tokenspeed.runtime.utils.server_args import PortArgs, ServerArgs
 
-register_cuda_ci(est_time=5, suite="runtime-1gpu")
+register_cuda_ci(est_time=20, suite="runtime-1gpu", exclusive_group="process-groups")
 
 
 class _ReductionResources:
@@ -56,9 +60,46 @@ class _Backend:
         self.trtllm_ar = _ReductionResources()
 
 
-class _Device:
-    def set_device(self, gpu_id):
-        pass
+def _prepare_startup(monkeypatch, args, rank):
+    import tokenspeed_kernel.ops.communication.fabric as fabric
+    import tokenspeed_kernel.ops.communication.iris as kernel_iris
+
+    import tokenspeed.runtime.distributed.comm_backend as comm_backend
+    import tokenspeed.runtime.execution.distributed_initializer as initializer
+
+    args.mapping.rank = rank
+    ports = PortArgs(
+        tokenizer_ipc_name="tcp://127.0.0.1:8295",
+        scheduler_input_ipc_name="tcp://127.0.0.1:8299",
+        nccl_port=8551,
+        rpc_ipc_name="tcp://127.0.0.1:8297",
+        metrics_ipc_name="tcp://127.0.0.1:8298",
+        tokenizer_worker_ipc_name=None,
+        dist_init_addr="127.0.0.1:8294",
+    )
+    config = DistributedConfig.from_server_args(
+        args, ports, gpu_id=0, global_rank=rank, hidden_size=8192, max_num_tokens=8192
+    )
+    backend = _Backend()
+    # Use the test's CPU group and stand in for the GPU and its communicators.
+    device = Mock(spec=torch.cuda)
+    device.device_count.return_value = 1
+    device.current_device.return_value = 0
+    device.mem_get_info.return_value = (1 << 30, 288 << 30)
+    monkeypatch.setattr(initializer.torch, "get_device_module", lambda _: device)
+    monkeypatch.setattr(
+        initializer.pg_manager, "init_distributed", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        initializer.pg_manager, "init_process_group", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        initializer.pg_manager, "get_process_group", lambda *a, **k: dist.group.WORLD
+    )
+    monkeypatch.setattr(fabric, "gather_fabric_map", lambda: None)
+    monkeypatch.setattr(kernel_iris, "discover_iris_world", lambda: True)
+    monkeypatch.setattr(comm_backend, "get_global_backend", lambda: backend)
+    return config, backend, device
 
 
 @pytest.mark.parametrize(
@@ -74,12 +115,6 @@ class _Device:
 def test_startup_arms_the_complete_selected_fusion_window(
     monkeypatch, enabled, fusion_tokens, deterministic, expected_capacity
 ):
-    import tokenspeed_kernel.ops.communication.fabric as fabric
-    import tokenspeed_kernel.ops.communication.iris as kernel_iris
-
-    import tokenspeed.runtime.distributed.comm_backend as comm_backend
-    import tokenspeed.runtime.execution.distributed_initializer as initializer
-
     args = ServerArgs(
         model="x",
         device="cuda",
@@ -90,38 +125,9 @@ def test_startup_arms_the_complete_selected_fusion_window(
         comm_fusion_max_num_tokens=fusion_tokens,
         layer_boundary_norm="fused" if enabled else "unfused",
     )
-    args.mapping.rank = 0
-    ports = PortArgs(
-        tokenizer_ipc_name="tcp://127.0.0.1:8295",
-        scheduler_input_ipc_name="tcp://127.0.0.1:8299",
-        nccl_port=8551,
-        rpc_ipc_name="tcp://127.0.0.1:8297",
-        metrics_ipc_name="tcp://127.0.0.1:8298",
-        tokenizer_worker_ipc_name=None,
-        dist_init_addr="127.0.0.1:8294",
-    )
-    config = DistributedConfig.from_server_args(
-        args, ports, gpu_id=0, global_rank=0, hidden_size=8192, max_num_tokens=8192
-    )
+    config, backend, _ = _prepare_startup(monkeypatch, args, rank=0)
     assert config.comm_fusion_token_capacity == (fusion_tokens if enabled else 0)
-    backend = _Backend()
-    # Only the absent GPU driver and network are substituted. Configuration,
-    # mapping, group selection and initialization execute their actual path.
-    monkeypatch.setattr(initializer.torch, "get_device_module", lambda _: _Device())
-    monkeypatch.setattr(initializer, "get_available_gpu_memory", lambda *a, **k: 1.0)
-    monkeypatch.setattr(
-        initializer.pg_manager, "init_distributed", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        initializer.pg_manager, "init_process_group", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        initializer.pg_manager, "get_process_group", lambda *a, **k: None
-    )
-    monkeypatch.setattr(fabric, "gather_fabric_map", lambda: None)
-    monkeypatch.setattr(kernel_iris, "discover_iris_world", lambda: True)
-    monkeypatch.setattr(comm_backend, "get_global_backend", lambda: backend)
-
+    monkeypatch.setattr(dist, "all_reduce", lambda *a, **k: None)
     assert DistributedInitializer.initialize(config) == 1.0
     groups = {
         config.mapping.attn.tp_group,
@@ -133,6 +139,50 @@ def test_startup_arms_the_complete_selected_fusion_window(
     else:
         for group in groups:
             assert backend.trtllm_ar.capacities[group] == (expected_capacity, 8192)
+
+
+def test_single_rank_uses_local_free_memory(monkeypatch):
+    args = ServerArgs(model="x", device="cuda", world_size=1, nprocs_per_node=1)
+    config, _, device = _prepare_startup(monkeypatch, args, rank=0)
+    device.mem_get_info.return_value = (72 << 30, 288 << 30)
+    assert DistributedInitializer.initialize(config) == 72
+
+
+def _check_memory_balance(rank, rendezvous):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            args = ServerArgs(model="x", device="cuda", world_size=4, nprocs_per_node=4)
+            config, _, device = _prepare_startup(patch, args, rank)
+            for free in ((100, 100, 100, 100), (95, 96, 91, 100), (90, 95, 100, 96)):
+                device.mem_get_info.return_value = (free[rank] << 30, 288 << 30)
+                assert DistributedInitializer.initialize(config) == min(free)
+
+            # Startup allocations leave one rank below the threshold. That
+            # rank must reject startup along with its peers.
+            device.mem_get_info.return_value = (100 << 30, 288 << 30)
+
+            def reserve_buffers():
+                if rank == 3:
+                    device.mem_get_info.return_value = (89 << 30, 288 << 30)
+
+            with pytest.raises(ValueError, match="memory capacity is unbalanced"):
+                DistributedInitializer.initialize(
+                    config, before_memory_profile=reserve_buffers
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_all_ranks_agree_on_memory_balance(tmp_path):
+    mp.spawn(_check_memory_balance, args=((tmp_path / "store").as_uri(),), nprocs=4)
 
 
 # (attn_tp, moe_tp, moe_ep) on 16 ranks: EP16 across two attention-TP8
