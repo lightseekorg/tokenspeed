@@ -338,6 +338,7 @@ def test_residual_family_exports_and_modes():
         "mhc_post",
         "mhc_post_normalized_dot_gate",
         "mhc_pre",
+        "mhc_shifted_supports_elided_y_bf16",
         "mhc_stream_mean",
         "pad_gated_residual_projection_weight",
         "post_norm_residual_pre_norm",

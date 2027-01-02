@@ -361,6 +361,7 @@ def test_direct_staging_skips_the_staging_kernel(monkeypatch):
         per_row = ("x", "residual", "pre", "post", "comb")
         res, x, *_, codes, scales = try_mhc_shifted_post_pre_norm_quantize_fp8(
             **{k: v[:rows] if k in per_row else v for k, v in mhc.items()},
+            store_y_bf16=True,
             y_fp8_out=buffers.x,
             y_routed_sf_out=buffers.x_sf,
             y_shared_sf_out=buffers.shared_x_sf,
