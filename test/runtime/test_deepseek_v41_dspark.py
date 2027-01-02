@@ -3023,10 +3023,17 @@ def test_bind_sampling_backend_enables_uncut_variant_with_fused_workspace():
     assert fi_cuda.dspark_batch_all_uncut() == has_fused_ws
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform().is_nvidia),
+    reason="requires NVIDIA CUDA",
+)
 @torch.inference_mode()
 def test_flashinfer_verify_uncut_variant_matches_default_on_gpu():
     """Verify uncut FlashInfer verify matches default eagerly and in graphs."""
+    from tokenspeed_kernel.ops.sampling.flashinfer import (
+        verify_softmax_deferred_supports,
+    )
+
     from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import (
         CUDA_GRAPH_VARIANT_DEFAULT,
@@ -3040,7 +3047,7 @@ def test_flashinfer_verify_uncut_variant_matches_default_on_gpu():
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     device = torch.device("cuda:0")
-    bs, width, pool, vocab = 4, 5, 8, 65536
+    bs, width, pool, vocab = 4, 5, 8, 129280
     cfg = SamplingBackendConfig(
         synthetic_acceptance_length=None,
         sampling_stream="batch",
@@ -3058,6 +3065,9 @@ def test_flashinfer_verify_uncut_variant_matches_default_on_gpu():
 
     torch.manual_seed(73)
     logits = torch.randn((bs * width, vocab), dtype=torch.bfloat16, device=device)
+    if not uncut_backend._uses_fused_filter(logits):
+        pytest.skip("fused Top-K/Top-P filter unavailable")
+    assert verify_softmax_deferred_supports(logits)
     candidates = torch.randint(0, vocab, (bs, width), dtype=torch.int32, device=device)
     draft_probs = torch.softmax(
         torch.randn((pool + 1, width, vocab), dtype=torch.float32, device=device),
@@ -3121,6 +3131,9 @@ def test_flashinfer_verify_uncut_variant_matches_default_on_gpu():
     assert uncut_backend.cuda_graph_replay_variant(width) == (
         CUDA_GRAPH_VARIANT_DSPARK_UNCUT
     )
+    # Poison uncut output views before replay so missing graph writes fail.
+    g_uncut_tokens[::width].fill_(-1)
+    g_uncut_acc.fill_(-1)
     ref_graph.replay()
     uncut_graph.replay()
     torch.testing.assert_close(g_uncut_tokens, g_ref_tokens, rtol=0, atol=0)
