@@ -66,15 +66,15 @@ between its neighbours); with three or four keys and no such key, or where
 that key, the only one off, reads fast where it is off, between and near the
 lines of the two keys on either side there, on the line after it elsewhere
 (or on the line before it, the line after it rising across that line by the
-next key, with any key past it on it), and neither it nor the two keys after
-it far below the key before, the lines are kept (a knee or a wiggle cannot
-be told); so are they where the keys off are of two side by side, each on
-the line of the two keys beyond it, those lines crossing between them at
-each context either key, or an end key beside them, is off (a roofline
-turning there) and at one at least, and no key far below the one before it
-(a cost does not fall with the batch). Otherwise the fit refuses, naming the
-keys to measure again and, where one key only is beyond such a pair, another
-batch size near it to measure should they read alike.
+next key, with any key past it rising along it or above it), and neither it
+nor the two keys after it far below the key before, the lines are kept (a
+knee or a wiggle cannot be told); so are they where the keys off are of two
+side by side, each on the line of the two keys beyond it, those lines
+crossing between them at each context either key, or an end key beside them,
+is off (a roofline turning there) and at one at least, and no key far below
+the one before it (a cost does not fall with the batch). Otherwise the fit
+refuses, naming the keys to measure again and, where one key only is beyond
+such a pair, another batch size near it to measure should they read alike.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -568,12 +568,14 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     line before it and the line after it rising across that line by the next
     key (as a roofline turning at another batch there: the next key not
     below that line or its value, within ``_ROUNDING``, and any key past the
-    line after it on that line, rising), below its value by not more than
-    twice that. Where the line before it reads below the key before it (read
-    on across a gap in the batch sizes), it is within ``_OFF_NEIGHBOURS`` of
-    that key and the line after it rises by more than ``_OFF_NEIGHBOURS`` of
-    its value to the next key, that line may instead be within twice
-    ``_OFF_NEIGHBOURS`` of its value."""
+    line after it up over half the way from the key before it to that line,
+    and on that line or, with the next key on the line before it, above it,
+    with the key after it on the line across those two and above it), below
+    its value by not more than twice that. Where the line before it reads
+    below the key before it (read on across a gap in the batch sizes), it is
+    within ``_OFF_NEIGHBOURS`` of that key and the line after it rises by
+    more than ``_OFF_NEIGHBOURS`` of its value to the next key, that line
+    may instead be within twice ``_OFF_NEIGHBOURS`` of its value."""
     if not 2 <= i < len(nodes) - 2:
         return False
     key, ys = nodes[i]
@@ -581,12 +583,26 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     on = _on_at(nodes[i], nodes[i - 1], nodes[i + 1])
     on_left = _on_at(nodes[i], *nodes[i - 2 : i])
     left_next = _at(nodes[i + 1][0], *nodes[i - 2 : i])
-    # The key past the line after it, on that line (none past the last key).
-    beyond = (
-        zip(nodes[i + 3][1], _on_at(nodes[i + 3], *nodes[i + 1 : i + 3]))
-        if i + 3 < len(nodes)
-        else [(float("inf"), True)] * len(ys)
-    )
+    # Past the line after it: the key there, that line there, whether the key
+    # is on it, and the key after it with whether it is on the line across the
+    # two keys before it (none past the last key).
+    beyond = [(float("inf"), 0.0, True, 0.0, False)] * len(ys)
+    if i + 3 < len(nodes):
+        past = (
+            zip(nodes[i + 4][1], _on_at(nodes[i + 4], *nodes[i + 2 : i + 4]))
+            if i + 4 < len(nodes)
+            else [(0.0, False)] * len(ys)
+        )
+        beyond = [
+            (n3, r3, o3, n4, o4)
+            for n3, r3, o3, (n4, o4) in zip(
+                nodes[i + 3][1],
+                _at(nodes[i + 3][0], *nodes[i + 1 : i + 3]),
+                _on_at(nodes[i + 3], *nodes[i + 1 : i + 3]),
+                past,
+            )
+        ]
+    next_on_left = _on_at(nodes[i + 1], *nodes[i - 2 : i])
     return all(
         y >= p * (1 - _OFF_NEIGHBOURS)
         and n >= y * (1 - _OFF_NEIGHBOURS)
@@ -598,8 +614,8 @@ def _knee(nodes: list[tuple], i: int) -> bool:
                 and y * (1 - 2 * _OFF_NEIGHBOURS) <= r < min(y, l)
                 and n >= max(y, ln) * (1 - _ROUNDING)
                 and n2 > n
-                and o3
-                and n3 > n2
+                and n3 > (n2 + r3) / 2
+                and (o3 or o1 and n3 > r3 and o4 and n4 > n3)
             )
             if o
             else (
@@ -615,7 +631,7 @@ def _knee(nodes: list[tuple], i: int) -> bool:
                 and abs(r / y - 1) <= 2 * _OFF_NEIGHBOURS
             )
         )
-        for y, p, l, r, n, n2, o, ol, ln, (n3, o3) in zip(
+        for y, p, l, r, n, n2, o, ol, ln, o1, (n3, r3, o3, n4, o4) in zip(
             ys,
             nodes[i - 1][1],
             left,
@@ -625,6 +641,7 @@ def _knee(nodes: list[tuple], i: int) -> bool:
             on,
             on_left,
             left_next,
+            next_on_left,
             beyond,
         )
     )
