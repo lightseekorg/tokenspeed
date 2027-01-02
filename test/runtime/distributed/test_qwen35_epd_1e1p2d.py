@@ -323,7 +323,7 @@ def test_quality(epd_server):
     assert not failures, "Quality check failures:\n" + "\n".join(failures)
 
 
-# Fixed 5x7 glyphs keep cache inputs independent of the runner's installed fonts.
+# Fixed 5x7 glyphs keep the L3 images independent of the runner's fonts.
 _DIGITS = {
     "0": ".###. #...# #...# #...# #...# #...# .###.",
     "1": "..#.. .##.. ..#.. ..#.. ..#.. ..#.. #####",
@@ -354,9 +354,9 @@ def _number_image(number: str) -> str:
     return _png_data_uri(img)
 
 
-def _read_number(number: str) -> str:
+def _read_number(image: str) -> str:
     prompt = "What number is written in this image? Reply with digits only."
-    data = _chat(LB_PORT, _number_image(number), prompt)
+    data = _chat(LB_PORT, image, prompt)
     return data["choices"][0]["message"]["content"].strip()
 
 
@@ -364,19 +364,23 @@ def test_l2_embedding_reuse(epd_server):
     """Check both write-through mirrors and subsequent L1 evictions."""
     assert epd_server.poll() is None, "EPD server exited unexpectedly"
     counters = _settled_counters(ENCODE_METRICS_PORT)
-    cold = [_read_number(n) for n in L2_NUMBERS]
+    images = [_image_data_uri(n, bg="white") for n in L2_NUMBERS]
+    cold = [_read_number(image) for image in images]
     # Distinct greedy answers make swapped embeddings visible.
     assert all(cold) and len(set(cold)) == L2_IMAGE_COUNT, cold
     counters = _check_cache_delta(counters, CacheCounters(L2_IMAGE_COUNT, 0, 0))
 
     # The first replay consumes the Host mirrors. The second needs copies
     # demoted back to L2. An L3 restore must not hide a missing demotion.
-    for _ in range(2):
-        replay = [_read_number(n) for n in L2_NUMBERS]
+    for round_index in (1, 2):
+        replay = [_read_number(image) for image in images]
         counters = _check_cache_delta(
             counters, CacheCounters(L2_IMAGE_COUNT, L2_IMAGE_COUNT, 0)
         )
-        assert replay == cold
+        assert replay == cold, (
+            f"L2 replay {round_index} for {L2_NUMBERS} returned {replay}, "
+            f"expected {cold}"
+        )
 
 
 def test_l3_embedding_reuse(epd_server):
@@ -384,7 +388,8 @@ def test_l3_embedding_reuse(epd_server):
     assert epd_server.poll() is None, "EPD server exited unexpectedly"
     counters = _settled_counters(ENCODE_METRICS_PORT)
     numbers = ("26", "93")
-    cold = [_read_number(n) for n in numbers]
+    images = [_number_image(n) for n in numbers]
+    cold = [_read_number(image) for image in images]
     counters = _check_cache_delta(counters, CacheCounters(2, 0, 0))
     assert all(cold) and len(set(cold)) == len(
         numbers
@@ -392,7 +397,7 @@ def test_l3_embedding_reuse(epd_server):
 
     # Reverse the order to exercise the other round-robin decode worker for
     # each image while the embeddings are still local.
-    local = [_read_number(n) for n in reversed(numbers)]
+    local = [_read_number(image) for image in reversed(images)]
     counters = _check_cache_delta(counters, CacheCounters(2, 2, 0))
     assert local == cold[::-1], (
         f"Local replay of {numbers[::-1]} before eviction returned {local}, "
@@ -404,16 +409,16 @@ def test_l3_embedding_reuse(epd_server):
     # and let their asynchronous PUTs complete before the L3 lookup.
     fills = L1_CACHE_MB * 4 // 3 + L2_CACHE_MB // 2 + 1
     for i in range(fills):
-        _read_number(str(100 + i))
+        _read_number(_number_image(str(100 + i)))
     counters = _check_cache_delta(counters, CacheCounters(fills, 0, 0))
 
-    restored = [_read_number(n) for n in numbers]
+    restored = [_read_number(image) for image in images]
     counters = _check_cache_delta(counters, CacheCounters(2, 2, 2))
     assert (
         restored == cold
     ), f"L3 restore of {numbers} returned {restored}, expected {cold}"
 
-    replay = _read_number(numbers[-1])
+    replay = _read_number(images[-1])
     _check_cache_delta(counters, CacheCounters(1, 1, 0))
     assert replay == cold[-1], (
         f"Local replay of {numbers[-1]} after L3 restore returned {replay!r}, "
