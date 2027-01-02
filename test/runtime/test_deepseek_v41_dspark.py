@@ -3023,6 +3023,112 @@ def test_bind_sampling_backend_enables_uncut_variant_with_fused_workspace():
     assert fi_cuda.dspark_batch_all_uncut() == has_fused_ws
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@torch.inference_mode()
+def test_flashinfer_verify_uncut_variant_matches_default_on_gpu():
+    """Verify uncut FlashInfer verify matches default eagerly and in graphs."""
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.base import (
+        CUDA_GRAPH_VARIANT_DEFAULT,
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT,
+        SamplingBackendConfig,
+    )
+    from tokenspeed.runtime.sampling.backends.flashinfer import (
+        FlashInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+
+    device = torch.device("cuda:0")
+    bs, width, pool, vocab = 4, 5, 8, 65536
+    cfg = SamplingBackendConfig(
+        synthetic_acceptance_length=None,
+        sampling_stream="batch",
+        logprob_order="torch",
+        enable_packed_verify=False,
+        max_bs=bs,
+        max_draft_tokens_per_req=width,
+        max_req_pool_size=pool,
+        vocab_size=vocab,
+        device=device,
+    )
+    ref_backend = FlashInferSamplingBackend(cfg)
+    uncut_backend = FlashInferSamplingBackend(cfg)
+    uncut_backend.enable_dspark_uncut_graph_variant()
+
+    torch.manual_seed(73)
+    logits = torch.randn((bs * width, vocab), dtype=torch.bfloat16, device=device)
+    candidates = torch.randint(0, vocab, (bs, width), dtype=torch.int32, device=device)
+    draft_probs = torch.softmax(
+        torch.randn((pool + 1, width, vocab), dtype=torch.float32, device=device),
+        dim=-1,
+    )
+    req_pool_indices = torch.tensor([1, 2, 3, 4], dtype=torch.int64, device=device)
+    valid_cache_lengths = torch.full((pool + 1,), 16, dtype=torch.int32, device=device)
+    sampling_info = SamplingBatchInfo(
+        req_pool_indices=req_pool_indices,
+        valid_cache_lengths=valid_cache_lengths,
+        draft_probs=draft_probs,
+        vocab_size=vocab,
+        device=device,
+    )
+    logits_output = LogitsProcessorOutput(next_token_logits=logits)
+    params = [
+        SamplingParams(temperature=0.8, top_k=-1, top_p=1.0, seed=11),
+        SamplingParams(temperature=0.0, seed=12),
+        SamplingParams(temperature=1.1, top_k=-1, top_p=1.0, seed=13),
+        SamplingParams(temperature=0.6, top_k=-1, top_p=1.0, seed=14),
+    ]
+
+    # Eager parity: both backends see identical inputs and coins.
+    ref_backend.prepare_step([1, 2, 3, 4], [1, 2, 3, 4], params, width)
+    uncut_backend.prepare_step([1, 2, 3, 4], [1, 2, 3, 4], params, width)
+    assert uncut_backend.dspark_batch_all_uncut()
+    assert not ref_backend.dspark_batch_all_uncut()
+
+    ref_tokens, ref_acc = ref_backend.verify(
+        logits_output, sampling_info, candidates, tree=None
+    )
+    uncut_tokens, uncut_acc = uncut_backend.verify(
+        logits_output, sampling_info, candidates, tree=None
+    )
+    torch.testing.assert_close(uncut_tokens, ref_tokens, rtol=0, atol=0)
+    torch.testing.assert_close(uncut_acc, ref_acc, rtol=0, atol=0)
+
+    # CUDA graph capture and replay parity on identical inputs and coins.
+    g_logits = logits.clone()
+    g_candidates = candidates.clone()
+    g_out_logits = LogitsProcessorOutput(next_token_logits=g_logits)
+
+    ref_backend.prepare_capture_variant(bs, width, CUDA_GRAPH_VARIANT_DEFAULT)
+    uncut_backend.prepare_capture_variant(bs, width, CUDA_GRAPH_VARIANT_DSPARK_UNCUT)
+    assert uncut_backend.dspark_batch_all_uncut()
+    ref_graph = torch.cuda.CUDAGraph()
+    uncut_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(ref_graph):
+        g_ref_tokens, g_ref_acc = ref_backend.verify(
+            g_out_logits, sampling_info, g_candidates, tree=None
+        )
+    with torch.cuda.graph(uncut_graph):
+        g_uncut_tokens, g_uncut_acc = uncut_backend.verify(
+            g_out_logits, sampling_info, g_candidates, tree=None
+        )
+    ref_backend.reset_capture_state()
+    uncut_backend.reset_capture_state()
+
+    ref_backend.prepare_step([11, 12, 13, 14], [1, 2, 3, 4], params, width)
+    uncut_backend.prepare_step([11, 12, 13, 14], [1, 2, 3, 4], params, width)
+    assert uncut_backend.cuda_graph_replay_variant(width) == (
+        CUDA_GRAPH_VARIANT_DSPARK_UNCUT
+    )
+    ref_graph.replay()
+    uncut_graph.replay()
+    torch.testing.assert_close(g_uncut_tokens, g_ref_tokens, rtol=0, atol=0)
+    torch.testing.assert_close(g_uncut_acc, g_ref_acc, rtol=0, atol=0)
+    ref_graph.reset()
+    uncut_graph.reset()
+
+
 def _sampled_v41_draft_model(monkeypatch, rejection_method: str, *, adaptive: bool):
     """A small native V4.1 DSpark draft model with random Markov weights.
 

@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.sampling._argmax_mask import (
     _validate_argmax_mask,
 )
 from tokenspeed_kernel.ops.sampling._constants import (
+    FUSED_TOPK_TOPP_MAX_K,
     SELECTED_LOGPROBS_BLOCK,
     VOCAB_SHARD_DRAFT_BLOCK,
     VOCAB_SHARD_DRAFT_FIELDS,
@@ -99,6 +100,7 @@ __all__ = [
     "FUSED_SMALL_K_MAX_K",
     "FUSED_SMALL_K_MAX_VOCAB",
     "FUSED_SMALL_K_MIN_VOCAB",
+    "FUSED_TOPK_TOPP_MAX_K",
     "FullVocabTopK",
     "fused_small_k_chain_verify",
     "fused_small_k_sample",

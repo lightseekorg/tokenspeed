@@ -1044,6 +1044,8 @@ class ForwardStepRunner:
             if self.capturable_grammar is not None:
                 # Drop any unconsumed capture batch, including on failure.
                 self.capturable_grammar.reset_state()
+            if self.sampling_backend is not None:
+                self.sampling_backend.reset_capture_state()
 
     def _record_decode_graph(
         self, plan: DecodeGraphCapturePlan, observer: AbstractContextManager[None]

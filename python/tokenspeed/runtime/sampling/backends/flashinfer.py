@@ -29,6 +29,7 @@ from tokenspeed_kernel.ops.sampling import (
     FUSED_SMALL_K_MAX_K,
     FUSED_SMALL_K_MAX_VOCAB,
     FUSED_SMALL_K_MIN_VOCAB,
+    FUSED_TOPK_TOPP_MAX_K,
 )
 from tokenspeed_kernel.ops.sampling import argmax as sampling_argmax
 from tokenspeed_kernel.ops.sampling import (
@@ -36,7 +37,6 @@ from tokenspeed_kernel.ops.sampling import (
     fused_small_k_sample,
     fused_small_k_supports,
 )
-from tokenspeed_kernel.ops.sampling._constants import FUSED_TOPK_TOPP_MAX_K
 from tokenspeed_kernel.ops.sampling.block_verify import block_speculative_sampling
 from tokenspeed_kernel.ops.sampling.cuda import (
     block_speculative_sampling_sparse_q,
@@ -745,9 +745,7 @@ class FlashInferSamplingBackend(SamplingBackend):
     @staticmethod
     def _is_dspark_uncut_params(sp: SamplingParams) -> bool:
         """Match ``dspark_markov._record_direct`` on host SamplingParams."""
-        return sp.top_k == 1 or (
-            (sp.top_k == -1 or sp.top_k > FUSED_TOPK_TOPP_MAX_K) and sp.top_p >= 1.0
-        )
+        return sp.top_k == 1 or (sp.top_k > FUSED_TOPK_TOPP_MAX_K and sp.top_p >= 1.0)
 
     def enable_dspark_uncut_graph_variant(self) -> None:
         """Enable a zero-IF-node decode graph variant for uncut DSpark."""
