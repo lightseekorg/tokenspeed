@@ -497,6 +497,9 @@ def _check_latent_gather_routed(
         if seed not in hidden_rows:
             source = torch.Generator(device=device).manual_seed(seed)
             hidden = torch.randn((rows, _HIDDEN), generator=source, device=device)
+            # The 192-row replay must ignore these larger stale maxima.
+            if rows == 256:
+                hidden[192:] *= 4
             # Zero rows tie every expert's logit: the lower expert goes first.
             hidden[seed % rows] = 0.0
             hidden_rows[seed] = hidden.to(torch.bfloat16)
@@ -563,7 +566,7 @@ def _check_latent_gather_routed(
 
     # Captured decode layers with one rank late, sharing the routing scratch
     # with the separate routing kernel.
-    sizes = (8, 12, 8, 24, 48, 168, 84, 24, 8, 16, 192, 96, 256, 12)
+    sizes = (8, 12, 8, 24, 48, 168, 84, 24, 8, 16, 256, 96, 192, 12)
     layers = len(sizes)
     shared_routing = K3MoeRouting(bias, 1.0, True, block_size, reference_scratch)
     expected = [
