@@ -48,10 +48,13 @@ from tokenspeed_kernel.ops.attention.dsa import (
     plan_dsa_topk,
     select_dsa_prefill_topk_for_rows,
 )
+from tokenspeed_kernel.ops.attention.dsa._triton.lse import mask_empty_lse_rows
 from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     reserve_flashinfer_trtllm_dsa_buffers,
     trtllm_sparse_mla_query_heads,
 )
+from tokenspeed_kernel.ops.attention.mla._triton.dcp import normalize_dcp_partials
+from tokenspeed_kernel.ops.kvcache.triton_cache_placement import compact_segment_slots
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import current_platform
@@ -316,7 +319,9 @@ class HistoryPrefillGroup:
     Every rank sends ``send_pages`` kernel pages of a cache plane -- the
     group's history pages it owns, in history order, then padding pages no
     row maps to -- and one all-gather lands them rank-major: rank ``k``'s
-    pages from gathered page ``k * send_pages``.
+    pages from gathered page ``k * send_pages``. Under the row-sharded arm a
+    group whose latent pages exceed the workspace gathers them in segments of
+    those pages (:meth:`DSABackend._attend_history_segments`).
 
     Attributes:
         requests: The extend requests in the group (a contiguous range).
@@ -764,10 +769,11 @@ class DSABackend(PagedAttentionBackend):
         """Compile what an extend over a cached prefix first runs here.
 
         The composed warmup covers the child backends. Under KVP the sparse
-        prefill's local steps follow: the owned-slot compaction of a top-k row
-        and, for a padded trtllm-gen query, the gathered heads' token-major
-        layout, each on scratch rows; the gather itself is a collective and
-        does not run.
+        prefill's local steps follow: the owned-slot compaction of a top-k row,
+        under the row-sharded arm a segment's compaction, LSE masking and
+        partial normalization, and, for a padded trtllm-gen query, the
+        gathered heads' token-major layout, each on scratch rows; the gather
+        itself is a collective and does not run.
         """
         super().warmup_prefill_kernels()
         placement = self.cache_placement(None)
@@ -780,6 +786,30 @@ class DSABackend(PagedAttentionBackend):
         )
         gathered_heads = self.num_local_heads * len(self.kvp_group)
         core_heads = trtllm_sparse_mla_query_heads(gathered_heads)
+        if self._history_rows_sharded:
+            # A history past the workspace compacts and normalizes each segment's partials.
+            _, lens = compact_segment_slots(
+                torch.full(
+                    (1, self.index_topk), -1, dtype=torch.int32, device=self.device
+                ),
+                torch.zeros(1, dtype=torch.int32, device=self.device),
+                page_size=self.kernel_page_size,
+                send_pages=1,
+                first_page=0,
+                segment_pages=1,
+            )
+            lse = torch.zeros((1, core_heads), dtype=torch.float32, device=self.device)
+            normalize_dcp_partials(
+                torch.zeros(
+                    (1, core_heads, self.kv_lora_rank),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                ),
+                lse,
+                lens,
+                None,
+            )
+            mask_empty_lse_rows(lse, lens, core_heads)
         if (
             self.kvp_prefill_query_layout
             and self._dcp_padded_query
@@ -1843,17 +1873,20 @@ class DSABackend(PagedAttentionBackend):
         arm over gathered histories rather than the sharded arm: its rows must
         pay for gathering the history, at most
         ``_ROW_SHARD_HISTORY_TOKENS_PER_ROW`` history tokens per extend row.
-        Host arithmetic only; the arm also needs every request's gather to fit
-        the workspace (:meth:`_history_fits_workspace`), which counts page
-        owners and so runs only when this holds."""
+        Host arithmetic only; the arm also needs every request's index-K
+        gather to fit the workspace (:meth:`_history_fits_workspace`), which
+        counts page owners and so runs only when this holds."""
         return rows * _ROW_SHARD_HISTORY_TOKENS_PER_ROW >= history_tokens
 
     def _history_fits_workspace(self, histories: HistoryPageOwners) -> bool:
-        """Whether every request's gather of a pure KVP extend over
-        ``histories`` fits the workspace, which holds
-        ``min(max_model_len, DSA_KVP_HISTORY_TOKENS)`` tokens: each gather,
-        ``degree`` times its largest owner's page count as the planner sizes
-        it, must fit, since the planner groups requests but never splits one."""
+        """Whether every request's index-K gather of a pure KVP extend over
+        ``histories`` fits where it lands (:meth:`_history_index_k_landing`):
+        each gather, ``degree`` times its largest owner's page count as the
+        planner sizes it, must fit, since the planner groups requests but
+        never splits one. A request whose owner-padded latent pages exceed the
+        workspace's gathers and attends them in segments of
+        :meth:`_history_kv_segment_pages` pages per owner
+        (:meth:`_attend_history_segments`)."""
         workspace = self._history_workspace
         if workspace is None:
             raise RuntimeError(
@@ -1861,7 +1894,11 @@ class DSABackend(PagedAttentionBackend):
                 "preallocate_history_gather_workspace did not run"
             )
         # A larger gather keeps the sharded arm rather than land in a transient buffer.
-        capacity = workspace.rows // self.kernel_page_size
+        if self._history_kv_segment_pages() == 0:
+            return False
+        landing = self._history_index_k_landing()
+        row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
+        capacity = landing.nbytes // (self.kernel_page_size * row_bytes)
         return all(
             histories.degree * int(owned.max()) <= capacity
             for owned in histories.counts
@@ -1913,7 +1950,9 @@ class DSABackend(PagedAttentionBackend):
         every rank; the device work is the plan's copies and one slot build.
         Greedy grouping by gathered pages against the history workspace, a
         request never splits; a request whose pages alone exceed it gathers
-        into a transient buffer (:meth:`_gather_history_pages`).
+        its latent pages in segments under the row-sharded arm
+        (:meth:`_attend_history_segments`), else into a transient buffer
+        (:meth:`_gather_history_pages`).
         """
         if self._history_workspace is None:
             raise RuntimeError(
@@ -2012,11 +2051,12 @@ class DSABackend(PagedAttentionBackend):
         self,
         cache: torch.Tensor,
         row_bytes: int,
-        group: HistoryPrefillGroup,
+        fetch_pages: torch.Tensor,
         workspace: torch.Tensor,
     ) -> torch.Tensor:
-        """All-gather ``group``'s pages of one cache plane into the leading
-        bytes of ``workspace`` (a transient buffer when they exceed it).
+        """All-gather every rank's ``fetch_pages`` (a group's pages, or a
+        segment of them) of one cache plane into the leading bytes of
+        ``workspace`` (a transient buffer when they exceed it).
 
         ``cache`` is the plane as the pool holds it, whole kernel pages of
         ``row_bytes``-byte slots in slot order; the result has its dtype and
@@ -2029,7 +2069,7 @@ class DSABackend(PagedAttentionBackend):
         page_bytes = self.kernel_page_size * row_bytes
         raw = cache.reshape(-1).view(torch.uint8)
         pages = raw[: raw.numel() // page_bytes * page_bytes].view(-1, page_bytes)
-        send = pages.index_select(0, group.fetch_pages)
+        send = pages.index_select(0, fetch_pages)
         size = len(self.kvp_group) * send.numel()
         landing = workspace.reshape(-1).view(torch.uint8)
         out = (
@@ -2056,8 +2096,8 @@ class DSABackend(PagedAttentionBackend):
         return self._gather_history_pages(
             token_to_kv_pool.get_index_k_buffer(layer_id),
             index_k_row_bytes(self.index_head_dim, self.index_k_format),
-            group,
-            self._history_workspace.index_k,
+            group.fetch_pages,
+            self._history_index_k_landing(),
         )
 
     def gather_history_kv_pages(
@@ -2071,9 +2111,25 @@ class DSABackend(PagedAttentionBackend):
         return self._gather_history_pages(
             kv_cache,
             kv_cache[0].numel() * kv_cache.element_size(),
-            group,
+            group.fetch_pages,
             self._history_workspace.kv,
         )
+
+    def _history_index_k_landing(self) -> torch.Tensor:
+        """The buffer a group's index-K pages land in: under a KVP prefill
+        over gathered histories, the latent view of the buffer the two share
+        when it is the wider, else the index-K view."""
+        workspace = self._history_workspace
+        if self._history_prefill and workspace.kv.nbytes > workspace.index_k.nbytes:
+            return workspace.kv
+        return workspace.index_k
+
+    def _history_kv_segment_pages(self) -> int:
+        """Pages each rank sends per latent gather of the row-sharded arm: a
+        history whose owned pages exceed it gathers and attends in segments of
+        that many pages a rank, which the workspace holds one at a time."""
+        pages = self._history_workspace.rows // self.kernel_page_size
+        return pages // len(self.kvp_group)
 
     # ------------------------------------------------------------------
     # Query context parallelism: the gathered-history extend arm
@@ -2817,9 +2873,15 @@ class DSABackend(PagedAttentionBackend):
         kv_seq_lens = self._int32_lens(kv_seq_lens, q_view.device)
         out = self._prefill_output(q_view, layer)
         selected = 0
+        segment_pages = self._history_kv_segment_pages()
         for group in groups:
-            # Every rank joins every group's gather and both exchanges.
-            kv = self.gather_history_kv_pages(layer, token_to_kv_pool, group)
+            segmented = group.send_pages > segment_pages
+            # Every rank joins every group's gathers and both exchanges.
+            kv = (
+                None
+                if segmented
+                else self.gather_history_kv_pages(layer, token_to_kv_pool, group)
+            )
             counts = self._history_row_counts(group.query)
             rows = group.rows
             mine = slice(selected, selected + counts[self.kvp_rank])
@@ -2827,17 +2889,30 @@ class DSABackend(PagedAttentionBackend):
             query = exchange_query_rows_padded(
                 q_view[group.query], group_ranks, self.kvp_rank, counts, core_heads
             )
-            if query.shape[0]:
+            kv_lens = None if kv_seq_lens is None else kv_seq_lens[rows]
+            attended = None
+            if segmented:
+                attended = self._attend_history_segments(
+                    layer,
+                    query,
+                    token_to_kv_pool,
+                    group,
+                    topk_slots[mine],
+                    topk_lens[mine],
+                    kv_lens,
+                    max_seq_len,
+                )
+            elif query.shape[0]:
                 attended = self._prefill_rows(
                     layer,
                     query,
                     kv,
                     topk_slots[mine],
                     topk_lens[mine],
-                    None if kv_seq_lens is None else kv_seq_lens[rows],
+                    kv_lens,
                     max_seq_len,
                 )
-            else:
+            if attended is None:
                 attended = query.new_empty(
                     (0, core_heads, self.kv_lora_rank), dtype=out.dtype
                 )
@@ -2847,6 +2922,94 @@ class DSABackend(PagedAttentionBackend):
                 group_ranks,
                 counts,
             )
+        return out
+
+    def _attend_history_segments(
+        self,
+        layer,
+        query: torch.Tensor,
+        token_to_kv_pool,
+        group: HistoryPrefillGroup,
+        topk_slots: torch.Tensor,
+        topk_lens: torch.Tensor,
+        kv_seq_lens: torch.Tensor | None,
+        max_seq_len: int,
+    ) -> torch.Tensor | None:
+        """Attend this rank's rows of ``group``, with every head, against a
+        history whose latent pages exceed the workspace: gather them in
+        segments of :meth:`_history_kv_segment_pages` pages a rank, attend each
+        row's selected slots within each segment, and merge the segments'
+        partial states by their LSE.
+
+        A collective over the page owners: every rank gathers every segment,
+        holding rows of the group or not.
+
+        Args:
+            layer: The attention layer.
+            query: ``[own rows, core heads, head_dim]`` exchanged query rows.
+            token_to_kv_pool: The KV pool whose pages the group gathers.
+            group: The history group, larger than one latent gather.
+            topk_slots: ``[own rows, topk]`` slots of the group's whole gather.
+            topk_lens: ``[own rows]`` valid selected slots per row.
+            kv_seq_lens: Optional per-row physical KV lengths.
+            max_seq_len: Longest visible context of the batch.
+
+        Returns:
+            ``[own rows, core heads, kv_lora_rank]`` attention output, or None
+            when this rank holds no rows of the group.
+        """
+        kv_cache = token_to_kv_pool.get_key_buffer(layer.layer_id)
+        row_bytes = kv_cache[0].numel() * kv_cache.element_size()
+        width = self._history_kv_segment_pages()
+        rows, heads = query.shape[:2]
+        out = lse = total = None
+        for first in range(0, group.send_pages, width):
+            pages = group.fetch_pages[first : first + width]
+            kv = self._gather_history_pages(
+                kv_cache, row_bytes, pages, self._history_workspace.kv
+            )
+            if not rows:
+                continue
+            slots, lens = compact_segment_slots(
+                topk_slots,
+                topk_lens,
+                page_size=self.kernel_page_size,
+                send_pages=group.send_pages,
+                first_page=first,
+                segment_pages=pages.numel(),
+            )
+            # As _prefill_rows' call, with the LSE the merge takes.
+            partial, partial_lse = dsa_prefill(
+                q=query,
+                kv_cache=kv,
+                sparse_kv_cache=None,
+                topk_slots=slots,
+                topk_lens=lens,
+                kv_seq_lens=kv_seq_lens,
+                max_seqlen_k=max_seq_len,
+                qk_nope_head_dim=self.qk_nope_head_dim,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                softmax_scale=layer.scaling,
+                page_size=self.kernel_page_size,
+                logit_cap=layer.logit_cap,
+                k_scale=1.0,
+                return_lse=True,
+                solution=self.kernel_solution,
+                kernel_plan=self.prefill_kernel_plan,
+                slot_order=self.slot_order,
+            )
+            # A row with no slot in the segment has no defined output: make it the merge identity.
+            partial, partial_lse = normalize_dcp_partials(
+                partial.view(rows, heads, -1), partial_lse.view(rows, heads), lens, None
+            )
+            if out is None:
+                out, lse, total = partial, partial_lse, lens
+                continue
+            attn_merge_state(out, lse, partial, partial_lse, inplace=True)
+            total = total + lens
+            # Two empty states merge to NaN; a row still without a slot returns to the identity.
+            out, lse = normalize_dcp_partials(out, lse, total, None)
         return out
 
     @staticmethod
@@ -3019,7 +3182,7 @@ class DSABackend(PagedAttentionBackend):
             gathered = self._gather_history_pages(
                 kv,
                 kv[0].numel() * kv.element_size(),
-                plan.groups[0],
+                plan.groups[0].fetch_pages,
                 self._history_workspace.kv,
             )
             sources[0] = (gathered, *selection)

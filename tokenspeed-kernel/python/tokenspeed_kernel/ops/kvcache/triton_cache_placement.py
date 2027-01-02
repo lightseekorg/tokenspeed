@@ -388,6 +388,139 @@ def compact_owned_slots(
     return out, counts
 
 
+@triton.jit(
+    do_not_specialize=[
+        "SSTRIDE",
+        "OSTRIDE",
+        "WIDTH",
+        "SEND_PAGES",
+        "FIRST_PAGE",
+        "SEGMENT_PAGES",
+    ],
+    do_not_specialize_on_alignment=["Slots", "Lens"],
+)
+def _compact_segment_slots(
+    Slots,
+    Lens,
+    Out,
+    Counts,
+    # Batch widths and the history's page counts stay runtime: one binary for every history.
+    SSTRIDE,
+    OSTRIDE,
+    WIDTH,
+    SEND_PAGES,
+    FIRST_PAGE,
+    SEGMENT_PAGES,
+    ROWS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # One program per row carries the segment's count, so its slots keep selection order.
+    row = tl.program_id(0).to(tl.int64)
+    length = tl.minimum(tl.maximum(tl.load(Lens + row), 0), WIDTH)
+    count = 0
+    for start in range(0, WIDTH, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        live = col < length
+        raw = tl.load(Slots + row * SSTRIDE + col, mask=live, other=-1).to(tl.int64)
+        safe = tl.maximum(raw, 0)
+        page = safe // ROWS
+        segment_page = page % SEND_PAGES - FIRST_PAGE
+        valid = live & (raw >= 0) & (segment_page >= 0) & (segment_page < SEGMENT_PAGES)
+        run_page = (page // SEND_PAGES) * SEGMENT_PAGES + segment_page
+        local = run_page * ROWS + safe % ROWS
+        dest = count + tl.cumsum(valid.to(tl.int32), axis=0) - 1
+        tl.store(Out + row * OSTRIDE + dest, local.to(tl.int32), mask=valid)
+        count += tl.sum(valid.to(tl.int32), axis=0)
+    # Padding is disjoint from the segment's stores, so the loops need no ordering.
+    for start in range(0, WIDTH, BLOCK):
+        col = start + tl.arange(0, BLOCK)
+        tl.store(
+            Out + row * OSTRIDE + col,
+            tl.full((BLOCK,), -1, tl.int32),
+            mask=(col >= count) & (col < WIDTH),
+        )
+    tl.store(Counts + row, count)
+
+
+def compact_segment_slots(
+    slots: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    page_size: int,
+    send_pages: int,
+    first_page: int,
+    segment_pages: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack each row's selected slots of one segment of a rank-major gather
+    at the row's front, as slots of the segment's own gather.
+
+    ``slots`` address a gather of runs of ``send_pages`` pages, one run per
+    rank in rank order (run ``k`` from page ``k * send_pages``). The segment
+    is pages ``[first_page, first_page + segment_pages)`` of every run,
+    gathered alone in the same rank-major layout (run ``k`` from page
+    ``k * segment_pages``). A row's live entries are its first
+    ``lengths[row]`` columns; those in the segment move to the front in their
+    original order, translated to the segment gather's slots, and the rest of
+    the row is ``-1``. A sparse core that reads only ``[0, count)`` then
+    attends the segment's share of the selection against its gather.
+
+    Args:
+        slots: Int32 CUDA gathered slots [rows, width] within the whole
+            gather; negative entries are invalid.
+        lengths: Int32 or int64 live entries per row [rows], clamped to
+            [0, width].
+        page_size: Rows per gathered page.
+        send_pages: Pages of each rank's run in the whole gather.
+        first_page: The segment's first page within each run.
+        segment_pages: The segment's pages per run; the segment must lie
+            within the run.
+
+    Returns:
+        ``(segment_slots, counts)``: int32 [rows, width] slots of the
+        segment's gather, the segment's entries first and ``-1`` after, and
+        int32 [rows] counts. Both are new tensors; ``slots`` is not modified.
+    """
+    if page_size <= 0 or segment_pages <= 0:
+        raise ValueError("segment geometry must be positive")
+    if not 0 <= first_page <= send_pages - segment_pages:
+        raise ValueError("the segment must lie within each rank's run of pages")
+    if slots.dtype != torch.int32:
+        raise TypeError("segment compaction takes int32 slots")
+    if slots.dim() != 2:
+        raise ValueError("segment compaction takes [rows, width] slots")
+    if (
+        lengths.shape != slots.shape[:1]
+        or lengths.dtype not in (torch.int32, torch.int64)
+        or lengths.device != slots.device
+    ):
+        raise ValueError(
+            "segment slot lengths must be int32 or int64 [rows] on the slots' device"
+        )
+    if not slots.is_cuda:
+        raise ValueError("segment compaction runs on CUDA tensors")
+    rows, width = slots.shape
+    out = torch.empty((rows, width), dtype=torch.int32, device=slots.device)
+    counts = torch.empty((rows,), dtype=torch.int32, device=slots.device)
+    if slots.numel() == 0:
+        return out, counts.zero_()
+    source = slots if slots.stride(1) == 1 else slots.contiguous()
+    _compact_segment_slots[(rows,)](
+        source,
+        lengths.contiguous(),
+        out,
+        counts,
+        source.stride(0),
+        out.stride(0),
+        width,
+        send_pages,
+        first_page,
+        segment_pages,
+        ROWS=page_size,
+        BLOCK=256,
+    )
+    return out, counts
+
+
 @triton.jit(do_not_specialize=["COUNT", "SEND_ROWS"])
 def _split_slots_by_owner(
     Slots,

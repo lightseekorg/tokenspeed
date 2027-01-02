@@ -346,12 +346,10 @@ def test_kvp2_row_sharded_prefill_attends_like_one_rank(
 
 
 def test_kvp2_prefill_past_the_workspace_keeps_the_sharded_arm(ranks):
-    """A history past the gather workspace (half the prompt) takes the
-    sharded arm and still attends like one rank holding it."""
+    """A history whose index-K rows overflow the gather workspace (512 latent
+    rows) takes the sharded arm and still attends like one rank holding it."""
     _skip_off_nvidia()
-    ranks.run(
-        2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, 2048 // 2, False
-    )
+    ranks.run(2, _row_shard_case, torch.float8_e4m3fn, 4, 8e-2, 48, 2048, 512, False)
 
 
 def test_kvp2_row_sharded_prefill_splits_several_groups_with_an_idle_rank(ranks):

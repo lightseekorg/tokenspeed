@@ -76,7 +76,8 @@ class HistoryGatherWorkspace:
     Under a KVP prefill over gathered histories (``dsa_kvp_history_prefill``)
     ``kv`` and ``index_k`` view the same leading bytes: a layer's top-k
     consumes its gathered index-K rows before the layer gathers its latent
-    rows, on the same stream, so the buffer holds the wider of the two.
+    rows, on the same stream, so the buffer holds the wider of the two, and an
+    index-K gather may fill all of its bytes.
 
     Attributes:
         rows: Row capacity, a whole number of kernel pages.

@@ -160,18 +160,23 @@ all its heads; `dsa_kvp_history_rows_sharded`), each rank instead scores and
 attends only its share of each group's rows with every rank's heads, and
 hands the heads back (the row-sharded arm).
 
-The row-sharded arm's workspace holds `min(context_len, 128k)` tokens, and a
-group's gather takes the group size times its busiest owner's page count.
+The row-sharded arm's workspace holds `min(context_len, 128k)` latent
+tokens, and a group's gather takes the group size times its busiest owner's
+page count. Index-K rows are narrower than latent rows, so the workspace's
+bytes hold a longer history of them. A request whose owner-padded latent
+pages exceed the workspace gathers them in segments, each the workspace's
+pages divided over the owners: each segment's slots of every row's selection
+attend that segment, and the segments' partial states merge by their LSE.
 
 On AMD every pure KVP extend takes the gathered arm. Where the core shards
 rows, an extend takes the row-sharded arm only if its rows pay for the gather
 (a measured bound on history tokens per extend row; `_row_shards_kvp_extend`,
-on host sums) and then every request's owner-padded gather fits
-(`_history_fits_workspace`, which counts page owners only once the first
-holds). Otherwise it gathers no history and keeps the head-sharded KVP arm:
-every rank gathers the group's query heads, attends its own pages, and the
-partials merge. On such a core a short extend on a long prefix always lands
-there.
+on host sums) and then every request's owner-padded index-K gather fits the
+workspace's bytes (`_history_fits_workspace`, which counts page owners only
+once the first holds). Otherwise it gathers no history and keeps the
+head-sharded KVP arm: every rank gathers the group's query heads, attends its
+own pages, and the partials merge. On such a core a short extend on a long
+prefix always lands there.
 
 Extend planning uses the existing CPU length mirrors for host arithmetic:
 total cache length is the cached prefix plus the current input length.

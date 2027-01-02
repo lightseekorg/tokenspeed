@@ -140,7 +140,7 @@ def dsa_kv_cache_row_elements(config: AttnConfig) -> int:
     return spec.cache_row_elements(config)
 
 
-# History tokens a KVP prefill over gathered histories gathers; longer ones keep the sharded arm.
+# History tokens a KVP prefill over gathered histories gathers at once; the row arm segments longer ones.
 DSA_KVP_HISTORY_TOKENS = 128 * 1024
 
 
@@ -222,8 +222,9 @@ def dsa_kvp_history_rows_sharded(config: AttnConfig) -> bool:
     head and hands each rank its heads back, instead of attending every row
     with its own heads. Where the sparse prefill core declares ``row_shard``
     (:func:`_dsa_prefill_core_shards_rows`). Such an arm gathers at most
-    ``DSA_KVP_HISTORY_TOKENS`` of history, and an extend whose gather
-    overflows it keeps the sharded arm."""
+    ``DSA_KVP_HISTORY_TOKENS`` of latent history at once, a longer history in
+    segments, and an extend whose index-K gather overflows the workspace's
+    bytes keeps the sharded arm."""
     return dsa_kvp_history_prefill(config) and _dsa_prefill_core_shards_rows(config)
 
 

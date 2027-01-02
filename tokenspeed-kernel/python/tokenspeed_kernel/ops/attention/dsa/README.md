@@ -1176,6 +1176,16 @@ follows its owned count, so a row whose selection concentrates on one rank
 is bounded by that rank. Compaction is one program per row over the static
 width; its grid and output shapes are fixed, so CUDA graphs replay it.
 
+`compact_segment_slots` (same module) serves a history gathered in segments:
+the gather lands each rank's pages as one run, rank after rank, and a segment
+is the same page range of every run, gathered alone in that layout. It moves
+a row's selected slots in the segment, translated to the segment gather's
+slots, to the front in selection order, fills the rest with `-1`, and returns
+the count, so a sparse core attends the segment's share of the selection.
+The caller makes a row's partial with no slot in the segment the merge
+identity (`normalize_dcp_partials`) before merging the segments' states by
+their LSE. It runs on CUDA tensors only.
+
 The Triton FP8 indexer skips Q/K scoring for tiles with no causally visible,
 owned entries. Empty tiles still write negative-infinite logits, including
 when lengths or ownership change during graph replay. Partially valid tiles

@@ -1364,9 +1364,9 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch, kvp):
             pool = SimpleNamespace(get_key_buffer=[plane, cache[1]].__getitem__)
             leaf._history_workspace = SimpleNamespace(kv=None)
 
-            def gather(kv, row_bytes, group, workspace):
+            def gather(kv, row_bytes, fetch_pages, workspace):
                 assert kv is plane and row_bytes == 1152
-                gathers.append(group)
+                gathers.append(fetch_pages)
                 return cache[0]
 
             monkeypatch.setattr(leaf, "_gather_history_pages", gather)
@@ -1399,7 +1399,9 @@ def test_gfx950_prefill_pair_matches_local_heads(monkeypatch, kvp):
             for plan in (None, SimpleNamespace(groups=("a", "b"))):
                 leaf.history_prefill = plan
                 assert leaf.forward_row_shard_prefill_pair(**inputs) is None
-            leaf.history_prefill = SimpleNamespace(groups=("all",))
+            leaf.history_prefill = SimpleNamespace(
+                groups=(SimpleNamespace(fetch_pages="all"),)
+            )
         if rank == 0 and not kvp:
             for change in (
                 dict(q=block[:-1]),
