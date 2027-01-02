@@ -223,6 +223,17 @@ def _biased_grouped_topk_reference(
     return topk_weights, topk_ids
 
 
+# The registered sigmoid-bias router over this launcher; it writes caller buffers only where minimax_topk_fuses holds.
+MINIMAX_SIGMOID_BIAS_TOPK = "triton_minimax_sigmoid_bias_topk"
+
+
+def minimax_topk_fuses(num_experts: int, topk: int) -> bool:
+    """Whether the fused kernel serves a single-group top-``topk`` of
+    ``num_experts``; other shapes take the reference path, which writes no
+    caller output buffers."""
+    return num_experts <= 1024 and 1 <= topk <= 16
+
+
 def minimax_biased_grouped_topk(
     hidden_states: torch.Tensor,
     gating_output: torch.Tensor | RouterLogitPartials,
@@ -258,8 +269,7 @@ def minimax_biased_grouped_topk(
         or correction_bias.ndim != 1
         or hidden_states.shape[0] != gating_output.shape[0]
         or gating_output.shape[1] != correction_bias.shape[0]
-        or gating_output.shape[1] > 1024
-        or not (1 <= topk <= 16)
+        or not minimax_topk_fuses(gating_output.shape[1], topk)
         or num_expert_group != 1
         or topk_group != 1
         or num_fused_shared_experts != 0

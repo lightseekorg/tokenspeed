@@ -32,6 +32,7 @@ from tokenspeed_kernel.ops.moe import (
     dispatch_topk_ids,
     moe_topk,
     sigmoid_bias_topk_takes_logit_partials,
+    sigmoid_bias_topk_writes_output_buffers,
 )
 from tokenspeed_kernel.ops.moe import torch_softmax_bias_topk as torch_router_topk
 from tokenspeed_kernel.ops.moe._triton.inkling_topk import inkling_topk
@@ -605,6 +606,44 @@ class TopK(torch.nn.Module):
                 out=out,
             )
 
+    def writes_output_buffers(
+        self,
+        router_logits: torch.Tensor | RouterLogitPartials,
+        *,
+        num_token_non_padded: torch.Tensor | None,
+        expert_location_dispatch_info: ExpertLocationDispatchInfo | None,
+    ) -> bool:
+        """Whether :meth:`forward` of these logits writes caller ``out`` buffers.
+
+        Standard routing through the sigmoid-bias top-k writes them where its
+        selected kernel does (``sigmoid_bias_topk_writes_output_buffers``);
+        other routes refuse them. Host-only.
+        """
+        config = self.topk_config
+        logits = (
+            router_logits.partials[0]
+            if isinstance(router_logits, RouterLogitPartials)
+            else router_logits
+        )
+        if (config.output_format or TopKOutputFormat.STANDARD).is_bypassed():
+            return False
+        if not _routes_with_sigmoid_bias_topk(
+            config, logits.shape[1], expert_location_dispatch_info
+        ):
+            return False
+        return sigmoid_bias_topk_writes_output_buffers(
+            router_logits,
+            config.correction_bias,
+            config.top_k,
+            bias_space=config.router_bias_space,
+            routed_scaling_factor=float(config.routed_scaling_factor),
+            normalize_topk_weights=config.renormalize,
+            logical_to_physical_map=_kernel_expert_map(expert_location_dispatch_info),
+            weights_dtype=config.topk_weights_dtype,
+            ids_dtype=config.topk_indices_dtype,
+            bounded=num_token_non_padded is not None,
+        )
+
     def empty_topk_output(
         self,
         device: torch.device,
@@ -654,6 +693,36 @@ def map_zero_expert_routes(
         topk_ids.masked_fill(zero_mask, 0), info, num_experts=num_real_experts
     )
     return mapped.to(topk_ids.dtype).masked_fill(zero_mask, -1)
+
+
+def _kernel_expert_map(
+    info: ExpertLocationDispatchInfo | None,
+) -> torch.Tensor | None:
+    """The per-rank static map the sigmoid-bias kernels apply, or None.
+
+    The kernels take the per-rank static map; the token-pure replica choice of
+    replicated-input EP is applied after routing instead.
+    """
+    if (
+        info is not None
+        and info.ep_dispatch_algorithm == "static"
+        and info.replica_dispatch is None
+    ):
+        return info.partial_logical_to_rank_dispatch_physical_map
+    return None
+
+
+def _routes_with_sigmoid_bias_topk(
+    topk_config: TopKConfig,
+    num_experts: int,
+    info: ExpertLocationDispatchInfo | None,
+) -> bool:
+    """Whether ``select_experts`` routes this call with the sigmoid-bias top-k."""
+    return (
+        topk_config.uses_sigmoid_bias_topk
+        and 0 < topk_config.top_k <= num_experts
+        and (info is None or _kernel_expert_map(info) is not None)
+    )
 
 
 def select_experts(
@@ -739,29 +808,11 @@ def select_experts(
                 routed_scaling_factor=routed_scaling_factor,
             )
         else:
-            mapped_in_kernel = False
-            logical_to_physical_map = None
-            # The kernels take the per-rank static map; the token-pure replica
-            # choice of replicated-input EP is applied after routing instead.
-            if (
-                expert_location_dispatch_info is not None
-                and expert_location_dispatch_info.ep_dispatch_algorithm == "static"
-                and expert_location_dispatch_info.replica_dispatch is None
+            logical_to_physical_map = _kernel_expert_map(expert_location_dispatch_info)
+            mapped_in_kernel = logical_to_physical_map is not None
+            if _routes_with_sigmoid_bias_topk(
+                topk_config, router_logits.shape[1], expert_location_dispatch_info
             ):
-                logical_to_physical_map = (
-                    expert_location_dispatch_info.partial_logical_to_rank_dispatch_physical_map
-                )
-                mapped_in_kernel = True
-            num_experts = router_logits.shape[1]
-            use_sigmoid_bias_topk = (
-                topk_config.uses_sigmoid_bias_topk
-                and 0 < top_k <= num_experts
-                and (
-                    expert_location_dispatch_info is None
-                    or logical_to_physical_map is not None
-                )
-            )
-            if use_sigmoid_bias_topk:
                 topk_weights, topk_ids = moe_topk(
                     router_logits if partials is None else partials,
                     top_k,
