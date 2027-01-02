@@ -461,6 +461,9 @@ TEST_CASE("CacheEvictionCandidates.SortReachesTheKeyOrderFromAnyInput") {
         sorted = input;
         CacheEvictionCandidates::Sort(sorted, scratch);
         CHECK(std::ranges::equal(sorted, expected, same));
+        sorted = input;
+        CacheEvictionCandidates::Sort(std::span<Candidate>{sorted}, scratch);
+        CHECK(std::ranges::equal(sorted, expected, same));
     }
 }
 

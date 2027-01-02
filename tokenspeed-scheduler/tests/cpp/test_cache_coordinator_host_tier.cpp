@@ -913,6 +913,43 @@ TEST_CASE("CacheCoordinatorHostReplacement.BatchPreservesEmptyRefForPinnedShortf
     CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 0u);
 }
 
+TEST_CASE("CacheCoordinatorHostReplacement.PartialPlacementSumsStatsAcrossWholeAndRowScans") {
+    BlockPool device_pool(2, {1});
+    BlockPool host_pool(2, {1});
+    const std::array specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull,
+        .cache_blocks_per_lcm_block = 1,
+        .block_granularity = 2,
+    }};
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, 2, device_pool, /*enable_l3_storage=*/false, &host_pool, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr,
+                        /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                        /*checkpoint_retention_requests=*/0);
+    HostPut(coordinator, host_pool, "evictable", 0);
+    CacheBlockRef pinned = host_pool.AcquireBlock(/*group_id=*/0);
+    REQUIRE(pinned);
+    coordinator.Host().CacheHostBlock(pinned, Key("pinned", 0), std::nullopt);
+
+    const std::array<std::uint32_t, 2> groups{0, 0};
+    const std::array<std::int32_t, 2> buckets{0, 0};
+    HostCache::HostAllocationBatch batch = coordinator.Host().AcquireHostBlocks(groups, buckets);
+
+    REQUIRE(batch.blocks.size() == groups.size());
+    CHECK(batch.blocks[0]);
+    CHECK_FALSE(batch.blocks[1]);
+    CHECK(batch.stats.requested == 2u);
+    CHECK(batch.stats.allocated == 1u);
+    CHECK(batch.stats.unallocated == 1u);
+    // FitWhole scans group 0 (seeing the 1 evictable entry and suspending the
+    // pinned entry) before failing, then row_planner scans group 0 again to
+    // place the 1 feasible row.
+    CHECK(batch.stats.group_scans == 2u);
+    CHECK(batch.stats.block_candidates == 2u);
+    CHECK(batch.stats.parent_candidates == 1u);
+    CHECK(coordinator.Evictor().HostEvictions().lru.blocks == 1u);
+}
+
 TEST_CASE("CacheCoordinatorHostReplacement.BatchGivesScarceFreeCapacityToFirstCandidateGroup") {
     BlockPool device_pool(2, {1, 1});
     BlockPool host_pool(1, {1, 1});

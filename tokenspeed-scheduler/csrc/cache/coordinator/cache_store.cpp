@@ -172,19 +172,28 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
         }
         group.Index().TrackBoundaries(boundary_tree_, pool_, host_pool_, disk_pool_, spec.attn_kind == AttnKind::kState,
                                       group.Matcher().IsPrefixClosed());
-        // Parent-fit eviction reads per-parent entry counts for non-State
-        // cached groups on Device and Host; State groups stay on the
-        // checkpoint-aging traversal, and replayable groups publish nothing.
-        if (spec.attn_kind != AttnKind::kState && !spec.replayable) {
-            if (!spec.l1_mapped_host_blocks) {
-                group.Index().TrackParentEntries(pool_);
-            }
-            if (host_pool_ != nullptr) {
-                group.Index().TrackParentEntries(*host_pool_);
-            }
+    }
+    trackParentsForParentFit();
+    active_parents_.SyncL1MappedHostGroups();
+}
+
+void CacheStore::trackParentsForParentFit() {
+    const auto set_tracked = [](PrefixCacheIndex& index, BlockPool& pool, bool tracked) {
+        if (tracked == !index.EntriesByParent(pool).empty()) return;
+        if (tracked) {
+            index.TrackParentEntries(pool);
+        } else {
+            index.UntrackParentEntries(pool);
+        }
+    };
+    for (CacheGroup& group : groups_) {
+        const CacheGroupSpec& spec = group.Spec();
+        const bool cached = spec.attn_kind != AttnKind::kState && !spec.replayable && !UsesGds();
+        set_tracked(group.Index(), pool_, cached && !spec.l1_mapped_host_blocks && !write_back_evictions_);
+        if (host_pool_ != nullptr) {
+            set_tracked(group.Index(), *host_pool_, cached && !host_pool_->HostTails());
         }
     }
-    active_parents_.SyncL1MappedHostGroups();
 }
 
 std::int32_t CacheStore::BlocksPerBoundary(std::int32_t i) const {

@@ -1486,5 +1486,351 @@ PARAMETERIZED_TEST_CASE(HostParentFitEvictionTest, TierPlannerMatchesWalkOnHybri
     CHECK(aged_host_steps > 50u);
 }
 
+// Only parent-fit eviction reads the per-parent entry counts and order. A
+// write-back Device evicts by segments, a Host pool with spill tails is never
+// eligible, and GDS plans both tiers by itself, so none of them pays for the
+// tracking; asking for a plan there must send the caller to the candidate
+// walk, not report that nothing can be evicted.
+TEST_CASE("ParentFitEvictionPackedTest.TracksParentsOnlyWhereParentFitCanPlan") {
+    constexpr std::int32_t kParents = 4;
+    constexpr std::int32_t kPacking = 2;
+    struct Case {
+        const char* name{nullptr};
+        bool write_back{false};
+        bool gds{false};
+        bool back_to_lru{false};
+        std::optional<HostTailConfig> host_tails;
+        ParentFitStatus device_status{};
+        ParentFitStatus host_status{};
+    };
+    const HostTailConfig tails{.group = 0, .parts = 2, .tail_slots_per_parent = 2};
+    const std::array cases{
+        Case{.name = "write_through", .device_status = ParentFitStatus::kFit, .host_status = ParentFitStatus::kFit},
+        Case{.name = "write_back",
+             .write_back = true,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kFit},
+        Case{.name = "host_tails",
+             .write_back = true,
+             .host_tails = tails,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kIneligible},
+        Case{.name = "gds",
+             .gds = true,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kIneligible},
+        Case{.name = "gds_then_lru",
+             .gds = true,
+             .back_to_lru = true,
+             .device_status = ParentFitStatus::kFit,
+             .host_status = ParentFitStatus::kFit},
+        Case{.name = "write_back_gds_then_lru",
+             .write_back = true,
+             .gds = true,
+             .back_to_lru = true,
+             .device_status = ParentFitStatus::kIneligible,
+             .host_status = ParentFitStatus::kFit},
+    };
+    for (const Case& c : cases) {
+        INFO(c.name);
+        BlockPool pool(kParents, {kPacking, 1, 1});
+        BlockPool host_pool(kParents, {kPacking, 1, 1}, c.host_tails);
+        const std::array specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = kPacking, .block_granularity = 4},
+            CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                           .sliding_window = 4,
+                           .replayable = true,
+                           .cache_blocks_per_lcm_block = 1,
+                           .block_granularity = 4},
+            // GDS needs a State group.
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1},
+        };
+        CacheCoordinator coordinator =
+            MakeCoordinator(specs, /*prefix_granularity=*/4, pool, /*enable_l3_storage=*/false, &host_pool,
+                            /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                            /*write_back_evictions=*/c.write_back, /*checkpoint_retention_requests=*/0);
+        if (c.gds) coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Gds(PrefillCost{1.0, 0.0}));
+        const CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+        PrefixCacheIndex& index = coordinator.GroupPrefixIndex(0);
+        if (c.gds) {
+            // The counts of a large Host pool take hundreds of MiB: GDS must
+            // give their storage back, not only empty them.
+            CHECK(index.EntriesByParent(pool).data() == nullptr);
+            CHECK(index.EntriesByParent(host_pool).data() == nullptr);
+        }
+        if (c.back_to_lru) coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Lru());
+
+        const auto plan = [&](BlockPool& tier) {
+            for (std::int32_t p = 0; p < kParents; ++p) {
+                for (std::int32_t s = 0; s < kPacking; ++s) {
+                    CacheBlockRef block = tier.AcquireBlock(/*group_id=*/0);
+                    if (!block) break;  // spill slots leave fewer whole parents
+                    const std::string hash = std::to_string(p) + "-" + std::to_string(s);
+                    index.Register(tier, block, CacheKey{.group_id = 0, .content_hash = ContentHash{hash}},
+                                   /*access_epoch=*/static_cast<std::uint64_t>(p) + 1, p * kPacking + s,
+                                   CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+                }
+            }
+            std::vector<BlockPlacementDemand> demands = EmptyBlockDemands(store);
+            demands[1].any_bucket_blocks = tier.NumEmptyLcmBlocks() + 1;
+            std::pmr::monotonic_buffer_resource arena;
+            const CacheEvictionCandidates::LocationSet empty{&arena};
+            return PlanParentFitEviction(store, tier, demands, CheckpointAging{}, empty, {}, empty,
+                                         /*expand_state_siblings=*/false)
+                .status;
+        };
+        CHECK(plan(pool) == c.device_status);
+        CHECK(plan(host_pool) == c.host_status);
+        CHECK(index.EntriesByParent(pool).empty() == (c.device_status != ParentFitStatus::kFit));
+        CHECK(index.EntriesByParent(host_pool).empty() == (c.host_status != ParentFitStatus::kFit));
+    }
+}
+
+// Verifies that EmptiableParents skips 90%+ oldest pinned parents in O(1) on
+// steady-state admissions, restores newly unpinned parents at their current
+// epoch, handles all-pinned kImpossible without leaking pins, and matches
+// WalkPlanner bit-for-bit for both packing == 1 and packing > 1.
+TEST_CASE("ParentFitEvictionPinnedTest.SkipsOldestPinnedParentsAndMatchesWalkForSingleAndPackedGroups") {
+    for (const std::int32_t packing : {1, 4}) {
+        INFO("packing=" + std::to_string(packing));
+        constexpr std::int32_t kParents = 200;
+        constexpr std::int32_t kPinnedParents = 180;  // 90% oldest pinned
+        constexpr std::int32_t kEvictParents = 4;
+
+        BlockPool pool(kParents, {packing, 1});
+        const std::array specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = packing, .block_granularity = 4},
+            CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                           .sliding_window = 4,
+                           .replayable = true,
+                           .cache_blocks_per_lcm_block = 1,
+                           .block_granularity = 4},
+        };
+        CacheCoordinator coordinator = MakeCoordinator(specs, /*prefix_granularity=*/4, pool,
+                                                       /*enable_l3_storage=*/false, /*host_pool=*/nullptr,
+                                                       /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                                       /*stream_device_cache_to_host=*/false,
+                                                       /*write_back_evictions=*/false,
+                                                       /*checkpoint_retention_requests=*/0);
+        CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+
+        // Fill all kParents with group 0 at strictly increasing epochs 1..kParents.
+        std::vector<std::vector<CacheBlockRef>> parent_refs(static_cast<std::size_t>(kParents));
+        std::vector<std::vector<CacheKey>> parent_keys(static_cast<std::size_t>(kParents));
+        for (std::int32_t p = 0; p < kParents; ++p) {
+            std::vector<CacheBlockRef> blocks = pool.AcquireBlocks(/*group_id=*/0, packing);
+            REQUIRE(static_cast<std::int32_t>(blocks.size()) == packing);
+            for (std::int32_t s = 0; s < packing; ++s) {
+                const CacheKey key{.group_id = 0,
+                                   .content_hash = ContentHash{"p-" + std::to_string(p) + "-s-" + std::to_string(s)},
+                                   .page_offset = 0};
+                coordinator.GroupPrefixIndex(0).Register(
+                    pool, blocks[static_cast<std::size_t>(s)], key, /*access_epoch=*/static_cast<std::uint64_t>(p) + 1,
+                    /*logical_block_index=*/p * packing + s, CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+                parent_keys[static_cast<std::size_t>(p)].push_back(key);
+            }
+            if (p < kPinnedParents) {
+                // Keep one slot pinned in each of the oldest 90% parents.
+                parent_refs[static_cast<std::size_t>(p)].push_back(std::move(blocks.front()));
+            }
+        }
+        REQUIRE(pool.NumEmptyLcmBlocks() == 0);
+
+        // Demand empty parents via replayable group 1 so EmptiableParents must empty kEvictParents parents.
+        std::vector<BlockTable> tables(2);
+        const std::array demands{
+            GroupDemand{.table = &tables[0], .extent = DenseGrowth{0}},
+            GroupDemand{.table = &tables[1], .extent = DenseGrowth{kEvictParents * 4}},
+        };
+
+        const auto compare_with_walk = [&] {
+            const CountingPlanner counting_evictions{store, /*gds_ranker=*/nullptr, CheckpointAging{},
+                                                     /*evicts_segments=*/false};
+            const WalkPlanner walk_evictions{store, /*gds_ranker=*/nullptr, CheckpointAging{},
+                                             /*evicts_segments=*/false};
+            AdmissionPlanOutcome shortcut_outcome =
+                planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands,
+                                  std::nullopt, std::nullopt, {}, {}, nullptr);
+            const AdmissionPlanOutcome walk_outcome =
+                planAdmissionWith(store, walk_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                                  std::nullopt, {}, {}, nullptr);
+            auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+            const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+            CHECK((shortcut != nullptr) == (walk != nullptr));
+            if (shortcut != nullptr && walk != nullptr) {
+                CHECK(VictimsOf(*shortcut) == VictimsOf(*walk));
+            }
+            return shortcut != nullptr ? std::optional<AdmissionPlan>{std::move(*shortcut)} : std::nullopt;
+        };
+
+        // Plan #1 discovers and suspends the 180 oldest pinned parents; matches walk bit-for-bit.
+        CountingPlanner::shortcuts = 0;
+        const auto plan1 = compare_with_walk();
+        REQUIRE(plan1.has_value());
+        CHECK(CountingPlanner::shortcuts == 1u);
+
+        // Plan #2 (steady-state) must skip all 180 pinned parents in O(1) and scan only the 4 evicted parents.
+        std::pmr::monotonic_buffer_resource arena;
+        const CacheEvictionCandidates::LocationSet empty{&arena};
+        std::vector<BlockPlacementDemand> block_demands = EmptyBlockDemands(store);
+        block_demands[1].any_bucket_blocks = kEvictParents;
+        const ParentFitOutcome steady = PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty, {},
+                                                              empty, /*expand_state_siblings=*/false);
+        REQUIRE(steady.status == ParentFitStatus::kFit);
+        CHECK(steady.eviction.block_candidates == static_cast<std::size_t>(kEvictParents * packing));
+
+        // Touch pinned parent #5 to a newer epoch (5000) while suspended, then unpin both parent #5 and parent #10.
+        // Parent #10 (epoch 11) must now be evicted FIRST, while parent #5 (epoch 5000) must NOT be evicted!
+        coordinator.GroupPrefixIndex(0).Register(pool, parent_refs[5][0], parent_keys[5][0], /*access_epoch=*/5000, 0,
+                                                 CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+        const std::int32_t unpinned_old_parent = parent_refs[10][0]->Location().lcm_block_id;
+        const std::int32_t touched_parent = parent_refs[5][0]->Location().lcm_block_id;
+        parent_refs[5].clear();
+        parent_refs[10].clear();
+
+        const auto plan_after_unpin = compare_with_walk();
+        REQUIRE(plan_after_unpin.has_value());
+        bool evicted_old = false;
+        bool evicted_touched = false;
+        for (const VictimSet& set : plan_after_unpin->eviction.victims) {
+            for (const VictimSet::Member& member : set.members) {
+                if (member.location.lcm_block_id == unpinned_old_parent) evicted_old = true;
+                if (member.location.lcm_block_id == touched_parent) evicted_touched = true;
+            }
+        }
+        {
+            INFO("newly unpinned oldest parent must be resumed and evicted");
+            CHECK(evicted_old);
+        }
+        {
+            INFO("touched-while-suspended parent must resume at its updated epoch 5000");
+            CHECK_FALSE(evicted_touched);
+        }
+
+        // Pin every remaining parent -> kImpossible must still suspend pins cleanly so a retry scans 0 candidates.
+        std::vector<CacheBlockRef> all_remaining_pins;
+        for (std::int32_t p = 0; p < kParents; ++p) {
+            if (parent_refs[static_cast<std::size_t>(p)].empty()) {
+                all_remaining_pins.push_back(
+                    coordinator.GroupPrefixIndex(0).Find(pool, parent_keys[static_cast<std::size_t>(p)][0]));
+            }
+        }
+        const ParentFitOutcome impossible1 = PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty,
+                                                                   {}, empty, /*expand_state_siblings=*/false);
+        CHECK(impossible1.status == ParentFitStatus::kImpossible);
+        CHECK(impossible1.eviction.group_scans == 1u);
+        const ParentFitOutcome impossible2 = PlanParentFitEviction(store, pool, block_demands, CheckpointAging{}, empty,
+                                                                   {}, empty, /*expand_state_siblings=*/false);
+        CHECK(impossible2.status == ParentFitStatus::kImpossible);
+        CHECK(impossible2.eviction.group_scans == 0u);
+        CHECK(impossible2.eviction.block_candidates == 0u);
+        {
+            INFO("ScopedPinSuspender must suspend discovered pins in available_order even on kImpossible");
+            CHECK(coordinator.GroupPrefixIndex(0).PotentiallyEvictableEntries(pool) ==
+                  static_cast<std::size_t>(kParents * (packing - 1)));
+        }
+
+        all_remaining_pins.clear();
+        parent_refs.clear();
+    }
+}
+
+// Verifies exact Before tie-breaking across a packing == 1 group and a
+// packing > 1 group sharing identical newest_access_epoch values, with
+// protected locations and unpublished private occupants interleaved.
+TEST_CASE("ParentFitEvictionPinnedTest.MixedPackingTieBreakingAndPrivateOccupantsMatchWalk") {
+    constexpr std::int32_t kParents = 24;
+    BlockPool pool(kParents, {1, 4, 1});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = 4},
+        CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                       .sliding_window = 4,
+                       .replayable = true,
+                       .cache_blocks_per_lcm_block = 1,
+                       .block_granularity = 4},
+    };
+    CacheCoordinator coordinator =
+        MakeCoordinator(specs, /*prefix_granularity=*/4, pool, false, nullptr, nullptr, nullptr, false, false, 0);
+    CacheStore& store = CacheCoordinatorTestAccess::Store(coordinator);
+
+    // Interleave group 0 (packing 1) and group 1 (packing 4) at identical epochs 1 and 2.
+    std::vector<CacheBlockLocation> g0_locs;
+    std::vector<CacheBlockRef> private_occupants;
+    for (int i = 0; i < 8; ++i) {
+        const std::uint64_t epoch = i < 4 ? 1 : 2;
+        CacheBlockRef b0 = pool.AcquireBlock(0);
+        REQUIRE(b0);
+        g0_locs.push_back(b0->Location());
+        coordinator.GroupPrefixIndex(0).Register(
+            pool, b0, CacheKey{.group_id = 0, .content_hash = ContentHash{"g0-" + std::to_string(i)}}, epoch, i,
+            CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+
+        // Allocate a packed group-1 parent: make i == 0 hold an unpublished private slot alongside 2 cached slots.
+        const int cached_slots = (i == 0) ? 2 : 4;
+        std::vector<CacheBlockRef> b1 = pool.AcquireBlocks(1, cached_slots + (i == 0 ? 1 : 0));
+        REQUIRE(static_cast<int>(b1.size()) == cached_slots + (i == 0 ? 1 : 0));
+        for (int s = 0; s < cached_slots; ++s) {
+            coordinator.GroupPrefixIndex(1).Register(
+                pool, b1[static_cast<std::size_t>(s)],
+                CacheKey{.group_id = 1,
+                         .content_hash = ContentHash{"g1-" + std::to_string(i) + "-" + std::to_string(s)}},
+                epoch, i * 4 + s, CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+        }
+        if (i == 0) {
+            private_occupants.push_back(std::move(b1.back()));
+        }
+    }
+    // Fill remaining parents with group 0 at epoch 3 so pool is completely full.
+    while (pool.NumEmptyLcmBlocks() > 0) {
+        CacheBlockRef b0 = pool.AcquireBlock(0);
+        const int idx = static_cast<int>(g0_locs.size());
+        g0_locs.push_back(b0->Location());
+        coordinator.GroupPrefixIndex(0).Register(
+            pool, b0, CacheKey{.group_id = 0, .content_hash = ContentHash{"g0-fill-" + std::to_string(idx)}}, 3, idx,
+            CacheBoundaryKind::kEndpoint, nullptr, nullptr);
+    }
+
+    // Protect two of the oldest group-0 entries; demand 5 empty parents via group 2.
+    std::vector<BlockTable> tables(3);
+    const std::array demands{
+        GroupDemand{.table = &tables[0], .extent = DenseGrowth{0}},
+        GroupDemand{.table = &tables[1], .extent = DenseGrowth{0}},
+        GroupDemand{.table = &tables[2], .extent = DenseGrowth{5 * 4}},
+    };
+    const std::array<std::pair<std::uint32_t, CacheBlockLocation>, 2> protected_claims{
+        std::pair{0u, g0_locs[0]},
+        std::pair{0u, g0_locs[2]},
+    };
+
+    const auto check_parity = [&] {
+        const CountingPlanner counting_evictions{store, /*gds_ranker=*/nullptr, CheckpointAging{},
+                                                 /*evicts_segments=*/false};
+        const WalkPlanner walk_evictions{store, /*gds_ranker=*/nullptr, CheckpointAging{},
+                                         /*evicts_segments=*/false};
+        const AdmissionPlanOutcome shortcut_outcome =
+            planAdmissionWith(store, counting_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                              std::nullopt, {}, protected_claims, nullptr);
+        const AdmissionPlanOutcome walk_outcome =
+            planAdmissionWith(store, walk_evictions, coordinator.Prober().ProbePrefix({}), demands, std::nullopt,
+                              std::nullopt, {}, protected_claims, nullptr);
+        const auto* shortcut = std::get_if<AdmissionPlan>(&shortcut_outcome);
+        const auto* walk = std::get_if<AdmissionPlan>(&walk_outcome);
+        REQUIRE(shortcut != nullptr);
+        REQUIRE(walk != nullptr);
+        CHECK(VictimsOf(*shortcut) == VictimsOf(*walk));
+    };
+
+    // Pass 1 suspends the mixed-private group-1 parent (i == 0); Pass 2 reuses suspension; both match WalkPlanner.
+    check_parity();
+    check_parity();
+
+    // Release the unpublished private occupant -> BlockPool::ParentReleaseHook resumes the group-1 parent,
+    // and the very next plan must include it in exact walk order!
+    private_occupants.clear();
+    check_parity();
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

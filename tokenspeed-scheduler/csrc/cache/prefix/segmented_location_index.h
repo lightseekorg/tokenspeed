@@ -63,6 +63,20 @@ public:
         return segment ? segment->values[id % kSegmentSize] : empty_;
     }
 
+    // The live entry at `location` for an in-place update, or nullptr when
+    // absent. The update must leave a live value: only Set and Erase change
+    // whether an entry is there.
+    T* FindLive(CacheBlockLocation location) noexcept {
+        if (!valid(location)) return nullptr;
+        const auto id = offset(location);
+        const auto outer = id / (kSegmentSize * kDirectorySize);
+        if (outer >= directories_.size() || !directories_[outer]) return nullptr;
+        auto& segment = directories_[outer]->segments[id / kSegmentSize % kDirectorySize];
+        if (!segment) return nullptr;
+        T& value = segment->values[id % kSegmentSize];
+        return value == empty_ ? nullptr : &value;
+    }
+
     // A hint for a later Find or Erase of `location`: prefetches its value,
     // when its segment exists.
     void Prefetch(CacheBlockLocation location) const noexcept {

@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory_resource>
 #include <optional>
 #include <span>
@@ -173,6 +174,14 @@ inline ParentFitOutcome PlanParentFitEviction(
     const auto not_selected = [](CacheBlockLocation) { return false; };
 
     CacheEvictionCandidates::EmptiableParents parents{groups, cached_non_state, pool, protected_locations};
+    // Declared before every EvictionCursor so discovered pins suspend in
+    // available_order only after all cursors are destroyed, on every exit path
+    // (including kImpossible).
+    struct ScopedPinSuspender {
+        CacheEvictionCandidates::EmptiableParents& target;
+        ~ScopedPinSuspender() noexcept { target.SuspendDiscoveredPins(); }
+    };
+    ScopedPinSuspender suspend_pins{parents};
     CacheEvictionCandidates state_and_reclaim{groups, state_groups, pool,
                                               state_groups.empty() ? CheckpointAging{} : aging};
     std::optional<CacheEvictionCandidates::Candidate> next_state;
@@ -274,11 +283,37 @@ inline ParentFitOutcome PlanParentFitEviction(
     std::vector<std::uint32_t> active_hole_groups;
     active_hole_groups.reserve(groups.size());
 
+    const auto populate_stats = [&](ParentFitEviction& eviction) {
+        eviction.block_candidates = parents.ScannedCandidates() + state_and_reclaim.ScannedCandidates();
+        eviction.group_scans = 0;
+        for (std::uint32_t g = 0; g < groups.size(); ++g) {
+            const bool hole_scanned = hole_cursors[g] && hole_cursors[g]->GroupScanned(g);
+            if (hole_cursors[g]) {
+                eviction.block_candidates += hole_cursors[g]->ScannedCandidates();
+            }
+            if (parents.ScannedGroup(g) || state_and_reclaim.GroupScanned(g) || hole_scanned) {
+                ++eviction.group_scans;
+            }
+        }
+    };
+    const auto make_impossible = [&]() -> ParentFitOutcome {
+        ParentFitEviction stats;
+        populate_stats(stats);
+        return {.status = ParentFitStatus::kImpossible, .eviction = std::move(stats)};
+    };
+
     while (shared_short || l1_mapped_host_short_groups > 0) {
         std::optional<std::uint64_t> min_epoch;
+        std::optional<std::uint64_t> other_min_epoch;
         const auto consider_epoch = [&](std::optional<std::uint64_t> epoch) {
             if (epoch && (!min_epoch || *epoch < *min_epoch)) {
                 min_epoch = epoch;
+            }
+        };
+        const auto consider_other_epoch = [&](std::optional<std::uint64_t> epoch) {
+            consider_epoch(epoch);
+            if (epoch && (!other_min_epoch || *epoch < *other_min_epoch)) {
+                other_min_epoch = epoch;
             }
         };
 
@@ -293,7 +328,7 @@ inline ParentFitOutcome PlanParentFitEviction(
             }
             state_epoch = next_state ? std::optional<std::uint64_t>{next_state->rank_epoch}
                                      : state_and_reclaim.PeekMinEpoch(request_reclaim_candidates);
-            consider_epoch(state_epoch);
+            consider_other_epoch(state_epoch);
         }
         bool any_shared_source = parent_epoch.has_value() || state_epoch.has_value();
 
@@ -307,16 +342,16 @@ inline ParentFitOutcome PlanParentFitEviction(
             }
             if (const std::optional<std::uint64_t> epoch = peek_hole_epoch(g)) {
                 active_hole_groups.push_back(g);
-                consider_epoch(epoch);
+                consider_other_epoch(epoch);
                 if (!pool.IsL1MappedHostGroup(g)) {
                     any_shared_source = true;
                 }
             } else if (pool.IsL1MappedHostGroup(g)) {
-                return {.status = ParentFitStatus::kImpossible};
+                return make_impossible();
             }
         }
         if ((shared_short && !any_shared_source) || !min_epoch) {
-            return {.status = ParentFitStatus::kImpossible};
+            return make_impossible();
         }
 
         enum class Winner { kNone, kParent, kState, kHole } winner = Winner::kNone;
@@ -325,7 +360,10 @@ inline ParentFitOutcome PlanParentFitEviction(
         std::uint32_t best_hole_group = 0;
 
         if (shared_short && parent_epoch && *parent_epoch == *min_epoch) {
-            best_parent_children = parents.EarliestUpTo(*min_epoch);
+            const std::uint64_t parent_limit =
+                !other_min_epoch ? std::numeric_limits<std::uint64_t>::max()
+                                 : (*parent_epoch < *other_min_epoch ? *other_min_epoch - 1 : *min_epoch);
+            best_parent_children = parents.EarliestUpTo(parent_limit);
             if (!best_parent_children.empty()) {
                 winner = Winner::kParent;
                 best = &best_parent_children.back();
@@ -439,19 +477,7 @@ inline ParentFitOutcome PlanParentFitEviction(
         return CacheEvictionCandidates::Before(lhs.trigger, rhs.trigger);
     });
 
-    result.block_candidates = parents.ScannedCandidates() + state_and_reclaim.ScannedCandidates();
-    for (std::uint32_t g = 0; g < groups.size(); ++g) {
-        const bool hole_scanned = hole_cursors[g] && hole_cursors[g]->GroupScanned(g);
-        if (hole_cursors[g]) {
-            result.block_candidates += hole_cursors[g]->ScannedCandidates();
-        }
-        if (parents.ScannedGroup(g) || state_and_reclaim.GroupScanned(g) || hole_scanned) {
-            ++result.group_scans;
-        }
-    }
-    hole_cursors.clear();
-    peek_cursors.clear();
-    parents.SuspendDiscoveredPins();
+    populate_stats(result);
     return {.status = ParentFitStatus::kFit, .eviction = std::move(result)};
 }
 

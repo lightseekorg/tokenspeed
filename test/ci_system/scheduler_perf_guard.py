@@ -139,6 +139,7 @@ HYBRID_CHAIN_EVICTION_METRICS: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("admit", ADMIT_FUNCTION),
 )
+HYBRID_LRU_METRICS: tuple[tuple[str, str | None], ...] = (("step", None),)
 HYBRID_HOST_SEGMENTS_METRICS: tuple[tuple[str, str | None], ...] = (
     ("step", None),
     ("acquire", HOST_SEGMENTS_ACQUIRE_FUNCTION),
@@ -544,6 +545,24 @@ INSTRUCTION_CASES = (
         HYBRID_CHAIN_EVICTION_METRICS,
     ),
     InstructionCase(
+        "hybrid_lru_none_128",
+        HYBRID_POLICY,
+        ("lru", "none", "128", "4"),
+        2,
+        12,
+        HYBRID_POLICY_FUNCTIONS,
+        HYBRID_LRU_METRICS,
+    ),
+    InstructionCase(
+        "hybrid_lru_none_512",
+        HYBRID_POLICY,
+        ("lru", "none", "512", "4"),
+        2,
+        12,
+        HYBRID_POLICY_FUNCTIONS,
+        HYBRID_LRU_METRICS,
+    ),
+    InstructionCase(
         "hybrid_host_segments_lru_256",
         HYBRID_HOST_SEGMENTS,
         ("lru", "256", "4", "1"),
@@ -792,6 +811,14 @@ SCALING_CHECKS = (
         "hybrid_chain_eviction_lru_150k",
         1.50,
         "write-back LRU eviction of a fixed Hybrid suffix must not scale per evicted page with chain depth",
+    ),
+    ScalingCheck(
+        "hybrid_lru_none_vs_checkpoints",
+        "step",
+        "hybrid_lru_none_128",
+        "hybrid_lru_none_512",
+        1.25,
+        "hybrid LRU parent-fit admission planning stays bounded as checkpoints grow 4x",
     ),
     ScalingCheck(
         "hybrid_host_segments_lru_vs_sessions",

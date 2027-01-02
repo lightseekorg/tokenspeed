@@ -94,6 +94,7 @@ def _results(
     gds_intervals_wt_256_plan: float = 105.0,
     hybrid_gds_partial_512_step: float = 205.0,
     hybrid_chain_eviction_lru_150k_admit: float = 115.0,
+    hybrid_lru_none_512_step: float = 205.0,
     hybrid_host_segments_lru_2048_acquire: float = 110.0,
     hybrid_host_segments_aged_tail_first_1024_acquire: float = 110.0,
     forward_batch_16k_build: float = 102.0,
@@ -131,6 +132,7 @@ def _results(
     results["hybrid_chain_eviction_lru_150k"][
         "admit"
     ] = hybrid_chain_eviction_lru_150k_admit
+    results["hybrid_lru_none_512"]["step"] = hybrid_lru_none_512_step
     results["hybrid_host_segments_lru_2048"][
         "acquire"
     ] = hybrid_host_segments_lru_2048_acquire
@@ -311,6 +313,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
         "gds_intervals_wt_vs_checkpoints",
         "hybrid_gds_partial_vs_checkpoints",
         "hybrid_chain_eviction_lru_vs_depth",
+        "hybrid_lru_none_vs_checkpoints",
         "hybrid_host_segments_lru_vs_sessions",
         "hybrid_host_segments_aged_tail_first_vs_sessions",
         "forward_batch_vs_released_prefix",
@@ -329,6 +332,7 @@ def test_newly_wired_benchmark_scaling_checks_block_on_bootstrap():
             "hybrid_chain_eviction_lru_vs_depth",
             {"hybrid_chain_eviction_lru_150k_admit": 450.0},
         ),
+        ("hybrid_lru_none_vs_checkpoints", {"hybrid_lru_none_512_step": 350.0}),
         (
             "hybrid_host_segments_lru_vs_sessions",
             {"hybrid_host_segments_lru_2048_acquire": 450.0},
@@ -379,6 +383,14 @@ def test_instruction_case_commands_place_samples_in_cli_positions(tmp_path):
         "200",
         "0",
         "6",
+    ]
+    assert cases_by_name["hybrid_lru_none_128"].command(tmp_path, 12) == [
+        str(tmp_path / guard.HYBRID_POLICY),
+        "lru",
+        "none",
+        "128",
+        "12",
+        "4",
     ]
     assert cases_by_name["hybrid_host_segments_lru_256"].command(tmp_path, 12) == [
         str(tmp_path / guard.HYBRID_HOST_SEGMENTS),
@@ -655,6 +667,7 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
         "gds_intervals_",
         "hybrid_gds_",
         "hybrid_chain_eviction_",
+        "hybrid_lru_",
         "hybrid_host_segments_",
         "forward_batch_",
         "block_pool_",
