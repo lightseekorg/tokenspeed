@@ -304,6 +304,8 @@ def start_profiling(config: ProfilingConfig | None = None) -> int | None:
     state._config = config
     state._session = session
     state.enabled = session is not None
+    if state.enabled:
+        _ensure_exit_handlers()
     return session
 
 
@@ -327,6 +329,7 @@ def stop_profiling() -> None:
 
 def start_shape_capture() -> None:
     ShapeCapture.get().enabled = True
+    _ensure_exit_handlers()
 
 
 def stop_shape_capture(output_path: str | Path = "shapes.json") -> None:
@@ -406,6 +409,19 @@ def _atexit_stop_shape_capture() -> None:
         )
 
 
+_EXIT_HANDLERS_REGISTERED_WITH: object | None = None
+
+
+def _ensure_exit_handlers() -> None:
+    global _EXIT_HANDLERS_REGISTERED_WITH
+    register_fn = atexit.register
+    if _EXIT_HANDLERS_REGISTERED_WITH is register_fn:
+        return
+    _EXIT_HANDLERS_REGISTERED_WITH = register_fn
+    register_fn(_atexit_stop_profiling)
+    register_fn(_atexit_stop_shape_capture)
+
+
 def bootstrap_profiling_from_env() -> None:
     global _BOOTSTRAPPED
     if _BOOTSTRAPPED:
@@ -417,5 +433,4 @@ def bootstrap_profiling_from_env() -> None:
     if _is_truthy(os.environ.get(_ENV_CAPTURE_SHAPES)):
         start_shape_capture()
 
-    atexit.register(_atexit_stop_profiling)
-    atexit.register(_atexit_stop_shape_capture)
+    _ensure_exit_handlers()
