@@ -89,6 +89,9 @@ public:
 private:
     struct Boundary {
         ContentHash content_hash{};
+        // Parent boundary content hash (set when multi-granularity SWA ancestor
+        // re-reconciliation is active and depth > 0).
+        ContentHash parent_content_hash{};
         KvEventDescriptorRef stored{};
         // Position in the prefix chain (page index). Consumers resolve a
         // Stored event's parent_block_hash on receipt, so DrainBatch
@@ -98,9 +101,13 @@ private:
         std::array<bool, kNumKvEventMedia> published{};
         // Per-group published bitmask on each medium, used when `per_group_active_`.
         std::array<std::uint64_t, kNumKvEventMedia> published_groups{};
+        std::size_t sink_slot{kNoSinkSlot};
+        bool has_parent_content_hash{false};
         bool needs_reconcile{false};
         Boundary* next_free{nullptr};
     };
+
+    static constexpr std::size_t kNoSinkSlot = static_cast<std::size_t>(-1);
 
     struct BoundaryKey {
         const ContentHash& operator()(const Boundary* boundary) const noexcept { return boundary->content_hash; }
@@ -109,9 +116,11 @@ private:
     KvEventBatch drainPerGroupBatch(bool disk_routes_enabled);
     // The descriptor of `tail` past the full pages `prefix_hashes`.
     void registerTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
-    void onBoundaryMutation(const ContentHash& content_hash);
+    void onBoundaryMutation(const CacheKey& key);
     void onLowerTierResidencyChange(const ContentHash& content_hash);
-    Boundary* acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored, std::int32_t depth);
+    void markMultiBlockSwaAncestorsForReconcile(const Boundary& mutated);
+    Boundary* acquireBoundarySlot(const ContentHash& content_hash, KvEventDescriptorRef stored, std::int32_t depth,
+                                  const ContentHash* parent_content_hash);
     void releaseBoundarySlot(Boundary* boundary);
     void markForReconcile(Boundary* boundary);
 
@@ -119,6 +128,11 @@ private:
     std::int32_t prefix_granularity_{0};
     bool enabled_{false};
     bool per_group_active_{false};
+    // Active only when `per_group_active_` and at least one non-replayable SWA
+    // group has `block_granularity < prefix_granularity`.
+    std::uint64_t multi_block_swa_group_mask_{0};
+    std::int64_t multi_block_swa_max_window_{0};
+    std::int32_t multi_block_swa_max_sink_pages_{0};
     std::optional<bool> last_disk_routes_enabled_;
     // What the prefix index cannot tell us about a boundary: the token
     // descriptor the external event carries, and whether that event is
@@ -139,6 +153,9 @@ private:
     // order the coordinator touches pages (evictions run suffix-first), so
     // this order carries no meaning; DrainBatch sorts the batch.
     std::vector<Boundary*> boundaries_to_reconcile_;
+    // Live boundaries with `depth < multi_block_swa_max_sink_pages_`, kept in
+    // sync via O(1) swap-pop for O(#roots) sink-ancestor re-reconciliation.
+    std::vector<Boundary*> sink_boundaries_;
     std::vector<KvEventMutation> mutations_;
     KvEventPrefixView prefix_view_;
     std::vector<KvEventGroupMutation> group_mutations_;
