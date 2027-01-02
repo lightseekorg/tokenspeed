@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -589,10 +590,23 @@ public:
         bool disk_publishable;
         bool retains_descriptor;
     };
+    struct PerGroupBoundaryStatus {
+        // Bit i is set when cache group i holds every key of the boundary on
+        // that tier (indexed by BoundaryTree::kDevice/kHost/kDisk).
+        std::array<std::uint64_t, kNumCacheTiers> group_resident_bits{};
+        bool retains_descriptor{false};
+    };
+    // Enables O(1) per-group per-tier residency counts on BoundaryTree nodes
+    // for opt-in per-group KV events. Must be called before any publication.
+    void EnablePerGroupBoundaryTracking() {
+        store_.Boundaries().EnablePerGroupTracking(static_cast<std::uint32_t>(store_.Groups().size()));
+    }
     // Refreshes dirty subtrees and returns boundaries whose route or local
     // residency needs reconciliation. A change of Disk policy visits the forest.
     std::vector<ContentHash> RefreshBoundaryRoutes(bool disk_enabled);
     BoundaryEventStatus BoundaryEventStatusFor(const CacheKey& boundary, std::int32_t tail_tokens) const;
+    PerGroupBoundaryStatus PerGroupBoundaryStatusFor(const CacheKey& boundary, std::int32_t tail_tokens,
+                                                     bool disk_enabled) const;
     // Whether `content_hash` currently has a resident entry on Host or Disk.
     bool HasLowerTierBoundary(const ContentHash& content_hash) const;
     // Drains pending route changes for standalone queries. Do not interleave with DrainKvEventBatch.

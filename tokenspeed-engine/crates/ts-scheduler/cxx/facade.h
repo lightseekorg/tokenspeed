@@ -125,6 +125,9 @@ rust::Slice<const std::size_t> kv_event_token_offsets(const tokenspeed::KvEventB
 rust::Slice<const std::uint64_t> kv_event_hashes(const tokenspeed::KvEventBatch& batch);
 rust::Slice<const std::int32_t> kv_event_tokens(const tokenspeed::KvEventBatch& batch);
 rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& batch);
+rust::Slice<const std::uint32_t> kv_event_group_indices(const tokenspeed::KvEventBatch& batch);
+rust::Slice<const std::uint8_t> kv_event_spec_kinds(const tokenspeed::KvEventBatch& batch);
+rust::Slice<const std::uint32_t> kv_event_sliding_windows(const tokenspeed::KvEventBatch& batch);
 std::int32_t request_token_size(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 rust::Vec<std::int32_t> live_decode_state_pages(const tokenspeed::Scheduler& scheduler, rust::Str request_id);
 bool can_abort_before_admission(const tokenspeed::Scheduler& scheduler, rust::Str request_id);

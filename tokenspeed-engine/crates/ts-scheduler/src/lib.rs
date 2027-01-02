@@ -672,7 +672,7 @@ mod ffi {
     }
 
     /// A prefix-cache mutation (`KvBlockStoredEvent` / `KvBlockRemovedEvent`).
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
     struct KvEventView {
         /// Blocks were stored; else removed.
         stored: bool,
@@ -689,6 +689,14 @@ mod ffi {
         /// The memory the event concerns, as a `KvEventMedium` value: 0 the
         /// Device, 1 the Host cache, 2 the Disk tier.
         medium: u8,
+        /// Whether this event carries per-group hybrid-attention metadata.
+        has_group: bool,
+        /// Cache group index when `has_group` is true (`u32::MAX` reserved).
+        group_idx: u32,
+        /// Stored: `KvEventSpecKind` discriminant when `has_group` is true.
+        spec_kind: u8,
+        /// Stored: positive sliding-window tokens when applicable, else 0.
+        sliding_window: u32,
     }
 
     /// A peer lease's name: its reader and the reader's own counter
@@ -1092,7 +1100,7 @@ mod ffi {
         #[namespace = "tokenspeed"]
         type KvEventBatch;
         fn drain_kv_events(scheduler: Pin<&mut Scheduler>) -> UniquePtr<KvEventBatch>;
-        fn make_kv_event_batch(events: &[KvEventView]) -> UniquePtr<KvEventBatch>;
+        fn make_kv_event_batch(events: &[KvEventView]) -> Result<UniquePtr<KvEventBatch>>;
         fn kv_event_batch_size(batch: &KvEventBatch) -> usize;
         fn kv_event_batch_bytes(batch: &KvEventBatch) -> usize;
         fn kv_event_stored(batch: &KvEventBatch) -> &[u8];
@@ -1104,6 +1112,9 @@ mod ffi {
         fn kv_event_hashes(batch: &KvEventBatch) -> &[u64];
         fn kv_event_tokens(batch: &KvEventBatch) -> &[i32];
         fn kv_event_media(batch: &KvEventBatch) -> &[u8];
+        fn kv_event_group_indices(batch: &KvEventBatch) -> &[u32];
+        fn kv_event_spec_kinds(batch: &KvEventBatch) -> &[u8];
+        fn kv_event_sliding_windows(batch: &KvEventBatch) -> &[u32];
         fn request_token_size(scheduler: &Scheduler, request_id: &str) -> i32;
         fn live_decode_state_pages(scheduler: &Scheduler, request_id: &str) -> Vec<i32>;
         fn can_abort_before_admission(scheduler: &Scheduler, request_id: &str) -> bool;
@@ -1884,6 +1895,55 @@ impl Default for KvEventBatch {
 // Native mutation is not exposed, and no scheduler/Python/Device pointer is held.
 unsafe impl Send for KvEventBatch {}
 
+/// Sentinel `group_idx` value meaning an ungrouped (flat) KV event.
+pub const NO_KV_EVENT_GROUP: u32 = u32::MAX;
+
+/// Canonical vLLM / SMG KV cache group attention spec kind
+/// (`tokenspeed::KvEventSpecKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvEventSpecKind {
+    /// Ungrouped (flat) event with no spec kind.
+    None,
+    /// Full-history attention (`"full_attention"`).
+    FullAttention,
+    /// Multi-head latent full attention (`"mla_attention"`).
+    MlaAttention,
+    /// Sliding-window attention (`"sliding_window"`).
+    SlidingWindow,
+    /// Sliding-window MLA attention (`"sliding_window_mla"`).
+    SlidingWindowMla,
+    /// Recurrent / linear state cache (`"mamba"`).
+    Mamba,
+}
+
+impl KvEventSpecKind {
+    /// Converts a raw `tokenspeed::KvEventSpecKind` byte discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::FullAttention,
+            2 => Self::MlaAttention,
+            3 => Self::SlidingWindow,
+            4 => Self::SlidingWindowMla,
+            5 => Self::Mamba,
+            _ => Self::None,
+        }
+    }
+
+    /// Canonical wire string for `kv_cache_spec_kind`.
+    #[inline]
+    pub const fn as_wire_str(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::FullAttention => Some("full_attention"),
+            Self::MlaAttention => Some("mla_attention"),
+            Self::SlidingWindow => Some("sliding_window"),
+            Self::SlidingWindowMla => Some("sliding_window_mla"),
+            Self::Mamba => Some("mamba"),
+        }
+    }
+}
+
 /// One borrowed row; its slices live as long as the batch that owns them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvEvent<'a> {
@@ -1901,6 +1961,12 @@ pub struct KvEvent<'a> {
     pub block_size: i32,
     /// The memory the event concerns.
     pub medium: KvEventMedium,
+    /// Cache group index for per-group hybrid events; `None` for flat events.
+    pub group_idx: Option<u32>,
+    /// Attention spec kind for grouped `BlockStored` events; `None` otherwise.
+    pub spec_kind: KvEventSpecKind,
+    /// Sliding window size in tokens for sliding-window stores; `None` otherwise.
+    pub sliding_window: Option<u32>,
 }
 
 /// The memory a KV event concerns (`tokenspeed::KvEventMedium`).
@@ -1924,6 +1990,9 @@ pub struct KvEventColumns<'a> {
     hashes: &'a [u64],
     tokens: &'a [i32],
     media: &'a [u8],
+    group_indices: &'a [u32],
+    spec_kinds: &'a [u8],
+    sliding_windows: &'a [u32],
 }
 
 impl<'a> KvEventColumns<'a> {
@@ -1937,6 +2006,12 @@ impl<'a> KvEventColumns<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.stored.is_empty()
+    }
+
+    /// Whether any event in this batch carries per-group hybrid metadata.
+    #[inline]
+    pub fn has_groups(&self) -> bool {
+        !self.group_indices.is_empty()
     }
 
     /// Total block hashes across all events in the batch.
@@ -1970,6 +2045,16 @@ impl<'a> KvEventColumns<'a> {
     /// Borrowed view of event `i`.
     #[inline]
     pub fn get(&self, i: usize) -> KvEvent<'a> {
+        let (group_idx, spec_kind, sliding_window) = if self.group_indices.is_empty() {
+            (None, KvEventSpecKind::None, None)
+        } else {
+            let raw_group = self.group_indices[i];
+            let group_idx = (raw_group != NO_KV_EVENT_GROUP).then_some(raw_group);
+            let spec_kind = KvEventSpecKind::from_u8(self.spec_kinds[i]);
+            let raw_win = self.sliding_windows[i];
+            let sliding_window = (raw_win > 0).then_some(raw_win);
+            (group_idx, spec_kind, sliding_window)
+        };
         KvEvent {
             stored: self.stored[i] != 0,
             block_hashes: &self.hashes[self.hash_offsets[i]..self.hash_offsets[i + 1]],
@@ -1978,6 +2063,9 @@ impl<'a> KvEventColumns<'a> {
             token_ids: &self.tokens[self.token_offsets[i]..self.token_offsets[i + 1]],
             block_size: self.block_sizes[i],
             medium: self.medium(i),
+            group_idx,
+            spec_kind,
+            sliding_window,
         }
     }
 }
@@ -1986,8 +2074,8 @@ impl KvEventBatch {
     /// Copy independent event rows into an owned batch, preserving wire fields.
     /// Serving receives the already-flat native snapshot from `drain_kv_events`.
     ///
-    /// Panics if an absent parent carries a hash, or a removal carries store
-    /// fields that the wire cannot represent.
+    /// Panics if an absent parent carries a hash, a removal carries store
+    /// fields that the wire cannot represent, or group metadata is inconsistent.
     pub fn from_events(events: &[KvEventView]) -> Self {
         for event in events {
             assert!(
@@ -1996,11 +2084,34 @@ impl KvEventBatch {
             );
             assert!(
                 event.stored
-                    || (!event.has_parent && event.token_ids.is_empty() && event.block_size == 0),
+                    || (!event.has_parent
+                        && event.token_ids.is_empty()
+                        && event.block_size == 0
+                        && event.spec_kind == 0
+                        && event.sliding_window == 0),
                 "a removal must not carry a store payload"
             );
+            assert!(
+                event.medium < 3,
+                "unknown KV event medium discriminant {}",
+                event.medium
+            );
+            assert!(
+                event.spec_kind <= 5,
+                "unknown KV event spec_kind discriminant {}",
+                event.spec_kind
+            );
+            assert!(
+                !event.has_group || event.group_idx != NO_KV_EVENT_GROUP,
+                "group_idx u32::MAX is reserved for ungrouped events"
+            );
+            assert!(
+                event.has_group
+                    || (event.group_idx == 0 && event.spec_kind == 0 && event.sliding_window == 0),
+                "an ungrouped event must not carry group metadata"
+            );
         }
-        Self(ffi::make_kv_event_batch(events))
+        Self(ffi::make_kv_event_batch(events).expect("validated KvEventView batch"))
     }
     /// Number of events in this snapshot.
     pub fn len(&self) -> usize {
@@ -2028,6 +2139,9 @@ impl KvEventBatch {
             hashes: columns.map_or(&[][..], ffi::kv_event_hashes),
             tokens: columns.map_or(&[][..], ffi::kv_event_tokens),
             media: columns.map_or(&[][..], ffi::kv_event_media),
+            group_indices: columns.map_or(&[][..], ffi::kv_event_group_indices),
+            spec_kinds: columns.map_or(&[][..], ffi::kv_event_spec_kinds),
+            sliding_windows: columns.map_or(&[][..], ffi::kv_event_sliding_windows),
         }
     }
     /// Iterate without allocating per-row vectors or copying token/hash data.

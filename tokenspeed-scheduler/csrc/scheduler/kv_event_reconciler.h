@@ -23,6 +23,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -43,7 +44,8 @@ class Request;
 // KvEventBatch deltas on drain.
 class KvEventReconciler {
 public:
-    KvEventReconciler(CacheCoordinator& coordinator, std::int32_t prefix_granularity, bool enabled);
+    KvEventReconciler(CacheCoordinator& coordinator, std::int32_t prefix_granularity, bool enabled,
+                      bool per_group_events);
     ~KvEventReconciler();
 
     KvEventReconciler(const KvEventReconciler&) = delete;
@@ -52,6 +54,7 @@ public:
     KvEventReconciler& operator=(KvEventReconciler&&) = delete;
 
     bool Enabled() const noexcept { return enabled_; }
+    bool PerGroupActive() const noexcept { return per_group_active_; }
 
     // Exclusive consumer of coordinator boundary route refreshes.
     KvEventBatch DrainBatch(bool disk_routes_enabled);
@@ -91,8 +94,10 @@ private:
         // Stored event's parent_block_hash on receipt, so DrainBatch
         // orders each batch by depth rather than by mutation order.
         std::int32_t depth{0};
-        // Out on each medium (KvEventMedium order).
+        // Out on each medium (KvEventMedium order), used on the flat path.
         std::array<bool, kNumKvEventMedia> published{};
+        // Per-group published bitmask on each medium, used when `per_group_active_`.
+        std::array<std::uint64_t, kNumKvEventMedia> published_groups{};
         bool needs_reconcile{false};
         Boundary* next_free{nullptr};
     };
@@ -101,6 +106,7 @@ private:
         const ContentHash& operator()(const Boundary* boundary) const noexcept { return boundary->content_hash; }
     };
 
+    KvEventBatch drainPerGroupBatch(bool disk_routes_enabled);
     // The descriptor of `tail` past the full pages `prefix_hashes`.
     void registerTail(Request& request, std::span<const std::string> prefix_hashes, const TailPublication& tail);
     void onBoundaryMutation(const ContentHash& content_hash);
@@ -112,6 +118,8 @@ private:
     CacheCoordinator& coordinator_;
     std::int32_t prefix_granularity_{0};
     bool enabled_{false};
+    bool per_group_active_{false};
+    std::optional<bool> last_disk_routes_enabled_;
     // What the prefix index cannot tell us about a boundary: the token
     // descriptor the external event carries, and whether that event is
     // currently out (a BlockStored not yet followed by its BlockRemoved).
@@ -133,6 +141,8 @@ private:
     std::vector<Boundary*> boundaries_to_reconcile_;
     std::vector<KvEventMutation> mutations_;
     KvEventPrefixView prefix_view_;
+    std::vector<KvEventGroupMutation> group_mutations_;
+    std::optional<PerGroupKvEventView> per_group_view_;
     // Tracks boundaries currently holding lower-tier (Host/Disk) residency with
     // no local KV-event descriptor (such as an L3 read into Host after local
     // eviction). Entries are added/removed by kLowerTierResidency notifications

@@ -424,7 +424,8 @@ public:
             _assert(cache_index.boundary_tree == nullptr && cache_index.entries.empty(),
                     "an index tier binds its boundary tree once, before anything is registered");
             cache_index.boundary_tree = &tree;
-            cache_index.boundary_entry_kind = BoundaryTree::EntryKind{.tier = tier, .state = state, .closed = closed};
+            cache_index.boundary_entry_kind =
+                BoundaryTree::EntryKind{.tier = tier, .state = state, .closed = closed, .group_id = group_id_};
         };
         bind(device_pool, CacheTier::kDevice);
         if (host_pool != nullptr) {

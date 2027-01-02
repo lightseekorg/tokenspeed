@@ -1148,7 +1148,8 @@ private:
     std::uint64_t decode_admissions_{0};
     // Declared last so ~KvEventReconciler() detaches the coordinator mutation
     // sink before requests, transfer managers, and coordinator_ release holds.
-    KvEventReconciler kv_events_{coordinator_, config_.prefix_granularity, config_.enable_kv_cache_events};
+    KvEventReconciler kv_events_{coordinator_, config_.prefix_granularity, config_.enable_kv_cache_events,
+                                 config_.per_group_events};
 };
 
 }  // namespace tokenspeed

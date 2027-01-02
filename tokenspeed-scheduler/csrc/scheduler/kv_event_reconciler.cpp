@@ -36,11 +36,55 @@
 #include "utils.h"
 
 namespace tokenspeed {
+namespace {
 
-KvEventReconciler::KvEventReconciler(CacheCoordinator& coordinator, std::int32_t prefix_granularity, bool enabled)
+std::vector<KvEventGroupSpec> buildPublishableGroupSpecs(const CacheCoordinator& coordinator) {
+    std::vector<KvEventGroupSpec> specs;
+    const auto& groups = coordinator.Store().Groups();
+    specs.reserve(groups.size());
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        const CacheGroupSpec& group_spec = groups[i].Spec();
+        if (group_spec.replayable) {
+            continue;
+        }
+        KvEventSpecKind kind = KvEventSpecKind::kFullAttention;
+        std::uint32_t sliding_window = 0;
+        switch (group_spec.attn_kind) {
+            case AttnKind::kFull:
+                kind = KvEventSpecKind::kFullAttention;
+                break;
+            case AttnKind::kSlidingWindow:
+                kind = KvEventSpecKind::kSlidingWindow;
+                sliding_window = static_cast<std::uint32_t>(group_spec.sliding_window);
+                break;
+            case AttnKind::kState:
+                kind = KvEventSpecKind::kMamba;
+                break;
+        }
+        specs.push_back(KvEventGroupSpec{
+            .group_idx = static_cast<std::uint32_t>(i), .spec_kind = kind, .sliding_window = sliding_window});
+    }
+    return specs;
+}
+
+}  // namespace
+
+KvEventReconciler::KvEventReconciler(CacheCoordinator& coordinator, std::int32_t prefix_granularity, bool enabled,
+                                     bool per_group_events)
     : coordinator_{coordinator}, prefix_granularity_{prefix_granularity}, enabled_{enabled} {
     _assert(prefix_granularity_ > 0, "KV event reconciler requires positive prefix granularity");
     if (enabled_) {
+        if (per_group_events) {
+            std::vector<KvEventGroupSpec> specs = buildPublishableGroupSpecs(coordinator_);
+            // Keep plain single full-history layouts on the flat 7/3-slot path
+            // with zero per-group tracking or wire overhead.
+            const bool plain_single_full = specs.size() == 1 && KvEventSpecKindIsMain(specs.front().spec_kind);
+            if (!plain_single_full && !specs.empty()) {
+                per_group_active_ = true;
+                coordinator_.EnablePerGroupBoundaryTracking();
+                per_group_view_.emplace(specs);
+            }
+        }
         coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
             _assert(key.namespace_id == kDefaultCacheNamespaceId, "a tracked boundary lies in the default namespace");
             if (mutation == CacheMutation::kLowerTierResidency) {
@@ -61,6 +105,9 @@ KvEventReconciler::~KvEventReconciler() {
 KvEventBatch KvEventReconciler::DrainBatch(bool disk_routes_enabled) {
     if (!enabled_) {
         return {};
+    }
+    if (per_group_active_) {
+        return drainPerGroupBatch(disk_routes_enabled);
     }
     for (const auto& hash : coordinator_.RefreshBoundaryRoutes(disk_routes_enabled)) {
         if (Boundary* boundary = boundaries_.Find(hash)) {
@@ -99,6 +146,49 @@ KvEventBatch KvEventReconciler::DrainBatch(bool disk_routes_enabled) {
     KvEventBatch batch = prefix_view_.ApplyMutations(mutations_);
     // Release descriptor shared_ptrs so evicted descriptors do not stay alive until the next drain.
     mutations_.clear();
+    return batch;
+}
+
+KvEventBatch KvEventReconciler::drainPerGroupBatch(bool disk_routes_enabled) {
+    if (coordinator_.Store().DiskPool() != nullptr && last_disk_routes_enabled_ != disk_routes_enabled) {
+        last_disk_routes_enabled_ = disk_routes_enabled;
+        for (Boundary& boundary : boundary_storage_) {
+            if (boundary.stored) {
+                markForReconcile(&boundary);
+            }
+        }
+    }
+    if (boundaries_to_reconcile_.empty()) {
+        return {};
+    }
+    group_mutations_.clear();
+    group_mutations_.reserve(boundaries_to_reconcile_.size());
+    for (Boundary* event_boundary : boundaries_to_reconcile_) {
+        event_boundary->needs_reconcile = false;
+        const auto descriptor_tokens = event_boundary->stored->token_ids.size();
+        const auto tail_tokens = descriptor_tokens < static_cast<std::size_t>(prefix_granularity_)
+                                     ? static_cast<std::int32_t>(descriptor_tokens)
+                                     : 0;
+        const CacheKey boundary_key{.content_hash = event_boundary->content_hash};
+        const auto status = coordinator_.PerGroupBoundaryStatusFor(boundary_key, tail_tokens, disk_routes_enabled);
+        if (status.group_resident_bits != event_boundary->published_groups) {
+            const std::uint64_t any_bits =
+                status.group_resident_bits[0] | status.group_resident_bits[1] | status.group_resident_bits[2];
+            group_mutations_.push_back(
+                KvEventGroupMutation{.block_hash = event_boundary->stored->block_hash,
+                                     .stored = any_bits != 0 ? event_boundary->stored : KvEventDescriptorRef{},
+                                     .depth = event_boundary->depth,
+                                     .resident_bits = status.group_resident_bits});
+        }
+        event_boundary->published_groups = status.group_resident_bits;
+        if (!status.retains_descriptor) {
+            boundaries_.ExtractObject(event_boundary->content_hash, *event_boundary);
+            releaseBoundarySlot(event_boundary);
+        }
+    }
+    boundaries_to_reconcile_.clear();
+    KvEventBatch batch = per_group_view_->ApplyMutations(group_mutations_);
+    group_mutations_.clear();
     return batch;
 }
 

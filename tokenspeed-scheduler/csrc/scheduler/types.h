@@ -202,8 +202,14 @@ struct SchedulerConfig {
     // Sharing cached prefixes with other replicas
     // (docs/rfcs/0004-peer-prefix-sharing.md); absent turns it off.
     std::optional<PeerConfig> peer_config;
-    // Device residency events require at least one continuous Full/history group.
+    // Device residency events require at least one continuous Full/history group
+    // unless `per_group_events` is enabled.
     bool enable_kv_cache_events{false};
+    // Opt-in per-cache-group KV events on hybrid and non-Full layouts
+    // (Full+State, Full+SWA, Full+State+SWA, State-only, SWA-only, State+SWA).
+    // False preserves the flat Full/history wire format. Plain single-group
+    // Full models stay on the flat path even when true.
+    bool per_group_events{false};
     bool enable_mixed_prefill_decode{false};
     // Fused role only: decode rounds owed after a local prefill round
     // (docs/design/scheduler.md §3.3). 0 is off.

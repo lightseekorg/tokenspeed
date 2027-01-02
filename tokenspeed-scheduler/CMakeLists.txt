@@ -398,6 +398,15 @@ if(TOKENSPEED_SCHEDULER_BUILD_TESTS)
             tokenspeed_scheduler_core
             Catch2::Catch2
     )
+
+    add_executable(tokenspeed_scheduler_kv_events_benchmark EXCLUDE_FROM_ALL
+        tests/cpp/benchmark_kv_events.cpp
+    )
+
+    target_link_libraries(tokenspeed_scheduler_kv_events_benchmark
+        PRIVATE
+            tokenspeed_scheduler_core
+    )
 endif()
 
 # Warnings for the scheduler's own targets only: Catch2 and nanobind build

@@ -2510,6 +2510,7 @@ fn run_rank<F: Frontend>(
                 buffer_steps: 100,
                 max_queue_size: 64,
                 topic: "kv-events".to_owned(),
+                per_group_events: false,
             },
             (rank / tp_size) as i64,
         )
@@ -14062,6 +14063,7 @@ fn event_loop_rejects_kv_event_publisher_when_draining_is_disabled() {
             buffer_steps: 10,
             max_queue_size: 8,
             topic: "kv-events".to_owned(),
+            per_group_events: false,
         },
         0,
     )

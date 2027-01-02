@@ -2416,15 +2416,15 @@ startup; version 1 covers prefix/restore attribution and slot ownership.
 owns the KV-event descriptors and the `CacheCoordinator` mutation sink: every
 Device publication is a mutation of a boundary that must already have its token
 descriptor (`KvEventReconciler::RegisterPrefixPages`), and `DrainKvEvents`
-drops the descriptor of a boundary with no cached child. A boundary is `BlockStored`
-only while every group holds its child -- the State groups included, whose
-checkpoint exists only at a natural point or the opt-in in-forward
-checkpoint (§1.2) -- so a hybrid model emits `BlockStored` for its prompt
-end and its finish (unless they are dead, §1.2), its junction cuts and the
-in-forward checkpoint's page boundary, never for another interior chunk
-end's chain hash; a tail's
-descriptor carries the rows below `T` and the residency check counts a
-tail's blocks from it. A publication registers its newly hashed pages and its
+drops the descriptor of a boundary with no cached child. With
+`per_group_events = false` (default), a boundary publishes flat Full/history
+events once every routing history group holds it; with `per_group_events = true`
+on hybrid or non-Full layouts (`Full + State`, `Full + SWA`,
+`Full + State + SWA`, `State`-only, `SWA`-only, `State + SWA`), each
+non-replayable cache group tracks O(1) per-tier residency on `BoundaryTree` and
+emits grouped events carrying `(group_idx, kv_cache_spec_kind,
+kv_cache_spec_sliding_window)` (plain single-group Full models stay on the flat
+path). A publication registers its newly hashed pages and its
 tail, and every page below them it registers an entry under
 (`CacheCoordinator::FirstPublishedPage`: the deepest page, where a State
 checkpoint lands when no page is new, and the pages a sliding window behind

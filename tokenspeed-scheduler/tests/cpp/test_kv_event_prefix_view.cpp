@@ -1060,4 +1060,443 @@ TEST_CASE_METHOD(scheduler_test::Prepared<KvEventFullStateL3TestSuite>,
     CHECK(host_stored->token_ids == (std::vector<std::int32_t>{10, 11}));
 }
 
+namespace {
+
+// Simulates a compressed prefix-tree consumer whose removal of a middle block
+// invalidates every descendant reachable only through it, so a subsequent child
+// store fails unless descendants were withdrawn and republished cleanly.
+struct CompressedPrefixTreeConsumer {
+    std::map<std::uint64_t, std::optional<std::uint64_t>> main_nodes;
+    std::map<std::uint32_t, std::set<std::uint64_t>> non_main_blocks;
+
+    void Apply(const KvEventBatch& batch) {
+        for (const auto& event : batch.ToEvents()) {
+            if (const auto* removed = std::get_if<KvBlockRemovedEvent>(&event)) {
+                REQUIRE(removed->group_idx.has_value());
+                const std::uint32_t g = *removed->group_idx;
+                for (const std::uint64_t hash : removed->block_hashes) {
+                    if (g == 0) {
+                        REQUIRE(main_nodes.erase(hash) == 1u);
+                        // Invalidate every descendant of `hash` in the compressed tree.
+                        bool erased = true;
+                        while (erased) {
+                            erased = false;
+                            for (auto it = main_nodes.begin(); it != main_nodes.end();) {
+                                if (it->second.has_value() && !main_nodes.contains(*it->second)) {
+                                    it = main_nodes.erase(it);
+                                    erased = true;
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                    } else {
+                        REQUIRE(non_main_blocks[g].erase(hash) == 1u);
+                    }
+                }
+            } else {
+                const auto& stored = std::get<KvBlockStoredEvent>(event);
+                REQUIRE(stored.group_idx.has_value());
+                const std::uint32_t g = *stored.group_idx;
+                REQUIRE(stored.block_hashes.size() == 1u);
+                const std::uint64_t hash = stored.block_hashes.front();
+                if (KvEventSpecKindIsMain(stored.spec_kind)) {
+                    if (stored.parent_block_hash.has_value()) {
+                        INFO("main ParentBlockNotFound for hash=" << hash << " parent=" << *stored.parent_block_hash);
+                        REQUIRE(main_nodes.contains(*stored.parent_block_hash));
+                    }
+                    REQUIRE(main_nodes.emplace(hash, stored.parent_block_hash).second);
+                } else {
+                    INFO("non-main block stored before main group named hash=" << hash << " group=" << g);
+                    REQUIRE(main_nodes.contains(hash));
+                    REQUIRE(non_main_blocks[g].insert(hash).second);
+                }
+            }
+        }
+    }
+};
+
+}  // namespace
+
+TEST_CASE("KvEventBatch.GroupColumnsAreLazyAndPreserveAllSpecKinds") {
+    const KvEventBatch flat = KvEventBatch::FromEvents(std::array<KvCacheEvent, 2>{
+        KvBlockStoredEvent{
+            .block_hashes = {1}, .parent_block_hash = std::nullopt, .token_ids = {10, 11}, .block_size = 2},
+        KvBlockRemovedEvent{.block_hashes = {1}},
+    });
+    CHECK_FALSE(flat.HasGroupMetadata());
+    CHECK(flat.GroupIndices().empty());
+    CHECK(flat.SpecKinds().empty());
+    CHECK(flat.SlidingWindows().empty());
+
+    const std::vector<KvCacheEvent> grouped_events{
+        KvBlockStoredEvent{.block_hashes = {1},
+                           .parent_block_hash = std::nullopt,
+                           .token_ids = {10, 11},
+                           .block_size = 2,
+                           .medium = kD,
+                           .group_idx = 0,
+                           .spec_kind = KvEventSpecKind::kFullAttention},
+        KvBlockStoredEvent{.block_hashes = {2},
+                           .parent_block_hash = 1,
+                           .token_ids = {12, 13},
+                           .block_size = 2,
+                           .medium = kD,
+                           .group_idx = 1,
+                           .spec_kind = KvEventSpecKind::kMlaAttention},
+        KvBlockStoredEvent{.block_hashes = {3},
+                           .parent_block_hash = 2,
+                           .token_ids = {14, 15},
+                           .block_size = 2,
+                           .medium = kH,
+                           .group_idx = 2,
+                           .spec_kind = KvEventSpecKind::kSlidingWindow,
+                           .sliding_window = 128},
+        KvBlockStoredEvent{.block_hashes = {4},
+                           .parent_block_hash = 3,
+                           .token_ids = {16, 17},
+                           .block_size = 2,
+                           .medium = kD,
+                           .group_idx = 3,
+                           .spec_kind = KvEventSpecKind::kSlidingWindowMla,
+                           .sliding_window = 256},
+        KvBlockStoredEvent{.block_hashes = {5},
+                           .parent_block_hash = 4,
+                           .token_ids = {18, 19},
+                           .block_size = 2,
+                           .medium = kK,
+                           .group_idx = 4,
+                           .spec_kind = KvEventSpecKind::kMamba},
+        KvBlockRemovedEvent{.block_hashes = {5}, .medium = kK, .group_idx = 4},
+    };
+    const KvEventBatch grouped = KvEventBatch::FromEvents(grouped_events);
+    REQUIRE(grouped.HasGroupMetadata());
+    REQUIRE(grouped.Size() == 6u);
+    const auto restored = grouped.ToEvents();
+    REQUIRE(restored.size() == 6u);
+    CHECK(std::get<KvBlockStoredEvent>(restored[0]).group_idx == 0u);
+    CHECK(std::get<KvBlockStoredEvent>(restored[0]).spec_kind == KvEventSpecKind::kFullAttention);
+    CHECK_FALSE(std::get<KvBlockStoredEvent>(restored[0]).sliding_window.has_value());
+    CHECK(std::get<KvBlockStoredEvent>(restored[1]).spec_kind == KvEventSpecKind::kMlaAttention);
+    CHECK(std::get<KvBlockStoredEvent>(restored[2]).spec_kind == KvEventSpecKind::kSlidingWindow);
+    CHECK(std::get<KvBlockStoredEvent>(restored[2]).sliding_window == 128u);
+    CHECK(std::get<KvBlockStoredEvent>(restored[3]).spec_kind == KvEventSpecKind::kSlidingWindowMla);
+    CHECK(std::get<KvBlockStoredEvent>(restored[3]).sliding_window == 256u);
+    CHECK(std::get<KvBlockStoredEvent>(restored[4]).spec_kind == KvEventSpecKind::kMamba);
+    CHECK(std::get<KvBlockRemovedEvent>(restored[5]).group_idx == 4u);
+}
+
+TEST_CASE("PerGroupKvEventView.HoleEvictionWithdrawsAndRestoresMainAndNonMainGroups") {
+    const std::array specs{
+        KvEventGroupSpec{.group_idx = 0, .spec_kind = KvEventSpecKind::kFullAttention, .sliding_window = 0},
+        KvEventGroupSpec{.group_idx = 1, .spec_kind = KvEventSpecKind::kSlidingWindow, .sliding_window = 32},
+        KvEventGroupSpec{.group_idx = 2, .spec_kind = KvEventSpecKind::kMamba, .sliding_window = 0},
+    };
+    PerGroupKvEventView view{specs};
+    CompressedPrefixTreeConsumer consumer;
+
+    constexpr std::uint64_t kFullBit = 1ULL << 0;
+    constexpr std::uint64_t kSwaBit = 1ULL << 1;
+    constexpr std::uint64_t kMambaBit = 1ULL << 2;
+    auto desc = [](std::uint64_t h, std::optional<std::uint64_t> parent) {
+        return std::make_shared<const KvEventDescriptor>(KvEventDescriptor{
+            h, parent, {static_cast<std::int32_t>(h * 10), static_cast<std::int32_t>(h * 10 + 1)}, 2});
+    };
+
+    // 1. Publish A -> B -> C (Full holds A,B,C; SWA holds B,C; Mamba holds C).
+    const KvEventBatch step1 = view.ApplyMutations(std::array{
+        KvEventGroupMutation{1, desc(1, std::nullopt), 0, {kFullBit, 0, 0}},
+        KvEventGroupMutation{2, desc(2, 1), 1, {kFullBit | kSwaBit, 0, 0}},
+        KvEventGroupMutation{3, desc(3, 2), 2, {kFullBit | kSwaBit | kMambaBit, 0, 0}},
+    });
+    REQUIRE(step1.Size() == 6u);
+    consumer.Apply(step1);
+    CHECK(consumer.main_nodes.size() == 3u);
+    CHECK(consumer.non_main_blocks[1] == (std::set<std::uint64_t>{2, 3}));
+    CHECK(consumer.non_main_blocks[2] == (std::set<std::uint64_t>{3}));
+
+    // 2. Evict B while C stays resident across all three groups: C must be
+    // withdrawn for Mamba, SWA, and Full leaf-first before B is removed.
+    const KvEventBatch step2 = view.ApplyMutations(std::array{
+        KvEventGroupMutation{2, {}, 1, {0, 0, 0}},
+    });
+    REQUIRE(step2.Size() == 5u);
+    const auto step2_events = step2.ToEvents();
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[0]).block_hashes == std::vector<std::uint64_t>{3});
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[0]).group_idx == 2u);
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[1]).block_hashes == std::vector<std::uint64_t>{3});
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[1]).group_idx == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[2]).block_hashes == std::vector<std::uint64_t>{3});
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[2]).group_idx == 0u);
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[3]).block_hashes == std::vector<std::uint64_t>{2});
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[3]).group_idx == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[4]).block_hashes == std::vector<std::uint64_t>{2});
+    CHECK(std::get<KvBlockRemovedEvent>(step2_events[4]).group_idx == 0u);
+    consumer.Apply(step2);
+    CHECK(consumer.main_nodes.size() == 1u);
+    CHECK(consumer.non_main_blocks[1].empty());
+    CHECK(consumer.non_main_blocks[2].empty());
+
+    // 3. Restore B(parent=A): B and still-resident C republish parent-first,
+    // main before non-main.
+    const KvEventBatch step3 = view.ApplyMutations(std::array{
+        KvEventGroupMutation{2, desc(2, 1), 1, {kFullBit | kSwaBit, 0, 0}},
+    });
+    REQUIRE(step3.Size() == 5u);
+    consumer.Apply(step3);
+    CHECK(consumer.main_nodes.size() == 3u);
+    CHECK(consumer.non_main_blocks[1] == (std::set<std::uint64_t>{2, 3}));
+    CHECK(consumer.non_main_blocks[2] == (std::set<std::uint64_t>{3}));
+
+    // 4. Publish D(parent=C): succeeds without ParentBlockNotFound on both main
+    // and non-main groups.
+    const KvEventBatch step4 = view.ApplyMutations(std::array{
+        KvEventGroupMutation{4, desc(4, 3), 3, {kFullBit | kSwaBit | kMambaBit, 0, 0}},
+    });
+    REQUIRE(step4.Size() == 3u);
+    consumer.Apply(step4);
+    CHECK(consumer.main_nodes.size() == 4u);
+    CHECK(consumer.non_main_blocks[1] == (std::set<std::uint64_t>{2, 3, 4}));
+    CHECK(consumer.non_main_blocks[2] == (std::set<std::uint64_t>{3, 4}));
+
+    // 5. Evict B ONLY from non-main SWA (Full keeps A -> B -> C -> D), restore
+    // B in SWA, and extend E(parent=D): main never breaks and SWA tracks exact residency.
+    const KvEventBatch step5 = view.ApplyMutations(std::array{
+        KvEventGroupMutation{2, desc(2, 1), 1, {kFullBit, 0, 0}},
+    });
+    REQUIRE(step5.Size() == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(step5.ToEvents()[0]).group_idx == 1u);
+    consumer.Apply(step5);
+    CHECK(consumer.non_main_blocks[1] == (std::set<std::uint64_t>{3, 4}));
+
+    const KvEventBatch step6 = view.ApplyMutations(std::array{
+        KvEventGroupMutation{2, desc(2, 1), 1, {kFullBit | kSwaBit, 0, 0}},
+        KvEventGroupMutation{5, desc(5, 4), 4, {kFullBit | kSwaBit, 0, 0}},
+    });
+    REQUIRE(step6.Size() == 3u);
+    consumer.Apply(step6);
+    CHECK(consumer.non_main_blocks[1] == (std::set<std::uint64_t>{2, 3, 4, 5}));
+}
+
+TEST_CASE("PerGroupKvEventView.MainOnHostKeepsNonMainOnDeviceVisibleUntilMainLeaves") {
+    const std::array specs{
+        KvEventGroupSpec{.group_idx = 0, .spec_kind = KvEventSpecKind::kMamba, .sliding_window = 0},
+        KvEventGroupSpec{.group_idx = 1, .spec_kind = KvEventSpecKind::kFullAttention, .sliding_window = 0},
+    };
+    PerGroupKvEventView view{specs};
+    constexpr std::uint64_t kMambaBit = 1ULL << 0;
+    constexpr std::uint64_t kFullBit = 1ULL << 1;
+    auto desc = [](std::uint64_t h, std::optional<std::uint64_t> parent) {
+        return std::make_shared<const KvEventDescriptor>(
+            KvEventDescriptor{h, parent, {static_cast<std::int32_t>(h), static_cast<std::int32_t>(h + 1)}, 2});
+    };
+
+    // Even with Mamba at group_idx 0 and Full at group_idx 1, Stored emits Full before Mamba.
+    const auto initial =
+        view.ApplyMutations(std::array{
+                                KvEventGroupMutation{1, desc(1, std::nullopt), 0, {kMambaBit | kFullBit, kFullBit, 0}},
+                            })
+            .ToEvents();
+    REQUIRE(initial.size() == 3u);
+    CHECK(std::get<KvBlockStoredEvent>(initial[0]).group_idx == 1u);
+    CHECK(std::get<KvBlockStoredEvent>(initial[0]).medium == kD);
+    CHECK(std::get<KvBlockStoredEvent>(initial[1]).group_idx == 1u);
+    CHECK(std::get<KvBlockStoredEvent>(initial[1]).medium == kH);
+    CHECK(std::get<KvBlockStoredEvent>(initial[2]).group_idx == 0u);
+    CHECK(std::get<KvBlockStoredEvent>(initial[2]).medium == kD);
+
+    // Full leaves Device but stays on Host: Mamba on Device stays visible!
+    const auto evict_dev_full =
+        view.ApplyMutations(std::array{
+                                KvEventGroupMutation{1, desc(1, std::nullopt), 0, {kMambaBit, kFullBit, 0}},
+                            })
+            .ToEvents();
+    REQUIRE(evict_dev_full.size() == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(evict_dev_full[0]).group_idx == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(evict_dev_full[0]).medium == kD);
+
+    // Full leaves Host too: Mamba is withdrawn BEFORE Full!
+    const auto evict_host_full =
+        view.ApplyMutations(std::array{
+                                KvEventGroupMutation{1, desc(1, std::nullopt), 0, {kMambaBit, 0, 0}},
+                            })
+            .ToEvents();
+    REQUIRE(evict_host_full.size() == 2u);
+    CHECK(std::get<KvBlockRemovedEvent>(evict_host_full[0]).group_idx == 0u);
+    CHECK(std::get<KvBlockRemovedEvent>(evict_host_full[1]).group_idx == 1u);
+}
+
+TEST_CASE("PerGroupKvEventView.DiskOnlyMainDoesNotExposeNonMainRamStores") {
+    const std::array specs{
+        KvEventGroupSpec{.group_idx = 0, .spec_kind = KvEventSpecKind::kFullAttention, .sliding_window = 0},
+        KvEventGroupSpec{.group_idx = 1, .spec_kind = KvEventSpecKind::kMamba, .sliding_window = 0},
+    };
+    PerGroupKvEventView view{specs};
+    constexpr std::uint64_t kFullBit = 1ULL << 0;
+    constexpr std::uint64_t kMambaBit = 1ULL << 1;
+    auto desc = [](std::uint64_t h) {
+        return std::make_shared<const KvEventDescriptor>(
+            KvEventDescriptor{h, std::nullopt, {static_cast<std::int32_t>(h), static_cast<std::int32_t>(h + 1)}, 2});
+    };
+
+    // Main only on Disk while Mamba is on Device, Host, and Disk:
+    // Mamba must be visible ONLY on Disk (never Device or Host).
+    const auto disk_only =
+        view.ApplyMutations(std::array{
+                                KvEventGroupMutation{1, desc(1), 0, {kMambaBit, kMambaBit, kFullBit | kMambaBit}},
+                            })
+            .ToEvents();
+    REQUIRE(disk_only.size() == 2u);
+    CHECK(std::get<KvBlockStoredEvent>(disk_only[0]).group_idx == 0u);
+    CHECK(std::get<KvBlockStoredEvent>(disk_only[0]).medium == kK);
+    CHECK(std::get<KvBlockStoredEvent>(disk_only[1]).group_idx == 1u);
+    CHECK(std::get<KvBlockStoredEvent>(disk_only[1]).medium == kK);
+
+    // Main promotes to Host (RAM): Mamba on Device and Host become visible AFTER Main on Host.
+    const auto main_on_host =
+        view
+            .ApplyMutations(std::array{
+                KvEventGroupMutation{1, desc(1), 0, {kMambaBit, kFullBit | kMambaBit, kFullBit | kMambaBit}},
+            })
+            .ToEvents();
+    REQUIRE(main_on_host.size() == 3u);
+    CHECK(std::get<KvBlockStoredEvent>(main_on_host[0]).group_idx == 0u);
+    CHECK(std::get<KvBlockStoredEvent>(main_on_host[0]).medium == kH);
+    CHECK(std::get<KvBlockStoredEvent>(main_on_host[1]).group_idx == 1u);
+    CHECK(std::get<KvBlockStoredEvent>(main_on_host[1]).medium == kD);
+    CHECK(std::get<KvBlockStoredEvent>(main_on_host[2]).group_idx == 1u);
+    CHECK(std::get<KvBlockStoredEvent>(main_on_host[2]).medium == kH);
+
+    // Main drops back to Disk-only: Mamba leaves Device and Host BEFORE Main leaves Host,
+    // while both stay visible on Disk.
+    const auto back_to_disk =
+        view.ApplyMutations(std::array{
+                                KvEventGroupMutation{1, desc(1), 0, {kMambaBit, kMambaBit, kFullBit | kMambaBit}},
+                            })
+            .ToEvents();
+    REQUIRE(back_to_disk.size() == 3u);
+    CHECK(std::get<KvBlockRemovedEvent>(back_to_disk[0]).group_idx == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(back_to_disk[0]).medium == kH);
+    CHECK(std::get<KvBlockRemovedEvent>(back_to_disk[1]).group_idx == 1u);
+    CHECK(std::get<KvBlockRemovedEvent>(back_to_disk[1]).medium == kD);
+    CHECK(std::get<KvBlockRemovedEvent>(back_to_disk[2]).group_idx == 0u);
+    CHECK(std::get<KvBlockRemovedEvent>(back_to_disk[2]).medium == kH);
+}
+
+TEST_CASE("PerGroupKvEventView.NoMainHoleEvictionSparseParentsAndCrossTierClosure") {
+    const std::array specs{
+        KvEventGroupSpec{.group_idx = 0, .spec_kind = KvEventSpecKind::kSlidingWindow, .sliding_window = 32},
+    };
+    PerGroupKvEventView view{specs};
+    constexpr std::uint64_t kSwaBit = 1ULL << 0;
+    auto desc = [](std::uint64_t h, std::optional<std::uint64_t> parent) {
+        return std::make_shared<const KvEventDescriptor>(KvEventDescriptor{
+            h, parent, {static_cast<std::int32_t>(h * 10), static_cast<std::int32_t>(h * 10 + 1)}, 2});
+    };
+
+    // Strict compressed per-medium prefix-tree consumer: removing a node
+    // invalidates all of its descendants on that medium, and storing with a
+    // missing parent fails immediately.
+    struct CompressedNoMainTree {
+        std::array<std::map<std::uint64_t, std::optional<std::uint64_t>>, kNumKvEventMedia> trees{};
+
+        void Apply(const KvEventBatch& batch) {
+            for (const auto& ev : batch.ToEvents()) {
+                if (const auto* r = std::get_if<KvBlockRemovedEvent>(&ev)) {
+                    auto& tree = trees[static_cast<std::size_t>(r->medium)];
+                    for (const std::uint64_t h : r->block_hashes) {
+                        REQUIRE(tree.erase(h) == 1u);
+                        bool erased = true;
+                        while (erased) {
+                            erased = false;
+                            for (auto it = tree.begin(); it != tree.end();) {
+                                if (it->second.has_value() && !tree.contains(*it->second)) {
+                                    it = tree.erase(it);
+                                    erased = true;
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const auto& s = std::get<KvBlockStoredEvent>(ev);
+                    const auto m = static_cast<std::size_t>(s.medium);
+                    const std::uint64_t h = s.block_hashes.front();
+                    if (s.parent_block_hash.has_value()) {
+                        const std::uint64_t p = *s.parent_block_hash;
+                        if (s.medium == kD) {
+                            REQUIRE(trees[static_cast<std::size_t>(kD)].contains(p));
+                        } else {
+                            const bool in_any = trees[0].contains(p) || trees[1].contains(p) || trees[2].contains(p);
+                            REQUIRE(in_any);
+                        }
+                    }
+                    REQUIRE(trees[m].emplace(h, s.parent_block_hash).second);
+                }
+            }
+        }
+    };
+
+    CompressedNoMainTree consumer;
+
+    // 1. Sparse SWA tail (P2 -> P3 without P0, P1): P2 elides missing parent P1.
+    const auto sparse = view.ApplyMutations(std::array{
+        KvEventGroupMutation{12, desc(12, 11), 2, {kSwaBit, 0, 0}},
+        KvEventGroupMutation{13, desc(13, 12), 3, {kSwaBit, 0, 0}},
+    });
+    REQUIRE(sparse.Size() == 2u);
+    const auto sparse_ev = sparse.ToEvents();
+    CHECK(std::get<KvBlockStoredEvent>(sparse_ev[0]).block_hashes == std::vector<std::uint64_t>{12});
+    CHECK(std::get<KvBlockStoredEvent>(sparse_ev[0]).parent_block_hash == std::nullopt);
+    CHECK(std::get<KvBlockStoredEvent>(sparse_ev[1]).block_hashes == std::vector<std::uint64_t>{13});
+    CHECK(std::get<KvBlockStoredEvent>(sparse_ev[1]).parent_block_hash == 12u);
+    consumer.Apply(sparse);
+
+    // 2. Hole eviction on SWA-only: A(1) -> B(2) -> C(3) -> E(5), evict B while
+    // A, C, E stay resident, restore B(parent=A), then publish D(4, parent=C).
+    consumer.Apply(view.ApplyMutations(std::array{
+        KvEventGroupMutation{1, desc(1, std::nullopt), 0, {kSwaBit, 0, 0}},
+        KvEventGroupMutation{2, desc(2, 1), 1, {kSwaBit, 0, 0}},
+        KvEventGroupMutation{3, desc(3, 2), 2, {kSwaBit, 0, 0}},
+        KvEventGroupMutation{5, desc(5, 3), 3, {kSwaBit, 0, 0}},
+    }));
+    CHECK(consumer.trees[0].at(3) == 2u);
+    CHECK(consumer.trees[0].at(5) == 3u);
+
+    // Evict B: withdraws E, C, B leaf-first and re-anchors C(parent=None) -> E(parent=C).
+    const auto evict_b = view.ApplyMutations(std::array{
+        KvEventGroupMutation{2, {}, 1, {0, 0, 0}},
+    });
+    consumer.Apply(evict_b);
+    CHECK_FALSE(consumer.trees[0].contains(2));
+    CHECK(consumer.trees[0].at(3) == std::nullopt);
+    CHECK(consumer.trees[0].at(5) == 3u);
+
+    // Restore B(parent=A): re-attaches C under B and E under C cleanly.
+    const auto restore_b = view.ApplyMutations(std::array{
+        KvEventGroupMutation{2, desc(2, 1), 1, {kSwaBit, 0, 0}},
+    });
+    consumer.Apply(restore_b);
+    CHECK(consumer.trees[0].at(2) == 1u);
+    CHECK(consumer.trees[0].at(3) == 2u);
+    CHECK(consumer.trees[0].at(5) == 3u);
+
+    // Publish D(4, parent=C): succeeds with zero ParentBlockNotFound.
+    consumer.Apply(view.ApplyMutations(std::array{
+        KvEventGroupMutation{4, desc(4, 3), 3, {kSwaBit, 0, 0}},
+    }));
+    CHECK(consumer.trees[0].at(4) == 3u);
+
+    // 3. Cross-tier Device-parent closure: move A(1) from Device to Host while
+    // B(2) stays on Device -> B(2) withdraws before A leaves Device and re-anchors at root on Device.
+    consumer.Apply(view.ApplyMutations(std::array{
+        KvEventGroupMutation{1, desc(1, std::nullopt), 0, {0, kSwaBit, 0}},
+    }));
+    CHECK_FALSE(consumer.trees[0].contains(1));
+    CHECK(consumer.trees[1].contains(1));
+    CHECK(consumer.trees[0].at(2) == std::nullopt);
+    CHECK(consumer.trees[0].at(3) == 2u);
+}
+
 }  // namespace tokenspeed::test

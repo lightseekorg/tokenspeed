@@ -21,9 +21,10 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -40,17 +41,65 @@ namespace tokenspeed {
 enum class KvEventMedium : std::uint8_t { kDevice = 0, kHost = 1, kDisk = 2 };
 inline constexpr std::size_t kNumKvEventMedia = 3;
 
+// Sentinel in KvEventBatch::GroupIndices() indicating an ungrouped (flat) event.
+inline constexpr std::uint32_t kNoKvEventGroup = std::numeric_limits<std::uint32_t>::max();
+
+// Canonical vLLM / SMG KV cache group attention spec kind.
+enum class KvEventSpecKind : std::uint8_t {
+    kNone = 0,
+    kFullAttention = 1,
+    kMlaAttention = 2,
+    kSlidingWindow = 3,
+    kSlidingWindowMla = 4,
+    kMamba = 5,
+};
+
+inline constexpr bool KvEventSpecKindIsMain(KvEventSpecKind kind) noexcept {
+    return kind == KvEventSpecKind::kFullAttention || kind == KvEventSpecKind::kMlaAttention;
+}
+
+// Dependency ordering rank across cache group kinds:
+// Stored emits ascending (Main -> SlidingWindow -> Mamba);
+// Removed emits descending (Mamba -> SlidingWindow -> Main).
+inline constexpr std::uint8_t KvEventSpecKindRank(KvEventSpecKind kind) noexcept {
+    switch (kind) {
+        case KvEventSpecKind::kFullAttention:
+        case KvEventSpecKind::kMlaAttention:
+            return 0;
+        case KvEventSpecKind::kSlidingWindow:
+        case KvEventSpecKind::kSlidingWindowMla:
+            return 1;
+        case KvEventSpecKind::kMamba:
+            return 2;
+        case KvEventSpecKind::kNone:
+            return 3;
+    }
+    return 3;
+}
+
+// Per-group metadata for opt-in per-group KV events.
+struct KvEventGroupSpec {
+    std::uint32_t group_idx{0};
+    KvEventSpecKind spec_kind{KvEventSpecKind::kFullAttention};
+    // Positive window size in tokens for sliding-window groups; 0 otherwise.
+    std::uint32_t sliding_window{0};
+};
+
 struct KvBlockStoredEvent {
     std::vector<std::uint64_t> block_hashes;
     std::optional<std::uint64_t> parent_block_hash;
     std::vector<std::int32_t> token_ids;
     std::int32_t block_size;
     KvEventMedium medium{KvEventMedium::kDevice};
+    std::optional<std::uint32_t> group_idx{};
+    KvEventSpecKind spec_kind{KvEventSpecKind::kNone};
+    std::optional<std::uint32_t> sliding_window{};
 };
 
 struct KvBlockRemovedEvent {
     std::vector<std::uint64_t> block_hashes;
     KvEventMedium medium{KvEventMedium::kDevice};
+    std::optional<std::uint32_t> group_idx{};
 };
 
 using KvCacheEvent = std::variant<KvBlockStoredEvent, KvBlockRemovedEvent>;
@@ -74,6 +123,16 @@ struct KvEventMutation {
     std::array<bool, kNumKvEventMedia> resident{};
 };
 
+struct KvEventGroupMutation {
+    std::uint64_t block_hash;
+    // Null when this boundary is no longer resident in any group on any medium.
+    KvEventDescriptorRef stored;
+    // Exact prefix page index (0 for page 0, full_pages for a tail).
+    std::int32_t depth{0};
+    // Bit i is set when cache group i holds this boundary on that medium.
+    std::array<std::uint64_t, kNumKvEventMedia> resident_bits{};
+};
+
 // An independent, owned snapshot. Offsets address contiguous columns, so moving
 // a batch across the engine bridge never allocates per-event vectors. It holds
 // no descriptor, cache block, request, or scheduler reference.
@@ -81,14 +140,24 @@ class KvEventBatch {
 public:
     std::size_t Size() const noexcept { return stored_.size(); }
     bool Empty() const noexcept { return stored_.empty(); }
+    bool HasGroupMetadata() const noexcept { return !group_indices_.empty(); }
     std::size_t ByteSize() const noexcept;
     void Reserve(std::size_t events, std::size_t hashes, std::size_t tokens);
+    void ReserveWithGroups(std::size_t events, std::size_t hashes, std::size_t tokens);
     void Store(std::span<const std::uint64_t> hashes, std::optional<std::uint64_t> parent,
                std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium);
+    void StoreGrouped(std::span<const std::uint64_t> hashes, std::optional<std::uint64_t> parent,
+                      std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium,
+                      std::uint32_t group_idx, KvEventSpecKind spec_kind, std::uint32_t sliding_window);
     void StoreSingle(std::uint64_t hash, std::optional<std::uint64_t> parent, std::span<const std::int32_t> tokens,
                      std::int32_t block_size, KvEventMedium medium);
+    void StoreSingleGrouped(std::uint64_t hash, std::optional<std::uint64_t> parent,
+                            std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium,
+                            std::uint32_t group_idx, KvEventSpecKind spec_kind, std::uint32_t sliding_window);
     void Remove(std::span<const std::uint64_t> hashes, KvEventMedium medium);
+    void RemoveGrouped(std::span<const std::uint64_t> hashes, KvEventMedium medium, std::uint32_t group_idx);
     void RemoveSingle(std::uint64_t hash, KvEventMedium medium);
+    void RemoveSingleGrouped(std::uint64_t hash, KvEventMedium medium, std::uint32_t group_idx);
     // Compatibility at the Python/diagnostic boundary; the engine consumes
     // the columns directly. All event forms, including multi-hash events,
     // retain the existing wire representation.
@@ -105,10 +174,18 @@ public:
     std::span<const std::int32_t> Tokens() const noexcept { return tokens_; }
     // KvEventMedium values, one per event.
     std::span<const std::uint8_t> Media() const noexcept { return media_; }
+    // Empty for flat batches; otherwise one entry per event (kNoKvEventGroup if ungrouped).
+    std::span<const std::uint32_t> GroupIndices() const noexcept { return group_indices_; }
+    // Empty for flat batches; otherwise KvEventSpecKind values, one per event.
+    std::span<const std::uint8_t> SpecKinds() const noexcept { return spec_kinds_; }
+    // Empty for flat batches; otherwise sliding window in tokens (0 when unset), one per event.
+    std::span<const std::uint32_t> SlidingWindows() const noexcept { return sliding_windows_; }
 
 private:
+    void ensureGroupColumns(std::size_t prior_events);
     void Append(bool stored, std::span<const std::uint64_t> hashes, std::optional<std::uint64_t> parent,
-                std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium);
+                std::span<const std::int32_t> tokens, std::int32_t block_size, KvEventMedium medium,
+                std::uint32_t group_idx, KvEventSpecKind spec_kind, std::uint32_t sliding_window);
     std::vector<std::uint8_t> stored_;
     std::vector<std::uint8_t> media_;
     std::vector<std::uint8_t> has_parent_;
@@ -118,6 +195,10 @@ private:
     std::vector<std::size_t> token_offsets_;
     std::vector<std::uint64_t> hashes_;
     std::vector<std::int32_t> tokens_;
+    // Lazily populated only when a batch carries at least one grouped event.
+    std::vector<std::uint32_t> group_indices_;
+    std::vector<std::uint8_t> spec_kinds_;
+    std::vector<std::uint32_t> sliding_windows_;
 };
 
 struct KvEventPrefixViewTestAccess;
@@ -218,6 +299,110 @@ private:
     std::vector<PendingEvent> stored_;
     std::vector<PendingEvent> bucket_scratch_;
     std::vector<std::size_t> bucket_counts_;
+};
+
+// Per-cache-group routing visibility projection for opt-in hybrid / non-Full
+// KV-cache events (`SchedulerConfig::per_group_events`).
+//
+// Main (`full_attention` / `mla_attention`) groups are strictly prefix-closed
+// (Device requires a Device parent; Host/Disk accept any visible parent), so
+// evicting a middle block withdraws its descendants and restoring it
+// republishes them parent-first. When at least one main group exists, non-main
+// groups (`sliding_window` / `mamba`) gate RAM (`Device`/`Host`) visibility on
+// every main group holding the boundary visibly in RAM (`Device | Host`) and
+// `Disk` visibility on any tier, keeping non-main residency in lockstep across
+// ancestor hole evictions without suppressing sliding windows or sparse
+// recurrent checkpoints. Layouts without a main group (`State`-only,
+// `SWA`-only, `State+SWA`) project each group's physical residency by prefix
+// depth, emitting `parent_block_hash = nullopt` when the parent is absent in
+// that group and withdrawing/re-anchoring descendants cleanly across hole
+// evictions and restores.
+class PerGroupKvEventView {
+public:
+    explicit PerGroupKvEventView(std::span<const KvEventGroupSpec> groups);
+    PerGroupKvEventView(const PerGroupKvEventView&) = delete;
+    PerGroupKvEventView& operator=(const PerGroupKvEventView&) = delete;
+    PerGroupKvEventView(PerGroupKvEventView&&) = delete;
+    PerGroupKvEventView& operator=(PerGroupKvEventView&&) = delete;
+
+    // One ordering point: removals leaf-first (non-main before main at each
+    // depth), stores parent-first (main before non-main at each depth).
+    KvEventBatch ApplyMutations(std::span<const KvEventGroupMutation> mutations);
+
+private:
+    static constexpr std::size_t kMaxGroups = 64;
+
+    struct Node {
+        std::uint64_t hash{0};
+        // Set while the boundary is resident in any group on any medium.
+        KvEventDescriptorRef descriptor;
+        Node* parent_ptr{nullptr};
+        Node* first_child{nullptr};
+        Node* prev_sibling{nullptr};
+        Node* next_sibling{nullptr};
+        Node* next_free{nullptr};
+        Node* first_updated_child{nullptr};
+        Node* next_updated_sibling{nullptr};
+        std::uint64_t parent_hash{0};
+        std::uint64_t updated_round{0};
+        std::uint64_t visited_round{0};
+        std::uint64_t updated_child_round{0};
+        std::int32_t depth{0};
+        std::array<std::uint64_t, kNumKvEventMedia> resident_bits{};
+        std::array<std::uint64_t, kNumKvEventMedia> visible_bits{};
+        std::array<std::uint64_t, kNumKvEventMedia> was_visible_bits{};
+        // Used when `main_mask_ == 0`: whether the published event on each
+        // (group, medium) attached to `parent_ptr`, and transient per-round
+        // re-anchor propagation bits when an ancestor detaches or reattaches.
+        std::array<std::uint64_t, kNumKvEventMedia> with_parent_bits{};
+        std::array<std::uint64_t, kNumKvEventMedia> was_with_parent_bits{};
+        std::array<std::uint64_t, kNumKvEventMedia> reanchor_bits{};
+        bool registered{false};
+        bool has_parent{false};
+    };
+    struct NodeHashOf {
+        std::uint64_t operator()(const Node* node) const noexcept { return node->hash; }
+    };
+    struct HashU64 {
+        struct is_avalanching {};
+        std::size_t operator()(std::uint64_t key) const noexcept {
+            key ^= key >> 33;
+            key *= 0xff51afd7ed558ccdull;
+            key ^= key >> 33;
+            return static_cast<std::size_t>(key);
+        }
+    };
+    static_assert(kIsAvalanchingHash<HashU64>);
+    struct PendingEvent {
+        std::int32_t depth{0};
+        std::uint8_t spec_rank{0};
+        bool emit_parent{false};
+        std::uint32_t group_idx{0};
+        std::uint8_t medium{0};
+        std::uint64_t hash{0};
+        const KvEventDescriptor* descriptor{nullptr};
+    };
+
+    Node* findOrCreateNode(std::uint64_t hash);
+    static void linkChild(Node* parent, Node* child) noexcept;
+    static void unlinkChild(Node* parent, Node* child) noexcept;
+    void prune(std::uint64_t hash);
+
+    std::array<KvEventGroupSpec, kMaxGroups> group_specs_{};
+    std::uint64_t main_mask_{0};
+    std::uint64_t non_main_mask_{0};
+    std::uint64_t active_mask_{0};
+    // Declared before `nodes_` so the index is destroyed before its nodes.
+    std::deque<Node> node_storage_;
+    Node* free_nodes_{nullptr};
+    FlatPointerIndex<Node*, std::uint64_t, NodeHashOf, HashU64> nodes_{nullptr};
+    std::uint64_t round_{0};
+    std::vector<std::uint64_t> removed_candidates_;
+    std::vector<Node*> updated_order_;
+    std::vector<Node*> pending_;
+    std::vector<Node*> visited_;
+    std::vector<PendingEvent> removed_;
+    std::vector<PendingEvent> stored_;
 };
 
 std::uint64_t HashKvBlock(std::span<const std::int32_t> token_ids, std::optional<std::uint64_t> parent_hash);

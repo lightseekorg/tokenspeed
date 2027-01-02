@@ -42,24 +42,21 @@ fn fixture_batch() -> Vec<KvEventView> {
             token_ids: (1..=8).collect(),
             block_size: 4,
             medium: 0,
+            ..Default::default()
         },
         KvEventView {
             stored: true,
             block_hashes: vec![u64::MAX],
-            has_parent: false,
-            parent_block_hash: 0,
             token_ids: vec![9, 10, 11, 12],
             block_size: 4,
             medium: 0,
+            ..Default::default()
         },
         KvEventView {
             stored: false,
             block_hashes: vec![11, 3],
-            has_parent: false,
-            parent_block_hash: 0,
-            token_ids: Vec::new(),
-            block_size: 0,
             medium: 0,
+            ..Default::default()
         },
         KvEventView {
             stored: true,
@@ -69,15 +66,13 @@ fn fixture_batch() -> Vec<KvEventView> {
             token_ids: vec![5, 6, 7, 8],
             block_size: 4,
             medium: 1,
+            ..Default::default()
         },
         KvEventView {
             stored: false,
             block_hashes: vec![13],
-            has_parent: false,
-            parent_block_hash: 0,
-            token_ids: Vec::new(),
-            block_size: 0,
             medium: 1,
+            ..Default::default()
         },
     ]
 }
@@ -92,6 +87,84 @@ fn a_batch_encodes_as_the_python_publisher_s() {
     let encoded: String = encode_batch(
         1_700_000_000.25,
         &KvEventBatch::from_events(&fixture_batch()),
+        1,
+    )
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+    assert_eq!(encoded, expected.trim());
+}
+
+fn grouped_fixture_batch() -> Vec<KvEventView> {
+    vec![
+        KvEventView {
+            stored: true,
+            block_hashes: vec![11, (1 << 63) + 5],
+            has_parent: true,
+            parent_block_hash: 7,
+            token_ids: (1..=8).collect(),
+            block_size: 4,
+            medium: 0,
+            has_group: true,
+            group_idx: 0,
+            spec_kind: 1, // full_attention
+            sliding_window: 0,
+        },
+        KvEventView {
+            stored: true,
+            block_hashes: vec![(1 << 63) + 5],
+            has_parent: true,
+            parent_block_hash: 11,
+            token_ids: vec![5, 6, 7, 8],
+            block_size: 4,
+            medium: 0,
+            has_group: true,
+            group_idx: 1,
+            spec_kind: 3, // sliding_window
+            sliding_window: 128,
+        },
+        KvEventView {
+            stored: true,
+            block_hashes: vec![(1 << 63) + 5],
+            has_parent: true,
+            parent_block_hash: 11,
+            token_ids: vec![5, 6, 7, 8],
+            block_size: 4,
+            medium: 1,
+            has_group: true,
+            group_idx: 2,
+            spec_kind: 5, // mamba
+            sliding_window: 0,
+        },
+        KvEventView {
+            stored: false,
+            block_hashes: vec![11, 3],
+            medium: 0,
+            has_group: true,
+            group_idx: 0,
+            ..Default::default()
+        },
+        KvEventView {
+            stored: false,
+            block_hashes: vec![(1 << 63) + 5],
+            medium: 1,
+            has_group: true,
+            group_idx: 2,
+            ..Default::default()
+        },
+    ]
+}
+
+#[test]
+fn a_grouped_hybrid_batch_encodes_as_the_python_msgspec_schema() {
+    let path = format!(
+        "{}/tests/fixtures/kv_events_grouped.hex",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let expected = std::fs::read_to_string(path).unwrap();
+    let encoded: String = encode_batch(
+        1_700_000_000.5,
+        &KvEventBatch::from_events(&grouped_fixture_batch()),
         1,
     )
     .iter()
@@ -127,6 +200,7 @@ fn subscribers_receive_batches_and_replay_them() {
             buffer_steps: 8,
             max_queue_size: 64,
             topic: "kv".to_owned(),
+            per_group_events: false,
         },
         0,
     )
@@ -194,6 +268,7 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
             buffer_steps: 128,
             max_queue_size: 256,
             topic: "kv".to_owned(),
+            per_group_events: false,
         },
         0,
     )
@@ -227,11 +302,10 @@ fn slow_replay_client_does_not_starve_live_pub_stream() {
     let large_batch_views = vec![KvEventView {
         stored: true,
         block_hashes: vec![42],
-        has_parent: false,
-        parent_block_hash: 0,
         token_ids: large_tokens,
         block_size: 32_768,
         medium: 0,
+        ..Default::default()
     }];
     let large_count = 100usize;
     for _ in 0..large_count {
@@ -302,6 +376,7 @@ fn replay_endpoint_with_zero_buffer_steps_replies_with_end_marker_only() {
             buffer_steps: 0,
             max_queue_size: 16,
             topic: "kv".to_owned(),
+            per_group_events: false,
         },
         0,
     )
@@ -364,6 +439,7 @@ fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
         buffer_steps: 0,
         max_queue_size: 512,
         topic: "kv".to_owned(),
+        per_group_events: false,
     };
     let publisher = KvEventPublisher::start(&config, 0).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -397,11 +473,10 @@ fn stalled_live_subscriber_drop_cancels_pub_send_and_allows_immediate_rebind() {
     let large_batch_views = vec![KvEventView {
         stored: true,
         block_hashes: vec![77],
-        has_parent: false,
-        parent_block_hash: 0,
         token_ids: large_tokens,
         block_size: 32_768,
         medium: 0,
+        ..Default::default()
     }];
     let progress = publisher.progress();
     let mut stalled = false;
@@ -467,6 +542,7 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
             buffer_steps: 128,
             max_queue_size: 256,
             topic: "kv".to_owned(),
+            per_group_events: false,
         },
         0,
     )
@@ -502,11 +578,10 @@ fn disconnected_backpressured_replay_client_does_not_deadlock_live_pub() {
     let large_batch_views = vec![KvEventView {
         stored: true,
         block_hashes: vec![42],
-        has_parent: false,
-        parent_block_hash: 0,
         token_ids: large_tokens,
         block_size: 32_768,
         medium: 0,
+        ..Default::default()
     }];
     let large_count = 100usize;
     for _ in 0..large_count {
@@ -594,6 +669,7 @@ fn burst_of_over_16_replay_clients_all_complete_without_drops() {
             buffer_steps: 32,
             max_queue_size: 64,
             topic: "kv".to_owned(),
+            per_group_events: false,
         },
         0,
     )
@@ -729,6 +805,7 @@ fn coalesced_batch_decodes_cleanly_as_vllm_msgpack_and_reduces_event_count() {
             ],
             block_size: 4,
             medium: 0,
+            ..Default::default()
         });
     }
     let batch = KvEventBatch::from_events(&input);
@@ -761,15 +838,13 @@ fn interleaved_three_tier_removed_wire_encoding_preserves_prefix_tree_equivalenc
         token_ids: vec![(h * 2) as i32, (h * 2 + 1) as i32],
         block_size: 2,
         medium,
+        ..Default::default()
     };
     let remove = |hashes: Vec<u64>, medium: u8| KvEventView {
         stored: false,
         block_hashes: hashes,
-        has_parent: false,
-        parent_block_hash: 0,
-        token_ids: Vec::new(),
-        block_size: 0,
         medium,
+        ..Default::default()
     };
 
     // Batch 1: populate 160 depths across Device(0), Host(1), and Disk(2).
@@ -959,6 +1034,7 @@ fn random_multi_tier_removed_property_preserves_subsequence_and_tree_equivalence
                     token_ids: vec![(h * 2) as i32, (h * 2 + 1) as i32],
                     block_size: 2,
                     medium,
+                    ..Default::default()
                 });
                 present[medium as usize].insert(h);
             }
@@ -987,35 +1063,24 @@ fn random_multi_tier_removed_property_preserves_subsequence_and_tree_equivalence
                 if next_u64() % 3 == 0 {
                     mut_views.push(KvEventView {
                         stored: false,
-                        block_hashes: Vec::new(),
-                        has_parent: false,
-                        parent_block_hash: 0,
-                        token_ids: Vec::new(),
-                        block_size: 0,
                         medium: (next_u64() % 3) as u8,
+                        ..Default::default()
                     });
                 }
                 for (idx, (h, m)) in candidates.into_iter().enumerate() {
                     if idx > 0 && next_u64() % 11 == 0 {
                         mut_views.push(KvEventView {
                             stored: false,
-                            block_hashes: Vec::new(),
-                            has_parent: false,
-                            parent_block_hash: 0,
-                            token_ids: Vec::new(),
-                            block_size: 0,
                             medium: (next_u64() % 3) as u8,
+                            ..Default::default()
                         });
                     }
                     present[m as usize].remove(&h);
                     mut_views.push(KvEventView {
                         stored: false,
                         block_hashes: vec![h],
-                        has_parent: false,
-                        parent_block_hash: 0,
-                        token_ids: Vec::new(),
-                        block_size: 0,
                         medium: m,
+                        ..Default::default()
                     });
                 }
             } else {
@@ -1034,6 +1099,7 @@ fn random_multi_tier_removed_property_preserves_subsequence_and_tree_equivalence
                         token_ids: vec![(h * 2) as i32, (h * 2 + 1) as i32],
                         block_size: 2,
                         medium,
+                        ..Default::default()
                     });
                 }
             }
@@ -1672,6 +1738,7 @@ fn benchmark_kv_events_pipeline() {
                 .collect(),
             block_size: 64,
             medium: 0,
+            ..Default::default()
         })
         .collect();
     let disconnected_batch = KvEventBatch::from_events(&disconnected_views);
@@ -1700,6 +1767,7 @@ fn benchmark_kv_events_pipeline() {
                     .collect(),
                 block_size: 64,
                 medium: 0,
+                ..Default::default()
             });
         }
     }
@@ -1711,11 +1779,8 @@ fn benchmark_kv_events_pipeline() {
         mixed_views.push(KvEventView {
             stored: false,
             block_hashes: vec![0xa076_1d64_78bd_642fu64.wrapping_mul(i + 1)],
-            has_parent: false,
-            parent_block_hash: 0,
-            token_ids: Vec::new(),
-            block_size: 0,
             medium: if i < 4096 { 1 } else { 0 },
+            ..Default::default()
         });
     }
     mixed_views.extend(chain_views.iter().take(8_192).cloned());
@@ -1842,4 +1907,388 @@ result = ts.Scheduler(cfg)
     println!(
         "BENCH cold_first_chunk_16x128k_plan_ms={cold_plan_med:.4} drain_ms={cold_drain_med:.4}"
     );
+}
+
+#[test]
+fn real_scheduler_per_group_hybrid_events_encode_coalesce_and_replay_cleanly() {
+    use ts_scheduler::{ForwardEvent, ForwardEventKind, RequestSpec};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct DecodedWireEvent {
+        slots: usize,
+        tag: String,
+        hashes: Vec<u64>,
+        parent: Option<u64>,
+        token_count: usize,
+        block_size: i32,
+        medium: Option<String>,
+        group_idx: Option<u32>,
+        spec_kind: Option<String>,
+        sliding_window: Option<u32>,
+    }
+
+    let decode_any = |payload: &[u8]| -> Vec<DecodedWireEvent> {
+        let frames = [Bytes::copy_from_slice(payload)];
+        let mut dec = ts_wire::msgpack::Decoder::new(&frames);
+        assert_eq!(dec.array_len().unwrap(), 3);
+        let _ts = dec.float().unwrap();
+        let n = dec.array_len().unwrap();
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let slots = dec.array_len().unwrap();
+            let tag = dec.str().unwrap().to_owned();
+            let nh = dec.array_len().unwrap();
+            let mut hashes = Vec::with_capacity(nh);
+            for _ in 0..nh {
+                hashes.push(dec.integer().unwrap().narrow::<u64>("hash").unwrap());
+            }
+            if tag == "BlockStored" {
+                assert!(
+                    slots == 7 || slots == 12,
+                    "unexpected BlockStored slot count {slots}"
+                );
+                let parent = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.integer().unwrap().narrow::<u64>("parent").unwrap())
+                };
+                let nt = dec.array_len().unwrap();
+                for _ in 0..nt {
+                    let _ = dec.int32().unwrap();
+                }
+                let block_size = dec.int32().unwrap();
+                assert!(dec.take_nil().unwrap(), "lora_id must be nil");
+                let medium = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.str().unwrap().to_owned())
+                };
+                let (group_idx, spec_kind, sliding_window) = if slots == 12 {
+                    assert!(dec.take_nil().unwrap(), "lora_name must be nil");
+                    assert!(dec.take_nil().unwrap(), "extra_keys must be nil");
+                    let g = dec.integer().unwrap().narrow::<u32>("group_idx").unwrap();
+                    let kind = Some(dec.str().unwrap().to_owned());
+                    let win = if dec.take_nil().unwrap() {
+                        None
+                    } else {
+                        Some(dec.integer().unwrap().narrow::<u32>("window").unwrap())
+                    };
+                    (Some(g), kind, win)
+                } else {
+                    (None, None, None)
+                };
+                out.push(DecodedWireEvent {
+                    slots,
+                    tag,
+                    hashes,
+                    parent,
+                    token_count: nt,
+                    block_size,
+                    medium,
+                    group_idx,
+                    spec_kind,
+                    sliding_window,
+                });
+            } else {
+                assert_eq!(tag, "BlockRemoved");
+                assert!(
+                    slots == 3 || slots == 4,
+                    "unexpected BlockRemoved slot count {slots}"
+                );
+                let medium = if dec.take_nil().unwrap() {
+                    None
+                } else {
+                    Some(dec.str().unwrap().to_owned())
+                };
+                let group_idx = if slots == 4 {
+                    Some(dec.integer().unwrap().narrow::<u32>("group_idx").unwrap())
+                } else {
+                    None
+                };
+                out.push(DecodedWireEvent {
+                    slots,
+                    tag,
+                    hashes,
+                    parent: None,
+                    token_count: 0,
+                    block_size: 0,
+                    medium,
+                    group_idx,
+                    spec_kind: None,
+                    sliding_window: None,
+                });
+            }
+        }
+        let _dp = dec.int32().unwrap();
+        dec.finish().unwrap();
+        out
+    };
+
+    let run_one_prompt = |sched: &mut ts_scheduler::Scheduler, tokens: Vec<i32>| -> KvEventBatch {
+        sched
+            .submit_requests(&[RequestSpec {
+                request_id: "req-1".to_owned(),
+                admission_id: 1,
+                session_id: String::new(),
+                cache_group_id: String::new(),
+                shared_prefix_tokens: Vec::new(),
+                peer_holder: String::new(),
+                tokens,
+                max_new_tokens: 1,
+                max_cached_prefix_tokens: i32::MAX,
+            }])
+            .unwrap();
+        let _plan = sched.next_execution_plan(true, false);
+        sched
+            .advance(&[
+                ForwardEvent {
+                    kind: ForwardEventKind::ExtendResult,
+                    request_id: "req-1".to_owned(),
+                    tokens: vec![999],
+                    spec_candidate_ids: Vec::new(),
+                    reserve_num_tokens: 0,
+                    bootstrap_token: -1,
+                },
+                ForwardEvent {
+                    kind: ForwardEventKind::Finish,
+                    request_id: "req-1".to_owned(),
+                    tokens: Vec::new(),
+                    spec_candidate_ids: Vec::new(),
+                    reserve_num_tokens: 0,
+                    bootstrap_token: -1,
+                },
+            ])
+            .unwrap();
+        sched.drain_kv_events()
+    };
+
+    let prompt: Vec<i32> = (1..=16).collect(); // 4 pages of 4 tokens
+
+    // 1. Plain Full model with per_group_events=True keeps flat 7-slot/3-slot wire layout.
+    let mut plain = init_scheduler_from_python(
+        r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 4
+cfg.max_scheduled_tokens = 32
+cfg.max_batch_size = 4
+cfg.max_resident_requests = 4
+cfg.num_device_pages = 33
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.enable_kv_cache_events = True
+cfg.per_group_events = True
+cfg.cache_groups = [ts.CacheGroupConfig(
+    group_id="full_attention", block_granularity=4, total_pages=33, attn_kind=ts.AttnKind.Full)]
+result = ts.Scheduler(cfg)
+"#,
+    );
+    let plain_batch = run_one_prompt(&mut plain, prompt.clone());
+    assert!(!plain_batch.columns().has_groups());
+    let plain_wire = decode_any(&encode_coalesced_batch(
+        1.0,
+        &plain_batch,
+        0,
+        DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+    ));
+    assert_eq!(plain_wire.len(), 1);
+    assert_eq!(plain_wire[0].slots, 7);
+    assert_eq!(plain_wire[0].hashes.len(), 4);
+    assert_eq!(plain_wire[0].group_idx, None);
+
+    // 2. Full + State + SWA with per_group_events=False keeps flat 7-slot Dynamo layout.
+    let mut hybrid_flat = init_scheduler_from_python(
+        r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 4
+cfg.max_scheduled_tokens = 32
+cfg.max_batch_size = 4
+cfg.max_resident_requests = 4
+cfg.num_device_pages = 33
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.enable_kv_cache_events = True
+cfg.per_group_events = False
+cfg.cache_groups = [
+    ts.CacheGroupConfig(group_id="full_attention", block_granularity=4, total_pages=33, attn_kind=ts.AttnKind.Full),
+    ts.CacheGroupConfig(group_id="linear_attention", block_granularity=0, total_pages=33, attn_kind=ts.AttnKind.State),
+    ts.CacheGroupConfig(group_id="sliding_attention", block_granularity=4, total_pages=33, attn_kind=ts.AttnKind.SlidingWindow, sliding_window_tokens=8),
+]
+result = ts.Scheduler(cfg)
+"#,
+    );
+    let flat_batch = run_one_prompt(&mut hybrid_flat, prompt.clone());
+    assert!(!flat_batch.columns().has_groups());
+    let flat_wire = decode_any(&encode_coalesced_batch(
+        1.0,
+        &flat_batch,
+        0,
+        DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+    ));
+    assert_eq!(flat_wire.len(), 1);
+    assert_eq!(flat_wire[0].slots, 7);
+    assert_eq!(flat_wire[0].hashes.len(), 4);
+
+    // 3. Full + State + SWA with per_group_events=True emits coalesced 12-slot/4-slot per-group events
+    //    and survives ZMQ PUB + Replay round-trip byte-identically.
+    let mut hybrid_grouped = init_scheduler_from_python(
+        r#"
+cfg = ts.SchedulerConfig()
+cfg.role = ts.SchedulerConfig.Role.Fused
+cfg.prefix_granularity = 4
+cfg.max_scheduled_tokens = 32
+cfg.max_batch_size = 4
+cfg.max_resident_requests = 4
+cfg.num_device_pages = 33
+cfg.num_snapshot_pages = 1
+cfg.disable_l2_cache = True
+cfg.enable_kv_cache_events = True
+cfg.per_group_events = True
+cfg.cache_groups = [
+    ts.CacheGroupConfig(group_id="full_attention", block_granularity=4, total_pages=33, attn_kind=ts.AttnKind.Full),
+    ts.CacheGroupConfig(group_id="linear_attention", block_granularity=0, total_pages=33, attn_kind=ts.AttnKind.State),
+    ts.CacheGroupConfig(group_id="sliding_attention", block_granularity=4, total_pages=33, attn_kind=ts.AttnKind.SlidingWindow, sliding_window_tokens=8),
+]
+result = ts.Scheduler(cfg)
+"#,
+    );
+    let grouped_store_batch = run_one_prompt(&mut hybrid_grouped, prompt);
+    assert!(grouped_store_batch.columns().has_groups());
+    let grouped_wire = decode_any(&encode_coalesced_batch(
+        2.0,
+        &grouped_store_batch,
+        0,
+        DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+    ));
+    // Coalesced into 3 wire events: Full(4 blocks), SWA(2 window blocks), Mamba(1 checkpoint).
+    assert_eq!(grouped_wire.len(), 3);
+    assert_eq!(grouped_wire[0].slots, 12);
+    assert_eq!(grouped_wire[0].group_idx, Some(0));
+    assert_eq!(grouped_wire[0].spec_kind.as_deref(), Some("full_attention"));
+    assert_eq!(grouped_wire[0].sliding_window, None);
+    assert_eq!(grouped_wire[0].hashes.len(), 4);
+    assert_eq!(grouped_wire[0].token_count, 16);
+
+    assert_eq!(grouped_wire[1].slots, 12);
+    assert_eq!(grouped_wire[1].group_idx, Some(2));
+    assert_eq!(grouped_wire[1].spec_kind.as_deref(), Some("sliding_window"));
+    assert_eq!(grouped_wire[1].sliding_window, Some(8));
+    assert_eq!(grouped_wire[1].hashes.len(), 2);
+    assert_eq!(grouped_wire[1].token_count, 8);
+
+    assert_eq!(grouped_wire[2].slots, 12);
+    assert_eq!(grouped_wire[2].group_idx, Some(1));
+    assert_eq!(grouped_wire[2].spec_kind.as_deref(), Some("mamba"));
+    assert_eq!(grouped_wire[2].sliding_window, None);
+    assert_eq!(grouped_wire[2].hashes.len(), 1);
+    assert_eq!(grouped_wire[2].token_count, 4);
+
+    assert!(hybrid_grouped.clear_cache());
+    let grouped_rm_batch = hybrid_grouped.drain_kv_events();
+    let rm_wire = decode_any(&encode_coalesced_batch(
+        3.0,
+        &grouped_rm_batch,
+        0,
+        DEFAULT_KV_EVENT_COALESCE_MAX_BLOCKS,
+    ));
+    assert_eq!(rm_wire.len(), 3);
+    for ev in &rm_wire {
+        assert_eq!(ev.tag, "BlockRemoved");
+        assert_eq!(ev.slots, 4);
+        assert!(ev.group_idx.is_some());
+    }
+
+    // ZMQ PUB + Replay round-trip for grouped events.
+    let (port, replay_port) = (free_port(), free_port());
+    let publisher = KvEventPublisher::start(
+        &KvEventsConfig {
+            endpoint: format!("tcp://*:{port}"),
+            replay_endpoint: Some(format!("tcp://*:{replay_port}")),
+            buffer_steps: 8,
+            max_queue_size: 32,
+            topic: "kv-hybrid".to_owned(),
+            per_group_events: true,
+        },
+        0,
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut subscriber = SubSocket::new();
+    runtime.block_on(async {
+        subscriber
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+    });
+    let live_frames = loop {
+        publisher.publish(KvEventBatch::from_events(&grouped_fixture_batch()));
+        if let Ok(Ok(msg)) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv()).await
+        }) {
+            break msg.into_vec();
+        }
+    };
+    let live_seq = u64::from_be_bytes(live_frames[1].as_ref().try_into().unwrap());
+    let replayed_payload = runtime.block_on(async {
+        let mut client = DealerSocket::new();
+        client
+            .connect(&format!("tcp://127.0.0.1:{replay_port}"))
+            .await
+            .unwrap();
+        let mut req = ZmqMessage::from(Bytes::new());
+        req.push_back(Bytes::copy_from_slice(&live_seq.to_be_bytes()));
+        client.send(req).await.unwrap();
+        let frames = client.recv().await.unwrap().into_vec();
+        assert_eq!(
+            u64::from_be_bytes(frames[1].as_ref().try_into().unwrap()),
+            live_seq
+        );
+        frames[2].clone()
+    });
+    assert_eq!(live_frames[2], replayed_payload);
+    let decoded_replayed = decode_any(&replayed_payload);
+    assert_eq!(decoded_replayed.len(), 5);
+    assert_eq!(decoded_replayed[0].slots, 12);
+    assert_eq!(decoded_replayed[1].sliding_window, Some(128));
+    assert_eq!(decoded_replayed[2].spec_kind.as_deref(), Some("mamba"));
+    // Coalescer preserves first-seen group removal order (g=0 then g=2).
+    assert_eq!(decoded_replayed[3].slots, 4);
+    assert_eq!(decoded_replayed[3].medium, None);
+    assert_eq!(decoded_replayed[3].group_idx, Some(0));
+    assert_eq!(decoded_replayed[4].slots, 4);
+    assert_eq!(decoded_replayed[4].medium.as_deref(), Some("CPU_PINNED"));
+    assert_eq!(decoded_replayed[4].group_idx, Some(2));
+}
+
+#[test]
+#[should_panic(expected = "unknown KV event medium")]
+fn batching_rejects_invalid_medium_discriminant_in_rust() {
+    let _ = KvEventBatch::from_events(&[KvEventView {
+        stored: false,
+        block_hashes: vec![1],
+        medium: 3,
+        ..Default::default()
+    }]);
+}
+
+#[test]
+#[should_panic(expected = "unknown KV event spec_kind")]
+fn batching_rejects_invalid_spec_kind_discriminant_in_rust() {
+    let _ = KvEventBatch::from_events(&[KvEventView {
+        stored: true,
+        block_hashes: vec![1],
+        token_ids: vec![1, 2],
+        block_size: 2,
+        medium: 0,
+        has_group: true,
+        group_idx: 0,
+        spec_kind: 6,
+        sliding_window: 0,
+        ..Default::default()
+    }]);
 }

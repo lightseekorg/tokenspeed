@@ -27,8 +27,11 @@
 Only each replica's leader (attention-TP rank 0 on the first pipeline stage)
 records, drains, and publishes its scheduler's KV cache events over ZMQ
 (``ts-control``'s ``kv_events``); non-leader TP/PP ranks mirror the scheduler
-without KV event tracking. These structs are the payload's schema as a consumer
-decodes it with msgspec; the publisher's encoding matches them byte for byte.
+without KV event tracking. These structs define the consumer-side msgspec
+schema for decoding both flat 7/3-slot and grouped 12/4-slot wire payloads;
+use :func:`encode_kv_event_batch` to reproduce the publisher's exact positional
+bytes for both layouts (bare ``msgspec.msgpack.encode`` writes all 12/4 slots
+on ``array_like`` structs, matching grouped events byte for byte).
 """
 
 from typing import Any
@@ -73,11 +76,17 @@ class BlockStored(KVCacheEvent):
     block_size: int
     lora_id: int | None = None
     medium: str | None = None
+    lora_name: str | None = None
+    extra_keys: list[Any] | None = None
+    group_idx: int | None = None
+    kv_cache_spec_kind: str | None = None
+    kv_cache_spec_sliding_window: int | None = None
 
 
 class BlockRemoved(KVCacheEvent):
     block_hashes: list[int]
     medium: str | None = None
+    group_idx: int | None = None
 
 
 class AllBlocksCleared(KVCacheEvent):
@@ -86,6 +95,62 @@ class AllBlocksCleared(KVCacheEvent):
 
 class KVEventBatch(EventBatch):
     events: list[BlockStored | BlockRemoved | AllBlocksCleared]
+
+
+def encode_kv_event_batch(batch: KVEventBatch) -> bytes:
+    """Encode a ``KVEventBatch`` in the publisher's exact positional msgpack shape.
+
+    Events without ``group_idx`` keep the flat 7-slot ``BlockStored`` / 3-slot
+    ``BlockRemoved`` layout; grouped events emit the 12-slot ``BlockStored`` /
+    4-slot ``BlockRemoved`` layout matching ``msgspec.msgpack.encode``.
+    """
+    wire_events: list[list[Any]] = []
+    for event in batch.events:
+        if isinstance(event, BlockStored):
+            if event.group_idx is None:
+                wire_events.append(
+                    [
+                        "BlockStored",
+                        event.block_hashes,
+                        event.parent_block_hash,
+                        event.token_ids,
+                        event.block_size,
+                        event.lora_id,
+                        event.medium,
+                    ]
+                )
+            else:
+                wire_events.append(
+                    [
+                        "BlockStored",
+                        event.block_hashes,
+                        event.parent_block_hash,
+                        event.token_ids,
+                        event.block_size,
+                        event.lora_id,
+                        event.medium,
+                        event.lora_name,
+                        event.extra_keys,
+                        event.group_idx,
+                        event.kv_cache_spec_kind,
+                        event.kv_cache_spec_sliding_window,
+                    ]
+                )
+        elif isinstance(event, BlockRemoved):
+            if event.group_idx is None:
+                wire_events.append(["BlockRemoved", event.block_hashes, event.medium])
+            else:
+                wire_events.append(
+                    [
+                        "BlockRemoved",
+                        event.block_hashes,
+                        event.medium,
+                        event.group_idx,
+                    ]
+                )
+        else:
+            wire_events.append(["AllBlocksCleared"])
+    return msgspec.msgpack.encode([batch.ts, wire_events, batch.attn_dp_rank])
 
 
 class KVEventsConfig(BaseModel):
@@ -125,6 +190,13 @@ class KVEventsConfig(BaseModel):
 
     enable_kv_cache_events: bool = False
     """Whether to publish scheduler KV cache mutation events."""
+
+    per_group_events: bool = False
+    """Whether to publish opt-in per-cache-group KV events on hybrid and
+    non-Full attention layouts (Full+State, Full+SWA, Full+State+SWA,
+    State-only, SWA-only, State+SWA). Defaults to False to preserve the flat
+    7/3-slot Full/history wire format. Plain single-group Full models keep the
+    flat format even when True."""
 
     @model_validator(mode="after")
     def _validate_active_publisher_fields(self) -> "KVEventsConfig":

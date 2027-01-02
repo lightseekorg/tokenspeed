@@ -584,10 +584,28 @@ std::unique_ptr<tokenspeed::KvEventBatch> make_kv_event_batch(rust::Slice<const 
     for (const auto& event : events) {
         const std::span<const std::uint64_t> hashes{event.block_hashes.data(), event.block_hashes.size()};
         if (event.medium >= tokenspeed::kNumKvEventMedia) throw std::invalid_argument("an unknown KV event medium");
+        if (event.spec_kind > static_cast<std::uint8_t>(tokenspeed::KvEventSpecKind::kMamba)) {
+            throw std::invalid_argument("an unknown KV event spec kind");
+        }
         const auto medium = static_cast<tokenspeed::KvEventMedium>(event.medium);
+        const auto spec_kind = static_cast<tokenspeed::KvEventSpecKind>(event.spec_kind);
         if (event.stored) {
-            batch->Store(hashes, event.has_parent ? std::optional{event.parent_block_hash} : std::nullopt,
-                         {event.token_ids.data(), event.token_ids.size()}, event.block_size, medium);
+            const auto parent = event.has_parent ? std::optional{event.parent_block_hash} : std::nullopt;
+            const std::span<const std::int32_t> tokens{event.token_ids.data(), event.token_ids.size()};
+            if (event.has_group) {
+                if (event.group_idx == tokenspeed::kNoKvEventGroup) {
+                    throw std::invalid_argument("invalid KV event group_idx sentinel");
+                }
+                batch->StoreGrouped(hashes, parent, tokens, event.block_size, medium, event.group_idx, spec_kind,
+                                    event.sliding_window);
+            } else {
+                batch->Store(hashes, parent, tokens, event.block_size, medium);
+            }
+        } else if (event.has_group) {
+            if (event.group_idx == tokenspeed::kNoKvEventGroup) {
+                throw std::invalid_argument("invalid KV event group_idx sentinel");
+            }
+            batch->RemoveGrouped(hashes, medium, event.group_idx);
         } else {
             batch->Remove(hashes, medium);
         }
@@ -636,6 +654,21 @@ rust::Slice<const std::int32_t> kv_event_tokens(const tokenspeed::KvEventBatch& 
 
 rust::Slice<const std::uint8_t> kv_event_media(const tokenspeed::KvEventBatch& batch) {
     const auto values = batch.Media();
+    return {values.data(), values.size()};
+}
+
+rust::Slice<const std::uint32_t> kv_event_group_indices(const tokenspeed::KvEventBatch& batch) {
+    const auto values = batch.GroupIndices();
+    return {values.data(), values.size()};
+}
+
+rust::Slice<const std::uint8_t> kv_event_spec_kinds(const tokenspeed::KvEventBatch& batch) {
+    const auto values = batch.SpecKinds();
+    return {values.data(), values.size()};
+}
+
+rust::Slice<const std::uint32_t> kv_event_sliding_windows(const tokenspeed::KvEventBatch& batch) {
+    const auto values = batch.SlidingWindows();
     return {values.data(), values.size()};
 }
 

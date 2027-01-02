@@ -590,6 +590,34 @@ def test_validate_kv_events_cache_groups_rejects_non_full_layouts():
     # Layouts with at least one Full group remain valid.
     validate_kv_events_cache_groups(zmq_cfg, [full])
     validate_kv_events_cache_groups(zmq_cfg, [full, state, swa])
+    # Opting into per_group_events permits State-only, SWA-only, and State + SWA.
+    per_group_cfg = (
+        '{"enable_kv_cache_events": true, "publisher": "zmq", "per_group_events": true}'
+    )
+    for hybrid_groups in ([state], [swa], [state, swa], [full, state, swa]):
+        validate_kv_events_cache_groups(per_group_cfg, hybrid_groups)
+    # per_group_events still rejects > 64 cache groups and all-replayable layouts.
+    too_many_groups = [
+        CacheGroupConfig(
+            group_id=f"full_{i}",
+            block_granularity=16,
+            total_pages=33,
+            attn_kind=AttnKind.Full,
+        )
+        for i in range(65)
+    ]
+    with pytest.raises(ValueError, match="at most 64 cache groups"):
+        validate_kv_events_cache_groups(per_group_cfg, too_many_groups)
+    replayable_swa = CacheGroupConfig(
+        group_id="swa_replay",
+        block_granularity=16,
+        total_pages=33,
+        attn_kind=AttnKind.SlidingWindow,
+        sliding_window_tokens=16,
+        replayable=True,
+    )
+    with pytest.raises(ValueError, match="at least one non-replayable cache group"):
+        validate_kv_events_cache_groups(per_group_cfg, [replayable_swa])
 
 
 @pytest.mark.parametrize(

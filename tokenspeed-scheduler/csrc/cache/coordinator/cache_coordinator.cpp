@@ -371,6 +371,39 @@ CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(c
     return status;
 }
 
+CacheCoordinator::PerGroupBoundaryStatus CacheCoordinator::PerGroupBoundaryStatusFor(const CacheKey& boundary,
+                                                                                     std::int32_t tail_tokens,
+                                                                                     bool disk_enabled) const {
+    const auto* node = store_.Boundaries().Find(boundary.content_hash);
+    if (node == nullptr) return {};
+    PerGroupBoundaryStatus status{};
+    status.retains_descriptor = node->OnDevice() || node->OnHost() || node->OnDisk();
+    const bool has_host = store_.HostPool() != nullptr;
+    const bool has_disk = disk_enabled && store_.DiskPool() != nullptr;
+    const std::size_t num_groups = store_.Groups().size();
+    _assert(num_groups <= 64, "per-group boundary status supports up to 64 cache groups");
+    for (std::size_t g = 0; g < num_groups; ++g) {
+        const std::int32_t expected = store_.ExpectedBoundaryKeysForGroup(g, tail_tokens);
+        if (expected <= 0) continue;
+        // Sliding-window groups with `block_granularity < prefix_granularity`
+        // publish only the sub-blocks covered by `[T - W + 1, T)` on partial
+        // leading window pages (or every page when `sliding_window <
+        // prefix_granularity`), so any cached sub-block counts as resident.
+        const std::int32_t required = store_.Groups()[g].Spec().attn_kind == AttnKind::kSlidingWindow ? 1 : expected;
+        const std::uint64_t bit = std::uint64_t{1} << g;
+        if (node->GroupEntries(g, BoundaryTree::kDevice) >= required) {
+            status.group_resident_bits[BoundaryTree::kDevice] |= bit;
+        }
+        if (has_host && node->GroupEntries(g, BoundaryTree::kHost) >= required) {
+            status.group_resident_bits[BoundaryTree::kHost] |= bit;
+        }
+        if (has_disk && node->GroupEntries(g, BoundaryTree::kDisk) >= required) {
+            status.group_resident_bits[BoundaryTree::kDisk] |= bit;
+        }
+    }
+    return status;
+}
+
 bool CacheCoordinator::HasLowerTierBoundary(const ContentHash& content_hash) const {
     const auto* node = store_.Boundaries().Find(content_hash);
     return node != nullptr && (node->OnHost() || node->OnDisk());

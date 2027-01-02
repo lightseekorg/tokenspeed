@@ -2431,8 +2431,17 @@ Its responsibilities:
   ancestor can lead to a suffix on another tier. The projection withdraws
   descendants that lose their parent chain and republishes them when it
   returns. Actual prefix admission checks every required group.
-  KV events require a Full/history group: State-only, SWA-only and State + SWA
-  layouts must disable events. No structural ancestors are synthesized.
+  KV events default (`per_group_events = false`) to flat Full/history routing
+  and require a Full/history group: State-only, SWA-only and State + SWA
+  layouts must either disable events or opt into `per_group_events = true`.
+  With `per_group_events = true`, plain single-group Full models stay on the
+  flat path with zero extra tracking or wire bytes; hybrid and non-Full layouts
+  enable O(1) per-group per-tier entry counts on `BoundaryTree::Node` via
+  `BoundaryTree::Hold` and project visibility through `PerGroupKvEventView`
+  (main Full groups remain strictly prefix-closed and gate non-main SWA/State
+  visibility across ancestor hole evictions; layouts without a Full group
+  project each group's physical residency by prefix depth). No structural
+  ancestors are synthesized.
   Descriptors survive while any Device, Host, or Disk entry or pending Host
   store remains, including auxiliary entries excluded from routing; a Host block
   for a boundary with no descriptor (an L3 read) publishes nothing. Host
