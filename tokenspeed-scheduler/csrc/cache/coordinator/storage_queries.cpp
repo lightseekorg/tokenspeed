@@ -225,7 +225,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {
-    return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, nullptr);
+    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr);
 }
 
 bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, const CacheBlock* warm) {
@@ -247,18 +247,19 @@ bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::in
 
 StorageReservation StorageQueries::ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                              HostLandingBudget& budget) {
-    return reserveStoragePrefix(prompt, hits, std::numeric_limits<std::size_t>::max(), &budget, nullptr);
+    return reserveStoragePrefix(prompt, hits, std::numeric_limits<std::size_t>::max(),
+                                std::numeric_limits<std::size_t>::max(), &budget, nullptr);
 }
 
 StorageReservation StorageQueries::ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                     std::size_t max_blocks) {
+                                                     std::size_t max_host_blocks, std::size_t max_transfer_blocks) {
     FatalCheck(store_.DiskPool() != nullptr, "Disk prefix reservation requires a Disk pool");
-    return reserveStoragePrefix(prompt, hits, max_blocks, nullptr, store_.DiskPool());
+    return reserveStoragePrefix(prompt, hits, max_host_blocks, max_transfer_blocks, nullptr, store_.DiskPool());
 }
 
 StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                        std::size_t max_blocks, HostLandingBudget* budget,
-                                                        const BlockPool* source_pool) {
+                                                        std::size_t max_host_blocks, std::size_t max_transfer_blocks,
+                                                        HostLandingBudget* budget, const BlockPool* source_pool) {
     const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
     // The Device-only probe: the reservation matches the Host suffix (Host and
     // remote) above its boundary again, under the same Host-suffix rule as
@@ -272,7 +273,24 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
     std::vector<WarmHostBlock> warm_blocks;
     std::vector<std::uint32_t> groups;
     std::vector<std::int32_t> buckets;
+    const bool enforce_slru_prefix = store_.UsesSlru() && store_.HasPrefixClosedGroups();
+    // When every group is prefix-closed (pure full-attention, no sliding
+    // window or State checkpoint), the Device split `device_only.full_page_tokens`
+    // is invariant across shorter candidate boundaries, so we can bound retries
+    // directly from the remaining budget instead of stepping down one page at
+    // a time.
+    const bool fixed_closed_split =
+        std::ranges::all_of(store_.Groups(), [](const CacheGroup& g) { return g.Matcher().IsPrefixClosed(); });
+    bool saw_host_budget_shortfall = false;
+    std::size_t probe_iterations = 0;
+    const auto finish_empty = [&]() {
+        StorageReservation empty;
+        empty.exceeded_host_budget = saw_host_budget_shortfall;
+        empty.probe_iterations = probe_iterations;
+        return empty;
+    };
     while (candidate.max_tokens > device_only.num_common_tokens) {
+        ++probe_iterations;
         // Release rejected candidates' warm pins before the next probe.
         warm_blocks.clear();
         groups.clear();
@@ -288,7 +306,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         const PrefixProbe::Tier& probe = suffix.host;
         if (probe.num_common_tokens <= device_only.num_common_tokens ||
             (budget && probe.num_common_tokens != prompt.max_tokens))
-            return {};
+            return finish_empty();
         bool unavailable = false;
         const auto pin = [&](const CacheKey& key, std::int32_t logical_block) {
             if (unavailable) return;
@@ -324,7 +342,6 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         // the Device split (and in write-through, fetch any missing Host closed
         // ancestor from `remote`) so the read never lands an orphaned suffix.
         std::vector<WarmHostBlock> prefix_warm_blocks;
-        const bool enforce_slru_prefix = store_.UsesSlru() && store_.HasPrefixClosedGroups();
         if (enforce_slru_prefix && suffix.device.full_page_tokens > 0) {
             const std::int32_t dev_pages = suffix.device.full_page_tokens / store_.PrefixGranularity();
             const auto pin_resident_closed_key = [&](std::size_t g, const CacheKey& key) -> bool {
@@ -421,9 +438,20 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
                 }
             }
         }
-        if (unavailable) return {};
+        if (unavailable) return finish_empty();
+        const std::size_t prefix_host_pins = prefix_warm_blocks.size() + warm_blocks.size() + result.keys.size();
+        const std::size_t prefix_transfer_keys = result.keys.size();
+        if (fixed_closed_split && !budget) {
+            if (prefix_host_pins >= max_host_blocks) {
+                saw_host_budget_shortfall = true;
+                return finish_empty();
+            }
+            if (prefix_transfer_keys >= max_transfer_blocks) {
+                return finish_empty();
+            }
+        }
         forEachStorageDependency(probe, group_keys, suffix.device.full_page_tokens, pin);
-        if (unavailable) return {};
+        if (unavailable) return finish_empty();
         if (probe.tail) {
             result.tail_prior =
                 probe.full_page_tokens == 0
@@ -431,14 +459,19 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
                     : ContentHash{prompt.prefix_hashes[probe.full_page_tokens / store_.PrefixGranularity() - 1]};
             result.tail = TailPublication{.tail_tokens = probe.tail->tail_tokens, .hash = probe.tail->hash};
         }
-        if (result.keys.empty()) return {};
-        const auto needed = result.keys.size() + warm_blocks.size() + prefix_warm_blocks.size();
-        if (budget && budget->retry) return {};
-        if (needed <= max_blocks) {
+        if (result.keys.empty()) return finish_empty();
+        const auto needed_host = result.keys.size() + warm_blocks.size() + prefix_warm_blocks.size();
+        const auto transfer_rows = result.keys.size();
+        if (budget && budget->retry) return finish_empty();
+        if (needed_host > max_host_blocks) {
+            saw_host_budget_shortfall = true;
+        }
+        if (needed_host <= max_host_blocks && transfer_rows <= max_transfer_blocks) {
             auto allocation = host_.AcquireHostLanding(groups, buckets);
             if (allocation.stats.allocated == groups.size()) {
                 result.num_tokens = probe.num_common_tokens;
                 result.blocks = std::move(allocation.blocks);
+                result.probe_iterations = probe_iterations;
                 if (budget || enforce_slru_prefix) {
                     result.warm_host = std::move(warm_blocks);
                     result.warm_host.insert(result.warm_host.end(), std::make_move_iterator(prefix_warm_blocks.begin()),
@@ -449,13 +482,45 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         }
         if (budget) {
             budget->retry = true;
-            return {};
+            return finish_empty();
+        }
+        std::int32_t next_max_tokens = probe.num_common_tokens - 1;
+        if (fixed_closed_split && !probe.tail) {
+            const std::int32_t gran = store_.PrefixGranularity();
+            const std::int32_t closed_bpb = store_.NumClosedBoundaryKeys(/*tail_tokens=*/0);
+            if (needed_host > max_host_blocks && closed_bpb > 0) {
+                const std::size_t rem_host = max_host_blocks - prefix_host_pins;
+                const std::size_t max_suffix_pages = rem_host / static_cast<std::size_t>(closed_bpb);
+                if (max_suffix_pages == 0) {
+                    return finish_empty();
+                }
+                const std::int64_t capped_tokens =
+                    static_cast<std::int64_t>(suffix.device.full_page_tokens) +
+                    static_cast<std::int64_t>(max_suffix_pages) * static_cast<std::int64_t>(gran);
+                if (capped_tokens < static_cast<std::int64_t>(next_max_tokens)) {
+                    next_max_tokens = static_cast<std::int32_t>(capped_tokens);
+                }
+            }
+            if (transfer_rows > max_transfer_blocks) {
+                const CacheKey& overflow_key = result.keys[max_transfer_blocks];
+                const std::int32_t overflow_bpb =
+                    store_.BlocksPerBoundary(static_cast<std::int32_t>(overflow_key.group_id));
+                const std::int32_t overflow_page = result.logical_blocks[max_transfer_blocks] / overflow_bpb;
+                const std::int64_t capped_tokens =
+                    static_cast<std::int64_t>(overflow_page) * static_cast<std::int64_t>(gran);
+                if (capped_tokens <= static_cast<std::int64_t>(device_only.num_common_tokens)) {
+                    return finish_empty();
+                }
+                if (capped_tokens < static_cast<std::int64_t>(next_max_tokens)) {
+                    next_max_tokens = static_cast<std::int32_t>(capped_tokens);
+                }
+            }
         }
         // Re-run the matcher; a window/state mask cannot be truncated safely.
-        candidate.max_tokens = probe.num_common_tokens - 1;
+        candidate.max_tokens = next_max_tokens;
         candidate.tail.reset();
     }
-    return {};
+    return finish_empty();
 }
 
 std::int32_t StorageQueries::ResumableStorageTokens(const PromptPrefix& prompt, std::span<const CacheKey> hits) const {

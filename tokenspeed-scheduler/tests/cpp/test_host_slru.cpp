@@ -11037,15 +11037,106 @@ TEST_CASE("SlruHostCache.StorageAndDiskReservationsCountPrefixWarmPinsAgainstMax
         }
         coord.Free(tables);
 
-        // max_blocks = 2 must reject (1 dest + 6 resident prefix pins = 7 > 2).
-        const auto too_small = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_blocks=*/2);
+        // max_host_blocks = 2 must reject (1 dest + 6 resident prefix pins = 7 > 2).
+        const auto too_small = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_host_blocks=*/2,
+                                                                 /*max_transfer_blocks=*/2);
         CHECK(too_small.keys.empty());
+        CHECK(too_small.exceeded_host_budget);
+        CHECK(too_small.probe_iterations == 1u);
 
-        // max_blocks = 7 fits 1 dest + 6 prefix pins.
-        const auto ok = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_blocks=*/7);
-        REQUIRE(ok.keys.size() == 1u);
-        CHECK(ok.keys[0] == disk_hit[0]);
-        CHECK(ok.warm_host.size() == 6u);
+        // Warm prefix pins count against max_host_blocks (8 >= 7), NOT against
+        // max_transfer_blocks (2 >= 1 transfer row): a 1-block read succeeds
+        // even when max_blocks_per_operation == 2.
+        const auto sep_ok = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_host_blocks=*/8,
+                                                              /*max_transfer_blocks=*/2);
+        REQUIRE(sep_ok.keys.size() == 1u);
+        CHECK(sep_ok.keys[0] == disk_hit[0]);
+        CHECK(sep_ok.warm_host.size() == 6u);
+
+        // Also verify through DiskTransferManager::TryStartRead directly:
+        // 8 free Host credits + max_blocks_per_operation = 2 accepts the read!
+        DiskTransferManager disks{coord, DiskConfig{.max_operations = 4,
+                                                    .max_blocks_per_operation = 2,
+                                                    .max_host_blocks = 8,
+                                                    .max_write_host_blocks = 8,
+                                                    .max_queued_cleanings = 8,
+                                                    .min_prefetch_tokens = 1,
+                                                    .wait_timeout_us = 1000,
+                                                    .ready_timeout_us = 1000}};
+        const auto read_start = disks.TryStartRead(wb_prompt, /*local_tokens=*/6 * kPageTokens);
+        REQUIRE(read_start.lease);
+        CHECK_FALSE(read_start.retryable);
+        const auto cmds = disks.TakeCommands();
+        REQUIRE(cmds.size() == 1u);
+        CHECK(cmds[0].host_blocks.size() == 1u);
+        disks.Complete(cache::DiskDone{.op_id = cmds[0].op_id, .success = true});
+    }
+
+    // Case 3: Pure-KV Disk reservation with N pages on Device+Host, N more on
+    // Disk, and N Host credits must stop in 1 iteration (not N iterations) and
+    // jump directly to the bounded suffix when only a few credits remain.
+    {
+        constexpr int kPrefixPages = 64;
+        constexpr int kSuffixPages = 64;
+        constexpr int kTotalPages = kPrefixPages + kSuffixPages;
+        const auto long_hashes = HashPages(TokenRun(kTotalPages * kPageTokens, 3225000));
+        const PromptPrefix long_prompt{
+            .prefix_hashes = long_hashes,
+            .max_tokens = kTotalPages * kPageTokens,
+        };
+        BlockPool device{kPrefixPages + 8, {1}};
+        BlockPool host{kTotalPages + 8, {1}};
+        BlockPool disk{kSuffixPages + 8, {1}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, &disk,
+                                     /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                     /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, kPrefixPages * kPageTokens);
+        REQUIRE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, std::span{long_hashes}.first(kPrefixPages), adm->access_epoch, 0,
+                                    kPrefixPages * kPageTokens, CacheBoundaryKind::kEndpoint,
+                                    /*stream_completed_to_host=*/false, /*publish_state=*/false);
+        std::vector<CacheKey> disk_hits;
+        disk_hits.reserve(kSuffixPages);
+        {
+            const auto hold = LinkHostChain(coord, long_hashes);
+            for (int p = 0; p < kPrefixPages; ++p) {
+                CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+                REQUIRE(hb);
+                REQUIRE(
+                    coord.Host().CacheHostBlock(hb, KeyOf(long_hashes[static_cast<std::size_t>(p)], 0), std::nullopt));
+            }
+            for (int p = kPrefixPages; p < kTotalPages; ++p) {
+                const CacheKey key = KeyOf(long_hashes[static_cast<std::size_t>(p)], 0);
+                auto db =
+                    coord.Disk().AcquireDiskBlocks(std::array<std::uint32_t, 1>{0}, std::array<std::int32_t, 1>{0});
+                REQUIRE(db.blocks.size() == 1u);
+                REQUIRE(db.blocks[0]);
+                coord.Disk().CacheDiskBlock(db.blocks[0], key, PrefixCacheIndex::CachedBlockMetadata{});
+                disk_hits.push_back(key);
+            }
+        }
+        coord.Free(tables);
+
+        // Exactly N=64 credits: prefix pins exhaust all Host credits on
+        // iteration 1 -> returns empty in 1 iteration (not 64!).
+        const auto exhausted = coord.Storage().ReserveDiskPrefix(long_prompt, disk_hits,
+                                                                 /*max_host_blocks=*/kPrefixPages,
+                                                                 /*max_transfer_blocks=*/kSuffixPages);
+        CHECK(exhausted.keys.empty());
+        CHECK(exhausted.exceeded_host_budget);
+        CHECK(exhausted.probe_iterations == 1u);
+
+        // N+3 credits (room for 3 suffix pages): jumps straight to the 3-page
+        // suffix in <= 2 iterations (not 62!).
+        const auto bounded = coord.Storage().ReserveDiskPrefix(long_prompt, disk_hits,
+                                                               /*max_host_blocks=*/kPrefixPages + 3,
+                                                               /*max_transfer_blocks=*/kSuffixPages);
+        CHECK(bounded.keys.size() == 3u);
+        CHECK(bounded.warm_host.size() == static_cast<std::size_t>(kPrefixPages));
+        CHECK(bounded.probe_iterations <= 2u);
     }
 }
 

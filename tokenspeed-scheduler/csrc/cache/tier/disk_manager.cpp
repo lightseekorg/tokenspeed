@@ -267,11 +267,11 @@ DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const Pro
     const std::size_t available_blocks = limit - held;
     const auto max_op_blocks = static_cast<std::size_t>(config_.max_blocks_per_operation);
     StorageReservation reservation =
-        coordinator_.Storage().ReserveDiskPrefix(prompt, hits, std::min(available_blocks, max_op_blocks));
+        coordinator_.Storage().ReserveDiskPrefix(prompt, hits, available_blocks, max_op_blocks);
     if (reservation.keys.empty() || reservation.num_tokens <= local_tokens) {
         // If Host-block credits were partially consumed by other in-flight
         // operations, let the caller retry once credits return.
-        return {.retryable = available_blocks < max_op_blocks && held > 0};
+        return {.retryable = held > 0 && (available_blocks < max_op_blocks || reservation.exceeded_host_budget)};
     }
     std::vector<std::string> prefix_hashes;
     if (coordinator_.Store().UsesSlru()) {

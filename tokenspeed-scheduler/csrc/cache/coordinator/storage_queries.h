@@ -55,6 +55,11 @@ struct StorageReservation {
     std::vector<WarmHostBlock> warm_host;
     ContentHash tail_prior;
     std::optional<TailPublication> tail;
+    // True when at least one candidate boundary failed specifically because
+    // destinations plus warm/prefix pins exceeded `max_host_blocks`.
+    bool exceeded_host_budget{false};
+    // Number of candidate-suffix probe iterations evaluated before returning.
+    std::size_t probe_iterations{0};
 };
 struct StorageQuery {
     std::vector<CacheKey> keys;
@@ -112,7 +117,7 @@ public:
     StorageReservation ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                  HostLandingBudget& budget);
     StorageReservation ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                         std::size_t max_blocks);
+                                         std::size_t max_host_blocks, std::size_t max_transfer_blocks);
     // Peer sharing with a Disk tier (docs/rfcs/0006-disk-tier.md): what a
     // holder lists when `disk_hits`, keys its Disk holds, extend its local
     // hit -- the longest boundary the Device, the Host and the Disk resume
@@ -123,8 +128,8 @@ public:
 
 private:
     StorageReservation reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                            std::size_t max_blocks, HostLandingBudget* budget,
-                                            const BlockPool* source_pool);
+                                            std::size_t max_host_blocks, std::size_t max_transfer_blocks,
+                                            HostLandingBudget* budget, const BlockPool* source_pool);
     // The complete dependency set selected by a matcher, with each key's
     // absolute logical block index (including holes before an SWA window);
     // floor_tokens is the tier's floor, where a token-spanned group's hits

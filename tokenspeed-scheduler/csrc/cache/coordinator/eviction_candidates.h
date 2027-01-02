@@ -133,6 +133,9 @@ public:
                 "SeekAfterCandidate requires an unaged candidate");
         resume_after_ = candidate;
         const PrefixCacheIndex::EvictionRank rank = candidate.Rank();
+        const bool index_order_resume = traversal_kind_ == TraversalKind::kRepairScan &&
+                                        candidate.boundary_tier == BoundaryTier::kSink &&
+                                        candidate.position_rank == std::numeric_limits<std::int64_t>::max();
         for (std::size_t i = 0; i < cursors_.size(); ++i) {
             GroupCursor& group = cursors_[i];
             _assert(!group.started && group.snapshots.empty(), "SeekAfterCandidate precedes candidate selection");
@@ -174,6 +177,17 @@ public:
                             .slot_index = std::numeric_limits<std::int32_t>::min(),
                         },
                         /*inclusive=*/true);
+                }
+            } else if (index_order_resume && !groups_[group.group_id].Index().SlruEnabled(pool_)) [[unlikely]] {
+                if (group.group_id < candidate.group_id) {
+                    groups_[group.group_id].Index().SeekAfterEvictionRank(pool_, group.index_cursor, rank);
+                } else if (group.group_id == candidate.group_id) {
+                    group.stream_mode = StreamMode::kIndexOrder;
+                    group.index_order_rank = rank;
+                    groups_[group.group_id].Index().SeekToEvictionKey(pool_, group.index_cursor, rank.epoch,
+                                                                      candidate.location, /*inclusive=*/false);
+                } else {
+                    groups_[group.group_id].Index().SeekToEvictionRank(pool_, group.index_cursor, rank);
                 }
             } else if (group.stream_mode == StreamMode::kHostLeaf) [[unlikely]] {
                 groups_[group.group_id].Index().SeekToHostLeafEvictionRank(pool_, leaf_cursors_[i], rank);
@@ -594,7 +608,7 @@ public:
 
 private:
     enum class TraversalKind : std::uint8_t { kDefault, kHostLeaves, kRepairScan };
-    enum class StreamMode : std::uint8_t { kDefault, kHostLeaf, kTieOrder };
+    enum class StreamMode : std::uint8_t { kDefault, kHostLeaf, kTieOrder, kIndexOrder };
 
     CacheEvictionCandidates(const std::vector<CacheGroup>& groups, const BlockPool& pool, CheckpointAging aging,
                             TraversalKind kind)
@@ -939,6 +953,7 @@ private:
         StreamMode stream_mode{StreamMode::kDefault};
         bool index_exhausted{false};
         bool started{false};
+        std::optional<PrefixCacheIndex::EvictionRank> index_order_rank;
         PrefixCacheIndex::EvictionCursor index_cursor;
         std::vector<Candidate> candidates;
         std::size_t next_candidate{0};
@@ -951,6 +966,9 @@ private:
         const auto& index = groups_[group.group_id].Index();
         if (group.stream_mode == StreamMode::kHostLeaf) {
             return index.PeekHostLeafEvictionRank(pool_, leaf_cursors_[idx]);
+        }
+        if (group.stream_mode == StreamMode::kIndexOrder) {
+            return index.PeekEvictionRank(pool_, group.index_cursor);
         }
         return index.PeekTieOrderRank(pool_, tie_cursors_[idx]);
     }
@@ -972,6 +990,45 @@ private:
         const std::size_t idx = static_cast<std::size_t>(&group - cursors_.data());
         const auto& index = groups_[group.group_id].Index();
         const GroupRanking ranking = groupRanking(groups_[group.group_id]);
+        if (group.stream_mode == StreamMode::kIndexOrder) {
+            const PrefixCacheIndex::EvictionRank target_rank = group.index_order_rank.value_or(rank);
+            if (rank != target_rank) {
+                // The oversized epoch finished; revert to normal Before() order
+                // for subsequent epochs.
+                group.stream_mode = StreamMode::kDefault;
+                group.index_order_rank.reset();
+                loadRank(group, rank, protected_locations, request_reclaim_locations);
+                return;
+            }
+            while (const auto entry = index.NextEvictionCandidate(pool_, group.index_cursor, target_rank)) {
+                ++scanned_candidates_;
+                if (excluded(entry->location, protected_locations, request_reclaim_locations) ||
+                    aged(group.group_id, *entry)) {
+                    continue;
+                }
+                // Place oversized index-order entries strictly after normal
+                // sorted entries of the same epoch (`kSink`, INT64_MAX) so
+                // normal groups drain completely first and oversized groups
+                // merge strictly in (epoch, group_id, location) order.
+                Candidate cand{
+                    .last_access_epoch = entry->metadata.last_access_epoch,
+                    .position_rank = std::numeric_limits<std::int64_t>::max(),
+                    .location = entry->location,
+                    .group_id = group.group_id,
+                    .boundary_tier = BoundaryTier::kSink,
+                    .rank_epoch = entry->metadata.last_access_epoch,
+                    .aged_distance = 0,
+                    .slru_tier = 0,
+                };
+                _assert(!resume_after_ || Before(*resume_after_, cand),
+                        "index-order seek must advance strictly past resume candidate");
+                group.candidates.push_back(std::move(cand));
+                return;
+            }
+            group.stream_mode = StreamMode::kDefault;
+            group.index_order_rank.reset();
+            return;
+        }
         if (group.stream_mode == StreamMode::kTieOrder) {
             while (const auto entry = index.NextTieOrderCandidate(pool_, tie_cursors_[idx], rank)) {
                 ++scanned_candidates_;
@@ -1006,6 +1063,37 @@ private:
         std::erase_if(candidates, [&](const Candidate& cand) { return !Before(*resume_after_, cand); });
     }
 
+    [[gnu::noinline]] void loadOversizedRepairRank(GroupCursor& group, PrefixCacheIndex::EvictionRank rank,
+                                                   const LocationSet& protected_locations,
+                                                   const LocationSet& request_reclaim_locations) {
+        // This non-SLRU epoch exceeds the per-tick repair budget: keep
+        // `available_order` (no sort) and stream any remainder lazily via
+        // `StreamMode::kIndexOrder` so resumes seek in O(log N).
+        group.stream_mode = StreamMode::kIndexOrder;
+        group.index_order_rank = rank;
+        for (const auto& entry : epoch_scratch_) {
+            if (excluded(entry.location, protected_locations, request_reclaim_locations) ||
+                aged(group.group_id, entry)) {
+                continue;
+            }
+            group.candidates.push_back(Candidate{
+                .last_access_epoch = entry.metadata.last_access_epoch,
+                .position_rank = std::numeric_limits<std::int64_t>::max(),
+                .location = entry.location,
+                .group_id = group.group_id,
+                .boundary_tier = BoundaryTier::kSink,
+                .rank_epoch = entry.metadata.last_access_epoch,
+                .aged_distance = 0,
+                .slru_tier = 0,
+            });
+        }
+        if (resume_after_ && rank == resume_after_->Rank()) {
+            filterResumedCandidates(group.candidates);
+        }
+    }
+
+    static constexpr std::size_t kRepairIndexOrderThreshold = 16384;
+
     void loadRank(GroupCursor& group, PrefixCacheIndex::EvictionRank rank, const LocationSet& protected_locations,
                   const LocationSet& request_reclaim_locations) {
         group.started = true;
@@ -1013,6 +1101,7 @@ private:
         group.next_candidate = 0;
         epoch_scratch_.clear();
         const auto& index = groups_[group.group_id].Index();
+        bool oversized_index_order = false;
         if (group.next_snapshot < group.snapshots.size()) {
             auto& snapshot = group.snapshots[group.next_snapshot++];
             _assert(snapshot.rank == rank, "the replay preserves complete rank order");
@@ -1020,11 +1109,18 @@ private:
             if (group.next_snapshot == group.snapshots.size()) {
                 index.SeekAfterEvictionRank(pool_, group.index_cursor, rank);
             }
+        } else if (traversal_kind_ == TraversalKind::kRepairScan && !index.SlruEnabled(pool_)) [[unlikely]] {
+            index.NextEvictionRankCapped(pool_, group.index_cursor, rank, kRepairIndexOrderThreshold, epoch_scratch_,
+                                         oversized_index_order);
         } else {
             index.NextEvictionRank(pool_, group.index_cursor, rank, epoch_scratch_);
         }
         scanned_candidates_ += epoch_scratch_.size();
         group.candidates.reserve(epoch_scratch_.size());
+        if (oversized_index_order) [[unlikely]] {
+            loadOversizedRepairRank(group, rank, protected_locations, request_reclaim_locations);
+            return;
+        }
         const GroupRanking ranking = groupRanking(groups_[group.group_id]);
         for (const auto& entry : epoch_scratch_) {
             if (excluded(entry.location, protected_locations, request_reclaim_locations) ||

@@ -1250,6 +1250,113 @@ public:
         return rank ? std::optional<std::uint64_t>{rank->epoch} : std::nullopt;
     }
 
+    // Position `cursor` in O(log N) on a non-SLRU tier at the first entry
+    // >= (epoch, location) when `inclusive` is true, or strictly > otherwise.
+    [[gnu::noinline]] void SeekToEvictionKey(const BlockPool& pool, EvictionCursor& cursor, std::uint64_t epoch,
+                                             CacheBlockLocation location, bool inclusive) const {
+        cursor.cache_index_ = findCacheEntries(pool);
+        if (cursor.cache_index_ == nullptr) {
+            return;
+        }
+        _assert(cursor.cache_index_->slru == nullptr, "SeekToEvictionKey applies only to non-SLRU tiers");
+        cursor.tier_ = 0;
+        const EvictionOrder target{
+            .last_access_epoch = epoch,
+            .lcm_block_id = location.lcm_block_id,
+            .slot_index = location.slot_index,
+        };
+        cursor.next_ = inclusive ? cursor.cache_index_->available_order.lower_bound(target)
+                                 : cursor.cache_index_->available_order.upper_bound(target);
+    }
+
+    // Yields the next single unpinned entry of a non-SLRU tier at rank <=
+    // `max_rank` in `available_order` (epoch, location), suspending any pinned
+    // entries passed along the way. Used by bounded repair scans to resume
+    // within oversized nonzero epochs in O(log N) without reloading the epoch.
+    [[gnu::noinline]] std::optional<EvictionCandidate> NextEvictionCandidate(const BlockPool& pool,
+                                                                             EvictionCursor& cursor,
+                                                                             EvictionRank max_rank) const {
+        const auto next_rank = PeekEvictionRank(pool, cursor);
+        if (!next_rank || *next_rank > max_rank) {
+            return std::nullopt;
+        }
+        _assert(cursor.cache_index_->slru == nullptr, "NextEvictionCandidate applies only to non-SLRU tiers");
+        const std::uint64_t max_epoch =
+            max_rank.slru_tier > 0 ? std::numeric_limits<std::uint64_t>::max() : max_rank.epoch;
+        const auto end = cursor.cache_index_->available_order.end();
+        while (cursor.next_ != end && cursor.next_->first.last_access_epoch <= max_epoch) {
+            const auto current = cursor.next_++;
+            CacheEntry& cache_entry = *current->second;
+            if (cache_entry.block_ref.unique()) {
+                return EvictionCandidate{
+                    .location = {.lcm_block_id = current->first.lcm_block_id, .slot_index = current->first.slot_index},
+                    .metadata =
+                        EvictionMetadata{
+                            .last_access_epoch = cache_entry.last_access_epoch,
+                            .logical_block_index = cache_entry.logical_block_index,
+                            .boundary_kind = cache_entry.boundary_kind,
+                            .was_acquired = cache_entry.was_acquired,
+                            .slru_tier = 0,
+                        },
+                };
+            }
+            cache_entry.available_order.Suspend();
+            cache_entry.unique_observer.Observe(cache_entry.block_ref, restoreAvailable, &cache_entry);
+        }
+        return std::nullopt;
+    }
+
+    // Appends unpinned entries of the next non-SLRU epoch at rank <= `max_rank`
+    // up to `cap` entries. Sets `hit_cap = true` (leaving `cursor` positioned
+    // at the next unread entry of the same epoch) iff the epoch contains
+    // additional entries beyond `cap`.
+    [[gnu::noinline]] bool NextEvictionRankCapped(const BlockPool& pool, EvictionCursor& cursor, EvictionRank max_rank,
+                                                  std::size_t cap, std::vector<EvictionCandidate>& out,
+                                                  bool& hit_cap) const {
+        hit_cap = false;
+        const auto next_rank = PeekEvictionRank(pool, cursor);
+        if (!next_rank || *next_rank > max_rank) {
+            return false;
+        }
+        _assert(cursor.cache_index_->slru == nullptr, "NextEvictionRankCapped applies only to non-SLRU tiers");
+        const std::uint64_t max_epoch =
+            max_rank.slru_tier > 0 ? std::numeric_limits<std::uint64_t>::max() : max_rank.epoch;
+        const auto end = cursor.cache_index_->available_order.end();
+        while (cursor.next_ != end && cursor.next_->first.last_access_epoch <= max_epoch) {
+            const std::uint64_t epoch = cursor.next_->first.last_access_epoch;
+            const std::size_t initial_size = out.size();
+            while (cursor.next_ != end && cursor.next_->first.last_access_epoch == epoch) {
+                if (out.size() - initial_size >= cap) {
+                    hit_cap = true;
+                    return true;
+                }
+                const auto current = cursor.next_++;
+                CacheEntry& cache_entry = *current->second;
+                if (cache_entry.block_ref.unique()) {
+                    out.push_back(EvictionCandidate{
+                        .location = {.lcm_block_id = current->first.lcm_block_id,
+                                     .slot_index = current->first.slot_index},
+                        .metadata =
+                            EvictionMetadata{
+                                .last_access_epoch = cache_entry.last_access_epoch,
+                                .logical_block_index = cache_entry.logical_block_index,
+                                .boundary_kind = cache_entry.boundary_kind,
+                                .was_acquired = cache_entry.was_acquired,
+                                .slru_tier = 0,
+                            },
+                    });
+                } else {
+                    cache_entry.available_order.Suspend();
+                    cache_entry.unique_observer.Observe(cache_entry.block_ref, restoreAvailable, &cache_entry);
+                }
+            }
+            if (out.size() > initial_size) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Position `cursor` at the first entry with rank >= `rank` (in O(log N)).
     void SeekToEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank rank) const {
         cursor.cache_index_ = findCacheEntries(pool);

@@ -51,6 +51,7 @@
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/prefix_hasher.h"
+#include "cache/tier/cleaning_ticket_builder.h"
 #include "cache/tier/disk_manager.h"
 #include "cache/tier/peer_exports.h"
 #include "cache/tier/peer_host_landings.h"
@@ -6668,11 +6669,11 @@ TEST_CASE("DiskTierTest.SlruCleaningDoesNotPingPongWithDiskLru") {
 }
 
 TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
-    // Regression test: under default LRU, when 16,385 Host KV blocks share a
-    // single nonzero epoch and the first 16,384 (deeper clean blocks) exhaust
-    // the per-tick scan budget ahead of a dirty root page needed by a
-    // Disk-only checkpoint, the scan must resume within that nonzero epoch
-    // rather than skipping it on every wrap.
+    // Regression test: under default LRU, when 65,601 Host KV blocks share a
+    // single nonzero epoch and the first 65,600 clean blocks span >4 scan
+    // budgets (16,384 steps each) ahead of a dirty root page needed by a
+    // Disk-only checkpoint, the scan must stream and seek in O(log N) within
+    // that nonzero epoch without reloading earlier entries on each tick.
     const std::vector<CacheGroupSpec> specs{
         {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
         {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
@@ -6685,25 +6686,22 @@ TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
     limits.max_blocks_per_operation = 1;
 
     constexpr int kPagesPerPrompt = 205;
-    constexpr int kNumPrompts = 82;  // 82 * 204 = 16,728 deeper blocks (> 16,384 budget) ahead of page 0
-    constexpr std::int32_t kHostParents = 720;
-    constexpr std::int32_t kDiskParents = 720;
+    constexpr int kNumPrompts = 320;  // 320 * 205 = 65,600 clean blocks (> 4 * 16,384) ahead of repair_root
+    constexpr std::int32_t kHostParents = 2500;
+    constexpr std::int32_t kDiskParents = 2500;
     // Set the clean reserve above the clean parents so StartCleaning always
-    // runs the repair fallback even while the deeper blocks sit clean on Disk.
+    // runs the repair fallback even while the clean blocks sit on Disk.
     limits.clean_reserve_host_blocks = kHostParents * 32;
     DiskTierCache cache(specs, kDiskParents, limits, kHostParents);
     REQUIRE_FALSE(cache.coordinator.Store().UsesSlru());
 
-    // Seed 16,728 deeper clean Host+Disk KV blocks FIRST so they occupy lower
-    // `lcm_block_id` locations and sort strictly ahead of `repair_root` in the
-    // shared nonzero epoch (exhausting tick 0's 16,384-step budget before
-    // reaching `repair_root`).
+    // Seed 65,600 clean Host+Disk KV blocks FIRST so they occupy lower
+    // `lcm_block_id` locations and sort strictly ahead of `repair_root` in
+    // `available_order` within the shared nonzero epoch.
     std::vector<CacheKey> shared_epoch_keys;
     shared_epoch_keys.reserve(static_cast<std::size_t>(kNumPrompts) * static_cast<std::size_t>(kPagesPerPrompt) + 4u);
     for (int i = 0; i < kNumPrompts; ++i) {
         const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 821000 + i));
-        // Copy all blocks of the prompt to Disk so they are clean (not repairable)
-        // and leave their Host copies intact.
         CopyToDisk(cache, keys);
         for (const CacheKey& key : keys) {
             if (key.group_id == 0) {
@@ -6711,18 +6709,18 @@ TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
             }
         }
     }
-    // Build one 2-page hybrid chain AFTER the 16,728 blocks so its dirty root
-    // page 0 lands at a higher location past the 16,384th candidate while its
-    // tip (KV page 1 + State checkpoint) is Disk-only.
+    // Build one 2-page hybrid chain AFTER the 65,600 blocks so its dirty root
+    // page 0 sits at the very end of the shared nonzero epoch while its tip
+    // (KV page 1 + State checkpoint) is Disk-only.
     const auto repair_chain = cache.OnHostOnly(Prompt(2, 820000));
     const CacheKey& repair_root = repair_chain[0];
     const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
     CopyToDisk(cache, tip_keys);
     cache.EvictFromHost(tip_keys);
     shared_epoch_keys.push_back(repair_root);
-    REQUIRE(shared_epoch_keys.size() > 16700u);
+    REQUIRE(shared_epoch_keys.size() > 65536u);
 
-    // Touch all Host KV blocks in one shared nonzero epoch.
+    // Touch all 65,601 Host KV blocks in one shared nonzero epoch.
     cache.coordinator.Host().TouchHostKeys(shared_epoch_keys);
     std::int32_t filler_seed = 830000;
     while (cache.host.NumEmptyLcmBlocks() > 0) {
@@ -6731,8 +6729,15 @@ TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
     REQUIRE_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/kHostParents).meets_target);
 
     int repair_tick = -1;
-    for (int tick = 0; tick < 80; ++tick) {
+    std::size_t active_scan_ticks = 0;
+    std::size_t total_entries_visited = 0;
+    for (int tick = 0; tick < 200; ++tick) {
         cache.disks.StartCleaning();
+        const std::size_t visited = cache.disks.LastRepairScanEntriesVisited();
+        if (visited > 0u) {
+            ++active_scan_ticks;
+            total_entries_visited += visited;
+        }
         const auto writes = cache.disks.TakeCommands();
         for (const auto& op : writes) {
             cache.disks.Complete(cache::DiskDone{.op_id = op.op_id, .success = true});
@@ -6742,9 +6747,11 @@ TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
             break;
         }
     }
-    // Tick 0 must exhaust the 16,384-step budget inside the deeper blocks, and
-    // a later tick must resume within that nonzero epoch to repair page 0.
+    // Must span 5 scan budgets to reach the 65,601st entry and visit each
+    // entry at most once across all ticks (linear O(N), not 5 * 65,601).
     CHECK(repair_tick > 0);
+    CHECK(active_scan_ticks == 5u);
+    CHECK(total_entries_visited <= shared_epoch_keys.size() + 64u);
 }
 
 TEST_CASE("DiskTierTest.SlruCleaningAvoidsEvictingMultiStateCheckpointWithMoreUrgentSibling") {
@@ -6764,9 +6771,6 @@ TEST_CASE("DiskTierTest.SlruCleaningAvoidsEvictingMultiStateCheckpointWithMoreUr
     limits.max_host_blocks = 16;
     limits.max_write_host_blocks = 16;
     limits.max_blocks_per_operation = 8;
-    // Disable clean reserve protection so `counted_disk_clean_parents_` is empty
-    // and only the SLRU urgency filter guards the Disk checkpoint.
-    limits.clean_reserve_host_blocks = 0;
 
     // Disk has 3 parents: 1 for KV, 2 for the two State groups (exactly holds
     // one 1-page multi-State checkpoint, forcing eviction for any second one).
@@ -6789,20 +6793,55 @@ TEST_CASE("DiskTierTest.SlruCleaningAvoidsEvictingMultiStateCheckpointWithMoreUr
     cache.coordinator.Host().TouchHostKeys(promote_a);
 
     // Prompt B: newer Probationary checkpoint ranked BETWEEN A's Probationary
-    // State2 (tier 0, older epoch) and A's Protected State1 (tier 1).
+    // State2 (tier 0, older epoch) and A's Protected State1 (tier 1). Place
+    // B's KV block on Disk already (sharing Disk parent 0 with A's KV) so
+    // cleaning B's two State blocks MUST evict A's Disk State checkpoint
+    // (parents 1 and 2). Because A's State1 has group_id 1 < 2, Disk LRU tries
+    // the Protected State1 sibling first.
     const auto keys_b = cache.OnHostOnly(Prompt(1, 840001));
     REQUIRE(keys_b.size() == 3u);
+    CopyToDisk(cache, std::span{&keys_b[0], 1});
 
-    // Attempt cleaning: Disk has no room for B's State without evicting A's
-    // Disk State checkpoint; because A's unpinned Disk sibling State2 has a
-    // more urgent Host SLRU rank than B, cleaning must refuse to evict A.
-    cache.disks.StartCleaning();
-    const auto writes = cache.disks.TakeCommands();
-    for (const auto& op : writes) {
-        cache.disks.Complete(cache::DiskDone{.op_id = op.op_id, .success = true});
+    PlannedCleaningBranch branch_b{};
+    branch_b.tip_hash = keys_b[0].content_hash;
+    branch_b.tip_boundary_tokens = kGrain;
+    branch_b.disk_deps.push_back({.boundary_tokens = kGrain, .key = keys_b[0]});
+    branch_b.rows.push_back({.boundary_tokens = kGrain, .key = keys_b[1]});
+    branch_b.rows.push_back({.boundary_tokens = kGrain, .key = keys_b[2]});
+
+    const std::unordered_set<CacheKey, CacheKeyHash> empty_in_flight;
+    const std::unordered_set<std::int32_t> empty_clean_reserve;
+
+    // Exercise CleaningTicketBuilder directly with an empty counted clean
+    // reserve so ONLY the SLRU sibling urgency check protects A's checkpoint:
+    // Disk must evict A's State to place B, and must decline because A's
+    // unpinned Disk sibling State2 is more urgent on Host than B.
+    {
+        CleaningTicketBuilder builder{cache.coordinator, CleaningGates{}, /*credits=*/8, empty_in_flight,
+                                      empty_clean_reserve};
+        const CleaningFeedStatus status = builder.FeedBranch(branch_b);
+        CHECK_FALSE(status.placed);
+        const auto result = builder.Finish();
+        CHECK_FALSE(result.ticket.has_value());
     }
     CHECK(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s1));
     CHECK(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s2));
+
+    // Control case: once A's State2 sibling is also promoted to Protected
+    // (making both siblings less urgent than Probationary B), feeding the
+    // exact same branch succeeds and evicts both of A's Disk State siblings.
+    cache.coordinator.Host().TouchHostKeys(std::span{&a_s2, 1});
+    {
+        CleaningTicketBuilder builder{cache.coordinator, CleaningGates{}, /*credits=*/8, empty_in_flight,
+                                      empty_clean_reserve};
+        const CleaningFeedStatus status = builder.FeedBranch(branch_b);
+        CHECK(status.placed);
+        const auto result = builder.Finish();
+        REQUIRE(result.ticket.has_value());
+        CHECK(result.ticket->keys.size() == 2u);
+    }
+    CHECK_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s1));
+    CHECK_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s2));
 }
 
 }  // namespace
