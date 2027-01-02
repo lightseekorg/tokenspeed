@@ -225,7 +225,7 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
 
 StorageReservation StorageQueries::ReserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                         std::size_t max_blocks) {
-    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, nullptr, nullptr);
+    return reserveStoragePrefix(prompt, hits, max_blocks, max_blocks, max_blocks, /*min_tokens=*/0, nullptr, nullptr);
 }
 
 bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::int32_t shards, const CacheBlock* warm) {
@@ -247,18 +247,22 @@ bool HostLandingBudget::Charge(std::uint32_t group, std::int32_t bucket, std::in
 
 StorageReservation StorageQueries::ReserveExactStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
                                                              HostLandingBudget& budget) {
-    return reserveStoragePrefix(prompt, hits, std::numeric_limits<std::size_t>::max(),
-                                std::numeric_limits<std::size_t>::max(), &budget, nullptr);
+    constexpr std::size_t kUnlimited = std::numeric_limits<std::size_t>::max();
+    return reserveStoragePrefix(prompt, hits, kUnlimited, kUnlimited, kUnlimited, /*min_tokens=*/0, &budget, nullptr);
 }
 
 StorageReservation StorageQueries::ReserveDiskPrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                     std::size_t max_host_blocks, std::size_t max_transfer_blocks) {
+                                                     DiskReadBudget budget) {
     FatalCheck(store_.DiskPool() != nullptr, "Disk prefix reservation requires a Disk pool");
-    return reserveStoragePrefix(prompt, hits, max_host_blocks, max_transfer_blocks, nullptr, store_.DiskPool());
+    FatalCheck(budget.available_host_blocks <= budget.max_host_blocks,
+               "available Disk Host credits must not exceed the full Host credit limit");
+    return reserveStoragePrefix(prompt, hits, budget.available_host_blocks, budget.max_host_blocks,
+                                budget.max_transfer_blocks, budget.min_tokens, nullptr, store_.DiskPool());
 }
 
 StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prompt, std::span<const CacheKey> hits,
-                                                        std::size_t max_host_blocks, std::size_t max_transfer_blocks,
+                                                        std::size_t available_host_blocks, std::size_t max_host_blocks,
+                                                        std::size_t max_transfer_blocks, std::int32_t min_tokens,
                                                         HostLandingBudget* budget, const BlockPool* source_pool) {
     const std::unordered_set<CacheKey, CacheKeyHash> remote(hits.begin(), hits.end());
     // The Device-only probe: the reservation matches the Host suffix (Host and
@@ -268,6 +272,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
     const auto& group_keys = *keys;
     const PrefixProbe::Tier device_only =
         prober_.ProbeTier(prompt, group_keys, store_.MatchOrder(), /*claim_partial=*/true);
+    const std::int32_t floor_tokens = std::max(device_only.num_common_tokens, min_tokens);
     auto candidate = prompt;
     StorageReservation result;
     std::vector<WarmHostBlock> warm_blocks;
@@ -281,15 +286,15 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
     // a time.
     const bool fixed_closed_split =
         std::ranges::all_of(store_.Groups(), [](const CacheGroup& g) { return g.Matcher().IsPrefixClosed(); });
-    bool saw_host_budget_shortfall = false;
+    std::size_t min_shortfall_host_blocks = 0;
     std::size_t probe_iterations = 0;
     const auto finish_empty = [&]() {
         StorageReservation empty;
-        empty.exceeded_host_budget = saw_host_budget_shortfall;
+        empty.min_shortfall_host_blocks = min_shortfall_host_blocks;
         empty.probe_iterations = probe_iterations;
         return empty;
     };
-    while (candidate.max_tokens > device_only.num_common_tokens) {
+    while (candidate.max_tokens > floor_tokens) {
         ++probe_iterations;
         // Release rejected candidates' warm pins before the next probe.
         warm_blocks.clear();
@@ -301,11 +306,10 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         result.sources.clear();
         result.tail.reset();
         result.tail_prior = ContentHash{};
-        const auto suffix = prober_.ProbeHostSuffix(candidate, group_keys, store_.MatchOrder(),
-                                                    device_only.num_common_tokens, &remote, device_only);
+        const auto suffix =
+            prober_.ProbeHostSuffix(candidate, group_keys, store_.MatchOrder(), floor_tokens, &remote, device_only);
         const PrefixProbe::Tier& probe = suffix.host;
-        if (probe.num_common_tokens <= device_only.num_common_tokens ||
-            (budget && probe.num_common_tokens != prompt.max_tokens))
+        if (probe.num_common_tokens <= floor_tokens || (budget && probe.num_common_tokens != prompt.max_tokens))
             return finish_empty();
         bool unavailable = false;
         const auto pin = [&](const CacheKey& key, std::int32_t logical_block) {
@@ -441,12 +445,9 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         if (unavailable) return finish_empty();
         const std::size_t prefix_host_pins = prefix_warm_blocks.size() + warm_blocks.size() + result.keys.size();
         const std::size_t prefix_transfer_keys = result.keys.size();
+        const bool retry_probe_only = fixed_closed_split && !budget && prefix_host_pins >= available_host_blocks;
         if (fixed_closed_split && !budget) {
-            if (prefix_host_pins >= max_host_blocks) {
-                saw_host_budget_shortfall = true;
-                return finish_empty();
-            }
-            if (prefix_transfer_keys >= max_transfer_blocks) {
+            if (prefix_host_pins >= max_host_blocks || prefix_transfer_keys > max_transfer_blocks) {
                 return finish_empty();
             }
         }
@@ -463,10 +464,15 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         const auto needed_host = result.keys.size() + warm_blocks.size() + prefix_warm_blocks.size();
         const auto transfer_rows = result.keys.size();
         if (budget && budget->retry) return finish_empty();
-        if (needed_host > max_host_blocks) {
-            saw_host_budget_shortfall = true;
+        if (needed_host > available_host_blocks && transfer_rows <= max_transfer_blocks) {
+            if (min_shortfall_host_blocks == 0 || needed_host < min_shortfall_host_blocks) {
+                min_shortfall_host_blocks = needed_host;
+            }
+            if (retry_probe_only && needed_host <= max_host_blocks) {
+                return finish_empty();
+            }
         }
-        if (needed_host <= max_host_blocks && transfer_rows <= max_transfer_blocks) {
+        if (needed_host <= available_host_blocks && transfer_rows <= max_transfer_blocks) {
             auto allocation = host_.AcquireHostLanding(groups, buckets);
             if (allocation.stats.allocated == groups.size()) {
                 result.num_tokens = probe.num_common_tokens;
@@ -485,34 +491,70 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
             return finish_empty();
         }
         std::int32_t next_max_tokens = probe.num_common_tokens - 1;
-        if (fixed_closed_split && !probe.tail) {
+        if (fixed_closed_split && !budget) {
             const std::int32_t gran = store_.PrefixGranularity();
+            const std::int32_t split_pages = suffix.device.full_page_tokens / gran;
             const std::int32_t closed_bpb = store_.NumClosedBoundaryKeys(/*tail_tokens=*/0);
-            if (needed_host > max_host_blocks && closed_bpb > 0) {
-                const std::size_t rem_host = max_host_blocks - prefix_host_pins;
-                const std::size_t max_suffix_pages = rem_host / static_cast<std::size_t>(closed_bpb);
-                if (max_suffix_pages == 0) {
+            // If held credits reduced `available_host_blocks` below the full
+            // `max_host_blocks` limit and we have not yet confirmed whether an
+            // extending boundary fits `max_host_blocks`, cap to `max_host_blocks`
+            // first so we never jump past a retryable boundary.
+            const bool need_retry_check =
+                available_host_blocks < max_host_blocks &&
+                (min_shortfall_host_blocks == 0 || min_shortfall_host_blocks > max_host_blocks);
+            const std::size_t target_host_blocks = need_retry_check ? max_host_blocks : available_host_blocks;
+            if (needed_host > target_host_blocks && closed_bpb > 0) {
+                if (prefix_host_pins >= target_host_blocks) {
                     return finish_empty();
                 }
+                const std::size_t rem_host = target_host_blocks - prefix_host_pins;
+                const auto bpb = static_cast<std::size_t>(closed_bpb);
+                const std::size_t max_suffix_pages =
+                    std::min(rem_host / bpb, static_cast<std::size_t>(probe.num_common_tokens / gran));
+                const bool tail_can_fit = (rem_host % bpb) > 0;
                 const std::int64_t capped_tokens =
-                    static_cast<std::int64_t>(suffix.device.full_page_tokens) +
-                    static_cast<std::int64_t>(max_suffix_pages) * static_cast<std::int64_t>(gran);
+                    (static_cast<std::int64_t>(split_pages) + static_cast<std::int64_t>(max_suffix_pages)) *
+                        static_cast<std::int64_t>(gran) +
+                    (tail_can_fit ? static_cast<std::int64_t>(gran) - 1 : 0);
+                if (capped_tokens <= static_cast<std::int64_t>(floor_tokens)) {
+                    return finish_empty();
+                }
                 if (capped_tokens < static_cast<std::int64_t>(next_max_tokens)) {
                     next_max_tokens = static_cast<std::int32_t>(capped_tokens);
                 }
             }
             if (transfer_rows > max_transfer_blocks) {
-                const CacheKey& overflow_key = result.keys[max_transfer_blocks];
-                const std::int32_t overflow_bpb =
-                    store_.BlocksPerBoundary(static_cast<std::int32_t>(overflow_key.group_id));
-                const std::int32_t overflow_page = result.logical_blocks[max_transfer_blocks] / overflow_bpb;
-                const std::int64_t capped_tokens =
-                    static_cast<std::int64_t>(overflow_page) * static_cast<std::int64_t>(gran);
-                if (capped_tokens <= static_cast<std::int64_t>(device_only.num_common_tokens)) {
-                    return finish_empty();
-                }
-                if (capped_tokens < static_cast<std::int64_t>(next_max_tokens)) {
-                    next_max_tokens = static_cast<std::int32_t>(capped_tokens);
+                const std::int32_t full_pages = probe.full_page_tokens / gran;
+                const std::int32_t num_full_suffix_pages = full_pages - split_pages;
+                if (num_full_suffix_pages > 0) {
+                    std::vector<std::size_t> page_transfers(static_cast<std::size_t>(num_full_suffix_pages), 0);
+                    for (std::size_t k = prefix_transfer_keys; k < result.keys.size(); ++k) {
+                        const std::int32_t bpb =
+                            store_.BlocksPerBoundary(static_cast<std::int32_t>(result.keys[k].group_id));
+                        const std::int32_t page = result.logical_blocks[k] / bpb;
+                        if (page >= split_pages && page < full_pages) {
+                            ++page_transfers[static_cast<std::size_t>(page - split_pages)];
+                        }
+                    }
+                    std::size_t cum_transfers = prefix_transfer_keys;
+                    for (std::size_t p = 0; p < page_transfers.size(); ++p) {
+                        cum_transfers += page_transfers[p];
+                        if (cum_transfers > max_transfer_blocks) {
+                            const std::int64_t overflow_page =
+                                static_cast<std::int64_t>(split_pages) + static_cast<std::int64_t>(p);
+                            // Allow shorter published tails inside the first
+                            // unaffordable page up to its last sub-page token.
+                            const std::int64_t capped_tokens =
+                                (overflow_page + 1) * static_cast<std::int64_t>(gran) - 1;
+                            if (capped_tokens <= static_cast<std::int64_t>(floor_tokens)) {
+                                return finish_empty();
+                            }
+                            if (capped_tokens < static_cast<std::int64_t>(next_max_tokens)) {
+                                next_max_tokens = static_cast<std::int32_t>(capped_tokens);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }

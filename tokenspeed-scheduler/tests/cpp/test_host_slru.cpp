@@ -11037,39 +11037,192 @@ TEST_CASE("SlruHostCache.StorageAndDiskReservationsCountPrefixWarmPinsAgainstMax
         }
         coord.Free(tables);
 
-        // max_host_blocks = 2 must reject (1 dest + 6 resident prefix pins = 7 > 2).
-        const auto too_small = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_host_blocks=*/2,
-                                                                 /*max_transfer_blocks=*/2);
+        // max_host_blocks = 2 must reject (1 dest + 6 resident prefix pins = 7 > 2),
+        // reporting min_shortfall_host_blocks == 7 so a caller with full budget >= 7
+        // knows the shortage is transient once held credits return.
+        const auto too_small = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit,
+                                                                 DiskReadBudget{.available_host_blocks = 2,
+                                                                                .max_host_blocks = 8,
+                                                                                .max_transfer_blocks = 2,
+                                                                                .min_tokens = 6 * kPageTokens});
         CHECK(too_small.keys.empty());
-        CHECK(too_small.exceeded_host_budget);
+        CHECK(too_small.min_shortfall_host_blocks == 7u);
         CHECK(too_small.probe_iterations == 1u);
 
         // Warm prefix pins count against max_host_blocks (8 >= 7), NOT against
         // max_transfer_blocks (2 >= 1 transfer row): a 1-block read succeeds
         // even when max_blocks_per_operation == 2.
-        const auto sep_ok = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_host_blocks=*/8,
-                                                              /*max_transfer_blocks=*/2);
+        const auto sep_ok = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit,
+                                                              DiskReadBudget{.available_host_blocks = 8,
+                                                                             .max_host_blocks = 8,
+                                                                             .max_transfer_blocks = 2,
+                                                                             .min_tokens = 6 * kPageTokens});
         REQUIRE(sep_ok.keys.size() == 1u);
         CHECK(sep_ok.keys[0] == disk_hit[0]);
         CHECK(sep_ok.warm_host.size() == 6u);
 
-        // Also verify through DiskTransferManager::TryStartRead directly:
-        // 8 free Host credits + max_blocks_per_operation = 2 accepts the read!
-        DiskTransferManager disks{coord, DiskConfig{.max_operations = 4,
-                                                    .max_blocks_per_operation = 2,
-                                                    .max_host_blocks = 8,
-                                                    .max_write_host_blocks = 8,
-                                                    .max_queued_cleanings = 8,
-                                                    .min_prefetch_tokens = 1,
-                                                    .wait_timeout_us = 1000,
-                                                    .ready_timeout_us = 1000}};
-        const auto read_start = disks.TryStartRead(wb_prompt, /*local_tokens=*/6 * kPageTokens);
-        REQUIRE(read_start.lease);
-        CHECK_FALSE(read_start.retryable);
-        const auto cmds = disks.TakeCommands();
-        REQUIRE(cmds.size() == 1u);
-        CHECK(cmds[0].host_blocks.size() == 1u);
-        disks.Complete(cache::DiskDone{.op_id = cmds[0].op_id, .success = true});
+        // Also seed a second disjoint 6-page prefix + 1 Disk page (prompt B)
+        // and an 8-page prefix + 1 Disk page (prompt C, needs 9 Host blocks > 8).
+        const auto wb_hashes_b = HashPages(TokenRun(7 * kPageTokens, 3221000));
+        const PromptPrefix wb_prompt_b{
+            .prefix_hashes = wb_hashes_b,
+            .max_tokens = static_cast<std::int32_t>(wb_hashes_b.size()) * kPageTokens,
+        };
+        const CacheKey disk_hit_b = KeyOf(wb_hashes_b[6], 0);
+        const auto wb_hashes_c = HashPages(TokenRun(9 * kPageTokens, 3222000));
+        const PromptPrefix wb_prompt_c{
+            .prefix_hashes = wb_hashes_c,
+            .max_tokens = static_cast<std::int32_t>(wb_hashes_c.size()) * kPageTokens,
+        };
+        const CacheKey disk_hit_c = KeyOf(wb_hashes_c[8], 0);
+
+        BlockPool device2{32, {1}};
+        BlockPool host2{32, {1}};
+        BlockPool disk2{16, {1}};
+        auto coord2 = MakeCoordinator(specs, kPageTokens, device2, /*enable_l3_storage=*/false, &host2, &disk2,
+                                      /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                      /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        coord2.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+        const auto seed_wb_prefix = [&](const std::vector<std::string>& chain_hashes, std::size_t prefix_pages) {
+            std::vector<BlockTable> t(1);
+            auto a = AdmitForTest(coord2, t, static_cast<std::int32_t>(prefix_pages) * kPageTokens);
+            REQUIRE(a.has_value());
+            CacheCompletedBlocksForTest(coord2, t, std::span{chain_hashes}.first(prefix_pages), a->access_epoch, 0,
+                                        static_cast<std::int32_t>(prefix_pages) * kPageTokens,
+                                        CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                        /*publish_state=*/false);
+            {
+                const auto h = LinkHostChain(coord2, chain_hashes);
+                for (std::size_t p = 0; p < prefix_pages; ++p) {
+                    CacheBlockRef hb = coord2.Host().AcquireHostBlock(0, 0);
+                    REQUIRE(hb);
+                    REQUIRE(coord2.Host().CacheHostBlock(hb, KeyOf(chain_hashes[p], 0), std::nullopt));
+                }
+                auto db =
+                    coord2.Disk().AcquireDiskBlocks(std::array<std::uint32_t, 1>{0}, std::array<std::int32_t, 1>{0});
+                REQUIRE(db.blocks.size() == 1u);
+                REQUIRE(db.blocks[0]);
+                coord2.Disk().CacheDiskBlock(db.blocks[0], KeyOf(chain_hashes[prefix_pages], 0),
+                                             PrefixCacheIndex::CachedBlockMetadata{});
+            }
+            coord2.Free(t);
+        };
+        seed_wb_prefix(wb_hashes, 6);
+        seed_wb_prefix(wb_hashes_b, 6);
+        seed_wb_prefix(wb_hashes_c, 8);
+        CHECK(coord2.Disk().ContainsDiskCachedBlock(disk_hit_b));
+        CHECK(coord2.Disk().ContainsDiskCachedBlock(disk_hit_c));
+
+        // Verify through DiskTransferManager::TryStartRead directly:
+        // 1. 8 Host credits + max_blocks_per_operation = 2 accepts read A,
+        //    charging 6 warm prefix pins + 1 destination = 7 held Host blocks.
+        // 2. A second disjoint read B needing 7 Host blocks MUST wait
+        //    (retryable = true) instead of pinning 14 > 8 Host blocks.
+        // 3. A read C needing 8 warm pins + 1 destination = 9 > 8 full budget
+        //    is NEVER retryable (both when available = 1 < 2 and available = 7).
+        DiskTransferManager disks{coord2, DiskConfig{.max_operations = 4,
+                                                     .max_blocks_per_operation = 2,
+                                                     .max_host_blocks = 8,
+                                                     .max_write_host_blocks = 8,
+                                                     .max_queued_cleanings = 8,
+                                                     .min_prefetch_tokens = 1,
+                                                     .wait_timeout_us = 1000,
+                                                     .ready_timeout_us = 1000}};
+        auto read_a = disks.TryStartRead(wb_prompt, /*local_tokens=*/6 * kPageTokens);
+        REQUIRE(read_a.lease);
+        CHECK_FALSE(read_a.retryable);
+        CHECK(disks.NumHeldHostBlocks() == 7u);
+
+        // B needs 7 <= 8 (transient shortage while A holds 7) -> retryable!
+        const auto read_b_blocked = disks.TryStartRead(wb_prompt_b, /*local_tokens=*/6 * kPageTokens);
+        CHECK_FALSE(read_b_blocked.lease);
+        CHECK(read_b_blocked.retryable);
+
+        // C needs 9 > 8 full budget even while available = 1 < 2 -> NOT retryable!
+        const auto read_c_permanent_tight = disks.TryStartRead(wb_prompt_c, /*local_tokens=*/8 * kPageTokens);
+        CHECK_FALSE(read_c_permanent_tight.lease);
+        CHECK_FALSE(read_c_permanent_tight.retryable);
+
+        const auto cmds_a = disks.TakeCommands();
+        REQUIRE(cmds_a.size() == 1u);
+        CHECK(cmds_a[0].host_blocks.size() == 1u);
+        disks.Complete(cache::DiskDone{.op_id = cmds_a[0].op_id, .success = true});
+        // Completing A releases its 6 warm prefix pins, leaving only 1 Ready-hold
+        // destination block (7 credits available).
+        CHECK(disks.NumHeldHostBlocks() == 1u);
+
+        // C still needs 9 > 8 while 1 Ready-hold credit is held (available = 7 >= 2)
+        // -> STILL NOT retryable!
+        const auto read_c_permanent_open = disks.TryStartRead(wb_prompt_c, /*local_tokens=*/8 * kPageTokens);
+        CHECK_FALSE(read_c_permanent_open.lease);
+        CHECK_FALSE(read_c_permanent_open.retryable);
+
+        // Now B fits (7 <= 7 available credits)!
+        const auto read_b_ok = disks.TryStartRead(wb_prompt_b, /*local_tokens=*/6 * kPageTokens);
+        REQUIRE(read_b_ok.lease);
+        CHECK_FALSE(read_b_ok.retryable);
+        CHECK(disks.NumHeldHostBlocks() == 8u);
+        const auto cmds_b = disks.TakeCommands();
+        REQUIRE(cmds_b.size() == 1u);
+        disks.Complete(cache::DiskDone{.op_id = cmds_b[0].op_id, .success = true});
+        CHECK(disks.NumHeldHostBlocks() == 2u);
+        read_a.lease.reset();
+    }
+
+    // Case 2b: L3 StorageTransferManager::NumHeldBlocks also accounts for
+    // in-flight SLRU warm prefix pins until completion releases them.
+    {
+        BlockPool device{16, {1}};
+        BlockPool host{16, {1}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/true, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+        TierTransferManager transfers{coord};
+
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, 4 * kPageTokens);
+        REQUIRE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, std::span{hashes}.first(4), adm->access_epoch, 0, 4 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/true,
+                                    /*publish_state=*/false);
+        const auto wb = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+        REQUIRE(wb.has_value());
+        transfers.CompleteWriteBack(wb->op_id);
+        coord.Free(tables);
+
+        const PromptPrefix l3_prompt{
+            .prefix_hashes = std::span{hashes}.first(5),
+            .max_tokens = 5 * kPageTokens,
+        };
+        const std::array<CacheKey, 1> l3_hit{KeyOf(hashes[4], 0)};
+        StorageTransferManager storage{
+            coord, StorageConfig{
+                       .max_operations = 4,
+                       .max_keys_per_operation = 8,
+                       .max_host_blocks = 2,
+                       .metadata_entries = 64,
+                       .max_prefetch_tokens = 64,
+                       .min_prefetch_tokens = 1,
+                       .wait_timeout_us = 1000,
+                       .ready_timeout_us = 1000,
+                       .pressure_high = {.queued_operations = 4, .queued_bytes = 1024, .oldest_operation_us = 1000},
+                       .pressure_low = {.queued_operations = 1, .queued_bytes = 256, .oldest_operation_us = 250},
+                   }};
+        auto lease = storage.StartRead(l3_prompt, l3_hit);
+        REQUIRE(lease);
+        // 1 destination + 1 deepest closed-prefix warm pin = 2 held blocks.
+        CHECK(storage.NumHeldBlocks() == 2u);
+        const auto ops = storage.TakeCommands();
+        REQUIRE(ops.size() == 1u);
+        const auto& get = std::get<StorageGetOperation>(ops[0]);
+        storage.Complete(
+            cache::StorageDone{.op_id = get.op_id, .success = {1}, .retired = true, .object_failures = {0}});
+        // Warm prefix pin released on completion; 1 Ready-hold block remains.
+        CHECK(storage.NumHeldBlocks() == 1u);
+        lease.reset();
+        CHECK(storage.NumHeldBlocks() == 0u);
     }
 
     // Case 3: Pure-KV Disk reservation with N pages on Device+Host, N more on
@@ -11122,21 +11275,269 @@ TEST_CASE("SlruHostCache.StorageAndDiskReservationsCountPrefixWarmPinsAgainstMax
 
         // Exactly N=64 credits: prefix pins exhaust all Host credits on
         // iteration 1 -> returns empty in 1 iteration (not 64!).
-        const auto exhausted = coord.Storage().ReserveDiskPrefix(long_prompt, disk_hits,
-                                                                 /*max_host_blocks=*/kPrefixPages,
-                                                                 /*max_transfer_blocks=*/kSuffixPages);
+        const auto exhausted =
+            coord.Storage().ReserveDiskPrefix(long_prompt, disk_hits,
+                                              DiskReadBudget{.available_host_blocks = kPrefixPages,
+                                                             .max_host_blocks = kPrefixPages,
+                                                             .max_transfer_blocks = kSuffixPages,
+                                                             .min_tokens = kPrefixPages * kPageTokens});
         CHECK(exhausted.keys.empty());
-        CHECK(exhausted.exceeded_host_budget);
+        CHECK(exhausted.min_shortfall_host_blocks == 0u);
         CHECK(exhausted.probe_iterations == 1u);
 
         // N+3 credits (room for 3 suffix pages): jumps straight to the 3-page
         // suffix in <= 2 iterations (not 62!).
-        const auto bounded = coord.Storage().ReserveDiskPrefix(long_prompt, disk_hits,
-                                                               /*max_host_blocks=*/kPrefixPages + 3,
-                                                               /*max_transfer_blocks=*/kSuffixPages);
+        const auto bounded =
+            coord.Storage().ReserveDiskPrefix(long_prompt, disk_hits,
+                                              DiskReadBudget{.available_host_blocks = kPrefixPages + 3,
+                                                             .max_host_blocks = kPrefixPages + 3,
+                                                             .max_transfer_blocks = kSuffixPages,
+                                                             .min_tokens = kPrefixPages * kPageTokens});
         CHECK(bounded.keys.size() == 3u);
         CHECK(bounded.warm_host.size() == static_cast<std::size_t>(kPrefixPages));
         CHECK(bounded.probe_iterations <= 2u);
+    }
+
+    // Case 4: Multi-group prefix-closed transfer cap aggregates missing rows
+    // per suffix page across all groups (group-major keys must NOT be indexed
+    // as page-major) for both default LRU and SLRU, and both Disk and L3.
+    for (const bool use_slru : {false, true}) {
+        const std::vector<CacheGroupSpec> two_full_specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+        };
+        constexpr int kSuffixPages = 10;
+        const auto mg_hashes = HashPages(TokenRun(kSuffixPages * kPageTokens, use_slru ? 3226100 : 3226000));
+        const PromptPrefix mg_prompt{
+            .prefix_hashes = mg_hashes,
+            .max_tokens = kSuffixPages * kPageTokens,
+        };
+        BlockPool device{8, {1, 1}};
+        BlockPool host{32, {1, 1}};
+        BlockPool disk{32, {1, 1}};
+        auto coord = MakeCoordinator(two_full_specs, kPageTokens, device, /*enable_l3_storage=*/true, &host, &disk,
+                                     /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                     /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        if (use_slru) {
+            coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+        }
+        std::vector<CacheKey> disk_hits;
+        disk_hits.reserve(static_cast<std::size_t>(kSuffixPages) * 2u);
+        {
+            const auto hold = LinkHostChain(coord, mg_hashes);
+            for (int p = 0; p < kSuffixPages; ++p) {
+                for (std::uint32_t g = 0; g < 2u; ++g) {
+                    const CacheKey key = KeyOf(mg_hashes[static_cast<std::size_t>(p)], g);
+                    auto db =
+                        coord.Disk().AcquireDiskBlocks(std::array<std::uint32_t, 1>{g}, std::array<std::int32_t, 1>{0});
+                    REQUIRE(db.blocks.size() == 1u);
+                    coord.Disk().CacheDiskBlock(db.blocks[0], key, PrefixCacheIndex::CachedBlockMetadata{});
+                    disk_hits.push_back(key);
+                }
+            }
+        }
+        // max_transfer_blocks = 10 fits 5 complete pages across 2 groups (10 keys).
+        {
+            const auto disk_10 = coord.Storage().ReserveDiskPrefix(
+                mg_prompt, disk_hits,
+                DiskReadBudget{
+                    .available_host_blocks = 20, .max_host_blocks = 20, .max_transfer_blocks = 10, .min_tokens = 0});
+            CHECK(disk_10.num_tokens == 5 * kPageTokens);
+            CHECK(disk_10.keys.size() == 10u);
+            CHECK(disk_10.probe_iterations <= 2u);
+        }
+
+        // max_transfer_blocks = 12 fits 6 complete pages across 2 groups (12 keys).
+        {
+            const auto disk_12 = coord.Storage().ReserveDiskPrefix(
+                mg_prompt, disk_hits,
+                DiskReadBudget{
+                    .available_host_blocks = 20, .max_host_blocks = 20, .max_transfer_blocks = 12, .min_tokens = 0});
+            CHECK(disk_12.num_tokens == 6 * kPageTokens);
+            CHECK(disk_12.keys.size() == 12u);
+            CHECK(disk_12.probe_iterations <= 2u);
+        }
+
+        // Same for L3 ReserveStoragePrefix.
+        {
+            const auto l3_10 = coord.Storage().ReserveStoragePrefix(mg_prompt, disk_hits, /*max_blocks=*/10);
+            CHECK(l3_10.num_tokens == 5 * kPageTokens);
+            CHECK(l3_10.keys.size() == 10u);
+        }
+        {
+            const auto l3_12 = coord.Storage().ReserveStoragePrefix(mg_prompt, disk_hits, /*max_blocks=*/12);
+            CHECK(l3_12.num_tokens == 6 * kPageTokens);
+            CHECK(l3_12.keys.size() == 12u);
+        }
+    }
+
+    // Case 5: Published sub-page tails inside the first unaffordable full page
+    // are still considered under both Host-credit and transfer-row caps, and
+    // transient retryable checks never jump past a full page that fits the full
+    // Host budget.
+    {
+        constexpr int kSubBlockTokens = 2;  // 2 blocks per 4-token page
+        const std::vector<CacheGroupSpec> sub_specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 2, .block_granularity = kSubBlockTokens},
+        };
+        const std::vector<std::int32_t> tokens = TokenRun(2 * kPageTokens, 3227000);
+        const auto page_hashes = HashPages(tokens);
+        const ContentHash tail0_hash = HashPrefixPage(std::span{tokens}.subspan(0, kSubBlockTokens), ContentHash{});
+        const ContentHash tail1_hash =
+            HashPrefixPage(std::span{tokens}.subspan(kPageTokens, kSubBlockTokens), ContentHash{page_hashes[0]});
+        const TailPublication tail0{.tail_tokens = kSubBlockTokens, .hash = tail0_hash};
+        const TailPublication tail1{.tail_tokens = kSubBlockTokens, .hash = tail1_hash};
+
+        BlockPool device{8, {2}};
+        BlockPool host{16, {2}};
+        BlockPool disk{16, {2}};
+        auto coord = MakeCoordinator(sub_specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, &disk,
+                                     /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                     /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        std::vector<CacheKey> disk_hits;
+        const auto cache_disk_key = [&](const CacheKey& key) {
+            auto db = coord.Disk().AcquireDiskBlocks(std::array<std::uint32_t, 1>{0}, std::array<std::int32_t, 1>{0});
+            REQUIRE(db.blocks.size() == 1u);
+            coord.Disk().CacheDiskBlock(db.blocks[0], key, PrefixCacheIndex::CachedBlockMetadata{});
+            disk_hits.push_back(key);
+        };
+        // Publish full pages and tails on Host first so the tail table records
+        // them (as real cleaning writes do), copy all keys to Disk, then evict
+        // from Host so every read fetches from Disk.
+        {
+            const auto hold_full = LinkHostChain(coord, page_hashes);
+            const auto hold_tail0 =
+                coord.Store().Boundaries().LinkPublication(CompletedPages{.prefix_hashes = {}, .tail = tail0});
+            const auto hold_tail1 = coord.Store().Boundaries().LinkPublication(
+                CompletedPages{.prefix_hashes = std::span{page_hashes}.first(1), .tail = tail1});
+            std::vector<CacheKey> host_keys;
+            const auto seed_host_and_disk = [&](const CacheKey& key) {
+                CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+                REQUIRE(hb);
+                REQUIRE(coord.Host().CacheHostBlock(hb, key, std::nullopt));
+                host_keys.push_back(key);
+                cache_disk_key(key);
+            };
+            seed_host_and_disk(CacheKey{.group_id = 0, .content_hash = tail0_hash, .page_offset = 0});
+            coord.Host().CacheHostTail(ContentHash{}, tail0);
+            for (const std::string& h : page_hashes) {
+                seed_host_and_disk(CacheKey{.group_id = 0, .content_hash = ContentHash{h}, .page_offset = 0});
+                seed_host_and_disk(CacheKey{.group_id = 0, .content_hash = ContentHash{h}, .page_offset = 1});
+            }
+            seed_host_and_disk(CacheKey{.group_id = 0, .content_hash = tail1_hash, .page_offset = 0});
+            coord.Host().CacheHostTail(ContentHash{page_hashes[0]}, tail1);
+            for (auto it = host_keys.rbegin(); it != host_keys.rend(); ++it) {
+                const auto loc = coord.GroupPrefixIndex(0).LocationOf(host, *it);
+                REQUIRE(loc.has_value());
+                REQUIRE(coord.GroupPrefixIndex(0).Evict(host, *loc));
+            }
+        }
+
+        const PromptPrefix tail_prompt{
+            .prefix_hashes = page_hashes,
+            .tokens = tokens,
+            .max_tokens = 2 * kPageTokens,
+        };
+        // Host cap = 1 (0 full pages fit, 1-block tail on page 0 DOES fit!).
+        {
+            const auto host_tight = coord.Storage().ReserveDiskPrefix(
+                tail_prompt, disk_hits,
+                DiskReadBudget{
+                    .available_host_blocks = 1, .max_host_blocks = 1, .max_transfer_blocks = 4, .min_tokens = 0});
+            CHECK(host_tight.num_tokens == kSubBlockTokens);
+            CHECK(host_tight.keys.size() == 1u);
+            REQUIRE(host_tight.tail.has_value());
+            CHECK(host_tight.tail->tail_tokens == kSubBlockTokens);
+        }
+
+        // Transfer cap = 1 (0 full pages fit, 1-block tail on page 0 DOES fit!).
+        {
+            const auto xfer_tight = coord.Storage().ReserveDiskPrefix(
+                tail_prompt, disk_hits,
+                DiskReadBudget{
+                    .available_host_blocks = 4, .max_host_blocks = 4, .max_transfer_blocks = 1, .min_tokens = 0});
+            CHECK(xfer_tight.num_tokens == kSubBlockTokens);
+            CHECK(xfer_tight.keys.size() == 1u);
+            REQUIRE(xfer_tight.tail.has_value());
+            CHECK(xfer_tight.tail->tail_tokens == kSubBlockTokens);
+        }
+
+        // Host cap = 3 (1 full page = 2 blocks + 1 tail block on page 1 = 3 blocks -> 6 tokens!).
+        {
+            const auto page1_tail = coord.Storage().ReserveDiskPrefix(
+                tail_prompt, disk_hits,
+                DiskReadBudget{
+                    .available_host_blocks = 3, .max_host_blocks = 3, .max_transfer_blocks = 4, .min_tokens = 0});
+            CHECK(page1_tail.num_tokens == kPageTokens + kSubBlockTokens);
+            CHECK(page1_tail.keys.size() == 3u);
+            REQUIRE(page1_tail.tail.has_value());
+            CHECK(page1_tail.tail->tail_tokens == kSubBlockTokens);
+        }
+    }
+
+    // Case 6: Transient shortfall check when prefix_host_pins < available < max_host_blocks
+    // must NOT jump past a full page that fits max_host_blocks (even when no tails exist).
+    {
+        const std::vector<CacheGroupSpec> four_bpb_specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = 1},
+        };
+        const auto p_hashes = HashPages(TokenRun(4 * kPageTokens, 3228000));
+        BlockPool device{8, {4}};
+        BlockPool host{16, {4}};
+        BlockPool disk{16, {4}};
+        auto coord = MakeCoordinator(four_bpb_specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, &disk,
+                                     /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                     /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        std::vector<BlockTable> t(1);
+        auto a = AdmitForTest(coord, t, kPageTokens);
+        REQUIRE(a.has_value());
+        CacheCompletedBlocksForTest(coord, t, std::span{p_hashes}.first(1), a->access_epoch, 0, kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        std::vector<CacheKey> disk_hits;
+        {
+            const auto hold = LinkHostChain(coord, p_hashes);
+            for (std::int32_t off = 0; off < 4; ++off) {
+                CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+                REQUIRE(hb);
+                REQUIRE(coord.Host().CacheHostBlock(
+                    hb, CacheKey{.group_id = 0, .content_hash = ContentHash{p_hashes[0]}, .page_offset = off},
+                    std::nullopt));
+            }
+            for (std::size_t p = 1; p < p_hashes.size(); ++p) {
+                for (std::int32_t off = 0; off < 4; ++off) {
+                    const CacheKey key{.group_id = 0, .content_hash = ContentHash{p_hashes[p]}, .page_offset = off};
+                    auto db =
+                        coord.Disk().AcquireDiskBlocks(std::array<std::uint32_t, 1>{0}, std::array<std::int32_t, 1>{0});
+                    REQUIRE(db.blocks.size() == 1u);
+                    coord.Disk().CacheDiskBlock(db.blocks[0], key, PrefixCacheIndex::CachedBlockMetadata{});
+                    disk_hits.push_back(key);
+                }
+            }
+        }
+        coord.Free(t);
+
+        const PromptPrefix p_prompt{
+            .prefix_hashes = p_hashes,
+            .max_tokens = static_cast<std::int32_t>(p_hashes.size()) * kPageTokens,
+        };
+        // 4 prefix pins + 4 blocks for 1 full suffix page = 8 Host blocks.
+        // With available = 5 (prefix_pins 4 < 5), max_host_blocks = 8,
+        // max_transfer_blocks = 4: no boundary fits 5, but 1 suffix page fits 8!
+        const auto transient = coord.Storage().ReserveDiskPrefix(
+            p_prompt, disk_hits,
+            DiskReadBudget{
+                .available_host_blocks = 5, .max_host_blocks = 8, .max_transfer_blocks = 4, .min_tokens = kPageTokens});
+        CHECK(transient.keys.empty());
+        CHECK(transient.min_shortfall_host_blocks == 8u);
+        CHECK(transient.probe_iterations <= 3u);
     }
 }
 

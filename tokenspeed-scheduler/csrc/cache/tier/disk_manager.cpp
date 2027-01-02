@@ -191,7 +191,9 @@ bool DiskTransferManager::HasReadCredits() const {
 std::size_t DiskTransferManager::heldHostBlocks(DiskOpKind kind) const {
     std::size_t count = 0;
     for (const auto& [id, ticket] : operations_) {
-        if (ticket.kind == kind) count += ticket.host_blocks.size() + ticket.cleaning_sources.size();
+        if (ticket.kind == kind) {
+            count += ticket.host_blocks.size() + ticket.cleaning_sources.size() + ticket.warm_host.size();
+        }
     }
     return count;
 }
@@ -267,11 +269,18 @@ DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const Pro
     const std::size_t available_blocks = limit - held;
     const auto max_op_blocks = static_cast<std::size_t>(config_.max_blocks_per_operation);
     StorageReservation reservation =
-        coordinator_.Storage().ReserveDiskPrefix(prompt, hits, available_blocks, max_op_blocks);
+        coordinator_.Storage().ReserveDiskPrefix(prompt, hits,
+                                                 DiskReadBudget{.available_host_blocks = available_blocks,
+                                                                .max_host_blocks = limit,
+                                                                .max_transfer_blocks = max_op_blocks,
+                                                                .min_tokens = local_tokens});
     if (reservation.keys.empty() || reservation.num_tokens <= local_tokens) {
-        // If Host-block credits were partially consumed by other in-flight
-        // operations, let the caller retry once credits return.
-        return {.retryable = held > 0 && (available_blocks < max_op_blocks || reservation.exceeded_host_budget)};
+        // Report a transient shortage only when freeing held Host credits
+        // could fit an extending boundary within both the transfer limit and
+        // the full Host credit budget.
+        const bool transient_host_shortage =
+            held > 0 && reservation.min_shortfall_host_blocks > 0 && reservation.min_shortfall_host_blocks <= limit;
+        return {.retryable = transient_host_shortage};
     }
     std::vector<std::string> prefix_hashes;
     if (coordinator_.Store().UsesSlru()) {

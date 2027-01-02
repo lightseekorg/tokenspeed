@@ -187,6 +187,8 @@ public:
                     groups_[group.group_id].Index().SeekToEvictionKey(pool_, group.index_cursor, rank.epoch,
                                                                       candidate.location, /*inclusive=*/false);
                 } else {
+                    group.stream_mode = StreamMode::kIndexOrder;
+                    group.index_order_rank = rank;
                     groups_[group.group_id].Index().SeekToEvictionRank(pool_, group.index_cursor, rank);
                 }
             } else if (group.stream_mode == StreamMode::kHostLeaf) [[unlikely]] {
@@ -1068,9 +1070,25 @@ private:
                                                    const LocationSet& request_reclaim_locations) {
         // This non-SLRU epoch exceeds the per-tick repair budget: keep
         // `available_order` (no sort) and stream any remainder lazily via
-        // `StreamMode::kIndexOrder` so resumes seek in O(log N).
+        // `StreamMode::kIndexOrder` so resumes seek in O(log N). Also switch
+        // higher unstarted/empty non-SLRU groups at this epoch to `kIndexOrder`
+        // so they stream lazily one entry at a time instead of eagerly loading
+        // and discarding up to `kRepairIndexOrderThreshold` entries on every
+        // tick or getting skipped if their epoch shrinks below the threshold.
+        const PrefixCacheIndex::EvictionRank actual_rank =
+            epoch_scratch_.empty() ? rank
+                                   : PrefixCacheIndex::EvictionRank{
+                                         .slru_tier = 0, .epoch = epoch_scratch_.front().metadata.last_access_epoch};
         group.stream_mode = StreamMode::kIndexOrder;
-        group.index_order_rank = rank;
+        group.index_order_rank = actual_rank;
+        for (GroupCursor& other : cursors_) {
+            if (other.group_id > group.group_id && other.stream_mode == StreamMode::kDefault &&
+                !other.index_exhausted && other.next_candidate == other.candidates.size() &&
+                !groups_[other.group_id].Index().SlruEnabled(pool_)) {
+                other.stream_mode = StreamMode::kIndexOrder;
+                other.index_order_rank = actual_rank;
+            }
+        }
         for (const auto& entry : epoch_scratch_) {
             if (excluded(entry.location, protected_locations, request_reclaim_locations) ||
                 aged(group.group_id, entry)) {

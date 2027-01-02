@@ -164,7 +164,7 @@ void StorageTransferManager::UpdatePressure(const StoragePressure& pressure) {
 std::size_t StorageTransferManager::NumHeldBlocks() const {
     std::size_t count = 0;
     for (const auto& [id, ticket] : operations_) {
-        count += ticket.blocks.size();
+        count += ticket.blocks.size() + ticket.warm_host.size();
     }
     return count;
 }

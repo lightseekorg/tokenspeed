@@ -6754,6 +6754,146 @@ TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
     CHECK(total_entries_visited <= shared_epoch_keys.size() + 64u);
 }
 
+TEST_CASE("DiskTierTest.LruRepairResumeAcrossMultiGroupOversizedAndShrinkingEpoch") {
+    // Regression test: in a multi-group non-SLRU repair scan where both group 0
+    // and group 1 start above kRepairIndexOrderThreshold (16,384) at epoch E,
+    // tick 1 switches higher groups to StreamMode::kIndexOrder lazily (never
+    // eagerly loading 16,384 entries of group 1 on every tick), and resuming
+    // via SeekAfterCandidate keeps group 1 in kIndexOrder even if group 1
+    // shrinks to <= 16,384 before tick 2, visiting every remaining entry in
+    // both groups at epoch E exactly once before reverting to Before() order at
+    // epoch E + 1.
+    constexpr std::size_t kInitialPerGroup = 16600;
+    constexpr std::size_t kEvictFromGroup1 = 600;  // drops group 1 to 16,000 <= 16,384
+    constexpr std::size_t kLaterEpochPerGroup = 8;
+    constexpr std::size_t kTickBudget = 512;
+    constexpr std::uint64_t kSharedEpoch = 42;
+    constexpr std::uint64_t kLaterEpoch = 43;
+
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+    };
+    const std::int32_t kHostParents = static_cast<std::int32_t>((kInitialPerGroup + kLaterEpochPerGroup) / 2 + 32);
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = kGrain;
+    limits.require_reuse_for_cleaning = false;
+    DiskTierCache cache(specs, /*disk_parents=*/64, limits, kHostParents);
+
+    struct EntryInfo {
+        std::uint32_t group_id;
+        CacheBlockLocation location;
+        bool operator==(const EntryInfo&) const = default;
+    };
+    struct EntryInfoHash {
+        std::size_t operator()(const EntryInfo& e) const noexcept {
+            const std::size_t a = std::hash<std::uint32_t>{}(e.group_id);
+            const std::size_t b = std::hash<std::int32_t>{}(e.location.lcm_block_id);
+            const std::size_t c = std::hash<std::int32_t>{}(e.location.slot_index);
+            return a ^ (b * 0x9e3779b97f4a7c15ULL + (c << 6) + (c >> 2));
+        }
+    };
+
+    std::unordered_set<EntryInfo, EntryInfoHash> expected_shared;
+    std::unordered_set<EntryInfo, EntryInfoHash> expected_later;
+    std::vector<CacheBlockLocation> g1_evict_locations;
+    g1_evict_locations.reserve(kEvictFromGroup1);
+
+    auto& g0_index = cache.coordinator.GroupPrefixIndex(0);
+    auto& g1_index = cache.coordinator.GroupPrefixIndex(1);
+    const auto seed_entries = [&](std::uint32_t group_id, PrefixCacheIndex& index, std::size_t count,
+                                  std::uint64_t epoch, std::uint64_t salt, bool record_evict) {
+        for (std::size_t i = 0; i < count; ++i) {
+            CacheBlockRef block = cache.coordinator.Host().AcquireHostBlock(group_id, 0);
+            REQUIRE(block);
+            const CacheBlockLocation loc = block->Location();
+            const std::array<std::int32_t, 4> toks{static_cast<std::int32_t>(salt + i),
+                                                   static_cast<std::int32_t>(group_id + 1),
+                                                   static_cast<std::int32_t>(epoch), 7};
+            const CacheKey key{.group_id = group_id, .content_hash = HashPrefixPage(toks, ContentHash{})};
+            index.Register(cache.host, block, key, epoch, /*logical_block_index=*/static_cast<std::int32_t>(i % 16),
+                           CacheBoundaryKind::kEndpoint, /*newly_cached=*/nullptr, SessionCacheOwner{});
+            if (epoch == kSharedEpoch) {
+                expected_shared.insert(EntryInfo{.group_id = group_id, .location = loc});
+                if (record_evict && g1_evict_locations.size() < kEvictFromGroup1) {
+                    g1_evict_locations.push_back(loc);
+                }
+            } else {
+                expected_later.insert(EntryInfo{.group_id = group_id, .location = loc});
+            }
+        }
+    };
+    seed_entries(0, g0_index, kInitialPerGroup, kSharedEpoch, 9000000, /*record_evict=*/false);
+    seed_entries(1, g1_index, kInitialPerGroup, kSharedEpoch, 9100000, /*record_evict=*/true);
+    seed_entries(0, g0_index, kLaterEpochPerGroup, kLaterEpoch, 9200000, /*record_evict=*/false);
+    seed_entries(1, g1_index, kLaterEpochPerGroup, kLaterEpoch, 9300000, /*record_evict=*/false);
+
+    std::pmr::monotonic_buffer_resource scratch;
+    const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
+    const auto never_selected = [](CacheBlockLocation) { return false; };
+
+    std::unordered_set<EntryInfo, EntryInfoHash> seen_shared;
+    std::unordered_set<EntryInfo, EntryInfoHash> seen_later;
+    bool shrunk_group1 = false;
+    std::size_t tick = 0;
+    std::optional<CacheEvictionCandidates::Candidate> resume_after;
+    while (true) {
+        CacheEvictionCandidates candidates =
+            CacheEvictionCandidates::ForRepairScan(cache.coordinator.Store().Groups(), cache.host);
+        if (resume_after) {
+            candidates.SeekAfterCandidate(*resume_after);
+        }
+        std::size_t yielded = 0;
+        std::optional<CacheEvictionCandidates::Candidate> last;
+        while (yielded < kTickBudget) {
+            const auto cand = candidates.Next({}, empty_locations, empty_locations, never_selected);
+            if (!cand) {
+                break;
+            }
+            const EntryInfo info{.group_id = cand->group_id, .location = cand->location};
+            if (cand->last_access_epoch == kSharedEpoch) {
+                REQUIRE(seen_shared.insert(info).second);
+            } else {
+                REQUIRE(cand->last_access_epoch == kLaterEpoch);
+                // After epoch E finishes, epoch E + 1 reverts to normal Before()
+                // order (never INT64_MAX sentinel).
+                CHECK(cand->position_rank != std::numeric_limits<std::int64_t>::max());
+                REQUIRE(seen_later.insert(info).second);
+            }
+            last = cand;
+            ++yielded;
+        }
+        const std::size_t scanned = candidates.ScannedCandidates();
+        if (tick == 0) {
+            // Tick 0 reads the 16,384 cap from group 0 plus at most 1 lazy peek
+            // from group 1 (never 16,384 eager entries from group 1!).
+            CHECK(scanned <= 16384u + 16u);
+            REQUIRE(last.has_value());
+            REQUIRE(last->group_id == 0u);
+            REQUIRE(last->position_rank == std::numeric_limits<std::int64_t>::max());
+            // Shrink group 1 at epoch E below 16,384 before tick 1!
+            for (const CacheBlockLocation& loc : g1_evict_locations) {
+                REQUIRE(g1_index.Evict(cache.host, loc));
+                expected_shared.erase(EntryInfo{.group_id = 1u, .location = loc});
+            }
+            shrunk_group1 = true;
+        } else {
+            // Subsequent resumed ticks stream lazily in O(budget), never
+            // reloading 16,384 entries from group 1.
+            CHECK(scanned <= kTickBudget + kLaterEpochPerGroup * 2u + 8u);
+        }
+        ++tick;
+        if (yielded < kTickBudget) {
+            break;
+        }
+        resume_after = last;
+        REQUIRE(tick < 200u);
+    }
+    CHECK(shrunk_group1);
+    CHECK(seen_shared == expected_shared);
+    CHECK(seen_later == expected_later);
+}
+
 TEST_CASE("DiskTierTest.SlruCleaningAvoidsEvictingMultiStateCheckpointWithMoreUrgentSibling") {
     // Regression test: under Host SLRU with multiple State groups, outside the
     // counted clean reserve, a Disk checkpoint whose State group 1 is Protected
