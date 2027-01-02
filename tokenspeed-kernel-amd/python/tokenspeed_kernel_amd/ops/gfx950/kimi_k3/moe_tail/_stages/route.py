@@ -35,9 +35,10 @@ License 2.0) at b9f40eb562f449ce08c030df200f97c7ea716511:
 """
 
 from tokenspeed_kernel_amd._extern import (
+    shared_load_i64_masked,
+    shared_store_i64_masked,
     wave_ballot_i64,
     wave_inclusive_sum_i32,
-    wave_mbcnt,
     wave_popcount_i64,
 )
 from tokenspeed_kernel_amd._triton import gl, gluon
@@ -53,8 +54,8 @@ from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.extern import (
     writelane,
 )
 from tokenspeed_kernel_amd.ops.gfx950.kimi_k3.moe_tail._stages.lds import (
-    load_f32,
     load_i32,
+    shared_address,
     store_f32,
     store_i32,
     store_mask_i32,
@@ -83,9 +84,13 @@ def _batcher(n):
 ROUTE_NET = gl.constexpr(_batcher(16))
 
 
-ROW_NET = gl.constexpr(
-    ((2, 1), (4, 2), (4, 1), (8, 4), (8, 2), (8, 1), (16, 8), (16, 4), (16, 2), (16, 1))
-)
+# LDS word offsets in the 2048-word reduction buffer. Words [0, 896)
+# hold the sigmoid of every expert. Each candidate occupies two words.
+_CANDIDATES = gl.constexpr(896)
+_GROUPS = gl.constexpr(1024)
+_COUNT = gl.constexpr(1056)
+_THRESHOLD = gl.constexpr(1057)
+_PICKS = gl.constexpr(1088)
 
 
 @gluon.jit
@@ -121,10 +126,9 @@ def wave_umax(value):
 
 
 @gluon.jit
-def extract(lane, keys, sigmoids, red):
+def extract(lane, keys):
     packed = ()
     for i in gl.static_range(14):
-        store_f32(red, lane + 64 * i, sigmoids[i])
         packed += ((keys[i].to(gl.uint64) << 32) + (15 - i),)
     packed += (
         gl.full([512], 0, gl.uint64, lane.type.layout),
@@ -169,81 +173,11 @@ def extract(lane, keys, sigmoids, red):
 
 
 @gluon.jit
-def rank_candidates(lane, keys, sigmoids, red):
-    maximum = keys[0]
-    for i in gl.static_range(14):
-        store_f32(red, lane + 64 * i, sigmoids[i])
-        if i > 0:
-            maximum = gl.maximum(maximum, keys[i])
-    store_i32(red, 896 + 2 * lane, gl.full([512], 0, gl.int32, lane.type.layout))
-    store_i32(red, 896 + 2 * lane + 1, gl.full([512], 0, gl.int32, lane.type.layout))
-    for i in gl.static_range(10):
-        span = ROW_NET[i][0]
-        distance = ROW_NET[i][1]
-        partner = shuffle(maximum, lane ^ distance)
-        if span < 16:
-            keep = ((lane & distance) == 0) == ((lane & span) == 0)
-        else:
-            keep = (lane & distance) == 0
-        maximum = gl.where(
-            keep, gl.maximum(maximum, partner), gl.minimum(maximum, partner)
-        )
-    # readlane reads the fixed lanes straight into scalar registers.
-    threshold = readlane(
-        maximum.to(gl.int32), gl.full([512], 3, gl.int32, lane.type.layout)
-    ).to(gl.uint32)
-    for row in gl.static_range(1, 4):
-        threshold = gl.minimum(
-            threshold,
-            readlane(
-                maximum.to(gl.int32),
-                gl.full([512], 16 * row + 3, gl.int32, lane.type.layout),
-            ).to(gl.uint32),
-        )
-    total = gl.full([512], 0, gl.int32, lane.type.layout)
-    for i in gl.static_range(14):
-        hit = keys[i] >= threshold
-        ballot = wave_ballot_i64(hit.to(gl.int32))
-        at = total + wave_mbcnt(ballot)
-        live = hit & (at < 64)
-        store_mask_i32(red, 896 + 2 * at, 1023 - (lane + 64 * i), live)
-        store_mask_i32(red, 896 + 2 * at + 1, keys[i].to(gl.int32), live)
-        total = total + wave_popcount_i64(ballot)
-    selected = rank_list(lane, red, total)
-    # Only a wave with more than 64 candidates takes this fallback.
-    if wave_pending(total > 64):
-        selected = extract(lane, keys, sigmoids, red)
-    return selected, load_i32(red, gl.minimum(gl.maximum(selected, 0), 895))
-
-
-@gluon.jit
-def rank_list(lane, red, total):
-    """Order the candidate list (LDS words 896 on: pairs of 1023 - expert
-    and key) by key, then expert; return the first 16 experts in lanes 0-15."""
-    low = load_i32(red, 896 + 2 * lane)
-    high = load_i32(red, 896 + 2 * lane + 1)
-    mine = (high.to(gl.uint32).to(gl.uint64) << 32) | low.to(gl.uint32).to(gl.uint64)
-    limit = gl.minimum(total, 64)
-    rank = gl.full([512], 0, gl.int32, lane.type.layout)
-    i = 0
-    # The candidate count differs per wave, so this loop is per wave; readlane
-    # broadcasts each other candidate without an LDS round trip.
-    while wave_pending(i < limit):
-        for u in gl.static_range(8):
-            other_low = readlane(
-                low, gl.full([512], 0, gl.int32, lane.type.layout) + i + u
-            )
-            other_high = readlane(
-                high, gl.full([512], 0, gl.int32, lane.type.layout) + i + u
-            )
-            other = (other_high.to(gl.uint32).to(gl.uint64) << 32) | other_low.to(
-                gl.uint32
-            ).to(gl.uint64)
-            rank = rank + (other > mine).to(gl.int32)
-        i += 8
-    expert = 1023 - (mine & 1023).to(gl.int32)
-    store_mask_i32(red, 896 + rank, expert, (lane < limit) & (rank < 16))
-    return load_i32(red, 896 + gl.minimum(lane, 15))
+def _count_group(hit, tid, WIDTH: gl.constexpr):
+    # Keep the votes in this group of WIDTH consecutive lanes.
+    mask = gl.full([512], (1 << WIDTH) - 1, gl.int64, tid.type.layout)
+    mask = mask << (tid & (64 - WIDTH))
+    return wave_popcount_i64(wave_ballot_i64(hit.to(gl.int32)) & mask)
 
 
 @gluon.jit
@@ -259,24 +193,59 @@ def route_key(logit, bias):
 
 
 @gluon.jit
-def route_logit(parts, expert):
-    value = load_f32(parts, expert)
-    for q in gl.static_range(1, 4):
-        value = value + load_f32(parts, q * 896 + expert)
-    return value
+def _candidate(red, slot):
+    return shared_load_i64_masked(
+        shared_address(red),
+        _CANDIDATES // 2 + slot,
+        gl.full([512], 1, gl.int32, slot.type.layout),
+    ).to(gl.uint64, bitcast=True)
+
+
+@gluon.jit
+def _rank_candidates(red, tid, count, SIZE: gl.constexpr):
+    # Divide all 512 lanes among SIZE candidates. A group ranks one
+    # candidate against every entry in the list, including the zero padding.
+    WIDTH: gl.constexpr = 512 // SIZE
+    group, col = tid // WIDTH, tid % WIDTH
+    mine = _candidate(red, group)
+    rank = gl.full([512], 0, gl.int32, tid.type.layout)
+    for start in gl.static_range(0, SIZE, WIDTH):
+        rank += _count_group(_candidate(red, start + col) > mine, tid, WIDTH)
+    live = (col == 0) & (rank < 16) & (group < count)
+    expert = 1023 - (mine & 1023).to(gl.int32)
+    probability = load_i32(red, gl.minimum(expert, 895))
+    store_mask_i32(red, _PICKS + rank, expert, live)
+    store_mask_i32(red, _PICKS + 16 + rank, probability, live)
+
+
+@gluon.jit
+def _threshold(red, tid, maximum):
+    # The 32 groups of 16 lanes rank their maxima. Break ties by group
+    # number so only one lane writes the 16th largest key.
+    group, col = tid // 16, tid % 16
+    store_mask_i32(red, _GROUPS + group, maximum.to(gl.int32, bitcast=True), col == 0)
+    gl.barrier()
+    rank = gl.full([512], 0, gl.int32, tid.type.layout)
+    for start in gl.static_range(0, 32, 16):
+        other = load_i32(red, _GROUPS + start + col).to(gl.uint32, bitcast=True)
+        ahead = (other > maximum) | ((other == maximum) & (start + col < group))
+        rank += _count_group(ahead, tid, 16)
+    store_mask_i32(
+        red,
+        gl.full([512], _THRESHOLD, gl.int32, tid.type.layout),
+        maximum.to(gl.int32, bitcast=True),
+        (col == 0) & (rank == 15),
+    )
+    gl.barrier()
+    return load_i32(red, gl.to_tensor(_THRESHOLD)).to(gl.uint32, bitcast=True)
 
 
 @gluon.jit
 def route_candidates(red, b0, b1, l0, l1):
-    """All eight waves build the candidate list that rank_list orders: thread
-    t takes experts t and t + 512 (logits ``l0``, ``l1``, biases ``b0``,
-    ``b1``). The threshold is the 16th largest of the 32 sixteen-lane groups'
-    largest keys, so at least 16 keys reach it and every top-16 expert is a
-    candidate. Returns the candidate count; past 64 the list is incomplete."""
-    GM: gl.constexpr = 1024
-    CNT: gl.constexpr = 1056
+    """Take both keys per thread that reach the 16th largest group
+    maximum. At least 16 reach it, so every top-16 expert is a candidate.
+    Return the count and both keys for selection if the list overflows."""
     tid = thread_ids()
-    lane = tid % 64
     has1 = tid < 384
     e1 = gl.minimum(tid + 512, 895)
     k0, s0 = route_key(l0, b0)
@@ -285,43 +254,38 @@ def route_candidates(red, b0, b1, l0, l1):
     store_f32(red, tid, s0)
     store_mask_i32(red, e1, s1.to(gl.int32, bitcast=True), has1)
     store_mask_i32(
-        red, gl.full([512], CNT, gl.int32, tid.type.layout), tid * 0, tid == 0
+        red, gl.full([512], _COUNT, gl.int32, tid.type.layout), tid * 0, tid == 0
     )
-    # Zero pairs past the list's end never outrank a candidate in rank_list.
-    store_mask_i32(red, 896 + gl.minimum(tid, 127), tid * 0, tid < 128)
+    # A zero pair never outranks a candidate.
+    store_mask_i32(red, _CANDIDATES + gl.minimum(tid, 127), tid * 0, tid < 128)
     tile = gl.reshape(gl.maximum(k0, k1), [32, 16])
     gmax = gl.max(tile, 1)[:, None] + gl.full([32, 16], 0, gl.uint32, tile.type.layout)
     gmax = gl.convert_layout(gl.reshape(gmax, [512]), tid.type.layout)
-    store_mask_i32(red, GM + tid // 16, gmax.to(gl.int32, bitcast=True), tid % 16 == 0)
-    gl.barrier()
+    threshold = _threshold(red, tid, gmax)
     counter = red.reinterpret(gl.int32, [2048], red.layout)
-    # Every thread reads all 32 maxima at once (vector LDS loads).
-    L: gl.constexpr = gl.BlockedLayout([1, 32], [64, 1], [8, 1], [1, 0])
-    maxima = (
-        counter.slice(GM, 32).load(gl.SliceLayout(0, L)).to(gl.uint32, bitcast=True)
-    )
-    mine = load_i32(red, GM + lane % 32).to(gl.uint32, bitcast=True)
-    mine = gl.convert_layout(mine, gl.SliceLayout(1, L), assert_trivial=True)
-    ge = gl.sum((maxima[None, :] >= mine[:, None]).to(gl.int32), 1)
-    ge = gl.convert_layout(ge, tid.type.layout, assert_trivial=True)
-    mine = gl.convert_layout(mine, tid.type.layout, assert_trivial=True)
-    threshold = wave_umax(gl.where(ge >= 16, mine, 0))
     hit0 = k0 >= threshold
     hit1 = has1 & (k1 >= threshold)
-    one = gl.full([512], 1, gl.int32, tid.type.layout)
-    at = gl.full([512], CNT, gl.int32, tid.type.layout)
-    slot0 = counter.atomic_scatter_add(one, at, 0, mask=hit0)
-    slot1 = counter.atomic_scatter_add(one, at, 0, mask=hit1)
-    store_mask_i32(red, 896 + 2 * slot0, 1023 - tid, hit0 & (slot0 < 64))
-    store_mask_i32(
-        red, 896 + 2 * slot0 + 1, k0.to(gl.int32, bitcast=True), hit0 & (slot0 < 64)
+    at = gl.full([512], _COUNT, gl.int32, tid.type.layout)
+    # Reserve both slots together, then store key and tie breaker as
+    # one 64-bit word. The order of reservations does not affect rank.
+    slot0 = counter.atomic_scatter_add(
+        hit0.to(gl.int32) + hit1.to(gl.int32), at, 0, mask=hit0 | hit1
     )
-    store_mask_i32(red, 896 + 2 * slot1, 1023 - e1, hit1 & (slot1 < 64))
-    store_mask_i32(
-        red, 896 + 2 * slot1 + 1, k1.to(gl.int32, bitcast=True), hit1 & (slot1 < 64)
-    )
+    slot1 = slot0 + hit0.to(gl.int32)
+    for idx in gl.static_range(2):
+        key = k0 if idx == 0 else k1
+        expert = tid if idx == 0 else e1
+        hit = hit0 if idx == 0 else hit1
+        slot = slot0 if idx == 0 else slot1
+        word = (key.to(gl.uint64) << 32) | (1023 - expert).to(gl.uint64)
+        shared_store_i64_masked(
+            shared_address(red),
+            _CANDIDATES // 2 + slot,
+            word.to(gl.int64, bitcast=True),
+            (hit & (slot < 64)).to(gl.int32),
+        )
     gl.barrier()
-    return load_i32(red, gl.full([512], CNT, gl.int32, tid.type.layout))
+    return load_i32(red, gl.to_tensor(_COUNT)), k0, k1
 
 
 @gluon.jit
@@ -352,18 +316,12 @@ def _publish_route(route, token, lane, selected, probability_bits, tag, tid):
 
 
 @gluon.jit
-def _route_wave0(parts, bias, red, lane):
-    # The single-wave selection (wave 0 alone; barrier-free LDS helpers).
-    biases = ()
-    for i in gl.static_range(14):
-        biases += (gl.load(bias + lane + 64 * i),)
+def _route_wave0(parts, red, lane):
     keys = ()
-    sigmoids = ()
     for i in gl.static_range(14):
-        key, sigmoid = route_key(route_logit(parts, lane + 64 * i), biases[i])
-        keys += (key,)
-        sigmoids += (sigmoid,)
-    return rank_candidates(lane, keys, sigmoids, red)
+        keys += (load_i32(parts, lane + 64 * i).to(gl.uint32, bitcast=True),)
+    selected = extract(lane, keys)
+    return selected, load_i32(red, gl.minimum(gl.maximum(selected, 0), 895))
 
 
 @gluon.jit
@@ -380,9 +338,8 @@ def stage_route(
 ):
     """Route row ``token``: its logits from every rank's router quarters, its
     top 16 experts by score (ties to the lower expert) and their normalized
-    weights. All eight waves build the candidate list (route_candidates);
-    wave 0 orders it. A row with more than 64 candidates (ties) takes the
-    single-wave selection instead, which gives the same result."""
+    weights. All eight waves rank the candidates. If the list overflows,
+    wave 0 selects directly from the 896 keys in LDS."""
     tid = thread_ids()
     lane = tid % 64
     e1 = gl.minimum(tid + 512, 895)
@@ -390,7 +347,7 @@ def stage_route(
     b0 = gl.load(bias + tid)
     b1 = gl.load(bias + e1)
     # Each thread polls its two experts' four quarters itself, so the logits
-    # stay in registers; the LDS copy serves the single-wave selection.
+    # stay in registers.
     indices = ()
     masks = ()
     for j in gl.static_range(2):
@@ -399,30 +356,29 @@ def stage_route(
             indices += ((((e // 112 * 4 + q) * S + token) * 112 + e % 112),)
             masks += (tid >= 0 if j == 0 else tid < 384,)
     got = poll_pairs_masks(rlogp, indices, tag, masks, "sys", guard)
-    for j in gl.static_range(2):
-        e = tid if j == 0 else e1
-        for q in gl.static_range(4):
-            store_mask_i32(
-                parts,
-                q * 896 + e,
-                got[4 * j + q].to(gl.int32, bitcast=True),
-                masks[4 * j + q],
-            )
-    count = route_candidates(
+    count, k0, k1 = route_candidates(
         red,
         b0,
         b1,
         got[0] + got[1] + got[2] + got[3],
         got[4] + got[5] + got[6] + got[7],
     )
-    # Wave 0 alone orders the candidates, so the LDS accesses here and in
-    # rank_list, rank_candidates and extract use the barrier-free helpers.
+    # All waves see the same final count after the candidate barrier.
+    if count <= 32:
+        _rank_candidates(red, tid, count, 32)
+    elif count <= 64:
+        _rank_candidates(red, tid, count, 64)
+    else:
+        store_i32(parts, tid, k0.to(gl.int32, bitcast=True))
+        store_mask_i32(parts, e1, k1.to(gl.int32, bitcast=True), tid < 384)
+    gl.barrier()
     if wave_pending(tid < 64):
-        if wave_pending(count > 64):
-            selected, probability_bits = _route_wave0(parts, bias, red, lane)
+        if count <= 64:
+            pick = gl.minimum(lane, 15)
+            selected = load_i32(red, _PICKS + pick)
+            probability_bits = load_i32(red, _PICKS + 16 + pick)
         else:
-            selected = rank_list(lane, red, count)
-            probability_bits = load_i32(red, gl.minimum(gl.maximum(selected, 0), 895))
+            selected, probability_bits = _route_wave0(parts, red, lane)
         _publish_route(route, token, lane, selected, probability_bits, tag, tid)
     gl.barrier()
 

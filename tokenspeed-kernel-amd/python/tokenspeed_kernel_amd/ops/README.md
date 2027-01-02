@@ -5686,6 +5686,16 @@ loads before it waits on its inputs, and a gate/up task past the union reads
 nothing. The kernel is modified from sgl-amd-mono (Apache License 2.0);
 see `THIRDPARTYNOTICES`.
 
+One workgroup per row selects the top 16 biased sigmoid scores. Its 32
+groups of 16 lanes rank their maxima by ballot. At least 16 scores meet the
+16th largest maximum, so that threshold keeps every winner. A lane reserves
+space for both its hits together. Each entry packs the score key and the
+inverted expert ID into 64 bits so a tie favors the smaller ID. All eight
+waves rank the entries, using 16 lanes per entry for up to 32 candidates and
+8 for up to 64. If the list overflows, one wave selects directly from all
+896 score keys. The winning experts' unbiased sigmoids are summed in rank
+order for normalization.
+
 With the gated norm, each output-projection workgroup normalizes the
 attention rows as it stages them in LDS: 32 head rows of 128 values at a
 time, each head row reduced in its own lanes in the separate norm's order.
