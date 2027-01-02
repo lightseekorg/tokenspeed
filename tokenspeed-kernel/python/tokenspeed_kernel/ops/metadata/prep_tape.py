@@ -25,7 +25,9 @@ before every replay. Recorded eagerly that is a chain of tiny fills, copies
 and gathers -- tens of kernel launches for a few kilobytes. A
 :class:`PrepTape` records that chain ONCE against the persistent buffers
 (pointers never change across replays) and then executes it each step with
-one small H2D register upload plus one interpreter launch per stage. Operations
+one small H2D register upload plus one interpreter launch per stage. A caller
+that uploads the registers with its own inputs saves that copy
+(:meth:`PrepTape.run_uploaded`). Operations
 within a stage run independently; call :meth:`PrepTape.barrier` between
 operations that have a memory dependency.
 
@@ -297,13 +299,22 @@ class PrepTape:
         caching host allocator only hands a block back once the copy's stream
         event has completed, which is the fence this needs.
         """
-        from tokenspeed_kernel.ops.metadata.triton_tape import run_tape
-
-        if self._descs is None:
-            raise RuntimeError("finalize() the tape before run()")
         for k, v in regs.items():
             self._regs_host[int(k)] = v.data_ptr() if isinstance(v, torch.Tensor) else v
         staging = torch.empty(32, dtype=torch.int64, pin_memory=True)
         staging.copy_(self._regs_host)
         self._regs_dev.copy_(staging, non_blocking=True)
-        run_tape(self._descs, self._regs_dev)
+        self.run_uploaded(self._regs_dev)
+
+    def run_uploaded(self, regs: torch.Tensor) -> None:
+        """Execute the tape with register values that are on the device already.
+
+        Args:
+            regs: int64 values indexed by register slot. It must cover every
+                slot the tape refers to and be written on the current stream.
+        """
+        from tokenspeed_kernel.ops.metadata.triton_tape import run_tape
+
+        if self._descs is None:
+            raise RuntimeError("finalize() the tape before running it")
+        run_tape(self._descs, regs)

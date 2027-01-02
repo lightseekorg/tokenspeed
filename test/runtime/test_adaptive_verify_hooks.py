@@ -550,9 +550,11 @@ def test_forward_step_overlaps_draft_metadata_before_resolve_verify_layout():
         refresh_decode_metadata=lambda *a, **kw: events.append("draft_refresh")
     )
     runner.attn_backend = SimpleNamespace(
+        arm_async_decode_prep=lambda: None,
+        wait_pending_decode_prep=lambda: None,
         refresh_decode_metadata=lambda *a, **kw: events.append(
             ("target_refresh", kw.get("verify_layout") is layout, kw.get("num_tokens"))
-        )
+        ),
     )
 
     def _settle():
@@ -636,9 +638,11 @@ def test_forward_step_joins_overlapped_selection_inside_its_scope():
         refresh_decode_metadata=lambda *a, **kw: events.append("draft_refresh")
     )
     runner.attn_backend = SimpleNamespace(
+        arm_async_decode_prep=lambda: None,
+        wait_pending_decode_prep=lambda: None,
         refresh_decode_metadata=lambda *a, **kw: events.append(
             ("target_refresh", kw.get("verify_layout") is layout)
-        )
+        ),
     )
     runner.deepep_adapter = SimpleNamespace(replay=_stop)
     ctx = SimpleNamespace(

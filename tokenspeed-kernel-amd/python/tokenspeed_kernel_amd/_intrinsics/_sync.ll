@@ -79,3 +79,17 @@ entry:
   call void @llvm.amdgcn.s.wait.storecnt(i16 0)
   ret i32 0
 }
+
+; A 32-bit load at byte offset %offset of %base past the non-coherent caches
+; (auxiliary bit 4: sc1, agent scope): what LLVM makes of a relaxed atomic load
+; through a buffer pointer.
+declare ptr addrspace(8) @llvm.amdgcn.make.buffer.rsrc.p8.p1.i32(ptr addrspace(1), i16, i32, i32)
+declare i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8), i32, i32, i32 immarg)
+
+define i32 @__tokenspeed_sync_load_i32_agent(i64 %base, i32 %offset) alwaysinline {
+entry:
+  %ptr = inttoptr i64 %base to ptr addrspace(1)
+  %rsrc = call ptr addrspace(8) @llvm.amdgcn.make.buffer.rsrc.p8.p1.i32(ptr addrspace(1) %ptr, i16 0, i32 2147483646, i32 159744)
+  %value = call i32 @llvm.amdgcn.raw.ptr.buffer.load.i32(ptr addrspace(8) %rsrc, i32 %offset, i32 0, i32 16)
+  ret i32 %value
+}

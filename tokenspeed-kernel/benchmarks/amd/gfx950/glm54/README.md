@@ -57,7 +57,7 @@ One request extends a cached history. Both recipes launch these shapes.
 | `small-turn` | 1,792 | 90,112 | 224 rows | 1,792 rows, 8 heads |
 | `full-chunk` | 8,192 | 128,000 | 1,024 rows | 1,024 rows, 64 heads |
 
-The ranks split the scorer's rows. From 4,096 rows they also split the rows of
+The ranks split the scorer's rows. From 3,072 rows they also split the rows of
 the attention, and each serves the heads of all ranks. The experts and the
 projections take all new rows. The rows of an attention case select overlapping
 keys, as neighboring tokens do.

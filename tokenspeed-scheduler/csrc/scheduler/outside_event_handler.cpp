@@ -50,10 +50,15 @@ void Scheduler::handleEvent(const pd::DestinationReadyEvent& event) {
     if (request == nullptr) {
         return;
     }
-    // Whatever the prompt's state, its final result no longer parks it; one
-    // already parked sends its KV.
-    request->MarkDestinationReady();
-    if (request->Is<fsm::PrefillAwaitingDestination>()) {
+    // A grant can overtake any prefill chunk, its result, or even admission.
+    // Once the handoff has moved on, duplicate grants have no owner.
+    if (auto* admission = request->AdmissionResourcesPtr()) {
+        admission->prefill.destination = fsm::DecodeDestination::kReady;
+    } else if (auto* chunk = request->GetIf<fsm::Prefilling>()) {
+        chunk->prefill.destination = fsm::DecodeDestination::kReady;
+    } else if (auto* waiting = request->GetIf<fsm::PrefillAwaitingResult>()) {
+        waiting->destination = fsm::DecodeDestination::kReady;
+    } else if (request->Is<fsm::PrefillAwaitingDestination>()) {
         request->Apply(fsm::DestinationReadyEvent{});
     }
 }
@@ -442,16 +447,8 @@ void Scheduler::handleEvent(const forward::ExtendResult& event) {
             profile_span.emplace("Scheduler::handlePrefillResult");
         }
         request->NoteResultLanded();
-        // Under early decode allocation an admitted prompt has its
-        // destination; under deferred it has one once
-        // pd::DestinationReadyEvent arrived.
-        const bool await_destination =
-            config_.decode_allocation_policy == SchedulerConfig::DecodeAllocationPolicy::kDeferred &&
-            !request->DestinationReady();
-        request->Apply(fsm::ExtendResultEvent{event.tokens, await_destination});
-        if (!event.spec_candidate_ids.empty()) {
-            request->StoreSpecCandidates(event.spec_candidate_ids);
-        }
+        const bool deferred = config_.decode_allocation_policy == SchedulerConfig::DecodeAllocationPolicy::kDeferred;
+        request->Apply(fsm::ExtendResultEvent{event.tokens, deferred, event.spec_candidate_ids});
     }
 }
 

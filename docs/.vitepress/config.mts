@@ -275,7 +275,7 @@ export default defineConfig({
       {
         text: "Operations",
         items: [
-          { text: "Publish and recover releases", link: "/operations/weekly-release" },
+          { text: "Publish and recover releases", link: "/operations/component-release" },
           {
             text: "Troubleshoot Host memory",
             link: "/operations/host-memory-troubleshooting"

@@ -213,7 +213,7 @@ def head_stage(
     Args:
         q_norm, k_norm: BF16 ``[128]`` per-head RMSNorm weights.
         cos_sin: FP32 ``[positions, 128]`` RoPE table, cos then sin.
-        positions: int32 ``[rows]`` the rows' positions.
+        positions: int32 or int64 ``[rows]`` the rows' positions.
         slots: int32 or int64 ``[rows]`` the rows' cache slots.
         k_cache, v_cache: BF16 ``[slots, 1, 128]`` this layer's cache.
     """

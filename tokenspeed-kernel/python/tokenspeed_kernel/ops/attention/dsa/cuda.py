@@ -291,19 +291,19 @@ def _mask_sparse_slots(
 
 def _finish_sparse_attention(
     result: torch.Tensor,
-    lse: torch.Tensor,
+    lse: torch.Tensor | None,
     slots: torch.Tensor,
     out: torch.Tensor | None,
-    return_lse: bool,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     # Empty ranks contribute the identity element to the shared DCP reduction.
     empty = ~(slots >= 0).any(dim=-1)
     result.masked_fill_(empty[:, None, None], 0)
-    lse = lse.contiguous().masked_fill(empty[:, None], -float("inf"))
     if out is not None:
         out.reshape_as(result).copy_(result)
         result = out
-    return (result, lse) if return_lse else result
+    if lse is None:
+        return result
+    return result, lse.contiguous().masked_fill(empty[:, None], -float("inf"))
 
 
 if _HAS_FLASH_MLA:
@@ -387,8 +387,12 @@ if _HAS_FLASH_MLA:
             )
         else:
             result = result[:, :actual_heads, :]
-        lse = lse[:, :actual_heads, :].transpose(1, 2).reshape(-1, actual_heads)
-        return _finish_sparse_attention(result, lse, slots, out, return_lse)
+        token_lse = (
+            lse[:, :actual_heads, :].transpose(1, 2).reshape(-1, actual_heads)
+            if return_lse
+            else None
+        )
+        return _finish_sparse_attention(result, token_lse, slots, out)
 
 
 if _HAS_FLASH_MLA:
@@ -459,5 +463,5 @@ if _HAS_FLASH_MLA:
             topk_length=topk_length,
         )
         result = result[:, :actual_heads, :]
-        lse = lse[:, :actual_heads]
-        return _finish_sparse_attention(result, lse, slots, out, return_lse)
+        token_lse = lse[:, :actual_heads] if return_lse else None
+        return _finish_sparse_attention(result, token_lse, slots, out)

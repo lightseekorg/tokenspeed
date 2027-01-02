@@ -33,6 +33,7 @@ from tokenspeed_kernel.ops.kvcache.huffman import (
     huffman_host,
     huffman_lookups,
     kv_byte_histogram,
+    plan_huffman_write,
 )
 
 from tokenspeed.runtime.cache.l2.huffman.config import OnlineCalibration
@@ -225,14 +226,31 @@ class HuffmanPool:
             self.lut = torch.empty(
                 (2 * groups_per_kind, 2048), dtype=torch.int32, device=device
             )
-            self.writer = scratch()
             self.reader = scratch()
+        self._direct_write = plan_huffman_write(
+            self.arena,
+            self.fields,
+            self.groups,
+            self.enc,
+            self.host_slots,
+            self.host_tails,
+            tokens_per_page=tokens_per_page,
+        )
+        # Online calibration gathers pages even when later writes go direct.
+        self.writer: _Scratch | None = None
+        if self.calibrator is not None or self._direct_write is None:
+            with memory_saver.named_region("cache_transfer"):
+                self.writer = scratch()
+        logger.info(
+            f"Host Huffman writer={'staged' if self._direct_write is None else 'direct'} "
+            f"staged_buffers={self.writer is not None}"
+        )
         if isinstance(calibration, HuffmanTables):
             self._install(_Codebook.build(calibration))
 
     def _chunks(
-        self, pairs: torch.Tensor, tail_ids: torch.Tensor, scratch: _Scratch
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, _Scratch]]:
+        self, pairs: torch.Tensor, tail_ids: torch.Tensor
+    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
         if tail_ids.shape != (len(pairs) * self.parts,) or pairs.shape != (
             len(pairs),
             2,
@@ -240,11 +258,7 @@ class HuffmanPool:
             raise ValueError("expected one pair per block and one tail ID per page")
         for lo in range(0, len(pairs), self.chunk_blocks):
             hi = min(lo + self.chunk_blocks, len(pairs))
-            yield (
-                pairs[lo:hi],
-                tail_ids[lo * self.parts : hi * self.parts],
-                scratch.prefix((hi - lo) * self.parts),
-            )
+            yield pairs[lo:hi], tail_ids[lo * self.parts : hi * self.parts]
 
     def _observe(self, pages: torch.Tensor) -> None:
         if self.calibrator is None:
@@ -322,12 +336,16 @@ class HuffmanPool:
             dtype=torch.int32,
             device=device,
         )
-        buf = self.writer.prefix(self.parts)
-        self._gather(blocks, buf)
-        if self.counts is not None:
-            kv_byte_histogram(buf.pages, self.counts)
-            self.counts.zero_()
-        self._store(blocks, ids, buf)
+        if self.writer is not None:
+            buf = self.writer.prefix(self.parts)
+            self._gather(blocks, buf)
+            if self.counts is not None:
+                kv_byte_histogram(buf.pages, self.counts)
+                self.counts.zero_()
+            self._store(blocks, ids, buf)
+        if self._direct_write is not None:
+            # Before calibration the eight-bit placeholder forces a raw page.
+            self._direct_write(blocks, ids)
         self.load(blocks, ids, layer_ready=lambda _: None)
 
     def write_back(self, pairs: torch.Tensor, tail_ids: torch.Tensor) -> None:
@@ -340,7 +358,17 @@ class HuffmanPool:
             logger.info(
                 f"Host Huffman codebook installed after sampling {self.sampled_pages} pages"
             )
-        for blocks, ids, buf in self._chunks(pairs, tail_ids, self.writer):
+        # Sampling needs gathered pages. Use the same writer for every chunk
+        # even if the table becomes ready while the batch is in flight.
+        calibrated = self.calibrator is None or (
+            self.sampled_pages == self.calibrator.target_pages and self._pending is None
+        )
+        for blocks, ids in self._chunks(pairs, tail_ids):
+            if calibrated and self._direct_write is not None:
+                self._direct_write(blocks, ids)
+                continue
+            assert self.writer is not None
+            buf = self.writer.prefix(len(ids))
             self._gather(blocks, buf)
             self._observe(buf.pages)
             self._store(blocks, ids, buf)
@@ -362,7 +390,8 @@ class HuffmanPool:
                 if first == 0
                 else min(self.layers_per_chunk, len(self.consumers) - first)
             )
-            for blocks, ids, buf in self._chunks(pairs, tail_ids, self.reader):
+            for blocks, ids in self._chunks(pairs, tail_ids):
+                buf = self.reader.prefix(len(ids))
                 huffman_host(
                     buf.pages,
                     blocks,

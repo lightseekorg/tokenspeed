@@ -26,10 +26,14 @@ import json
 import logging
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
+from tokenspeed_kernel.ops.tuning import is_warming_up
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_format_signature
 from torch import nn
 
 from tokenspeed.runtime.configs.qwen4_exp_config import (
@@ -41,9 +45,12 @@ from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     BreakableCapture,
     current_forward_ctx,
+    current_valid_rows,
 )
 from tokenspeed.runtime.execution.context import ForwardContext
+from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.layers.attention.linear.layernorm_gated import rmsnorm_fn
+from tokenspeed.runtime.layers.dense.unquant import UnquantizedLinearMethod
 from tokenspeed.runtime.layers.hyperconnection import (
     GatedResidualSimple,
     HyperConnectionConfig,
@@ -87,6 +94,7 @@ from tokenspeed.runtime.models.qwen4_exp_monokernel import (
 from tokenspeed.runtime.moe.expert_location import ModelConfigForExpertLocation
 from tokenspeed.runtime.utils import add_prefix
 from tokenspeed.runtime.utils.cuda_stream import StreamFork
+from tokenspeed.runtime.utils.device_stream import is_current_stream_capturing
 from tokenspeed.runtime.utils.env import global_server_args_dict
 
 logger = logging.getLogger(__name__)
@@ -147,6 +155,30 @@ class _Qwen4ExpRMSNormGated(nn.Module):
         if z is not None:
             value = value * torch.sigmoid(z.float()).unflatten(-1, (-1, head_dim))
         return (value * self.weight.float()).flatten(-2).to(input_dtype)
+
+
+@dataclass(frozen=True)
+class _FP8Prefill:
+    project: Callable[[torch.Tensor], torch.Tensor]
+
+    def __call__(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor | None:
+        valid_rows = current_valid_rows()
+        rows = hidden_states.shape[0] if valid_rows is None else valid_rows
+        if (
+            rows > 8192
+            and ctx.forward_mode == ForwardMode.EXTEND
+            and (not ctx.is_prefill_graph_dummy or is_warming_up())
+            and BreakableCapture.current() is None
+            and not is_current_stream_capturing(hidden_states.device)
+        ):
+            projected = self.project(hidden_states)
+            # A startup dummy only warms FP8. The regular projection must still
+            # run so FlashInfer can tune the BF16 GEMMs that decode uses.
+            if not ctx.is_prefill_graph_dummy:
+                return projected
+        return None
 
 
 class _Qwen4ExpDecoderMixin:
@@ -379,6 +411,7 @@ class Qwen4ExpAttentionDecoderLayer(
         nn.Module.__init__(self)
         self.config = config
         self.enable_fp8_attn_proj = enable_fp8_attn_proj
+        self.prefill_input: _FP8Prefill | None = None
         self.mapping = mapping
         self._init_attention(config, mapping, layer_id, quant_config, prefix)
         self.is_moe = _qwen4_exp_uses_sparse_moe(config)
@@ -401,7 +434,7 @@ class Qwen4ExpAttentionDecoderLayer(
             dense_batch_invariant=False,
             query_sharded=False,
         )
-        # FP8 projections keep their packed serial path.
+        # FP8 prefill leaves verify overlap intact. Packed FP8 stays serial.
         self.qsa_fork = StreamFork(None if enable_fp8_attn_proj else alt_stream)
         self.indexer = None
         if getattr(config, "indexer_n_heads", None) is not None:
@@ -432,6 +465,15 @@ class Qwen4ExpAttentionDecoderLayer(
             and self.indexer.can_overlap(ctx, num_rows=hidden_states.shape[0])
         )
 
+    def _project_attention_input(
+        self, hidden_states: torch.Tensor, ctx: ForwardContext
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        if self.prefill_input is not None:
+            qkv = self.prefill_input(hidden_states, ctx)
+            if qkv is not None:
+                return self._split_qkv(qkv)
+        return self._project_qkv(hidden_states)
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -453,7 +495,7 @@ class Qwen4ExpAttentionDecoderLayer(
                     selected_slots = self.indexer.forward_projected(
                         raw_q, token_k, positions, ctx
                     )
-            q, k, v, gate = self._project_qkv(hidden_states)
+            q, k, v, gate = self._project_attention_input(hidden_states, ctx)
             if overlap:
                 # Prologue remains the sole owner of head transforms and KV
                 # writes. Core attention below consumes its prepared query.
@@ -579,13 +621,52 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if getattr(layer, "indexer", None) is not None
         )
 
+    def _prepare_fp8_inputs(self) -> None:
+        prepare = select_kernel(
+            "gemm",
+            "prepare_fp8_prefill",
+            dense_format_signature(("x", "weight"), (torch.bfloat16, torch.bfloat16)),
+        )
+        for layer in self.layers:
+            if isinstance(layer, Qwen4ExpLinearDecoderLayer):
+                owner = layer.linear_attn
+                if owner._split_in_proj:
+                    raise ValueError(
+                        "FP8 prefill requires a merged GDN input projection"
+                    )
+                linear = owner.in_proj_qkvzba
+            else:
+                owner = layer
+                linear = layer.qkv_proj
+            if (
+                not isinstance(linear.quant_method, UnquantizedLinearMethod)
+                or linear.weight.dtype != torch.bfloat16
+                or linear.bias is not None
+                or linear.gather_output
+            ):
+                raise ValueError(
+                    "FP8 prefill requires local, bias-free BF16 projections"
+                )
+            owner.prefill_input = _FP8Prefill(prepare(linear.weight))
+
     def prepare_prefill_weights(self) -> None:
-        """Pack the HC sites that consume a combined residual on this rank."""
+        """Prepare target-only prefill weights after checkpoint postprocessing."""
+        fp8 = self.config.enable_fp8_prefill
         if (
             global_server_args_dict["numerics"] != "auto"
             or torch.are_deterministic_algorithms_enabled()
         ):
+            if fp8:
+                raise ValueError(
+                    "FP8 prefill requires auto numerics without determinism"
+                )
             return
+        if fp8:
+            if global_server_args_dict["batch_invariant_collectives"]:
+                raise ValueError(
+                    "FP8 prefill is incompatible with --batch-invariant-collectives"
+                )
+            self._prepare_fp8_inputs()
         sites = []
         for layer_id, layer in enumerate(self.layers):
             if layer_id and layer.can_combine_before_attention():
@@ -948,8 +1029,8 @@ def load_qwen4_exp_weights(
     return loaded
 
 
-class _Qwen4ExpAuxCaptureMixin:
-    """EAGLE3/DFLASH tap capture shared by the Qwen4-Exp entry classes.
+class _Qwen4ExpTargetMixin:
+    """Shared target weight and EAGLE3/DFLASH tap handling.
 
     A checkpoint names target layer ``i``; its tap is the attention input of
     layer ``i + 1`` (``_capture_attention_input``). The last layer has no
@@ -957,6 +1038,13 @@ class _Qwen4ExpAuxCaptureMixin:
     """
 
     supports_aux_capture = True
+
+    def weight_update_rejection(self, *, distributed: bool) -> str | None:
+        if self.model is not None and self.model.config.enable_fp8_prefill:
+            return (
+                "FP8 prefill uses a frozen projection copy. Restart to change weights."
+            )
+        return super().weight_update_rejection(distributed=distributed)
 
     def require_aux_capture(self) -> None:
         super().require_aux_capture()
@@ -979,7 +1067,7 @@ class _Qwen4ExpAuxCaptureMixin:
         return super()._capture_indices(draft, layer_ids)
 
 
-class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
+class Qwen4ExpForCausalLM(_Qwen4ExpTargetMixin, BaseCausalLM):
     """Text-only Qwen4-Exp entry class."""
 
     supports_packed_verify = False
@@ -1026,7 +1114,7 @@ class Qwen4ExpForCausalLM(_Qwen4ExpAuxCaptureMixin, BaseCausalLM):
 
 
 class Qwen4ExpForConditionalGeneration(
-    _Qwen4ExpAuxCaptureMixin, Qwen3_5ForConditionalGeneration
+    _Qwen4ExpTargetMixin, Qwen3_5ForConditionalGeneration
 ):
     """Multimodal Qwen4-Exp entry class using the Qwen3.5 vision tower."""
 

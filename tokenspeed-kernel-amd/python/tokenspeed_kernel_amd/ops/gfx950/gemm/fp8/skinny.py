@@ -322,6 +322,55 @@ def gluon_mm_fp8_skinny_gfx950(
     )
 
 
+@gluon.jit
+def sum_scaled_parts(
+    partial_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    row,
+    column,
+    M,
+    N: gl.constexpr,
+    PARTIAL_M: gl.constexpr,
+    SPLIT_K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """The FP32 tile ``[BLOCK_M, BLOCK_N]`` of C at ``(row, column)``.
+
+    Sums the ``[SPLIT_K, PARTIAL_M, N]`` partials in split order, then scales
+    the sum by ``a_scale[row] * b_scale[column]``. Rows past ``M`` are zero.
+    Every kernel that reads the partials calls this, so that all of them round
+    alike.
+    """
+    offs_m = gl.arange(0, BLOCK_M, gl.SliceLayout(1, layout))
+    offs_n = gl.arange(0, BLOCK_N, gl.SliceLayout(0, layout))
+    row_mask = (row + offs_m) < M
+    mask = row_mask[:, None]
+    offsets = offs_m[:, None] * N + offs_n[None, :]
+    base = gl.multiple_of(partial_ptr + row * N + column, _POINTER_ALIGN_BYTES)
+    total = cdna4.buffer_load(ptr=base, offsets=offsets, mask=mask, other=0.0)
+    for s in gl.static_range(1, SPLIT_K):
+        total += cdna4.buffer_load(
+            ptr=gl.multiple_of(base + s * (PARTIAL_M * N), _POINTER_ALIGN_BYTES),
+            offsets=offsets,
+            mask=mask,
+            other=0.0,
+        )
+    # The scales apply after the split sum: one rounding order for every M.
+    a_scale = cdna4.buffer_load(
+        ptr=gl.multiple_of(a_scale_ptr + row, _POINTER_ALIGN_BYTES),
+        offsets=offs_m,
+        mask=row_mask,
+        other=0.0,
+    )
+    b_scale = cdna4.buffer_load(
+        ptr=gl.multiple_of(b_scale_ptr + column, _POINTER_ALIGN_BYTES), offsets=offs_n
+    )
+    return total * a_scale[:, None] * b_scale[None, :]
+
+
 @gluon.jit(
     launch_metadata=_reduce_launch_metadata,
     do_not_specialize=("M", "partial_ptr", "a_scale_ptr", "b_scale_ptr", "c_ptr"),
@@ -351,34 +400,25 @@ def gluon_mm_fp8_skinny_reduce_gfx950(
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0])
     offs_m = gl.arange(0, REDUCE_M, gl.SliceLayout(1, layout))
     offs_n = gl.arange(0, REDUCE_N, gl.SliceLayout(0, layout))
-    row_mask = (row + offs_m) < M
-    mask = row_mask[:, None]
-    offsets = offs_m[:, None] * N + offs_n[None, :]
-    base = gl.multiple_of(partial_ptr + row * N + column, _POINTER_ALIGN_BYTES)
-    total = cdna4.buffer_load(ptr=base, offsets=offsets, mask=mask, other=0.0)
-    for s in gl.static_range(1, SPLIT_K):
-        total += cdna4.buffer_load(
-            ptr=gl.multiple_of(base + s * (PARTIAL_M * N), _POINTER_ALIGN_BYTES),
-            offsets=offsets,
-            mask=mask,
-            other=0.0,
-        )
-    # The scales apply after the split sum: one rounding order for every M.
-    a_scale = cdna4.buffer_load(
-        ptr=gl.multiple_of(a_scale_ptr + row, _POINTER_ALIGN_BYTES),
-        offsets=offs_m,
-        mask=row_mask,
-        other=0.0,
+    total = sum_scaled_parts(
+        partial_ptr,
+        a_scale_ptr,
+        b_scale_ptr,
+        row,
+        column,
+        M,
+        N,
+        PARTIAL_M,
+        SPLIT_K,
+        REDUCE_M,
+        REDUCE_N,
+        layout,
     )
-    b_scale = cdna4.buffer_load(
-        ptr=gl.multiple_of(b_scale_ptr + column, _POINTER_ALIGN_BYTES), offsets=offs_n
-    )
-    total = total * a_scale[:, None] * b_scale[None, :]
     cdna4.buffer_store(
         ptr=gl.multiple_of(c_ptr + row.to(gl.int64) * N + column, _POINTER_ALIGN_BYTES),
         offsets=offs_m[:, None] * N + offs_n[None, :],
         stored_value=total.to(c_ptr.dtype.element_ty),
-        mask=mask,
+        mask=((row + offs_m) < M)[:, None],
     )
 
 
@@ -437,6 +477,96 @@ def supports_gluon_mm_fp8_skinny_gfx950(M: int, N: int, K: int) -> bool:
     return config is not None and SKINNY_FP8_MIN_M <= M <= config[1]
 
 
+def _check_operands(
+    A: torch.Tensor, A_scales: torch.Tensor, B: torch.Tensor, B_scales: torch.Tensor
+) -> tuple[int, int, int]:
+    """Check the GEMM operands of both launchers; returns ``(M, N, K)``."""
+    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
+        raise ValueError(
+            f"skinny FP8 GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
+        )
+    M, K = A.shape
+    N = B.shape[0]
+    if A.dtype != _FP8 or B.dtype != _FP8:
+        raise TypeError(
+            f"skinny FP8 GEMM expects E4M3 codes, got {A.dtype=} {B.dtype=}"
+        )
+    if (
+        not A.is_cuda
+        or B.device != A.device
+        or A_scales.device != A.device
+        or B_scales.device != A.device
+    ):
+        raise ValueError(
+            f"skinny FP8 GEMM expects operands on one GPU, got {A.device} {B.device}"
+        )
+    if (
+        A_scales.dtype != torch.float32
+        or B_scales.dtype != torch.float32
+        or A_scales.numel() != M
+        or B_scales.numel() != N
+        or not A_scales.is_contiguous()
+        or not B_scales.is_contiguous()
+    ):
+        raise ValueError("skinny FP8 GEMM expects contiguous FP32 [M] and [N] scales")
+    if not supports_gluon_mm_fp8_skinny_gfx950(M, N, K):
+        raise ValueError(f"skinny FP8 GEMM has no config for M={M}, N={N}, K={K}")
+    if not A.is_contiguous() or not B.is_contiguous():
+        raise ValueError("skinny FP8 GEMM expects contiguous activations and weight")
+    _check_aligned(A=A, A_scales=A_scales, B=B, B_scales=B_scales)
+    return M, N, K
+
+
+def _launch_parts(
+    A: torch.Tensor, B: torch.Tensor, M: int, N: int, K: int
+) -> tuple[torch.Tensor, int]:
+    split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
+    num_tiles = N // SKINNY_FP8_BLOCK_N
+    partials = _get_partial_scratch(
+        A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
+    )
+    row_tile = next(tile for tile in SKINNY_FP8_ROW_TILES if M <= tile)
+    gluon_mm_fp8_skinny_gfx950[(num_tiles * split_k,)](
+        A,
+        B,
+        partials,
+        M,
+        *_main_constexprs(N, K, row_tile),
+        num_warps=_main_warps(row_tile),
+    )
+    return partials, split_k
+
+
+def gluon_mm_fp8_skinny_split_k_gfx950(N: int, K: int) -> int:
+    """The split count of the skinny FP8 GEMM for a configured ``[N, K]``."""
+    return _SKINNY_FP8_CONFIGS[(N, K)][0]
+
+
+def launch_gluon_mm_fp8_skinny_parts_gfx950(
+    A: torch.Tensor,
+    A_scales: torch.Tensor,
+    B: torch.Tensor,
+    B_scales: torch.Tensor,
+) -> tuple[torch.Tensor, int]:
+    """Run the K slices of :func:`launch_gluon_mm_fp8_skinny_gfx950` only.
+
+    For a caller that adds the parts and applies the scales in its own launch,
+    in split order as the reduce does. The operands are checked as there.
+
+    Args:
+        A, A_scales, B, B_scales: As :func:`launch_gluon_mm_fp8_skinny_gfx950`
+            takes them.
+
+    Returns:
+        The unscaled FP32 parts, laid out as
+        ``gluon_mm_fp8_skinny_reduce_gfx950`` reads them, and the split count.
+        They sit in the stream's part scratch (``_get_partial_scratch``), which
+        the next skinny GEMM on the stream overwrites.
+    """
+    M, N, K = _check_operands(A, A_scales, B, B_scales)
+    return _launch_parts(A, B, M, N, K)
+
+
 def launch_gluon_mm_fp8_skinny_gfx950(
     A: torch.Tensor,
     A_scales: torch.Tensor,
@@ -459,33 +589,7 @@ def launch_gluon_mm_fp8_skinny_gfx950(
     Returns:
         ``[M, N]`` BF16 ``(A * A_scales) @ (B * B_scales).T``.
     """
-    if A.ndim != 2 or B.ndim != 2 or A.shape[1] != B.shape[1]:
-        raise ValueError(
-            f"skinny FP8 GEMM expects [M, K] x [N, K], got {A.shape} {B.shape}"
-        )
-    M, K = A.shape
-    N = B.shape[0]
-    if A.dtype != _FP8 or B.dtype != _FP8:
-        raise TypeError(
-            f"skinny FP8 GEMM expects E4M3 codes, got {A.dtype=} {B.dtype=}"
-        )
-    if not A.is_cuda or B.device != A.device:
-        raise ValueError(
-            f"skinny FP8 GEMM expects inputs on one GPU, got {A.device} {B.device}"
-        )
-    if (
-        A_scales.dtype != torch.float32
-        or B_scales.dtype != torch.float32
-        or A_scales.numel() != M
-        or B_scales.numel() != N
-        or not A_scales.is_contiguous()
-        or not B_scales.is_contiguous()
-    ):
-        raise ValueError("skinny FP8 GEMM expects contiguous FP32 [M] and [N] scales")
-    if not supports_gluon_mm_fp8_skinny_gfx950(M, N, K):
-        raise ValueError(f"skinny FP8 GEMM has no config for M={M}, N={N}, K={K}")
-    if not A.is_contiguous() or not B.is_contiguous():
-        raise ValueError("skinny FP8 GEMM expects contiguous activations and weight")
+    M, N, K = _check_operands(A, A_scales, B, B_scales)
     if out is None:
         out = torch.empty((M, N), dtype=torch.bfloat16, device=A.device)
     elif (
@@ -497,21 +601,9 @@ def launch_gluon_mm_fp8_skinny_gfx950(
         raise ValueError(
             f"skinny FP8 GEMM out must be contiguous [{M}, {N}] BF16 on {A.device}"
         )
-    split_k, _ = _SKINNY_FP8_CONFIGS[(N, K)]
+    _check_aligned(out=out)
+    partials, _ = _launch_parts(A, B, M, N, K)
     num_tiles = N // SKINNY_FP8_BLOCK_N
-    _check_aligned(A=A, A_scales=A_scales, B=B, B_scales=B_scales, out=out)
-    partials = _get_partial_scratch(
-        A.device, num_tiles, split_k, SKINNY_FP8_BLOCK_N, SKINNY_FP8_PARTIAL_M
-    )
-    row_tile = next(tile for tile in SKINNY_FP8_ROW_TILES if M <= tile)
-    gluon_mm_fp8_skinny_gfx950[(num_tiles * split_k,)](
-        A,
-        B,
-        partials,
-        M,
-        *_main_constexprs(N, K, row_tile),
-        num_warps=_main_warps(row_tile),
-    )
     gluon_mm_fp8_skinny_reduce_gfx950[(-(-M // SKINNY_FP8_REDUCE_M) * num_tiles,)](
         partials, A_scales, B_scales, out, M, *_reduce_constexprs(N, K), num_warps=4
     )

@@ -39,7 +39,10 @@ import torch.multiprocessing as mp
 from tokenspeed.runtime.distributed.mapping import Mapping
 from tokenspeed.runtime.moe import expert_location
 from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
-from tokenspeed.runtime.moe.expert_location_updater import ExpertLocationUpdater
+from tokenspeed.runtime.moe.expert_location_updater import (
+    ExpertLocationUpdater,
+    _fabric_sends,
+)
 from tokenspeed.runtime.moe.expert_rebalance import plan_slot_moves
 
 NUM_LAYERS = 2
@@ -98,11 +101,12 @@ def _placement(old_map, ep_rank, ep_rank_nodes, *, local_rows=False, windowed=Fa
     return placement
 
 
-def _single_layer_updater(placement, tensors, group=None):
+def _single_layer_updater(placement, tensors, group=None, *, cpu_group=None):
     return ExpertLocationUpdater(
         placement,
         {0: tensors},
         process_group=group,
+        cpu_group=cpu_group,
         peer_ranks=range(placement.ep_size),
         ep_rank=placement.ep_rank,
         all_to_all_ep=True,
@@ -115,12 +119,12 @@ def _moves(old_map, new_map, placement):
     return {
         layer: plan_slot_moves(
             old_map[layer],
-            new_map[layer],
+            row,
             ep_rank=placement.ep_rank,
             ep_rank_nodes=placement.ep_rank_nodes,
             num_local=placement.num_local_physical_experts,
         )
-        for layer in range(placement.num_layers)
+        for layer, row in enumerate(new_map)
     }
 
 
@@ -285,6 +289,50 @@ _NEW = torch.tensor(
 _NODES = (0, 0, 1, 1)
 
 
+@pytest.mark.parametrize(
+    "old,new",
+    [(_OLD, _NEW), (_NEW, _OLD), (_OLD, _OLD), (_OLD, _OLD.flip((1,)))],
+)
+def test_fabric_sends_match_staging_slots(old, new):
+    """Match each push to its receiver, including same-card staging."""
+    sent, expected = [], []
+    for rank in range(len(_NODES)):
+        p = _placement(old, rank, _NODES)
+        local = p.num_local_physical_experts
+        for layer, plan in _moves(old, new, p).items():
+            for src, peer, dst in _fabric_sends(p, layer, new[layer], plan):
+                assert old[layer, rank * local + src] == new[layer, peer * local + dst]
+                sent.append((layer, rank, peer, dst))
+            expected.extend((layer, peer, rank, dst) for dst, peer in plan.recv)
+            expected.extend((layer, rank, rank, dst) for dst, _ in plan.local_copy)
+    assert sorted(sent) == sorted(expected)
+
+
+def _check_fabric_mapping(group):
+    """A failure before or after handle exchange must reach every EP peer."""
+    from tokenspeed_kernel.ops.communication.expert_exchange import (
+        ExpertExchangeWorkspace,
+    )
+
+    def map_rows(bounds, row_bytes, *, rank, granularity, exchange_handles):
+        if rank == 0 and failure == "export":
+            raise RuntimeError("local export failed")
+        handles = exchange_handles(b"handle")
+        if rank == 1 and failure == "import":
+            raise RuntimeError("peer import failed")
+        return torch.empty((len(handles), row_bytes), dtype=torch.uint8), row_bytes
+
+    allocator = mock.Mock(granularity=128, map_rows=map_rows)
+    workspace = ExpertExchangeWorkspace(allocator, group, 256)
+    for failure in ("export", "import"):
+        assert not workspace.try_map()
+        assert workspace.rows is None
+    failure = None
+    workspace.restore()
+    assert workspace.rows.shape == (group.size(), 256)
+    workspace.close()
+
+
 def _worker(rank, rendezvous):
     dist.init_process_group(
         "gloo",
@@ -295,6 +343,7 @@ def _worker(rank, rendezvous):
     )
     try:
         group = dist.new_group(list(range(4)), backend="gloo")
+        _check_fabric_mapping(group)
         placement = _placement(_OLD, rank, _NODES)
         weights = _weights(placement)
         updater = ExpertLocationUpdater(

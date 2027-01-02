@@ -25,9 +25,11 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel.ops.residual import (
+    mhc_shifted_supports_elided_y_bf16,
     prepare_mhc_decode_weight,
     try_mhc_decode_boundary,
     try_mhc_decode_boundary_quantize_fp8,
+    try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
 from tokenspeed_kernel.ops.residual._cute_dsl.mhc import (
     _FORMAT,
@@ -237,3 +239,33 @@ def test_shifted_mhc_overrides_reject_incompatible_weight_contracts():
                     canonical_sig,
                     features=frozenset({"canonical_mhc_boundary"}),
                 )
+
+
+def test_shifted_mhc_optional_y_bf16_contract_declines_prepared_weights():
+    """Verify prepared weights and missing optional_y_bf16 kernels decline."""
+    rows, hidden = 4, 1024
+    prepared_weight = torch.zeros((2, 24, 4 * hidden), dtype=torch.bfloat16)
+    residual = torch.zeros((rows, 4, hidden), dtype=torch.bfloat16)
+    fp32_weight = torch.zeros((24, 4 * hidden), dtype=torch.float32)
+    assert not mhc_shifted_supports_elided_y_bf16(residual, prepared_weight)
+    # Non-BF16 residuals have no optional_y_bf16 kernel and must return False
+    # cleanly via NoKernelFoundError rather than raising.
+    fp16_residual = torch.zeros((rows, 4, hidden), dtype=torch.float16)
+    assert not mhc_shifted_supports_elided_y_bf16(fp16_residual, fp32_weight)
+    result = try_mhc_shifted_post_pre_norm_quantize_fp8(
+        torch.zeros((rows, hidden), dtype=torch.bfloat16),
+        residual,
+        torch.ones((rows, 4), dtype=torch.float32),
+        torch.ones((rows, 4), dtype=torch.float32),
+        torch.ones((rows, 4, 4), dtype=torch.float32),
+        prepared_weight,
+        torch.ones((3,), dtype=torch.float32),
+        torch.zeros((24,), dtype=torch.float32),
+        1e-20,
+        1e-6,
+        20,
+        torch.ones((hidden,), dtype=torch.bfloat16),
+        1e-5,
+        store_y_bf16=False,
+    )
+    assert result is None

@@ -333,17 +333,36 @@ def _one_round_rows(
     return n * (_cluster_capacity_hint(index, stream, split_k) // clusters)
 
 
-def _streams_in_one_round(
+def _streaming_tiles(
     rows: int, hc_count: int, hidden_size: int, lowrank: int, projection_rows: int
-) -> bool:
-    """Whether the SM107 streaming tactic has enough token tiles and one round."""
-    split_k, m, n, _ = _SM107_HC_STREAM_TILES
+) -> tuple[int, int, int, int] | None:
+    """Select an SM107 streaming tile that fits in one resident round."""
+    split_k, m, n, stages = _SM107_HC_STREAM_TILES
+    tiles = (rows + n - 1) // n
+    if tiles < _SM107_HC_STREAM_MIN_TILES:
+        return None
+
     groups = _SM107_HC_STREAM_GROUPS
     pipes, _, _ = _local_pipeline_parameters(n, hc_count, hidden_size, lowrank, groups)
-    tiles = (rows + n - 1) // n
-    return tiles >= _SM107_HC_STREAM_MIN_TILES and rows <= _one_round_rows(
-        projection_rows, split_k, m, n, groups, pipes
-    )
+    if rows <= _one_round_rows(projection_rows, split_k, m, n, groups, pipes):
+        return _SM107_HC_STREAM_TILES
+
+    # With injection, N96 beat split-K at 288 and 320 rows with four
+    # resident workers. Require one round for the entire tuned range.
+    tuned_max_rows = 320
+    if (
+        (hc_count, hidden_size, lowrank) == (4, 2560, 320)
+        and projection_rows == lowrank + hc_count
+        and 257 <= rows <= tuned_max_rows
+    ):
+        n = 96
+        pipes, _, _ = _local_pipeline_parameters(
+            n, hc_count, hidden_size, lowrank, groups
+        )
+        resident_rows = _one_round_rows(projection_rows, split_k, m, n, groups, pipes)
+        if resident_rows >= tuned_max_rows:
+            return split_k, m, n, stages
+    return None
 
 
 def _tactic(rows: int, projection_rows: int):
@@ -825,7 +844,7 @@ def _model_tactic(
     if measured_limit is not None and 32 < rows <= 64 and tactic == _HC_S4_N16:
         tactic = _HC_S8_N32
     split_k, m, n, lp, lb, stages, f = tactic
-    streams = False
+    stream_tiles = None
     if sm107_large_start is not None and 16 < rows <= 64 and tactic == _HC_S8_N32:
         # Both projections fit in the six resident 16-CTA clusters.
         split_k, n = 16, 32 if rows <= 32 else 64
@@ -833,13 +852,13 @@ def _model_tactic(
         for first, last, generic, otherwise in _SM107_HC_ROW_TILES:
             if rows < first or (last is not None and rows > last) or tactic != generic:
                 continue
-            streams = _streams_in_one_round(
+            stream_tiles = _streaming_tiles(
                 rows, hc_count, hidden_size, lowrank, projection_rows
             )
             one_round = _SM107_HC_ONE_ROUND_TILES
-            if streams:
+            if stream_tiles is not None:
                 # Up waits per activation K tile instead of one global READY.
-                split_k, m, n, stages = _SM107_HC_STREAM_TILES
+                split_k, m, n, stages = stream_tiles
             elif rows <= _one_round_rows(projection_rows, *one_round[:3], 1, 1):
                 split_k, m, n, stages = one_round
             elif otherwise is not None:
@@ -858,7 +877,7 @@ def _model_tactic(
         and not wide_native
         else _reduction_groups(hc_count, hidden_size, lowrank)
     )
-    if streams:
+    if stream_tiles is not None:
         reduction_groups = _SM107_HC_STREAM_GROUPS
     if wide_native:
         n = 96 if rows <= 96 else 128 if rows <= 128 else 192 if rows <= 192 else 256

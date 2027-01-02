@@ -996,7 +996,9 @@ def _executor(rounds: _Rounds) -> SimpleNamespace:
         ),
         config=SimpleNamespace(max_req_pool_size=POOL - 1),
         input_buffers=SimpleNamespace(
-            all_extends_mid_chunk=False, reset_row_slots=lambda: None
+            all_extends_mid_chunk=False,
+            reset_row_slots=lambda: None,
+            mark_tails_dirty=lambda **_: None,
         ),
         tree_spec=None,
         _active_multimodal_context=None,
@@ -1386,7 +1388,7 @@ def test_a_narrower_verify_of_a_batch_pads_each_requests_rows() -> None:
         )
 
 
-class _GraphBackend:
+class _GraphBackend(_NoCacheBackend):
     """The target attention backend's decode graph hooks: one variant, and
     no metadata (the stand-in target reads none)."""
 

@@ -792,19 +792,47 @@ class ForwardStepRunner:
         # The tables name no arena; only the graphs and their pool go.
         global_graph_memory_pool = None
 
-    def _cuda_graph_capture_plans(self, bs: int) -> tuple[DecodeGraphCapturePlan, ...]:
-        sampler_variants = (CUDA_GRAPH_VARIANT_DEFAULT,)
-        if self.sampling_backend is not None:
-            sampler_variants = tuple(
-                dict.fromkeys(
-                    (
-                        CUDA_GRAPH_VARIANT_DEFAULT,
-                        *self.sampling_backend.cuda_graph_capture_variants(
-                            self.max_tokens_per_req
-                        ),
-                    )
+    def sampler_capture_variants(self) -> tuple[str, ...]:
+        """Declared decode sampling variants for capture and eager warmup."""
+        if self.sampling_backend is None:
+            return (CUDA_GRAPH_VARIANT_DEFAULT,)
+        return tuple(
+            dict.fromkeys(
+                (
+                    CUDA_GRAPH_VARIANT_DEFAULT,
+                    *self.sampling_backend.cuda_graph_capture_variants(
+                        self.max_tokens_per_req
+                    ),
                 )
             )
+        )
+
+    def warmup_eager_sampling_variants(self, logits: torch.Tensor | None) -> None:
+        """Warm non-default decode sampling variants when CUDA graphs are disabled.
+
+        When CUDA graphs are enabled, ``capture()`` already warms every declared
+        variant without duplicate compilation.
+        """
+        if not self.disable or self.sampling_backend is None:
+            return
+        draft_probs = (
+            self.runtime_states.draft_probs if self.runtime_states is not None else None
+        )
+        draft_q = (
+            self.runtime_states.future_draft_q
+            if self.runtime_states is not None
+            else None
+        )
+        self.sampling_backend.warmup_verify_sampling(
+            logits,
+            num_tokens_per_req=self.max_tokens_per_req,
+            draft_probs=draft_probs,
+            draft_q=draft_q,
+            variants=self.sampler_capture_variants(),
+        )
+
+    def _cuda_graph_capture_plans(self, bs: int) -> tuple[DecodeGraphCapturePlan, ...]:
+        sampler_variants = self.sampler_capture_variants()
         drafter = self.drafter
         full_query_tokens = bs * self.max_tokens_per_req
         query_capacities = (
@@ -1150,6 +1178,7 @@ class ForwardStepRunner:
             # Keep warmup seq_lens >= q_len_per_req so no query row gets an
             # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
             self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+            self.input_buffers.mark_tails_dirty(bs=bs)
             self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
             run_once()
             # Finish stateful kernels before resetting the sampler.
@@ -1334,6 +1363,7 @@ class ForwardStepRunner:
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+                self.input_buffers.mark_tails_dirty(bs=bs)
                 self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
                 self._capture_forward(bs, ctx, sampling_info)
                 self.device_module.synchronize()
@@ -1502,6 +1532,7 @@ class ForwardStepRunner:
             _refresh_draft()
             verify_layout = resolve_verify_layout()
 
+        self.attn_backend.arm_async_decode_prep()
         self.attn_backend.refresh_decode_metadata(
             padded_bs,
             actual_bs,
@@ -1904,6 +1935,7 @@ class ForwardStepRunner:
                         self.drafter.mark_packed_verify_rows(
                             self._expert_load_rows.rows(query_tokens), bs=bs
                         )
+                    self._expert_load_rows.mark_dirty(query_tokens)
                 elif self.dp_local_graph:
                     self._expert_load_rows.mark_local(
                         query_tokens, bs * self.max_tokens_per_req
@@ -1938,6 +1970,7 @@ class ForwardStepRunner:
                 live_requests[0].fill_(bs)
                 live_requests[1].fill_(padded_bs)
             try:
+                self.attn_backend.wait_pending_decode_prep()
                 if captured.state_commit is not None:
                     captured.state_commit.prepare_replay()
                 with (
@@ -1966,11 +1999,19 @@ class ForwardStepRunner:
                 if self._expert_load_rows is not None:
                     self._expert_load_rows.clear()
                 if padded_bs != bs:
+                    if self.config.spec_draft_tree:
+                        # _compact_accepted_tree shifts positions_buf for
+                        # padding rows inside the captured graph; force the
+                        # next pure-decode step to scrub the padded tail.
+                        self.input_buffers.mark_tails_dirty(
+                            num_tokens=padded_bs * self.max_tokens_per_req
+                        )
                     ctx.bs = bs
                     ctx.output_layout = live_output_layout
 
             result = live_graph_outputs(captured.outputs, bs, self.max_tokens_per_req)
         else:
+            self.attn_backend.wait_pending_decode_prep()
             result = self._forward_func(bs=bs, ctx=ctx, sampling_info=sampling_info)
 
         # Adaptive graphs can commit through their layout even without a

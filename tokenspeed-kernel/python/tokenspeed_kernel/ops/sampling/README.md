@@ -1,5 +1,77 @@
 # Sampling kernels
 
+## DeepInfer discrete sampling
+
+`plan_deepinfer(device, vocab, width)` in `sampling.deepinfer` selects the
+`sampling/deepinfer_sample` operator. NVIDIA SM90 and Blackwell use
+`cute_dsl_deepinfer_sample`; Ascend and AMD use `triton_deepinfer_sample`.
+The portable implementation shares its math, Philox, integer draws and interval
+pairing across Ascend and AMD. It does not invoke another sampling backend.
+CuTe code is loaded only after selection. Triton is loaded through `_triton.py`.
+The algorithms derive from DeepInfer revision
+`cdd32f0ce5827ccdb817745d961d27c5353ec61e`; the upstream notice and Apache 2.0
+license live under `thirdparty/deepinfer`.
+
+The kernel takes contiguous FP32 `[rows, vocab]` logits, FP32 temperatures and
+TopP, int32 TopK, and int64 seeds and logical positions. All vectors have `rows`
+entries on the same device. Optional FP32 `max_gaps` supplies Min-P logit-gap
+bounds; omission disables Min-P. `draft_probs`, `draft_ids` and `verify` must be
+supplied together or all absent: FP32 `[rows, vocab]`, int32 `[rows]`, and bool
+`[rows]`. The required `eos_token_id` is in `[0, vocab)`. Outputs are int32 token
+IDs, FP32 probabilities and optional bool verification acceptance.
+
+Inputs must exclude NaN and positive infinity. Temperatures are finite and
+nonnegative; zero is greedy. TopK outside `(0, vocab)` disables TopK. Stable
+logit order prefers the lowest token ID. TopP uses full-softmax integer mass
+before TopK and Min-P intersect the retained prefix. Log-domain normalization,
+explicit FP32 FMA, the fixed reduction order, and exponential coefficients
+preserve the translated arithmetic. AMD uses native FMA and disables implicit
+FP32 fusion. Ascend retains its compensated vector FMA.
+
+Each emitted probability has integer weight
+`min(floor(probability * 2**31), 2**31 - 1)`. Philox draws by rejection modulo
+actual mass. Draft verification pairs intervals in the same integer prefix
+tree. Draft rows must be finite and nonnegative, and their selected candidate
+must be in range with positive quantized weight. Quantized row totals must be
+at most 3,000,000,000 so signed int64 pairing products fit. Callers validate
+externally supplied draft rows before staging them; kernels do not scan host
+payloads. Inactive verification rows do not read their draft candidate.
+An all-negative-infinity target row emits EOS, one-hot probabilities and false
+acceptance. Zero-mass draft rows yield an invalid token and false acceptance
+for caller isolation.
+
+Vocabulary and verification mode are static; row count, seeds, positions, EOS
+and filter values are runtime inputs. CuTe compiles ordinary and, when
+`width > 1`, draft-aware variants during plan construction. Construct the plan
+inside the CPU-backed `runtime_states` memory-saver region: the plan owns the
+768-byte immutable exponential table and no process-global device cache holds
+it. All invocation scratch is temporary. Ascend limits a call to 65535 rows.
+CuTe vector loads require 16-byte aligned logits and draft rows when vocabulary
+is a multiple of 8192. Global row and vocabulary offsets are widened before
+multiplication, including the padded leaves of the integer tree. On NVIDIA,
+`cute_dsl_deepinfer_sample` uses deterministic multi-CTA Split-V over static
+16,384-column chunks (`S = ceil(vocab / 16384)`, independent of batch size)
+with fixed split-order reductions and bounded ephemeral scratch so `rl-bitwise`
+batch invariance and zero-byte memory release hold across all batch sizes.
+
+`test/ops/test_sampling_deepinfer.py` checks filtered probabilities, fixed
+upstream bit patterns and mixed verification. The `flat`, `grouped` and `math`
+files beside it exercise both portable devices, graph replay, padded reads,
+large offsets, runtime EOS and the complete fractional exponential grid.
+`test/nvidia/ops/test_sampling_deepinfer_cute_dsl.py` checks CUDA alignment and
+large row offsets. Target-device validation is required for each toolchain;
+CPU collection or syntax checks do not establish numerical equivalence.
+
+The runtime pre/post wrappers around `deepinfer_sample` dispatch through
+portable registry ops in `sampling.deepinfer` (`triton` on NVIDIA/AMD in
+`ops/sampling/triton/deepinfer_ops.py`, `torch` fallback on Ascend/CPU in
+`ops/sampling/torch.py`): fused target score cast/penalties/bias/sanitize
+(skipping `counts` and `logit_bias` loads per row when inactive), verify
+metadata preparation, active-only draft probability gather, verify
+finalization/count accumulation, and fused draft logit preparation/publication.
+All batch/row/width/stride values are runtime parameters with 64-bit global
+offset arithmetic (`test/ops/test_sampling_deepinfer_ops.py`).
+
 ## Packed grammar masks on Ascend
 
 The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation
@@ -85,6 +157,45 @@ candidate writes and checks each iteration for delayed writes, candidate
 bounds, stable IDs, values and adjacent Top-P pointers. In
 `test_sampling_topk_pdl.py`, a producer signals before replacing stale peaks
 that would otherwise make the sampled bound exclude fresh winners.
+
+## Direct-from-logits fused small-K sampling and chain verify
+
+`fused_small_k_sample` and `fused_small_k_chain_verify`
+(`tokenspeed_kernel.ops.sampling.fused_small_k`) avoid full-vocabulary FP32
+probability materialization when rows use finite small Top-K
+(`1 <= top_k <= 128`) on large vocabularies (`16384 <= vocab_size < 2**24`):
+
+* **Candidate selection**: A disjoint stripe pass (`_small_k_bounds_kernel`)
+  establishes a safe inclusive lower bound per row, followed by one vectorized
+  `evict_first` scan (`_small_k_scan_kernel`) over BF16/FP16/FP32 logits into a
+  compact per-row candidate buffer.
+* **Exact `sample()` joint semantics**: `_small_k_scan_kernel` simultaneously
+  reduces per-tile `(row_max, sum_exp)` so `_small_k_merge_joint_sample_kernel`
+  computes exact full-vocabulary `(gmax, Z_full)` and evaluates
+  `filter_apply_order="joint"` (`count(p > p_i) < k` and `sum(p > p_i) < p`)
+  against true full-vocabulary probabilities (never substituting a
+  candidate-only denominator). Surviving candidates are sorted by ascending
+  token ID and sampled with Philox4x32-10.
+* **Exact `verify()` Top-K-first then Top-P + sparse chain rejection**:
+  `_small_k_verify_merge_renorm_kernel` applies Top-K first (lowest-index
+  tie-broken, canonical one-hot for `top_k == 1`, selecting the maximum raw
+  logit when `greedy_raw_logit_argmax=True` to match deferred large-vocabulary
+  verification or FP32 probabilities otherwise) then Top-P renormalization
+  over the `<= 128` candidates. `_small_k_sparse_chain_verify_kernel` checks
+  acceptance and draws the residual `max(p - q, 0)` or bonus token using
+  either dense `draft_probs` (`<= K` scalar 64-bit gathers) or sparse
+  `DraftTreeQ` tables (`draft_q`, `draft_q_ids`, `draft_q_slot`,
+  `draft_q_pos`, matching `chain_speculative_sampling_sparse_q` including its
+  degenerate zero-residual target fallback), sorted in ascending token-ID
+  order to match `_triton_chain_verify_sample`.
+* **Zero-sync conditional fallback**: Rows with `top_k > 128` (including pure
+  Top-P and unfiltered rows), tie overflow, or non-finite inputs set a
+  per-row/per-request device flag handled by a single-CTA streaming fallback
+  kernel without host synchronization, extra CUDA graphs, or `[rows, vocab]`
+  FP32 scratch. All intermediate scratch tensors are fresh per-call allocations
+  (graph-owned under capture, 0 bytes retained after memory release).
+* Exposed as standalone registered Triton ops (`fused_small_k_sample` and
+  `fused_small_k_chain_verify`) in `tokenspeed_kernel.ops.sampling.fused_small_k`.
 
 ## Pool-indexed verification
 
@@ -384,10 +495,7 @@ On NVIDIA CUDA, `chain_speculative_sampling_sparse_q` (two-stage tiled chain
 verify) and `block_speculative_sampling_sparse_q` (three-stage tiled Sun et al.
 block verify for `N <= 32`) in `tokenspeed_kernel.ops.sampling.cuda` read
 sparse `DraftTreeQ` tables directly with 64-bit pool addressing and `slot == -1`
-sentinel semantics. `dflash2_sample_path_canonical` in
-`tokenspeed_kernel.ops.sampling.triton` stages DFlash2 walks through a
-preallocated `CanonicalSparseWalkWorkspace` and normalizes them with
-`sparse_softmax_batch_invariant` (or centered `torch.softmax` off NVIDIA).
+sentinel semantics.
 
 For chain and synthetic verification on vocabularies of at least 65,536 tokens
 outside bitwise envelopes (and without output logprobs),

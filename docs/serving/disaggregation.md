@@ -305,8 +305,9 @@ a withdrawal. Once the withdrawal is sent, the frontend waits another
 
 Each encode TP rank caches vision embeddings, including deepstack rows.
 The vision tower skips an item only when every TP rank has its embedding
-in either tier. Encode ranks require a `tokenspeed-engine` build with
-native embedding cache support, even when caching is disabled.
+locally or every rank restores it from shared storage. Encode ranks require
+a `tokenspeed-engine` build with native embedding cache support, even when
+caching is disabled.
 
 - `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB` sets the device budget per rank
   (default 4096 MiB). Zero disables both tiers.
@@ -319,6 +320,56 @@ Each rank allocates and pins its entire host buffer at startup. On NVIDIA,
 the encoder binds the buffer to the GPU's local NUMA node when the GPU
 reports one. On other accelerators, pinned allocator rounding can reduce
 the number of pages that fit in the budget.
+
+#### Shared embeddings with Mooncake
+
+Independent encode workers can reuse the same images and videos. Set the
+per-rank L2 budget to at least twice the L1 budget in whole 2 MiB pages.
+This leaves room for local evictions while L3 transfers hold up to half
+the pages by default. Set `TOKENSPEED_EPD_ENCODE_EMBED_CACHE_MB=4096` and
+`TOKENSPEED_EPD_ENCODE_EMBED_CACHE_DRAM_MB=8192`, then add these arguments
+to each encode worker.
+
+```bash
+--encoder-storage-backend mooncake \
+--encoder-storage-backend-extra-config '{
+  "processor_id": "vision-preprocess-v1",
+  "master_server_address": "master:50051",
+  "local_hostname": "10.0.0.2",
+  "protocol": "tcp"
+}'
+```
+
+Set `local_hostname` to this node's reachable address.
+Set `processor_id` to a stable identifier and change it when preprocessing
+changes. Replicas must agree on checkpoint, weight version, output layout,
+parallelism and processor. The frontend must supply stable content hashes.
+Only share embeddings that are interchangeable across batches and replicas.
+If automatic backend selection yields incompatible outputs on different
+hardware, use separate Mooncake tenants.
+Mooncake stores each page independently, so different producers can supply
+pages of the same embedding. The last page stores only the remaining
+embedding bytes. For example, a 512 KiB embedding occupies one 2 MiB page
+in L2 and transfers 512 KiB per reading rank.
+The `memory` backend shares objects only within a process and is for tests.
+
+The store uses the [KV L3 connection and worker settings](../configuration/cache-tiers.md#host-l2-and-mooncake-store-l3).
+Under `async`, the encoder counts whole embeddings and Host pages. It
+rejects the KV-only options `min_prefetch_tokens`, `max_prefetch_tokens`,
+`metadata_entries` and `clear_cache_drain_timeout_ms`.
+Within each TP group, startup checks that ranks agree on L1 capacity,
+L2 page count, operation and page limits, timeouts and both pressure
+thresholds for queue length, queued bytes and oldest operation age.
+`wait_timeout_ms` limits the lookup (default 50 ms).
+`ready_timeout_ms` limits how long a complete read waits for a send slot
+(default 20 ms). Lookups begin once the prefill destinations are ready.
+Each embedding, including deepstack, must fit in L1 and in a single storage
+operation. Missing pages, pressure and timeouts fall back to the vision
+tower. TP0 publishes completed outputs asynchronously. If the store cannot
+confirm that an I/O has stopped accessing Host memory, the affected rank
+disables L3 until restart. All ranks then skip shared lookups and serve
+local misses through the vision tower. Local caching continues on the
+remaining pages.
 
 ### Optional: Send RVQ embeddings over HTTP
 

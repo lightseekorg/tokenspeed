@@ -29,6 +29,11 @@ struct LoadEntry {
   bool IsTargetedAt(int rank) const { return std::ranges::binary_search(target_ranks, rank); }
 };
 
+// Every rank sees the same targets. An entry with one target is always read locally.
+inline bool NeedsTransfers(std::span<const LoadEntry> entries) {
+  return std::ranges::any_of(entries, [](const LoadEntry& entry) { return entry.target_ranks.size() > 1; });
+}
+
 inline std::size_t CountTargetedEntries(std::span<const LoadEntry> entries, int rank) {
   return static_cast<std::size_t>(
       std::ranges::count_if(entries, [rank](const LoadEntry& entry) { return entry.IsTargetedAt(rank); }));

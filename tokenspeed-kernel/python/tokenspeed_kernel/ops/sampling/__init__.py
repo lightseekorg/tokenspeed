@@ -52,6 +52,15 @@ from tokenspeed_kernel.ops.sampling.draft import (
     draft_sample_workspace,
 )
 from tokenspeed_kernel.ops.sampling.full_vocab import FullVocabTopK
+from tokenspeed_kernel.ops.sampling.fused_small_k import (
+    FUSED_SMALL_K_MAX_DRAFT,
+    FUSED_SMALL_K_MAX_K,
+    FUSED_SMALL_K_MAX_VOCAB,
+    FUSED_SMALL_K_MIN_VOCAB,
+    fused_small_k_chain_verify,
+    fused_small_k_sample,
+    fused_small_k_supports,
+)
 from tokenspeed_kernel.ops.sampling.logprob import blockwise_logprobs
 from tokenspeed_kernel.ops.sampling.positions import prepare_sampling_offsets
 from tokenspeed_kernel.ops.sampling.synthetic import (
@@ -84,7 +93,14 @@ __all__ = [
     "blockwise_logprobs",
     "capturing_cuda_graph_for_if_node",
     "chain_verify_coins",
+    "FUSED_SMALL_K_MAX_DRAFT",
+    "FUSED_SMALL_K_MAX_K",
+    "FUSED_SMALL_K_MAX_VOCAB",
+    "FUSED_SMALL_K_MIN_VOCAB",
     "FullVocabTopK",
+    "fused_small_k_chain_verify",
+    "fused_small_k_sample",
+    "fused_small_k_supports",
     "prepare_sampling_offsets",
     "sample_synthetic_targets",
     "single_stream_fused_topk_topp",
@@ -1157,10 +1173,12 @@ import tokenspeed_kernel.ops.sampling.ascend_vocab_mask  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cuda_full_vocab  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.cute_dsl  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.deepinfer  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.gluon  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.torch  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.canonical_draft  # noqa: E402,F401
+import tokenspeed_kernel.ops.sampling.triton.deepinfer_ops  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.draft  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.dspark_markov  # noqa: E402,F401
 import tokenspeed_kernel.ops.sampling.triton.full_vocab  # noqa: E402,F401

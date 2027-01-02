@@ -304,7 +304,7 @@ class TestCLIConfigCompat:
                 "--moe-backend",
                 "deep_gemm_mega_moe",
                 "--sampling-backend",
-                "triton_full",
+                "deepinfer",
                 "--tokenizer-mode",
                 "slow",
                 "--hf-overrides",
@@ -334,7 +334,7 @@ class TestCLIConfigCompat:
             "max_cudagraph_capture_size": 32,
             "cudagraph_capture_sizes": [1, 2, 4],
             "moe_backend": "deep_gemm_mega_moe",
-            "sampling_backend": "triton_full",
+            "sampling_backend": "deepinfer",
             "tokenizer_mode": "slow",
             "hf_overrides": '{"rope_scaling": null}',
             "trust_remote_code": False,
@@ -653,11 +653,27 @@ class TestCLIConfigCompat:
         assert sa.speculative_rejection_sample_method == "synthetic"
 
     def test_synthetic_acceptance_length_rejects_unsupported_modes(self, subtests):
+        from tokenspeed_kernel.platform import current_platform
+
+        platform = current_platform()
         unsupported = [
-            ([], "requires --sampling-backend greedy"),
+            *(
+                [
+                    (
+                        [],
+                        (
+                            "with sampled drafts requires a DSPARK, EAGLE3 or DFLASH chain"
+                            if platform.is_nvidia
+                            else "requires --sampling-backend greedy"
+                        ),
+                    )
+                ]
+                if not platform.is_amd
+                else []
+            ),
             *[
                 (["--sampling-backend", name], "requires --sampling-backend greedy")
-                for name in ("triton", "triton_full", "flashinfer_full")
+                for name in ("triton", "deepinfer")
             ],
             (
                 ["--sampling-backend", "flashinfer"],
@@ -694,8 +710,26 @@ class TestCLIConfigCompat:
                 )
                 sa = self._from_cli_args_no_init(args)
                 sa.resolve_basic_defaults()
+                sa.resolve_kernel_backends()
                 with pytest.raises((ValueError), match=(message)):
                     sa.resolve_speculative_decoding()
+        if platform.is_amd:
+            args = self._parse_args(
+                [
+                    "--model",
+                    "test/model",
+                    "--speculative-algorithm",
+                    "MTP",
+                    "--synthetic-acceptance-length",
+                    "2.6",
+                ]
+            )
+            sa = self._from_cli_args_no_init(args)
+            sa.resolve_basic_defaults()
+            sa.resolve_kernel_backends()
+            sa.resolve_speculative_decoding()
+            assert sa.sampling_backend == "greedy"
+            assert sa.speculative_rejection_sample_method == "synthetic"
 
     def test_synthetic_acceptance_length_conflicting_sources(self):
         args = self._parse_args(
@@ -996,6 +1030,8 @@ class TestCLIConfigCompat:
     def _resolve_tree(self, algorithm, topk, steps, nodes, **overrides):
         args = self._parse_args(
             [
+                "--sampling-backend",
+                "triton",
                 "--model",
                 "test/model",
                 "--speculative-algorithm",

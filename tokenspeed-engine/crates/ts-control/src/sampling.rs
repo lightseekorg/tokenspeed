@@ -106,6 +106,12 @@ pub fn verify_with_top_k_limit(
     top_k_exclusive_max: Option<i64>,
 ) -> Result<(), String> {
     let p = params;
+    if !p.temperature.is_finite() {
+        return Err(format!(
+            "temperature must be finite, got {}.",
+            p.temperature
+        ));
+    }
     if p.temperature < 0.0 {
         return Err(format!(
             "temperature must be non-negative, got {}.",

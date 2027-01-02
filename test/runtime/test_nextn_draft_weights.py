@@ -38,10 +38,50 @@ HIDDEN, Q_LORA, KV_A = 256, 128, 128 + 64
 PREFIX = "model.layers.2"
 
 
-@pytest.fixture
-def make_draft(monkeypatch):
+def draft_config(kind: str, **overrides):
+    """The tiny config of a DeepSeek or GLM-MoE-DSA model with one NextN layer."""
     from transformers import DeepseekV3Config, GlmMoeDsaConfig
 
+    shape = dict(
+        vocab_size=512,
+        hidden_size=HIDDEN,
+        intermediate_size=512,
+        moe_intermediate_size=128,
+        num_hidden_layers=2,
+        num_nextn_predict_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        q_lora_rank=Q_LORA,
+        kv_lora_rank=128,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        first_k_dense_replace=0,
+        n_group=1,
+        topk_group=1,
+        max_position_embeddings=256,
+    )
+    shape.update(overrides)
+    if kind == "deepseek_v3":
+        config = DeepseekV3Config(**shape)
+    else:
+        config = GlmMoeDsaConfig(
+            **shape, index_topk=8, index_head_dim=128, index_n_heads=4
+        )
+    # Fields the runtime reads that these config classes lack or default otherwise.
+    config.topk_method = "noaux_tc"
+    config.scoring_func = "sigmoid"
+    config.rope_scaling = None
+    config.moe_layer_freq = 1
+    config.decode_monokernel = False
+    return config
+
+
+@pytest.fixture
+def make_draft(monkeypatch):
     from tokenspeed.runtime.distributed import Mapping
     from tokenspeed.runtime.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
     from tokenspeed.runtime.models.glm5 import GlmMoeDsaForCausalLM
@@ -52,48 +92,15 @@ def make_draft(monkeypatch):
     monkeypatch.setitem(global_server_args_dict, "numerics", "auto")
 
     def make(kind: str, quant_config=None, mapping=None):
-        shape = dict(
-            vocab_size=512,
-            hidden_size=HIDDEN,
-            intermediate_size=512,
-            moe_intermediate_size=128,
-            num_hidden_layers=2,
-            num_nextn_predict_layers=1,
-            num_attention_heads=4,
-            num_key_value_heads=4,
-            q_lora_rank=Q_LORA,
-            kv_lora_rank=128,
-            qk_nope_head_dim=64,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
-            n_routed_experts=4,
-            n_shared_experts=1,
-            num_experts_per_tok=2,
-            first_k_dense_replace=0,
-            n_group=1,
-            topk_group=1,
-            max_position_embeddings=256,
-        )
-        if kind == "deepseek_v3":
-            config, cls = DeepseekV3Config(**shape), DeepseekV3ForCausalLMNextN
-        else:
-            config = GlmMoeDsaConfig(
-                **shape, index_topk=8, index_head_dim=128, index_n_heads=4
-            )
-            cls = (
-                GlmMoeDsaForCausalLM
-                if kind == "glm_moe_dsa_target"
-                else GlmMoeDsaForCausalLMNextN
-            )
-        # Fields the runtime reads that these config classes lack or default otherwise.
-        config.topk_method = "noaux_tc"
-        config.scoring_func = "sigmoid"
-        config.rope_scaling = None
-        config.moe_layer_freq = 1
+        cls = {
+            "deepseek_v3": DeepseekV3ForCausalLMNextN,
+            "glm_moe_dsa": GlmMoeDsaForCausalLMNextN,
+            "glm_moe_dsa_target": GlmMoeDsaForCausalLM,
+        }[kind]
         if mapping is None:
             mapping = Mapping(rank=0, world_size=1)
         with torch.device("cuda"):
-            return cls(config, mapping, quant_config)
+            return cls(draft_config(kind), mapping, quant_config)
 
     return make
 

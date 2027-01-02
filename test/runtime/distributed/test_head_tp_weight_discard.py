@@ -145,6 +145,10 @@ def _worker():
 def test_head_tp_graph_survives_weight_discard():
     if torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA GPUs")
+    from tokenspeed_kernel.platform import current_platform
+
+    if not current_platform().is_nvidia:
+        pytest.skip("the Lamport shard exchange is NVIDIA's")
     memory_saver = pytest.importorskip("torch_memory_saver")
     env = dict(
         os.environ,

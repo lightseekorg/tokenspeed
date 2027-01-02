@@ -107,8 +107,9 @@ def _check_mix_workspaces_survive_release(
         up_param.weight_loader(up_param, up)
         del projection, up
     with saver.named_region("executor_inputs"):
+        max_rows = max(rows for rows, _, _ in phases)
         hyper_input = torch.randn(
-            256, wide, dtype=torch.bfloat16, device="cuda", generator=generator
+            max_rows, wide, dtype=torch.bfloat16, device="cuda", generator=generator
         )
     with saver.named_region("workspace"):
         probe = torch.empty(1, device="cuda")
@@ -134,7 +135,11 @@ def _check_mix_workspaces_survive_release(
         layouts = len(cute_fused._WORKSPACES)
         expected[rows] = forward(rows, warm)
         assert (len(cute_fused._WORKSPACES) > layouts) == grows
-        if sm107_qwen and not warm and cute_fused._streams_in_one_round(rows, *dims):
+        if (
+            sm107_qwen
+            and not warm
+            and cute_fused._streaming_tiles(rows, *dims) is not None
+        ):
             # SM107 grows the streaming layout lazily once it fits one resident round.
             assert cute_fused._model_tactic(rows, *dims)[-1] == streaming
         tensors = {
@@ -152,7 +157,10 @@ def _check_mix_workspaces_survive_release(
         workspace_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
         for _ in range(3):
             torch.cuda.synchronize()
-            retained = [(t, t.data_ptr(), t.cpu()) for t in tensors.values()]
+            # Unused workspace slots can contain arbitrary bits, including NaNs.
+            retained = [
+                (t, t.data_ptr(), t.view(torch.uint8).cpu()) for t in tensors.values()
+            ]
             torch.cuda.empty_cache()
             free_before = torch.cuda.mem_get_info()[0]
             saver.pause()
@@ -164,7 +172,7 @@ def _check_mix_workspaces_survive_release(
             saver.resume()
             for tensor, pointer, reference in retained:
                 assert tensor.data_ptr() == pointer
-                torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
+                assert torch.equal(tensor.view(torch.uint8).cpu(), reference)
             for count, outputs in expected.items():
                 torch.testing.assert_close(
                     forward(count, False), outputs, rtol=0, atol=0
@@ -296,12 +304,14 @@ def _check_packed_prefill_weights_survive_release(hidden: int, rank: int) -> Non
 @pytest.mark.parametrize(
     "case",
     [
-        # Eager growth at 1 and 200 rows, then the startup warmup's 1..256 rows.
+        # Eager growth at 1 and 200 rows, then startup warmup.
         "4, 2560, 320, ((1, False, True), (200, False, True), (1, True, True))",
+        # The fourth worker reuses the layout warmed by three full tiles.
+        "4, 2560, 320, ((288, False, True), (289, False, False))",
         # Reduction groups keep fp32 partials apart from the activation storage.
         "4, 8192, 1024, ((1, False, True), (128, False, True))",
     ],
-    ids=["model", "separate-partials"],
+    ids=["model", "full-tail", "separate-partials"],
 )
 def test_mix_workspaces_survive_release_and_later_growth(case: str) -> None:
     memory_saver = pytest.importorskip("torch_memory_saver")

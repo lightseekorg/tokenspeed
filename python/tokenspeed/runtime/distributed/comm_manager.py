@@ -1099,13 +1099,16 @@ class CommManager:
     def final_norm(
         self,
         hidden_states: torch.Tensor | DeferredMoECombine,
-        residual: torch.Tensor,
+        residual: torch.Tensor | None,
         ctx: ForwardContext,
         norm: torch.nn.Module,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-
+        """The model's final norm, consuming the last layer's output. Without
+        a ``residual``, the rows are complete, and none is returned."""
         if ctx.forward_mode.is_idle():
             return hidden_states, None
+        if residual is None:
+            return norm(hidden_states), None
         if isinstance(hidden_states, DeferredMoECombine):
             return self._deferred_combine_reduce_norm(
                 norm,

@@ -444,7 +444,7 @@ def draft_sample_and_record(
         temperature: Per-slot temperatures.
         top_k: Per-slot sampling flags; 1 denotes a greedy proposal.
         seed: Per-slot int64 random seeds.
-        valid_cache_lengths: Per-slot committed positions for the batch stream.
+        valid_cache_lengths: Per-slot positions for direct callers without precomputed offsets.
         round_offsets: Per-row salted round offsets for the per-request stream,
             or None to derive offsets from ``valid_cache_lengths``.
         q: FP32 ``[pool, N, V_record]`` recorded distributions.

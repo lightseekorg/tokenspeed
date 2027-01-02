@@ -1235,6 +1235,8 @@ def test_qwen4_exp_draft_attention_preserves_rows_and_cache_context(
     layer = object.__new__(qwen4_exp_nextn.Qwen4ExpDraftAttentionDecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.enable_fp8_attn_proj = False
+    layer.prefill_input = None
+    layer.attn_tp_size = 1
     layer.qsa_fork = StreamFork(None)
     q = torch.arange(24, dtype=torch.float32).reshape(6, 4)
     k, v = q + 100, q + 200

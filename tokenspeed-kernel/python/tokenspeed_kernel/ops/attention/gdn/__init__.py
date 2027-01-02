@@ -26,10 +26,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import torch
-from tokenspeed_kernel.ops.attention._signature import (
-    attention_format_signature,
-    mxfp8_attention_format_signature,
-)
+from tokenspeed_kernel.ops.attention._signature import attention_format_signature
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.profiling import ShapeCapture, kernel_scope
 from tokenspeed_kernel.registry import KernelRegistry
@@ -39,31 +36,6 @@ if TYPE_CHECKING:
     from tokenspeed_kernel.ops.attention.kda import KdaOutputNorm
 
 AttentionResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]
-
-
-def _blockscaled_signature_and_scales(
-    q: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    q_scale: torch.Tensor | None,
-    k_scale: torch.Tensor | None,
-    v_scale: torch.Tensor | None,
-):
-    """Pick dense vs MXFP8 signature and build the scale kwargs splat.
-
-    q_scale selects the block-scaled path; k_scale/v_scale must accompany it.
-    Returns (signature, scale_kwargs) for the paged-KV-cache entry points.
-    """
-    if q_scale is not None:
-        assert (
-            k_scale is not None and v_scale is not None
-        ), "MXFP8 attention requires q_scale, k_scale, and v_scale together"
-        signature = mxfp8_attention_format_signature(
-            q=q, k_cache=k_cache, v_cache=v_cache
-        )
-    else:
-        signature = attention_format_signature(q=q, k_cache=k_cache, v_cache=v_cache)
-    return signature, dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
 
 
 LSE_LN = math.log2(math.e)
@@ -483,6 +455,50 @@ def gdn_chunk_prefill_supports_state_pages(
     except NoKernelFoundError:
         return False
     return dense.name == indexed.name
+
+
+def warmup_gdn_prefill_checkpoints(
+    dtype: torch.dtype,
+    *,
+    device: str | torch.device,
+    max_tokens: int,
+    head_dim: int,
+    value_head_dim: int,
+    num_q_heads: int,
+    num_v_heads: int,
+    qk_l2norm: bool,
+    num_householder: int,
+    decay_lower_bound: float | None,
+) -> None:
+    """Warm the selected scan's dense FP32 checkpoint variants on scratch.
+
+    Pass the target device, Q/K/V dtype and per-rank scan geometry from
+    ``gdn_chunk_prefill_capturable``. ``max_tokens`` bounds an eager extend,
+    which can exceed the largest captured graph. No cache state is used.
+    """
+    probe = torch.empty(0, dtype=dtype, device="meta")
+    kernel = select_kernel(
+        "attention",
+        "gdn_chunk_prefill",
+        attention_format_signature(q=probe, k=probe, v=probe),
+        traits=_chunk_prefill_traits(
+            head_dim,
+            value_head_dim,
+            num_q_heads,
+            num_v_heads,
+            False,
+            qk_l2norm,
+            True,
+            num_householder,
+            decay_lower_bound,
+        ),
+    )
+    if kernel.name == "flashinfer_gdn_chunk_prefill":
+        from tokenspeed_kernel.ops.attention.gdn import flashinfer
+
+        flashinfer.warmup_prefill_checkpoints(
+            device, num_q_heads, num_v_heads, max_tokens=max_tokens
+        )
 
 
 def gdn_chunk_prefill(
@@ -2165,6 +2181,11 @@ def gdn_retained_round(
     state_dtype: torch.dtype,
     verify_width: int,
     taps: int,
+    fold_stream: torch.cuda.Stream | None = None,
+    fold_ready_event: torch.cuda.Event | None = None,
+    fold_done_event: torch.cuda.Event | None = None,
+    round_scratch: torch.Tensor | None = None,
+    round_count: torch.Tensor | None = None,
 ) -> None:
     """Prepare or commit a retained round across layers.
 
@@ -2205,6 +2226,11 @@ def gdn_retained_round(
         state_dtype=state_dtype,
         verify_width=verify_width,
         taps=taps,
+        fold_stream=fold_stream,
+        fold_ready_event=fold_ready_event,
+        fold_done_event=fold_done_event,
+        round_scratch=round_scratch,
+        round_count=round_count,
     )
 
 
@@ -2642,4 +2668,5 @@ __all__ = [
     "gdn_verify_fuses_output_norm",
     "validate_replay_commit_args",
     "validate_replay_commit_setup",
+    "warmup_gdn_prefill_checkpoints",
 ]

@@ -962,6 +962,7 @@ def _muse_pull_warmup_worker(rank, world_size, device):
 
 def _muse_owned_packet_worker(rank, world_size, device):
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
+        gluon_rmsnorm_mxfp4_packet_gfx950,
         iris_pack_moe_inputs,
         iris_pull_allgather_moe_inputs,
     )
@@ -973,6 +974,9 @@ def _muse_owned_packet_worker(rank, world_size, device):
 
     state = _muse_state(rank, device, 8192, True)
     norm_weight = torch.linspace(-0.25, 0.25, 4096, device=device).bfloat16()
+
+    norm = (norm_weight, 1e-8, 1.0)
+    state.warmup_owned_rows(packet_norm=norm)
 
     def make_inputs(rows):
         local_rows = (rows + world_size - 1) // world_size
@@ -1014,18 +1018,18 @@ def _muse_owned_packet_worker(rank, world_size, device):
             branch, payload="bf16", exit_wait=True
         )
         retained = state.all_gather_owned_rows(reduced, rows, True, exit_wait=True)
-        quantized = rmsnorm_mxfp4_quant(local, norm_weight, 1e-8, 1.0)
         # Pull peers may still read scratch when this rank starts packet packing.
         generic = state.all_reduce.acquire_outputs(((129, 8192),))[0]
         generic.copy_(branch[:1])
         generic_output = state.reduce_outputs((generic,))[0]
         packed_result = state.gather_owned_moe_inputs(
-            quantized,
+            local,
             ids,
             weights,
             rows,
             valid_rows,
             exit_wait=True,
+            packet_norm=norm,
         )
         bf16_result = state.gather_owned_moe_inputs(
             local,
@@ -1034,15 +1038,30 @@ def _muse_owned_packet_worker(rank, world_size, device):
             rows,
             valid_rows,
             exit_wait=True,
+            packet_norm=None,
         )
+        packets = [packed_result]
+        if state.can_skip_owned_exit_waits(rows):
+            packets.append(
+                state.gather_owned_moe_inputs(
+                    local,
+                    ids,
+                    weights,
+                    rows,
+                    valid_rows,
+                    exit_wait=False,
+                    packet_norm=norm,
+                )
+            )
         generic_snapshot = generic_output.clone()
-        # The next scatter overwrites packet staging before outputs are checked.
+        # The next scatter's entry closes the direct packet before its reuse.
         state.reduce_scatter_owned_rows(branch, payload="bf16", exit_wait=True)
-        return retained, packed_result, bf16_result, generic_snapshot
+        return retained, packets, bf16_result, generic_snapshot
 
-    for item in inputs:
-        update(item, 0)
-        one(item)
+    with assert_no_triton_compile(gluon_rmsnorm_mxfp4_packet_gfx950):
+        for item in inputs:
+            update(item, 0)
+            one(item)
     state.row_gather_flags.fill_(2**32 - 2)
     state.row_scatter_flags.fill_(2**32 - 2)
     torch.cuda.synchronize()
@@ -1057,7 +1076,7 @@ def _muse_owned_packet_worker(rank, world_size, device):
         graph.replay()
         for item, result, reference in zip(inputs, outputs, expected):
             rows = item[0]
-            retained, packed_result, bf16_result, generic = result
+            retained, packets, bf16_result, generic = result
             full, full_ids, full_weights = reference
             torch.testing.assert_close(
                 generic,
@@ -1073,16 +1092,18 @@ def _muse_owned_packet_worker(rank, world_size, device):
             valid_scale_mask = swizzle_cdna4_mxfp4_scale(
                 torch.ones((rows, 128), device=device, dtype=torch.uint8)
             )[0].bool()
-            actual_packed, actual_scales = packed_result[0]
-            torch.testing.assert_close(actual_packed, expected_packed, atol=0, rtol=0)
-            torch.testing.assert_close(
-                actual_scales[valid_scale_mask],
-                expected_scales[valid_scale_mask],
-                atol=0,
-                rtol=0,
-            )
+            for (actual_packed, actual_scales), _, _ in packets:
+                torch.testing.assert_close(
+                    actual_packed, expected_packed, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    actual_scales[valid_scale_mask],
+                    expected_scales[valid_scale_mask],
+                    atol=0,
+                    rtol=0,
+                )
             torch.testing.assert_close(bf16_result[0], full, atol=0, rtol=0)
-            for _, actual_ids, actual_weights in (packed_result, bf16_result):
+            for _, actual_ids, actual_weights in (*packets, bf16_result):
                 assert actual_ids.is_contiguous() and actual_weights.is_contiguous()
                 torch.testing.assert_close(actual_ids, full_ids, atol=0, rtol=0)
                 torch.testing.assert_close(actual_weights, full_weights, atol=0, rtol=0)
@@ -1094,10 +1115,15 @@ def _muse_owned_packet_worker(rank, world_size, device):
                 atol=0,
                 rtol=0,
             )
-    with assert_no_triton_compile(iris_pack_moe_inputs, iris_pull_allgather_moe_inputs):
-        item = make_inputs(2049)
-        update(item, 7)
-        one(item)
+    with assert_no_triton_compile(
+        iris_pack_moe_inputs,
+        iris_pull_allgather_moe_inputs,
+        gluon_rmsnorm_mxfp4_packet_gfx950,
+    ):
+        for rows in (2048, 2049):
+            item = make_inputs(rows)
+            update(item, 7)
+            one(item)
     torch.cuda.synchronize()
 
 
@@ -1190,7 +1216,7 @@ def _muse_owned_fused_rmsnorm_mxfp4_topk_worker(rank, world_size, device):
     for item in inputs:
         update(item, 0)
         one(item)
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=None)
     state.row_gather_flags.fill_(2**32 - 2)
     torch.cuda.synchronize()
     dist.barrier()
@@ -2675,8 +2701,10 @@ def _muse_route_and_quantize_release_worker(rank, world_size, device):
 
 
 def _set_routed_order_case(routes, mapping, weights, norm, rank):
-    """Rank r adds 1, 2^-8, 2^-24, 2^-24. In rank order each 2^-24 is lost and
-    the sum rounds to 1.0; added in pairs, they push it up to 1.0078125."""
+    """Rank 0 adds 1, rank 1 adds 2^-8, and ranks 2..world_size-1 each add
+    2^-24. In rank order each 2^-24 is lost to round-to-nearest-even and the
+    final BF16 sum rounds to 1.0; added in pairs or reversed, they push it up
+    to 1.0078125."""
     routes.fill_(1.0)
     norm.zero_()
     mapping.fill_(-1)
@@ -2684,7 +2712,7 @@ def _set_routed_order_case(routes, mapping, weights, norm, rank):
     weights.zero_()
     weights[:, 0].fill_(1.0)
     weights[:, 1].fill_(2.0**-8)
-    weights[:, 2:4].fill_(2.0**-24)
+    weights[:, 2:].fill_(2.0**-24)
 
 
 def _muse_routed_lamport_worker(rank, world_size, device):
@@ -2726,11 +2754,12 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             num_warps=1,
         )
 
-    # The fused one-shot path ends at the one-shot mailbox capacity; on TP4
-    # the fused Lamport two-shot extends coverage for multiples of 4 up to 256.
+    # The fused one-shot path ends at the one-shot mailbox capacity; the fused
+    # Lamport two-shot extends coverage for multiples of world_size up to 256
+    # (TP4) or 64 (TP8).
     max_rows = state.routed_lamport_max_rows
     assert max_rows == (32 if world_size == 8 else 43)
-    probe_max = 260 if world_size == 4 else max_rows + 1
+    probe_max = 260 if world_size == 4 else 72
     probe = torch.zeros(probe_max * 8, 4096, dtype=torch.bfloat16, device=device)
     probe_map = torch.zeros(probe_max * 8, dtype=torch.int32, device=device)
     probe_weights = torch.zeros(probe_max, 8, device=device)
@@ -2747,7 +2776,15 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             (260, False),
         )
     else:
-        eligibility = ((max_rows, True), (max_rows + 1, False))
+        eligibility = (
+            (max_rows, True),
+            (max_rows + 1, False),
+            (40, True),
+            (41, False),
+            (64, True),
+            (65, False),
+            (72, False),
+        )
     for count, eligible in eligibility:
         assert (
             state.can_all_reduce_routed_rmsnorm_sum(
@@ -2764,7 +2801,10 @@ def _muse_routed_lamport_worker(rank, world_size, device):
 
     state.all_reduce.producer_pull.ready_flags.fill_(-4)
     state.all_reduce.peers.ctx.device_barrier()
-    for rows in (16, max_rows, 1, 17):
+    # On TP8, multiples of 8 >= 24 take the routed two-shot; use 23 (> 16,
+    # non-multiple of 8) to compile the PORTABLE_MATH one-shot binary first.
+    oneshot_portable = max_rows if world_size == 4 else 23
+    for rows in (16, oneshot_portable, 1, 17):
         torch.manual_seed(1300 + rows)
         values = torch.randn(rows * 8, 4096, device=device).bfloat16()
         routes = torch.empty_like(values)
@@ -2840,7 +2880,7 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             return actual, expected
 
         update(0)
-        if rows in (16, max_rows):
+        if rows in (16, oneshot_portable):
             run()
         else:
             with assert_no_triton_compile(
@@ -2913,7 +2953,13 @@ def _muse_routed_lamport_worker(rank, world_size, device):
             ids_in = torch.zeros((local_reg, 8), dtype=torch.int32, device=device)
             w_in = torch.full((local_reg, 8), 0.125, dtype=torch.float32, device=device)
             state.gather_owned_moe_inputs(
-                x_in, ids_in, w_in, reg_rows, local_reg, exit_wait=False
+                x_in,
+                ids_in,
+                w_in,
+                reg_rows,
+                local_reg,
+                exit_wait=False,
+                packet_norm=None,
             )
             reg_routes = torch.randn(
                 (reg_rows * 8, 4096), dtype=torch.bfloat16, device=device
@@ -3054,6 +3100,130 @@ def _muse_routed_lamport_worker(rank, world_size, device):
                 )
             dist.barrier()
 
+    if world_size == 8:
+        # TP8 EP8 routed two-shot (24..64 rows, exact rank 0..7 FP32 sum) with
+        # boundary fallbacks (72 rows > 64 cap, unaligned stride), warmup
+        # no-recompile guard, sleep skew, directed cancellation check, and
+        # CUDA-graph replay.
+        assert state.routed_twoshot_max_rows == 64
+        for bad_rows, stride in ((72, 4096), (40, 4097)):
+            bad_routes = torch.empty(
+                (bad_rows * 8, stride), dtype=torch.bfloat16, device=device
+            )[:, :4096]
+            bad_map = torch.zeros(bad_rows * 8, dtype=torch.int32, device=device)
+            bad_w = torch.ones((bad_rows, 8), dtype=torch.float32, device=device)
+            bad_norm = torch.ones(4096, dtype=torch.bfloat16, device=device)
+            assert not state._routed_twoshot_serves(
+                bad_rows, 8, 4096, 1.0, bad_routes.stride(0)
+            )
+            assert not state.can_all_reduce_routed_rmsnorm_sum(
+                bad_routes, bad_map, bad_rows, 8, bad_w, bad_norm, 1.0
+            )
+
+        from tokenspeed_kernel.ops.moe import (
+            routed_input_scale_rmsnorm_sum_gathered,
+        )
+
+        state.warmup_reduce_outputs()
+        max_shard_rows = state.routed_twoshot_max_rows // world_size
+        for idx, rows in enumerate((24, 32, 40, 48, 56, 64)):
+            torch.manual_seed(3300 + idx * 300 + rows)
+            values = torch.randn(rows * 8, 4096, device=device).bfloat16()
+            routes = torch.empty_like(values)
+            mapping = torch.empty(rows * 8, dtype=torch.int32, device=device)
+            weights = torch.rand(rows, 8, device=device)
+            weights /= weights.sum(-1, keepdim=True)
+            norm = torch.randn(4096, device=device).bfloat16() * 0.1
+            indices = torch.arange(rows * 8, dtype=torch.int32, device=device)
+            epoch_step = torch.zeros(
+                (world_size, max_shard_rows), dtype=torch.int32, device=device
+            )
+            epoch_step[:, : rows // world_size] = 1
+            epoch_step = epoch_step.reshape(-1)
+
+            def update_tp8(phase):
+                owner = (indices + phase) % (
+                    world_size - 1 if phase == 3 else world_size
+                )
+                mapping.copy_(torch.where(owner == rank, indices, -1))
+                routes.copy_(
+                    torch.where(
+                        (owner == rank)[:, None], values * (phase + 1), torch.nan
+                    )
+                )
+
+            def run_tp8():
+                if rank == 0:
+                    torch.cuda._sleep(20000)
+                actual = state.all_reduce_routed_rmsnorm_sum(
+                    routes, mapping, rows, 8, weights, norm, 1e-5, 1.0
+                ).clone()
+                local = state.all_reduce.producer.data[: rows * 4096].view(rows, 4096)
+                # The path this launch replaces in models/muse_spark.py.
+                routed_input_scale_rmsnorm_sum_gathered(
+                    routes,
+                    mapping,
+                    rows,
+                    8,
+                    weights,
+                    norm,
+                    1e-5,
+                    1.0,
+                    False,
+                    local,
+                    None,
+                )
+                expected = state.reduction.run(
+                    local,
+                    state.gather.output[: rows * 4096].view(rows, 4096),
+                    rows * 4096,
+                ).clone()
+                return actual, expected
+
+            # Verify on the eager call that every width (including 24 and 32
+            # rows) advances routed_twoshot_epochs on active slots only and
+            # leaves the one-shot mailbox epochs untouched.
+            update_tp8(0)
+            before_ts = state.routed_twoshot_epochs.clone()
+            before_os = state.reduction.lamport_epochs.clone()
+            with assert_no_triton_compile(
+                iris_fused_lamport_twoshot_routed_rmsnorm_sum
+            ):
+                state.all_reduce_routed_rmsnorm_sum(
+                    routes, mapping, rows, 8, weights, norm, 1e-5, 1.0
+                )
+            torch.cuda.synchronize()
+            assert torch.equal(
+                state.routed_twoshot_epochs, (before_ts + epoch_step) % 3
+            )
+            assert torch.equal(state.reduction.lamport_epochs, before_os)
+            run_tp8()
+            torch.cuda.synchronize()
+            dist.barrier()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual, expected = run_tp8()
+            for phase in range(5):
+                if phase == 4:
+                    _set_routed_order_case(routes, mapping, weights, norm, rank)
+                else:
+                    update_tp8(phase)
+                if rank == phase % world_size:
+                    torch.cuda._sleep(20000)
+                before_ts = state.routed_twoshot_epochs.clone()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(
+                    state.routed_twoshot_epochs, (before_ts + epoch_step) % 3
+                )
+                if phase == 4:
+                    assert bool((actual == 1.0).all())
+                assert bool(torch.isfinite(actual).all())
+                torch.testing.assert_close(
+                    actual.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+                )
+            dist.barrier()
+
 
 def _muse_routed_twoshot_warmup_worker(
     rank, world_size, device, *, max_rows, other_heap_bytes, owned_rows
@@ -3111,7 +3281,10 @@ def _muse_routed_twoshot_warmup_worker(
         )
 
 
-def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
+def _muse_moetail_reference(
+    x, weight, stream, post, alpha, beta, pre, *, write_fp8=False
+):
+    from tokenspeed_kernel.ops.residual import post_norm_residual_pre_norm_bf16_fp8
     from tokenspeed_kernel.ops.residual._triton.gated_boundary import (
         _launch_post_norm_residual_pre_norm,
     )
@@ -3135,6 +3308,23 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
             gluon_rowcta_bf16_gemv_gfx950(
                 x[row : row + 1], weight, branch[row : row + 1]
             )
+    if write_fp8:
+        out_stream, pre_bf16, fp8_pair = post_norm_residual_pre_norm_bf16_fp8(
+            stream,
+            branch,
+            post,
+            1e-5,
+            1.0,
+            alpha,
+            beta,
+            pre,
+            1e-6,
+            1.0,
+            False,
+            None,
+            1,
+        )
+        return out_stream, pre_bf16, fp8_pair
     out_stream, _, pre_bf16 = _launch_post_norm_residual_pre_norm(
         stream,
         branch,
@@ -3152,20 +3342,81 @@ def _muse_moetail_reference(x, weight, stream, post, alpha, beta, pre):
         return_pre_fp32=False,
         pre_bf16_out=None,
     )
-    return out_stream, pre_bf16
+    return out_stream, pre_bf16, None
+
+
+def _muse_moetail_shared_heap_worker(rank, world_size, device):
+    """With the shared Iris heap past 2 GiB, which the mailbox arguments live in,
+    warmup_moetail_boundary() compiles all that serving launches at 9 to 64
+    rows, with and without a next norm. The projection gives the same outputs
+    for the gathered routes (EP8) and an ordinary tensor (EP1)."""
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+    from utils import assert_no_triton_compile
+
+    reserve_iris_heap("other_collectives", 2 << 30)
+    state = _muse_state(rank, device, 64, True)
+    assert state.reduction.lamport_region.untyped_storage().nbytes() > 2**31 - 1
+    gathered = state.gather.output
+    generator = torch.Generator(device=device).manual_seed(2611)
+    weight = torch.randn(8192, 4096, device=device, generator=generator).bfloat16() / 64
+    post, pre = (
+        (torch.randn(8192, device=device, generator=generator) * 0.1).bfloat16()
+        for _ in range(2)
+    )
+    beta = torch.sigmoid(torch.randn(8192, device=device, generator=generator))
+    alpha = torch.sqrt(1 - beta.square())
+    state.warmup_moetail_boundary(post, pre, 1e-5, 1.0, 1e-6, 1.0)
+    dist.barrier()
+    for rows in (9, 16, 24, 32, 33, 48, 64):
+        ordinary = torch.randn(rows, 4096, device=device, generator=generator)
+        ordinary = ordinary.bfloat16()
+        view = gathered[: rows * 4096].view(rows, 4096)
+        view.copy_(ordinary)
+        stream = torch.randn(rows, 8192, device=device, generator=generator)
+        # The last layer has no next input norm, and any epsilon and offset it
+        # passes along must not select another binary.
+        for next_norm, eps, offset in ((pre, 1e-6, 1.0), (None, 1e-6, 1.0)):
+            outputs = []
+            # Any Triton or Gluon kernel: the gather, the projection GEMMs.
+            with assert_no_triton_compile():
+                for x in (view, ordinary):
+                    outputs.append(
+                        state.gemv_all_gather_boundary(
+                            x,
+                            weight,
+                            stream,
+                            post,
+                            alpha,
+                            beta,
+                            next_norm,
+                            1e-5,
+                            1.0,
+                            eps,
+                            offset,
+                            write_fp8=False,
+                        )
+                    )
+            for got, want in zip(*outputs, strict=True):
+                assert (got is None) == (want is None)
+                assert got is None or torch.equal(got, want)
+        torch.cuda.synchronize()
+        dist.barrier()
 
 
 def _muse_moetail_worker(rank, world_size, device):
     """The fused tail matches the replicated projection plus the boundary.
 
     Up to 8 rows the senders project (column GEMV) and match per-row
-    single-row GEMVs; 9-16 rows take a column-shard decode GEMM first and match
-    the replicated decode GEMM. Row counts cover every power-of-two bucket at
-    TP8 and odd counts inside them (TP4 takes one row). Two layers alternate weights and next norms, one
-    rank lags, row counts interleave in one graph, and the stage counters start
-    at the last stage so eager calls and replays wrap them.
+    single-row GEMVs; 9-32 rows take a column-shard decode GEMM first and match
+    the replicated decode GEMM. Past 32 rows each rank projects its column shard
+    first: TP8 up to 64 rows via ``gemm.mm``, TP4 up to 152 rows via the skinny
+    GEMM's split-K partials, which the senders sum. TP4 also writes the FP8 rows
+    past 32 rows. Row counts cover every TP8 power-of-two bucket and odd counts.
+    Two layers alternate weights and next norms, one rank lags, row counts
+    interleave in one graph, and the stage counters start at the last stage so
+    eager calls and replays wrap them.
     """
-    state = _muse_state(rank, device, 2, True)
+    state = _muse_state(rank, device, 64 if world_size == 8 else 40, True)
     reduction = state.reduction
     reduction.lamport_epochs.fill_(2)
     generator = torch.Generator(device=device).manual_seed(2610)
@@ -3182,7 +3433,21 @@ def _muse_moetail_worker(rank, world_size, device):
     ]
     beta = torch.sigmoid(torch.randn(8192, device=device, generator=generator))
     alpha = torch.sqrt(1 - beta.square())
-    counts = (1, 2, 3, 4, 5, 8, 9, 13, 16) if world_size == 8 else (1,)
+    counts = (
+        (1, 2, 3, 4, 5, 8, 9, 13, 16, 17, 24, 32, 33, 40, 48, 56, 64)
+        if world_size == 8
+        else (1, 2, 4, 8, 9, 16, 32, 33, 40, 48, 64, 80, 96, 128, 136, 144, 152)
+    )
+    over = 65 if world_size == 8 else 153
+    assert not state.can_gemv_all_gather_boundary(
+        over,
+        weights[0],
+        torch.empty((over, 8192), device=device),
+        post,
+        alpha,
+        beta,
+        pres[0],
+    )
     xs = {
         rows: [
             torch.empty(rows, 4096, dtype=torch.bfloat16, device=device)
@@ -3217,6 +3482,9 @@ def _muse_moetail_worker(rank, world_size, device):
             )
             if rank == layer:
                 torch.cuda._sleep(20000)
+            pre_eps = 1e-6 if pres[layer] is not None else 0.0
+            pre_off = 1.0 if pres[layer] is not None else 0.0
+            write_fp8 = world_size == 4 and rows > 32 and pres[layer] is not None
             outputs.append(
                 state.gemv_all_gather_boundary(
                     xs[rows][layer],
@@ -3228,35 +3496,233 @@ def _muse_moetail_worker(rank, world_size, device):
                     pres[layer],
                     1e-5,
                     1.0,
-                    1e-6,
-                    1.0,
+                    pre_eps,
+                    pre_off,
+                    write_fp8=write_fp8,
                 )
             )
         return outputs
 
+    from tokenspeed_kernel.ops.gemm import mm
+    from tokenspeed_kernel.ops.residual.gated_boundary import (
+        post_norm_residual_pre_norm_bf16,
+    )
+
+    local_w = 8192 // world_size
+
     def check(rows, outputs):
-        for layer, (out_stream, pre_bf16) in enumerate(outputs):
-            expected = _muse_moetail_reference(
-                xs[rows][layer],
-                weights[layer],
-                streams[rows][layer],
+        from tokenspeed_kernel.ops.residual import (
+            post_norm_residual_pre_norm_bf16_fp8,
+        )
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.fp16.skinny import (
+            launch_gluon_mm_a16w16_skinny_parts_gfx950,
+        )
+
+        def column_shard(x, weight):
+            # The shard's product: the partials summed in split order in FP32.
+            partials, split_k = launch_gluon_mm_a16w16_skinny_parts_gfx950(x, weight)
+            total = partials[0, : x.shape[0]].clone()
+            for split in range(1, split_k):
+                total += partials[split, : x.shape[0]]
+            torch.testing.assert_close(
+                total.double(),
+                x.double() @ weight.double().T,
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            return total.bfloat16()
+
+        for layer, (out_stream, pre_bf16, pre_fp8_pair) in enumerate(outputs):
+            write_fp8 = world_size == 4 and rows > 32 and pres[layer] is not None
+            if rows <= 32:
+                expected = _muse_moetail_reference(
+                    xs[rows][layer],
+                    weights[layer],
+                    streams[rows][layer],
+                    post,
+                    alpha,
+                    beta,
+                    pres[layer],
+                    write_fp8=write_fp8,
+                )
+                assert torch.equal(out_stream, expected[0])
+                assert (pre_bf16 is None) == (expected[1] is None)
+                if pre_bf16 is not None:
+                    assert torch.equal(pre_bf16, expected[1])
+                    if write_fp8:
+                        assert pre_fp8_pair is not None and expected[2] is not None
+                        assert torch.equal(
+                            pre_fp8_pair[0].view(torch.uint8),
+                            expected[2][0].view(torch.uint8),
+                        )
+                        assert torch.equal(pre_fp8_pair[1], expected[2][1])
+                    else:
+                        assert pre_fp8_pair is None
+            elif world_size == 8:
+                branch_ref = torch.cat(
+                    [
+                        mm(
+                            xs[rows][layer],
+                            weights[layer][p * local_w : (p + 1) * local_w],
+                        )
+                        for p in range(world_size)
+                    ],
+                    dim=-1,
+                )
+                ref_s, ref_b = post_norm_residual_pre_norm_bf16(
+                    streams[rows][layer],
+                    branch_ref,
+                    post,
+                    1e-5,
+                    1.0,
+                    alpha,
+                    beta,
+                    pres[layer],
+                    1e-6 if pres[layer] is not None else 0.0,
+                    1.0 if pres[layer] is not None else 0.0,
+                    False,
+                    None,
+                    1,
+                )
+                full_branch = mm(xs[rows][layer], weights[layer])
+                full_s, full_b = post_norm_residual_pre_norm_bf16(
+                    streams[rows][layer],
+                    full_branch,
+                    post,
+                    1e-5,
+                    1.0,
+                    alpha,
+                    beta,
+                    pres[layer],
+                    1e-6 if pres[layer] is not None else 0.0,
+                    1.0 if pres[layer] is not None else 0.0,
+                    False,
+                    None,
+                    1,
+                )
+                torch.testing.assert_close(out_stream, full_s, rtol=1e-2, atol=2e-2)
+                if pre_bf16 is not None:
+                    torch.testing.assert_close(pre_bf16, full_b, rtol=2e-2, atol=5e-2)
+                assert pre_fp8_pair is None
+                assert torch.equal(out_stream, ref_s)
+                assert (pre_bf16 is None) == (pres[layer] is None)
+                if pre_bf16 is not None:
+                    assert torch.equal(pre_bf16, ref_b)
+            else:
+                branch_ref = torch.cat(
+                    [
+                        column_shard(
+                            xs[rows][layer],
+                            weights[layer][p * local_w : (p + 1) * local_w],
+                        )
+                        for p in range(world_size)
+                    ],
+                    dim=-1,
+                )
+                if write_fp8:
+                    ref_s, ref_b, (ref_fp8, ref_sc) = (
+                        post_norm_residual_pre_norm_bf16_fp8(
+                            streams[rows][layer],
+                            branch_ref,
+                            post,
+                            1e-5,
+                            1.0,
+                            alpha,
+                            beta,
+                            pres[layer],
+                            1e-6,
+                            1.0,
+                            False,
+                            None,
+                            1,
+                        )
+                    )
+                    assert pre_fp8_pair is not None
+                    assert torch.equal(out_stream, ref_s)
+                    assert torch.equal(pre_bf16, ref_b)
+                    assert torch.equal(
+                        pre_fp8_pair[0].view(torch.uint8), ref_fp8.view(torch.uint8)
+                    )
+                    assert torch.equal(pre_fp8_pair[1], ref_sc)
+                else:
+                    ref_s, ref_b = post_norm_residual_pre_norm_bf16(
+                        streams[rows][layer],
+                        branch_ref,
+                        post,
+                        1e-5,
+                        1.0,
+                        alpha,
+                        beta,
+                        pres[layer],
+                        0.0 if pres[layer] is None else 1e-6,
+                        0.0 if pres[layer] is None else 1.0,
+                        False,
+                        None,
+                        1,
+                    )
+                    assert pre_fp8_pair is None
+                    assert torch.equal(out_stream, ref_s)
+                    assert (pre_bf16 is None) == (ref_b is None)
+                    if pre_bf16 is not None:
+                        assert torch.equal(pre_bf16, ref_b)
+
+    from utils import assert_no_triton_compile
+
+    # Mirror production startup: attention boundary has post_weight=None, while
+    # warmup_moetail_boundary warms the MLP boundary (intermediate and last-layer
+    # forms) and the column-shard projections.
+    state.warmup_symmetric_boundary(None, pres[0], 1e-5, 1.0, 1e-6, 1.0)
+    state.warmup_moetail_boundary(post, pres[0], 1e-5, 1.0, 1e-6, 1.0)
+    dist.barrier()
+
+    if world_size == 8:
+        # The warmup compiles no FP8 form at TP8, so a caller must not get one.
+        assert not state.gemv_all_gather_boundary_writes_fp8(64)
+        with pytest.raises(ValueError, match="FP8 rows need the skinny GEMM"):
+            state.gemv_all_gather_boundary(
+                xs[64][0],
+                weights[0],
+                streams[64][0],
                 post,
                 alpha,
                 beta,
-                pres[layer],
+                pres[0],
+                1e-5,
+                1.0,
+                1e-6,
+                1.0,
+                write_fp8=True,
             )
-            assert torch.equal(out_stream, expected[0])
-            assert (pre_bf16 is None) == (expected[1] is None)
-            if pre_bf16 is not None:
-                assert torch.equal(pre_bf16, expected[1])
+    else:
+        assert [
+            rows for rows in counts if state.gemv_all_gather_boundary_writes_fp8(rows)
+        ] == [rows for rows in counts if rows > 32]
+        # A mailbox of 40 rows cannot hold the partials senders' 64-row block.
+        capacity = reduction.lamport_capacity
+        reduction.lamport_capacity = 40 * 2048
+        assert not state.gemv_all_gather_boundary_writes_fp8(40)
+        reduction.lamport_capacity = 64 * 2048
+        assert state.gemv_all_gather_boundary_writes_fp8(40)
+        # A mailbox of one full row holds the sender blocks up to four rows, and
+        # the warmup must not compile the larger ones.
+        reduction.lamport_capacity = 8192
+        state.warmup_moetail_boundary(post, pres[0], 1e-5, 1.0, 1e-6, 1.0)
+        reduction.lamport_capacity = capacity
 
+    # Production-equivalent first eager calls across all column-shard widths
+    # must trigger zero Triton/Gluon compilations across gather and GEMMs.
     tiles = torch.arange(reduction.lamport_epochs.numel(), device=device)
     for phase in range(4):
         update(phase)
         for rows in counts:
             advanced = (tiles < rows * 8192 // world_size // 512).int() * 2
             before = reduction.lamport_epochs.clone()
-            check(rows, step(rows))
+            if phase == 0:
+                with assert_no_triton_compile():
+                    outputs = step(rows)
+            else:
+                outputs = step(rows)
+            check(rows, outputs)
             torch.cuda.synchronize()
             assert torch.equal(reduction.lamport_epochs, (before + advanced) % 3)
     dist.barrier()
@@ -3586,6 +4052,7 @@ def _muse_decode_step_lamport_worker(rank, world_size, device):
                         1.0,
                         1e-6,
                         1.0,
+                        write_fp8=False,
                     )
                 outputs.append((boundary, packed, scales, routed, raw, tail))
             return outputs
@@ -4419,6 +4886,8 @@ def _muse_tp_column_routes_worker(rank, world_size, device):
         assert not state.can_reduce_column_routed_rmsnorm_sum(8)
         return
     assert state.column_routes_max_rows == 64
+    # Sharded experts never reach the routed two-shot, so it has no mailbox.
+    assert state.routed_twoshot_region is None
     assert not state.can_reduce_column_routed_rmsnorm_sum(65)
     assert state.route_scatter_min_rows == 44
     state.column_routes_epochs.fill_(2)
@@ -4810,7 +5279,13 @@ def _muse_intermediate_exchange_worker(rank, world_size, device):
     results = []
     for exit_wait in (True, False):
         moe_rows, _, _ = state.gather_owned_moe_inputs(
-            moe_input, moe_ids, moe_scores, rows, valid, exit_wait=exit_wait
+            moe_input,
+            moe_ids,
+            moe_scores,
+            rows,
+            valid,
+            exit_wait=exit_wait,
+            packet_norm=None,
         )
         columns = fill(rows, routes, 31 * rank + 5)
         full, full_scales = state.gather_expert_intermediate(routes, rows)
@@ -4968,7 +5443,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
     assert not state.can_skip_owned_exit_waits(640)
     # As serving startup does: the eager exit-free layers below then compile
     # no collective variant on the forward thread.
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=None)
     nan = float("nan")
     generator = torch.Generator(device=device).manual_seed(11)
     post_weight = torch.randn(8192, device=device, generator=generator).bfloat16() * 0.1
@@ -5096,6 +5571,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
                 rows,
                 valid_rows,
                 exit_wait=exit_wait,
+                packet_norm=None,
             )
             # The attention source, closed by the MoE-input gather's entry.
             producer[: rows * 8192].fill_(nan)
@@ -5263,6 +5739,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
         192,
         valid_rows,
         exit_wait=False,
+        packet_norm=None,
     )
     with pytest.raises(RuntimeError, match="skipped its exit wait"):
         state.acquire_owned_post_expert_output(192, 8192)
@@ -5274,6 +5751,7 @@ def _muse_owned_exit_free_layer_worker(rank, world_size, device, *, routing):
             192,
             valid_rows,
             exit_wait=True,
+            packet_norm=None,
         )
     with pytest.raises(ValueError, match="without its exit wait"):
         state.all_gather_owned_rows(
@@ -5367,11 +5845,18 @@ _MUSE_REPLAY_CHECKS = (
         "nccl",
         id="routed_lamport_shared_heap",
     ),
+    pytest.param(
+        _muse_moetail_shared_heap_worker, "nccl", id="mlp_boundary_shared_heap"
+    ),
 )
 # At TP4 these checks only build the state, as every other TP4 check does: the
 # route scatter returns, and the sliding tail's one TP4 assertion (no tail
 # region) does not depend on its first epoch.
-_MUSE_TP8_ONLY_CHECKS = {"tp_route_scatter", "sliding_attention_tail_epoch_wrap"}
+_MUSE_TP8_ONLY_CHECKS = {
+    "tp_route_scatter",
+    "sliding_attention_tail_epoch_wrap",
+    "mlp_boundary_shared_heap",
+}
 _MUSE_TP4_ONLY_CHECKS = {"routed_lamport_small_heap", "routed_lamport_shared_heap"}
 
 
@@ -5550,7 +6035,7 @@ def _muse_owned_mlp_boundary_allgather_worker(
         over_rows,
     )
 
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=None)
 
     def make_case(rows: int):
         local_rows = (rows + world_size - 1) // world_size
@@ -5635,6 +6120,8 @@ def _muse_owned_mlp_boundary_allgather_worker(
                 check(case, outputs, full_s, full_b)
             state.reduce_scatter_owned_rows(prod, payload="bf16", exit_wait=True)
 
+    # Compile for the plain tensors before the capture.
+    run_fused(cases[0], exit_wait=True)
     state.row_gather_flags.fill_(2**32 - 2)
     torch.cuda.synchronize()
     dist.barrier()
@@ -5682,7 +6169,7 @@ def _muse_owned_layer_fusions_worker(
       then a final layer without a next input norm and its waiting gather.
     - Short prefills with exit waits: both fused up to 64 rows a rank, only the
       MoE input gather up to 128 rows a rank, and neither above that.
-    - No compilation after warmup_owned_exit_free() at any row count.
+    - No compilation after warmup_owned_rows() at any row count.
     - The exact valid_rows check, epoch wrap and rank skew.
     """
     from tokenspeed_kernel.ops.communication._iris.muse_spark.all_gather import (
@@ -5744,7 +6231,7 @@ def _muse_owned_layer_fusions_worker(
         )
 
     # 2. Startup warmup compiles both exit-wait variants of both kernels.
-    state.warmup_owned_exit_free()
+    state.warmup_owned_rows(packet_norm=(moe_norm_w, 1e-6, 1.0))
 
     def make_inputs(rows: int):
         local_rows = (rows + world_size - 1) // world_size
@@ -5888,7 +6375,6 @@ def _muse_owned_layer_fusions_worker(
                     exit_wait=True,
                 )
             else:
-                q_loc = rmsnorm_mxfp4_quant(item["moe_in"], moe_norm_w, 1e-6, 1.0)
                 w_loc, ids_loc = moe_topk(
                     router_logits=item["logits"],
                     top_k=topk,
@@ -5907,7 +6393,13 @@ def _muse_owned_layer_fusions_worker(
                     bias_space="score",
                 )
                 gathered = state.gather_owned_moe_inputs(
-                    q_loc, ids_loc, w_loc, rows, item["valid_rows"], exit_wait=True
+                    item["moe_in"],
+                    ids_loc,
+                    w_loc,
+                    rows,
+                    item["valid_rows"],
+                    exit_wait=True,
+                    packet_norm=(moe_norm_w, 1e-6, 1.0),
                 )
             check_gather(gathered, ref_gather(full_moe, full_logits, rows))
 
