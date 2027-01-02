@@ -122,6 +122,7 @@ void softmax_topk_flash(TensorView input, TensorView correction_bias, TensorView
 
         static constexpr int block_size = 32;
         config.blockDim = block_size;
+        config.dynamicSmemBytes = renormalize ? topk * sizeof(float) : 0;
         auto kernel =
             flashinfer::routing_flash::softmax_topk_correction_bias_zero_experts_fuse_kernel_single_warp<
                 vec_size, block_size, IndexT>;

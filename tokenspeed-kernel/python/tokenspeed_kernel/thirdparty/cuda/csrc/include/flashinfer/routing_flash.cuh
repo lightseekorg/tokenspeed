@@ -78,6 +78,7 @@ __global__ void softmax_topk_correction_bias_zero_experts_fuse_kernel_single_war
     int total_num_tokens, int num_experts, int num_experts_real, float scale, bool renorm) {
   static_assert(VEC_SIZE % 4 == 0);
   static_assert(BLOCK_SIZE == 32);
+  extern __shared__ float selected_logits[];
   int64_t token_idx = blockIdx.x;
   int64_t token_access_stride = gridDim.x;
   int64_t thread_idx = threadIdx.x;
@@ -127,6 +128,8 @@ __global__ void softmax_topk_correction_bias_zero_experts_fuse_kernel_single_war
     }
 
     // 2. TOPK
+    const int64_t row_offset = static_cast<int64_t>(t_idx) * topk;
+    float selected_max = -INFINITY;
     for (int k = 0; k < topk; k++) {
       // Each thread do local max first
       float max_score = scores_vec[0];
@@ -157,10 +160,36 @@ __global__ void softmax_topk_correction_bias_zero_experts_fuse_kernel_single_war
         }
       }
 
-      // Write back to global mem
-      if (thread_idx == expert_id / VEC_SIZE){
-        topk_weights[t_idx * topk + k] = (max_score - bias_vec[expert_id % VEC_SIZE]) * scale;
-        topk_indices[t_idx * topk + k] = expert_id >= num_experts_real ? -1 : static_cast<T>(expert_id);
+      if (renorm) {
+        // Each lane owns the same slots throughout the selected-logit softmax.
+        if (thread_idx == k % BLOCK_SIZE) {
+          const float logit = logits_ptr[expert_id];
+          selected_logits[k] = logit;
+          selected_max = fmaxf(selected_max, logit);
+        }
+      }
+      if (thread_idx == expert_id / VEC_SIZE) {
+        if (!renorm) {
+          topk_weights[row_offset + k] = (max_score - bias_vec[expert_id % VEC_SIZE]) * scale;
+        }
+        topk_indices[row_offset + k] = expert_id >= num_experts_real ? -1 : static_cast<T>(expert_id);
+      }
+    }
+
+    if (renorm) {
+      // The full softmax denominator cancels. Normalize the original logits of
+      // all selected experts, including zero experts, without the selection bias.
+      auto warp = cg::tiled_partition<BLOCK_SIZE>(cg::this_thread_block());
+      selected_max = cg::reduce(warp, selected_max, cg::greater<float>());
+      float sum = 0.f;
+      for (int k = thread_idx; k < topk; k += BLOCK_SIZE) {
+        const float weight = expf(selected_logits[k] - selected_max);
+        selected_logits[k] = weight;
+        sum += weight;
+      }
+      sum = cg::reduce(warp, sum, cg::plus<float>());
+      for (int k = thread_idx; k < topk; k += BLOCK_SIZE) {
+        topk_weights[row_offset + k] = (selected_logits[k] / sum) * scale;
       }
     }
   }
