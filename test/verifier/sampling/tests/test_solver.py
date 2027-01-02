@@ -15,13 +15,13 @@ CLI = ROOT / ".lake/build/bin/samplecheck"
 GRID = 1 << 24
 
 
-def call(*args, code=0):
+def call(*args, code=0, timeout_s=90):
     result = subprocess.run(
         [CLI, *map(str, args)],
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=90,
+        timeout=timeout_s,
         check=False,
     )
     if result.returncode != code:

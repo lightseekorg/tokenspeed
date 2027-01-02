@@ -165,7 +165,8 @@ class OptionalBudgetTest(unittest.TestCase):
             plan = audit.load(ROOT / "examples/grid/plan.json")
             del plan["budget"]
             audit.save(root / "p.json", {**plan, "target": "unit"})
-            audit.lean("synthesize", root / "p.json", root / "first", 5000, 17)
+            # Z3 needs about 23 s on some aarch64 hosts; leave a wide margin.
+            audit.lean("synthesize", root / "p.json", root / "first", 120000, 17)
             result = audit.load(root / "first/result.json")
             self.assertEqual(result["verdict"], "DEVIATION")
             self.assertGreater(result["gap"], 0)
