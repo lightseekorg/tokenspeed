@@ -307,16 +307,25 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
             )
 
 
-def test_fit_round_costs_drops_no_key_of_three_or_fewer(caplog) -> None:
-    """Of three keys, one off throws the other two off its line too: which
-    one is off cannot be told, so the fit refuses, naming all three. Two
-    keys are not checked."""
-    for bad in (8, 16, 24):
-        records = []
-        for key in (8, 16, 24):
-            records += _slow(key) if key == bad else _records(key)
-        with pytest.raises(ValueError, match=r"measure batch sizes \[8, 16, 24\]"):
-            fit_round_costs(records)
+@pytest.mark.parametrize(
+    "scales",
+    [
+        {1: 1.0, 8: 1.0, 64: 4.0},
+        {1: 1.0, 2: 1.0, 64: 3.0, 128: 6.0},
+        {8: 1.0, 16: 2.0, 24: 1.0},
+    ],
+)
+def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None:
+    """Three keys, or four no one key's drop leaves on each other's lines
+    (a roofline's knee, or a key disturbed), cannot tell which: every line
+    is kept, with a warning. Two keys are not checked."""
+    records = sum((_scaled(key, scale) for key, scale in scales.items()), [])
+    with caplog.at_level(logging.WARNING):
+        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+    assert any(m.endswith("knee: kept") for m in caplog.messages)
+    for key, scale in scales.items():
+        assert costs.verify(key, 2000, 8) == pytest.approx(scale * _f(8, 2000))
+    caplog.clear()
     with caplog.at_level(logging.WARNING):
         fitted = fit_round_costs(_records(8) + _slow(16))
     assert not caplog.messages
@@ -334,15 +343,23 @@ def test_fit_round_costs_drops_no_key_of_three_or_fewer(caplog) -> None:
         (_EIGHT, _rising, (16, 24), 2.0),
         (_EIGHT, _rising, (32, 40, 48), 2.0),
         (_LADDER, _flat, (8, 16, 24), 2.0),
+        (_LADDER, _flat, (24, 32), 1.5),
+        (_LADDER, _rising, (24, 32), 1.5),
+        (_LADDER, _flat, (1, 2, 4), 2.0),
+        (_LADDER, _rising, (16, 24, 32), 2.0),
+        (_EIGHT, _flat, (8, 16, 24), 2.0),
+        (_EIGHT, _rising, (48, 56, 64), 2.0),
     ],
 )
 def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
     keys, shape, slow, scale
 ) -> None:
     """Keys side by side one run measured disturbed alike: no one key's drop
-    leaves the rest on each other's lines, so the fit refuses, naming the
-    keys from the first off its neighbours' to the last, the disturbed ones
-    among them."""
+    leaves the rest on each other's lines (the clean key beside them, whose
+    drop would, is on its other side's line), so the fit refuses, naming
+    the keys from the first off its neighbours' to the last, and through the
+    nearer end when the two keys beyond on each side are off each other's (a
+    disturbed end block): the disturbed ones among them."""
     records = []
     for key in keys:
         records += _scaled(key, shape(key) * (scale if key in slow else 1.0))
@@ -488,26 +505,45 @@ def test_fit_round_costs_reads_a_falling_line_as_flat() -> None:
     assert costs.verify(8, 32000, 16) == pytest.approx(_f(16, 0) - 0.425)
 
 
-def _file(time: float, *parts: list[dict]) -> list[dict]:
-    """One :class:`RoundTimer` file started at ``time``: a header and the
-    rounds of ``parts``."""
+def _file(time: float, *parts: list[dict], **header) -> list[dict]:
+    """One :class:`RoundTimer` file started at ``time``: a header (and
+    ``header``) and the rounds of ``parts``."""
     rounds = [r for part in parts for r in part if r.get("t") == "r"]
-    return [{"t": "h", "time": time, "config": _CONFIG}, *rounds]
+    return [{"t": "h", "time": time, "config": _CONFIG, **header}, *rounds]
 
 
-def test_fit_round_costs_reads_each_key_from_its_newest_file() -> None:
-    """A key in more than one file reads its newest file's rounds, of those
-    pricing it, whatever order the files are read in: batch 16 measured
-    again 1.05 times as long reads its new rounds, and batch 24's few new
-    rounds price nothing, so it reads its old ones."""
+def test_fit_round_costs_reads_each_line_from_its_newest_file() -> None:
+    """A key's line in more than one file reads its newest file's rounds, of
+    those pricing it, whatever order the files are read in: batch 16
+    measured again 1.05 times as long reads its new rounds, batch 24's few
+    new rounds price nothing, so it reads its old ones, and batch 32
+    measured again at cap 4 alone reads its new width 4 and depth and its
+    old widths 8 and 16 and their caps' priors."""
     old = _file(1.0, *(_records(key) for key in (8, 16, 24, 32)))
-    new = _file(2.0, _scaled(16, 1.05), _scaled(24, 1.05)[1:6])
+    cap4 = [r for r in _scaled(32, 1.05) if r.get("cap") == 4]
+    new = _file(2.0, _scaled(16, 1.05), _scaled(24, 1.05)[1:6], cap4)
     for records in (old + new, new + old):
-        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+        fitted = fit_round_costs(records)
+        assert sorted(fitted["graph"]["32"]["caps"], key=int) == ["4", "8", "16"]
+        costs = RoundCosts({"version": 1, **fitted})
         for key in (8, 16, 24, 32):
-            scale = 1.05 if key == 16 else 1.0
-            assert costs.verify(key, 2000, 8) == pytest.approx(scale * _f(8, 2000))
+            for width in _CAPS:
+                scale = 1.05 if key == 16 or (key, width) == (32, 4) else 1.0
+                got = costs.verify(key, 2000, width)
+                assert got == pytest.approx(scale * _f(width, 2000))
+            scale = 1.05 if key in (16, 32) else 1.0
             assert costs.depth(key, 2000) == pytest.approx(scale * _dep(2000))
+
+
+def test_fit_round_costs_reads_a_file_at_its_batch_sizes_alone() -> None:
+    """A file whose header declares its batch sizes prices those keys alone:
+    a sweep's larger batches drain through smaller keys' graphs, whose
+    rounds there leave those keys' own measured rounds read."""
+    old = _file(1.0, *(_records(key) for key in (8, 16, 24, 32)))
+    new = _file(2.0, _scaled(32, 1.05), _scaled(8, 1.1), batch_sizes=[32])
+    costs = RoundCosts({"version": 1, **fit_round_costs(old + new)})
+    assert costs.verify(8, 2000, 8) == pytest.approx(_f(8, 2000))
+    assert costs.verify(32, 2000, 8) == pytest.approx(1.05 * _f(8, 2000))
 
 
 def test_fit_round_costs_refuses_rounds_of_no_or_mixed_configs() -> None:

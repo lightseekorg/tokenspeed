@@ -55,13 +55,16 @@ header holds it); a server of another config reads none of the file.
 ``caps``: the measured rounds' depth and verify widths per verify cap, the
 controller's priors.
 
-One fit reads every sample file of one config and replaces the file: a key
-in more than one file reads its newest file's rounds (of those pricing it).
-Per line (a verify width's or the depth's), a key off its neighbours' lines
-(a roofline's knee is on both lines of the keys either side of it) was
-measured disturbed. If exactly one key's drop leaves the rest on each
-other's, that key's line is dropped (it reads between its neighbours);
-otherwise the fit refuses, naming the keys to measure again.
+One fit reads every sample file of one config and replaces the file: a
+key's line (and cap prior) in more than one file reads its newest file's
+rounds (of those pricing it), and a file declaring its batch sizes prices
+those alone. Per line (a verify width's or the depth's), a key off its
+neighbours' lines (a roofline's knee is on both lines of the keys either
+side of it) was measured disturbed. If exactly one key's drop leaves the
+rest on each other's, that key's line is dropped (it reads between its
+neighbours); with three keys, or four no one drop does, the lines are kept
+(a knee cannot be told); otherwise the fit refuses, naming the keys to
+measure again.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -446,9 +449,10 @@ def _entry(rows: list[dict]) -> dict | None:
 
 def fit_round_costs(records: list[dict]) -> dict:
     """Fit round costs (the ``round_costs.json`` layout, see the module) from
-    the records of :class:`RoundTimer` files of one config: each key from
-    the rounds of its newest file (by header time; of those pricing it,
-    :func:`_entry`), then each line's key off its neighbours' dropped
+    the records of :class:`RoundTimer` files of one config: each key's line
+    and cap prior from the rounds of its newest file (by header time; of
+    those pricing it, :func:`_entry`; of a header's ``batch_sizes``, its
+    keys alone), then each line's key off its neighbours' dropped
     (:func:`_drop_one_off`).
 
     Raises:
@@ -466,12 +470,17 @@ def fit_round_costs(records: list[dict]) -> dict:
     order = sorted(range(len(runs)), key=lambda i: (runs[i][0]["time"], i))
     graph = {}
     for header, rounds in (runs[i] for i in reversed(order)):
+        # A sweep's larger batches drain through smaller keys' graphs.
+        declared = header.get("batch_sizes")
         by_key = collections.defaultdict(list)
         for s in round_samples([header, *rounds]):
-            by_key[s["key"]].append(s)
+            if not declared or s["key"] in declared:
+                by_key[s["key"]].append(s)
         for key, rows in by_key.items():
-            if key not in graph and (entry := _entry(rows)):
-                graph[key] = entry
+            if entry := _entry(rows):
+                held = graph.setdefault(key, {**entry, "verify": {}, "caps": {}})
+                for part in ("verify", "caps"):
+                    held[part] = entry[part] | held[part]
     fitted = {"config": config, "graph": {str(k): graph[k] for k in sorted(graph)}}
     _drop_one_off(fitted["graph"])
     return fitted
@@ -535,12 +544,14 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
     """Per line term (:func:`_terms`) of ``graph`` with keys off their
     neighbours' (:func:`_off_keys`), drop in place, with a warning, the line
     of the one key whose drop leaves the rest on each other's (of four keys
-    or more): the key reads between its neighbours (a dropped depth is
-    ``None``).
+    or more; of those off the line of the two keys on either side): the key
+    reads between its neighbours (a dropped depth is ``None``). Three keys,
+    or four no one key's drop does, cannot tell a disturbed key from a
+    roofline's knee: their lines are kept, with a warning.
 
     Raises:
-        ValueError: No one key's drop does, or more than one key's does:
-            names the keys to measure again.
+        ValueError: Of more keys, no one key's drop does, or more than one
+            key's does: names the keys to measure again.
     """
     for term in _terms(graph):
         name = term if term == "depth" else f"width {term}"
@@ -551,20 +562,37 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
         off = _off_keys(nodes)
         if not off:
             continue
+        # A clean key beside disturbed ones may be the drop that leaves them
+        # on the rest's lines: one on either side's line is not dropped.
         fits = [
             node[0]
             for i, node in enumerate(nodes if len(nodes) > 3 else ())
-            if not _off_keys(nodes[:i] + nodes[i + 1 :])
+            if not (i >= 2 and _on(node, *nodes[i - 2 : i]))
+            and not (i + 2 < len(nodes) and _on(node, *nodes[i + 1 : i + 3]))
+            and not _off_keys(nodes[:i] + nodes[i + 1 :])
         ]
+        if len(fits) != 1 and (len(nodes) == 3 or len(nodes) == 4 and not fits):
+            logger.warning(
+                f"EAGLE-Harness round costs: the {name} lines of batch sizes "
+                f"{off} are off their neighbours', of too few batch sizes to "
+                "tell a disturbed one from a roofline's knee: kept"
+            )
+            continue
         if len(fits) != 1:
-            # From the first key off to the last: of keys side by side
-            # disturbed alike, the inner ones are on each other's lines.
-            again = [key for key, _ in nodes if off[0] <= key <= off[-1]]
+            # From the first key off to the last (of keys side by side
+            # disturbed alike, the inner ones are on each other's lines), and
+            # through the nearer end when the two keys beyond on each side
+            # are off each other's (a disturbed end block; both ends when as
+            # near).
+            keys = [key for key, _ in nodes]
+            lo, hi, n = keys.index(off[0]), keys.index(off[-1]) + 1, len(keys)
+            if _off_keys(nodes[max(lo - 2, 0) : lo] + nodes[hi : hi + 2]):
+                lo, hi = (0 if lo <= n - hi else lo), (n if n - hi <= lo else hi)
             raise ValueError(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
                 f"{off} are off their neighbours', and not exactly one batch "
                 "size's drop leaves the rest on each other's: measure batch sizes "
-                f"{again} again"
+                f"{keys[lo:hi]} again"
             )
         logger.warning(
             f"EAGLE-Harness round costs: dropped batch size {fits[0]}'s {name} "
