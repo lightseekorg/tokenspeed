@@ -67,6 +67,7 @@ from tokenspeed_kernel.ops.attention.dsa.triton import (
 from tokenspeed_kernel.ops.attention.dsv41._deep_gemm.indexer import _mxfp4_cache_view
 from tokenspeed_kernel.ops.attention.dsv41.triton import _LAYOUTS
 from tokenspeed_kernel.ops.kvcache.index_k_scale import UNIT_UE8M0_X4
+from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
@@ -1149,6 +1150,92 @@ if _HAS_DEEP_GEMM:
             scores_out=scores_out,
         )
 
+    # The indexer heads the ragged leaf serves (16-head queries are padded to 32); 64 stays paged (measured).
+    _RAGGED_HEADS = 32
+
+    def _ragged_rows(heads: int) -> int:
+        """Rows of one request from which the ragged leaf serves a call.
+
+        DeepGEMM's unscheduled ``sm100_mqa_logits`` walks query blocks of
+        ``128 / heads`` rows (one UMMA tile of rows times heads), each over its
+        rows' whole key span, a block at a time per CTA on its grid of
+        ``get_num_sms()`` CTAs. With fewer rows than one block per CTA some
+        SMs idle, while the paged kernel spreads every row's keys over all of
+        them; the measured crossover is in the README. sm90's ragged and paged
+        kernels are separate implementations whose logits are not known to be
+        equal, so the leaf keeps sm90 paged; 64-head indexers measured slower
+        until about 4000 rows, so they keep it too (``_RAGGED_HEADS``).
+        """
+        return 128 // heads * deep_gemm.get_num_sms()
+
+    def _deep_gemm_dsa_index_candidates_ragged(
+        q_fp8: torch.Tensor,
+        weights: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        local_page_table: torch.Tensor,
+        query_requests: torch.Tensor,
+        causal_lens: torch.Tensor,
+        *,
+        page_size: int,
+        topk: int,
+        initial_tokens: int,
+        local_tokens: int,
+        pages: DSAIndexCandidatePages | None,
+        scores_out: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The FP8 candidate leaf for one request's many rows, as ragged scoring.
+
+        The request's owned Index-K rows are gathered once, in its compact
+        pages' column order, into a transient workspace, and every row is
+        scored over it with DeepGEMM's ragged kernel, whose logits equal the
+        paged kernel's bit for bit. ``q_fp8`` is ``[rows, heads, dim]`` E4M3
+        with its scales in ``weights``; ``index_k_cache`` the ``[slots,
+        row_bytes]`` page-planar plane with sm100's UE8M0 scale words.
+        """
+        if pages is None:
+            page_table, positions, lengths = index_candidates.compact_index_pages(
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size,
+                query_group_size=1,
+            )
+        else:
+            page_table, positions, lengths = pages.pages, pages.positions, pages.lengths
+        # Every row lists a prefix of one page sequence (compact_index_pages); the column-wise maximum is the longest.
+        slots = page_table.amax(dim=0).long().unsqueeze(-1) * page_size + torch.arange(
+            page_size, device=q_fp8.device
+        )
+        row_bytes = index_k_cache.shape[-1]
+        codes, scale_words = gather_index_k_workspace(
+            index_k_cache.view(-1, page_size * row_bytes),
+            slots.view(-1),
+            page_size=page_size,
+            code_bytes=row_bytes - 4,
+        )
+        if deep_gemm.get_pdl() != pdl_enabled():
+            deep_gemm.set_pdl(pdl_enabled())
+        # Every row's keys start at the workspace's first row.
+        logits = deep_gemm.fp8_fp4_mqa_logits(
+            (q_fp8, _query_scales(q_fp8)),
+            (codes.view(q_fp8.dtype), scale_words),
+            weights,
+            _zero_row_starts(q_fp8.shape[0], q_fp8.device),
+            lengths.view(-1),
+            max_seqlen_k=page_table.shape[1] * page_size,
+        )
+        return _select_dcp_index_candidates(
+            logits,
+            positions,
+            lengths,
+            causal_lens,
+            page_size=page_size,
+            topk=topk,
+            initial_tokens=initial_tokens,
+            local_tokens=local_tokens,
+            scores_out=scores_out,
+        )
+
     def deep_gemm_dsa_index_candidates(
         q: torch.Tensor,
         weights: torch.Tensor,
@@ -1178,6 +1265,39 @@ if _HAS_DEEP_GEMM:
             softmax_scale,
             weights_out=torch.empty(weights.shape, dtype=logits_dtype, device=q.device),
         )
+        # A query block spans keys from its rows' smallest start, so only one request's rows share a workspace.
+        one_request = (
+            _MX_SCORING
+            and query_group_size == 1
+            and schedule is None
+            and local_page_table.shape[0] == 1
+            and q_fp8.shape[1] == _RAGGED_HEADS
+        )
+        # Supplied pages come from the same table (plan_dsa_index_candidates), so they hold one request too.
+        ragged = one_request and q.shape[0] >= _ragged_rows(q_fp8.shape[1])
+        warming = (
+            one_request
+            and is_warming_up()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if ragged or warming:
+            candidates = _deep_gemm_dsa_index_candidates_ragged(
+                q_fp8,
+                weights,
+                index_k_cache,
+                local_page_table,
+                query_requests,
+                causal_lens,
+                page_size=page_size,
+                topk=topk,
+                initial_tokens=initial_tokens,
+                local_tokens=local_tokens,
+                pages=pages,
+                scores_out=scores_out,
+            )
+            # The startup prefill is short: it only compiles the ragged kernels for the long ones.
+            if ragged:
+                return candidates
         q_fp8 = q_fp8.view(q.shape[0], 1, q.shape[1], q.shape[2])
         return _deep_gemm_dsa_index_candidates_impl(
             (q_fp8, _query_scales(q_fp8)),
