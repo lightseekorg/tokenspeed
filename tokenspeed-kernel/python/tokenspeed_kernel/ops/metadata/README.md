@@ -3,8 +3,12 @@
 ## Stop conditions
 
 `apply_stop_conditions` validates tensors and dispatches the in-place update
-through `metadata.apply_stop_conditions`. NVIDIA, AMD, and Ascend retain the
-portable Triton leaf; higher-priority Ascend plugins can override it. CPU retains
+through `metadata.apply_stop_conditions`. NVIDIA and AMD use the portable 2D
+Triton leaf (`triton_apply_stop_conditions`); Ascend uses the built-in portable
+scalar row-loop Triton leaf (`ascend_triton_apply_stop_conditions`, avoiding
+non-deterministic 2D `static_range` `int1` reductions under BiShengIR), and
+higher-priority Ascend plugins (`Priority.PERFORMANT` and above) override it.
+CPU retains
 the scalar reference. Device leaves accept the public function's ten tensors
 followed by `num_extends`, `num_prefill_outputs`, `decode_width` and `padding_index`,
 all passed positionally. Device leaves must preserve EOS, token budgets,
