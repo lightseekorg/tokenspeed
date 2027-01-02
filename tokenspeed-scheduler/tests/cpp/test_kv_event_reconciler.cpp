@@ -1027,8 +1027,9 @@ TEST_CASE("KvEventReconcilerTest.PerGroupSwaPartialHostEvictionWithdrawsHostWhil
     }
 
     const KvEventBatch initial = reconciler.DrainBatch(/*disk_routes_enabled=*/true);
-    // All 3 Full pages on Host+Disk (6) + SWA pages 1..2 on Host+Disk (4) = 10 stores (page 0 has no linked children).
-    REQUIRE(initial.Size() >= 10u);
+    // All 3 Full pages on Host+Disk (6) + SWA pages 1..2 on Host+Disk (4) = 10 stores;
+    // page 0 holds only its sink sub-block and is therefore not self-covered.
+    REQUIRE(initial.Size() == 10u);
 
     // Evict ONLY ONE of the two required SWA sub-blocks at tip page 2 from Host.
     const CacheKey tip_swa_off0{.group_id = 1, .content_hash = ContentHash{hashes[2]}, .page_offset = 0};

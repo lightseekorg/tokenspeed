@@ -2424,11 +2424,21 @@ on hybrid or non-Full layouts (`Full + State`, `Full + SWA`,
 non-replayable cache group tracks O(1) per-tier residency on `BoundaryTree` and
 emits grouped events carrying `(group_idx, kv_cache_spec_kind,
 kv_cache_spec_sliding_window)` (plain single-group Full models stay on the flat
-path). Per-group sliding-window residency publishes a boundary on a tier iff
-that boundary's own page window (and any in-page sink prefix) is fully resident
-on that tier (matching `BoundaryEventStatusFor`; partial leading-window or
-sink-only sub-block pages when `block_granularity < prefix_granularity` and
-`sliding_window > prefix_granularity` are not published as full pages). A publication registers its newly hashed pages and its
+path). For sliding-window groups, `PerGroupBoundaryStatusFor` marks a boundary
+resident on a tier iff that boundary's own page window (and any in-page sink
+prefix) is fully present on that tier: partial leading-window sub-block pages
+(when `block_granularity < prefix_granularity` and
+`sliding_window > prefix_granularity`) and sink-only pages whenever the sink
+covers fewer than a page's blocks are not marked resident, and a published
+sliding-window event covers only that page's own sub-blocks (consumers cannot
+infer from it that window sub-blocks in the preceding page are resident when
+`block_granularity < prefix_granularity`). On hybrid layouts with one or more
+Full groups, `PerGroupKvEventView` further gates non-main (`sliding_window` /
+`mamba`) publication on every Full group being visible in RAM (`Device | Host`)
+for `Device` and `Host` events or on any tier (`Device | Host | Disk`) for
+`Disk` events, withdrawing fully resident non-main descendants across
+Full-prefix holes (so a non-main removal does not imply a local eviction). A
+publication registers its newly hashed pages and its
 tail, and every page below them it registers an entry under
 (`CacheCoordinator::FirstPublishedPage`: the deepest page, where a State
 checkpoint lands when no page is new, and the pages a sliding window behind
