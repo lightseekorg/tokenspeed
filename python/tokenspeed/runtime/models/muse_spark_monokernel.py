@@ -56,12 +56,13 @@ regular layer after it. The regular boundary's third value, the next
 attention input's per-row FP8 copy, is always None at a launch's rows: the
 dense FP8 projections (``--dense-fp8-small-m``) start past ``MAX_ROWS``
 (startup refuses a window that does not), and a launch refuses an FP8 copy
-rather than drop it. Layers 0 and 61 keep the regular code: a forward mixes
-them with the launches, which the design doc allows for a model's
-boundary layers. They are the first and last layers (they hand over to the
-embedding and the LM head) and this checkpoint's layers with BF16 routed
-experts. Fusing them changes their summation order, a numerics change that
-needs accuracy evidence first, and a fused build gave no clear served gain.
+rather than drop it. Layers 0 and 61 have no whole launch: a forward mixes
+their regular code with the launches, which the design doc allows for a
+model's boundary layers. They are the first and last layers (they hand over to
+the embedding and the LM head) and this checkpoint's layers with BF16 routed
+experts. In a step of one request their part before the experts is one launch
+(:meth:`MuseSparkMonokernelLayer.decode_front`), and the regular expert
+kernels run after it.
 """
 
 from __future__ import annotations
@@ -76,8 +77,10 @@ import torch.distributed as dist
 from tokenspeed_kernel.ops.model.muse_spark.monokernel import (
     MUSE_SPARK_PROJ_WORDS,
     FusedDecodeLayer,
+    muse_spark_front_decode,
     muse_spark_layer_decode,
     muse_spark_stuck_record,
+    prepare_muse_spark_front,
     prepare_muse_spark_layer,
 )
 
@@ -90,6 +93,9 @@ from tokenspeed.runtime.models.monokernel import (
     unserved_error,
 )
 from tokenspeed.runtime.utils.env import global_server_args_dict
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import (
+    TorchMemorySaverAdapter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +115,12 @@ GRID = 256
 WAVES = 8
 HIDDEN = 8192
 OWNED = HIDDEN // WORLD
+POOLED = 4096
+TOP_K = 8
+# The front launches serve steps of at most this many requests. With more, the
+# first and last layer keep the regular code: the front's sums run in another
+# order, and its accuracy evidence covers one request.
+FRONT_REQUESTS = 1
 PAGE_SIZE = 64
 WINDOW = 2048
 
@@ -217,12 +229,9 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
     """Pack decoder layer ``index`` of ``model`` for the monokernel, or say
     why not (a list of reasons)."""
     layers = model.layers
-    # TODO(bangtianliu): layers 0 and 61 (the first and last; they hand over
-    # to the embedding and the LM head, and are this checkpoint's layers with
-    # BF16 routed experts) keep the regular path for now. Fusing them changes
-    # their summation order, a numerics change that needs accuracy evidence
-    # first, and a fused build gave no clear served gain. Revisit with
-    # accuracy evidence.
+    # The first and last layer have no whole launch, only one up to their
+    # experts (prepare_front): they hand over to the embedding and the LM
+    # head, and are this checkpoint's layers with BF16 routed experts.
     if index == 0 or index == len(layers) - 1:
         return [BOUNDARY_LAYER]
     layer = layers[index]
@@ -262,6 +271,44 @@ def prepare_layer(model: torch.nn.Module, index: int) -> FusedDecodeLayer | list
         # not expect.
         return [f"{PACK_REFUSED} ({error})"]
     return [NO_KERNEL] if fused is None else fused
+
+
+def prepare_front(model: torch.nn.Module, index: int) -> FusedDecodeLayer | None:
+    """Pack the first or last decoder layer of ``model`` for its front launch
+    (all of the layer before its BF16 experts), or None: the layer then keeps
+    the regular front."""
+    layer = model.layers[index]
+    attn, mlp = layer.self_attn, layer.mlp
+    window = model.config.sliding_window[index]
+    if (
+        window not in (None, WINDOW)
+        or mlp.expert_quant_kind != "unquant"
+        or kv_reasons(attn.attn)
+    ):
+        return None
+    dense = [_bf16(p) for p in (attn.qkv_proj, attn.o_proj, mlp.pre_expert_proj)]
+    gains = [_gain(n) for n in (layer.pre_feedforward_layernorm, mlp.pre_expert_norm)]
+    if any(t is None for t in dense + gains):
+        return None
+    _, o, pool = dense
+    pre_gain, pre_exp_gain = gains
+    alpha1, beta1 = layer.post_attention_residual_gate._gate_coefficients()
+    return prepare_muse_spark_front(
+        tensors={
+            "rank": model.mapping.attn.tp_rank,
+            "full": window is None,
+            "qkvg": attn.qkv_proj._local_weight(),
+            "o": o,
+            "alpha1": alpha1,
+            "beta1": beta1,
+            "pre_gain": pre_gain,
+            "router": mlp.gate.weight.data,
+            "router_bias": mlp.gate.e_score_correction_bias.data,
+            "pool": pool,
+            "pre_exp_gain": pre_exp_gain,
+        },
+        max_rows=CHAIN_ROWS,
+    )
 
 
 def _pack(model, index, window, qkvg, o, pool, post, gains, experts):
@@ -341,6 +388,13 @@ def takes_monokernels(rows: int, ctx: ForwardContext) -> bool:
     )
 
 
+def takes_fronts(rows: int, ctx: ForwardContext) -> bool:
+    """Whether a forward of ``rows`` token rows takes the front launches of the
+    first and last layer: a step that takes the monokernels, of at most
+    ``FRONT_REQUESTS`` requests."""
+    return takes_monokernels(rows, ctx) and ctx.bs <= FRONT_REQUESTS
+
+
 def projection_hand_off(
     index: int, rows: int, fused, proj: torch.Tensor
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -395,6 +449,8 @@ class MuseSparkMonokernelState(MonokernelState):
 
     Args:
         fused: The packed launch of each served layer, by layer index.
+        fronts: The packed front launch of the first and last layer, by layer
+            index.
         group: The TP8 device process group.
         cpu_group: Its CPU (gloo) twin.
         rank: This process's rank in ``group``.
@@ -406,6 +462,7 @@ class MuseSparkMonokernelState(MonokernelState):
     def __init__(
         self,
         fused: dict[int, FusedDecodeLayer],
+        fronts: dict[int, FusedDecodeLayer],
         group: dist.ProcessGroup,
         cpu_group: dist.ProcessGroup,
         rank: int,
@@ -419,8 +476,28 @@ class MuseSparkMonokernelState(MonokernelState):
         # word (the plan's fixed regions) reads as not yet stored while it is
         # 0, and the launches zero these words again. Nothing else clears
         # the scratch: the tags make old pairs stale.
-        super().__init__(context.zeros(self.scratch_shape(fused), dtype=torch.int64))
+        scratch = context.zeros(self.scratch_shape(fused, fronts), dtype=torch.int64)
+        # Every other buffer that outlives a step goes to the memory saver's
+        # ``runtime_states`` region: a ``weights`` release unmaps them, and
+        # resume restores their addresses and contents. The step counter must
+        # agree with the tags in the scratch, which stays mapped.
+        saver = TorchMemorySaverAdapter.create(
+            enable=global_server_args_dict["enable_memory_saver"],
+            device=device.type,
+        )
+        with saver.named_region("runtime_states"):
+            super().__init__(scratch)
         self.fused = fused
+        # By the step's number of requests.
+        self.served = {
+            requests: self.served_layers(
+                fused, fronts if requests <= FRONT_REQUESTS else {}
+            )
+            for requests in range(1, MAX_REQUESTS + 1)
+        }
+        self.has_fronts = bool(fronts)
+        # Every launch that writes the stuck-poll record.
+        self.recorded = {**fused, **fronts}
         self.cpu_group = cpu_group
         # The layers whose entering residual a draft reads.
         self.tapped = frozenset(taps)
@@ -445,24 +522,26 @@ class MuseSparkMonokernelState(MonokernelState):
         # each rank into its own buffer, so it is plain device memory: no
         # peer writes or reads it.
         taps_shape = self.taps_shape(fused, taps)
-        self.taps: torch.Tensor | None = (
-            None
-            if taps_shape is None
-            else torch.zeros(taps_shape, dtype=torch.bfloat16, device=device)
-        )
-        self.bases = iris_group.bases.to(device)
-        # The q | k | v projection a launch hands to the next one (past one
-        # row, between two launching layers): launch ``i`` writes copy
-        # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start.
-        self.proj = torch.zeros(
-            (2, MAX_ROWS, MUSE_SPARK_PROJ_WORDS), dtype=torch.int32, device=device
-        )
-        # Row t of a request of c rows is c - 1 - t tokens short of the
-        # request's length: the last c values (row_lengths), made once
-        # instead of an arange every step.
-        self.row_offsets = torch.arange(
-            1 - MAX_ROWS, 1, dtype=torch.int32, device=device
-        )
+        with saver.named_region("runtime_states"):
+            self.taps: torch.Tensor | None = (
+                None
+                if taps_shape is None
+                else torch.zeros(taps_shape, dtype=torch.bfloat16, device=device)
+            )
+            # A copy: the Iris group's own tensor is in ordinary memory.
+            self.bases = iris_group.bases.to(device, copy=True)
+            # The q | k | v projection a launch hands to the next one (past one
+            # row, between two launching layers): launch ``i`` writes copy
+            # ``(i + 1) & 1`` at its end, launch ``i + 1`` reads it at its start.
+            self.proj = torch.zeros(
+                (2, MAX_ROWS, MUSE_SPARK_PROJ_WORDS), dtype=torch.int32, device=device
+            )
+            # Row t of a request of c rows is c - 1 - t tokens short of the
+            # request's length: the last c values (row_lengths), made once
+            # instead of an arange every step.
+            self.row_offsets = torch.arange(
+                1 - MAX_ROWS, 1, dtype=torch.int32, device=device
+            )
         iris_group.finish_prepare()
         # The launches compiled on every rank.
         self.compiled = CompiledLaunches()
@@ -476,9 +555,30 @@ class MuseSparkMonokernelState(MonokernelState):
         # next layer launches too.
         self.owned: torch.Tensor | None = None
         # Each row's length, by cache group (made once per step).
-        self.seq_lens: dict[int, torch.Tensor] = {}
+        self.seq_lens: dict[str, torch.Tensor] = {}
         self.write_stuck_sidecar()
         atexit.register(self.report_stuck)
+
+    @staticmethod
+    def served_layers(
+        fused: dict[int, FusedDecodeLayer], fronts: dict[int, FusedDecodeLayer]
+    ) -> dict[int, FusedDecodeLayer]:
+        """The launches that hand over to the next launch and take over from
+        the one before: the layers' and the last layer's front. A layer's
+        launch gives the next one its owned residual columns and, past one
+        row, the projection of its q | k | v. The first layer's front is not
+        among them: it follows no launch, and the experts and the boundary
+        run between it and the second layer's launch."""
+        return {**fused, **{i: f for i, f in fronts.items() if i - 1 in fused}}
+
+    def launch_number(self, index: int, requests: int) -> int:
+        """The number of layer ``index``'s launch in a step of ``requests``
+        requests. The launches' tags count it, and it picks their copy of the
+        peer regions. A step has an even number of launches with or without
+        the fronts, so the copies alternate over the end of every step, also
+        when the next step has another number of requests."""
+        first = 0 if self.has_fronts and requests <= FRONT_REQUESTS else 1
+        return index - first
 
     @staticmethod
     def store_tap_slots(
@@ -494,11 +594,13 @@ class MuseSparkMonokernelState(MonokernelState):
         return {}
 
     @staticmethod
-    def scratch_shape(fused: dict[int, FusedDecodeLayer]) -> tuple[int]:
+    def scratch_shape(
+        fused: dict[int, FusedDecodeLayer], fronts: dict[int, FusedDecodeLayer]
+    ) -> tuple[int]:
         """The int64 mailbox scratch, the state's only Iris heap allocation.
         Every layer's plan lays the regions out alike (``layer.layer_plan``),
         so the largest plan's scratch serves both kinds of layer."""
-        return (max(f.scratch_pairs for f in fused.values()),)
+        return (max(f.scratch_pairs for f in (*fused.values(), *fronts.values())),)
 
     @staticmethod
     def taps_shape(
@@ -509,18 +611,27 @@ class MuseSparkMonokernelState(MonokernelState):
         return (MAX_ROWS, len(slots), HIDDEN) if slots else None
 
     @staticmethod
-    def heap_bytes(fused: dict[int, FusedDecodeLayer]) -> int:
+    def heap_bytes(
+        fused: dict[int, FusedDecodeLayer], fronts: dict[int, FusedDecodeLayer]
+    ) -> int:
         """The Iris heap bytes the state allocates (:meth:`scratch_shape`), at
         the heap allocator's alignment."""
         from tokenspeed_kernel.ops.communication.iris import iris_heap_bytes
 
         return iris_heap_bytes(
-            MuseSparkMonokernelState.scratch_shape(fused), torch.int64
+            MuseSparkMonokernelState.scratch_shape(fused, fronts), torch.int64
         )
 
     def start_step(self) -> None:
         super().start_step()
         self.store_taps = False
+        self.owned = None
+        self.seq_lens = {}
+
+    def finish_step(self) -> None:
+        super().finish_step()
+        # The next step makes its own. Kept until then, they would hold GPU
+        # memory while the weights are released between steps.
         self.owned = None
         self.seq_lens = {}
 
@@ -548,7 +659,7 @@ class MuseSparkMonokernelState(MonokernelState):
         return self.taps[:rows].view(rows, -1)
 
     def row_lengths(
-        self, group_id: int, seq_lens: torch.Tensor, requests: int, chain: int
+        self, group_id: str, seq_lens: torch.Tensor, requests: int, chain: int
     ) -> torch.Tensor:
         """Each row's length from the step's ``seq_lens`` (each request's
         length after the step): ``seq - chain + t + 1`` for row ``t`` of a
@@ -559,6 +670,14 @@ class MuseSparkMonokernelState(MonokernelState):
             self.seq_lens[group_id] = lengths
         return lengths
 
+    def meet_after_compile(self, rows: int, chain: int) -> None:
+        """Wait until every rank compiled a launch, and record its shape for
+        the stuck-poll report."""
+        dist.barrier(group=self.cpu_group)
+        if (rows, chain) not in self.launches:
+            self.launches.add((rows, chain))
+            self.write_stuck_sidecar()
+
     def write_stuck_sidecar(self) -> None:
         """Describe the launches next to a file-backed stuck-poll record (its
         ``.json``), for decoding the file after the process died."""
@@ -566,7 +685,7 @@ class MuseSparkMonokernelState(MonokernelState):
         if path is None:
             return
         side = {
-            "layers": self.stuck.layer_kinds(self.fused),
+            "layers": self.stuck.layer_kinds(self.recorded),
             "launches": sorted(self.launches),
             # Serving's launches do not check the peer parity.
             "check_parity": False,
@@ -580,7 +699,7 @@ class MuseSparkMonokernelState(MonokernelState):
         remove a record file and its sidecar."""
         record = self.stuck
         if record.any():
-            for line in record.describe(self.fused, sorted(self.launches)):
+            for line in record.describe(self.recorded, sorted(self.launches)):
                 logger.error(f"decode monokernel stuck poll: {line}")
             return
         path = record.path
@@ -597,7 +716,8 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
 
     Every layer of the backbone is of that class. The first and the last
     layer keep the regular code (:data:`BOUNDARY_LAYER`): they hand over to
-    the embedding and to the LM head, and their experts are BF16. A launch
+    the embedding and to the LM head, and their experts are BF16. Their part
+    before the experts is one launch (:meth:`decode_front`). A launch
     takes and returns the regular layer's boundary, the whole FP32 residual
     rows and the next layer's BF16 attention input, except between two
     launches: there the residual stays as each rank's owned columns in the
@@ -611,11 +731,114 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
         # This layer's packed launch, set after loading by
         # enable_decode_monokernels. None for a boundary layer.
         self.fused: FusedDecodeLayer | None = None
+        # A boundary layer's packed front launch, set likewise.
+        self.front: FusedDecodeLayer | None = None
 
     def launch_chain(self, rows: int, ctx: ForwardContext) -> int | None:
         if self.fused is None or not takes_monokernels(rows, ctx):
             return None
         return rows // ctx.bs
+
+    def _owned_columns(self, hidden_states: torch.Tensor, rank: int) -> torch.Tensor:
+        """This rank's columns of the residual entering the layer: the ones
+        the launch before wrote, or a copy out of the whole rows."""
+        owned = self.monokernel_state.owned
+        if owned is not None:
+            return owned
+        return hidden_states[:, rank * OWNED : (rank + 1) * OWNED].contiguous()
+
+    def _attention_operands(
+        self, rows: int, chain: int, ctx: ForwardContext
+    ) -> dict[str, torch.Tensor]:
+        """The operands of a launch's attention: the KV cache with its page
+        table, each row's length and write location, and the rotary table."""
+        requests = rows // chain
+        attn = self.self_attn
+        group_id = attn.attn.group_id
+        view = ctx.attn_backend.group_view(group_id, ctx.bs)
+        if view.kernel_page_size != PAGE_SIZE:
+            raise RuntimeError(
+                f"Muse Spark monokernel: KV page size {view.kernel_page_size}, "
+                f"the kernel reads {PAGE_SIZE}"
+            )
+        k_cache, v_cache = ctx.token_to_kv_pool.get_kv_buffer(self.layer_id)
+        leaf = ctx.attn_backend.leaves[group_id]
+        slot = ctx.attn_backend.write_locations(attn.attn, ctx.forward_mode)
+        return dict(
+            seq_len=self.monokernel_state.row_lengths(
+                group_id, leaf.forward_decode_metadata.seq_lens, requests, chain
+            ),
+            slot=slot[:rows],
+            page_table=view.page_table[:requests],
+            k_cache=k_cache.view(-1, 2, 64),
+            v_cache=v_cache.view(-1, 2, 64),
+            cos_sin=(
+                attn.rotary_emb.cos_sin_cache
+                if attn.rotary_emb is not None
+                else attn.nope_cos_sin_cache
+            ),
+        )
+
+    def decode_front(
+        self,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        attention_input: torch.Tensor | None,
+        attention_input_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
+        """Run a boundary layer up to its experts in one launch. Returns
+        ``(residual, (expert input, route weights, route ids))``: the whole
+        FP32 residual rows after attention, the normalized BF16 rows that the
+        experts read, and each row's top-k routes. None for a forward that
+        keeps the regular code."""
+        rows = hidden_states.shape[0]
+        if self.front is None or not takes_fronts(rows, ctx):
+            return None
+        state = self.monokernel_state
+        if state is None:
+            raise RuntimeError(
+                f"Muse Spark monokernel: a decode step of layer {self.layer_id} "
+                "before its launch state"
+            )
+        if attention_input_fp8 is not None:
+            raise RuntimeError(
+                f"Muse Spark monokernel: layer {self.layer_id} got an FP8 copy of "
+                f"its {rows} attention input rows, which the BF16 launch would "
+                "drop"
+            )
+        index, front = self.layer_id, self.front
+        if attention_input is None:
+            norm = self.input_layernorm
+            attention_input = norm(hidden_states, norm.weight.dtype)
+        h = self._owned_columns(hidden_states, front.weights.rank)
+        state.owned = None
+        served = state.served[ctx.bs]
+        proj_in, _ = projection_hand_off(index, rows, served, state.proj)
+        expert_input = attention_input.new_empty(rows, POOLED)
+        route_ids = attention_input.new_empty((rows, TOP_K), dtype=torch.int32)
+        route_weights = hidden_states.new_empty(rows, TOP_K)
+        residual = hidden_states.new_empty(rows, HIDDEN)
+        operands = dict(
+            h=h,
+            a=attention_input,
+            pooled_out=expert_input,
+            topk_ids_out=route_ids,
+            topk_weights_out=route_weights,
+            h_mid_out=residual,
+            **self._attention_operands(rows, rows, ctx),
+            scratch=state.scratch,
+            step=state.step[:1],
+            peer_bases=state.bases,
+            layer_index=state.launch_number(index, ctx.bs),
+            proj_in=proj_in,
+            stuck_rec=state.stuck.tensor,
+        )
+        if state.compiled.first(index, rows, rows, False, False):
+            muse_spark_front_decode(front, compile_only=True, **operands)
+            state.meet_after_compile(rows, rows)
+        state.launched = True
+        muse_spark_front_decode(front, compile_only=False, **operands)
+        return residual, (expert_input, route_weights, route_ids)
 
     def _decode(
         self,
@@ -650,31 +873,9 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             )
         state = self.monokernel_state
         index, fused = self.layer_id, self.fused
-        served = state.fused
-        rank = fused.weights.rank
         requests = rows // chain
-        if state.owned is None:
-            h = hidden_states[:rows, rank * OWNED : (rank + 1) * OWNED].contiguous()
-        else:
-            h = state.owned
-        attn = self.self_attn
-        group_id = attn.attn.group_id
-        view = ctx.attn_backend.group_view(group_id, ctx.bs)
-        if view.kernel_page_size != PAGE_SIZE:
-            raise RuntimeError(
-                f"Muse Spark monokernel: KV page size {view.kernel_page_size}, "
-                f"the kernel reads {PAGE_SIZE}"
-            )
-        k_cache, v_cache = ctx.token_to_kv_pool.get_kv_buffer(
-            self.comm_manager.layer_id
-        )
-        leaf = ctx.attn_backend.leaves[group_id]
-        slot = ctx.attn_backend.write_locations(attn.attn, ctx.forward_mode)
-        cos_sin = (
-            attn.rotary_emb.cos_sin_cache
-            if attn.rotary_emb is not None
-            else attn.nope_cos_sin_cache
-        )
+        served = state.served[requests]
+        h = self._owned_columns(hidden_states, fused.weights.rank)
         whole_rows = hands_whole_rows(index, served, state.tapped, state.store_taps)
         h_out = h.new_empty(rows, HIDDEN if whole_rows else OWNED)
         a_out = attention_input.new_empty(rows, HIDDEN)
@@ -683,19 +884,12 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             a=attention_input[:rows],
             h_out=h_out,
             a_out=a_out,
-            seq_len=state.row_lengths(
-                group_id, leaf.forward_decode_metadata.seq_lens, requests, chain
-            ),
-            slot=slot[:rows],
-            page_table=view.page_table[:requests],
-            k_cache=k_cache.view(-1, 2, 64),
-            v_cache=v_cache.view(-1, 2, 64),
-            cos_sin=cos_sin,
+            **self._attention_operands(rows, chain, ctx),
             scratch=state.scratch,
             step=state.step[:1],
             peer_bases=state.bases,
             stuck_rec=state.stuck.tensor,
-            layer_index=index,
+            layer_index=state.launch_number(index, requests),
             chain=chain,
             whole_rows=whole_rows,
             tap=None,
@@ -723,10 +917,7 @@ class MuseSparkMonokernelLayer(MonokernelLayer):
             # a minute, and a first launch compiles for longer on some ranks
             # than on others: every rank compiles, then the ranks meet.
             muse_spark_layer_decode(fused, compile_only=True, **operands)
-            dist.barrier(group=state.cpu_group)
-            if (rows, chain) not in state.launches:
-                state.launches.add((rows, chain))
-                state.write_stuck_sidecar()
+            state.meet_after_compile(rows, chain)
         muse_spark_layer_decode(fused, compile_only=False, **operands)
         if whole_rows:
             state.owned = None
@@ -752,17 +943,36 @@ def enable_decode_monokernels(model: torch.nn.Module) -> None:
         prepared = common or prepare_layer(model, index)
         if isinstance(prepared, FusedDecodeLayer):
             layer.fused = prepared
-            continue
-        if prepared != [BOUNDARY_LAYER]:
+        elif prepared != [BOUNDARY_LAYER]:
             unserved[index] = prepared
     name = type(model).__name__
     if unserved:
         raise ValueError(unserved_error(name, unserved))
+    # Both fronts or none: the launches of a step, and the first of the next
+    # one, alternate between the mailbox copies of even and odd layers. One
+    # front alone would put two launches of the same copy in a row.
+    ends = (0, len(layers) - 1)
+    fronts = [prepare_front(model, index) for index in ends]
+    if None not in fronts:
+        for index, front in zip(ends, fronts):
+            layers[index].front = front
     reserve_monokernel_heap(model)
     served = sum(layer.fused is not None for layer in layers)
     logger.info(
         f"Decode monokernel: {served} of {len(layers)} {name} layers (the first "
-        "and the last keep the regular code)"
+        "and the last keep the regular experts), front launches of layers "
+        f"{[i for i in ends if layers[i].front is not None]}"
+    )
+
+
+def _launches(
+    model: torch.nn.Module,
+) -> tuple[dict[int, FusedDecodeLayer], dict[int, FusedDecodeLayer]]:
+    """The packed layer launches and front launches of ``model``, by layer."""
+    layers = list(enumerate(model.layers))
+    return (
+        {i: layer.fused for i, layer in layers if layer.fused is not None},
+        {i: layer.front for i, layer in layers if layer.front is not None},
     )
 
 
@@ -770,14 +980,14 @@ def reserve_monokernel_heap(model: torch.nn.Module) -> None:
     """Reserve what :class:`MuseSparkMonokernelState` allocates on the Iris
     heap, before the heap exists (:meth:`MuseSparkMonokernelState.heap_bytes`).
     :func:`enable_decode_monokernels` calls it after packing."""
-    fused = {i: layer.fused for i, layer in enumerate(model.layers) if layer.fused}
+    fused, fronts = _launches(model)
     if not fused:
         return
     from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
 
     reserve_iris_heap(
         "muse_spark_monokernel",
-        MuseSparkMonokernelState.heap_bytes(fused),
+        MuseSparkMonokernelState.heap_bytes(fused, fronts),
     )
 
 
@@ -794,11 +1004,11 @@ def prepare_monokernel_state(
     prepared and before graph capture."""
     if model.monokernel_state is not None:
         return
-    fused = {i: layer.fused for i, layer in enumerate(model.layers) if layer.fused}
+    fused, fronts = _launches(model)
     state = MuseSparkMonokernelState(
-        fused, group, cpu_group, rank, list(model.layers_to_capture)
+        fused, fronts, group, cpu_group, rank, list(model.layers_to_capture)
     )
-    for index in fused:
+    for index in (*fused, *fronts):
         model.layers[index].monokernel_state = state
     model.monokernel_state = state
 
@@ -810,6 +1020,7 @@ __all__ = [
     "enable_decode_monokernels",
     "hands_whole_rows",
     "model_reasons",
+    "prepare_front",
     "prepare_layer",
     "prepare_monokernel_state",
     "reserve_monokernel_heap",
