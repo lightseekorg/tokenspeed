@@ -105,12 +105,16 @@ def _emulated_ranks_kernel(
     RIDER_CAPACITY: gl.constexpr,
     WAIT_STORES: gl.constexpr,
 ):
-    rank = gl.program_id(1)
+    # Dispatch peers for a row together so emulation needs only one
+    # row's programs resident at once, even for a two-plane launch.
+    pid = gl.program_id(1) * gl.num_programs(0) + gl.program_id(0)
+    rank = pid % len(heaps)
+    row = pid // len(heaps) % gl.num_programs(0)
     plane = rows * 2048
     for r in gl.static_range(len(heaps)):
         if rank == r:
             topk_gather_merge_row(
-                gl.program_id(0),
+                row,
                 scores + r * plane,
                 positions + r * plane,
                 local_page_tables + r * table_rank_stride,
@@ -159,7 +163,7 @@ class _EmulatedRanks:
         gathered = torch.zeros(
             (DEGREE, DEGREE, rows, width), device="cuda", dtype=torch.uint8
         )
-        _emulated_ranks_kernel[(rows, DEGREE)](
+        _emulated_ranks_kernel[(rows, DEGREE * (2 if width else 1))](
             scores,
             positions,
             tables,
@@ -327,6 +331,8 @@ def _assert_riders(gathered, riders):
         ("tied", 6, RIDER),
         ("narrow", 12, 0),
         ("single", 24, RIDER),
+        ("uniform", 6, 4),
+        ("single", 12, RIDER - 4),
         ("skewed", 32, 0),
         ("special", 24, 0),
         ("crowded", 18, RIDER),

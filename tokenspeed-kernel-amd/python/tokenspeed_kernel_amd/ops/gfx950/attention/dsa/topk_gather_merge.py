@@ -431,6 +431,95 @@ def _realtime(dep, SLEEP: gl.constexpr):
 
 
 @gluon.jit
+def _exchange_rider(
+    row,
+    rider,
+    gathered,
+    mailbox,
+    calls_ptr,
+    heaps,
+    rider_stride,
+    programs,
+    RANK: gl.constexpr,
+    MAX_ROWS: gl.constexpr,
+    RIDER_WORDS: gl.constexpr,
+    RIDER_BLOCK: gl.constexpr,
+    RIDER_CAPACITY: gl.constexpr,
+    SIGNAL_STORE: gl.constexpr,
+    WAIT_STORES: gl.constexpr,
+):
+    """The row's query exchange proceeds independently of its selection.
+    All ranks publish the same row before polling for it. The last line
+    between the packet and the whole-row buffer holds the ready flag.
+    """
+    DEGREE: gl.constexpr = len(heaps)
+    NUM_WARPS: gl.constexpr = gl.num_warps()
+    LANES: gl.constexpr = 64 * NUM_WARPS
+    READY: gl.constexpr = LANES - 16
+    gl.static_assert(_HEADER + _PACKET_KEYS <= READY)
+    RIDER_OFFSET: gl.constexpr = LANES + _TOPK
+    SOURCE: gl.constexpr = RIDER_OFFSET + RIDER_CAPACITY
+    lane_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+    calls = gl.load(calls_ptr)
+    lane = gl.arange(0, LANES, layout=lane_layout)
+    base = (calls & 1) * (MAX_ROWS * DEGREE * SOURCE) + row * (DEGREE * SOURCE)
+    sent = base + RANK * SOURCE
+    offset = mailbox.to(gl.uint64) - heaps[RANK]
+    peers = ()
+    for peer in gl.static_range(DEGREE):
+        peers += (gl.multiple_of((heaps[peer] + offset).to(mailbox.dtype), 16),)
+    rider_layout: gl.constexpr = gl.BlockedLayout(
+        [RIDER_BLOCK // LANES], [64], [NUM_WARPS], [0]
+    )
+    words = gl.arange(0, RIDER_BLOCK, layout=rider_layout)
+    in_rider = words < RIDER_WORDS
+    payload = gl.load(
+        rider + row.to(gl.int64) * rider_stride + words, mask=in_rider, other=0
+    )
+    for peer in gl.static_range(DEGREE):
+        gl.amd.cdna4.buffer_store(
+            payload,
+            peers[peer],
+            sent + RIDER_OFFSET + words,
+            mask=in_rider,
+            cache=SIGNAL_STORE,
+        )
+    WAIT_STORES()
+    gl.barrier()
+    for peer in gl.static_range(DEGREE):
+        gl.amd.cdna4.buffer_store(
+            gl.full_like(lane, 1),
+            peers[peer],
+            sent + READY + lane,
+            mask=lane == 0,
+            cache=SIGNAL_STORE,
+        )
+    flags = base + lane * SOURCE + READY
+    _poll(mailbox, flags, 1, lane < DEGREE)
+    gl.atomic_add(mailbox + base + READY, 0, sem="acquire", scope="sys")
+    gl.barrier()
+    for sender in gl.static_range(DEGREE):
+        payload = gl.amd.cdna4.buffer_load(
+            mailbox,
+            base + sender * SOURCE + RIDER_OFFSET + words,
+            mask=in_rider,
+            other=0,
+            cache=".cv",
+        )
+        gl.store(
+            gathered
+            + (sender * gl.num_programs(0) + row).to(gl.int64) * RIDER_WORDS
+            + words,
+            payload,
+            mask=in_rider,
+        )
+    gl.amd.cdna4.buffer_store(
+        gl.zeros_like(lane), mailbox, flags, mask=lane < DEGREE, cache=".wt"
+    )
+    _finish(calls_ptr, calls, programs)
+
+
+@gluon.jit
 def topk_gather_merge_row(
     row,
     scores,
@@ -471,6 +560,29 @@ def topk_gather_merge_row(
     SOURCE: gl.constexpr = RIDER_OFFSET + RIDER_CAPACITY
     lane_layout: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
     plane_layout: gl.constexpr = gl.BlockedLayout([CHUNKS], [64], [NUM_WARPS], [0])
+    programs = gl.num_programs(0) * (2 if RIDER_WORDS > 0 else 1)
+    if RIDER_WORDS > 0:
+        # The grid's first plane merges scores, its second exchanges
+        # queries. Each plane contains all rows in the same order.
+        if gl.program_id(1) >= gl.num_programs(1) // 2:
+            _exchange_rider(
+                row,
+                rider,
+                gathered,
+                mailbox,
+                calls_ptr,
+                heaps,
+                rider_stride,
+                programs,
+                RANK,
+                MAX_ROWS,
+                RIDER_WORDS,
+                RIDER_BLOCK,
+                RIDER_CAPACITY,
+                SIGNAL_STORE,
+                WAIT_STORES,
+            )
+            return
     shared_block = gl.allocate_shared_memory(
         gl.int32,
         [LANES],
@@ -526,23 +638,6 @@ def topk_gather_merge_row(
 
     local = gl.arange(0, WIDTH, layout=plane_layout)
     sent = base + RANK * SOURCE
-    if RIDER_WORDS > 0:
-        rider_layout: gl.constexpr = gl.BlockedLayout(
-            [RIDER_BLOCK // LANES], [64], [NUM_WARPS], [0]
-        )
-        words = gl.arange(0, RIDER_BLOCK, layout=rider_layout)
-        in_rider = words < RIDER_WORDS
-        payload = gl.load(
-            rider + row.to(gl.int64) * rider_stride + words, mask=in_rider, other=0
-        )
-        for peer in gl.static_range(DEGREE):
-            gl.amd.cdna4.buffer_store(
-                payload,
-                peers[peer],
-                sent + RIDER_OFFSET + words,
-                mask=in_rider,
-                cache=SIGNAL_STORE,
-            )
     own = _score_keys(
         gl.amd.cdna4.buffer_load(
             ptr=scores + row.to(gl.int64) * score_stride, offsets=local
@@ -585,10 +680,6 @@ def topk_gather_merge_row(
     packet = gl.where(lane == 1, live_count + 1, packet)
     # The header's last two words only signal that it arrived.
     packet = gl.where((lane == 2) | (lane == 3), -1, packet)
-    if RIDER_WORDS > 0:
-        # The packet publishes the rider: every subgroup's stores first.
-        WAIT_STORES()
-        gl.barrier()
     if gl.num_programs(0) > 64:
         now = _realtime(lane, SLEEP=False)
         go = now + row.to(gl.int64) * _STAGGER_TICKS
@@ -729,29 +820,16 @@ def topk_gather_merge_row(
     )
     gl.store(counts + row, count)
 
-    if RIDER_WORDS > 0:
-        gl.atomic_add(mailbox + base, 0, sem="acquire", scope="sys")
-        gl.barrier()
-        for sender in gl.static_range(DEGREE):
-            payload = gl.amd.cdna4.buffer_load(
-                mailbox,
-                base + sender * SOURCE + RIDER_OFFSET + words,
-                mask=in_rider,
-                other=0,
-                cache=".cv",
-            )
-            gl.store(
-                gathered
-                + (sender * gl.num_programs(0) + row).to(gl.int64) * RIDER_WORDS
-                + words,
-                payload,
-                mask=in_rider,
-            )
     gl.amd.cdna4.buffer_store(
         gl.zeros_like(offsets), mailbox, offsets, mask=in_packet, cache=".wt"
     )
+    _finish(calls_ptr, calls, programs)
+
+
+@gluon.jit
+def _finish(calls_ptr, calls, programs):
     finished = gl.atomic_add(calls_ptr + 1, 1, sem="relaxed", scope="gpu")
-    if finished == gl.num_programs(0) - 1:
+    if finished == programs - 1:
         gl.store(calls_ptr + 1, 0)
         gl.store(calls_ptr, calls + 1)
 
@@ -931,7 +1009,7 @@ def launch_gluon_dsa_topk_gather_merge_gfx950(
         rider_words = rider.shape[1] // 4
     words = rider.view(torch.int32) if rider is not None else mailbox
     landed = gathered_rider.view(torch.int32) if rider is not None else mailbox
-    gluon_dsa_topk_gather_merge_gfx950[(rows,)](
+    gluon_dsa_topk_gather_merge_gfx950[(rows, 2 if rider_words else 1)](
         scores,
         positions,
         local_page_table,

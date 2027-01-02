@@ -2898,6 +2898,71 @@ def _k31_attention_stack(
 
 
 @requires_gpu
+@pytest.mark.skipif(not current_platform().is_cdna4, reason="gfx950 query absorption")
+@torch.no_grad()
+def test_kvp_mxfp4_decode_writes_owned_latents_and_absorbs_every_query(monkeypatch):
+    """The index-K write masks foreign cache slots, never their queries."""
+    from tokenspeed.runtime.execution.context import ForwardContext
+    from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
+    from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
+    from tokenspeed.runtime.layers.attention.dcp.placement import resolve_write_slots
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    monkeypatch.setitem(global_server_args_dict, "chunked_prefill_size", 8192)
+    monkeypatch.setitem(global_server_args_dict, "dsa_index_k_format", "mxfp4")
+    torch.manual_seed(13)
+    rows, heads = 6, 12
+    attention, _, router, pool = _k31_attention_stack(
+        kv_cache_dtype=torch.float8_e4m3fn,
+        spec_width=rows,
+        heads=heads,
+        index_topk=2048,
+        kvp_size=8,
+        kvp_rank=0,
+        dsa_index_k_format="mxfp4",
+        dsa_kernel_solution=None,
+    )
+    ctx = ForwardContext(
+        attn_backend=router,
+        token_to_kv_pool=pool,
+        bs=1,
+        num_extends=0,
+        input_num_tokens=rows,
+        forward_mode=ForwardMode.DECODE,
+        output_layout=ForwardOutputLayout(0, 0, 1, rows),
+    )
+    # This verify window crosses from rank zero's block to rank one's.
+    slots = torch.arange(253, 259, device="cuda")
+    placement = router.cache_placement(attention.attn_mqa)
+    local, owned = resolve_write_slots(slots, placement, router.sparse_topk)
+    assert owned.tolist() == [True, True, True, False, False, False]
+    cache = pool.get_key_buffer(3).view(torch.uint8)
+    cache.fill_(0x5A)
+    latent = torch.randn(rows, 576, device="cuda", dtype=torch.bfloat16)
+    packed = torch.randn(rows, heads * 192 + 4096, device="cuda", dtype=torch.bfloat16)
+    q, index_q = packed.split((heads * 192, 4096), dim=-1)
+    query, write, absorbed = attention._index_launch_prologue(q, latent, ctx, slots)
+    assert absorbed
+    pool.set_index_k_buffer_and_pack_query(
+        3,
+        local,
+        torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16),
+        write_mask=owned,
+        key_norm=attention.indexer.k_norm,
+        query=index_q.view(rows, 32, 128),
+        **write,
+    )
+
+    expected = torch.full_like(cache, 0x5A)
+    expected[253:256, 0] = latent[:3].to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(cache, expected)
+    nope, tail = q.view(rows, heads, 192).split((128, 64), dim=-1)
+    prefix = torch.bmm(nope.transpose(0, 1), attention.w_kc).transpose(0, 1)
+    reference = torch.cat((prefix, tail), dim=-1).to(torch.float8_e4m3fn)
+    assert torch.equal(query.view(torch.uint8), reference.view(torch.uint8))
+
+
+@requires_gpu
 @pytest.mark.parametrize("tokens", (5, 20))
 @pytest.mark.parametrize("heads", (12, 96))
 def test_mxfp4_decode_write_preserves_direct_fp8_query(

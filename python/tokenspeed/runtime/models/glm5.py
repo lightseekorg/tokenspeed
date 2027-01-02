@@ -1881,8 +1881,8 @@ class GlmDsaSparseAttentionMixin:
         on its own (an exchange, a query shard, RoPE, or another prologue
         solution).
 
-        The rows are this rank's own, every one written, and NoPE, so the
-        prologue is ``triton_mla_prologue``'s unrotated
+        The rows use NoPE. With KVP only the owner writes each latent
+        row, via ``cache.write_mask``. The prologue is the unrotated
         ``apply_rope_mla_set_kv_buffer_triton`` call. The launch also absorbs
         the query where ``mla_query_absorb_folds`` holds; otherwise an FP8
         cache's query is absorbed here first, and a native one afterwards by
@@ -2266,13 +2266,34 @@ class GlmDsaSparseAttentionMixin:
         # An owned decode top-k's score gather can carry the absorbed query
         # to the sparse decode, which then skips its own gather.
         q = decode_query = query_rider = gathered_query = folded_prologue = None
-        if (
+        owned_decode = (
             should_compute_indexer
             and num_prefill_tokens == 0
             and decode_ctx is not None
             and self.owned_decode_topk
             and backend.takes_owned_decode_topk(self.attn_mqa)
-        ):
+        )
+        # On one stream the index-K write can produce the absorbed query
+        # before the owned top-k exchanges it. Keep the early gather for
+        # a separate query stream, a partial span or an existing write.
+        fold_query = (
+            should_compute_indexer
+            and self.index_query_mxfp4
+            and decode_ctx is not None
+            and projected_q is not None
+            and decode_start == 0
+            and decode_end == num_attn_tokens
+            and self.decode_topk_fork.aux_stream is None
+        )
+        fold_owned_query = (
+            owned_decode
+            and fold_query
+            and placement is not None
+            and written_index_query is None
+            and ctx.token_to_kv_pool.index_k_format == "mxfp4"
+            and self._decode_query_rides_topk_merge(num_attn_tokens, decode_ctx)
+        )
+        if owned_decode and not fold_owned_query:
             q = projected_q
             if q is None and not self.dcp_gather_projects_query(
                 q_norm[decode_start:decode_end], decode_ctx
@@ -2403,13 +2424,9 @@ class GlmDsaSparseAttentionMixin:
                 # an aux stream it would serialize query absorption ahead of
                 # the forked top-k instead of overlapping them.
                 if (
-                    placement is None
-                    and projected_q is not None
+                    fold_query
                     and decode_query is None
-                    and decode_ctx is not None
-                    and decode_start == 0
-                    and decode_end == num_attn_tokens
-                    and self.decode_topk_fork.aux_stream is None
+                    and (placement is None or fold_owned_query)
                 ):
                     folded_prologue = self._index_launch_prologue(
                         projected_q, latent_cache, decode_ctx, decode_locs
@@ -2432,6 +2449,15 @@ class GlmDsaSparseAttentionMixin:
                     softmax_scale=self.indexer.weights_softmax_scale,
                     **({} if folded_prologue is None else folded_prologue[1]),
                 )
+                if (
+                    fold_owned_query
+                    and folded_prologue is not None
+                    and folded_prologue[2]
+                ):
+                    decode_query = folded_prologue[0]
+                    query_rider = backend.dcp_decode_query_rider(
+                        self.attn_mqa, decode_query
+                    )
                 indexer_output = replace(
                     indexer_output,
                     decode_topk_inputs=GlmDsaTopKInputs(
@@ -2827,6 +2853,10 @@ class GlmDsaSparseAttentionMixin:
             tuple(self.mapping.attn.kvp_group),
             self.group_value_weight,
         )
+
+    def _decode_query_rides_topk_merge(self, rows: int, ctx: ForwardContext) -> bool:
+        """Whether the index-K write can prepare the owned top-k's query."""
+        return False
 
     def dcp_gather_projects_query(
         self, q_norm: torch.Tensor, ctx: ForwardContext

@@ -71,6 +71,7 @@ from torch import nn
 from tokenspeed.runtime.configs.kimi_k3_config import KimiLinearConfig
 from tokenspeed.runtime.configs.numerics import BITWISE_ENVELOPES
 from tokenspeed.runtime.distributed.comm_manager import CommManager
+from tokenspeed.runtime.distributed.comm_ops import supports_gather_owned_topk
 from tokenspeed.runtime.distributed.mapping import DenseLayerMapping, Mapping
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     break_point,
@@ -1010,8 +1011,10 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
     ) -> bool:
         """Whether a decode round's gathered query comes from ``q_norm`` in
         the fused gather (``DcpQueryGather.gather_fused``), which projects
-        q_b itself. Host values only; ``dcp_gathered_decode_query`` still
-        checks the rest and the caller projects q_b where it declines."""
+        q_b itself. Not where the query rides the owned top-k's merge
+        instead (:meth:`_decode_query_rides_topk_merge`). Host values only;
+        ``dcp_gathered_decode_query`` still checks the rest and the caller
+        projects q_b where it declines."""
         gather = self.query_gather
         return (
             gather is not None
@@ -1022,7 +1025,44 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
             and not self.head_tp_exchanges(ctx)
             and ctx.query_shard is None
             and gather.serves_fused(q_norm)
+            and not self._decode_query_rides_topk_merge(q_norm.shape[0], ctx)
         )
+
+    def _decode_query_rides_topk_merge(self, rows: int, ctx: ForwardContext) -> bool:
+        """Can the owned top-k exchange carry the local FP8 query?
+
+        With a stacked projection and one stream, the index-K write
+        absorbs the query before the merge. Check the byte layout and
+        mailbox capacity on the host before choosing the projection.
+        """
+        backend = ctx.attn_backend
+        placement = backend.cache_placement(self.attn_mqa)
+        if (
+            placement is None
+            or self.query_gather is None
+            or self.decode_topk_fork.aux_stream is not None
+            or self.q_b_wq_b_weight is None
+            or not self.index_query_mxfp4
+            or not self.owned_decode_topk
+            or not backend.takes_owned_decode_topk(self.attn_mqa)
+        ):
+            return False
+        width = self._fp8_query_rider_bytes(rows, ctx)
+        return width is not None and supports_gather_owned_topk(
+            rows, self.index_topk, placement.group, width
+        )
+
+    def _fp8_query_rider_bytes(self, rows: int, ctx: ForwardContext) -> int | None:
+        """Bytes per local query row if the sparse decode gathers FP8 heads."""
+        head_dim = self.kv_lora_rank + self.qk_rope_head_dim
+        width = self.num_local_heads * head_dim
+        query = torch.empty(
+            (rows, self.num_local_heads, head_dim),
+            dtype=torch.float8_e4m3fn,
+            device="meta",
+        )
+        rider = ctx.attn_backend.dcp_decode_query_rider(self.attn_mqa, query)
+        return width if rider is not None and rider.shape == (rows, width) else None
 
     def dcp_gathered_decode_query(
         self,
@@ -1043,16 +1083,7 @@ class KimiK31SparseMLAAttention(GlmDsaSparseAttentionMixin, KimiLinearMLAAttenti
         gather, w_uk = self.query_gather, self.w_uk_all_heads
         assert gather is not None and w_uk is not None and self.packed_q_b is not None
         rows = q_norm.shape[0]
-        query_shape = (
-            rows,
-            self.num_local_heads,
-            self.kv_lora_rank + self.qk_rope_head_dim,
-        )
-        rider = ctx.attn_backend.dcp_decode_query_rider(
-            self.attn_mqa,
-            torch.empty(query_shape, dtype=torch.float8_e4m3fn, device="meta"),
-        )
-        if rider is None or rider.shape != (rows, query_shape[1] * query_shape[2]):
+        if self._fp8_query_rider_bytes(rows, ctx) is None:
             return None
         cache = self.attn_mqa._local_target(out_cache_loc[:rows], ctx)
         if (

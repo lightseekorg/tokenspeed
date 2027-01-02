@@ -2744,9 +2744,14 @@ own zeroed LDS histogram. A rank's candidates then keep every live one
 below the k-th key and, only when this rank's ties straddle the quota, a
 scan picks its first ties in candidate order.
 
-A rider has no empty value, so a rank pushes it first and its packet after
-every subgroup's stores complete; a receiver that sees the packet reads the
-rider. Calls alternate between two mailbox stages by a per-rank call count,
+With a rider, a second workgroup per row exchanges it while the first
+selects candidates. Each rank sends the row to every peer before polling
+for that row. A rider has no empty value, so its workgroup sets a ready
+flag after all its waves finish their stores. The flag occupies the last
+unused line before the whole-row keys. The receiver clears the flags
+after copying the row. Neither workgroup waits for the other.
+
+Calls alternate between two mailbox stages by a per-rank call count,
 which the last program to finish advances. A rank finishes a call only after
 every peer pushed it, which follows that peer's previous call, so the stage
 a call pushes into was restored one call earlier. Past 64 rows, row `r`
