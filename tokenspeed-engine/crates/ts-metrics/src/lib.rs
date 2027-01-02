@@ -2160,7 +2160,7 @@ pub struct L3Labels {
     pub dp_rank: i64,
     /// The attention-TP rank.
     pub tp_rank: i64,
-    /// `null`, `prefill` or `decode`.
+    /// `null`, `prefill`, `decode` or `encode`.
     pub engine_role: String,
 }
 
@@ -2421,9 +2421,8 @@ impl L3Metrics {
         }
     }
 
-    /// Export one snapshot and the scheduler's observations; no request or
-    /// key identifier becomes a label.
-    pub fn record(&mut self, io: &L3ExecutorSnapshot, scheduler: &L3SchedulerStats) {
+    /// Export rank-local I/O independently of the KV scheduler.
+    pub fn record_io(&mut self, io: &L3ExecutorSnapshot) {
         for row in &io.operations {
             let kind = row.kind.as_str();
             for (event, value) in &row.events {
@@ -2454,6 +2453,12 @@ impl L3Metrics {
             .set(&self.label_values(&[]), f64::from(u8::from(io.unsafe_io)));
         self.io_blocked
             .set(&self.label_values(&[]), f64::from(u8::from(io.io_blocked)));
+    }
+
+    /// Export one snapshot and the scheduler's observations; no request or
+    /// key identifier becomes a label.
+    pub fn record(&mut self, io: &L3ExecutorSnapshot, scheduler: &L3SchedulerStats) {
+        self.record_io(io);
         for (resource, value) in [
             ("operations", scheduler.operations),
             ("held_blocks", scheduler.held_blocks),
