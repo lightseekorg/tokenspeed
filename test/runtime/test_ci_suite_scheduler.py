@@ -31,6 +31,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# slurm_submit imports its sibling modules by their bare names.
+sys.path.insert(1, os.path.join(sys.path[0], "ci_system"))
 from ci_system.ci_register import (  # noqa: E402
     CIRegistry,
     DeviceBackend,
@@ -46,6 +48,7 @@ from ci_system.runtime_suite import (  # noqa: E402
     max_parallel_files,
     parse_suite_arguments,
 )
+from ci_system.slurm_submit import failure_excerpt  # noqa: E402
 
 register_cuda_ci(est_time=60, suite="runtime-1gpu")
 
@@ -299,6 +302,36 @@ def test_each_file_output_is_printed_as_one_block(tmp_path, caplog):
         (block,) = [b for b in blocks if test.filename in b]
         assert f"marker-s{i}" in block
         assert all(f"marker-s{j}" not in block for j in range(3) if j != i)
+
+
+def test_slurm_report_names_only_the_files_that_failed(tmp_path, caplog):
+    nested = tmp_path / "nested.py"
+    nested.write_text("def test_nested():\n    assert False\n")
+    first = _file(tmp_path, "first", 0, fail=True)
+    last = _file(tmp_path, "last", 8, fail=True)
+    passing = _file(tmp_path, "passing", 0)
+    # Finishes between the two failed files and prints a failed pytest run.
+    Path(passing.filename).write_text(
+        "import subprocess, sys, time\n"
+        "def test_it():\n"
+        "    time.sleep(3)\n"
+        f"    command = [sys.executable, '-m', 'pytest', {str(nested)!r}]\n"
+        "    assert subprocess.run(command).returncode == 1\n"
+    )
+
+    with caplog.at_level(logging.INFO, logger="ci_system.ci_utils"):
+        assert _run([first, passing, last], max_parallel_files=3) == -1
+    log = tmp_path / "task.log"
+    log.write_text("\n".join(r.getMessage() for r in caplog.records))
+    assert "nested.py::test_nested" in log.read_text()
+
+    excerpt, has_error = failure_excerpt(log)
+    assert has_error
+    failed = [line for line in excerpt.splitlines() if line.startswith("FAILED ")]
+    assert [line.split("::")[0].rsplit("/", 1)[-1] for line in failed] == [
+        "test_first.py",
+        "test_last.py",
+    ]
 
 
 def _thread_setting_file(tmp_path: Path) -> CIRegistry:
