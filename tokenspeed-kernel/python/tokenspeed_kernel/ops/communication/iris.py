@@ -122,9 +122,11 @@ def reserve_iris_leading_buffer(
 ) -> None:
     """Reserve the one zeroed buffer at the start of the shared Iris heap,
     ahead of the buffers other owners allocate. In a heap of automatic size
-    with the torch allocator, it lies at a fixed place within 64 MiB of address
-    space and does not move when their sizes change. Call it before the heap
-    exists. Raises when another owner has reserved that buffer."""
+    with the torch allocator, whose ranks all begin at the same offset within
+    64 MiB of address space, it lies at a fixed place within 64 MiB and does
+    not move when their sizes change; other heaps promise no place. Call it
+    before the heap exists. Raises when another owner has reserved that
+    buffer."""
     from tokenspeed_kernel.ops.communication._iris import reserve_leading_buffer
 
     reserve_leading_buffer(owner, shape, dtype)

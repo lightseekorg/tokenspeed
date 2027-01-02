@@ -217,7 +217,8 @@ clears it but the stages that zero zero-sentinel words (below). The time of a
 launch depends on where the scratch lies in the address space. Muse Spark
 therefore takes it as the first buffer of the Iris heap. In a heap of automatic
 size with the `torch` allocator, a gap before it puts it at a fixed place within
-64 MiB (`reserve_iris_leading_buffer`).
+64 MiB, if the heaps of all ranks begin at the same offset within 64 MiB
+(`reserve_iris_leading_buffer`).
 
 A captured block draft can combine its length broadcast and KV slot
 lookup with input preparation. The attention leaf must expose every
