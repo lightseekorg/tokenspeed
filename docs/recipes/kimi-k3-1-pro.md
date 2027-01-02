@@ -139,9 +139,9 @@ Kimi K3.1 Pro MI355X recipes for
 [one node](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4)
 and
 [prefill/decode disaggregation](https://github.com/SemiAnalysisAI/InferenceX/tree/main/inferencex-e2e/benchmarks/multi_node/srt-slurm-recipes/kimik3.1/tokenspeed/mi355x-fp4/agentx).
-Every command serves text requests (`--language-model-only`) on eight GPUs
-per node with attention and MoE TP8 and EP1, so every GPU holds all experts.
-The context is 1,048,560 tokens, the KV cache is FP8, and speculative
+The commands serve text requests by default (`--language-model-only`) on eight
+GPUs per node with attention and MoE TP8 and EP1, so every GPU holds all
+experts. The context is 1,048,560 tokens, the KV cache is FP8, and speculative
 sampling verifies drafts with block verification. Every command also sets the
 following:
 
@@ -163,8 +163,12 @@ following:
 ### Serve on one node
 
 Select the **DSpark draft** or **DFlash2 draft** configuration, and then your
-**Agentic concurrency**. Both use 8,192-token prefill chunks. The option
-applies the rows of the following table:
+**Agentic concurrency**. Both use 8,192-token prefill chunks. Turn on
+**Multimodal requests** to load the vision encoder: the command removes
+`--language-model-only` and adds `--mm-encoder-tp-mode data`, which runs the
+encoder at TP1 on each rank while the language model stays at TP8. Install
+`ffmpeg` before serving multimodal requests. The concurrency option applies
+the rows of the following table:
 
 | Concurrency | KVP / DCP | `--max-num-seqs` | DSpark drafts | DFlash2 drafts | `--prefill-decode-interval` | `--prefill-decode-min-interval` | Other |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |

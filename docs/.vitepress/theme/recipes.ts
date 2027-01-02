@@ -419,7 +419,6 @@ const kimiK31Amd = (dflash: boolean): Variant => {
       "--attn-tp-size 8",
       "--kv-cache-dtype fp8",
       "--dsa-index-k-format mxfp4",
-      "--language-model-only",
       "--max-model-len 1048560",
       "--chunked-prefill-size 8192",
       `--gpu-memory-utilization ${dflash ? "0.92" : "0.95"}`,
@@ -487,11 +486,21 @@ const kimiK31Amd = (dflash: boolean): Variant => {
             ...draftSteps(5)
           ]
         }
-      ])
+      ]),
+      {
+        id: "mm",
+        label: "Multimodal requests",
+        help: "Loads the vision encoder at TP1 on each rank. Install ffmpeg before you start the server.",
+        default: "off",
+        on: {
+          set: ["--mm-encoder-tp-mode data"],
+          setup: ["apt-get update && apt-get install -y ffmpeg"]
+        },
+        off: { set: ["--language-model-only"] }
+      }
     ],
     verify: readiness,
     notes: [
-      "--language-model-only serves text requests; remove it to load the vision encoder.",
       "The eight GPUs' --kvstore-size must fit the node's amdgpu GTT pool, about half of host memory."
     ]
   };
