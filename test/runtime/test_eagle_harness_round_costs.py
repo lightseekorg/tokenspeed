@@ -461,6 +461,17 @@ _KNEE_24 = (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2)
             tuple(max(1, k / 26) for k in (1, 2, 4, 8, 16, 24, 32, 40)),
             tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
         ),
+        # Past a gap in the batch sizes, the key after the line after the
+        # knee above that line (the shorter context turning at about 27, past
+        # the key after the knee), on a rising line with the key after it.
+        (
+            (1, 2, 4, 8, 16, 24, 32, 64, 96),
+            tuple(
+                1.01 if k == 4 else max(1, k / 27)
+                for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)
+            ),
+            tuple(max(1, 10.875 * k / 150) for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)),
+        ),
     ],
 )
 def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
@@ -548,6 +559,33 @@ def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
             (1.0, 1.0, 1.0, 1.0, 1.0, 1.02, 1.29, 1.29, 1.29),
             tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
         ),
+        # A slow end block from the key after the next, a little up at its
+        # second key, or flat to the fit's rounding.
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.21, 1.2),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.21),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.04, 1.33, 1.38, 1.33),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.04, 1.33, 1.38),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 0.9999999999, 1.2, 1.2000000001, 1.2),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+        ),
     ],
 )
 def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
@@ -562,6 +600,28 @@ def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
     records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
     with pytest.raises(ValueError, match="again"):
         fit_round_costs(records)
+
+
+@pytest.mark.parametrize(
+    "short",
+    [
+        (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.2, 1.2),
+        (1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.201, 1.2),
+    ],
+)
+@pytest.mark.parametrize(
+    "keys", [(1, 2, 4, 8, 16, 24, 32, 40, 48), (1, 2, 4, 8, 16, 24, 32, 40)]
+)
+def test_fit_round_costs_refuses_a_flat_slow_end_block_past_a_knee(keys, short) -> None:
+    """A slow end block from the key after the next past a knee at the
+    longer context (max(150, 10.875 * key) / 150), flat at the shorter one
+    or up a little at its second key, is no roofline turning there, whatever
+    the fit's rounding of the sampled contexts: the fit refuses."""
+    long = tuple(max(150, 10.875 * k) / 150 for k in keys)
+    for seed in range(20):
+        records = sum((_two(k, s, l, seed) for k, s, l in zip(keys, short, long)), [])
+        with pytest.raises(ValueError, match="again"):
+            fit_round_costs(records)
 
 
 @pytest.mark.parametrize(
