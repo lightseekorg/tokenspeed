@@ -325,6 +325,9 @@ struct State {
     /// request and will allocate its destination
     /// (`wire::decode_waiting_frames`): the bootstrap clock restarts there.
     decode_waiting_at: HashMap<u64, Instant>,
+    /// When the room's transfer last submitted a batch of writes, its
+    /// previous batch having returned: the transfer's progress.
+    transfer_progress_at: HashMap<u64, Instant>,
     /// Start of the final handoff (layerwise writes may already be in flight).
     handoff_started: HashMap<u64, Instant>,
     /// Explicit bootstrap rejection or bootstrap timeout on this rank.
@@ -460,6 +463,7 @@ impl State {
         self.announced.remove(&room);
         self.pages_held.remove(&room);
         self.decode_waiting_at.remove(&room);
+        self.transfer_progress_at.remove(&room);
         self.handoff_started.remove(&room);
         self.handshake_failures.remove(&room);
     }
@@ -1250,12 +1254,23 @@ impl Shared {
         if !may_submit() {
             return Err("CachePD transfer room was cancelled or ended".to_owned());
         }
+        // A batch goes out once the previous one returned: each submission
+        // is the transfer's progress, which the room's progress reports
+        // carry to its Decode ranks ([`PrefillPeer::report_progress`]).
+        let submit_next = || {
+            let mut state = self.state();
+            if state.ended(room) {
+                return false;
+            }
+            state.transfer_progress_at.insert(room, Instant::now());
+            true
+        };
         let started = Instant::now();
         if let Err(error) = self.transport.write_cache(
             &registration.session_id,
             &registration.cache_id,
             copies,
-            may_submit,
+            submit_next,
         ) {
             return Err(format!(
                 "Mooncake transfer failed for {}:{}: {error}",
@@ -1825,7 +1840,7 @@ struct Sender {
     draining: Option<Draining>,
     draft_bootstrap: Option<Bytes>,
     /// The prompt is computed and its remote decode went out: its transfer
-    /// owns the rest, so no more progress is reported for it.
+    /// owns the rest, and the room's progress is the transfer's.
     computed: bool,
 }
 
@@ -1853,18 +1868,16 @@ pub struct PrefillPeer {
 impl PrefillPeer {
     /// Tell each room's Decode ranks, at most every
     /// [`crate::PROGRESS_REPORT_INTERVAL`], that this rank still works
-    /// toward the rooms whose prompts it has not finished: queued or
-    /// computing here, their Decode ranks' waits restart at the report.
-    /// The rooms that wait for their destinations instead (a deferring
-    /// rank's prompts that hold every page) and the rooms whose transfer
-    /// started are left out: a Decode rank waits for nothing from here on
-    /// those but the transfer, which its own timeout bounds. The report
-    /// goes out from the scheduling loop, so it stops when the loop does.
+    /// toward the rooms' KV: rooms whose prompts are queued or computing
+    /// here, and rooms whose transfer submitted a batch of writes since the
+    /// previous report. Their Decode ranks' waits restart at the report.
+    /// A deferring rank's prompts that hold every page wait for their
+    /// destinations instead and are left out until their transfer starts,
+    /// as is a transfer whose write does not return. The report goes out
+    /// from the scheduling loop, so it stops when the loop does.
     fn report_progress(&mut self, now: Instant) {
-        if self
-            .progress_reported_at
-            .is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL)
-        {
+        let previous = self.progress_reported_at;
+        if previous.is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL) {
             return;
         }
         self.progress_reported_at = Some(now);
@@ -1874,11 +1887,18 @@ impl PrefillPeer {
             for rid in &self.order {
                 let sender = &self.senders[rid];
                 let room = sender.room;
-                if sender.concluded.is_some()
-                    || sender.computed
-                    || state.ended(room)
-                    || state.pages_held.contains_key(&room)
-                {
+                if sender.concluded.is_some() || state.ended(room) {
+                    continue;
+                }
+                let working = if sender.computed {
+                    state
+                        .transfer_progress_at
+                        .get(&room)
+                        .is_some_and(|&at| previous.is_none_or(|previous| at >= previous))
+                } else {
+                    !state.pages_held.contains_key(&room)
+                };
+                if !working {
                     continue;
                 }
                 let sessions: BTreeSet<&String> = state
