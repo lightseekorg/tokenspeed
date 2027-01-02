@@ -220,20 +220,35 @@ start_worker() {
   local -a dial
   read -r -a dial <<< "$(lane_dial_args 127.0.0.1 "$(lane_handshake_port "$url")")"
   # Speculative decoding is LM-only; keep the encode worker independent.
-  local -a role_mtp_args=()
-  local -a role_metrics_args=()
+  local -a lm_args=()
+  local -a encode_args=()
   if [[ "$mode" != "encode" ]]; then
-    role_mtp_args=("${MTP_ARGS[@]}")
-  elif [[ -n "$ENCODE_METRICS_PORT" ]]; then
-    role_metrics_args=(--enable-metrics --metrics-port "$ENCODE_METRICS_PORT")
+    lm_args=("${MTP_ARGS[@]}")
+    # Every replay in the embedding cache test must use all restored rows.
+    # Keep prefix reuse enabled for OCRBench and ordinary serving.
+    if [[ "${EPD_TEST_MEMORY_L3:-0}" == "1" ]]; then
+      lm_args+=(--disable-prefix-caching)
+    fi
+  else
+    if [[ -n "$ENCODE_METRICS_PORT" ]]; then
+      encode_args+=(--enable-metrics --metrics-port "$ENCODE_METRICS_PORT")
+    fi
+    # The TP1 smoke test keeps the same process alive across eviction and replay.
+    # OCRBench uses the launcher's default cache settings.
+    if [[ "${EPD_TEST_MEMORY_L3:-0}" == "1" ]]; then
+      encode_args+=(
+        --encoder-storage-backend memory
+        --encoder-storage-backend-extra-config '{"processor_id":"qwen35-epd-ci","async":{"wait_timeout_ms":2000,"ready_timeout_ms":1000}}'
+      )
+    fi
   fi
   echo "[epd-1e1p2d] starting ${label} (mode=$mode): gpus=$gpus ws=$world_size worker=$url dist=$dist_port bootstrap=${bootstrap_port:-none} log=$log"
   (
     export CUDA_VISIBLE_DEVICES="$gpus"
     exec python3 -m tokenspeed.runtime.entrypoints.engine \
       "${COMMON_ARGS[@]}" \
-      "${role_mtp_args[@]}" \
-      "${role_metrics_args[@]}" \
+      "${lm_args[@]}" \
+      "${encode_args[@]}" \
       --world-size "$world_size" \
       --disaggregation-mode "$mode" \
       ${bootstrap_port:+--disaggregation-bootstrap-port "$bootstrap_port"} \
