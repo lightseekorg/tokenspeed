@@ -107,14 +107,16 @@ VENDOR_PATHS = {
         "test/ci_system/install_cuda_deps.sh",
         "test/ci_system/install_deps_cu129.py",
         "tokenspeed-mla",
+        "tokenspeed-kernel/benchmarks/nvidia",
         "tokenspeed-kernel/python/requirements/cuda.txt",
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
         "tokenspeed-kernel/test/nvidia",
     ),
 }
 
-# Paths used by only some runner groups' workflows. DeepSWE runs only from its
-# manual B300 workflow, so it requires no per-commit group.
+# Paths used by only some runner groups' workflows. DeepSWE and the NVIDIA
+# kernel benchmark run only from their manual workflows, so they require no
+# per-commit group.
 RUNNER_GROUP_PATHS = {
     **{
         f"test/ci_system/{name}": frozenset({"amd-mi450"})
@@ -129,6 +131,7 @@ RUNNER_GROUP_PATHS = {
     "test/ci/deepswe": frozenset(),
     # The offline verifier runs Lean proofs and audits; no GPU task runs it.
     "test/verifier": frozenset(),
+    ".github/workflows/nvidia-kernel-benchmark.yml": frozenset(),
     # GPU jobs install the scheduler wheel, which is built without its tests.
     "tokenspeed-scheduler/tests": frozenset(),
     "tokenspeed-scheduler/python/tests": frozenset(),

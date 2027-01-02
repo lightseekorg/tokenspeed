@@ -335,6 +335,8 @@ def test_added_and_renamed_import_tasks_reach_the_matrix(
         "tokenspeed-kernel/test/nvidia/ops/test_tokenspeed_mla.py",
         "tokenspeed-kernel/test/nvidia/thirdparty/test_cuda.py",
         "tokenspeed-mla/src/kernel.cu",
+        "tokenspeed-kernel/benchmarks/nvidia/sm100.json",
+        "tokenspeed-kernel/benchmarks/nvidia/sm100/gemm.json",
         "tokenspeed-kernel/python/requirements/cuda-thirdparty.txt",
         "test/ci_system/flashinfer_jit_cache_installer.py",
         "test/ci_system/install_cuda_deps.sh",
@@ -442,6 +444,10 @@ def test_existing_task_yaml_requires_only_its_runner_groups():
     assert required_groups("test/ci/perf/kernel-benchmark-amd-gfx950.yaml") == {
         "amd-mi350"
     }
+    assert required_groups("test/ci/perf/kernel-benchmark-nvidia-sm100.yaml") == {
+        "nvidia-arm",
+        "nvidia-x86",
+    }
 
 
 @pytest.mark.parametrize(
@@ -500,6 +506,7 @@ def test_deleted_tasks_keep_their_directory_exclusions(tmp_path, directory):
     [
         ("test/ci/deepswe/run_deepswe.sh", set()),
         ("test/verifier/sampling/tools/audit.py", set()),
+        (".github/workflows/nvidia-kernel-benchmark.yml", set()),
         (".github/workflows/nvidia-b200-tests-pack.yml", {"nvidia-x86"}),
         (".github/actions/run-slurm-pack/action.yml", {"nvidia-x86"}),
         (

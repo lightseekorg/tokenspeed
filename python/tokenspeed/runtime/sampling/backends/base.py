@@ -282,6 +282,7 @@ class SamplingBackend(ABC):
         self._synthetic_floor: int = 0
         self._synthetic_frac: float = 0.0
         self._synthetic_is_integer: bool = True
+        self._synthetic_limited: bool = False
         if config.synthetic_acceptance_length is not None:
             if not self._SUPPORTS_SYNTHETIC_ACCEPTANCE:
                 raise ValueError(
@@ -887,7 +888,9 @@ class SamplingBackend(ABC):
         if self._synthetic_lengths is None:
             return
         if self._synthetic_is_integer:
-            self._synthetic_lengths.fill_(self._synthetic_floor)
+            if self._synthetic_limited:
+                self._synthetic_lengths.fill_(self._synthetic_floor)
+                self._synthetic_limited = False
             return
         # Refill outside capture, like the rejection sampler's coin buffers.
         if self._synthetic_lengths.is_cuda:
@@ -921,6 +924,7 @@ class SamplingBackend(ABC):
         self._synthetic_lengths[
             row_offset : row_offset + force_single_token.numel()
         ].masked_fill_(force_single_token, 1)
+        self._synthetic_limited = True
 
     @staticmethod
     def sample_synthetic_targets(

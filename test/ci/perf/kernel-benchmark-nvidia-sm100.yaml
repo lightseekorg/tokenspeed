@@ -1,0 +1,51 @@
+api_version: ci.tokenspeed.io/v1
+name: kernel-benchmark-nvidia-sm100
+type: perf
+workflow_stage: kernel-benchmark
+# Manual only. The sm100 regression limits have not been calibrated against
+# NVIDIA run-to-run noise, so this task must not gate pull requests or pushes.
+triggers:
+  - manual
+runner:
+  labels:
+    - b200-1gpu
+    - gb200-1gpu
+env:
+  CI: "true"
+  FLASHINFER_CUDA_ARCH_LIST: "10.0a"
+  TOKENSPEED_KERNEL_BENCHMARK_PROFILER: "none"
+install:
+  # The shared CUDA install; the coordinator builds each revision's environment
+  # on top of it.
+  - bash test/ci_system/install_deps.sh
+  - python3 -c 'import torch; assert torch.cuda.is_available(); assert torch.version.cuda; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
+perf:
+  command: |
+    set -eu
+    output_dir="$PWD/.ci-artifacts/published"
+    work_dir="${RUNNER_TEMP:-/tmp}/kernel-benchmark-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}"
+    mkdir -p "$output_dir"
+    set -- \
+      --repo "$PWD" \
+      --base-ref "$BASE_REF" \
+      --candidate-ref "$CANDIDATE_REF" \
+      --suite tokenspeed-kernel/benchmarks/nvidia/sm100.json \
+      --output-dir "$output_dir" \
+      --measurement-rounds 3 \
+      --work-dir "$work_dir" \
+      --environment-mode venv \
+      --repository "${GITHUB_REPOSITORY:-}"
+    if [ -n "${GITHUB_RUN_ID:-}" ]; then
+      set -- "$@" --github-run-id "$GITHUB_RUN_ID"
+    fi
+    if [ -n "${GITHUB_RUN_ATTEMPT:-}" ]; then
+      set -- "$@" --github-run-attempt "$GITHUB_RUN_ATTEMPT"
+    fi
+    set +e
+    python3 test/ci_system/kernel_benchmark_ci.py "$@"
+    status=$?
+    set -e
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$output_dir/summary.md" ]; then
+      cat "$output_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+    fi
+    exit "$status"

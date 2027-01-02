@@ -102,6 +102,17 @@ def write_task(
     return relative.as_posix()
 
 
+def write_kernel_benchmark(repo: Path) -> str:
+    relative = write_task(repo, task_type="perf")
+    path = repo / relative
+    path.write_text(
+        path.read_text().replace(
+            "workflow_stage: model-test", "workflow_stage: kernel-benchmark"
+        )
+    )
+    return relative
+
+
 def test_run_slurm_without_user(monkeypatch):
     for name in ("USER", "TS_CI_ARTIFACT_ROOT", "TS_CI_CACHE_DIR"):
         monkeypatch.delenv(name, raising=False)
@@ -304,6 +315,55 @@ def test_select_all_filters_exact_runner(monkeypatch, tmp_path):
     assert select_tasks(args, tmp_path) == [
         Task(config, "example", "eval", "gb200-1gpu", 1)
     ]
+
+
+def test_select_all_excludes_kernel_benchmarks(monkeypatch, tmp_path):
+    config = write_task(tmp_path)
+    benchmark = write_kernel_benchmark(tmp_path)
+    monkeypatch.setattr(
+        "slurm_submit.build_matrix",
+        lambda *_: {
+            "include": [
+                {
+                    "config": config,
+                    "type": "eval",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "model-test",
+                },
+                {
+                    "config": benchmark,
+                    "type": "perf",
+                    "runner": "gb200-1gpu",
+                    "workflow_stage": "kernel-benchmark",
+                },
+            ]
+        },
+    )
+    args = argparse.Namespace(
+        config=None,
+        runner=["gb200-1gpu"],
+        task_types=["eval", "perf"],
+        match=None,
+        trigger="all",
+    )
+
+    assert select_tasks(args, tmp_path) == [
+        Task(config, "example", "eval", "gb200-1gpu", 1)
+    ]
+
+
+def test_select_config_rejects_kernel_benchmark(tmp_path):
+    benchmark = write_kernel_benchmark(tmp_path)
+    args = argparse.Namespace(
+        config=benchmark,
+        runner=[],
+        task_types=["perf"],
+        match=None,
+        trigger=None,
+    )
+
+    with pytest.raises(ValueError, match="require ARC comparison revisions"):
+        select_tasks(args, tmp_path)
 
 
 def test_select_all_keeps_logical_tasks_and_maps_only_effective_runners(

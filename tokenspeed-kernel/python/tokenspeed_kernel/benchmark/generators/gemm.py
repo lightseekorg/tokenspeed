@@ -580,11 +580,38 @@ def _mxfp8_mm_traits(
     }
 
 
+# The one registration that reads 1-D F8_128x4 scales, as the production
+# mm(prepacked_scales=True) path calls it.
+_SWIZZLED_MXFP8_REGISTRATION = "flashinfer_mm_mxfp8"
+
+
+def _swizzled_mxfp8_scales(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Return ``inputs`` with both UE8M0 scales in the 1-D F8_128x4 layout.
+
+    Production swizzles weight scales once at load and quantizes activations
+    straight into this layout, so the timed call must not swizzle canonical
+    ``[rows, K / 32]`` scales itself.
+    """
+    from tokenspeed_kernel.ops import gemm as gemm_ops
+
+    (M, K), N = inputs["A"].shape, inputs["B"].shape[0]
+    return {
+        **inputs,
+        "A_scales": gemm_ops.swizzle_mxfp8_scale(inputs["A_scales"], M, K),
+        "B_scales": gemm_ops.swizzle_mxfp8_scale(inputs["B_scales"], N, K),
+    }
+
+
 def prepare_mxfp8_mm(
     request: BenchmarkRequest,
     platform: PlatformInfo,
 ) -> PreparedBenchmark:
-    """Prepare canonical E4M3 GEMM with E8M0 K32 or FP32 block128 scales."""
+    """Prepare E4M3 GEMM with E8M0 K32 or FP32 block128 scales.
+
+    ``scale_layout`` is ``"canonical"`` when omitted. ``"swizzled"`` hands the
+    timed registration K32 scales swizzled before the call; the reference
+    keeps the canonical ones.
+    """
 
     allowed = {
         "M",
@@ -592,6 +619,7 @@ def prepare_mxfp8_mm(
         "K",
         "quant",
         "block_size",
+        "scale_layout",
         "out_dtype",
         "validation",
     }
@@ -622,6 +650,14 @@ def prepare_mxfp8_mm(
             BenchmarkStatus.INVALID_CASE,
             "MXFP8 gemm.mm requires block_size=[1, 32] or [128, 128]",
         )
+    scale_layout = request.parameters.get("scale_layout", "canonical")
+    swizzled = scale_layout == "swizzled"
+    if scale_layout != "canonical" and not (swizzled and scale_dtype == "uint8"):
+        raise BenchmarkCaseError(
+            BenchmarkStatus.INVALID_CASE,
+            "MXFP8 gemm.mm scale_layout must be 'canonical', or 'swizzled' "
+            "with block_size=[1, 32]",
+        )
     out_dtype = _parse_dtype(request.parameters.get("out_dtype"))
     validation_config = _parse_validation(
         request.parameters.get("validation"),
@@ -640,7 +676,7 @@ def prepare_mxfp8_mm(
         "out_dtype": "bfloat16",
         "a_layout": "MK",
         "b_layout": "NK",
-        "scale_layout": "canonical",
+        "scale_layout": scale_layout,
         "out_layout": "MN",
     }
     if validation_config is not None:
@@ -656,6 +692,12 @@ def prepare_mxfp8_mm(
         traits,
         shape,
     )
+    if swizzled and spec.name != _SWIZZLED_MXFP8_REGISTRATION:
+        raise BenchmarkCaseError(
+            BenchmarkStatus.NOT_APPLICABLE,
+            f"Registration {spec.name!r} does not read swizzled MXFP8 scales; "
+            f"only {_SWIZZLED_MXFP8_REGISTRATION!r} does",
+        )
 
     def generate_inputs(seed: int) -> dict[str, Any]:
         generator = get_input_generator(
@@ -719,7 +761,10 @@ def prepare_mxfp8_mm(
 
         return invoke
 
-    performance_inputs = generate_inputs(request.seed)
+    def candidate_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
+        return _swizzled_mxfp8_scales(inputs) if swizzled else inputs
+
+    performance_inputs = candidate_inputs(generate_inputs(request.seed))
     performance_invoke = prepare_invocation(
         performance_inputs,
         selected,
@@ -739,7 +784,7 @@ def prepare_mxfp8_mm(
         def prepare_validation_run(run_index: int) -> ValidationInvocation:
             inputs = generate_inputs(request.seed + run_index + 1)
             candidate = prepare_invocation(
-                inputs,
+                candidate_inputs(inputs),
                 selected,
                 spec,
                 validate_layout=True,

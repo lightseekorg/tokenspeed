@@ -5723,7 +5723,10 @@ The operation mixes the current BF16 residual with up to 11 stored block
 snapshots and applies the following RMSNorm. Startup prepares both the
 prefill and small-batch launch configurations without performing additional
 residual updates. This covers eager tails even when graph capture fuses the
-corresponding layer into a collective.
+corresponding layer into a collective. Each normalized snapshot append
+also prepares subsequent reads of the new block count, with and without
+an attention delta. A short final prompt chunk can use both forms even
+when the full prefill fuses the intermediate layers.
 
 ### gfx1250 Kimi K3 AttnRes
 
