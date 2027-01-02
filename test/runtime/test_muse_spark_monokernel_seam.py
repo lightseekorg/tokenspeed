@@ -26,6 +26,8 @@ from __future__ import annotations
 import os
 import re
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -334,12 +336,12 @@ def test_a_model_the_kernels_cannot_pack_fails_startup() -> None:
 def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     monkeypatch, taps, stored
 ) -> None:
-    """The model reserves its state's Iris heap buffers before the heap
-    exists, and the heap is created with only those bytes on top of the
-    communication buffers: what the state allocates once it exists is
-    exactly what was reserved, with and without the draft's taps. The taps
-    are each rank's own (no peer writes or reads them), so they stay off the
-    heap."""
+    """The model reserves its state's scratch before the Iris heap exists,
+    and the heap is created with only those bytes on top of the communication
+    buffers. Creating the heap allocates the scratch before any communication
+    buffer, and the state takes that buffer and allocates nothing more, with
+    and without the draft's taps. The taps are each rank's own (no peer writes
+    or reads them), so they stay off the heap."""
     from tokenspeed_kernel.ops.communication import _iris
     from tokenspeed_kernel.ops.model.muse_spark.monokernel import FusedDecodeLayer
 
@@ -356,6 +358,12 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
         )
     model.layers_to_capture = taps
     monkeypatch.setattr(_iris, "_reserved", {})
+    monkeypatch.setattr(_iris, "_leading", None)
+    monkeypatch.setattr(_iris, "_leading_buffer", None)
+    monkeypatch.setattr(_iris, "_context", None)
+    monkeypatch.setattr(_iris, "_heap_size", None)
+    monkeypatch.setattr(_iris, "_spans_hosts", False)
+    monkeypatch.setattr(_iris, "_unmapped_reason", None)
     reserve_monokernel_heap(model)
     reserved = _iris._reserved["muse_spark_monokernel"]
 
@@ -363,6 +371,21 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     allocated: list[int] = []
 
     class Heap:
+        heap = SimpleNamespace(allocator=Mock(spec=_iris.TorchAllocator))
+
+        def get_rank(self) -> int:
+            return 0
+
+        def get_num_ranks(self) -> int:
+            return 1
+
+        def get_heap_bases(self) -> torch.Tensor:
+            return torch.tensor([10 << 20])
+
+        def empty(self, shape, dtype) -> torch.Tensor:
+            allocated.append(_iris.allocation_bytes(tuple(shape), dtype))
+            return torch.empty(shape, dtype=dtype, device="meta")
+
         def zeros(self, shape, dtype):
             allocated.append(_iris.allocation_bytes(tuple(shape), dtype))
             return torch.zeros(shape, dtype=dtype, device="cuda")
@@ -374,15 +397,25 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
         def finish_prepare(self) -> None:
             pass
 
-    monkeypatch.setattr(_iris, "existing_context", Heap)
+    sizes: list[int] = []
+
+    def create(heap_size, device, **options):
+        sizes.append(heap_size)
+        return Heap()
+
+    monkeypatch.setattr(_iris.iris, "iris", create)
     monkeypatch.setattr(_iris, "IrisGroup", Group)
     monkeypatch.setitem(global_server_args_dict, "monokernel_stuck_record_dir", None)
+    _iris.get_or_create_context(heap_size=300 << 20)
+    assert sizes == [(300 << 20) + reserved]
+    scratch_bytes = _iris.allocation_bytes((5000 + 61,), torch.int64)
+    assert reserved == _iris.LEADING_BOUNDARY + scratch_bytes
+    assert allocated == [54 << 20, scratch_bytes]
     fused, fronts = _launches(model)
     state = MuseSparkMonokernelState(fused, fronts, None, None, 0, taps)
     assert state.scratch.numel() == 5000 + 61
     assert len(state.tap_slots) == stored
-    assert sum(allocated) == reserved
-    assert allocated == [_iris.allocation_bytes((5000 + 61,), torch.int64)]
+    assert allocated == [54 << 20, scratch_bytes]
     if stored:
         assert state.taps.shape == (MAX_ROWS, stored, HIDDEN)
         assert state.taps.device.type == "cuda"

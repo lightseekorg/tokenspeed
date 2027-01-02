@@ -468,15 +468,19 @@ class MuseSparkMonokernelState(MonokernelState):
         rank: int,
         taps: list[int],
     ) -> None:
-        from tokenspeed_kernel.ops.communication.iris import iris_symmetric_heap
+        from tokenspeed_kernel.ops.communication.iris import (
+            iris_symmetric_heap,
+            take_iris_leading_buffer,
+        )
 
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
-        context, iris_group = iris_symmetric_heap(group, rank, device)
+        _, iris_group = iris_symmetric_heap(group, rank, device)
         # The scratch is on the Iris heap, zero when made: a zero-sentinel
         # word (the plan's fixed regions) reads as not yet stored while it is
         # 0, and the launches zero these words again. Nothing else clears
         # the scratch: the tags make old pairs stale.
-        scratch = context.zeros(self.scratch_shape(fused, fronts), dtype=torch.int64)
+        scratch = take_iris_leading_buffer("muse_spark_monokernel")
+        assert scratch.shape == self.scratch_shape(fused, fronts)
         # Every other buffer that outlives a step goes to the memory saver's
         # ``runtime_states`` region: a ``weights`` release unmaps them, and
         # resume restores their addresses and contents. The step counter must
@@ -609,18 +613,6 @@ class MuseSparkMonokernelState(MonokernelState):
         """The BF16 draft taps' shape, or None when the launches store none."""
         slots = MuseSparkMonokernelState.store_tap_slots(fused, taps)
         return (MAX_ROWS, len(slots), HIDDEN) if slots else None
-
-    @staticmethod
-    def heap_bytes(
-        fused: dict[int, FusedDecodeLayer], fronts: dict[int, FusedDecodeLayer]
-    ) -> int:
-        """The Iris heap bytes the state allocates (:meth:`scratch_shape`), at
-        the heap allocator's alignment."""
-        from tokenspeed_kernel.ops.communication.iris import iris_heap_bytes
-
-        return iris_heap_bytes(
-            MuseSparkMonokernelState.scratch_shape(fused, fronts), torch.int64
-        )
 
     def start_step(self) -> None:
         super().start_step()
@@ -977,17 +969,20 @@ def _launches(
 
 
 def reserve_monokernel_heap(model: torch.nn.Module) -> None:
-    """Reserve what :class:`MuseSparkMonokernelState` allocates on the Iris
-    heap, before the heap exists (:meth:`MuseSparkMonokernelState.heap_bytes`).
-    :func:`enable_decode_monokernels` calls it after packing."""
+    """Reserve the scratch of :class:`MuseSparkMonokernelState` at the start
+    of the Iris heap, before the heap exists: every launch's time depends on
+    where the scratch starts, so its place must not move with the sizes of the
+    collectives' buffers. :func:`enable_decode_monokernels` calls it after
+    packing."""
     fused, fronts = _launches(model)
     if not fused:
         return
-    from tokenspeed_kernel.ops.communication.iris import reserve_iris_heap
+    from tokenspeed_kernel.ops.communication.iris import reserve_iris_leading_buffer
 
-    reserve_iris_heap(
+    reserve_iris_leading_buffer(
         "muse_spark_monokernel",
-        MuseSparkMonokernelState.heap_bytes(fused, fronts),
+        MuseSparkMonokernelState.scratch_shape(fused, fronts),
+        torch.int64,
     )
 
 
