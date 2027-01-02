@@ -42,9 +42,9 @@
 #include <vector>
 
 #include "cache/cache_group.h"
-#include "cache/coordinator/admission_history.h"
-#include "cache/coordinator/cache_store.h"
-#include "cache/coordinator/clean_host_copies.h"
+#include "cache/store/admission_history.h"
+#include "cache/store/cache_store.h"
+#include "cache/store/clean_host_copies.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/parent_fit_eviction.h"

@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 
 #include <algorithm>
 #include <array>

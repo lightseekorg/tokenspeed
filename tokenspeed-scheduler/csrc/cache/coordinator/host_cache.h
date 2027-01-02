@@ -39,9 +39,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/admission_history.h"
+#include "cache/store/admission_history.h"
 #include "cache/coordinator/cache_evictor.h"
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/host_segment_rows.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"

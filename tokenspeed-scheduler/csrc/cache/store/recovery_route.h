@@ -27,7 +27,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 
 namespace tokenspeed {
 struct RecoveryDependency {

@@ -62,12 +62,23 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "cache/group": frozenset(
         {"cache/allocator", "cache/core", "cache/prefix", "core", "root"}
     ),
+    "cache/store": frozenset(
+        {
+            "cache/allocator",
+            "cache/core",
+            "cache/group",
+            "cache/prefix",
+            "core",
+            "root",
+        }
+    ),
     "cache/coordinator": frozenset(
         {
             "cache/allocator",
             "cache/core",
             "cache/group",
             "cache/prefix",
+            "cache/store",
             "core",
             "root",
         }
@@ -79,6 +90,7 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
             "cache/core",
             "cache/group",
             "cache/prefix",
+            "cache/store",
             "core",
             "resource",
             "root",
@@ -91,6 +103,7 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
             "cache/core",
             "cache/group",
             "cache/prefix",
+            "cache/store",
             "cache/tier",
             "core",
             "resource",
@@ -105,6 +118,7 @@ ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
             "cache/core",
             "cache/group",
             "cache/prefix",
+            "cache/store",
             "cache/tier",
             "core",
             "fsm",

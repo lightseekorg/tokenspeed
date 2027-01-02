@@ -34,8 +34,8 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/clean_host_copies.h"
-#include "cache/coordinator/flat_hash_map.h"
+#include "cache/store/clean_host_copies.h"
+#include "cache/core/flat_hash_map.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"

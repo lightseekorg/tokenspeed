@@ -34,7 +34,7 @@
 #include <vector>
 
 #include "cache/cache_group.h"
-#include "cache/coordinator/flat_hash_map.h"
+#include "cache/core/flat_hash_map.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/checkpoint_tree.h"
 #include "cache/prefix/prefix_index.h"

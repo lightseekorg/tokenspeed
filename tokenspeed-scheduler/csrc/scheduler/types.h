@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 #pragma once
-#include "cache/coordinator/eviction_policy.h"
+#include "cache/store/eviction_policy.h"
 
 #include <algorithm>
 #include <cstdint>

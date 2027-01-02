@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "cache/coordinator/session_registry.h"
+#include "cache/store/session_registry.h"
 
 #include <memory>
 #include <string>

@@ -29,7 +29,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/recovery_metadata.h"
+#include "cache/store/recovery_metadata.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/tier/storage.h"

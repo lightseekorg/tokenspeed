@@ -34,7 +34,7 @@
 #include <iterator>
 #include <utility>
 
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 #include "cache/prefix/prefix_matcher.h"
 #include "utils.h"
 

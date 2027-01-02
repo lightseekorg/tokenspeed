@@ -33,11 +33,11 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/gds_capacity_units.h"
 #include "cache/coordinator/gds_rank_types.h"
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 #include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_types.h"
 

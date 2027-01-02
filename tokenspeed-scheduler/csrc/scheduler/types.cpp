@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 #include "scheduler/types.h"
-#include "cache/coordinator/eviction_policy.h"
+#include "cache/store/eviction_policy.h"
 
 #include <algorithm>
 #include <limits>

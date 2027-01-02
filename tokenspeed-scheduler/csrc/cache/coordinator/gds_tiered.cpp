@@ -33,13 +33,13 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/clean_host_copies.h"
+#include "cache/store/clean_host_copies.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/eviction_plan.h"
 #include "cache/coordinator/gds_capacity_units.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/publication_preview.h"
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "core/profile_span.h"
 

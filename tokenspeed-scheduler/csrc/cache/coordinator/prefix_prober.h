@@ -36,8 +36,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/admission_types.h"
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/admission_types.h"
+#include "cache/store/cache_store.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/tail_table.h"

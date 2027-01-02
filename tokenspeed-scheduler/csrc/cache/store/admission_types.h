@@ -33,7 +33,7 @@
 #include <variant>
 #include <vector>
 
-#include "cache/coordinator/session_registry.h"
+#include "cache/store/session_registry.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/core/content_hash.h"

@@ -18,7 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "cache/coordinator/admission_history.h"
+#include "cache/store/admission_history.h"
 
 #include <algorithm>
 #include <bit>

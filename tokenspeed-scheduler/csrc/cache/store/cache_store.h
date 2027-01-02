@@ -41,9 +41,9 @@
 #include <vector>
 
 #include "cache/cache_group.h"
-#include "cache/coordinator/admission_types.h"
-#include "cache/coordinator/eviction_policy.h"
-#include "cache/coordinator/group_geometry.h"
+#include "cache/store/admission_types.h"
+#include "cache/store/eviction_policy.h"
+#include "cache/store/group_geometry.h"
 #include "cache/core/active_parents.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/boundary_tree.h"

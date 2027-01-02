@@ -36,10 +36,10 @@
 #include <span>
 #include <vector>
 
-#include "cache/coordinator/admission_history.h"
-#include "cache/coordinator/admission_types.h"
+#include "cache/store/admission_history.h"
+#include "cache/store/admission_types.h"
 #include "cache/coordinator/cache_evictor.h"
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/prefix_prober.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"

@@ -27,7 +27,7 @@
 #include <span>
 #include <vector>
 
-#include "cache/coordinator/recovery_metadata.h"
+#include "cache/store/recovery_metadata.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/prefix/prefix_index.h"

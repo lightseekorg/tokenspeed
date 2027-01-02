@@ -27,7 +27,7 @@
 #include <utility>
 
 #include "cache/coordinator/gds_tiered.h"
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 #include "core/profile_span.h"
 
 namespace tokenspeed {
