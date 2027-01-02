@@ -42,6 +42,11 @@ struct FakeGpu {
   int deregistrations{0};
   bool fail_deregister{false};
   bool fail_second_put{false};
+  bool fail_shmem_acquire{false};
+  int shmem_acquires{0};
+  int shmem_releases{0};
+  int shmem_poisoned{0};
+  std::size_t shmem_buffer_size{0};
   absl::Notification registered;
   absl::Notification forwarding;
   absl::Notification resume;

@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 logger = get_colorful_logger(__name__)
 
 
-_SAMPLED_DSPARK_BACKENDS = frozenset({"flashinfer", "flashinfer_full", "sonic"})
+_SAMPLED_DSPARK_BACKENDS = frozenset({"flashinfer", "sonic"})
 _DSV41_DSPARK_ARCHITECTURE = "DeepseekV41ForCausalLMDSpark"
 
 
@@ -83,7 +83,12 @@ def uses_draft_position_hash(
     enable_dsv41_adaptive_dspark: bool,
     draft_architecture: str | None = None,
 ) -> bool:
-    """Whether startup can route through position-keyed draft or verify RNG."""
+    """Whether draft steps share the position space separated by DRAFT_POS_HASH_MUL."""
+    if speculative_algorithm in (None, "DUMMY"):
+        # The model-free drafter generates deterministic point proposals.
+        return False
+    if sampling_backend == "deepinfer":
+        return True
     if (
         sampling_backend == "flashinfer"
         and enable_adaptive_verify

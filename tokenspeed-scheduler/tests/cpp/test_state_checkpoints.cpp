@@ -7239,6 +7239,14 @@ TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
         std::vector<std::int32_t> p2 = p1;
         p2.push_back(77);
         Submit(RequestSpec{.request_id = "r2", .tokens = p2, .max_new_tokens = 3});
+        // The one-token early estimate must not authorize a cold 13-token
+        // prefill after the prefix-hit admission falls back to cold start.
+        const auto early = scheduler_->NextEarlyPrefillPlan(1);
+        CHECK(early.aborts.empty());
+        const ForwardBatch* early_batch = FindForwardBatch(early);
+        CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
+        AckWriteBacks(early);
+
         const ExecutionPlan p2_plan = PlanOnce();
         CHECK(p2_plan.aborts.empty());
         const ForwardBatch* b2 = FindForwardBatch(p2_plan);
@@ -7303,6 +7311,39 @@ TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
         PlanOnce();
         CHECK(scheduler_->AvailableLcmBlocks() == config_.device_allocator.NumUsableBlocks());
     }
+}
+
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.EarlyColdPromptDoesNotAbortAfterNoProgressStall") {
+    config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, /*in_forward=*/true);
+    config_.max_scheduled_tokens = 16;
+    for (CacheGroupConfig& group : config_.cache_groups) {
+        if (group.attn_kind == AttnKind::kState) {
+            group.checkpoint_granularity = 4;
+        }
+    }
+    scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+    Submit(RequestSpec{.request_id = "r1", .admission_id = 1, .tokens = MakeTokens(13), .max_new_tokens = 3});
+    REQUIRE(scheduler_->SoleLocalPrefill(13, true) == 1u);
+    for (std::int64_t i = 0; i < Scheduler::kNoProgressAbortPlans - 1; ++i) {
+        const auto closed = scheduler_->NextExecutionPlan({.allow_prefill = false, .apply_prefill_watermark = true});
+        INFO("closed plan " << i);
+        CHECK(closed.aborts.empty());
+        AckWriteBacks(closed);
+    }
+
+    const auto early = scheduler_->NextEarlyPrefillPlan(13);
+    CHECK(early.aborts.empty());
+    const ForwardBatch* early_batch = FindForwardBatch(early);
+    CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
+    AckWriteBacks(early);
+
+    const auto regular = PlanOnce();
+    CHECK(regular.aborts.empty());
+    const ForwardBatch* regular_batch = FindForwardBatch(regular);
+    REQUIRE(regular_batch != nullptr);
+    CHECK(regular_batch->request_ids == (std::vector<std::string>{"r1"}));
 }
 
 TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
@@ -7451,6 +7492,80 @@ TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
     {
         INFO("r1's older checkpoint was evicted");
         CHECK(Probe("p1-check", p1).prefix_tokens == 0);
+    }
+}
+
+TEST_CASE_METHOD(scheduler_test::Prepared<StateSingleSlotSuite>,
+                 "StateSingleSlotSuite.EarlyPrefixHitColdFallbackWaitsOnlyForInteriorCheckpoint") {
+    for (const bool in_forward : {true, false}) {
+        INFO("in_forward=" << in_forward);
+        config_ = MakeTightConfig(/*total_pages=*/10, Role::kFused, /*max_batch_size=*/1, in_forward);
+        config_.max_scheduled_tokens = 16;
+        if (in_forward) {
+            for (CacheGroupConfig& group : config_.cache_groups) {
+                if (group.attn_kind == AttnKind::kState) {
+                    group.checkpoint_granularity = 4;
+                }
+            }
+        }
+        scheduler_ = std::make_unique<Scheduler>(WithHostPackingFromDevice(config_));
+
+        // The cached prompt must reach its completion boundary before the
+        // longer request probes the prefix. In-forward checkpoints may take
+        // more than one scheduler turn.
+        const std::vector<std::int32_t> cached_prompt = MakeTokens(12);
+        Submit(RequestSpec{.request_id = "r1", .tokens = cached_prompt, .max_new_tokens = 4});
+        const std::vector<Chunk> cached_chunks = RunPrefill("r1", 12);
+        REQUIRE_FALSE(cached_chunks.empty());
+        SendFinish("r1");
+        AckWriteBacks(PlanOnce());
+
+        std::vector<std::int32_t> longer_prompt = cached_prompt;
+        longer_prompt.push_back(77);
+        Submit(RequestSpec{.request_id = "r2", .tokens = longer_prompt, .max_new_tokens = 3});
+        const ExecutionPlan early = scheduler_->NextEarlyPrefillPlan(13);
+        REQUIRE(early.aborts.empty());
+        const ForwardBatch* early_batch = FindForwardBatch(early);
+        if (in_forward) {
+            CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
+        } else {
+            REQUIRE(early_batch != nullptr);
+            REQUIRE(early_batch->request_ids == std::vector<std::string>{"r2"});
+            CHECK(early_batch->extend_prefix_lens == std::vector<std::int32_t>{0});
+        }
+        AckWriteBacks(early);
+
+        if (!in_forward) {
+            SendForwardDone("r2", {902});
+            SendFinish("r2");
+            AckWriteBacks(PlanOnce());
+            continue;
+        }
+
+        // The early vote waits at the interior checkpoint. The regular window
+        // then cold-starts r2. Bound retries so an abort or missing row fails
+        // the test immediately instead of looping on empty plans.
+        ExecutionPlan plan = PlanOnce();
+        bool complete = false;
+        for (int round = 0; round < 4 && !complete; ++round) {
+            REQUIRE(plan.aborts.empty());
+            const ForwardBatch* batch = FindForwardBatch(plan);
+            REQUIRE(batch != nullptr);
+            REQUIRE(batch->request_ids == std::vector<std::string>{"r2"});
+            if (round == 0) {
+                CHECK(batch->extend_prefix_lens == std::vector<std::int32_t>{0});
+            }
+            complete = batch->extend_prefix_lens.at(0) + batch->input_lengths.at(0) >= batch->prefill_lengths.at(0);
+            AckWriteBacks(plan);
+            SendForwardDone("r2", complete ? std::vector<std::int32_t>{902} : std::vector<std::int32_t>{});
+            if (complete) {
+                SendFinish("r2");
+                break;
+            }
+            plan = PlanOnce();
+        }
+        REQUIRE(complete);
+        AckWriteBacks(PlanOnce());
     }
 }
 

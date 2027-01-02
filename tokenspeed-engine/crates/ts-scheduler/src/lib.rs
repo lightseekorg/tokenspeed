@@ -1017,6 +1017,10 @@ mod ffi {
             allow_prefill: bool,
             apply_prefill_watermark: bool,
         ) -> UniquePtr<ExecutionPlan>;
+        fn next_early_prefill_plan(
+            scheduler: Pin<&mut Scheduler>,
+            max_early_tokens: i32,
+        ) -> UniquePtr<ExecutionPlan>;
         fn take_early_shared_l2_writes(scheduler: Pin<&mut Scheduler>) -> Vec<SharedL2OpView>;
         fn prepare_prefetch(scheduler: Pin<&mut Scheduler>) -> UniquePtr<ExecutionPlan>;
         fn advance(scheduler: Pin<&mut Scheduler>, events: &[ForwardEvent]) -> Result<()>;
@@ -1088,6 +1092,8 @@ mod ffi {
         fn host_pinned_entries(scheduler: &Scheduler) -> i32;
         fn active_lcm_blocks(scheduler: &Scheduler) -> i32;
         fn probe_prefill_gate(scheduler: &Scheduler) -> PrefillGateProbe;
+        fn sole_local_prefill(scheduler: &Scheduler, max_early_tokens: i32, recheck: bool) -> u64;
+        fn sole_peer_prefill(scheduler: &Scheduler, max_early_tokens: i32) -> u64;
         fn cache_group_pages(scheduler: &Scheduler, group_id: &str) -> CacheGroupPages;
         #[namespace = "tokenspeed"]
         type KvEventBatch;
@@ -1386,6 +1392,17 @@ impl Scheduler {
         ))
     }
 
+    /// Spend an early-window vote only if a sole Submitted prompt's full
+    /// uncached suffix still fits and the first forward can finish the prompt.
+    pub fn next_early_prefill_plan(&mut self, max_early_tokens: i32) -> ExecutionPlan {
+        assert!(max_early_tokens > 0);
+        let _span = profile::span("Scheduler::next_early_prefill_plan");
+        ExecutionPlan(ffi::next_early_prefill_plan(
+            self.pinned(),
+            max_early_tokens,
+        ))
+    }
+
     /// Take the finished requests' writes that can run without waiting for another forward.
     pub fn take_early_shared_l2_writes(&mut self) -> Vec<SharedL2OpView> {
         ffi::take_early_shared_l2_writes(self.pinned())
@@ -1603,6 +1620,26 @@ impl Scheduler {
     pub fn probe_prefill_gate(&self) -> PrefillGateProbe {
         let _span = profile::span("Scheduler::probe_prefill_gate");
         ffi::probe_prefill_gate(self.get())
+    }
+
+    /// Local admission generation of one early-window candidate. Check cache
+    /// residency again before committing an early window.
+    pub fn sole_local_prefill(
+        &self,
+        max_early_tokens: i32,
+        recheck: bool,
+    ) -> Option<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(ffi::sole_local_prefill(
+            self.get(),
+            max_early_tokens,
+            recheck,
+        ))
+    }
+
+    /// Local Host lease of a single waiting peer prompt within the early-window
+    /// suffix limit.
+    pub fn sole_peer_prefill(&self, max_early_tokens: i32) -> Option<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(ffi::sole_peer_prefill(self.get(), max_early_tokens))
     }
 
     /// One cache group's page counts.

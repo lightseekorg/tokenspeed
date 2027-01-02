@@ -51,7 +51,7 @@ register_cuda_ci(
 )
 
 _TIMEOUT_NS = 60_000_000_000
-# MAX_BS is a multiple of neither group size, so the FlashInfer sampler pads it.
+# MAX_BS is a multiple of neither group size, so the pooled sampler pads it.
 MAX_BS, MAX_N = 3, 6
 
 
@@ -74,6 +74,9 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         SamplingBackendConfig,
         padded_sampling_rows,
         verify_outputs_words,
+    )
+    from tokenspeed.runtime.sampling.backends.deepinfer import (
+        DeepInferSamplingBackend,
     )
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
@@ -146,7 +149,7 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         # The samplers' verify outputs: every rank ends with the first rank's pack.
         config = SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=MAX_BS,
             max_draft_tokens_per_req=MAX_N,
@@ -158,8 +161,12 @@ def _worker(rank: int, degree: int, rendezvous: str) -> None:
         )
         greedy = GreedySamplingBackend(config)
         flashinfer = FlashInferSamplingBackend(config)
+        deepinfer = DeepInferSamplingBackend(config)
         assert flashinfer._output_pack_buf.numel() * 4 == pack_bytes
-        for sampler in (greedy, flashinfer):
+        # Dense chain verification reconstructs the accepted indices locally.
+        assert deepinfer._output_pack_buf.numel() == rows * (MAX_N + 1)
+        assert greedy._output_pack_buf.numel() == verify_outputs_words(MAX_BS, MAX_N)
+        for sampler in (greedy, flashinfer, deepinfer):
             pack = sampler._output_pack_buf
             expected = _bits(pack.numel(), 70, device)
             pack.copy_(expected if rank == 0 else ~expected)

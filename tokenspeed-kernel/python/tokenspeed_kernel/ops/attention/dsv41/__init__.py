@@ -2308,6 +2308,7 @@ def dspark_block(
     rows_per_page: int,
     hc_mult: int,
     block_size: int,
+    reads: torch.Tensor | None = None,
     *,
     rope_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
@@ -2322,6 +2323,9 @@ def dspark_block(
         rows_per_page: Number of rows per SWA page.
         hc_mult: Hyper-Connection stream count.
         block_size: Proposal block length per request.
+        reads: Optional int32 ``[n*block, window+block]`` destination
+            (GPU only) receiving each row's cache reads: its request's
+            history slots, then ``request*block + j`` for block row j.
         rope_positions: Optional contiguous int32 ``[n * block_size]``
             destination receiving ``max(position, 0)`` for reuse by fused
             attention across stages.
@@ -2384,6 +2388,13 @@ def dspark_block(
             slots % rows_per_page,
             indices,
         )
+    if reads is not None and (
+        reads.shape != (n * block_size, window + block_size)
+        or reads.dtype != torch.int32
+        or not reads.is_contiguous()
+        or reads.device != history_slots.device
+    ):
+        raise ValueError("DSpark block reads must be int32 [n*block, window+block]")
     return _kernel("dspark_block", history_slots)(
         bonus,
         start_pos,
@@ -2392,6 +2403,7 @@ def dspark_block(
         rows_per_page,
         hc_mult,
         block_size,
+        reads=reads,
         rope_positions=rope_positions,
     )
 
@@ -2492,6 +2504,8 @@ def decode_rows(
         ):
             raise ValueError("invalid decode address tables or output buffers")
     ascend = positions.device.type == "npu" and current_platform().is_ascend_950
+    # Ascend and AMD GPUs resolve the cache addresses in the rows' launch.
+    fused = ascend or (positions.is_cuda and current_platform().is_amd)
     # The verify-layout producer bounds the counts before publishing the CSR.
     # Inspecting its device values during capture would synchronize the stream.
     if (
@@ -2549,9 +2563,9 @@ def decode_rows(
             num_extends,
             width,
             query_start_loc,
-            cache_addresses=cache_addresses if ascend else None,
+            cache_addresses=cache_addresses if fused else None,
         )
-    if cache_addresses is not None and not ascend:
+    if cache_addresses is not None and not fused:
         compressor_metadata(
             positions, requests, plan.tail_table, plan.tail_pages, *plan.compressor
         )
@@ -3144,6 +3158,7 @@ def history_pack(cache, table, visible_rows, *, virtual_block_count, degree, ran
 
 # Backend registration (side-effect imports)
 # isort: off
+import tokenspeed_kernel.ops.attention.dsv41.ascend  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41.cute_dsl  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsv41._triton.rope  # noqa: E402,F401
@@ -3343,10 +3358,10 @@ def verify_layout(
     every request receives an anchor. query_capacity is in [B,B*(D+1)].
     Int64 outputs are packed source rows [query_capacity], CSR [B+1] and
     counts [B]; valid_out is a scalar bool. Inputs and outputs share a device.
-    Requires GPU scores with unit column stride and B*(D+1) <= 4096.
+    Requires GPU or NPU scores with unit column stride and B*(D+1) <= 4096.
     Unsupported layouts raise ValueError.
     All outputs have stable caller-owned storage and no host readback is used.
-    latest_scores [slots,D] and request_slots [B] select current GPU
+    latest_scores [slots,D] and request_slots [B] select current device
     confidence by request; pass None for both to use the history only. A
     non-finite latest row uses the entire history row from scores. Supply both
     or neither; slot indices must address the table.
@@ -3364,8 +3379,8 @@ def verify_layout(
     if scores.ndim != 2 or scores.dtype != torch.float32:
         raise ValueError("verification scores must be FP32 [batch, draft width]")
     bs, draft_width = scores.shape
-    if not scores.is_cuda:
-        raise ValueError("verification layout requires a CUDA or ROCm GPU")
+    if not scores.is_cuda and scores.device.type != "npu":
+        raise ValueError("verification layout requires a CUDA, ROCm or Ascend device")
     if scores.stride(1) != 1 or (
         latest_scores is not None
         and latest_scores.ndim == 2

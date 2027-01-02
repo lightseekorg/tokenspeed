@@ -154,7 +154,7 @@ To select a particular ROCm nightly, pin `tokenspeed`, `tokenspeed-kernel`, and
 versions are available there.
 
 For the nightly publication schedule, replacement behavior, and recovery
-instructions, see [Nightly releases](../operations/weekly-release.md#nightly-releases).
+instructions, see [Nightly releases](../operations/component-release.md#nightly-releases).
 
 ### From source
 
@@ -260,6 +260,15 @@ Use `Qwen/Qwen3-0.6B` as the model name when verifying this server with the API
 request in [Launching a server](launching.md#minimal-launch). Architecture
 detection reports RDNA3 and RDNA4 separately from CDNA4/CDNA5. CDNA-specific
 matrix and async-copy capabilities remain disabled for `gfx1100` and `gfx1201`.
+
+On a 32 GB card, the CUDA graph reserve or the request limit can leave no
+room for the KV cache at startup. Try a lower `--max-num-seqs` or, if the
+reserve includes prefill graphs, `--disable-prefill-graph`. Shortening the
+context can require more requests for the same prefill token budget.
+Qwen4 models with a predictive latent embedding (PLE) table also need it in
+host memory on one card: pass
+`--hf-overrides '{"ple_offload_embedding": true}'` (see
+[Override the model configuration](../recipes/qwen3-8-flash-next.md#override-the-model-configuration)).
 
 <a id="ascend-npu"></a>
 ### Optional: Launch on Ascend NPU

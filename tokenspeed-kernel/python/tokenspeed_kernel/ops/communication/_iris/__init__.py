@@ -20,10 +20,13 @@
 
 """One process-wide Iris heap; operations retain their own group and buffers."""
 
+import ctypes
 import logging
 import math
 import socket
+import types
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import redirect_triton_to_tokenspeed_triton
@@ -33,14 +36,25 @@ from tokenspeed_kernel.platform import current_platform
 with redirect_triton_to_tokenspeed_triton():
     import iris
     from iris.host.distributed.topology import TopologyDiscovery
+    from iris.host.memory.allocators import TorchAllocator
+    from iris.host.platform import hip as iris_hip
 
 logger = logging.getLogger(__name__)
 
 MIN_HEAP_BYTES = 256 << 20
 HEAP_HEADROOM_BYTES = 16 << 20
+# The leading buffer lies as if the heap began at a multiple of this
+# (_leading_gap). On MI355X, decode launches ran faster with the heap 0, 4, 8
+# or 24 MiB past such a multiple than 10 MiB past one; the hardware reason is
+# not known.
+LEADING_BOUNDARY = 64 << 20
 # Heap bytes owners reserve before the heap exists (reserve_heap), by owner:
 # get_or_create_context adds them to whatever size its caller planned.
 _reserved: dict[str, int] = {}
+# Owner, shape and dtype of the one buffer that the heap's creation allocates
+# before any other (reserve_leading_buffer), and that buffer until it is taken.
+_leading: tuple[str, tuple[int, ...], torch.dtype] | None = None
+_leading_buffer: torch.Tensor | None = None
 _context = None
 _heap_size: int | None = None
 _allocator_type: str | None = None
@@ -74,19 +88,26 @@ def allocation_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:
     return (math.prod(shape) * dtype.itemsize + 1023) // 1024 * 1024
 
 
-def _gather_hosts() -> list[tuple[str, str]]:
-    """Every world rank's (host identity, hostname), through the c10d store.
+def _gather_world(key: str, value: str) -> list[str]:
+    """Every world rank's ``value``, through the c10d store.
 
-    Iris exchanges hostnames the same way, without an NCCL collective. The key
-    is fixed, so only ``discover_world`` calls this, once per process.
+    Iris exchanges hostnames the same way, without an NCCL collective. The
+    store keeps the first exchange, so use each ``key`` once per process.
     """
     store = dist.distributed_c10d._get_default_store()
-    prefix = "tokenspeed_iris_hosts/"
-    store.set(f"{prefix}{dist.get_rank()}", f"{host_identity()} {socket.gethostname()}")
+    store.set(f"{key}/{dist.get_rank()}", value)
     return [
-        tuple(store.get(f"{prefix}{rank}").decode().split(" ", 1))
-        for rank in range(dist.get_world_size())
+        store.get(f"{key}/{rank}").decode() for rank in range(dist.get_world_size())
     ]
+
+
+def _gather_hosts() -> list[tuple[str, str]]:
+    """Every world rank's (host identity, hostname); only ``discover_world``
+    calls this, once per process."""
+    hosts = _gather_world(
+        "tokenspeed_iris_hosts", f"{host_identity()} {socket.gethostname()}"
+    )
+    return [tuple(host.split(" ", 1)) for host in hosts]
 
 
 def _unmapped(hosts: list[tuple[str, str]]) -> str | None:
@@ -142,12 +163,80 @@ def reserve_heap(owner: str, nbytes: int) -> None:
     earlier reservation. The heap is created with every reservation on top of
     the size its creator planned, so call this before the heap exists: a live
     heap does not grow."""
+    global _leading
     if _context is not None:
         raise RuntimeError(
             f"{owner} reserved {nbytes} bytes of the Iris heap after it was "
             "created; reserve before preparing communication buffers"
         )
     _reserved[owner] = int(nbytes)
+    if _leading is not None and _leading[0] == owner:
+        _leading = None
+
+
+def reserve_leading_buffer(
+    owner: str, shape: tuple[int, ...], dtype: torch.dtype
+) -> None:
+    """Reserve the zeroed buffer that the heap's creation allocates before any
+    other, behind the gap that ``_leading_gap`` leaves. With that gap, its
+    place within ``LEADING_BOUNDARY`` does not depend on the sizes of the other
+    buffers. Get it with ``take_leading_buffer``; call this before the heap
+    exists, like ``reserve_heap``, whose earlier reservation for ``owner`` it
+    replaces.
+
+    Raises:
+        RuntimeError: The heap exists, or another owner has reserved its
+            leading buffer.
+    """
+    global _leading
+    if _leading is not None and _leading[0] != owner:
+        raise RuntimeError(
+            f"{owner} reserved the leading buffer of the Iris heap, which "
+            f"{_leading[0]} has reserved"
+        )
+    reserve_heap(owner, LEADING_BOUNDARY + allocation_bytes(shape, dtype))
+    _leading = (owner, tuple(shape), dtype)
+
+
+def take_leading_buffer(owner: str) -> torch.Tensor:
+    """Hand over the buffer that ``owner`` reserved with
+    ``reserve_leading_buffer``. It has one user, so a second call raises.
+
+    Raises:
+        RuntimeError: The heap does not exist yet, or it holds no buffer of
+            ``owner`` that is still to be taken.
+    """
+    global _leading_buffer
+    if _leading_buffer is None or _leading[0] != owner:
+        raise RuntimeError(f"The Iris heap holds no leading buffer for {owner}")
+    buffer, _leading_buffer = _leading_buffer, None
+    return buffer
+
+
+def _leading_gap(ctx) -> int:
+    """The bytes to leave free before the leading buffer, so that it lies as
+    if the heap began at a multiple of ``LEADING_BOUNDARY``.
+
+    A configured heap size plans no room for a gap, and only the torch
+    allocator puts the next buffer right behind one of any size (see
+    ``allocation_bytes``), so other heaps leave none. Ranks address their
+    peers' buffers at equal heap offsets, so all of them must leave the same
+    gap. Heaps that begin at different places within the boundary have no
+    common one and leave none.
+    """
+    gap = 0
+    if _heap_size is None and isinstance(ctx.heap.allocator, TorchAllocator):
+        gap = -int(ctx.get_heap_bases()[ctx.get_rank()]) % LEADING_BOUNDARY
+    if ctx.get_num_ranks() > 1:
+        gaps = _gather_world("tokenspeed_iris_leading_gap", str(gap))
+        if len(set(gaps)) > 1:
+            logger.warning(
+                "Iris heap: no gap before the leading buffer, since the ranks "
+                f"need different ones: {gaps} bytes"
+            )
+            return 0
+    logger.info(f"Iris heap: {gap} bytes left free before the leading buffer")
+    return gap
 
 
 def get_or_create_context(*, heap_size: int):
@@ -161,7 +250,7 @@ def get_or_create_context(*, heap_size: int):
     when the heap is used without distributed initialization, is decided here:
     creating the heap is already a world collective, so this adds no new wait.
     """
-    global _context
+    global _context, _leading_buffer
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Prepare Iris communication buffers before graph capture")
     if _context is None:
@@ -187,6 +276,11 @@ def get_or_create_context(*, heap_size: int):
         _context = iris.iris(
             heap_size=size, device=torch.cuda.current_device(), **options
         )
+        if _leading is not None:
+            _, shape, dtype = _leading
+            if gap := _leading_gap(_context):
+                _context.empty((gap,), dtype=torch.uint8)
+            _leading_buffer = _context.zeros(shape, dtype=dtype)
     return _context
 
 
@@ -204,6 +298,61 @@ def existing_context():
             "buffers first"
         )
     return _context
+
+
+def uncached_symmetric_zeros(
+    numel: int,
+    dtype: torch.dtype,
+    group: dist.ProcessGroup,
+    rank: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A zeroed buffer of ``numel`` ``dtype`` in uncached device memory on
+    every rank of ``group`` (``rank`` this process's rank in it), and the
+    ranks' buffer addresses in the group's order (uint64 on ``device``, as
+    ``IrisGroup.bases``): a peer's stores to it and polls of it go past the
+    caches. The ranks map each other's buffers by HIP IPC; the buffers live
+    as long as the process.
+    """
+    nbytes = numel * dtype.itemsize
+    ptr = ctypes.c_void_p()
+    # hipDeviceMallocUncached
+    iris_hip.gpu_try(
+        iris_hip.gpu_runtime.hipExtMallocWithFlags(
+            ctypes.byref(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(3)
+        )
+    )
+    iris_hip.gpu_try(
+        iris_hip.gpu_runtime.hipMemset(ptr, ctypes.c_int(0), ctypes.c_size_t(nbytes))
+    )
+    handle = iris_hip.get_ipc_handle(ptr, rank)
+    handles = [None] * group.size()
+    dist.all_gather_object(
+        handles,
+        ctypes.string_at(ctypes.addressof(handle), ctypes.sizeof(handle)),
+        group=group,
+    )
+    addresses = [
+        (
+            ptr.value
+            if peer == rank
+            else iris_hip.open_ipc_handle(
+                np.frombuffer(data, dtype=np.uint8).copy(), rank
+            )
+        )
+        for peer, data in enumerate(handles)
+    ]
+    memory = types.SimpleNamespace(
+        __cuda_array_interface__={
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr.value, False),
+            "version": 3,
+        }
+    )
+    buffer = torch.as_tensor(memory, device=device).view(dtype)
+    bases = torch.tensor(addresses, dtype=torch.uint64, device=device)
+    return buffer, bases
 
 
 class IrisGroup:

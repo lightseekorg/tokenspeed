@@ -49,6 +49,11 @@ Status Loader::RunTransfer() {
     }
     char* tensor_address = DeviceBuffer() + task.device_offset;
     const std::size_t size = entries[task.entry_index].size;
+    if (shmem_acquired_) {
+      return task.is_put
+                 ? aclshmem::PutSignal(tensor_address, size, task.peer_rank, task.destination_offset, queue.Stream())
+                 : aclshmem::WaitSignal(task.peer_rank, queue.Stream());
+    }
     return task.is_put ? nccl::Check(nccl::PutSignal(tensor_address, size, task.peer_rank, transfer_window_,
                                                      task.destination_offset, communicator, queue.Stream()),
                                      "ncclPutSignal")

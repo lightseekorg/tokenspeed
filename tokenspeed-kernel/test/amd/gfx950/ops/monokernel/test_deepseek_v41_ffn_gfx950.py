@@ -48,6 +48,9 @@ from tokenspeed_kernel.ops.communication._iris import (  # noqa: E402
 from tokenspeed_kernel.ops.communication.triton import (  # noqa: E402
     rank_ordered_fold,
 )
+from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (  # noqa: E402
+    prepare_deepseek_v41_draft_walk,
+)
 from tokenspeed_kernel.ops.quantization import (  # noqa: E402
     quantize_fp8,
     silu_and_mul_quantize_fp8_group32,
@@ -79,6 +82,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.weight_preprocess import (  # no
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (  # noqa: E402
     layer,
     moe_input,
+    walk,
 )
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41.dims import (  # noqa: E402
     FLASH_TP4,
@@ -671,3 +675,14 @@ def test_engram_tail_matches_reference(rows):
         pytest.skip(f"requires {WORLD} GPUs")
     with file_rendezvous() as init_method:
         mp.spawn(_engram_worker, args=(init_method, rows), nprocs=WORLD, join=True)
+
+
+def test_draft_walk_mailbox_holds_every_served_walk():
+    """The walk's mailbox holds a walk of any request count it serves: at
+    TP4 a direct walk of two requests doubles each rank's tile region, so it
+    needs more pairs than a walk of nine."""
+    vocab, block, most = 32320, 5, 9
+    pairs = prepare_deepseek_v41_draft_walk(most, vocab, block, WORLD).scratch_pairs
+    need = [walk.walk_pairs(n, vocab, block, WORLD) for n in range(1, most + 1)]
+    assert pairs == max(need)
+    assert need[1] > need[-1]

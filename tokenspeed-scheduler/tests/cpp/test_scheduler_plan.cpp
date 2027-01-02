@@ -162,6 +162,23 @@ TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>, "SchedulerTestSui
     CHECK(cache_ops.empty());
 }
 
+TEST_CASE_METHOD(scheduler_test::Prepared<SchedulerTestSuite>,
+                 "SchedulerTestSuite.EarlyPrefillWaitsForACompleteFirstChunk") {
+    config_.max_scheduled_tokens = 2;
+    scheduler_ = std::make_unique<Scheduler>(config_);
+    Submit(RequestSpec{.request_id = "r1", .tokens = MakeTokens(4)});
+
+    const auto early = scheduler_->NextEarlyPrefillPlan(4);
+    const auto* early_batch = FindForwardBatch(early);
+    CHECK((early_batch == nullptr || early_batch->request_ids.empty()));
+    AckWriteBacks(early);
+
+    const auto regular = PlanOnce();
+    const auto* regular_batch = FindForwardBatch(regular);
+    REQUIRE(regular_batch != nullptr);
+    CHECK(regular_batch->request_ids == (std::vector<std::string>{"r1"}));
+}
+
 // A tail hit's copy source may be evicted by a later admission of the same
 // round, once the hitter's table holds the fresh copy and the source is
 // cache-only again. The plan then carries the pair in pages_to_copy and the

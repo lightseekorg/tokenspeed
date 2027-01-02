@@ -1089,8 +1089,8 @@ final window whole, and keeps at least a prefix page of new tokens when the
 window is smaller than a page (a junction cut may shorten a chunk to any
 positive count, so it imposes no minimum of its own) — the first chunk spends
 the hit window before sizing its new tokens (and waits for a fresher budget
-when none is left), and in fused mixed mode the decode batch leaves that same
-amount for a pending local prefill (`MinPrefillChunkTokens`). Replay is derived at admission only: a retracted
+when none is left). This bound contributes to the mixed-mode prefill reserve
+(`MinPrefillChunkTokens`, §3.3). Replay is derived at admission only: a retracted
 request's replayable pages are imaged with every other group's, and the chunk
 it resumes has `replay = 0` by construction, so nothing is re-derived at
 restore (§4). Replayable groups combine freely with State groups: a junction
@@ -2128,9 +2128,9 @@ restore resumes a streaming client and takes no budget — then decodes: a
 client is streaming them, and a long prefill chunk must not starve them of
 token budget; then the shared local-prefill phases (resident chunks, then new
 prompts) spend what remains, then `maybeRetractForCapacity`. The decode batch
-leaves `pending_prefill_reserve` untouched when a local prefill is pending:
-the budget a hit chunk needs to re-feed its replay window and still advance
-(`MinPrefillChunkTokens`, §1.3; zero without replayable groups). A restore
+reserves `MinPrefillChunkTokens` for eligible local prefill (§1.3).
+If no decode fits alongside the reserve, the scheduler tries prefill first.
+If that attempt schedules no prefill, decodes may use the full budget. A restore
 that failed for capacity seals new-prompt admission for the round
 (`new_prompts_sealed`), as on the D role, and a lone-request compaction ends
 the round's prefill work, resident chunks included (`scheduleLocalPrefillWork`,

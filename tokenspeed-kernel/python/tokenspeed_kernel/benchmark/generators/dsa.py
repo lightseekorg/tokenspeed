@@ -82,6 +82,13 @@ _TOKEN_PERMUTATION_STRIDE = 7_919
 #   phase moves with the row, with slot = position. Adjacent rows share 1-2%
 #   of their keys, the worst case for a core that shares keys between rows.
 _PREFILL_SELECTIONS = frozenset({"overlapping", "strided"})
+# The slots each request owns in a strided case's KV pool (``kv_region``):
+# - ``sequence``, also when a case leaves it out: its ``sequence_length``
+#   slots, the requests back to back.
+# - ``pages``: whole KV pages, as a paged cache allocates them. Cores that
+#   view the cache as pages (FlashInfer's trtllm-gen sparse MLA) need it for a
+#   ``sequence_length`` that is not a multiple of ``kv_page_size``.
+_KV_REGIONS = frozenset({"pages", "sequence"})
 # The overlapping model. Each row takes the top-k of its causal history by
 #   relevance[key] + recency(distance) + drift[row, key] + flicker[row, key].
 # Relevance is fixed per request; half of its variance is shared by the keys
@@ -469,6 +476,16 @@ class _SparseSelection:
     kv_pool_slots: int
 
 
+def _kv_region_slots(
+    kv_region: str, sequence_length: int, *, config: _DSAConfig
+) -> int:
+    """The slots each request owns in a strided case's KV pool (``_KV_REGIONS``)."""
+    if kv_region == "sequence":
+        return sequence_length
+    pages = max(1, math.ceil(sequence_length / config.kv_page_size))
+    return pages * config.kv_page_size
+
+
 def _sparse_selection(
     selection: str,
     causal_lens: torch.Tensor,
@@ -478,17 +495,19 @@ def _sparse_selection(
     sequence_length: int,
     config: _DSAConfig,
     generator: torch.Generator,
+    kv_region: str = "sequence",
 ) -> _SparseSelection:
     if selection == "strided":
-        # Request r owns slots [r * sequence_length, (r + 1) * sequence_length).
+        # Request r owns slots [r * region_slots, (r + 1) * region_slots).
+        region_slots = _kv_region_slots(kv_region, sequence_length, config=config)
         slots, lens = _strided_selected_slots(
             causal_lens,
             req_ids,
             config=config,
-            region_slots=sequence_length,
+            region_slots=region_slots,
             device=causal_lens.device,
         )
-        return _SparseSelection(slots, lens, batch * sequence_length)
+        return _SparseSelection(slots, lens, batch * region_slots)
     page_table = _shuffled_page_table(
         batch, sequence_length, config=config, generator=generator
     )
@@ -1068,6 +1087,9 @@ def _prepare_dsa_attention(
     prefill: bool,
 ) -> PreparedBenchmark:
     kvp_size = 1
+    kv_region = _implemented_value(
+        "kv_region", request.parameters.get("kv_region", "sequence"), _KV_REGIONS
+    )
     if prefill:
         config = _resolve_config(request, _SPARSE_ATTENTION_MODEL_PROFILES)
         batch = request.parameters["batch"]
@@ -1081,6 +1103,12 @@ def _prepare_dsa_attention(
             raise BenchmarkCaseError(
                 BenchmarkStatus.INVALID_CASE,
                 "DSA overlapping selections model single-token top-k (pool_size 1)",
+            )
+        if selection == "overlapping" and "kv_region" in request.parameters:
+            raise BenchmarkCaseError(
+                BenchmarkStatus.INVALID_CASE,
+                "DSA kv_region lays out strided selections; overlapping ones "
+                "take whole shuffled pages",
             )
         q_len_per_req = 1
         metadata = _prefill_metadata(
@@ -1166,6 +1194,7 @@ def _prepare_dsa_attention(
         sequence_length=sequence_length,
         config=config,
         generator=generator,
+        kv_region=kv_region,
     )
     topk_slots, topk_lens = selected.slots, selected.lens
     if kvp_size > 1:
@@ -1229,6 +1258,8 @@ def _prepare_dsa_attention(
         "selection": selection,
         "kv_pool_slots": selected.kv_pool_slots,
     }
+    if selection == "strided":
+        parameters["kv_region"] = kv_region
     if prefill:
         parameters["prefix_tokens"] = prefix_tokens
     else:

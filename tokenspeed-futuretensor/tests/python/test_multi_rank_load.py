@@ -146,8 +146,8 @@ def load(scenario, group, side, device, path, tensors):
             with loader:
                 transport, native_loader = loader._transport, loader._native_loader
                 assert len(transport.endpoints) == ranks
-                assert transport.nccl_backend is group._get_backend(device)
-                assert transport.communicator == transport.nccl_backend._comm_ptr()
+                assert transport.backend is group._get_backend(device)
+                assert transport.communicator == transport.backend._comm_ptr()
                 if scenario == "failure":
                     inject_failure(rank, side, native_loader)
                 taken = set()

@@ -361,8 +361,17 @@ def _finite_choice(choice):
 
 
 @gluon.jit
-def topk_stage(mb, task, bias, STAGE: gl.constexpr):
-    """The top-8 of row ``task``'s summed logits (``bias``: FP32 ``[256]``)."""
+def topk_stage(
+    mb,
+    task,
+    bias,
+    STAGE: gl.constexpr,
+    topk_ids_out=None,
+    topk_weights_out=None,
+):
+    """The top-8 of row ``task``'s summed logits (``bias``: FP32 ``[256]``).
+    The routes go to the mailbox, or to ``topk_ids_out`` (int32) and
+    ``topk_weights_out`` (FP32), ``[rows, 8]`` each."""
     mb.stamp(STAGE, trace.START)
     mb = mb.row(task)
     nw: gl.constexpr = gl.num_warps()
@@ -432,9 +441,18 @@ def topk_stage(mb, task, bias, STAGE: gl.constexpr):
     )
     ids, picked, total = res[0], res[1], res[3]
     first = slot < TOP_K
-    # The experts stages read only the ids: publish them first.
-    puts.put(mb, "route", slot, ids, mask=first)
+    if topk_ids_out is None:
+        # The experts stages read only the ids: publish them first.
+        puts.put(mb, "route", slot, ids, mask=first)
     weight = picked / gl.where(total == 0.0, 1.0, total)
     mb.stamp(STAGE, trace.COMPUTED)
-    puts.put(mb, "route", TOP_K + slot, weight.to(gl.int32, bitcast=True), mask=first)
+    if topk_ids_out is None:
+        puts.put(
+            mb, "route", TOP_K + slot, weight.to(gl.int32, bitcast=True), mask=first
+        )
+    else:
+        # The front launch ends before the experts, which read the routes
+        # from memory.
+        gl.store(topk_ids_out + task * TOP_K + slot, ids, mask=first)
+        gl.store(topk_weights_out + task * TOP_K + slot, weight, mask=first)
     mb.stamp(STAGE, trace.END)

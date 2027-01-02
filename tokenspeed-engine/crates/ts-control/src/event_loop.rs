@@ -753,6 +753,8 @@ pub struct PrefillDelay {
     pub single_round: bool,
 }
 
+mod early_prefill_window;
+
 impl PrefillDelay {
     /// Whether round `rounds` since the last prefill round is an ANY point
     /// and whether it is an ALL point; `decoding` says whether any rank
@@ -927,6 +929,8 @@ pub struct EventLoop<D: DataPlane, F: Frontend> {
     /// prefill work to schedule, and whether it would decode this round.
     dp_wants_prefill: Vec<bool>,
     dp_has_decode_work: Vec<bool>,
+    early_prefill_policy: Option<early_prefill_window::Policy>,
+    early_prefill_window: early_prefill_window::Window,
     /// Some receiving rank had a handed slot awaiting its copy out at the
     /// last round: its release is what the next item leases.
     epd_copies_pending: bool,
@@ -1030,6 +1034,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             .map(|(limit, timeout)| {
                 crate::epd_admission::Gate::new(limit, timeout, ranks.replica.index() == 0)
             });
+        let early_prefill_window = early_prefill_window::Window::new(ranks.replica.size());
         let replay_retirements = data_plane
             .replay_retirement_enabled()
             .then(ReplayRetirements::default);
@@ -1093,8 +1098,49 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             rounds_since_prefill: 0,
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
+            early_prefill_policy: None,
+            early_prefill_window,
             epd_copies_pending: false,
         }
+    }
+
+    /// Opt in to early prefill windows on fused attention DP. A zero threshold
+    /// leaves the ordinary gate unchanged. The window counts scheduling rounds
+    /// after an empty ANY point.
+    pub fn with_early_prefill_window(
+        mut self,
+        min_tokens: i32,
+        release_window: u64,
+    ) -> Result<Self, LoopError> {
+        if min_tokens == 0 && release_window == 0 {
+            self.early_prefill_policy = None;
+            return Ok(self);
+        }
+        let gate = self.config.prefill_delay.ok_or_else(|| {
+            LoopError::Control("early prefill window requires the ALL and ANY intervals".into())
+        })?;
+        if min_tokens < 2 || release_window >= gate.any_interval {
+            return Err(LoopError::Control(
+                "early prefill window needs a threshold of at least two tokens and a release window below ANY"
+                    .into(),
+            ));
+        }
+        if self
+            .ranks
+            .dp
+            .as_ref()
+            .is_none_or(|world| world.size() <= self.ranks.replica.size())
+        {
+            return Err(LoopError::Control(
+                "early prefill window requires attention DP".into(),
+            ));
+        }
+        self.early_prefill_policy = Some(early_prefill_window::Policy {
+            gate,
+            max_early_tokens: min_tokens - 1,
+            release_window,
+        });
+        Ok(self)
     }
 
     /// Run rounds until a stop is requested on the rank that decides for the
@@ -1472,14 +1518,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 let plan = self.scheduler.prepare_prefetch();
                 busy |= self.dispatch_prefetch(&plan)?;
             } else {
-                let allow_prefill = self.prefill_delay_allows_prefill();
-                let (dispatched, depth) = self.plan_and_dispatch(
-                    &mut stop,
-                    &mut events,
-                    &mut outputs,
-                    &mut released,
-                    allow_prefill,
-                )?;
+                let (dispatched, depth) =
+                    self.plan_and_dispatch(&mut stop, &mut events, &mut outputs, &mut released)?;
                 busy |= dispatched;
                 if !async_complete && self.in_flight.len() > depth {
                     relayed_next_inputs = self.commit_after_dispatch(
@@ -1826,12 +1866,9 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         events: &mut Vec<ForwardEvent>,
         outputs: &mut Vec<StreamedOutput>,
         released: &mut Vec<String>,
-        allow_prefill: bool,
     ) -> Result<(bool, usize), LoopError> {
         let _span = profile::span("EventLoop::plan_and_dispatch");
-        let plan = self
-            .scheduler
-            .next_execution_plan(allow_prefill, self.config.prefill_delay.is_some());
+        let plan = self.plan_with_prefill_delay();
         let collect_pd_timings = self.outputs.role() != crate::output::Role::Plain;
         let debug = tracing::enabled!(tracing::Level::DEBUG);
         // Reading the batch crosses FFI and copies its arrays.
@@ -4780,12 +4817,25 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             return Ok(None);
         };
         let _span = profile::span("EventLoop::dp_round");
+        let early = self.early_prefill_policy;
+        let candidate = early
+            .filter(|_| {
+                wants_prefill && !has_decode_work && world.size() > self.ranks.replica.size()
+            })
+            .and_then(|d| d.candidate(&self.scheduler, false));
+        // Mirrored TP members identify the same replica even when interleaved
+        // in the world group. Admission and lease identities stay local.
+        let demand = if candidate.is_some() {
+            2 + self.ranks.replica.ranks()[0] as i64
+        } else {
+            i64::from(wants_prefill)
+        };
         let row = [
             num_tokens,
             batch_size,
             num_extends,
             i64::from(*stop),
-            i64::from(wants_prefill),
+            demand,
             i64::from(has_decode_work),
             i64::from(has_prompt_rows),
         ];
@@ -4808,6 +4858,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         self.dp_idle = !any_work;
         self.dp_wants_prefill = rows.iter().map(|row| row[4] != 0).collect();
         self.dp_has_decode_work = rows.iter().map(|row| row[5] != 0).collect();
+        let previous_age = self.rounds_since_prefill;
         // The counter is rank-identical: it reads only the gathered rows.
         self.rounds_since_prefill =
             if rows.iter().any(|row| row[2] > 0) || !rows.iter().any(|row| row[1] > 0) {
@@ -4815,6 +4866,16 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             } else {
                 self.rounds_since_prefill.saturating_add(1)
             };
+        if let Some(delay) = early {
+            self.early_prefill_window.advance(
+                delay,
+                previous_age,
+                self.rounds_since_prefill,
+                &rows,
+                candidate,
+                self.prefill_gate_open(false),
+            );
+        }
         Ok(Some(DpRound {
             num_tokens: rows.iter().map(|row| row[0]).collect(),
             batch_sizes: rows.iter().map(|row| row[1]).collect(),
@@ -4847,8 +4908,12 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
     /// each rank interrupting the group's decode rounds on its own schedule.
     ///
     /// This is the group's permission. Whether *this* rank plans prefill is
-    /// [`Self::prefill_delay_allows_prefill`].
+    /// [`Self::plan_with_prefill_delay`].
     fn prefill_allowed(&self) -> bool {
+        self.prefill_gate_open(true)
+    }
+
+    fn prefill_gate_open(&self, log: bool) -> bool {
         let Some(delay) = self.config.prefill_delay.as_ref() else {
             return true;
         };
@@ -4879,33 +4944,53 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
                 .zip(&self.dp_has_decode_work)
                 .all(|(want, decodes)| *want || !*decodes)
         };
-        tracing::debug!(
-            rounds,
-            any_point,
-            all_point,
-            open,
-            wants = ?self.dp_wants_prefill,
-            decodes = ?self.dp_has_decode_work,
-            "prefill gate"
-        );
+        if log {
+            tracing::debug!(
+                rounds,
+                any_point,
+                all_point,
+                open,
+                wants = ?self.dp_wants_prefill,
+                decodes = ?self.dp_has_decode_work,
+                "prefill gate"
+            );
+        }
         open
     }
 
-    /// Whether this rank plans prefill this round: the group's permission
-    /// and this rank's own probe, read now rather than from the last round's
-    /// publication.
+    /// Build this round's execution plan under the prefill-delay gate,
+    /// combining the group's permission (or a granted early window) with this
+    /// rank's live scheduler probe.
     ///
-    /// A window its peers open must not drag a rank into an admission it
-    /// does not want: a resident chunk, or a new prompt at or below the
-    /// watermark, is the same condition the vote publishes. A resident
-    /// chunk must be able to consume its own reservation above the watermark;
-    /// the scheduler independently checks pressure before any new admission
-    /// in that window, including after the resident's final chunk.
-    fn prefill_delay_allows_prefill(&self) -> bool {
+    /// A regular window its peers open must not drag a rank into an admission
+    /// it does not want: a resident chunk, or a new prompt at or below the
+    /// watermark, is the same condition the vote publishes. A resident chunk
+    /// must be able to consume its own reservation above the watermark; the
+    /// scheduler independently checks pressure before any new admission in
+    /// that window, including after the resident's final chunk. When the
+    /// regular gate is closed and an early window was granted to this replica,
+    /// recheck the candidate under the lock and plan with `max_early_tokens`.
+    fn plan_with_prefill_delay(&mut self) -> ExecutionPlan {
         if self.config.prefill_delay.is_none() {
-            return true;
+            return self.scheduler.next_execution_plan(true, false);
         }
-        self.prefill_allowed() && self.scheduler.probe_prefill_gate().wants_prefill
+        if self.prefill_allowed() || self.early_prefill_window.due(&self.dp_wants_prefill) {
+            let wants = self.scheduler.probe_prefill_gate().wants_prefill;
+            return self.scheduler.next_execution_plan(wants, true);
+        }
+        // Check identity again. First-chunk admission enforces the actual
+        // suffix limit even if a cached checkpoint can no longer be used.
+        if let Some(policy) = self.early_prefill_policy {
+            if self
+                .early_prefill_window
+                .permits(|| policy.candidate(&self.scheduler, true))
+            {
+                return self
+                    .scheduler
+                    .next_early_prefill_plan(policy.max_early_tokens);
+            }
+        }
+        self.scheduler.next_execution_plan(false, true)
     }
 
     /// The pipeline's last stage's results of a forward: only it sampled;

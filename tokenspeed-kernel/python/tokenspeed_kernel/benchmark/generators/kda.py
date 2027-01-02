@@ -135,7 +135,9 @@ def _randn(
     dtype: torch.dtype,
     generator: torch.Generator,
 ) -> torch.Tensor:
-    return torch.randn(shape, dtype=dtype, device="cuda", generator=generator)
+    # Every input follows the seeded generator's device, so a test builds the
+    # same layouts on the host without a launch.
+    return torch.randn(shape, dtype=dtype, device=generator.device, generator=generator)
 
 
 def _select_registration(
@@ -462,7 +464,10 @@ def _fused_layer_weights(
 ) -> _FusedLayerWeights:
     width = profile.heads * profile.head_dim
     a_log, dt_bias = _decay_parameters(
-        profile.heads, profile.head_dim, generator=generator
+        profile.heads,
+        profile.head_dim,
+        generator=generator,
+        device=generator.device,
     )
     return _FusedLayerWeights(
         conv_weights=_randn(
@@ -604,6 +609,7 @@ def _retained_benchmark_layer(
     from tokenspeed_kernel.ops.attention import kda as kda_ops
 
     profile = common["profile"]
+    device = reads.device
     rows = reads.numel() * window
     projection = _fused_projection(
         rows, profile, dtype=common["dtype"], generator=generator
@@ -616,17 +622,18 @@ def _retained_benchmark_layer(
         common["state_page_bytes"],
         profile,
         common["conv_kernel_size"],
+        device=device,
     )
     _fill_state_pages(conv, state, reads.long(), generator=generator)
     ring = torch.zeros(
-        reads.numel(), window + 3, conv.shape[1], dtype=conv.dtype, device="cuda"
+        reads.numel(), window + 3, conv.shape[1], dtype=conv.dtype, device=device
     )
     ring[:, :3] = conv[reads.long()].transpose(1, 2)
     shape = (reads.numel(), profile.heads, capacity, profile.head_dim)
     history = kda_ops.KdaRetainedHistory(
-        torch.zeros(shape, device="cuda"),
-        torch.zeros(shape, device="cuda"),
-        torch.zeros(shape, device="cuda"),
+        torch.zeros(shape, device=device),
+        torch.zeros(shape, device=device),
+        torch.zeros(shape, device=device),
         verified,
         live,
         slots,
@@ -634,7 +641,7 @@ def _retained_benchmark_layer(
     records = kda_ops.KdaRetainedRecords(
         kda_ops.KdaQkvRing(ring, heads),
         history,
-        torch.arange(reads.numel() + 1, device="cuda", dtype=torch.int32) * window,
+        torch.arange(reads.numel() + 1, device=device, dtype=torch.int32) * window,
     )
     return dict(
         projection=projection,
@@ -739,12 +746,13 @@ def prepare_kda_fused_paged_verify(
             "batch_size": batch,
         },
     )
-    reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
-    slots = torch.arange(batch, device="cuda", dtype=torch.int64)
     generator = _generator(request.seed)
+    device = generator.device
+    reads = torch.arange(1, batch + 1, device=device, dtype=torch.int32)
+    slots = torch.arange(batch, device=device, dtype=torch.int64)
     # No commit follows, so the verify reads the count itself.
-    replay = torch.zeros(batch, 2, device="cuda", dtype=torch.int32)
-    heads = torch.full((batch,), 3, device="cuda", dtype=torch.int32)
+    replay = torch.zeros(batch, 2, device=device, dtype=torch.int32)
+    heads = torch.full((batch,), 3, device=device, dtype=torch.int32)
     layer = _retained_benchmark_layer(
         common,
         window,
@@ -794,6 +802,18 @@ def prepare_kda_fused_paged_verify(
     )
 
 
+def _retained_commit_traits(common: dict[str, Any]) -> dict[str, object]:
+    """Traits that select the single-launch commit of every layer's records."""
+    profile = common["profile"]
+    return {
+        "batched_layers": True,
+        "retained_history": True,
+        "num_heads": profile.heads,
+        "head_dim": profile.head_dim,
+        "recurrent_layout": common["recurrent_layout"],
+    }
+
+
 def prepare_kda_retained_commit(
     request: BenchmarkRequest, platform: PlatformInfo
 ) -> PreparedBenchmark:
@@ -812,17 +832,7 @@ def prepare_kda_retained_commit(
         )
     _require_state_pages(common["state_pages"], 2 * batch + 1)
     load_builtin_kernels()
-    spec = _select_registration(
-        request,
-        platform,
-        {
-            "batched_layers": True,
-            "retained_history": True,
-            "num_heads": profile.heads,
-            "head_dim": profile.head_dim,
-            "recurrent_layout": common["recurrent_layout"],
-        },
-    )
+    spec = _select_registration(request, platform, _retained_commit_traits(common))
     kernel = KernelRegistry.get().get_impl(spec.name)
     reads = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     live = reads + batch

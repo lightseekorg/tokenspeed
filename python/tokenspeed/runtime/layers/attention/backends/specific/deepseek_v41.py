@@ -56,6 +56,7 @@ from tokenspeed_kernel.ops.model.deepseek_v41.monokernel import (
     CompressorWrite,
     IndexSelection,
 )
+from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.workspace import retain_for_capture
 
 from tokenspeed.runtime.distributed.comm_ops import all_gather, token_all_gather
@@ -629,7 +630,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         self._prepared_swa_writes: dict[
             tuple, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
-        self._index_geometry: dict[tuple, V41IndexGeometry] = {}
+        self._index_geometry: dict[tuple, V41IndexGeometry | torch.Tensor] = {}
         self._in_model_forward = False
         # Batched prefill attention packs requests' owner histories and SWA
         # keys into this persistent workspace; requests beyond it start
@@ -1062,18 +1063,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             gather_slot_page_table,
             scatter_slot_block_table_runs,
             update_windowed_page_table,
+            update_windowed_page_tables,
         )
 
         # Graph capture uses dense placeholder tables; compile the windowed
         # and incremental slot updaters on tiny scratch tensors so the first
         # live step never JITs.
-        scratch_win = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
-        scratch_first = torch.zeros((1,), dtype=torch.int32, device=self.device)
-        scratch_out = torch.zeros((1, 1), dtype=torch.int32, device=self.device)
-        scratch_spans = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
-        update_windowed_page_table(
-            scratch_win, scratch_first, scratch_out, scratch_spans, 1
-        )
+        scratch = [
+            (
+                torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+                torch.zeros((1,), dtype=torch.int32, device=self.device),
+                torch.zeros((1, 1), dtype=torch.int32, device=self.device),
+                torch.zeros((1, 2), dtype=torch.int32, device=self.device),
+            )
+            for _ in range(2)
+        ]
+        update_windowed_page_table(*scratch[0], 1)
+        update_windowed_page_tables(scratch, 1)
         scratch_slot = torch.zeros((2, 4), dtype=torch.int32, device=self.device)
         scratch_slot_out = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
         scratch_idx = torch.zeros((1,), dtype=torch.int32, device=self.device)
@@ -1238,11 +1244,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             self._prefill_kv_batch = None
         meta = self._decode_view(bs, num_tokens)
         from tokenspeed_kernel.ops.attention.mla._triton.page_table import (
-            copy_page_table,
+            copy_page_tables,
             gather_slot_page_table,
             update_windowed_page_table,
+            update_windowed_page_tables,
         )
 
+        # The groups' tables in one launch (four a launch).
+        copies = []
+        windowed = []
         for gid, dest in meta.block_tables.items():
             if gid in compact_windows:
                 cw = compact_windows[gid]
@@ -1259,12 +1269,13 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     self._block_table_dirty_cols[gid] = 0
                     self._block_table_dirty_rows[gid] = 0
                     self._windowed_dirty_spans[gid].zero_()
-                update_windowed_page_table(
-                    cw.windows,
-                    cw.first_cols,
-                    dest,
-                    self._windowed_dirty_spans[gid][:bs],
-                    actual_bs,
+                windowed.append(
+                    (
+                        cw.windows,
+                        cw.first_cols,
+                        dest,
+                        self._windowed_dirty_spans[gid][:bs],
+                    )
                 )
                 self._windowed_dirty[gid] = True
                 continue
@@ -1338,13 +1349,17 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             prev_rows = self._block_table_dirty_rows.get(gid, self._max_decode_bs)
             copy_cols = min(dest.shape[1], max(prev_cols, src_cols))
             if copy_cols > 0:
-                copy_page_table(src, dest[:, :copy_cols], actual_bs)
+                copies.append((src, dest[:, :copy_cols]))
             if bs >= prev_rows:
                 self._block_table_dirty_cols[gid] = src_cols if actual_bs > 0 else 0
                 self._block_table_dirty_rows[gid] = actual_bs
             else:
                 self._block_table_dirty_cols[gid] = copy_cols
                 self._block_table_dirty_rows[gid] = max(prev_rows, actual_bs)
+        if windowed:
+            update_windowed_page_tables(windowed, actual_bs)
+        for start in range(0, len(copies), 4):
+            copy_page_tables(copies[start : start + 4], actual_bs)
         meta.num_extends = num_extends
         self.forward_metadata = self.forward_decode_metadata = meta
         self._prefill_query_shard = None
@@ -3047,6 +3062,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         positions: torch.Tensor,
         request_indices: torch.Tensor,
         forward_mode: ForwardMode,
+        outputs: tuple[torch.Tensor, ...] | None = None,
     ) -> IndexSelection:
         """Build an index source's decode selection for an outside kernel.
 
@@ -3056,7 +3072,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         fills, which the forward's later readers (forward_v41,
         decode_core_inputs, its Reuse and Reindex layers) take as this
         layer's selection. The caller's kernel must fill the outputs before
-        any of them runs.
+        any of them runs. ``outputs``: the kernel's rows, lengths and slots
+        on the symmetric heap (IndexSelection.split), else new buffers.
         """
 
         owner, source = self.spec.kv_owners[layer_id], self.spec.index_sources[layer_id]
@@ -3095,9 +3112,12 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         produce = layer_id == self.spec.candidate_source
         capacity = min(self.spec.candidate_topk, table.shape[1] * 8)
         i32 = {"dtype": torch.int32, "device": self.device}
-        rows = torch.empty((n, self.spec.index_topk), **i32)
-        lens = torch.empty(n, **i32)
-        slots = torch.empty((n, self.spec.index_topk), **i32)
+        if outputs is None:
+            rows = torch.empty((n, self.spec.index_topk), **i32)
+            lens = torch.empty(n, **i32)
+            slots = torch.empty((n, self.spec.index_topk), **i32)
+        else:
+            rows, lens, slots = outputs
         blocks = torch.empty((n, capacity if produce else 0), **i32)
         block_lens = torch.empty(n, **i32)
         slot_table, slot_ratio, pages = self._global_slot_table(owner, forward_mode)
@@ -3142,6 +3162,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             blocks_out=blocks,
             block_lens=block_lens,
             group=self.spec_num_tokens,
+            split=outputs is not None,
         )
 
     def fused_compressor_write(
@@ -5462,7 +5483,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     requests[start:stop],
                     table,
                     ratio,
-                    active_only=mode.is_decode(),
+                    active_only=mode.is_decode()
+                    and not (current_platform().is_amd and stop - start <= 24),
                 )
             # Arbitrary prefill windows may cover a whole prompt. Retaining
             # every replicated table would defeat query tiling's memory bound.
@@ -5475,6 +5497,15 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 and positions is decode.positions
                 and requests is decode.request_indices
             )
+            ordered_requests = None
+            if ordered and cacheable and requests.is_cuda:
+                requests_key = ("requests_i32", id(requests), start, stop)
+                ordered_requests = self._index_geometry.get(requests_key)
+                if ordered_requests is None:
+                    ordered_requests = requests[start:stop].to(torch.int32)
+                    self._index_geometry[requests_key] = ordered_requests
+            elif ordered and cacheable:
+                ordered_requests = requests[start:stop].contiguous()
             geometry = V41IndexGeometry(
                 positions,
                 requests,
@@ -5485,7 +5516,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     dsv41.new_index_metadata(
                         tile_table,
                         visible,
-                        (requests[start:stop].contiguous() if ordered else None),
+                        ordered_requests,
                         history_rows=history_rows,
                         replicated_kv=True,
                     )

@@ -2132,6 +2132,7 @@ struct Setup {
     device_pages: Option<usize>,
     /// Batch prefill in windows, with pressure checks for fresh admissions.
     prefill_delay: Option<PrefillDelay>,
+    early_prefill_window: (i32, u64),
     /// PD, prefill: admit without waiting for the decode allocation.
     deferred_allocation: bool,
     /// Override periodic debug retraction when a test requires a snapshot.
@@ -2651,7 +2652,8 @@ fn run_rank<F: Frontend>(
             shared_l2: pool,
             peer: None,
         },
-    );
+    )
+    .with_early_prefill_window(setup.early_prefill_window.0, setup.early_prefill_window.1)?;
     if let Some(timeout) = setup.local_clear_drain_timeout {
         event_loop.set_local_clear_drain_timeout(timeout);
     }
@@ -4732,6 +4734,243 @@ async fn delayed_long_prefill_completes_above_the_watermark() {
                 Some("length")
             );
         }
+    }
+}
+
+#[test]
+fn early_prefill_window_rejects_invalid_settings_on_every_rank() {
+    let gate = Some(PrefillDelay {
+        attempt_interval: 4,
+        any_interval: 8,
+        single_round: true,
+    });
+    let dp = Layout::Dp(2);
+    for (layout, prefill_delay, early_prefill_window, expected) in [
+        (Layout::Single, gate, (18, 0), "attention DP"),
+        (dp, None, (18, 0), "ALL and ANY intervals"),
+        (dp, gate, (1, 0), "threshold"),
+        (dp, gate, (0, 1), "threshold"),
+        (dp, gate, (18, 8), "release window"),
+    ] {
+        let (world, _, engines) = layout.sizes();
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay,
+                early_prefill_window,
+                ..Setup::default()
+            },
+            (0..engines).map(|_| vec![vec![]]).collect(),
+            no_reaction,
+        );
+        assert_eq!(ranks.len(), world);
+        for rank in ranks {
+            let error = rank.outcome.unwrap_err();
+            assert!(
+                error.contains(expected),
+                "{layout:?} {early_prefill_window:?}: {error}"
+            );
+        }
+    }
+}
+
+// Drive arrivals by scheduler turn, independently of the frontend socket and wall clock.
+fn early_prefill_window_script(
+    layout: Layout,
+    single_round: bool,
+    min_tokens: i32,
+    release_window: u64,
+    len: i32,
+    arrival: usize,
+) -> Vec<PrefillRow> {
+    let (_, _, engines) = layout.sizes();
+    let mut scripts: Vec<Script> = (0..engines)
+        .map(|_| (0..30).map(|_| Vec::new()).collect())
+        .collect();
+    scripts[0][0].push(add("busy", 1, 33, 22));
+    scripts[1][arrival].push(add("short", 100, len, 1));
+    if arrival == 1 {
+        scripts[1][6].push(add("long", 200, 40, 1));
+    }
+    let ranks = run_scripted(
+        layout,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            prefill_delay: Some(PrefillDelay {
+                attempt_interval: 4,
+                any_interval: 8,
+                single_round,
+            }),
+            early_prefill_window: (min_tokens, release_window),
+            ..Setup::default()
+        },
+        scripts,
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    let (_, tp_size, _) = layout.sizes();
+    ranks[tp_size].prefixes.clone()
+}
+
+#[test]
+fn early_prefill_window_on_an_idle_replica_preserves_the_regular_deadline() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        for single_round in [false, true] {
+            for (min_tokens, len, expected) in [(0, 17, 9), (18, 17, 5), (18, 18, 9)] {
+                assert_eq!(
+                    early_prefill_window_script(layout, single_round, min_tokens, 0, len, 1),
+                    [(expected, "short".into(), 0), (9, "long".into(), 0)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn early_prefill_window_catches_a_late_arrival_after_an_empty_vote() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        for single_round in [false, true] {
+            for (window, expected) in [(0, 13), (6, 11)] {
+                assert_eq!(
+                    early_prefill_window_script(layout, single_round, 18, window, 17, 10),
+                    [(expected, "short".into(), 0)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn early_prefill_window_release_window_starts_after_an_empty_carried_any() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        for single_round in [false, true] {
+            let prefixes = early_prefill_window_carried_deadline_script(layout, single_round, 6);
+            let late_turn = prefixes
+                .iter()
+                .find_map(|(turn, request, _)| (request == "late").then_some(*turn));
+            assert_eq!(
+                late_turn,
+                Some(11),
+                "{layout:?} single_round={single_round}"
+            );
+        }
+    }
+}
+
+fn early_prefill_window_carried_deadline_script(
+    layout: Layout,
+    single_round: bool,
+    release_window: u64,
+) -> Vec<PrefillRow> {
+    let (_, _, engines) = layout.sizes();
+    let mut scripts: Vec<Script> = (0..engines)
+        .map(|_| (0..30).map(|_| Vec::new()).collect())
+        .collect();
+    scripts[0][0].push(add("busy", 1, 33, 22));
+    scripts[1][1].push(add("first", 100, 17, 1));
+    scripts[1][10].push(add("late", 300, 17, 1));
+    let ranks = run_scripted(
+        layout,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            prefill_delay: Some(PrefillDelay {
+                attempt_interval: 4,
+                any_interval: 8,
+                single_round,
+            }),
+            early_prefill_window: (18, release_window),
+            ..Setup::default()
+        },
+        scripts,
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    let (_, tp_size, _) = layout.sizes();
+    ranks[tp_size].prefixes.clone()
+}
+
+#[test]
+fn early_prefill_window_cached_prefix_recheck_admits_only_with_live_prefix() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (_, tp_size, engines) = layout.sizes();
+        let mut scripts: Vec<Script> = (0..engines)
+            .map(|_| (0..30).map(|_| Vec::new()).collect())
+            .collect();
+        scripts[0][0].push(add("busy", 1, 33, 22));
+        // Warm a 32-token prefix on replica 1 at turn 0 while the engine is idle.
+        scripts[1][0].push(add("seed", 100, 32, 1));
+        // Total prompt is 40 tokens (>= threshold 18), so only the 8-token uncached
+        // suffix after rechecking the cached prefix qualifies for the early window.
+        scripts[1][2].push(add("cached", 100, 40, 1));
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 4,
+                    any_interval: 8,
+                    single_round: true,
+                }),
+                early_prefill_window: (18, 0),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert_eq!(rank.outcome, Ok(()));
+        }
+        assert_eq!(
+            ranks[tp_size].prefixes,
+            [(0, "seed".into(), 0), (5, "cached".into(), 32)]
+        );
+    }
+}
+
+#[test]
+fn early_prefill_window_revokes_vote_when_second_request_arrives_before_plan() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        let (_, tp_size, engines) = layout.sizes();
+        let mut scripts: Vec<Script> = (0..engines)
+            .map(|_| (0..30).map(|_| Vec::new()).collect())
+            .collect();
+        scripts[0][0].push(add("busy", 1, 33, 22));
+        scripts[1][1].push(add("short", 100, 17, 1));
+        // A second arrival right before turn 5's plan breaks the sole-prompt
+        // invariant, revoking the vote so both wait for the regular ANY point.
+        scripts[1][5].push(add("second", 200, 17, 1));
+        let ranks = run_scripted(
+            layout,
+            0,
+            Tiers::DeviceOnly,
+            Setup {
+                prefill_delay: Some(PrefillDelay {
+                    attempt_interval: 4,
+                    any_interval: 8,
+                    single_round: true,
+                }),
+                early_prefill_window: (18, 0),
+                ..Setup::default()
+            },
+            scripts,
+            no_reaction,
+        );
+        for rank in &ranks {
+            assert_eq!(rank.outcome, Ok(()));
+        }
+        assert_eq!(
+            ranks[tp_size].prefixes,
+            [(9, "short".into(), 0), (9, "second".into(), 0)]
+        );
     }
 }
 

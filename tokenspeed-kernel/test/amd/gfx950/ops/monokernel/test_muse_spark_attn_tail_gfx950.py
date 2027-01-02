@@ -81,7 +81,9 @@ def tail_kernel(
         attn_tail.oproj_stage(mb, task, w, RANK, "oproj")
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        attn_tail.tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK)
+        attn_tail.tail_stages(
+            mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK, FRONT=False
+        )
 
 
 _REGIONS = (("z", Q // 2),) + attn_tail.regions()

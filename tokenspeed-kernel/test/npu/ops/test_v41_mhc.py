@@ -29,6 +29,7 @@ pytest.importorskip("deep_gemm")
 from tokenspeed_kernel.numerics.torch.quantization import quantize_fp8_ue8m0_groups
 from tokenspeed_kernel.numerics.torch.residual import torch_mhc_mixes, torch_mhc_post
 from tokenspeed_kernel.ops.residual import (
+    mhc_shifted_supports_elided_y_bf16,
     try_mhc_shifted_post_pre_norm,
     try_mhc_shifted_post_pre_norm_quantize_fp8,
 )
@@ -65,11 +66,11 @@ def test_shifted_mhc(rows):
         norm.npu(),
         1e-5,
     ]
-    for func in (
-        try_mhc_shifted_post_pre_norm,
-        try_mhc_shifted_post_pre_norm_quantize_fp8,
+    for func, kwargs in (
+        (try_mhc_shifted_post_pre_norm, {}),
+        (try_mhc_shifted_post_pre_norm_quantize_fp8, {"store_y_bf16": True}),
     ):
-        out = func(*args)
+        out = func(*args, **kwargs)
         assert out is not None
         for actual, expected in zip(out[:5], ref, strict=True):
             torch.testing.assert_close(actual.cpu(), expected, atol=0.02, rtol=0.01)
@@ -98,7 +99,11 @@ def test_shifted_mhc(rows):
         torch.empty_like(bf16, dtype=torch.float8_e4m3fn),
         torch.empty((rows, hidden // 64), device=bf16.device, dtype=torch.int16),
     )
-    result = try_mhc_shifted_post_pre_norm_quantize_fp8(*args, routed_out=routed_out)
+    result = try_mhc_shifted_post_pre_norm_quantize_fp8(
+        *args, store_y_bf16=True, routed_out=routed_out
+    )
+    assert not mhc_shifted_supports_elided_y_bf16(args[1], args[5])
+    assert try_mhc_shifted_post_pre_norm_quantize_fp8(*args, store_y_bf16=False) is None
     torch.testing.assert_close(result[1].cpu(), bf16.cpu(), rtol=0, atol=0)
     for actual, destination, expected in zip(
         result[5:],

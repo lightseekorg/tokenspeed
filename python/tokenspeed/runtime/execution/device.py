@@ -1569,12 +1569,10 @@ class DeviceHandle:
     ) -> None:
         """Move one chunk of layers' expert weights and switch their routing tables.
 
-        Runs inside the execution stream: the P2P over the EP group and the
-        slot copies land behind the in-flight forward, each layer's tables
-        switch right after its slots, and the next forward is enqueued after
-        the whole chunk. The stream is synchronized at the
-        end -- a deliberate, low-rate host wait like ``update_weights`` -- so a
-        P2P failure surfaces in this call rather than in a later forward.
+        The execution stream orders EP transfers and slot copies after the
+        in-flight forward. Each layer's tables switch right after its slots.
+        The next forward is enqueued after the whole chunk. Synchronizing the
+        stream at the end surfaces transfer failures in this call.
 
         Args:
             layer_ids: The chunk's layers.
@@ -2676,6 +2674,7 @@ def build_device_side(
     def build_components(
         *,
         graph_reserve_bytes: int,
+        prefill_graphs: bool,
         probe_batch_rows: int | None,
         profiled_cache_bytes: int | None,
         reuse_target_backend: AttentionBackend | None,
@@ -2692,6 +2691,7 @@ def build_device_side(
             decode_input_tokens=decode_input_tokens,
             overlap_schedule_depth=overlap_schedule_depth,
             graph_reserve_bytes=graph_reserve_bytes,
+            prefill_graphs=prefill_graphs,
             post_profile_bytes=post_profile_bytes,
             probe_batch_rows=probe_batch_rows,
             profiled_cache_bytes=profiled_cache_bytes,
@@ -2712,6 +2712,7 @@ def build_device_side(
     narrowing = narrowing_prefill_model(target.model)
     attention = build_components(
         graph_reserve_bytes=0,
+        prefill_graphs=False,
         probe_batch_rows=(
             probe_arena_floor(
                 server_args,

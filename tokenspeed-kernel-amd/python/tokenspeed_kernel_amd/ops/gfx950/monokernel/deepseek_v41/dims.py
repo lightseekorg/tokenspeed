@@ -50,11 +50,15 @@ class Dims:
         hidden: Model width; every rank holds whole rows of the residual.
         inter: Intermediate width of an expert (routed and shared) a rank holds.
         world: Ranks of the tensor-parallel group.
+        experts: Routed experts (the DSpark draft's 128).
+        top_k: Routes a row (the DSpark draft's 3).
     """
 
     hidden: int
     inter: int
     world: int
+    experts: int = EXPERTS
+    top_k: int = TOP_K
 
     def __post_init__(self) -> None:
         if self.hidden % 512 or self.inter % 32 or self.world not in (1, 2, 4, 8):

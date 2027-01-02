@@ -58,31 +58,23 @@ def test_provisional_draws_preserve_the_next_emitted_draw(width):
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires NVIDIA CUDA",
 )
-@pytest.mark.parametrize(
-    "name", ["flashinfer", "flashinfer_full", "triton_full", "sonic"]
-)
+@pytest.mark.parametrize("name", ["flashinfer", "deepinfer", "sonic"])
 def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     from tokenspeed.runtime.layers.logits_processor_output import LogitsProcessorOutput
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
     )
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
-    from tokenspeed.runtime.sampling.backends.triton_full import (
-        TritonFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
     backend_type = {
-        "sonic": SonicSamplingBackend,
         "flashinfer": FlashInferSamplingBackend,
-        "flashinfer_full": FlashInferFullSamplingBackend,
-        "triton_full": TritonFullSamplingBackend,
+        "sonic": SonicSamplingBackend,
+        "deepinfer": DeepInferSamplingBackend,
     }[name]
     monkeypatch.setitem(global_server_args_dict, "numerics", "default")
     config = SamplingBackendConfig(
@@ -91,7 +83,7 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
         max_draft_tokens_per_req=4,
         vocab_size=512,
         synthetic_acceptance_length=None,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         logprob_order="torch",
         device="cuda",
         enable_packed_verify=False,
@@ -116,11 +108,10 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
     split.prepare_step([10, 11], slots, params, 4)
     whole.prepare_step([10], slots[:1], params[:1], 4)
     assert torch.equal(draw(split, info, logits)[:1], draw(whole, info[:1], logits[:1]))
-    if name != "flashinfer":
+    if name == "sonic":
         split_counts, whole_counts = (
-            (split.state.decode_counts, whole.state.decode_counts)
-            if name == "sonic"
-            else (split._counts, whole._counts)
+            split.state.decode_counts,
+            whole.state.decode_counts,
         )
         assert split_counts[1].sum().item() == 0
         assert split_counts[3].sum().item() == 1
@@ -139,12 +130,18 @@ def test_cuda_chunk_preserves_request_state(name, monkeypatch):
         return draw(backend, batch, logits[1:])
 
     assert torch.equal(finish(split, 8), finish(whole, 0))
-    if name.startswith("flashinfer"):
-        for slot in slots:
-            assert torch.equal(
-                split._cpu_generator_per_slot[slot].get_state(),
-                whole._cpu_generator_per_slot[slot].get_state(),
-            )
-    if name != "flashinfer":
+    if name == "sonic":
         # Slot zero is scratch for warmup, not a live request.
         assert torch.equal(split_counts[slots], whole_counts[slots])
+
+
+def test_sampling_batch_info_slices_keep_the_pool_indexed_draft_probs():
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+
+    recorded = torch.zeros(5, 4, 16)
+    info = SamplingBatchInfo(
+        req_pool_indices=torch.arange(4), draft_probs=recorded, device="cpu"
+    )
+    tail = info[2:]
+    assert tail.draft_probs is recorded
+    assert tail.req_pool_indices.tolist() == [2, 3]

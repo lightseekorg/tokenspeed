@@ -674,7 +674,8 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
         x: BF16 ``[rows, 8192]``: this rank's partial of the layer input
             (the previous layer's MLP partial, or the embedding's).
         residual: BF16 ``[rows, 8192]``: the residual before the layer (the
-            same on every rank).
+            same on every rank). The launch only reads it, so the caller may
+            pass one shared buffer of zeros to layer 0.
         residual_out: BF16 ``[rows, 8192]``: this rank stores its owned
             columns (``1024 rank ..``) of the residual after the attention
             sublayer.
@@ -687,7 +688,7 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
             norm's output, the whole rows on every rank.
         seq_len: int32 ``[requests]``: each request's length after its
             block.
-        positions: int32 ``[rows]``: the block rows' positions.
+        positions: int32 or int64 ``[rows]`` giving each block row's position.
         slots: int32 or int64 ``[rows]``: the block rows' cache slots.
         page_table: int32 ``[>= requests, pages]``: row ``q`` is request
             ``q``'s page table (64 tokens a page).
@@ -753,11 +754,11 @@ def launch_gluon_muse_spark_draft_layer_gfx950(
         if c.dtype != torch.bfloat16 or c.shape[-1] != head or not c.is_contiguous():
             raise ValueError(f"k_cache, v_cache: contiguous BF16 [slots, 1, {head}]")
     if (
-        positions.dtype != torch.int32
+        positions.dtype not in (torch.int32, torch.int64)
         or tuple(positions.shape) != (rows,)
         or not positions.is_contiguous()
     ):
-        raise ValueError(f"positions: contiguous int32 [{rows}]")
+        raise ValueError(f"positions: contiguous int32 or int64 [{rows}]")
     if (
         slots.dtype not in (torch.int32, torch.int64)
         or tuple(slots.shape) != (rows,)
