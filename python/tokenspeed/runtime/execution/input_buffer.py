@@ -1213,6 +1213,7 @@ class InputBuffers:
             ).to(slots.device, non_blocking=True)
 
         ready = runtime_states.spec_candidates_ready.index_select(0, slots)
+        force_single = None
         invalid = None
         if runtime_states.draft_sample_ids is None or not (
             runtime_states.context_only_prefill or runtime_states.validate_local_drafts
@@ -1223,22 +1224,21 @@ class InputBuffers:
             # Context-only prefill allows a missing draw exactly once, including
             # on local rows. Compare the original anchor before replacing it.
             proposals = runtime_states.future_input_map.index_select(0, slots)
-            force_single = (
-                ~ready & runtime_states.context_bootstrap_rows(slots)
-                if runtime_states.context_only_prefill
-                else torch.zeros_like(ready)
-            )
             invalid = ~ready | runtime_states.invalid_draft_rows(
                 slots, proposals[:, 1:]
             )
             if ids is not None:
                 invalid |= (ids != -1) & (ids != proposals[:, 0])
-            invalid &= ~force_single & ~runtime_states.stopped.index_select(0, slots)
+            if runtime_states.context_only_prefill:
+                force_single = ~ready & runtime_states.context_bootstrap_rows(slots)
+                invalid &= ~force_single
+            invalid &= ~runtime_states.stopped.index_select(0, slots)
             runtime_states.consume_draft_samples(slots)
 
-        self.force_single_token_verify_buf[
-            num_extends : num_extends + slots.numel()
-        ].copy_(force_single)
+        if force_single is not None:
+            self.force_single_token_verify_buf[
+                num_extends : num_extends + slots.numel()
+            ].copy_(force_single)
         if ids is not None:
             runtime_states.apply_bootstrap_anchors(slots, ids, force_single)
         return invalid

@@ -276,23 +276,24 @@ class RuntimeStates:
         return (self.draft_sample_ids.index_select(0, slots) == -1).all(dim=1)
 
     def apply_bootstrap_anchors(
-        self, slots: torch.Tensor, ids: torch.Tensor, force_single: torch.Tensor
+        self, slots: torch.Tensor, ids: torch.Tensor, force_single: torch.Tensor | None
     ) -> None:
-        """Fill single-token rows with valid IDs and discard their stale trees."""
+        """Update explicit anchors and reset stale candidates for single-token rows."""
         window = self.future_input_map
         anchors = torch.where(ids != -1, ids, window[slots, 0])
-        if window.shape[1] > 1:
-            window[slots, 1:] = torch.where(
-                force_single[:, None], anchors[:, None], window[slots, 1:]
-            )
-        if self.future_parent_map is not None:
-            parents = self.future_parent_map
-            parents[slots] = torch.where(
-                force_single[:, None], self.chain_parents, parents[slots]
-            )
-        if self.future_draft_q is not None:
-            lanes = self.future_draft_q.slot
-            lanes[slots] = torch.where(force_single[:, None], -1, lanes[slots])
+        if force_single is not None:
+            if window.shape[1] > 1:
+                window[slots, 1:] = torch.where(
+                    force_single[:, None], anchors[:, None], window[slots, 1:]
+                )
+            if self.future_parent_map is not None:
+                parents = self.future_parent_map
+                parents[slots] = torch.where(
+                    force_single[:, None], self.chain_parents, parents[slots]
+                )
+            if self.future_draft_q is not None:
+                lanes = self.future_draft_q.slot
+                lanes[slots] = torch.where(force_single[:, None], -1, lanes[slots])
         window[slots, 0] = anchors
         self.spec_candidates_ready.index_fill_(0, slots, False)
 
