@@ -60,6 +60,14 @@ public:
     // LCM blocks that place group_pages[g] child pages in every group g.
     std::int64_t LcmBlocksNeededFor(std::span<const std::int64_t> group_pages) const;
 
+    // LCM blocks a fused round charges for a whole prompt it runs beside a
+    // partial one, and for another full chunk of the partial one. token_limit
+    // is the prompt plus its generation. An upper bound: it counts the dense
+    // history of every group, a cached prefix too since admission can pin it,
+    // and an LCM block per page. Needs paged groups only, which
+    // SchedulerConfig::Validate ensures where a fused round can carry.
+    std::int64_t CarriedPromptLcmBlocks(std::int64_t token_limit) const;
+
     // Largest token_limit whose SingleRequestGroupPages fit usable_lcm_blocks,
     // at most MaxRequestTokenLimit.
     std::int32_t MaxSingleRequestTokens(std::int64_t usable_lcm_blocks) const;

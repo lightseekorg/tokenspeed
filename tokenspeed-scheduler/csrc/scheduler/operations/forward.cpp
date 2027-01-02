@@ -1561,6 +1561,18 @@ std::vector<std::int32_t> Scheduler::LiveDecodeStatePages(const std::string& id)
     return pages;
 }
 
+bool Scheduler::canCarryFusedPrompt(const Request& holder, const Request& prompt) const {
+    // Fused may retract a partial prompt under pressure. Require the normal
+    // generation reserve on both rows and leave room for another full chunk.
+    if (!holder.ReserveCoversGeneration(kRetractionSafeSteps) ||
+        !prompt.ReserveCoversGeneration(kRetractionSafeSteps)) {
+        return false;
+    }
+    const std::int64_t token_limit =
+        std::int64_t{prompt.PrefillSize()} + std::max(config_.decode_input_tokens, prompt.RemainingNewTokens());
+    return belowPrefillWatermark(capacity_model_.CarriedPromptLcmBlocks(token_limit));
+}
+
 std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Request* resident_holder,
                                                          bool has_state_group) {
     const auto* ready = request.GetIf<fsm::Submitted>()->admission.peer.Ready();
@@ -1610,8 +1622,8 @@ std::optional<std::int32_t> Scheduler::wholePromptTokens(Request& request, Reque
 
 bool Scheduler::prefillAllowed(const Request& request, const PlanBuild& build) const {
     return config_.role != Role::kFused ||
-           (build.options.allow_prefill &&
-            (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark || belowPrefillWatermark()));
+           (build.options.allow_prefill && (request.Is<fsm::Prefilling>() || !build.options.apply_prefill_watermark ||
+                                            belowPrefillWatermark(/*extra_parents=*/0)));
 }
 
 // Count a prefill formation before the resident takes its chunk, even when

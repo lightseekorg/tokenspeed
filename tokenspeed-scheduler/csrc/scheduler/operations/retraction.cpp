@@ -640,8 +640,8 @@ void Scheduler::maybeRetractForCapacity(AdmissionFeedback& feedback, PlanBuild& 
             // prompt admits at once and the peer's prefill rides
             // plan.remote_prefill beside whatever batch this round built.
             // Everything else is local prefill work joining the model batch.
-            // No chunk yield: it is a P-role option, and the P role never
-            // retracts.
+            // A capacity grant after retraction belongs to the blocked
+            // request alone. It never yields to a waiting prompt.
             const std::int32_t budget = remote_grant ? blocker->PrefillSize() : build.token_budget;
             const bool first_admission = blocker->Is<fsm::Submitted>();
             if (auto admitted = schedulePrefillCandidate(build, feedback, blocker, budget, config_.decode_input_tokens,

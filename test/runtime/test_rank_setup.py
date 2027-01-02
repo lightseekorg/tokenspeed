@@ -1548,9 +1548,103 @@ def test_the_prefill_chunk_yield_reaches_a_prefill_servers_scheduler(tokens):
         args, _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
     )
     assert cfg.prefill_chunk_yield_tokens == tokens
+    assert (
+        cfg.prefill_chunk_yield_max_rounds
+        == ts.SchedulerConfig().prefill_chunk_yield_max_rounds
+    )
 
 
-def test_a_decode_server_takes_the_prefill_chunk_yield_as_a_no_op():
+@pytest.mark.parametrize("role", ["null", "prefill"])
+def test_bounded_prefill_chunk_yield_reaches_the_scheduler(role):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--disaggregation-mode",
+            role,
+            "--chunked-prefill-size",
+            "8192",
+            "--prefill-chunk-yield-tokens",
+            "4096",
+            "--prefill-chunk-yield-max-rounds",
+            "4",
+        ]
+    )
+    specs = (
+        _specs(num_host_pages=17, num_snapshot_pages=1, max_retracted=0)
+        if role == "prefill"
+        else _specs(num_host_pages=17, num_snapshot_pages=5, max_retracted=8)
+    )
+    cfg = _config(args, specs)
+    assert cfg.prefill_chunk_yield_tokens == 4096
+    assert cfg.prefill_chunk_yield_max_rounds == 4
+
+
+@pytest.mark.parametrize(
+    "flags,ids,lengths",
+    [
+        ([], ["long"], [64]),
+        (
+            [
+                "--prefill-chunk-yield-tokens",
+                "16",
+                "--prefill-chunk-yield-max-rounds",
+                "1",
+            ],
+            ["short", "long"],
+            [16, 48],
+        ),
+    ],
+)
+def test_fused_chunk_yield_controls_the_next_resident_chunk(flags, ids, lengths):
+    args = prepare_server_args(
+        [
+            "--model",
+            "x",
+            "--max-num-seqs",
+            "8",
+            "--chunked-prefill-size",
+            "64",
+            "--enable-short-prefill-first",
+            "--short-prefill-aging",
+            "none",
+            *flags,
+        ]
+    )
+    cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=1, max_retracted=0))
+    cfg.cache_groups = [
+        ts.CacheGroupConfig(
+            group_id="full",
+            block_granularity=16,
+            total_pages=64,
+            attn_kind=ts.AttnKind.Full,
+            transfer_policy=ts.CacheTransferPolicy.FullSuffix,
+        )
+    ]
+    scheduler = ts.Scheduler(cfg)
+    long = ts.RequestSpec()
+    long.request_id, long.tokens, long.max_new_tokens = "long", list(range(192)), 8
+    scheduler.submit_requests([long])
+    assert scheduler.next_execution_plan().forward[0].input_lengths == [64]
+    result = ts.ForwardEvent.ExtendResult()
+    result.request_id, result.tokens = "long", []
+    scheduler.advance(ts.ExecutionEvent().add_event(result))
+    short = ts.RequestSpec()
+    short.request_id, short.tokens, short.max_new_tokens = (
+        "short",
+        list(range(200, 216)),
+        8,
+    )
+    scheduler.submit_requests([short])
+    batch = scheduler.next_execution_plan().forward[0]
+    assert batch.request_ids == ids
+    assert batch.input_lengths == lengths
+
+
+@pytest.mark.parametrize("rounds", [None, 4])
+def test_a_decode_server_takes_the_prefill_chunk_yield_as_a_no_op(rounds):
     # A decode server computes no prompt, so a PD launcher may pass the flag
     # to both roles.
     args = ServerArgs(
@@ -1560,16 +1654,62 @@ def test_a_decode_server_takes_the_prefill_chunk_yield_as_a_no_op():
         disaggregation_transfer_backend="mooncake",
         disable_kvstore=True,
         prefill_chunk_yield_tokens=4096,
+        prefill_chunk_yield_max_rounds=rounds,
     )
     assert args.scheduler_prefill_chunk_yield_tokens == 0
     cfg = _config(args, _specs(num_host_pages=0, num_snapshot_pages=5, max_retracted=8))
     assert cfg.prefill_chunk_yield_tokens == 0
+    assert (
+        cfg.prefill_chunk_yield_max_rounds
+        == ts.SchedulerConfig().prefill_chunk_yield_max_rounds
+    )
 
 
 @pytest.mark.parametrize(
     "flags, match",
     [
-        (["--prefill-chunk-yield-tokens", "1024"], "for prefill servers"),
+        (
+            [
+                "--disaggregation-mode",
+                "encode",
+                "--prefill-chunk-yield-tokens",
+                "1024",
+                "--prefill-chunk-yield-max-rounds",
+                "4",
+            ],
+            "encode",
+        ),
+        (["--prefill-chunk-yield-tokens", "1024"], "requires.*max-rounds"),
+        (["--prefill-chunk-yield-max-rounds", "4"], "requires.*yield-tokens"),
+        (
+            [
+                "--prefill-chunk-yield-tokens",
+                "1024",
+                "--prefill-chunk-yield-max-rounds",
+                "0",
+            ],
+            "positive",
+        ),
+        (
+            [
+                "--prefill-chunk-yield-tokens",
+                "1024",
+                "--prefill-chunk-yield-max-rounds",
+                str(2**31 - 1),
+            ],
+            "finite",
+        ),
+        (
+            [
+                "--chunked-prefill-size",
+                "8192",
+                "--prefill-chunk-yield-tokens",
+                "4097",
+                "--prefill-chunk-yield-max-rounds",
+                "4",
+            ],
+            "at most half",
+        ),
         (
             [
                 "--disaggregation-mode",
@@ -1591,11 +1731,18 @@ def test_a_decode_server_takes_the_prefill_chunk_yield_as_a_no_op():
             "at most half",
         ),
     ],
-    ids=["fused", "negative", "above_half_the_chunk_budget"],
+    ids=[
+        "encode",
+        "unbounded_fused",
+        "no_tokens",
+        "zero_rounds",
+        "unbounded_sentinel",
+        "above_half_fused",
+        "negative",
+        "above_half_prefill",
+    ],
 )
 def test_the_prefill_chunk_yield_is_refused_where_it_cannot_run(flags, match):
-    # The fused scheduler retracts the largest incomplete prefill first, which
-    # a carried prompt could make the yielding one.
     with pytest.raises(ValueError, match=match):
         prepare_server_args(["--model", "x", "--max-num-seqs", "8", *flags])
 
@@ -1636,6 +1783,14 @@ def test_make_config_sets_the_prefill_chunk_yield_only_when_on():
     )
     with pytest.raises(ValueError, match="non-negative"):
         make_config(**fields, prefill_chunk_yield_tokens=-1)
+    with pytest.raises(ValueError, match="requires positive"):
+        make_config(**fields, prefill_chunk_yield_max_rounds=4)
+    with pytest.raises(ValueError, match="positive finite"):
+        make_config(
+            **fields,
+            prefill_chunk_yield_tokens=16,
+            prefill_chunk_yield_max_rounds=2**31 - 1,
+        )
 
 
 @pytest.mark.parametrize(

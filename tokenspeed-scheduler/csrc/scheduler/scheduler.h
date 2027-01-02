@@ -47,6 +47,7 @@
 #include "fsm/pd_events.h"
 #include "fsm/peer_events.h"
 #include "resource/allocator/req_pool_allocator.h"
+#include "scheduler/capacity_model.h"
 #include "scheduler/checkpoint_lineage.h"
 #include "scheduler/cache_event_sink.h"
 #include "scheduler/execution_event.h"
@@ -915,6 +916,7 @@ private:
                                                              std::int32_t decode_reserve, std::int32_t yield_tokens,
                                                              bool must_complete);
 
+    bool canCarryFusedPrompt(const Request& holder, const Request& prompt) const;
     std::optional<std::int32_t> wholePromptTokens(Request& request, Request* resident_holder, bool has_state_group);
 
     class PrefillContext final : public PrefillSchedulingContext {
@@ -940,6 +942,7 @@ private:
         const bool new_prompts_sealed_;
         const std::int32_t decode_reserve_;
         Request* serial_holder_{nullptr};
+        bool serial_holder_gave_way_{false};
         std::size_t serial_holder_row_{0};
         Request* blocked_resident_{nullptr};
     };
@@ -1038,7 +1041,7 @@ private:
                                std::vector<WriteBackOperation>& write_back_operations);
     void buildFusedPlan(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
                         std::vector<WriteBackOperation>& write_back_operations);
-    bool belowPrefillWatermark() const;
+    bool belowPrefillWatermark(std::int64_t extra_parents) const;
     bool prefillAllowed(const Request& request, const PlanBuild& build) const;
     void ageWaitingPrefills(const PlanBuild& build, std::span<Request* const> candidates, bool new_prompts_sealed);
     void schedulePrefillWork(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates,
@@ -1048,6 +1051,7 @@ private:
     void scheduleDecodeBatch(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
 
     SchedulerConfig config_;
+    const CapacityModel capacity_model_;
     const CheckpointConfig checkpoints_;
     const std::shared_ptr<CheckpointProductionStats> checkpoint_stats_{std::make_shared<CheckpointProductionStats>()};
     std::unique_ptr<PrefillPolicy> prefill_policy_;
