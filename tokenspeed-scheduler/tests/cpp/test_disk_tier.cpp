@@ -6667,5 +6667,143 @@ TEST_CASE("DiskTierTest.SlruCleaningDoesNotPingPongWithDiskLru") {
     CHECK(consecutive_idle >= 10u);
 }
 
+TEST_CASE("DiskTierTest.LruRepairFallbackResumesWithinOversizedNonzeroEpoch") {
+    // Regression test: under default LRU, when 16,385 Host KV blocks share a
+    // single nonzero epoch and the first 16,384 (deeper clean blocks) exhaust
+    // the per-tick scan budget ahead of a dirty root page needed by a
+    // Disk-only checkpoint, the scan must resume within that nonzero epoch
+    // rather than skipping it on every wrap.
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = 2 * kGrain;
+    limits.require_reuse_for_cleaning = false;
+    limits.max_host_blocks = 256;
+    limits.max_write_host_blocks = 256;
+    limits.max_blocks_per_operation = 1;
+
+    constexpr int kPagesPerPrompt = 205;
+    constexpr int kNumPrompts = 82;  // 82 * 204 = 16,728 deeper blocks (> 16,384 budget) ahead of page 0
+    constexpr std::int32_t kHostParents = 720;
+    constexpr std::int32_t kDiskParents = 720;
+    // Set the clean reserve above the clean parents so StartCleaning always
+    // runs the repair fallback even while the deeper blocks sit clean on Disk.
+    limits.clean_reserve_host_blocks = kHostParents * 32;
+    DiskTierCache cache(specs, kDiskParents, limits, kHostParents);
+    REQUIRE_FALSE(cache.coordinator.Store().UsesSlru());
+
+    // Seed 16,728 deeper clean Host+Disk KV blocks FIRST so they occupy lower
+    // `lcm_block_id` locations and sort strictly ahead of `repair_root` in the
+    // shared nonzero epoch (exhausting tick 0's 16,384-step budget before
+    // reaching `repair_root`).
+    std::vector<CacheKey> shared_epoch_keys;
+    shared_epoch_keys.reserve(static_cast<std::size_t>(kNumPrompts) * static_cast<std::size_t>(kPagesPerPrompt) + 4u);
+    for (int i = 0; i < kNumPrompts; ++i) {
+        const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 821000 + i));
+        // Copy all blocks of the prompt to Disk so they are clean (not repairable)
+        // and leave their Host copies intact.
+        CopyToDisk(cache, keys);
+        for (const CacheKey& key : keys) {
+            if (key.group_id == 0) {
+                shared_epoch_keys.push_back(key);
+            }
+        }
+    }
+    // Build one 2-page hybrid chain AFTER the 16,728 blocks so its dirty root
+    // page 0 lands at a higher location past the 16,384th candidate while its
+    // tip (KV page 1 + State checkpoint) is Disk-only.
+    const auto repair_chain = cache.OnHostOnly(Prompt(2, 820000));
+    const CacheKey& repair_root = repair_chain[0];
+    const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
+    CopyToDisk(cache, tip_keys);
+    cache.EvictFromHost(tip_keys);
+    shared_epoch_keys.push_back(repair_root);
+    REQUIRE(shared_epoch_keys.size() > 16700u);
+
+    // Touch all Host KV blocks in one shared nonzero epoch.
+    cache.coordinator.Host().TouchHostKeys(shared_epoch_keys);
+    std::int32_t filler_seed = 830000;
+    while (cache.host.NumEmptyLcmBlocks() > 0) {
+        cache.OnHostOnly(Prompt(1, filler_seed++));
+    }
+    REQUIRE_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/kHostParents).meets_target);
+
+    int repair_tick = -1;
+    for (int tick = 0; tick < 80; ++tick) {
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        for (const auto& op : writes) {
+            cache.disks.Complete(cache::DiskDone{.op_id = op.op_id, .success = true});
+        }
+        if (cache.coordinator.Disk().ContainsDiskCachedBlock(repair_root)) {
+            repair_tick = tick;
+            break;
+        }
+    }
+    // Tick 0 must exhaust the 16,384-step budget inside the deeper blocks, and
+    // a later tick must resume within that nonzero epoch to repair page 0.
+    CHECK(repair_tick > 0);
+}
+
+TEST_CASE("DiskTierTest.SlruCleaningAvoidsEvictingMultiStateCheckpointWithMoreUrgentSibling") {
+    // Regression test: under Host SLRU with multiple State groups, outside the
+    // counted clean reserve, a Disk checkpoint whose State group 1 is Protected
+    // on Host and State group 2 is an older Probationary sibling (both unpinned
+    // on Disk) must NOT be evicted when cleaning a branch ranked between them
+    // (because EvictDiskCachedBlock co-evicts both State siblings).
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = kGrain;
+    limits.require_reuse_for_cleaning = false;
+    limits.max_host_blocks = 16;
+    limits.max_write_host_blocks = 16;
+    limits.max_blocks_per_operation = 8;
+    // Disable clean reserve protection so `counted_disk_clean_parents_` is empty
+    // and only the SLRU urgency filter guards the Disk checkpoint.
+    limits.clean_reserve_host_blocks = 0;
+
+    // Disk has 3 parents: 1 for KV, 2 for the two State groups (exactly holds
+    // one 1-page multi-State checkpoint, forcing eviction for any second one).
+    DiskTierCache cache(specs, /*disk_parents=*/3, limits, /*host_parents=*/16);
+    cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    // Prompt A: 1-page checkpoint (KV + State1 + State2), cached on Host + Disk.
+    const auto keys_a = cache.OnHostOnly(Prompt(1, 840000));
+    REQUIRE(keys_a.size() == 3u);
+    const CacheKey& a_kv = keys_a[0];
+    const CacheKey& a_s1 = keys_a[1];
+    const CacheKey& a_s2 = keys_a[2];
+    CopyToDisk(cache, keys_a);
+    REQUIRE(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s1));
+    REQUIRE(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s2));
+
+    // Promote ONLY State1 (and KV) of A to Protected; leave State2 of A
+    // Probationary at its older epoch.
+    const std::array<CacheKey, 2> promote_a{a_kv, a_s1};
+    cache.coordinator.Host().TouchHostKeys(promote_a);
+
+    // Prompt B: newer Probationary checkpoint ranked BETWEEN A's Probationary
+    // State2 (tier 0, older epoch) and A's Protected State1 (tier 1).
+    const auto keys_b = cache.OnHostOnly(Prompt(1, 840001));
+    REQUIRE(keys_b.size() == 3u);
+
+    // Attempt cleaning: Disk has no room for B's State without evicting A's
+    // Disk State checkpoint; because A's unpinned Disk sibling State2 has a
+    // more urgent Host SLRU rank than B, cleaning must refuse to evict A.
+    cache.disks.StartCleaning();
+    const auto writes = cache.disks.TakeCommands();
+    for (const auto& op : writes) {
+        cache.disks.Complete(cache::DiskDone{.op_id = op.op_id, .success = true});
+    }
+    CHECK(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s1));
+    CHECK(cache.coordinator.Disk().ContainsDiskCachedBlock(a_s2));
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

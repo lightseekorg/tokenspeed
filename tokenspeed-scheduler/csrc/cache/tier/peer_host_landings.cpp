@@ -182,9 +182,10 @@ std::optional<std::int32_t> PeerHostLandings::Finish(const std::string& request_
                     const bool cb = coordinator_.Store().Groups()[landing.keys[b].group_id].Matcher().IsPrefixClosed();
                     return ca && !cb;
                 });
+                CacheStore::PublishBatchContext batch;
                 for (const std::size_t i : order) {
                     if (!coordinator_.Host().CacheHostBlock(landing.host_blocks[i], landing.keys[i],
-                                                            /*inherited_metadata=*/std::nullopt)) {
+                                                            /*inherited_metadata=*/std::nullopt, &batch)) {
                         landing.host_blocks[i].reset();
                     }
                 }

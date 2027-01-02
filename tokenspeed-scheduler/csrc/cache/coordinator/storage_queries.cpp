@@ -327,29 +327,96 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
         const bool enforce_slru_prefix = store_.UsesSlru() && store_.HasPrefixClosedGroups();
         if (enforce_slru_prefix && suffix.device.full_page_tokens > 0) {
             const std::int32_t dev_pages = suffix.device.full_page_tokens / store_.PrefixGranularity();
-            for (const std::size_t i : store_.MatchOrder()) {
-                if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
-                const std::int32_t blocks = dev_pages * store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
-                for (std::int32_t b = 0; b < blocks; ++b) {
-                    if (unavailable) break;
-                    const CacheKey& key = group_keys[i][static_cast<std::size_t>(b)];
-                    if (auto ref = store_.AcquireHostCachedBlock(key)) {
-                        if (budget) {
-                            const auto& cache_group = store_.Groups()[i];
-                            const auto bucket = cache_group.Allocator().BucketOf(ref->Location());
-                            if (!budget->Charge(static_cast<std::uint32_t>(i), bucket, cache_group.Spec().shard_count,
-                                                &*ref)) {
+            const auto pin_resident_closed_key = [&](std::size_t g, const CacheKey& key) -> bool {
+                auto ref = store_.AcquireHostCachedBlock(key);
+                if (!ref) {
+                    return false;
+                }
+                if (budget) {
+                    const auto& cache_group = store_.Groups()[g];
+                    const auto bucket = cache_group.Allocator().BucketOf(ref->Location());
+                    if (!budget->Charge(static_cast<std::uint32_t>(g), bucket, cache_group.Spec().shard_count, &*ref)) {
+                        unavailable = true;
+                        return false;
+                    }
+                }
+                prefix_warm_blocks.push_back({static_cast<std::uint32_t>(g), std::move(ref)});
+                return true;
+            };
+            if (!store_.WritesBackEvictions()) {
+                // Under write-through, strict Host prefix closure prevents any
+                // ancestor below a pinned complete closed boundary from being
+                // evicted from Host, so pinning only the deepest complete
+                // resident boundary protects the entire prefix below it with
+                // O(1) pins instead of pinning every prefix page.
+                std::int32_t deepest_complete_page = -1;
+                for (std::int32_t p = dev_pages - 1; p >= 0; --p) {
+                    bool all_on_host = true;
+                    for (const std::size_t i : store_.MatchOrder()) {
+                        if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
+                        const auto bpb =
+                            static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(i)));
+                        const auto page_base = static_cast<std::size_t>(p) * bpb;
+                        for (std::size_t off = 0; off < bpb; ++off) {
+                            const CacheKey& key = group_keys[i][page_base + off];
+                            if (!store_.Groups()[i].Index().Contains(*store_.HostPool(), key)) {
+                                all_on_host = false;
+                                break;
+                            }
+                        }
+                        if (!all_on_host) break;
+                    }
+                    if (all_on_host) {
+                        deepest_complete_page = p;
+                        break;
+                    }
+                }
+                if (deepest_complete_page >= 0) {
+                    for (const std::size_t i : store_.MatchOrder()) {
+                        if (unavailable) break;
+                        if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
+                        const auto bpb =
+                            static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(i)));
+                        const auto page_base = static_cast<std::size_t>(deepest_complete_page) * bpb;
+                        for (std::size_t off = 0; off < bpb; ++off) {
+                            const CacheKey& key = group_keys[i][page_base + off];
+                            if (!pin_resident_closed_key(i, key)) {
                                 unavailable = true;
                                 break;
                             }
                         }
-                        prefix_warm_blocks.push_back({static_cast<std::uint32_t>(i), std::move(ref)});
-                    } else if (!store_.WritesBackEvictions()) {
-                        if (!remote.contains(key)) {
-                            unavailable = true;
-                            break;
+                    }
+                }
+                for (std::int32_t p = deepest_complete_page + 1; p < dev_pages && !unavailable; ++p) {
+                    for (const std::size_t i : store_.MatchOrder()) {
+                        if (unavailable) break;
+                        if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
+                        const std::int32_t bpb = store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
+                        for (std::int32_t off = 0; off < bpb; ++off) {
+                            const std::int32_t b = p * bpb + off;
+                            const CacheKey& key = group_keys[i][static_cast<std::size_t>(b)];
+                            if (!store_.Groups()[i].Index().Contains(*store_.HostPool(), key) &&
+                                !remote.contains(key)) {
+                                unavailable = true;
+                                break;
+                            }
+                            pin(key, b);
                         }
-                        pin(key, b);
+                    }
+                }
+            } else {
+                // Under write-back, Device-covered Host ancestors can be
+                // evicted independently of Host children, so pin every resident
+                // Host closed ancestor below the split and count those pins
+                // against `max_blocks` below.
+                for (const std::size_t i : store_.MatchOrder()) {
+                    if (unavailable) break;
+                    if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
+                    const std::int32_t blocks = dev_pages * store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
+                    for (std::int32_t b = 0; b < blocks; ++b) {
+                        const CacheKey& key = group_keys[i][static_cast<std::size_t>(b)];
+                        pin_resident_closed_key(i, key);
+                        if (unavailable) break;
                     }
                 }
             }
@@ -365,7 +432,7 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
             result.tail = TailPublication{.tail_tokens = probe.tail->tail_tokens, .hash = probe.tail->hash};
         }
         if (result.keys.empty()) return {};
-        const auto needed = result.keys.size() + warm_blocks.size();
+        const auto needed = result.keys.size() + warm_blocks.size() + prefix_warm_blocks.size();
         if (budget && budget->retry) return {};
         if (needed <= max_blocks) {
             auto allocation = host_.AcquireHostLanding(groups, buckets);

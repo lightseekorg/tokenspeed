@@ -288,7 +288,8 @@ public:
     // existing entry is newer); nullopt publishes as a fresh access with no
     // logical block index, at a chunk boundary.
     bool CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
-                        std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata);
+                        std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata,
+                        CacheStore::PublishBatchContext* batch = nullptr);
     void CacheHostTail(const ContentHash& prior, const TailPublication& tail);
     // Refreshes the Host entries of `keys` as a Device hit on them does; a
     // key the Host does not hold is skipped. For the owner of a shared L2

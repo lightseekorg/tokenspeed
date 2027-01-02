@@ -348,9 +348,10 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
                 const bool cb = coordinator_.Store().Groups()[ticket.keys[b].group_id].Matcher().IsPrefixClosed();
                 return ca && !cb;
             });
+            CacheStore::PublishBatchContext batch;
             for (const std::size_t i : publish_order) {
                 if (!coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
-                                                        /*inherited_metadata=*/std::nullopt)) {
+                                                        /*inherited_metadata=*/std::nullopt, &batch)) {
                     ticket.blocks[i].reset();
                 }
             }

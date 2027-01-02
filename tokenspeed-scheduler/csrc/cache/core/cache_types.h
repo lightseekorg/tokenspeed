@@ -29,6 +29,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -375,6 +376,9 @@ struct BlockTransfer {
 struct HostPublication {
     CacheKey key;
     CacheBlockRef block;
+    // The write-back operation id that settled this publication (0 when not
+    // associated with a write-back op).
+    std::uint32_t op_id{0};
 };
 
 // The lifetime of one asynchronous store op: the transfer manager's record of
@@ -439,15 +443,37 @@ struct RetractionImage {
     // the ACK's redirect this way, so the image never holds an unindexed Host
     // block; the old block's last reference drops here.
     void FollowPublished(std::span<const HostPublication> published) {
+        if (published.empty()) {
+            return;
+        }
+        if (published.size() <= 8) {
+            for (ImageTable& table : tables) {
+                for (ImageSlot& slot : table.slots) {
+                    if (!slot.InHostCache()) {
+                        continue;
+                    }
+                    for (const HostPublication& entry : published) {
+                        if (entry.key == slot.key && entry.block != slot.block) {
+                            slot.block = entry.block;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        std::unordered_map<CacheKey, const CacheBlockRef*, CacheKeyHash> by_key;
+        by_key.reserve(published.size());
+        for (const HostPublication& entry : published) {
+            by_key[entry.key] = &entry.block;
+        }
         for (ImageTable& table : tables) {
             for (ImageSlot& slot : table.slots) {
                 if (!slot.InHostCache()) {
                     continue;
                 }
-                for (const HostPublication& entry : published) {
-                    if (entry.key == slot.key && entry.block != slot.block) {
-                        slot.block = entry.block;
-                    }
+                const auto it = by_key.find(slot.key);
+                if (it != by_key.end() && *it->second != slot.block) {
+                    slot.block = *it->second;
                 }
             }
         }

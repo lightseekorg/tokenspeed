@@ -1223,7 +1223,8 @@ void HostCache::resolveSlruLogicalBlockIndex(const CacheKey& key, BoundaryTree::
 }
 
 bool HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
-                               std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata) {
+                               std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata,
+                               CacheStore::PublishBatchContext* batch) {
     _assert(store_.HostPool() != nullptr, "CacheHostBlock requires a host pool");
     _assert(key.group_id < store_.Groups().size(), "CacheHostBlock group id out of range");
     PrefixCacheIndex& index = store_.Groups()[key.group_id].Index();
@@ -1246,7 +1247,7 @@ bool HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     BoundaryTree::Node* node = nullptr;
     if (store_.UsesSlru()) [[unlikely]] {
         resolveSlruLogicalBlockIndex(key, node, metadata.eviction.logical_block_index);
-        if (store_.HasPrefixClosedGroups() && !store_.HostPrefixAllowsPublish(key, node)) {
+        if (store_.HasPrefixClosedGroups() && !store_.HostPrefixAllowsPublish(key, node, batch)) {
             return false;
         }
     }
@@ -1260,9 +1261,35 @@ bool HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     index.Register(*store_.HostPool(), block_ref, key, metadata.eviction.last_access_epoch,
                    metadata.eviction.logical_block_index, metadata.eviction.boundary_kind, /*newly_cached=*/nullptr,
                    metadata.session);
+    if (store_.UsesSlru() && store_.HasPrefixClosedGroups() && store_.Groups()[key.group_id].Matcher().IsPrefixClosed())
+        [[unlikely]] {
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
+        if (node != nullptr && node->boundary_tokens > 0) {
+            const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store_.PrefixGranularity();
+            const bool valid_root = node->parent != nullptr || node->boundary_tokens <= span;
+            if (valid_root &&
+                node->ClosedEntries(BoundaryTree::kHost) == store_.NumClosedBoundaryKeys(node->tail_tokens)) {
+                // Only record persistent Host verification when the parent is
+                // already Host-verified (or root), never for Device-only
+                // coverage.
+                if (node->parent == nullptr || store_.Boundaries().IsHostClosedPrefixVerified(*node->parent)) {
+                    store_.Boundaries().MarkHostClosedPrefixVerified(*node);
+                }
+                if (batch != nullptr) {
+                    batch->covered.insert(node);
+                }
+            }
+        }
+    }
 #ifndef NDEBUG
     if (store_.UsesSlru() && store_.HasPrefixClosedGroups()) {
-        _assert(store_.HostPrefixAllowsPublish(key, node), "Host SLRU publish violated prefix closure");
+        const std::size_t saved_visits = batch != nullptr ? batch->ancestor_visits : 0;
+        _assert(store_.HostPrefixAllowsPublish(key, node, batch), "Host SLRU publish violated prefix closure");
+        if (batch != nullptr) {
+            batch->ancestor_visits = saved_visits;
+        }
     }
 #endif
     // A copy a demotion reached on its way (TierTransferManager::
@@ -1421,12 +1448,13 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             const bool closed_b = store_.Groups()[mb.key.group_id].Matcher().IsPrefixClosed();
             return closed_a && !closed_b;
         });
+        CacheStore::PublishBatchContext batch;
         for (const std::size_t i : to_publish) {
             CacheEvictor::EvictedBlock& member = segment.members[i];
             const ContentHash hash = member.key.content_hash;
             BoundaryTree::Node& node = member.pending.node();
             _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
-            const bool ok = CacheHostBlock(member.host_block, member.key, member.metadata);
+            const bool ok = CacheHostBlock(member.host_block, member.key, member.metadata, &batch);
             if (ok) {
                 node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
                 published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});

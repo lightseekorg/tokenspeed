@@ -1064,7 +1064,9 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         // follow.
         std::vector<HostPublication> op_published;
         op_published.reserve(stores.size());
-        if (!stores.empty() && coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
+        const bool slru_closed_prefix =
+            !stores.empty() && coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
+        if (slru_closed_prefix) {
             const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
             std::ranges::stable_sort(stores, [&](const StoreTicket& a, const StoreTicket& b) {
                 const BoundaryTree::Node* na = boundaries.Find(a.key.content_hash);
@@ -1078,34 +1080,24 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
                 const bool cb = coordinator_.Store().Groups()[b.key.group_id].Matcher().IsPrefixClosed();
                 return ca && !cb;
             });
-        }
-        for (StoreTicket& ticket : stores) {
-            if (coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key,
-                                                   /*inherited_metadata=*/std::nullopt)) {
-                op_published.push_back(HostPublication{.key = ticket.key, .block = ticket.host_block_ref});
+            CacheStore::PublishBatchContext batch;
+            for (StoreTicket& ticket : stores) {
+                if (coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key,
+                                                       /*inherited_metadata=*/std::nullopt, &batch)) {
+                    op_published.push_back(
+                        HostPublication{.key = ticket.key, .block = ticket.host_block_ref, .op_id = current_op});
+                }
+            }
+        } else {
+            for (StoreTicket& ticket : stores) {
+                if (coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key,
+                                                       /*inherited_metadata=*/std::nullopt)) {
+                    op_published.push_back(
+                        HostPublication{.key = ticket.key, .block = ticket.host_block_ref, .op_id = current_op});
+                }
             }
         }
         boundary_holds.clear();
-        // Under Host SLRU, advance verified Host closed-prefix coverage for
-        // newly published closed boundaries whose parent is already verified so
-        // later drains stop at the deepest complete resident boundary in O(1).
-        if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
-            BoundaryTree& boundaries = coordinator_.Store().Boundaries();
-            for (const HostPublication& pub : op_published) {
-                if (!coordinator_.Store().Groups()[pub.key.group_id].Matcher().IsPrefixClosed()) {
-                    continue;
-                }
-                BoundaryTree::Node* node = boundaries.Find(pub.key.content_hash);
-                if (node == nullptr || node->boundary_tokens <= 0 || boundaries.IsHostClosedPrefixVerified(*node)) {
-                    continue;
-                }
-                if (node->ClosedEntries(BoundaryTree::kHost) ==
-                        coordinator_.Store().NumClosedBoundaryKeys(node->tail_tokens) &&
-                    (node->parent == nullptr || boundaries.IsHostClosedPrefixVerified(*node->parent))) {
-                    boundaries.MarkHostClosedPrefixVerified(*node);
-                }
-            }
-        }
         // Attach pins onto any open write-backs waiting on this op's closed
         // prefix keys (and drain any already-ACKed ops whose last waiter just
         // resolved, including keys that failed to publish so no deferred op can
@@ -1153,6 +1145,9 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         const std::size_t num_members = segment->segment.members.size();
         std::vector<HostPublication> settled =
             coordinator_.Host().SettleEvictedSegment(std::move(segment->segment), /*placed_on_host=*/true);
+        for (HostPublication& pub : settled) {
+            pub.op_id = op_id;
+        }
         eviction_stats.cancelled += num_members - settled.size();
         published.insert(published.end(), std::make_move_iterator(settled.begin()),
                          std::make_move_iterator(settled.end()));

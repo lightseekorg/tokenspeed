@@ -10946,6 +10946,387 @@ TEST_CASE("SlruHostCache.OutOfOrderWriteBackAckRefusesPublishingChildBeforeParen
     CHECK(coord.ClearCache());
 }
 
+TEST_CASE("SlruHostCache.StorageAndDiskReservationsCountPrefixWarmPinsAgainstMaxBlocks") {
+    // Regression test: prefix_warm_blocks pins acquired for Host SLRU prefix
+    // protection must be bounded by `max_blocks` (never bypassing the Host
+    // reservation credit limit), and write-through pins only the deepest
+    // complete resident Host closed boundary instead of the whole prefix.
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+    };
+    const auto hashes = HashPages(TokenRun(11 * kPageTokens, 3210000));
+    const PromptPrefix prompt{
+        .prefix_hashes = hashes,
+        .max_tokens = static_cast<std::int32_t>(hashes.size()) * kPageTokens,
+    };
+    const std::array<CacheKey, 1> suffix_hit{KeyOf(hashes[10], 0)};
+
+    // Case 1: write-through L3 reservation over a 10-page Device+Host prefix
+    // and 1 missing suffix page on remote L3.
+    {
+        BlockPool device{16, {1}};
+        BlockPool host{16, {1}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/true, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+        TierTransferManager transfers{coord};
+
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, 10 * kPageTokens);
+        REQUIRE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, std::span{hashes}.first(10), adm->access_epoch, 0, 10 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/true,
+                                    /*publish_state=*/false);
+        const auto wb = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+        REQUIRE(wb.has_value());
+        transfers.CompleteWriteBack(wb->op_id);
+        coord.Free(tables);
+
+        // max_blocks = 1 cannot fit 1 destination + 1 deepest prefix pin.
+        const auto too_small = coord.Storage().ReserveStoragePrefix(prompt, suffix_hit, /*max_blocks=*/1);
+        CHECK(too_small.keys.empty());
+
+        // max_blocks = 2 fits 1 destination + 1 deepest prefix pin (O(1) pins,
+        // not 10 pins for the 10-page prefix!).
+        const auto ok = coord.Storage().ReserveStoragePrefix(prompt, suffix_hit, /*max_blocks=*/2);
+        REQUIRE(ok.keys.size() == 1u);
+        CHECK(ok.keys[0] == suffix_hit[0]);
+        CHECK(ok.warm_host.size() == 1u);
+        CHECK(ok.blocks.size() == 1u);
+    }
+
+    // Case 2: write-back Disk reservation over a 6-page Device+Host prefix and
+    // 1 missing suffix page on Disk.
+    {
+        const auto wb_hashes = HashPages(TokenRun(7 * kPageTokens, 3220000));
+        const PromptPrefix wb_prompt{
+            .prefix_hashes = wb_hashes,
+            .max_tokens = static_cast<std::int32_t>(wb_hashes.size()) * kPageTokens,
+        };
+        const std::array<CacheKey, 1> disk_hit{KeyOf(wb_hashes[6], 0)};
+
+        BlockPool device{16, {1}};
+        BlockPool host{16, {1}};
+        BlockPool disk{16, {1}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, &disk,
+                                     /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                     /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        // Put pages 0..5 on Device and Host, and page 6 on Disk only.
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, 6 * kPageTokens);
+        REQUIRE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, std::span{wb_hashes}.first(6), adm->access_epoch, 0, 6 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        {
+            const auto hold = LinkHostChain(coord, wb_hashes);
+            for (std::size_t p = 0; p < 6; ++p) {
+                CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+                REQUIRE(hb);
+                REQUIRE(coord.Host().CacheHostBlock(hb, KeyOf(wb_hashes[p], 0), std::nullopt));
+            }
+            auto disk_batch =
+                coord.Disk().AcquireDiskBlocks(std::array<std::uint32_t, 1>{0}, std::array<std::int32_t, 1>{0});
+            REQUIRE(disk_batch.blocks.size() == 1u);
+            REQUIRE(disk_batch.blocks[0]);
+            coord.Disk().CacheDiskBlock(disk_batch.blocks[0], disk_hit[0], PrefixCacheIndex::CachedBlockMetadata{});
+        }
+        coord.Free(tables);
+
+        // max_blocks = 2 must reject (1 dest + 6 resident prefix pins = 7 > 2).
+        const auto too_small = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_blocks=*/2);
+        CHECK(too_small.keys.empty());
+
+        // max_blocks = 7 fits 1 dest + 6 prefix pins.
+        const auto ok = coord.Storage().ReserveDiskPrefix(wb_prompt, disk_hit, /*max_blocks=*/7);
+        REQUIRE(ok.keys.size() == 1u);
+        CHECK(ok.keys[0] == disk_hit[0]);
+        CHECK(ok.warm_host.size() == 6u);
+    }
+}
+
+TEST_CASE("SlruHostCache.MinimizeWithPrefixClosureScalesLinearlyForPureKvAndSegmentChains") {
+    // Regression test: MinimizeWithPrefixClosure must skip ancestor walks for
+    // single-node closed pure-KV sets (0 same-set ancestor steps) and index
+    // multi-node segment sets + memoize DevicePrefixCovers in O(N) rather than
+    // O(N^2).
+    {
+        constexpr int kPages = 200;
+        const std::vector<CacheGroupSpec> specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+        };
+        BlockPool device{8, {1}};
+        BlockPool host{kPages + 4, {1}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto hashes = HashPages(TokenRun(kPages * kPageTokens, 3230000));
+        const auto hold = LinkHostChain(coord, hashes);
+        ShadowOccupancy shadow{host, coord.Store().Groups()};
+        std::vector<TierEvictionPlanner::VictimSet> victims;
+        victims.reserve(kPages);
+        for (int p = 0; p < kPages; ++p) {
+            CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+            REQUIRE(hb);
+            const CacheKey key = KeyOf(hashes[static_cast<std::size_t>(p)], 0);
+            REQUIRE(coord.Host().CacheHostBlock(hb, key, std::nullopt));
+        }
+        // Build victims leaf-first (1 closed victim per page).
+        for (int p = kPages - 1; p >= 0; --p) {
+            const auto loc = coord.Store().LocationOf(host, 0, KeyOf(hashes[static_cast<std::size_t>(p)], 0));
+            REQUIRE(loc.has_value());
+            shadow.Remove(0, *loc);
+            victims.push_back(TierEvictionPlanner::VictimSet{.members = {{0, *loc}}});
+        }
+        auto demand = EmptyBlockDemands(coord.Store());
+        demand[0].blocks_by_bucket[0] = kPages / 2;
+        std::pmr::monotonic_buffer_resource scratch;
+        TierEvictionPlanner::MinimizePrefixClosureStats stats;
+        TierEvictionPlanner::MinimizeWithPrefixClosure(coord.Store(), host, shadow, victims, demand,
+                                                       /*seeded_locations=*/{}, &scratch, &stats);
+        CHECK(stats.same_set_ancestor_steps == 0u);
+        CHECK(stats.device_cover_steps == 0u);
+        CHECK(shadow.Fits(demand));
+        CHECK(victims.size() <= static_cast<std::size_t>(kPages / 2));
+    }
+
+    // Write-back hybrid chain covered on Device: multi-node segment victim +
+    // per-page closed victims must memoize DevicePrefixCovers and same-set
+    // ancestors in O(N).
+    {
+        constexpr int kPages = 128;
+        const std::vector<CacheGroupSpec> specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        };
+        BlockPool device{kPages * 2 + 8, {1, 1}};
+        BlockPool host{kPages * 2 + 8, {1, 1}};
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                     /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                     /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                     /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto hashes = HashPages(TokenRun(kPages * kPageTokens, 3240000));
+        std::vector<BlockTable> tables(2);
+        auto adm = AdmitForTest(coord, tables, kPages * kPageTokens);
+        REQUIRE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, kPages * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/true);
+        for (int p = 0; p < kPages; ++p) {
+            CacheBlockRef hf = coord.Host().AcquireHostBlock(0, 0);
+            REQUIRE(hf);
+            REQUIRE(coord.Host().CacheHostBlock(hf, KeyOf(hashes[static_cast<std::size_t>(p)], 0), std::nullopt));
+            CacheBlockRef hs = coord.Host().AcquireHostBlock(1, 0);
+            REQUIRE(hs);
+            REQUIRE(coord.Host().CacheHostBlock(hs, KeyOf(hashes[static_cast<std::size_t>(p)], 1), std::nullopt));
+        }
+
+        ShadowOccupancy shadow{host, coord.Store().Groups()};
+        std::vector<TierEvictionPlanner::VictimSet> victims;
+        // One multi-node segment set holding all State blocks + one Full per page.
+        TierEvictionPlanner::VictimSet multi_state_set;
+        for (int p = kPages - 1; p >= 0; --p) {
+            const auto loc_s = coord.Store().LocationOf(host, 1, KeyOf(hashes[static_cast<std::size_t>(p)], 1));
+            REQUIRE(loc_s.has_value());
+            shadow.Remove(1, *loc_s);
+            multi_state_set.members.push_back({1, *loc_s});
+        }
+        victims.push_back(std::move(multi_state_set));
+        for (int p = kPages - 1; p >= 0; --p) {
+            const auto loc_f = coord.Store().LocationOf(host, 0, KeyOf(hashes[static_cast<std::size_t>(p)], 0));
+            REQUIRE(loc_f.has_value());
+            shadow.Remove(0, *loc_f);
+            victims.push_back(TierEvictionPlanner::VictimSet{.members = {{0, *loc_f}}});
+        }
+        auto demand = EmptyBlockDemands(coord.Store());
+        demand[0].blocks_by_bucket[0] = 32;
+        std::pmr::monotonic_buffer_resource scratch;
+        TierEvictionPlanner::MinimizePrefixClosureStats stats;
+        TierEvictionPlanner::MinimizeWithPrefixClosure(coord.Store(), host, shadow, victims, demand,
+                                                       /*seeded_locations=*/{}, &scratch, &stats);
+        CHECK(stats.device_cover_steps <= static_cast<std::size_t>(kPages) * 2u);
+        CHECK(stats.same_set_ancestor_steps <= static_cast<std::size_t>(kPages) * 2u);
+        CHECK(shadow.Fits(demand));
+        coord.Free(tables);
+    }
+}
+
+TEST_CASE("SlruHostCache.WriteBackPublishMarksHostPrefixAndReusesDeviceBatchCoverageLinearly") {
+    // Regression test: under write-back Host SLRU, publishing an N-page chain
+    // in parent order must mark Host-complete boundaries verified incrementally
+    // (O(N) ancestor visits, not N*(N-1)/2) and reuse batch-local coverage for
+    // Device-only ancestors without polluting persistent Host verification.
+    constexpr int kPages = 128;
+    constexpr int kDevOnlyPrefix = 64;
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+    };
+    BlockPool device{kPages + 8, {1}};
+    BlockPool host{kPages * 2 + 8, {1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    // Part A: Cold Host-only N-page chain.
+    {
+        const auto hashes = HashPages(TokenRun(kPages * kPageTokens, 3250000));
+        const auto hold = LinkHostChain(coord, hashes);
+        CacheStore::PublishBatchContext batch;
+        for (int p = 0; p < kPages; ++p) {
+            CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+            REQUIRE(hb);
+            REQUIRE(
+                coord.Host().CacheHostBlock(hb, KeyOf(hashes[static_cast<std::size_t>(p)], 0), std::nullopt, &batch));
+            const BoundaryTree::Node* node =
+                coord.Store().Boundaries().Find(ContentHash{hashes[static_cast<std::size_t>(p)]});
+            REQUIRE(node != nullptr);
+            CHECK(coord.Store().Boundaries().IsHostClosedPrefixVerified(*node));
+        }
+        // Strictly linear: each page checks at most its immediate parent.
+        CHECK(batch.ancestor_visits <= static_cast<std::size_t>(kPages));
+    }
+
+    // Part B: Device-only prefix [0..63] + cold Host suffix [64..127] in one batch.
+    {
+        const auto hashes = HashPages(TokenRun(kPages * kPageTokens, 3260000));
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, kDevOnlyPrefix * kPageTokens);
+        REQUIRE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, std::span{hashes}.first(kDevOnlyPrefix), adm->access_epoch, 0,
+                                    kDevOnlyPrefix * kPageTokens, CacheBoundaryKind::kEndpoint,
+                                    /*stream_completed_to_host=*/false, /*publish_state=*/false);
+        const auto hold = LinkHostChain(coord, hashes);
+        CacheStore::PublishBatchContext batch;
+        for (int p = kDevOnlyPrefix; p < kPages; ++p) {
+            CacheBlockRef hb = coord.Host().AcquireHostBlock(0, 0);
+            REQUIRE(hb);
+            REQUIRE(
+                coord.Host().CacheHostBlock(hb, KeyOf(hashes[static_cast<std::size_t>(p)], 0), std::nullopt, &batch));
+            const BoundaryTree::Node* node =
+                coord.Store().Boundaries().Find(ContentHash{hashes[static_cast<std::size_t>(p)]});
+            REQUIRE(node != nullptr);
+            // Device-only prefix coverage must NOT leak into persistent Host
+            // verification marks.
+            CHECK_FALSE(coord.Store().Boundaries().IsHostClosedPrefixVerified(*node));
+        }
+        for (int p = 0; p < kDevOnlyPrefix; ++p) {
+            const BoundaryTree::Node* node =
+                coord.Store().Boundaries().Find(ContentHash{hashes[static_cast<std::size_t>(p)]});
+            REQUIRE(node != nullptr);
+            CHECK_FALSE(coord.Store().Boundaries().IsHostClosedPrefixVerified(*node));
+        }
+        // First suffix page walks kDevOnlyPrefix Device ancestors once; every
+        // subsequent suffix page hits `batch.covered` in O(1).
+        CHECK(batch.ancestor_visits <= static_cast<std::size_t>(kDevOnlyPrefix) + 4u);
+        coord.Free(tables);
+    }
+}
+
+TEST_CASE("SlruHostCache.DeferredWriteBackAckTagsSettledOpsAndFollowPublishedHandlesLargeBatches") {
+    // Regression test:
+    // 1. Out-of-order CompleteWriteBack tags each settled publication with its
+    //    originating op_id so Scheduler::handleEvent(WriteBackDone) updates
+    //    only retracted images waiting on that settled op_id.
+    // 2. RetractionImage::FollowPublished redirects matching L2 slots in O(N+M)
+    //    across large batches (> 8 publications) without touching unrelated slots.
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+    };
+    BlockPool device{16, {1}};
+    BlockPool host{16, {1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+    TierTransferManager transfers{coord};
+
+    const auto hashes = HashPages(TokenRun(2 * kPageTokens, 3270000));
+    std::vector<BlockTable> tables(1);
+
+    auto adm0 = AdmitForTest(coord, tables, kPageTokens);
+    REQUIRE(adm0.has_value());
+    CacheCompletedBlocksForTest(coord, tables, std::span{hashes}.first(1), adm0->access_epoch, 0, kPageTokens,
+                                CacheBoundaryKind::kChunk, /*stream_completed_to_host=*/true, /*publish_state=*/false);
+    const auto op1 = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+    REQUIRE(op1.has_value());
+
+    auto adm1 =
+        AdmitForTest(coord, tables, coord.Prober().ProbePrefix({}), GroupDemand{.extent = DenseGrowth{kPageTokens}});
+    REQUIRE(adm1.has_value());
+    CacheCompletedBlocksForTest(coord, tables, hashes, adm1->access_epoch, 1, 2 * kPageTokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/true,
+                                /*publish_state=*/false);
+    const auto op2 = transfers.StartPendingStores(StoreSourceGuard::kPinnedUntilAck, HostStoreCause::kPublication);
+    REQUIRE(op2.has_value());
+    REQUIRE(op1->op_id != op2->op_id);
+
+    // Defer op2 behind op1, then settle both on op1's ACK: each publication
+    // must carry its own originating op_id.
+    CHECK(transfers.CompleteWriteBack(op2->op_id).empty());
+    const auto settled = transfers.CompleteWriteBack(op1->op_id);
+    REQUIRE(settled.size() == 2u);
+    CHECK(settled[0].key == KeyOf(hashes[0], 0));
+    CHECK(settled[0].op_id == op1->op_id);
+    CHECK(settled[1].key == KeyOf(hashes[1], 0));
+    CHECK(settled[1].op_id == op2->op_id);
+    coord.Free(tables);
+
+    // Exercise the hash-indexed FollowPublished path (> 8 publications) with
+    // both matching and unrelated slots.
+    constexpr int kSlots = 64;
+    BlockPool large_dev{8, {1}};
+    BlockPool large_host{kSlots * 2 + 8, {1}};
+    auto large_coord = MakeCoordinator(specs, kPageTokens, large_dev, /*enable_l3_storage=*/false, &large_host,
+                                       /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                       /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                       /*checkpoint_retention_requests=*/0);
+    std::vector<HostPublication> large_pubs;
+    large_pubs.reserve(kSlots);
+    RetractionImage waiting_image;
+    waiting_image.tables.resize(1);
+    RetractionImage unrelated_image;
+    unrelated_image.tables.resize(1);
+    const auto large_hashes = HashPages(TokenRun((kSlots + 4) * kPageTokens, 3280000));
+    std::vector<CacheBlockRef> expected_redirects;
+    expected_redirects.reserve(kSlots);
+    for (int i = 0; i < kSlots; ++i) {
+        CacheBlockRef old_ref = large_coord.Host().AcquireHostBlock(0, 0);
+        CacheBlockRef new_ref = large_coord.Host().AcquireHostBlock(0, 0);
+        REQUIRE(old_ref);
+        REQUIRE(new_ref);
+        const CacheKey key = KeyOf(large_hashes[static_cast<std::size_t>(i)], 0);
+        waiting_image.tables[0].slots.push_back(ImageSlot{.slot_index = i, .block = old_ref, .key = key});
+        large_pubs.push_back(HostPublication{.key = key, .block = new_ref, .op_id = op2->op_id});
+        expected_redirects.push_back(new_ref);
+    }
+    const CacheBlockRef unrelated_orig = large_coord.Host().AcquireHostBlock(0, 0);
+    REQUIRE(unrelated_orig);
+    unrelated_image.tables[0].slots.push_back(
+        ImageSlot{.slot_index = 0, .block = unrelated_orig, .key = KeyOf(large_hashes[kSlots + 1], 0)});
+
+    waiting_image.FollowPublished(large_pubs);
+    unrelated_image.FollowPublished(large_pubs);
+    for (int i = 0; i < kSlots; ++i) {
+        CHECK(waiting_image.tables[0].slots[static_cast<std::size_t>(i)].block ==
+              expected_redirects[static_cast<std::size_t>(i)]);
+    }
+    CHECK(unrelated_image.tables[0].slots[0].block == unrelated_orig);
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace tokenspeed

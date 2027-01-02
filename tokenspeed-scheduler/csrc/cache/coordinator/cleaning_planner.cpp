@@ -1010,16 +1010,22 @@ private:
             return std::nullopt;
         }
         if (!exact_tie_seek) {
-            // Tiers without a tie-order index (LRU/GDS) skip an entire
-            // oversized epoch rather than reloading and re-filtering it every
-            // tick.
+            // Tiers without a tie-order index (LRU/GDS):
+            // 1. When an earlier rank finished in this tick, resume cleanly
+            //    after it without mid-rank filtering.
             if (last_completed_rank) {
                 return RepairScanResumeCursor{.rank = *last_completed_rank};
             }
-            if (last_seen_rank) {
+            // 2. Epoch 0 holds only demoted/superseded entries that are
+            //    ineligible for cleaning; skip an oversized epoch-0 bucket in
+            //    one tick instead of reloading and re-filtering it across
+            //    backoff cycles.
+            if (last_seen_rank && last_seen_rank->epoch == CacheStore::kDemotedAccessEpoch) {
                 return RepairScanResumeCursor{.rank = *last_seen_rank};
             }
-            return std::nullopt;
+            // 3. Otherwise a single nonzero epoch exhausted the budget and may
+            //    still contain repairable entries; fall through to resume
+            //    strictly after `last_candidate` within that epoch.
         }
         if (last_candidate) {
             return RepairScanResumeCursor{

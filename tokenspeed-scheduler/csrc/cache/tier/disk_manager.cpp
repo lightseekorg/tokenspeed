@@ -472,9 +472,10 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                             coordinator_.Store().Groups()[ticket.keys[b].group_id].Matcher().IsPrefixClosed();
                         return ca && !cb;
                     });
+                    CacheStore::PublishBatchContext batch;
                     for (const std::size_t i : order) {
                         if (!coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
-                                                                /*inherited_metadata=*/std::nullopt)) {
+                                                                /*inherited_metadata=*/std::nullopt, &batch)) {
                             ticket.host_blocks[i].reset();
                         }
                     }

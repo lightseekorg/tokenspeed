@@ -477,16 +477,26 @@ void Scheduler::handleEvent(const cache::WriteBackDone& event) {
     // expire with its record.
     const std::vector<HostPublication> published = tier_transfers_.CompleteWriteBack(event.op_id);
     // A retraction image's L2 leg: every suspended request that waited for
-    // this store (its own, or an earlier one carrying one of its keys)
-    // follows the Host entries as published, which may differ from the
-    // ticket's blocks it pinned when the index redirected a key to an entry
-    // an L3 prefetch landed first.
+    // a store settled by this ACK (the ACKed op itself, or any deferred Host
+    // SLRU op whose closed-prefix waiter just resolved) follows only that
+    // op's Host publications, avoiding scans over unrelated retracted images
+    // or unrelated blocks.
     if (!published.empty()) {
-        for (const std::unique_ptr<Request>& request : requests_) {
-            fsm::Retracted* retracted = request->GetIf<fsm::Retracted>();
-            if (retracted != nullptr) {
-                retracted->image.FollowPublished(published);
+        std::size_t run_begin = 0;
+        while (run_begin < published.size()) {
+            const std::uint32_t settled_op_id = published[run_begin].op_id;
+            std::size_t run_end = run_begin + 1;
+            while (run_end < published.size() && published[run_end].op_id == settled_op_id) {
+                ++run_end;
             }
+            const std::span<const HostPublication> op_slice{published.data() + run_begin, run_end - run_begin};
+            for (const std::unique_ptr<Request>& request : requests_) {
+                fsm::Retracted* retracted = request->GetIf<fsm::Retracted>();
+                if (retracted != nullptr && retracted->WaitsForStore(settled_op_id)) {
+                    retracted->image.FollowPublished(op_slice);
+                }
+            }
+            run_begin = run_end;
         }
     }
     if (storage_transfers_ && storage_allowed_) {

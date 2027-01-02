@@ -1222,8 +1222,9 @@ void CacheCoordinator::CacheWrittenHostBlocks(std::span<CacheBlockRef> blocks, s
             const bool cb = store_.Groups()[keys[b].group_id].Matcher().IsPrefixClosed();
             return ca && !cb;
         });
+        CacheStore::PublishBatchContext batch;
         for (const std::size_t i : order) {
-            host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt);
+            host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt, &batch);
         }
     } else {
         for (std::size_t i = 0; i < keys.size(); ++i) {

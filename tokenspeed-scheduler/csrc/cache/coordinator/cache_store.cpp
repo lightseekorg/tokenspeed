@@ -769,7 +769,8 @@ bool CacheStore::DevicePrefixCovers(const BoundaryTree::Node& node) const noexce
     return true;
 }
 
-bool CacheStore::HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree::Node* node) const noexcept {
+bool CacheStore::HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree::Node* node,
+                                         PublishBatchContext* batch) const noexcept {
     if (!UsesSlru() || !HasPrefixClosedGroups() || host_pool_ == nullptr) [[likely]] {
         return true;
     }
@@ -796,8 +797,17 @@ bool CacheStore::HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree
     // Every strict ancestor must hold all of its prefix-closed blocks on Host
     // (or on Device under write-back). In write-through, an already-complete
     // Host closed ancestor inductively guarantees its own ancestors are
-    // complete on Host as well (O(1) check).
+    // complete on Host as well (O(1) check). Under write-back, persistent
+    // Host-only verification marks and the optional batch-local coverage cache
+    // stop the walk in O(1) without leaking Device-only coverage into
+    // persistent BoundaryTree state.
     for (const BoundaryTree::Node* anc = node->parent; anc != nullptr; anc = anc->parent) {
+        if (batch != nullptr && batch->covered.contains(anc)) {
+            break;
+        }
+        if (batch != nullptr) {
+            ++batch->ancestor_visits;
+        }
         const std::int32_t anc_span = anc->tail_tokens > 0 ? anc->tail_tokens : prefix_granularity_;
         if (anc->boundary_tokens <= 0 || (anc->boundary_tokens > anc_span && anc->parent == nullptr)) {
             return false;
@@ -810,6 +820,9 @@ bool CacheStore::HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree
             (!write_back_evictions_ || boundary_tree_.IsHostClosedPrefixVerified(*anc))) {
             break;
         }
+    }
+    if (batch != nullptr && node->parent != nullptr) {
+        batch->covered.insert(node->parent);
     }
     if (!groups_[key.group_id].Matcher().IsPrefixClosed()) {
         if (!closed_covered(*node)) {

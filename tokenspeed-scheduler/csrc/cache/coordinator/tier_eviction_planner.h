@@ -400,17 +400,53 @@ public:
     // Victims are finalized in forest-topological order (ancestors before
     // descendants) using a max-heap on original victim index so independent
     // victims still restore newest-first.
+    struct MinimizePrefixClosureStats {
+        std::size_t same_set_ancestor_steps{0};
+        std::size_t device_cover_steps{0};
+    };
+
     template <typename ShadowLike>
     static void MinimizeWithPrefixClosure(
         const CacheStore& store, const BlockPool& pool, ShadowLike& shadow, std::vector<VictimSet>& victims,
         std::span<const BlockPlacementDemand> block_demands,
         std::span<const std::pair<std::uint32_t, CacheBlockLocation>> seeded_locations,
-        std::pmr::memory_resource* scratch) {
+        std::pmr::memory_resource* scratch, MinimizePrefixClosureStats* stats = nullptr) {
         if (victims.empty()) {
             return;
         }
         const std::vector<CacheGroup>& groups = store.Groups();
         const bool write_back = store.WritesBackEvictions();
+        FlatHashMap<const BoundaryTree::Node*, bool> device_cover_memo{scratch};
+        std::vector<const BoundaryTree::Node*> walk_scratch;
+        const auto device_prefix_covers = [&](const BoundaryTree::Node& node) -> bool {
+            if (!write_back) {
+                return false;
+            }
+            walk_scratch.clear();
+            bool covered = true;
+            for (const BoundaryTree::Node* anc = &node; anc != nullptr; anc = anc->parent) {
+                if (const bool* cached = device_cover_memo.Find(anc)) {
+                    covered = *cached;
+                    break;
+                }
+                if (stats != nullptr) {
+                    ++stats->device_cover_steps;
+                }
+                const std::int32_t span = anc->tail_tokens > 0 ? anc->tail_tokens : store.PrefixGranularity();
+                if (anc->boundary_tokens <= 0 || (anc->boundary_tokens > span && anc->parent == nullptr) ||
+                    anc->ClosedEntries(BoundaryTree::kDevice) < store.NumClosedBoundaryKeys(anc->tail_tokens)) {
+                    covered = false;
+                    walk_scratch.push_back(anc);
+                    break;
+                }
+                walk_scratch.push_back(anc);
+            }
+            for (const BoundaryTree::Node* visited : walk_scratch) {
+                device_cover_memo.TryEmplace(visited, covered);
+            }
+            return covered;
+        };
+
         FlatHashMap<const BoundaryTree::Node*, std::int32_t> seeded_counts{scratch};
         FlatHashSet<const BoundaryTree::Node*> seeded_broken_nodes{scratch};
         for (const auto& [group_id, location] : seeded_locations) {
@@ -420,7 +456,7 @@ public:
             }
             std::int32_t& count = *seeded_counts.TryEmplace(node, 0).first;
             ++count;
-            const bool dev_covered = write_back && store.DevicePrefixCovers(*node);
+            const bool dev_covered = device_prefix_covers(*node);
             if ((groups[group_id].Matcher().IsPrefixClosed() && !dev_covered) ||
                 (count >= node->Entries(BoundaryTree::kHost) && node->PendingHostStores() == 0 &&
                  !(dev_covered && node->Entries(BoundaryTree::kHost) == node->ClosedEntries(BoundaryTree::kHost)))) {
@@ -438,6 +474,8 @@ public:
             std::size_t pending_closed_sets{0};
             std::size_t pending_nonclosed_sets{0};
             std::size_t parent_victim_node{kNoNode};
+            std::size_t ref_stamp{kNoNode};
+            std::size_t ref_pos{0};
             bool device_covered{false};
             bool parent_broken{false};
             bool closed_evicted{false};
@@ -472,7 +510,7 @@ public:
             const std::size_t idx = node_states.size();
             node_states.push_back(NodeState{
                 .node = node,
-                .device_covered = write_back && store.DevicePrefixCovers(*node),
+                .device_covered = device_prefix_covers(*node),
                 .closed_evicted = seeded_broken_nodes.contains(node),
             });
             node_to_idx.TryEmplace(node, idx);
@@ -494,13 +532,14 @@ public:
                 const std::size_t u = intern_node(node);
                 ++node_states[u].total_victim_entries;
                 const bool is_closed = groups[m.group_id].Matcher().IsPrefixClosed();
-                auto it =
-                    std::ranges::find_if(info.node_refs, [u](const SetNodeRef& ref) { return ref.node_idx == u; });
-                if (it != info.node_refs.end()) {
-                    ++it->member_count;
-                    it->has_closed = it->has_closed || is_closed;
-                    it->has_nonclosed = it->has_nonclosed || !is_closed;
+                if (node_states[u].ref_stamp == s) {
+                    SetNodeRef& existing = info.node_refs[node_states[u].ref_pos];
+                    ++existing.member_count;
+                    existing.has_closed = existing.has_closed || is_closed;
+                    existing.has_nonclosed = existing.has_nonclosed || !is_closed;
                 } else {
+                    node_states[u].ref_stamp = s;
+                    node_states[u].ref_pos = info.node_refs.size();
                     info.node_refs.push_back(SetNodeRef{
                         .node_idx = u, .member_count = 1, .has_closed = is_closed, .has_nonclosed = !is_closed});
                 }
@@ -527,7 +566,6 @@ public:
         // `seeded_broken_nodes`, memoizing intermediate non-victim nodes so
         // gap walks stay linear across the whole call.
         FlatHashMap<const BoundaryTree::Node*, std::size_t> anc_memo{scratch};
-        std::vector<const BoundaryTree::Node*> walk_scratch;
         const auto resolve_nearest_ancestor = [&](const BoundaryTree::Node* start) -> std::size_t {
             walk_scratch.clear();
             std::size_t resolved = kNoNode;
@@ -544,7 +582,7 @@ public:
                     resolved = *cached;
                     break;
                 }
-                if (anc->ClosedEntries(BoundaryTree::kHost) > 0 || (write_back && store.DevicePrefixCovers(*anc))) {
+                if (anc->ClosedEntries(BoundaryTree::kHost) > 0 || device_prefix_covers(*anc)) {
                     resolved = kNoNode;
                     break;
                 }
@@ -566,43 +604,77 @@ public:
             }
         }
 
+        std::vector<std::size_t> in_set_stamp;
+        std::vector<std::size_t> anc_in_set_stamp;
+        std::vector<std::uint8_t> anc_in_set_val;
+        std::vector<std::size_t> anc_walk_indices;
+        const auto has_ancestor_in_multi_set = [&](std::size_t s, std::size_t u) -> bool {
+            if (anc_in_set_stamp.empty()) {
+                anc_in_set_stamp.assign(node_states.size(), kNoNode);
+                anc_in_set_val.assign(node_states.size(), 0);
+            }
+            anc_walk_indices.clear();
+            bool found = false;
+            for (std::size_t cur_anc = node_states[u].parent_victim_node; cur_anc != kNoNode;
+                 cur_anc = node_states[cur_anc].parent_victim_node) {
+                if (stats != nullptr) {
+                    ++stats->same_set_ancestor_steps;
+                }
+                if (in_set_stamp[cur_anc] == s) {
+                    found = true;
+                    break;
+                }
+                if (anc_in_set_stamp[cur_anc] == s) {
+                    found = anc_in_set_val[cur_anc] != 0;
+                    break;
+                }
+                anc_walk_indices.push_back(cur_anc);
+            }
+            for (const std::size_t visited : anc_walk_indices) {
+                anc_in_set_stamp[visited] = s;
+                anc_in_set_val[visited] = found ? 1 : 0;
+            }
+            return found;
+        };
+
         for (std::size_t s = 0; s < victims.size(); ++s) {
             if (victims[s].members.empty()) {
                 continue;
             }
             SetInfo& info = set_infos[s];
+            const bool multi_node_set = info.node_refs.size() > 1;
+            if (multi_node_set) {
+                if (in_set_stamp.empty()) {
+                    in_set_stamp.assign(node_states.size(), kNoNode);
+                }
+                for (const SetNodeRef& ref : info.node_refs) {
+                    in_set_stamp[ref.node_idx] = s;
+                }
+            }
             for (const SetNodeRef& ref : info.node_refs) {
                 const std::size_t u = ref.node_idx;
                 // A non-closed set on `u` waits for `u`'s closed victim sets to
                 // finalize when `u` is not Device-covered (under write-back, a
                 // Device-covered boundary's closed eviction does not invalidate
-                // its Host non-closed blocks). Skip the edge if `s` already
-                // contains an ancestor of `u` (which `u`'s closed sets depend
-                // on) so multi-node segment victims stay acyclic.
-                bool has_ancestor_in_same_set = false;
-                for (std::size_t cur_anc = node_states[u].parent_victim_node; cur_anc != kNoNode;
-                     cur_anc = node_states[cur_anc].parent_victim_node) {
-                    if (std::ranges::any_of(info.node_refs,
-                                            [cur_anc](const SetNodeRef& other) { return other.node_idx == cur_anc; })) {
-                        has_ancestor_in_same_set = true;
-                        break;
-                    }
-                }
-                if (!ref.has_closed && !node_states[u].device_covered && !has_ancestor_in_same_set &&
-                    node_states[u].pending_closed_sets > 0) {
-                    auto& same_deps = node_states[u].same_node_nonclosed_sets;
-                    if (same_deps.empty() || same_deps.back() != s) {
-                        same_deps.push_back(s);
-                        ++info.pending_parent_nodes;
+                // its Host non-closed blocks). For multi-node segment victims,
+                // skip the edge if `s` already contains an ancestor of `u`
+                // (which `u`'s closed sets depend on) so dependencies stay
+                // acyclic.
+                if (!ref.has_closed && !node_states[u].device_covered && node_states[u].pending_closed_sets > 0) {
+                    const bool has_ancestor_in_same_set = multi_node_set && has_ancestor_in_multi_set(s, u);
+                    if (!has_ancestor_in_same_set) {
+                        auto& same_deps = node_states[u].same_node_nonclosed_sets;
+                        if (same_deps.empty() || same_deps.back() != s) {
+                            same_deps.push_back(s);
+                            ++info.pending_parent_nodes;
+                        }
                     }
                 }
                 const std::size_t anc = node_states[u].parent_victim_node;
                 if (anc == kNoNode) {
                     continue;
                 }
-                const bool same_set = std::ranges::any_of(
-                    info.node_refs, [anc](const SetNodeRef& other) { return other.node_idx == anc; });
-                if (same_set) {
+                if (multi_node_set && in_set_stamp[anc] == s) {
                     continue;
                 }
                 auto& dep_sets = node_states[anc].dependent_sets;

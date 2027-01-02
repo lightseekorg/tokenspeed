@@ -239,11 +239,22 @@ public:
     }
     // The number of prefix-closed keys one boundary holds (ForEachClosedBoundaryKey).
     std::int32_t NumClosedBoundaryKeys(std::int32_t tail_tokens) const;
+    // Batch-local coverage cache for Host SLRU multi-block publishes (e.g.
+    // write-back segments, Disk/L3 reads, retraction ACKs). Memoizes ancestors
+    // already confirmed covered (on Host or Device) within one publication
+    // loop so Device-backed prefixes stay O(N) without polluting persistent
+    // Host-only verification marks in BoundaryTree.
+    struct PublishBatchContext {
+        std::unordered_set<const BoundaryTree::Node*> covered;
+        std::size_t ancestor_visits{0};
+    };
+
     // Centralized Host SLRU prefix-closure enforcement predicates and full
     // audit check (all no-ops / empty when Host SLRU or prefix-closed groups
     // are disabled).
     bool DevicePrefixCovers(const BoundaryTree::Node& node) const noexcept;
-    bool HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree::Node* node) const noexcept;
+    bool HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree::Node* node,
+                                 PublishBatchContext* batch = nullptr) const noexcept;
     bool HostPrefixAllowsEvict(std::uint32_t group_id, CacheBlockLocation location) const noexcept;
     std::vector<std::string> HostPrefixClosureViolations() const;
 
