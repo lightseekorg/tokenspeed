@@ -782,6 +782,7 @@ TEST_CASE("PendingPrefixStoreTest.PendingHostStoreMoveResetAndSelfAssignment") {
     CHECK(fixture.store.PendingHostKeys().contains(key_a));
 
     CacheStore::PendingHostStore moved{std::move(first)};
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     CHECK_FALSE(static_cast<bool>(first));
     REQUIRE(static_cast<bool>(moved));
     CHECK(&moved.node() == &link_a.node());
@@ -802,6 +803,7 @@ TEST_CASE("PendingPrefixStoreTest.PendingHostStoreMoveResetAndSelfAssignment") {
     // Move-assigning over an active hold settles the overwritten key and keeps the incoming key.
     CacheStore::PendingHostStore second = fixture.store.HoldPendingHostStore(link_b.node(), key_b, /*reserved=*/false);
     moved = std::move(second);
+    // NOLINTNEXTLINE(bugprone-use-after-move): checks the moved-from state
     CHECK_FALSE(static_cast<bool>(second));
     REQUIRE(static_cast<bool>(moved));
     CHECK(&moved.node() == &link_b.node());

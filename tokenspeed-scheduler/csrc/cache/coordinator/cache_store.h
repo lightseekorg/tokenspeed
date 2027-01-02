@@ -23,10 +23,11 @@
 // CacheStore: the cache's structure. It owns the cache groups (each one's
 // allocator, prefix index and matcher), their token geometry and match order,
 // the boundary tree and checkpoint tree every group's index entries hold
-// nodes of, the active-parent gauge, and the facts the group specs fix. It
-// references the Device, Host, Disk and snapshot pools. The coordinator and its
-// components work on it through this interface. Built once; never moves,
-// since index entries point at its trees.
+// nodes of, the active-parent gauge, pending Host store registrations
+// (`PendingHostStore`), and the facts the group specs fix. It references the
+// Device, Host, Disk and snapshot pools. The coordinator and its components
+// work on it through this interface. Built once; never moves, since index
+// entries point at its trees.
 
 #include <algorithm>
 #include <cstddef>

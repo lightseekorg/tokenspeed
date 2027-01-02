@@ -1632,8 +1632,9 @@ clock, with each request carrying its issued epoch.
 
 Its state lives in components it composes, each behind its own interface:
 `CacheStore` (`cache_store.h`) owns the cache's structure -- the groups, their
-geometry and match order, the boundary and checkpoint trees, the facts the
-group specs fix -- with the group geometry queries over them; `CacheEvictor`
+geometry and match order, the boundary and checkpoint trees, pending Host store
+registrations (`PendingHostStore`), and the facts the group specs fix -- with
+the group geometry queries over them; `CacheEvictor`
 (`cache_evictor.h`) is how an entry leaves any tier's index, with the
 write-back records Device evictions leave, the eviction counters, and the GDS
 rank worker lifecycle (configuration, planning-round synchronization,

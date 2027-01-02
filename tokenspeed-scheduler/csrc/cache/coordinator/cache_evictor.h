@@ -24,9 +24,8 @@
 // planned victims with their cascades, one entry alone, a tail's blocks
 // together; on the Host and the Disk an entry with its State siblings --
 // together with the write-back records Device evictions leave for the plan's
-// drain (the segments, the keys on their way to the Host), the eviction
-// counters of all tiers, and the GDS rank worker lifecycle (configuration,
-// planning-round synchronization, statistics, and shutdown). Choosing victims
+// drain (the segments), the eviction counters of all tiers, and the GDS rank
+// worker lifecycle (configuration, planning-round synchronization, statistics, and shutdown). Choosing victims
 // stays with the planners (DeviceEvictionPlanner, Host placement, GDS
 // planners). It works on the CacheStore it is given.
 
