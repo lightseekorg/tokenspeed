@@ -34,7 +34,10 @@ takes precedence on NVIDIA. Not built here: the device-chain ops, which need
 device-side graph launch.
 ``policy_select_verify`` registers for AMD only; its fixed summation order
 (column means, then a blocked prefix sum) is spelled out on
-``triton_eagle_harness_policy_select_verify``.
+``triton_eagle_harness_policy_select_verify``. So do the compact tree verify
+ops (``tree_reject_sample_compact``, ``residual_sample_compact``), which read
+each row's target as a table of its kept tokens: NVIDIA keeps the CUDA
+build's dense verify.
 """
 
 from __future__ import annotations
@@ -64,7 +67,9 @@ __all__ = [
     "triton_eagle_harness_policy_select_verify",
     "triton_eagle_harness_sample_children",
     "triton_eagle_harness_tree_reject_sample",
+    "triton_eagle_harness_tree_reject_sample_compact",
     "triton_eagle_harness_residual_sample",
+    "triton_eagle_harness_residual_sample_compact",
     "triton_eagle_harness_publish_draft_q",
 ]
 
@@ -1067,6 +1072,48 @@ def triton_eagle_harness_tree_reject_sample(
     last accepted node's probas row). Grid: one program per node, then one
     per request for the path.
     """
+    _tree_reject_sample(
+        probas,
+        None,
+        probas.size(1),
+        tokens,
+        parents,
+        q_rows,
+        q_slot,
+        q_pos,
+        q_store,
+        qid_store,
+        coins,
+        top_ks,
+        argmax,
+        path,
+        predicts,
+        accept_length,
+        last_row,
+    )
+
+
+def _tree_reject_sample(
+    probas: torch.Tensor,
+    table_ids: torch.Tensor | None,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    parents: torch.Tensor,
+    q_rows: torch.Tensor | None,
+    q_slot: torch.Tensor,
+    q_pos: torch.Tensor,
+    q_store: torch.Tensor,
+    qid_store: torch.Tensor,
+    coins: torch.Tensor,
+    top_ks: torch.Tensor,
+    argmax: torch.Tensor,
+    path: torch.Tensor,
+    predicts: torch.Tensor,
+    accept_length: torch.Tensor,
+    last_row: torch.Tensor,
+) -> None:
+    """``triton_eagle_harness_tree_reject_sample`` over dense target rows
+    (``table_ids`` None) or compact ones (``..._compact``)."""
     if not (probas.stride(1) == 1 and coins.stride(1) == 1):
         raise ValueError("eagle_harness_tree_reject_sample: unit column strides")
     batch_size, num_nodes = tokens.shape
@@ -1109,6 +1156,7 @@ def triton_eagle_harness_tree_reject_sample(
     # Each node's accepted child goes to the path rows, which the walk then rewrites.
     _sampled._tree_reject_nodes_kernel[(batch_size, num_nodes)](
         probas,
+        table_ids if table_ids is not None else probas,
         probas.stride(0),
         tokens,
         parents,
@@ -1125,11 +1173,13 @@ def triton_eagle_harness_tree_reject_sample(
         num_nodes,
         q_store.size(1),
         q_store.size(2),
-        probas.size(1),
+        vocab_size,
         HAS_Q=q_rows is not None,
         N_PAD=n_pad,
         BLOCK_NC=max(triton.next_power_of_2(q_store.size(2)), 2),
         BLOCK_V=1024,
+        COMPACT=table_ids is not None,
+        TBL_PAD=probas.size(1) if table_ids is not None else 1,
     )
     _sampled._tree_reject_path_kernel[(batch_size,)](
         tokens,
@@ -1139,6 +1189,65 @@ def triton_eagle_harness_tree_reject_sample(
         last_row,
         num_nodes,
         N_PAD=n_pad,
+    )
+
+
+@register_kernel(
+    "sampling",
+    "eagle_harness_tree_reject_sample_compact",
+    name="triton_eagle_harness_tree_reject_sample_compact",
+    solution="triton",
+    capability=_AMD,
+    signatures=frozenset({format_signature()}),
+    priority=Priority.PORTABLE,
+)
+def triton_eagle_harness_tree_reject_sample_compact(
+    table_probs: torch.Tensor,
+    table_ids: torch.Tensor,
+    vocab_size: int,
+    tokens: torch.Tensor,
+    parents: torch.Tensor,
+    q_rows: torch.Tensor | None,
+    q_slot: torch.Tensor,
+    q_pos: torch.Tensor,
+    q_store: torch.Tensor,
+    qid_store: torch.Tensor,
+    coins: torch.Tensor,
+    top_ks: torch.Tensor,
+    argmax: torch.Tensor,
+    path: torch.Tensor,
+    predicts: torch.Tensor,
+    accept_length: torch.Tensor,
+    last_row: torch.Tensor,
+) -> None:
+    """``triton_eagle_harness_tree_reject_sample`` against compact target
+    rows: ``table_ids`` (int32 ``[rows, T]``, ``T`` a power of two) lists the
+    ids each row's target may hold mass at in ascending order (int32 max
+    past them), ``table_probs`` (fp32, same shape and strides) their
+    probabilities; the target is 0 at every other id below ``vocab_size``
+    (the dense rows' width). The accept decisions are the dense op's on the
+    equivalent dense rows, bit for bit, and the rejected rows are rewritten
+    in the table. Registered for AMD only.
+    """
+    _check_table(table_probs, table_ids, "eagle_harness_tree_reject_sample_compact")
+    _tree_reject_sample(
+        table_probs,
+        table_ids,
+        vocab_size,
+        tokens,
+        parents,
+        q_rows,
+        q_slot,
+        q_pos,
+        q_store,
+        qid_store,
+        coins,
+        top_ks,
+        argmax,
+        path,
+        predicts,
+        accept_length,
+        last_row,
     )
 
 
@@ -1168,6 +1277,32 @@ def triton_eagle_harness_residual_sample(
     ``coins[b] * sum(row)`` (fp32 coins; the row needs no normalization).
     Grid: one program per request, two passes over the row.
     """
+    _residual_sample(
+        probas,
+        None,
+        last_row,
+        coins,
+        top_ks,
+        argmax,
+        accept_length,
+        predicts,
+        num_nodes,
+    )
+
+
+def _residual_sample(
+    probas: torch.Tensor,
+    table_ids: torch.Tensor | None,
+    last_row: torch.Tensor,
+    coins: torch.Tensor,
+    top_ks: torch.Tensor,
+    argmax: torch.Tensor,
+    accept_length: torch.Tensor,
+    predicts: torch.Tensor,
+    num_nodes: int,
+) -> None:
+    """``triton_eagle_harness_residual_sample`` over dense target rows
+    (``table_ids`` None) or compact ones (``..._compact``)."""
     if probas.stride(1) != 1:
         raise ValueError("eagle_harness_residual_sample: unit column stride")
     batch_size = last_row.size(0)
@@ -1190,6 +1325,7 @@ def triton_eagle_harness_residual_sample(
         return
     _sampled._residual_sample_kernel[(batch_size,)](
         probas,
+        table_ids if table_ids is not None else probas,
         probas.stride(0),
         last_row,
         coins,
@@ -1200,7 +1336,66 @@ def triton_eagle_harness_residual_sample(
         num_nodes,
         probas.size(1),
         BLOCK_V=4096,
+        COMPACT=table_ids is not None,
+        TBL_PAD=probas.size(1) if table_ids is not None else 1,
     )
+
+
+@register_kernel(
+    "sampling",
+    "eagle_harness_residual_sample_compact",
+    name="triton_eagle_harness_residual_sample_compact",
+    solution="triton",
+    capability=_AMD,
+    signatures=frozenset({format_signature()}),
+    priority=Priority.PORTABLE,
+)
+def triton_eagle_harness_residual_sample_compact(
+    table_probs: torch.Tensor,
+    table_ids: torch.Tensor,
+    last_row: torch.Tensor,
+    coins: torch.Tensor,
+    top_ks: torch.Tensor,
+    argmax: torch.Tensor,
+    accept_length: torch.Tensor,
+    predicts: torch.Tensor,
+    num_nodes: int,
+) -> None:
+    """``triton_eagle_harness_residual_sample`` from compact target rows
+    (``triton_eagle_harness_tree_reject_sample_compact``): the same
+    inverse-CDF draw in id order, its sums taken over the table in one
+    block, so a coin within fp32 rounding of an entry's cumulative bound
+    may pick a neighbouring entry. Registered for AMD only.
+    """
+    _check_table(table_probs, table_ids, "eagle_harness_residual_sample_compact")
+    _residual_sample(
+        table_probs,
+        table_ids,
+        last_row,
+        coins,
+        top_ks,
+        argmax,
+        accept_length,
+        predicts,
+        num_nodes,
+    )
+
+
+def _check_table(probs: torch.Tensor, ids: torch.Tensor, op: str) -> None:
+    """A compact target table: int32 ids and fp32 probabilities of one shape
+    and strides, unit column stride, a power-of-two width."""
+    width = ids.size(-1)
+    if not (
+        ids.dtype == torch.int32
+        and probs.dtype == torch.float32
+        and ids.dim() == 2
+        and probs.shape == ids.shape
+        and probs.stride() == ids.stride()
+        and ids.stride(1) == 1
+        and width > 0
+        and width & (width - 1) == 0
+    ):
+        raise ValueError(f"{op}: int32 ids and fp32 probs of one [rows, 2**k] layout")
 
 
 @register_kernel(

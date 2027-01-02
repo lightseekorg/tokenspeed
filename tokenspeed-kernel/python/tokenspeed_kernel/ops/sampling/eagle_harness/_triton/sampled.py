@@ -229,7 +229,8 @@ def _next_child(parents, idx, n, node, after):
     ]
 )
 def _tree_reject_nodes_kernel(
-    probas_ptr,  # fp32 [rows >= bs * n, vocab], unit column stride
+    probas_ptr,  # fp32 [rows >= bs * n, vocab] (COMPACT: [rows, TBL_PAD]), unit column stride
+    table_ids_ptr,  # int32 [rows, TBL_PAD], probas' strides (COMPACT)
     probas_stride,
     tokens_ptr,  # int32 [bs, n]
     parents_ptr,  # int32 [bs, n]
@@ -251,9 +252,16 @@ def _tree_reject_nodes_kernel(
     N_PAD: tl.constexpr,
     BLOCK_NC: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    COMPACT: tl.constexpr,
+    TBL_PAD: tl.constexpr,
 ):
     """Picks node ``node`` of request ``b``'s accepted child (one program
     each), rewriting the node's target row where it rejects.
+
+    A ``COMPACT`` row is a table of the ``TBL_PAD`` ids its target may hold
+    mass at (``table_ids``, ascending, int32 max past them) and their
+    probabilities (``probas``); the target is 0 at every other id. Lookups
+    and rewrites go through the table, with the dense row's arithmetic.
 
     * sampled (the first child has a q slot): recursive rejection. Child
       ``x`` at q position ``pos`` is accepted when ``coin * q_i * z <
@@ -278,6 +286,7 @@ def _tree_reject_nodes_kernel(
         parents = tl.load(parents_ptr + tree + idx, mask=idx < num_nodes, other=-2)
         row = tree + node
         p_row = probas_ptr + row * probas_stride
+        t_row = table_ids_ptr + row * probas_stride
         child = _next_child(parents, idx, num_nodes, node, node)
         accepted = tl.full((), -1, tl.int32)
         greedy = tl.load(top_ks_ptr + row) == 1
@@ -294,7 +303,16 @@ def _tree_reject_nodes_kernel(
             q = tl.load(q_store_ptr + store_row + j, mask=j < nc, other=0.0)
             ids = tl.load(qid_store_ptr + store_row + j, mask=j < nc, other=0)
             live = (j < nc) & (q > 0.0)
-            p = tl.load(p_row + ids, mask=live, other=0.0)
+            if COMPACT:
+                # A candidate's p' is its table entry, or 0 off the table.
+                k = tl.arange(0, TBL_PAD)
+                tbl_ids = tl.load(t_row + k)
+                hit = live[:, None] & (ids[:, None] == tbl_ids[None, :])
+                at_k = tl.sum(tl.where(hit, k[None, :], 0), axis=1)
+                listed = tl.sum(hit.to(tl.int32), axis=1) > 0
+                p = tl.load(p_row + at_k, mask=listed, other=0.0)
+            else:
+                p = tl.load(p_row + ids, mask=live, other=0.0)
             q_left = tl.sum(tl.where(live, q, 0.0))
             z_out = tl.maximum(1.0 - tl.sum(p), 0.0)
             in_vocab = (ids >= 0) & (ids < vocab)
@@ -343,17 +361,36 @@ def _tree_reject_nodes_kernel(
                             q_left = q_sum
                             rejected = rejected | at
                 child = nxt
-            tl.store(p_row + ids, p, mask=live)
+            if COMPACT:
+                # Off the table p' stays 0 through the rejections.
+                tl.store(p_row + at_k, p, mask=listed)
+            else:
+                tl.store(p_row + ids, p, mask=live)
             if vanished:
                 # Bonus = the target's argmax: untouched entries keep target values (rare, so scanned).
                 tl.debug_barrier()
-                for start in range(0, vocab, BLOCK_V):
-                    v_idx = start + tl.arange(0, BLOCK_V)
-                    v_ok = v_idx < vocab
-                    v = tl.load(p_row + v_idx, mask=v_ok, other=0.0)
-                    best_v, best_i = _argmax_fold(v, v_idx, v_ok, best_v, best_i)
-                tl.debug_barrier()
-                tl.store(p_row + best_i, 1.0)
+                if COMPACT:
+                    tbl_v = tl.load(p_row + k)
+                    best_v, best_i = _argmax_fold(
+                        tbl_v, tbl_ids, tbl_ids < vocab, best_v, best_i
+                    )
+                    tl.debug_barrier()
+                    if (best_v > 0.0) | (best_v != best_v):
+                        # The zeros off the table pass neither a positive nor a NaN entry.
+                        at = tl.min(tl.where(tbl_ids == best_i, k, TBL_PAD))
+                        tl.store(p_row + at, 1.0, mask=at < TBL_PAD)
+                    else:
+                        # An all-zero row: its first argmax is id 0, first in id order.
+                        tl.store(t_row, 0)
+                        tl.store(p_row, 1.0)
+                else:
+                    for start in range(0, vocab, BLOCK_V):
+                        v_idx = start + tl.arange(0, BLOCK_V)
+                        v_ok = v_idx < vocab
+                        v = tl.load(p_row + v_idx, mask=v_ok, other=0.0)
+                        best_v, best_i = _argmax_fold(v, v_idx, v_ok, best_v, best_i)
+                    tl.debug_barrier()
+                    tl.store(p_row + best_i, 1.0)
         elif greedy:
             best = tl.load(argmax_ptr + row)
             tokens = tl.load(tokens_ptr + tree + idx, mask=idx < num_nodes, other=0)
@@ -362,21 +399,36 @@ def _tree_reject_nodes_kernel(
             accepted = tl.where(c < num_nodes, c, -1)
         else:
             total = tl.full((), 1.0, tl.float32)
+            if COMPACT:
+                # The row stays in registers (a later sibling may hold the
+                # same token), as bits: a lookup sums one entry's bits.
+                k = tl.arange(0, TBL_PAD)
+                tbl_ids = tl.load(t_row + k)
+                tbl_v = tl.load(p_row + k).to(tl.int32, bitcast=True)
             while child >= 0:
                 nxt = _next_child(parents, idx, num_nodes, node, child)
                 token = tl.load(tokens_ptr + tree + child)
                 if (token >= 0) & (token < vocab):
-                    p_child = tl.load(p_row + token)
+                    if COMPACT:
+                        p_child = tl.sum(tl.where(tbl_ids == token, tbl_v, 0))
+                        p_child = p_child.to(tl.float32, bitcast=True)
+                    else:
+                        p_child = tl.load(p_row + token)
                     coin = tl.load(coins_ptr + b64 * coins_stride + child)
                     if (p_child > 0.0) & (coin * total < p_child):
                         accepted = child
                         nxt = -1
                     else:
                         total = tl.maximum(total - p_child, 0.0)
-                        tl.store(p_row + token, 0.0)
-                        # A later sibling may hold the same token.
-                        tl.debug_barrier()
+                        if COMPACT:
+                            tbl_v = tl.where(tbl_ids == token, 0, tbl_v)
+                        else:
+                            tl.store(p_row + token, 0.0)
+                            # A later sibling may hold the same token.
+                            tl.debug_barrier()
                 child = nxt
+            if COMPACT:
+                tl.store(p_row + k, tbl_v.to(tl.float32, bitcast=True))
         tl.store(accepted_ptr + tree + node, accepted)
 
 
@@ -416,6 +468,7 @@ def _tree_reject_path_kernel(
 @triton.jit(do_not_specialize=["probas_stride", "num_nodes", "vocab"])
 def _residual_sample_kernel(
     probas_ptr,
+    table_ids_ptr,
     probas_stride,
     last_row_ptr,
     coins_ptr,  # fp32 [bs]
@@ -426,12 +479,15 @@ def _residual_sample_kernel(
     num_nodes,
     vocab,
     BLOCK_V: tl.constexpr,
+    COMPACT: tl.constexpr,
+    TBL_PAD: tl.constexpr,
 ):
     """Request ``b``'s bonus token, at its last predicts entry: the argmax of
     a greedy row, else the inverse-CDF draw of ``coin * sum(row)`` from the
     last accepted row (unnormalized): the first positive entry whose
     cumulative mass passes it, or the last positive entry when rounding
-    leaves the target past every entry."""
+    leaves the target past every entry. A ``COMPACT`` row is a table in id
+    order (``_tree_reject_nodes_kernel``), its entries summed in one block."""
     b = tl.program_id(0)
     row = tl.load(last_row_ptr + b)
     out = predicts_ptr + b.to(tl.int64) * num_nodes + tl.load(accept_length_ptr + b) - 1
@@ -439,26 +495,38 @@ def _residual_sample_kernel(
         tl.store(out, tl.load(argmax_ptr + row).to(tl.int32))
     else:
         p_row = probas_ptr + row * probas_stride
-        total = tl.zeros((), tl.float32)
-        last = tl.full((), -1, tl.int32)
-        for start in range(0, vocab, BLOCK_V):
-            v_idx = start + tl.arange(0, BLOCK_V)
-            v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
-            total += tl.sum(v)
-            last = tl.maximum(last, tl.max(tl.where(v > 0.0, v_idx, -1)))
-        target = tl.load(coins_ptr + b) * total
-        token = tl.full((), -1, tl.int32)
-        acc = tl.zeros((), tl.float32)
-        start = tl.full((), 0, tl.int32)
-        while (token < 0) & (start < vocab):
-            v_idx = start + tl.arange(0, BLOCK_V)
-            v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
-            cum = acc + tl.cumsum(v, 0)
-            hit = (cum > target) & (v > 0.0)
-            first = tl.min(tl.where(hit, v_idx, vocab))
-            token = tl.where(first < vocab, first, -1)
-            acc += tl.sum(v)
-            start += BLOCK_V
+        if COMPACT:
+            k = tl.arange(0, TBL_PAD)
+            v_idx = tl.load(table_ids_ptr + row * probas_stride + k)
+            v = tl.load(p_row + k)
+            total = tl.sum(v)
+            last = tl.max(tl.where(v > 0.0, v_idx, -1))
+            target = tl.load(coins_ptr + b) * total
+            hit = (tl.cumsum(v, 0) > target) & (v > 0.0)
+            # ``vocab`` holds the table width here; listed ids may pass it.
+            first = tl.min(tl.where(hit, v_idx, 2147483647))
+            token = tl.where(first < 2147483647, first, -1)
+        else:
+            total = tl.zeros((), tl.float32)
+            last = tl.full((), -1, tl.int32)
+            for start in range(0, vocab, BLOCK_V):
+                v_idx = start + tl.arange(0, BLOCK_V)
+                v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
+                total += tl.sum(v)
+                last = tl.maximum(last, tl.max(tl.where(v > 0.0, v_idx, -1)))
+            target = tl.load(coins_ptr + b) * total
+            token = tl.full((), -1, tl.int32)
+            acc = tl.zeros((), tl.float32)
+            start = tl.full((), 0, tl.int32)
+            while (token < 0) & (start < vocab):
+                v_idx = start + tl.arange(0, BLOCK_V)
+                v = tl.load(p_row + v_idx, mask=v_idx < vocab, other=0.0)
+                cum = acc + tl.cumsum(v, 0)
+                hit = (cum > target) & (v > 0.0)
+                first = tl.min(tl.where(hit, v_idx, vocab))
+                token = tl.where(first < vocab, first, -1)
+                acc += tl.sum(v)
+                start += BLOCK_V
         token = tl.where(token >= 0, token, tl.maximum(last, 0))
         tl.store(out, token)
 

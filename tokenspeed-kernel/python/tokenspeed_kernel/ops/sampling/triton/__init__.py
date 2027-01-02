@@ -40,6 +40,7 @@ from tokenspeed_kernel.ops.sampling.triton.domino_rollout import (
 from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
     chain_verify_draft_probs,
     target_probs_from_pools,
+    target_probs_top_k_compact,
     tree_verify_coins,
 )
 from tokenspeed_kernel.ops.sampling.triton.draft_tree import (
@@ -122,6 +123,7 @@ __all__ = [
     "_QRITA_PERCENTILE_TO_STD_TABLE",
     "chain_verify_draft_probs",
     "target_probs_from_pools",
+    "target_probs_top_k_compact",
     "tree_verify_coins",
     "gather_and_expand_scalars",
     "gumbel_sample_from_pools",
