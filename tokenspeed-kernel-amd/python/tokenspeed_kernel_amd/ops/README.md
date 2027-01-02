@@ -5699,8 +5699,13 @@ stay as they are.
 
 #### Algorithm
 
-Workgroups `[0, rows)` compute one row's two AttnRes partials each, with the
-partials launch's device function. The others each project one tile of the
+Workgroups `[0, rows)` compute one row's two AttnRes partials each. The
+device function shared with the MLA projection prefetches one residual
+block ahead. It reduces the squared norm and both score dots together
+across waves, keeping the two halves of each sum separate until the final
+addition to match the standalone partials bit for bit.
+
+The other workgroups each project one tile of the
 columns the verify reads (q, k, v, then f_a, beta and padding), with the
 decode GEMV's MFMA chain and K order, store it past the caches and raise its
 flag. The verify tasks, one per (request, head, value split), run on the first
