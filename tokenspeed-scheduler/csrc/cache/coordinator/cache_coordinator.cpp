@@ -386,15 +386,21 @@ bool CacheCoordinator::swaGroupCoversTier(const BoundaryTree::Node& node, std::s
     if (pool == nullptr) return false;
 
     const auto group_id = static_cast<std::int32_t>(g);
-    const std::int32_t page_gran = store_.PrefixGranularity();
-    const std::int32_t block_gran = store_.Groups()[g].Spec().block_granularity;
-    const std::int32_t page_tokens = tail_tokens > 0 ? tail_tokens : page_gran;
-    const std::int32_t boundary_tokens =
-        node.boundary_tokens > 0 ? node.boundary_tokens : (page_depth * page_gran + page_tokens);
-    const std::int32_t page_start_block = (boundary_tokens - page_tokens) / block_gran;
+    const std::int64_t page_gran = store_.PrefixGranularity();
+    const std::int64_t block_gran = store_.Groups()[g].Spec().block_granularity;
+    const std::int64_t window_tokens = store_.Groups()[g].Spec().sliding_window;
+    const std::int64_t page_tokens = tail_tokens > 0 ? tail_tokens : page_gran;
+    const std::int64_t boundary_tokens = node.boundary_tokens > 0
+                                             ? node.boundary_tokens
+                                             : (static_cast<std::int64_t>(page_depth) * page_gran + page_tokens);
+    const std::int64_t page_start_block = (boundary_tokens - page_tokens) / block_gran;
     const std::int32_t page_blocks =
         tail_tokens > 0 ? store_.TailBlocksFor(group_id, tail_tokens) : store_.BlocksPerBoundary(group_id);
-    const std::int32_t page_end_block = page_start_block + page_blocks;
+    const std::int64_t sink_blocks = store_.Groups()[g].Allocator().KeptHeadBlocks();
+    const std::int32_t sink_in_page =
+        page_start_block < sink_blocks
+            ? static_cast<std::int32_t>(std::min<std::int64_t>(sink_blocks - page_start_block, page_blocks))
+            : 0;
     const auto& index = store_.Groups()[g].Index();
     const auto has_range = [&](std::int32_t first_off, std::int32_t past_end_off) {
         if (first_off >= past_end_off) return false;
@@ -408,54 +414,46 @@ bool CacheCoordinator::swaGroupCoversTier(const BoundaryTree::Node& node, std::s
         return true;
     };
 
-    // 1. Check whether `node` covers its own sliding window `[T - W + 1, T)`
-    //    within this page (covers partial tails and `sliding_window <
-    //    prefix_granularity`, while withdrawing immediately on partial eviction
-    //    of any required sub-block).
-    const CacheStore::BlockRange own_window = store_.SlidingWindowBlocks(group_id, boundary_tokens);
-    const std::int32_t own_first_off = std::max(own_window.first, page_start_block) - page_start_block;
-    if (has_range(own_first_off, page_blocks)) {
-        return true;
-    }
+    // Purely local check against the exact sub-block subsets that
+    // `CacheStore::SlidingWindowBlocks` and `SinkBlocksBelow` can publish for
+    // this boundary (supporting Device-prefix / Host-suffix split windows and
+    // arbitrarily long sink prompts without walking descendant nodes):
     if (tail_tokens > 0) {
-        return false;
-    }
-
-    // 2. Check whether `node` is a leading partial window page (or sink page)
-    //    covering all sub-blocks required by a descendant resident on `tier`.
-    const std::int32_t window_tokens = store_.Groups()[g].Spec().sliding_window;
-    const std::int32_t sink_blocks = store_.Groups()[g].Allocator().KeptHeadBlocks();
-    const std::int32_t sink_in_page =
-        page_start_block < sink_blocks ? std::min(sink_blocks - page_start_block, page_blocks) : 0;
-    const std::int32_t max_desc_tokens = boundary_tokens + window_tokens;
-
-    std::vector<const BoundaryTree::Node*> stack;
-    for (const BoundaryTree::Node* child = node.first_child; child != nullptr; child = child->next_sibling) {
-        stack.push_back(child);
-    }
-    while (!stack.empty()) {
-        const BoundaryTree::Node* desc = stack.back();
-        stack.pop_back();
-        const std::int32_t desc_tokens = desc->boundary_tokens;
-        if (desc_tokens <= boundary_tokens) continue;
-        if (desc->GroupEntries(g, tier) > 0) {
-            const CacheStore::BlockRange desc_window = store_.SlidingWindowBlocks(group_id, desc_tokens);
-            if (desc_window.first > page_start_block && desc_window.first < page_end_block) {
-                const std::int32_t lead_off = desc_window.first - page_start_block;
-                const bool lead_ok = has_range(lead_off, page_blocks);
-                const bool sink_ok = (sink_in_page == 0) || has_range(0, std::min(sink_in_page, lead_off));
-                if (lead_ok && sink_ok) return true;
-            } else if (desc_window.first >= page_end_block && sink_in_page > 0) {
-                if (has_range(0, sink_in_page)) return true;
-            }
+        if (window_tokens <= 1) {
+            return sink_in_page > 0 && has_range(0, sink_in_page);
         }
-        if (desc_tokens < max_desc_tokens) {
-            for (const BoundaryTree::Node* child = desc->first_child; child != nullptr; child = child->next_sibling) {
-                stack.push_back(child);
+        const std::int64_t first_row = std::max<std::int64_t>(0, boundary_tokens - window_tokens + 1);
+        const std::int64_t first_block = first_row / block_gran;
+        const std::int32_t own_first_off =
+            static_cast<std::int32_t>(std::max(first_block, page_start_block) - page_start_block);
+        const std::int32_t sink_prefix = std::min(sink_in_page, own_first_off);
+        const bool sink_ok = (sink_prefix == 0) || has_range(0, sink_prefix);
+        return sink_ok && has_range(own_first_off, page_blocks);
+    }
+
+    // Case A (partial leading window page for full pages):
+    // For any page-aligned end `T = page_end + k * P` (`k >= 0`), the window
+    // `[T - W + 1, T)` starts inside `(page_start, page_end)` at the unique
+    // row offset `P - ((W - 1) % P)` when `(W - 1) % P != 0`, requiring suffix
+    // `[lead_off, page_blocks)` (plus any sink blocks below `lead_off`).
+    // When `lead_off == 0` (e.g., `W` a multiple of `P` with `B >= 2`), all
+    // `page_blocks` are required, so any partial eviction returns false here.
+    if (window_tokens > 1) {
+        const std::int64_t rem = (window_tokens - 1) % page_gran;
+        const std::int32_t lead_off = rem == 0 ? 0 : static_cast<std::int32_t>((page_gran - rem) / block_gran);
+        if (lead_off > 0 && lead_off < page_blocks) {
+            const bool lead_ok = has_range(lead_off, page_blocks);
+            const std::int32_t sink_prefix = std::min(sink_in_page, lead_off);
+            const bool sink_ok = (sink_prefix == 0) || has_range(0, sink_prefix);
+            if (lead_ok && sink_ok) {
+                return true;
             }
         }
     }
-    return false;
+
+    // Case B (sink-only page): covers `[0, sink_in_page)` regardless of how far
+    // downstream the sliding window has moved.
+    return sink_in_page > 0 && has_range(0, sink_in_page);
 }
 
 CacheCoordinator::PerGroupBoundaryStatus CacheCoordinator::PerGroupBoundaryStatusFor(const CacheKey& boundary,

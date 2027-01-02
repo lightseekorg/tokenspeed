@@ -1047,5 +1047,218 @@ TEST_CASE("KvEventReconcilerTest.PerGroupSwaPartialHostEvictionWithdrawsHostWhil
     CHECK(removed.block_hashes == std::vector<std::uint64_t>{h2});
 }
 
+TEST_CASE("KvEventReconcilerTest.PerGroupSwaSplitDeviceHostLongSinkAndNearIntMaxWindow") {
+    SECTION("1. Split Device-prefix / Host-suffix window (page=64, block=16, W=80)") {
+        constexpr std::int32_t kPage64 = 64;
+        BlockPool device_pool(24, {1, 4});
+        BlockPool host_pool(24, {1, 4});
+        const std::array specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage64},
+            CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                           .sliding_window = 80,
+                           .cache_blocks_per_lcm_block = 4,
+                           .block_granularity = 16},
+        };
+        auto coordinator = MakeCoordinator(specs, kPage64, device_pool, /*enable_l3_storage=*/false, &host_pool,
+                                           /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                           /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                           /*checkpoint_retention_requests=*/0);
+        KvEventReconciler reconciler{coordinator, kPage64, /*enabled=*/true, /*per_group_events=*/true};
+
+        std::vector<std::int32_t> tokens(128);
+        for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>(i + 1);
+        Request req(RequestSpec{.request_id = "split_dh", .tokens = tokens}, kPage64, /*awaits_bootstrap=*/false);
+        const std::span<const std::string> hashes = req.PromptPrefixHashes();
+        REQUIRE(hashes.size() == 2u);
+        reconciler.RegisterPrefixPages(req, hashes, 0, 2);
+
+        // Page 0: Full + SWA offset 3 ONLY on Device (leading partial window for T=128).
+        CacheBlockRef dev_f0 = device_pool.AcquireBlock(0);
+        REQUIRE(dev_f0);
+        coordinator.CacheDeviceBlock(dev_f0, CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[0]}}, 0,
+                                     CacheBoundaryKind::kEndpoint, 1);
+        CacheBlockRef dev_s0 = device_pool.AcquireBlock(1);
+        REQUIRE(dev_s0);
+        coordinator.CacheDeviceBlock(dev_s0,
+                                     CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[0]}, .page_offset = 3},
+                                     0, CacheBoundaryKind::kEndpoint, 1);
+
+        // Page 1: Full + SWA offsets 0..3 ONLY on Host (no Device SWA child!).
+        CacheBlockRef host_f1 = coordinator.Host().AcquireHostBlock(0, 0);
+        REQUIRE(host_f1);
+        coordinator.Host().CacheHostBlock(host_f1, CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[1]}},
+                                          std::nullopt);
+        for (std::int32_t off = 0; off < 4; ++off) {
+            CacheBlockRef host_s1 = coordinator.Host().AcquireHostBlock(1, 0);
+            REQUIRE(host_s1);
+            coordinator.Host().CacheHostBlock(
+                host_s1, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[1]}, .page_offset = off},
+                std::nullopt);
+        }
+
+        const auto events = reconciler.DrainBatch(/*disk_routes_enabled=*/false).ToEvents();
+        bool saw_p0_swa_device = false;
+        bool saw_p1_swa_host = false;
+        const std::uint64_t p0 = HashKvBlock(std::span<const std::int32_t>(tokens.data(), 64), std::nullopt);
+        const std::uint64_t p1 = HashKvBlock(std::span<const std::int32_t>(tokens.data() + 64, 64), p0);
+        for (const auto& ev : events) {
+            const auto& s = std::get<KvBlockStoredEvent>(ev);
+            if (s.group_idx == 1u && s.medium == KvEventMedium::kDevice && s.block_hashes.front() == p0) {
+                saw_p0_swa_device = true;
+            }
+            if (s.group_idx == 1u && s.medium == KvEventMedium::kHost && s.block_hashes.front() == p1) {
+                saw_p1_swa_host = true;
+            }
+        }
+        CHECK(saw_p0_swa_device);
+        CHECK(saw_p1_swa_host);
+    }
+
+    SECTION("2. Long-prompt sink-only page (page=64, block=16, W=64, sink=16, prompt=320)") {
+        constexpr std::int32_t kPage64 = 64;
+        SchedulerConfig cfg;
+        cfg.prefix_granularity = kPage64;
+        cfg.device_allocator.total_pages = 33;
+        cfg.host_allocator.total_pages = 0;
+        cfg.snapshot_allocator.total_pages = 1;
+        cfg.disable_l2_cache = true;
+        cfg.enable_l3_storage = false;
+        cfg.max_scheduled_tokens = 512;
+        cfg.max_batch_size = 4;
+        cfg.max_resident_requests = 4;
+        cfg.decode_input_tokens = 1;
+        cfg.overlap_schedule_depth = 0;
+        cfg.enable_kv_cache_events = true;
+        cfg.per_group_events = true;
+        cfg.cache_groups = {
+            CacheGroupConfig{.group_id = "full_attention",
+                             .block_granularity = kPage64,
+                             .total_pages = 33,
+                             .cache_blocks_per_lcm_block = 1,
+                             .attn_kind = AttnKind::kFull},
+            CacheGroupConfig{.group_id = "sliding_attention",
+                             .block_granularity = 16,
+                             .total_pages = 33 * 4,
+                             .cache_blocks_per_lcm_block = 4,
+                             .attn_kind = AttnKind::kSlidingWindow,
+                             .sliding_window_tokens = 64,
+                             .sink_tokens = 16},
+        };
+        Scheduler sched(cfg);
+        std::vector<std::int32_t> tokens(320);  // 5 pages; intermediate pages 1..3 have 0 SWA entries (> 64 + 64)
+        for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>(i + 1);
+        RunSingleRequestPrompt(sched, "long_sink", tokens);
+
+        const std::uint64_t p0 = HashKvBlock(std::span<const std::int32_t>(tokens.data(), 64), std::nullopt);
+        std::uint64_t prev = p0;
+        for (std::size_t p = 1; p < 5; ++p) {
+            prev = HashKvBlock(std::span<const std::int32_t>(tokens.data() + p * 64, 64), prev);
+        }
+        const std::uint64_t p4 = prev;
+
+        std::vector<std::uint64_t> swa_hashes;
+        for (const auto& ev : sched.DrainKvEventBatch().ToEvents()) {
+            const auto& s = std::get<KvBlockStoredEvent>(ev);
+            if (s.group_idx == 1u) {
+                swa_hashes.push_back(s.block_hashes.front());
+            }
+        }
+        // Page 0 holds sink block offset 0; page 4 holds trailing window offsets 0..3.
+        CHECK(swa_hashes == (std::vector<std::uint64_t>{p0, p4}));
+    }
+
+    SECTION("3. Partial eviction of required suffix sub-block on W=32, page=64, block=16") {
+        constexpr std::int32_t kPage64 = 64;
+        BlockPool device_pool(24, {1, 4});
+        const std::array specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage64},
+            CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                           .sliding_window = 32,
+                           .cache_blocks_per_lcm_block = 4,
+                           .block_granularity = 16},
+        };
+        auto coordinator = MakeCoordinator(specs, kPage64, device_pool, /*enable_l3_storage=*/false,
+                                           /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                           /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                           /*checkpoint_retention_requests=*/0);
+        KvEventReconciler reconciler{coordinator, kPage64, /*enabled=*/true, /*per_group_events=*/true};
+
+        std::vector<std::int32_t> tokens(64);
+        for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = static_cast<std::int32_t>(i + 1);
+        Request req(RequestSpec{.request_id = "w32_evict", .tokens = tokens}, kPage64, /*awaits_bootstrap=*/false);
+        const std::span<const std::string> hashes = req.PromptPrefixHashes();
+        reconciler.RegisterPrefixPages(req, hashes, 0, 1);
+
+        CacheBlockRef f0 = device_pool.AcquireBlock(0);
+        REQUIRE(f0);
+        coordinator.CacheDeviceBlock(f0, CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[0]}}, 0,
+                                     CacheBoundaryKind::kEndpoint, 1);
+        for (const std::int32_t off : {2, 3}) {
+            CacheBlockRef s0 = device_pool.AcquireBlock(1);
+            REQUIRE(s0);
+            coordinator.CacheDeviceBlock(
+                s0, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[0]}, .page_offset = off}, 0,
+                CacheBoundaryKind::kEndpoint, 1);
+        }
+        // Both required suffix blocks {2, 3} present -> Full + SWA both publish.
+        CHECK(reconciler.DrainBatch(/*disk_routes_enabled=*/false).Size() == 2u);
+
+        // Evict offset 2 (leaving only offset 3): SWA must withdraw immediately.
+        const CacheKey key_off2{.group_id = 1, .content_hash = ContentHash{hashes[0]}, .page_offset = 2};
+        const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 1, key_off2);
+        REQUIRE(loc.has_value());
+        REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 1, *loc));
+
+        const auto after = reconciler.DrainBatch(/*disk_routes_enabled=*/false).ToEvents();
+        REQUIRE(after.size() == 1u);
+        CHECK(std::get<KvBlockRemovedEvent>(after[0]).group_idx == 1u);
+    }
+
+    SECTION("4. Near-INT32_MAX sliding_window has zero signed overflow") {
+        constexpr std::int32_t kPage4 = 4;
+        constexpr std::int32_t kNearMaxWindow = std::numeric_limits<std::int32_t>::max() - 2;
+        BlockPool device_pool(24, {1, 2});
+        const std::array specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage4},
+            CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                           .sliding_window = kNearMaxWindow,
+                           .cache_blocks_per_lcm_block = 2,
+                           .block_granularity = 2},
+        };
+        auto coordinator = MakeCoordinator(specs, kPage4, device_pool, /*enable_l3_storage=*/false,
+                                           /*host_pool=*/nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                           /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                           /*checkpoint_retention_requests=*/0);
+        KvEventReconciler reconciler{coordinator, kPage4, /*enabled=*/true, /*per_group_events=*/true};
+
+        Request req(RequestSpec{.request_id = "max_win", .tokens = {1, 2, 3, 4}}, kPage4, /*awaits_bootstrap=*/false);
+        const std::span<const std::string> hashes = req.PromptPrefixHashes();
+        reconciler.RegisterPrefixPages(req, hashes, 0, 1);
+
+        CacheBlockRef f0 = device_pool.AcquireBlock(0);
+        REQUIRE(f0);
+        coordinator.CacheDeviceBlock(f0, CacheKey{.group_id = 0, .content_hash = ContentHash{hashes[0]}}, 0,
+                                     CacheBoundaryKind::kEndpoint, 1);
+        for (const std::int32_t off : {0, 1}) {
+            CacheBlockRef s0 = device_pool.AcquireBlock(1);
+            REQUIRE(s0);
+            coordinator.CacheDeviceBlock(
+                s0, CacheKey{.group_id = 1, .content_hash = ContentHash{hashes[0]}, .page_offset = off}, 0,
+                CacheBoundaryKind::kEndpoint, 1);
+        }
+        CHECK(reconciler.DrainBatch(/*disk_routes_enabled=*/false).Size() == 2u);
+
+        // Evict offset 0 at T=4 with W=INT32_MAX-2: (W-1)%4 == 0 -> lead_off == 0 -> withdraws with 0 UB!
+        const CacheKey key_off0{.group_id = 1, .content_hash = ContentHash{hashes[0]}, .page_offset = 0};
+        const auto loc = CacheCoordinatorTestAccess::DeviceLocationOf(coordinator, 1, key_off0);
+        REQUIRE(loc.has_value());
+        REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coordinator, 1, *loc));
+
+        const auto after = reconciler.DrainBatch(/*disk_routes_enabled=*/false).ToEvents();
+        REQUIRE(after.size() == 1u);
+        CHECK(std::get<KvBlockRemovedEvent>(after[0]).group_idx == 1u);
+    }
+}
+
 }  // namespace
 }  // namespace tokenspeed::test
