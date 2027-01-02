@@ -154,7 +154,7 @@ const kimiK3Verify = (model: string) =>
   ].join("\n");
 
 const kimiK31NvidiaArgs = [
-  "--served-model-name kimi-k3.1",
+  "--served-model-name moonshotai/Kimi-K3.1-Pro",
   "--trust-remote-code",
   "--kv-cache-dtype fp8",
   "--tensor-parallel-size 8",
@@ -414,7 +414,7 @@ const kimiK31Amd = (dflash: boolean): Variant => {
     env: amdAgenticEnv,
     model: "moonshotai/Kimi-K3.1-Pro",
     args: [
-      "--served-model-name kimi-k3.1",
+      "--served-model-name moonshotai/Kimi-K3.1-Pro",
       "--trust-remote-code",
       "--attn-tp-size 8",
       "--kv-cache-dtype fp8",
@@ -490,13 +490,16 @@ const kimiK31Amd = (dflash: boolean): Variant => {
       {
         id: "mm",
         label: "Multimodal requests",
-        help: "Loads the vision encoder at TP1 on each rank. Install ffmpeg before you start the server.",
-        default: "off",
-        on: {
-          set: ["--mm-encoder-tp-mode data"],
-          setup: ["apt-get update && apt-get install -y ffmpeg"]
-        },
-        off: { set: ["--language-model-only"] }
+        help: "On loads the vision encoder at TP1 on each rank. Off serves text-only requests. Video and some audio formats require ffmpeg; static images do not.",
+        default: "on",
+        choices: [
+          {
+            id: "on",
+            label: "On",
+            set: ["--mm-encoder-tp-mode data"]
+          },
+          { id: "off", label: "Off", set: ["--language-model-only"] }
+        ]
       }
     ],
     verify: readiness,
@@ -583,7 +586,7 @@ const kimiK31AmdPd: Variant = {
   model: "moonshotai/Kimi-K3.1-Pro",
   modelFlag: true,
   args: [
-    "--served-model-name kimi-k3.1",
+    "--served-model-name moonshotai/Kimi-K3.1-Pro",
     "--trust-remote-code",
     "--attn-tp-size 8",
     "--kv-cache-dtype fp8",
@@ -1284,7 +1287,7 @@ const kimiK31Gb300Pd: Variant = {
   model: "moonshotai/Kimi-K3.1-Pro",
   modelFlag: true,
   args: [
-    "--served-model-name kimi-k3.1",
+    "--served-model-name moonshotai/Kimi-K3.1-Pro",
     "--trust-remote-code",
     "--language-model-only",
     "--attn-tp-size 8",
@@ -1361,7 +1364,7 @@ const kimiK31Gb300Pd: Variant = {
 };
 
 const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
-  "--served-model-name kimi-k3.1",
+  "--served-model-name moonshotai/Kimi-K3.1-Pro",
   "--trust-remote-code",
   "--language-model-only",
   "--attn-tp-size 1",
