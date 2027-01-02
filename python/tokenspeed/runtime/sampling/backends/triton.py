@@ -823,10 +823,12 @@ class TritonSamplingBackend(SamplingBackend):
             type(self)._reset_slot is TritonSamplingBackend._reset_slot
             and self._temperature_pool.is_cuda
         ):
+            # Rewrite padding row 0 with its neutral startup defaults
+            # (top_k=1 keeps padding rows on the single-max path).
             bind_sampling_scalar_slots(
                 [0],
                 [1.0],
-                [_TOP_K_DISABLED],
+                [1],
                 [1.0],
                 [0],
                 self._temperature_pool,

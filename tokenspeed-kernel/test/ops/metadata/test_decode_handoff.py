@@ -655,7 +655,7 @@ def test_prepare_decode_handoff_nonchain_bit_exact(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_no_triton_recompile_across_runtime_shapes():
     """Verify handoff and slot-binding kernels reuse binaries across shapes."""
-    pool_size, vocab_size, max_bs = 128, 64, 140
+    pool_size, vocab_size, max_bs = 160, 64, 140
     ready = torch.ones(pool_size, dtype=torch.bool, device=_DEVICE)
     stopped = torch.zeros(pool_size, dtype=torch.bool, device=_DEVICE)
     probs = torch.full(

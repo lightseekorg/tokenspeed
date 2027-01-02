@@ -300,8 +300,10 @@ def test_batched_sampling_scalar_slot_reset_and_warmup_no_recompile(backend_cls)
         enable_tp_sync=False,
     )
     backend = backend_cls(config)
+    initial_pad_top_k = int(backend._top_k_pool[0].item())
     valid = torch.zeros(65, dtype=torch.int32, device=device)
     backend.warmup_sampling_offsets(valid)
+    assert int(backend._top_k_pool[0].item()) == initial_pad_top_k
 
     with utils.assert_no_triton_compile(_bind_sampling_scalar_slots_kernel):
         for step, slots in enumerate(([5], [5, 12, 33, 64], [1, 2, 3, 4, 5, 6, 7])):
