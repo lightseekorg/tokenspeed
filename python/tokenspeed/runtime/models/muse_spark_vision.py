@@ -47,7 +47,16 @@ FULL_ATTENTION = "full_attention"
 
 @dataclass(frozen=True)
 class MuseSparkVisionConfig:
-    """Validated view of a Muse Spark vision tower."""
+    """Validated view of a Muse Spark vision tower.
+
+    Attributes:
+        use_ij_pos_encoding: Patch ``(row, column)`` reads the position table at
+            its own place, as in Muse Glimmer 1.5. Otherwise the patches of a
+            ``(rows, columns)`` grid read the places of a ``(columns, rows)``
+            grid in turn, which differs unless the grid is square.
+        video_pool_factor: Side of the patch blocks of a video that are averaged
+            into one patch before the pixel shuffle.
+    """
 
     hidden_size: int
     num_hidden_layers: int
@@ -65,6 +74,8 @@ class MuseSparkVisionConfig:
     hidden_act: str
     out_hidden_size: int
     projector_hidden_size: int
+    use_ij_pos_encoding: bool
+    video_pool_factor: int
 
     @classmethod
     def from_dict(
@@ -74,6 +85,13 @@ class MuseSparkVisionConfig:
         rope_parameters = dict(raw["rope_parameters"])
         if rope_parameters["rope_type"] != "axial":
             raise ValueError("Muse Spark vision attention rotates axially")
+        video_compression_ratio = int(raw.get("video_compression_ratio", 1))
+        video_pool_factor = math.isqrt(max(video_compression_ratio, 0))
+        if not video_pool_factor or video_pool_factor**2 != video_compression_ratio:
+            raise ValueError(
+                "video_compression_ratio must be a perfect square, got "
+                f"{video_compression_ratio}"
+            )
         config = cls(
             hidden_size=int(raw["hidden_size"]),
             num_hidden_layers=int(raw["num_hidden_layers"]),
@@ -91,6 +109,8 @@ class MuseSparkVisionConfig:
             hidden_act=raw["hidden_act"],
             out_hidden_size=int(out_hidden_size),
             projector_hidden_size=int(projector_hidden_size),
+            use_ij_pos_encoding=bool(raw.get("use_ij_pos_encoding", False)),
+            video_pool_factor=video_pool_factor,
         )
         if config.hidden_size % config.num_attention_heads:
             raise ValueError(
@@ -219,6 +239,30 @@ def downsample_pixel_shuffle(
         .transpose(1, 2)
         .reshape(-1, value.shape[-1] * pixels_per_output)
     )
+
+
+def average_patch_blocks(
+    value: torch.Tensor, clips: int, grid_h: int, grid_w: int, factor: int
+) -> torch.Tensor:
+    """Average each ``factor``-by-``factor`` block of patches into one.
+
+    Args:
+        value: ``[clips * grid_h * grid_w, channels]`` features, each clip's
+            patches in row-major order.
+        clips: Patch grids of the item.
+        grid_h: Patch rows; must be a multiple of ``factor``.
+        grid_w: Patch columns; must be a multiple of ``factor``.
+        factor: Side of a block.
+
+    Returns:
+        The ``[clips * grid_h * grid_w // factor**2, channels]`` features of the
+        smaller grids, averaged in FP32.
+    """
+    blocks = value.reshape(
+        clips, grid_h // factor, factor, grid_w // factor, factor, -1
+    )
+    averaged = blocks.float().mean(dim=(2, 4)).to(value.dtype)
+    return averaged.reshape(-1, value.shape[-1])
 
 
 def sparse_permutation(
@@ -399,10 +443,15 @@ class MuseSparkVisionPatchEmbedder(nn.Module):
         )
 
     def forward(self, patches: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Embed ``patches`` and add the position grid sampled at ``positions``."""
+        """Embed ``patches`` and add the position grid sampled at ``positions``.
+
+        ``positions`` and the interpolation are FP32: BF16 coordinates land up to
+        1/32 of a table cell off.
+        """
         value, _ = self.patch_embedding(patches)
         grid = (
-            self.position_embedding_table.weight.reshape(
+            self.position_embedding_table.weight.float()
+            .reshape(
                 self.config.pos_emb_height,
                 self.config.pos_emb_width,
                 self.config.hidden_size,
@@ -416,7 +465,7 @@ class MuseSparkVisionPatchEmbedder(nn.Module):
             mode=GRID_SAMPLE_MODE,
             align_corners=False,
         )[0, :, 0].transpose(0, 1)
-        return value + interpolated
+        return value + interpolated.to(value.dtype)
 
 
 class MuseSparkVisionTower(nn.Module):
@@ -518,6 +567,8 @@ class MuseSparkVisionTower(nn.Module):
         sparse_orders: list[torch.Tensor] = []
         downsample_offset = 0
         sparse_offset = 0
+        # Per item: clips, patch rows and columns, and side of the averaged blocks.
+        grids: list[tuple[int, int, int, int]] = []
         device = self.patch_embedder.position_embedding_table.weight.device
 
         for item in items:
@@ -533,6 +584,14 @@ class MuseSparkVisionTower(nn.Module):
                     f"Muse Spark grid describes {expected} patches, got "
                     f"{item.feature.shape[0]}"
                 )
+            is_video = item.modality is Modality.VIDEO
+            pool = self.config.video_pool_factor if is_video else 1
+            if grid_h % pool or grid_w % pool:
+                raise ValueError(
+                    f"Muse Spark averages {pool} by {pool} patches of a video, got "
+                    f"a grid of {grid_h} by {grid_w}"
+                )
+            grids.append((clips, grid_h, grid_w, pool))
             for clip_index in range(clips):
                 patches = item.feature[
                     clip_index * sequence_length : (clip_index + 1) * sequence_length
@@ -544,13 +603,19 @@ class MuseSparkVisionTower(nn.Module):
                         1 - 1 / grid,
                         grid,
                         device=device,
-                        dtype=patches.dtype,
+                        dtype=torch.float32,
                     )
                     for grid in (grid_h, grid_w)
                 )
+                # grid_sample takes the place along the table's columns first.
+                along, down = (
+                    (pos_w, pos_h)
+                    if self.config.use_ij_pos_encoding
+                    else (pos_h, pos_w)
+                )
                 positions_list.append(
                     torch.stack(
-                        torch.meshgrid(pos_h, pos_w, indexing="xy"), dim=-1
+                        torch.meshgrid(along, down, indexing="xy"), dim=-1
                     ).reshape(-1, 2)
                 )
                 frequencies_list.append(
@@ -564,8 +629,8 @@ class MuseSparkVisionTower(nn.Module):
                 )
                 downsample_order, downsample_offset = pixel_shuffle_permutation(
                     offset=downsample_offset,
-                    grid_h=grid_h,
-                    grid_w=grid_w,
+                    grid_h=grid_h // pool,
+                    grid_w=grid_w // pool,
                     factor=self.merge_size,
                     device=device,
                 )
@@ -609,6 +674,14 @@ class MuseSparkVisionTower(nn.Module):
         restored = torch.empty_like(value)
         restored.index_copy_(0, sparse_order, value)
         value = self.ln_post(restored)
+        if any(pool > 1 for *_, pool in grids):
+            rows = value.split([clips * h * w for clips, h, w, _ in grids])
+            value = torch.cat(
+                [
+                    average_patch_blocks(item_rows, *grid)
+                    for item_rows, grid in zip(rows, grids)
+                ]
+            )
         value = downsample_pixel_shuffle(value, downsample_order, self.merge_size)
         return F.gelu(self.adapter(value))
 
@@ -616,6 +689,7 @@ class MuseSparkVisionTower(nn.Module):
 __all__ = [
     "MuseSparkVisionTower",
     "MuseSparkVisionConfig",
+    "average_patch_blocks",
     "downsample_pixel_shuffle",
     "pixel_shuffle_permutation",
     "sparse_permutation",

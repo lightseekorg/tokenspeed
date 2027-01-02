@@ -59,6 +59,7 @@ from tokenspeed.runtime.configs import (
     KimiK25Config,
     KimiK31Config,
     MiniMaxM3Config,
+    MuseGlimmerConfig,
     MuseSparkConfig,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -113,6 +114,7 @@ _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = {
     Glm53FlashConfig.model_type: Glm53FlashConfig,
     GlmLoopConfig.model_type: GlmLoopConfig,
     NemotronHConfig.model_type: NemotronHConfig,
+    MuseGlimmerConfig.model_type: MuseGlimmerConfig,
     MuseSparkConfig.model_type: MuseSparkConfig,
     "glm5_next": Glm53FlashConfig,
 }
