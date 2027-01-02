@@ -362,3 +362,168 @@ def test_batch_async_reuses_thread_local_scratch_and_resets_fail_index(monkeypat
             device_id=0,
             stream_ptr=0x1,
         )
+
+
+def test_batch_async_zero_copy_numpy_u64_fast_path_and_chunking(monkeypatch):
+    import numpy as np
+
+    mod = _load_ascend_memcpy_module()
+    calls = []
+
+    def fake_batch(
+        dsts,
+        dest_maxs,
+        srcs,
+        sizes,
+        num_batches,
+        attrs,
+        attrs_indexes,
+        num_attrs,
+        fail_index,
+        stream,
+    ):
+        del dest_maxs, attrs_indexes, num_attrs, fail_index
+        calls.append(
+            {
+                "dst_ptr": ctypes.cast(dsts, ctypes.c_void_p).value,
+                "src_ptr": ctypes.cast(srcs, ctypes.c_void_p).value,
+                "size_ptr": ctypes.cast(sizes, ctypes.c_void_p).value,
+                "count": num_batches,
+                "first_dst": dsts[0],
+                "last_dst": dsts[num_batches - 1],
+                "first_src": srcs[0],
+                "last_size": sizes[num_batches - 1],
+                "src_loc": (attrs[0].srcLoc.id, attrs[0].srcLoc.type),
+                "dst_loc": (attrs[0].dstLoc.id, attrs[0].dstLoc.type),
+                "stream": stream.value,
+            }
+        )
+        return 0
+
+    monkeypatch.setattr(mod, "_load_ascendcl", lambda: (object(), fake_batch, None))
+
+    total = mod.ACL_MEMCPY_BATCH_MAX_COUNT + 9
+    dst_np = np.arange(total, dtype=np.uint64) * np.uint64(64) + np.uint64(0x100000)
+    src_np = np.arange(total, dtype=np.uint64) * np.uint64(64) + np.uint64(0x200000)
+    size_np = np.full(total, 64, dtype=np.uint64)
+    size_np[-1] = 128
+
+    mod.ascend_memcpy_batch_async(
+        dst_addrs=dst_np,
+        src_addrs=src_np,
+        sizes=size_np,
+        direction="d2h",
+        device_id=1,
+        stream_ptr=0xABCD,
+    )
+
+    assert len(calls) == 2
+    assert calls[0]["count"] == mod.ACL_MEMCPY_BATCH_MAX_COUNT
+    assert calls[1]["count"] == 9
+    # Verify true zero-copy pointer pass directly from NumPy backing buffers.
+    assert calls[0]["dst_ptr"] == dst_np.ctypes.data
+    assert calls[0]["src_ptr"] == src_np.ctypes.data
+    assert calls[0]["size_ptr"] == size_np.ctypes.data
+    assert (
+        calls[1]["dst_ptr"] == dst_np.ctypes.data + mod.ACL_MEMCPY_BATCH_MAX_COUNT * 8
+    )
+    assert (
+        calls[1]["src_ptr"] == src_np.ctypes.data + mod.ACL_MEMCPY_BATCH_MAX_COUNT * 8
+    )
+    assert (
+        calls[1]["size_ptr"] == size_np.ctypes.data + mod.ACL_MEMCPY_BATCH_MAX_COUNT * 8
+    )
+    assert calls[0]["first_dst"] == int(dst_np[0])
+    assert calls[1]["last_dst"] == int(dst_np[-1])
+    assert calls[1]["last_size"] == 128
+    assert calls[0]["src_loc"] == (1, mod.ACL_MEM_LOCATION_TYPE_DEVICE)
+    assert calls[0]["dst_loc"] == (0, mod.ACL_MEM_LOCATION_TYPE_HOST)
+    assert calls[0]["stream"] == 0xABCD
+
+
+def test_batch_async_noncontiguous_and_int64_numpy_fallback(monkeypatch):
+    import numpy as np
+
+    mod = _load_ascend_memcpy_module()
+    observed = []
+
+    def fake_batch(
+        dsts,
+        dest_maxs,
+        srcs,
+        sizes,
+        num_batches,
+        attrs,
+        attrs_indexes,
+        num_attrs,
+        fail_index,
+        stream,
+    ):
+        del dest_maxs, attrs, attrs_indexes, num_attrs, fail_index, stream
+        observed.append(
+            (
+                [dsts[i] for i in range(num_batches)],
+                [srcs[i] for i in range(num_batches)],
+                [sizes[i] for i in range(num_batches)],
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(mod, "_load_ascendcl", lambda: (object(), fake_batch, None))
+
+    # Sliced non-contiguous uint64 arrays & int64 arrays must fall back cleanly
+    # to the ctypes scratch loop without raising TypeError.
+    dst_nc = np.array([0x1000, 0x2000, 0x3000, 0x4000], dtype=np.uint64)[::2]
+    src_i64 = np.array([0x5000, 0x6000], dtype=np.int64)
+    size_i64 = np.array([64, 128], dtype=np.int64)
+    assert not dst_nc.flags.c_contiguous
+
+    mod.ascend_memcpy_batch_async(
+        dst_addrs=dst_nc,
+        src_addrs=src_i64,
+        sizes=size_i64,
+        direction="d2h",
+        device_id=0,
+        stream_ptr=0x1,
+    )
+    assert observed == [([0x1000, 0x3000], [0x5000, 0x6000], [64, 128])]
+
+
+def test_load_ascendcl_is_thread_safe_and_loads_once(monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    mod = _load_ascend_memcpy_module()
+    load_calls = []
+
+    def fake_cdll(name):
+        load_calls.append(name)
+        time.sleep(0.01)
+        return SimpleNamespace(
+            aclrtMemcpyAsync=SimpleNamespace(),
+            aclrtMemcpyBatchAsync=SimpleNamespace(),
+        )
+
+    monkeypatch.setattr(mod.ctypes, "CDLL", fake_cdll)
+    num_threads = 8
+    barrier = threading.Barrier(num_threads)
+    results = [None] * num_threads
+
+    def worker(idx: int) -> None:
+        barrier.wait()
+        results[idx] = mod._load_ascendcl()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(num_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert load_calls == ["libascendcl.so"]
+    assert all(res == results[0] for res in results)
+    assert (
+        results[0][0] is not None
+        and results[0][1] is not None
+        and results[0][2] is not None
+    )
