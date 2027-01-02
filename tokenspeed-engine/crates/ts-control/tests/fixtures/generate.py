@@ -51,6 +51,9 @@ from tokenspeed.runtime.pd.kv_events import (
     MEDIUM_HOST,
     BlockRemoved,
     BlockStored,
+    GroupedBlockRemoved,
+    GroupedBlockStored,
+    GroupedKVEventBatch,
     KVEventBatch,
 )
 from tokenspeed.runtime.sampling.sampling_params import SamplingParams
@@ -149,6 +152,43 @@ _KV_EVENT_BATCH = KVEventBatch(
     attn_dp_rank=1,
 )
 
+#: A grouped hybrid KV event batch (per_group_events=True): Full + SWA + Mamba
+#: stores and removals across Device and Host media.
+_KV_EVENT_GROUPED_BATCH = GroupedKVEventBatch(
+    ts=1_700_000_000.5,
+    events=[
+        GroupedBlockStored(
+            block_hashes=[11, 2**63 + 5],
+            parent_block_hash=7,
+            token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
+            block_size=4,
+            group_idx=0,
+            kv_cache_spec_kind="full_attention",
+        ),
+        GroupedBlockStored(
+            block_hashes=[2**63 + 5],
+            parent_block_hash=11,
+            token_ids=[5, 6, 7, 8],
+            block_size=4,
+            group_idx=1,
+            kv_cache_spec_kind="sliding_window",
+            kv_cache_spec_sliding_window=128,
+        ),
+        GroupedBlockStored(
+            block_hashes=[2**63 + 5],
+            parent_block_hash=11,
+            token_ids=[5, 6, 7, 8],
+            block_size=4,
+            medium=MEDIUM_HOST,
+            group_idx=2,
+            kv_cache_spec_kind="mamba",
+        ),
+        GroupedBlockRemoved(block_hashes=[11, 3], group_idx=0),
+        GroupedBlockRemoved(block_hashes=[2**63 + 5], medium=MEDIUM_HOST, group_idx=2),
+    ],
+    attn_dp_rank=1,
+)
+
 
 #: EPLB geometries: (layers, logical, physical, ep_size, groups, nodes,
 #: algorithm, per-rank nodes).
@@ -235,6 +275,8 @@ def build_fixtures() -> dict[str, str]:
     return {
         "sampling.hex": "".join(lines),
         "kv_events.hex": msgspec.msgpack.encode(_KV_EVENT_BATCH).hex() + "\n",
+        "kv_events_grouped.hex": msgspec.msgpack.encode(_KV_EVENT_GROUPED_BATCH).hex()
+        + "\n",
         "eplb.json": json.dumps(_eplb_cases()) + "\n",
     }
 

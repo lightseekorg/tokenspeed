@@ -27,8 +27,10 @@
 Only each replica's leader (attention-TP rank 0 on the first pipeline stage)
 records, drains, and publishes its scheduler's KV cache events over ZMQ
 (``ts-control``'s ``kv_events``); non-leader TP/PP ranks mirror the scheduler
-without KV event tracking. These structs are the payload's schema as a consumer
-decodes it with msgspec; the publisher's encoding matches them byte for byte.
+without KV event tracking. ``KVEventBatch`` defines the flat 7/3-slot wire
+schema encoded directly with ``msgspec.msgpack.encode``; ``GroupedKVEventBatch``
+defines the opt-in 12/4-slot hybrid schema (and decodes both flat and grouped
+wire payloads via :func:`decode_kv_event_batch`).
 """
 
 from typing import Any
@@ -88,6 +90,47 @@ class KVEventBatch(EventBatch):
     events: list[BlockStored | BlockRemoved | AllBlocksCleared]
 
 
+class GroupedBlockStored(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    omit_defaults=True,  # type: ignore[call-arg]
+    gc=False,  # type: ignore[call-arg]
+    tag="BlockStored",
+):
+    block_hashes: list[int]
+    parent_block_hash: int | None
+    token_ids: list[int]
+    block_size: int
+    lora_id: int | None = None
+    medium: str | None = None
+    lora_name: str | None = None
+    extra_keys: list[Any] | None = None
+    group_idx: int | None = None
+    kv_cache_spec_kind: str | None = None
+    kv_cache_spec_sliding_window: int | None = None
+
+
+class GroupedBlockRemoved(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    omit_defaults=True,  # type: ignore[call-arg]
+    gc=False,  # type: ignore[call-arg]
+    tag="BlockRemoved",
+):
+    block_hashes: list[int]
+    medium: str | None = None
+    group_idx: int | None = None
+
+
+class GroupedKVEventBatch(EventBatch):
+    events: list[GroupedBlockStored | GroupedBlockRemoved | AllBlocksCleared]
+
+
+def decode_kv_event_batch(payload: bytes) -> GroupedKVEventBatch:
+    """Decode either a flat 7/3-slot or grouped 12/4-slot msgpack batch."""
+    return msgspec.msgpack.decode(payload, type=GroupedKVEventBatch)
+
+
 class KVEventsConfig(BaseModel):
     """Configuration for KV event publishing."""
 
@@ -125,6 +168,13 @@ class KVEventsConfig(BaseModel):
 
     enable_kv_cache_events: bool = False
     """Whether to publish scheduler KV cache mutation events."""
+
+    per_group_events: bool = False
+    """Whether to publish opt-in per-cache-group KV events on hybrid and
+    non-Full attention layouts (Full+State, Full+SWA, Full+State+SWA,
+    State-only, SWA-only, State+SWA). Defaults to False to preserve the flat
+    7/3-slot Full/history wire format. Plain single-group Full models keep the
+    flat format even when True."""
 
     @model_validator(mode="after")
     def _validate_active_publisher_fields(self) -> "KVEventsConfig":

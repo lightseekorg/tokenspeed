@@ -181,6 +181,23 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         }
         return nb::none();
     };
+    const auto spec_kind_name = [](tokenspeed::KvEventSpecKind kind) -> nb::object {
+        switch (kind) {
+            case tokenspeed::KvEventSpecKind::kNone:
+                return nb::none();
+            case tokenspeed::KvEventSpecKind::kFullAttention:
+                return nb::str("full_attention");
+            case tokenspeed::KvEventSpecKind::kMlaAttention:
+                return nb::str("mla_attention");
+            case tokenspeed::KvEventSpecKind::kSlidingWindow:
+                return nb::str("sliding_window");
+            case tokenspeed::KvEventSpecKind::kSlidingWindowMla:
+                return nb::str("sliding_window_mla");
+            case tokenspeed::KvEventSpecKind::kMamba:
+                return nb::str("mamba");
+        }
+        return nb::none();
+    };
     nb::class_<tokenspeed::KvBlockStoredEvent>(kv_event, "BlockStored")
         .def_prop_ro("kind", [](const tokenspeed::KvBlockStoredEvent&) { return "BlockStored"; })
         .def_ro("block_hashes", &tokenspeed::KvBlockStoredEvent::block_hashes)
@@ -188,13 +205,19 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("token_ids", &tokenspeed::KvBlockStoredEvent::token_ids)
         .def_ro("block_size", &tokenspeed::KvBlockStoredEvent::block_size)
         .def_prop_ro("medium",
-                     [medium_name](const tokenspeed::KvBlockStoredEvent& event) { return medium_name(event.medium); });
+                     [medium_name](const tokenspeed::KvBlockStoredEvent& event) { return medium_name(event.medium); })
+        .def_ro("group_idx", &tokenspeed::KvBlockStoredEvent::group_idx)
+        .def_prop_ro(
+            "kv_cache_spec_kind",
+            [spec_kind_name](const tokenspeed::KvBlockStoredEvent& event) { return spec_kind_name(event.spec_kind); })
+        .def_ro("kv_cache_spec_sliding_window", &tokenspeed::KvBlockStoredEvent::sliding_window);
 
     nb::class_<tokenspeed::KvBlockRemovedEvent>(kv_event, "BlockRemoved")
         .def_prop_ro("kind", [](const tokenspeed::KvBlockRemovedEvent&) { return "BlockRemoved"; })
         .def_ro("block_hashes", &tokenspeed::KvBlockRemovedEvent::block_hashes)
         .def_prop_ro("medium",
-                     [medium_name](const tokenspeed::KvBlockRemovedEvent& event) { return medium_name(event.medium); });
+                     [medium_name](const tokenspeed::KvBlockRemovedEvent& event) { return medium_name(event.medium); })
+        .def_ro("group_idx", &tokenspeed::KvBlockRemovedEvent::group_idx);
 
     using tokenspeed::HostTailPool;
     nb::class_<HostTailPool::Write>(m, "HostTailWrite").def_ro("ids", &HostTailPool::Write::ids);
@@ -342,6 +365,7 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_rw("host_store_hold_max_blocks", &tokenspeed::SchedulerConfig::host_store_hold_max_blocks)
         .def_rw("enable_l3_storage", &tokenspeed::SchedulerConfig::enable_l3_storage)
         .def_rw("enable_kv_cache_events", &tokenspeed::SchedulerConfig::enable_kv_cache_events)
+        .def_rw("per_group_events", &tokenspeed::SchedulerConfig::per_group_events)
         .def_rw("enable_mixed_prefill_decode", &tokenspeed::SchedulerConfig::enable_mixed_prefill_decode)
         .def_rw("prefill_decode_interval", &tokenspeed::SchedulerConfig::prefill_decode_interval)
         .def_rw("prefill_decode_min_interval", &tokenspeed::SchedulerConfig::prefill_decode_min_interval)

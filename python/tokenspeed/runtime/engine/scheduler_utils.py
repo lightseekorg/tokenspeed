@@ -184,6 +184,7 @@ def make_config(
     debug_force_retraction_interval: int = 0,
     debug_force_retraction_max_per_request: int | None = None,
     enable_kv_cache_events: bool = False,
+    per_group_events: bool = False,
     decode_input_tokens: int = 1,
     overlap_schedule_depth: int = 0,
     disable_prefix_cache: bool = False,
@@ -406,6 +407,8 @@ def make_config(
     cfg.num_disk_pages = num_disk_pages
     cfg.disk_config = disk_config
     cfg.enable_kv_cache_events = enable_kv_cache_events
+    if per_group_events:
+        cfg.per_group_events = True
 
     cfg.role = scheduler_role(role)
     if decode_allocation_policy is not None:

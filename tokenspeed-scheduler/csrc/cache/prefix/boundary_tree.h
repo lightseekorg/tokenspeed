@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -104,14 +105,15 @@ public:
         bool checkpoint_retention_enabled;
     };
 
-    // What an index entry stands for in its node: its tier and the kind of its
-    // group.
+    // What an index entry stands for in its node: its tier, kind, and group.
     struct EntryKind {
         CacheTier tier;
         // A State group's checkpoint.
         bool state;
         // A prefix-closed group's block.
         bool closed;
+        // Cache group index (CacheKey::group_id).
+        std::uint32_t group_id{0};
     };
 
     struct GroupRouteSummary {
@@ -340,6 +342,14 @@ public:
         std::int32_t Entries(std::size_t tier) const noexcept { return entries_[tier]; }
         std::int32_t StateEntries(std::size_t tier) const noexcept { return state_entries_[tier]; }
         std::int32_t ClosedEntries(std::size_t tier) const noexcept { return closed_entries_[tier]; }
+        // The entries `group_id` indexes under this hash on `tier` (maintained
+        // only when `EnablePerGroupTracking` was called before publication).
+        std::int32_t GroupEntries(std::size_t group_id, std::size_t tier) const noexcept {
+            if (group_entries_ == nullptr) {
+                return 0;
+            }
+            return group_entries_[group_id * kNumCacheTiers + tier];
+        }
         // The prefix-closed blocks of this hash indexed on both tiers.
         std::int32_t ClosedPairs() const noexcept { return closed_pairs_; }
         // Entries of this hash indexed on both Host and Disk.
@@ -530,7 +540,25 @@ public:
         bool locally_dead_or_gap_{false};
         BoundaryTree* tree_;
         HostStateState* host_state_{nullptr};
+        // Pooled `tracked_groups_ * kNumCacheTiers` entry counts when per-group
+        // KV event tracking is active; null otherwise.
+        std::int32_t* group_entries_{nullptr};
     };
+
+    // Enables O(1) per-group per-tier entry counts on each node for opt-in
+    // per-group KV-cache event tracking. Must be called before publication.
+    void EnablePerGroupTracking(std::uint32_t num_groups) {
+        _assert(node_storage_.empty(), "per-group boundary tracking starts before publication");
+        _assert(num_groups > 0 && num_groups <= 64, "per-group boundary tracking supports 1..64 cache groups");
+        if (tracked_groups_ != 0) {
+            _assert(tracked_groups_ == num_groups, "per-group boundary tracking group count mismatch");
+            return;
+        }
+        tracked_groups_ = num_groups;
+        const std::size_t slot_bytes = static_cast<std::size_t>(num_groups) * kNumCacheTiers * sizeof(std::int32_t);
+        group_entry_memory_.emplace(SlotShape{slot_bytes, alignof(std::int32_t)}, 256, std::pmr::new_delete_resource());
+    }
+    bool TracksPerGroupEntries() const noexcept { return tracked_groups_ != 0; }
 
     void EnableDeviceSegmentRanking() {
         _assert(node_storage_.empty(), "Device ranking starts before publication");
@@ -611,10 +639,16 @@ public:
         friend class BoundaryTree;
         enum class Kind : std::uint8_t { kEntry, kPendingStore, kPublication };
 
-        Hold(Node& node, Kind kind, std::size_t tier, bool state, bool closed) noexcept
-            : node_{&node}, kind_{kind}, tier_{static_cast<std::uint8_t>(tier)}, state_{state}, closed_{closed} {}
+        Hold(Node& node, Kind kind, std::size_t tier, std::uint16_t group_id, bool state, bool closed) noexcept
+            : node_{&node},
+              group_id_{group_id},
+              kind_{kind},
+              tier_{static_cast<std::uint8_t>(tier)},
+              state_{state},
+              closed_{closed} {}
 
         Node* node_{nullptr};
+        std::uint16_t group_id_{0};
         Kind kind_{Kind::kEntry};
         std::uint8_t tier_{0};
         // An entry of a State group, or the write-back of a State checkpoint.
@@ -639,6 +673,16 @@ public:
     ~BoundaryTree() {
         if (checkpoints_ != nullptr) {
             checkpoints_->SetHostAgedDistanceObserver(nullptr, nullptr);
+        }
+        if (group_entry_memory_) {
+            const std::size_t slot_bytes =
+                static_cast<std::size_t>(tracked_groups_) * kNumCacheTiers * sizeof(std::int32_t);
+            for (Node& node : node_storage_) {
+                if (node.group_entries_ != nullptr) {
+                    group_entry_memory_->deallocate(node.group_entries_, slot_bytes, alignof(std::int32_t));
+                    node.group_entries_ = nullptr;
+                }
+            }
         }
     }
 
@@ -798,15 +842,17 @@ public:
     // A hash no node has yet starts one without a parent, until a publication
     // through it gives it its boundary (and, past page 0, links it).
     Hold HoldEntry(const ContentHash& hash, EntryKind kind) {
+        _assert(kind.group_id <= std::numeric_limits<std::uint16_t>::max(), "cache group id exceeds uint16_t");
         return acquire(findOrAdd(hash, /*parent=*/nullptr, /*boundary_tokens=*/0, /*tail_tokens=*/0),
-                       Hold::Kind::kEntry, static_cast<std::size_t>(kind.tier), kind.state, kind.closed);
+                       Hold::Kind::kEntry, static_cast<std::size_t>(kind.tier),
+                       static_cast<std::uint16_t>(kind.group_id), kind.state, kind.closed);
     }
 
     // Holds `node` for an eviction write-back of one of its blocks (a State
     // checkpoint when `checkpoint`) until the write-back settles: the node, its
     // tail hint and its Host presence stay meanwhile.
     Hold HoldPendingStore(Node& node, bool checkpoint) {
-        return acquire(node, Hold::Kind::kPendingStore, kHost, checkpoint, /*closed=*/false);
+        return acquire(node, Hold::Kind::kPendingStore, kHost, /*group_id=*/0, checkpoint, /*closed=*/false);
     }
 
     // Adds the nodes of a publication before any group registers under them,
@@ -848,7 +894,7 @@ public:
                                  completed.tail->tail_tokens);
         }
         _assert(deepest != nullptr, "a publication links at least one boundary");
-        return acquire(*deepest, Hold::Kind::kPublication, kDevice, /*state=*/false, /*closed=*/false);
+        return acquire(*deepest, Hold::Kind::kPublication, kDevice, /*group_id=*/0, /*state=*/false, /*closed=*/false);
     }
 
     // A hint for dropping `hold`, a hold on this tree's node of `hash`: the
@@ -1071,8 +1117,22 @@ private:
                node.pending_stores_ == 0 && node.publications_ == 0;
     }
 
-    Hold acquire(Node& node, Hold::Kind kind, std::size_t tier, bool state, bool closed) {
-        Hold hold{node, kind, tier, state, closed};
+    void adjustGroupEntry(Node& node, std::uint16_t group_id, std::uint8_t tier, std::int32_t delta) noexcept {
+        FatalCheck(group_id < tracked_groups_ && tier < kNumCacheTiers, "per-group boundary slot out of range");
+        if (node.group_entries_ == nullptr) {
+            const std::size_t total = static_cast<std::size_t>(tracked_groups_) * kNumCacheTiers;
+            auto* slots = static_cast<std::int32_t*>(
+                group_entry_memory_->allocate(total * sizeof(std::int32_t), alignof(std::int32_t)));
+            std::fill_n(slots, total, 0);
+            node.group_entries_ = slots;
+        }
+        auto& count = node.group_entries_[static_cast<std::size_t>(group_id) * kNumCacheTiers + tier];
+        count += delta;
+        FatalCheck(count >= 0, "a boundary node's per-group entry count underflowed");
+    }
+
+    Hold acquire(Node& node, Hold::Kind kind, std::size_t tier, std::uint16_t group_id, bool state, bool closed) {
+        Hold hold{node, kind, tier, group_id, state, closed};
         apply(hold, 1);
         return hold;
     }
@@ -1102,6 +1162,9 @@ private:
             const bool had_dev_ckpt = track_dev_ckpt && node.HasDevCkptInSubtree();
             node.entries_[kDevice] += delta;
             node.closed_entries_[kDevice] += hold.closed_ ? delta : 0;
+            if (tracked_groups_ != 0) {
+                adjustGroupEntry(node, hold.group_id_, kDevice, delta);
+            }
             FatalCheck(node.entries_[kDevice] >= 0 && node.closed_entries_[kDevice] >= 0,
                        "a boundary node lost a holder it did not have");
             if (track_dev_ckpt) {
@@ -1136,6 +1199,9 @@ private:
                 node.entries_[hold.tier_] += delta;
                 node.state_entries_[hold.tier_] += hold.state_ ? delta : 0;
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
+                if (tracked_groups_ != 0) {
+                    adjustGroupEntry(node, hold.group_id_, hold.tier_, delta);
+                }
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
                 node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
                 if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
@@ -2177,6 +2243,12 @@ private:
         if (auto* sink = PrefixMutations()) {
             sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
+        if (node.group_entries_ != nullptr) {
+            const std::size_t slot_bytes =
+                static_cast<std::size_t>(tracked_groups_) * kNumCacheTiers * sizeof(std::int32_t);
+            group_entry_memory_->deallocate(node.group_entries_, slot_bytes, alignof(std::int32_t));
+            node.group_entries_ = nullptr;
+        }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.
         const auto entry = nodes_.ExtractObject(node.hash, node);
@@ -2254,6 +2326,8 @@ private:
     bool gds_enabled_{false};
     bool invalidating_disk_entries_{false};
     bool track_routes_{false};
+    std::uint32_t tracked_groups_{0};
+    std::optional<FixedSlotResource> group_entry_memory_;
     RouteChanges route_changes_;
     // Node-based, so nodes, with the keys they own, keep their addresses
     // across rehashes.
@@ -2289,6 +2363,7 @@ private:
 
 inline BoundaryTree::Hold::Hold(Hold&& other) noexcept
     : node_{std::exchange(other.node_, nullptr)},
+      group_id_{other.group_id_},
       kind_{other.kind_},
       tier_{other.tier_},
       state_{other.state_},
@@ -2300,6 +2375,7 @@ inline BoundaryTree::Hold& BoundaryTree::Hold::operator=(Hold&& other) noexcept 
     if (this != &other) {
         reset();
         node_ = std::exchange(other.node_, nullptr);
+        group_id_ = other.group_id_;
         kind_ = other.kind_;
         tier_ = other.tier_;
         state_ = other.state_;

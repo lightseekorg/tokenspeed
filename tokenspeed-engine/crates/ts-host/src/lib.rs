@@ -840,6 +840,7 @@ impl HostConfig {
                         buffer_steps: publisher.getattr("buffer_steps")?.extract()?,
                         max_queue_size: publisher.getattr("max_queue_size")?.extract()?,
                         topic: publisher.getattr("topic")?.extract()?,
+                        per_group_events: publisher.getattr("per_group_events")?.extract()?,
                     })
                 }
             },

@@ -2416,15 +2416,29 @@ startup; version 1 covers prefix/restore attribution and slot ownership.
 owns the KV-event descriptors and the `CacheCoordinator` mutation sink: every
 Device publication is a mutation of a boundary that must already have its token
 descriptor (`KvEventReconciler::RegisterPrefixPages`), and `DrainKvEvents`
-drops the descriptor of a boundary with no cached child. A boundary is `BlockStored`
-only while every group holds its child -- the State groups included, whose
-checkpoint exists only at a natural point or the opt-in in-forward
-checkpoint (§1.2) -- so a hybrid model emits `BlockStored` for its prompt
-end and its finish (unless they are dead, §1.2), its junction cuts and the
-in-forward checkpoint's page boundary, never for another interior chunk
-end's chain hash; a tail's
-descriptor carries the rows below `T` and the residency check counts a
-tail's blocks from it. A publication registers its newly hashed pages and its
+drops the descriptor of a boundary with no cached child. With
+`per_group_events = false` (default), a boundary publishes flat Full/history
+events once every routing history group holds it; with `per_group_events = true`
+on hybrid or non-Full layouts (`Full + State`, `Full + SWA`,
+`Full + State + SWA`, `State`-only, `SWA`-only, `State + SWA`), each
+non-replayable cache group tracks O(1) per-tier residency on `BoundaryTree` and
+emits grouped events carrying `(group_idx, kv_cache_spec_kind,
+kv_cache_spec_sliding_window)` (plain single-group Full models stay on the flat
+path). For sliding-window groups, `PerGroupBoundaryStatusFor` marks a boundary
+resident on a tier iff that boundary's own page window (and any in-page sink
+prefix) is fully present on that tier: partial leading-window sub-block pages
+(when `block_granularity < prefix_granularity` and
+`sliding_window > prefix_granularity`) and sink-only pages whenever the sink
+covers fewer than a page's blocks are not marked resident, and a published
+sliding-window event covers only that page's own sub-blocks (consumers cannot
+infer from it that window sub-blocks in the preceding page are resident when
+`block_granularity < prefix_granularity`). On hybrid layouts with one or more
+Full groups, `PerGroupKvEventView` further gates non-main (`sliding_window` /
+`mamba`) publication on every Full group being visible in RAM (`Device | Host`)
+for `Device` and `Host` events or on any tier (`Device | Host | Disk`) for
+`Disk` events, withdrawing fully resident non-main descendants across
+Full-prefix holes (so a non-main removal does not imply a local eviction). A
+publication registers its newly hashed pages and its
 tail, and every page below them it registers an entry under
 (`CacheCoordinator::FirstPublishedPage`: the deepest page, where a State
 checkpoint lands when no page is new, and the pages a sliding window behind

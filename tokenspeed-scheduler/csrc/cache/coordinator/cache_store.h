@@ -192,6 +192,9 @@ public:
     // Group blocks a tail entry holds in group i: every block of the page
     // below T, the last one partial unless T is a multiple of the block span.
     std::int32_t TailBlocksFor(std::int32_t i, std::int32_t tail_tokens) const;
+    // Expected number of keys one boundary holds in group_index (0 for
+    // replayable groups or a sliding tail that spans no block of this group).
+    std::int32_t ExpectedBoundaryKeysForGroup(std::size_t group_index, std::int32_t tail_tokens) const;
     std::int32_t FirstTailBlockNeeded(std::int32_t i, std::int32_t tail_tokens) const {
         const auto index = static_cast<std::size_t>(i);
         if (GroupIsState(index)) {

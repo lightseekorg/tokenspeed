@@ -454,12 +454,32 @@ hashes (for `BlockStored`, `block_hashes` forms a linear `parent -> child`
 chain whose first block's parent is `parent_hash`, and `token_ids` is the
 concatenated token list across those blocks).
 
+Set `"per_group_events": true` in `--kv-events-config` (default `false`) to
+publish per-cache-group events on hybrid and non-Full layouts (`Full + State`,
+`Full + SWA`, `Full + State + SWA`, `State`-only, `SWA`-only, and
+`State + SWA`). Plain single-group Full-attention models keep the flat 7/3-slot
+wire layout even when `per_group_events` is `true`, adding zero CPU or wire
+overhead. On hybrid and non-Full layouts with `per_group_events: true`, events
+use vLLM/SMG's 12-slot `BlockStored` and 4-slot `BlockRemoved` positional
+arrays:
+
+```python
+[timestamp, [["BlockStored", [block_hash, ...], parent_hash, token_ids, block_size, None, medium, None, None, group_idx, kv_cache_spec_kind, kv_cache_spec_sliding_window]], attn_dp_rank]
+[timestamp, [["BlockRemoved", [block_hash, ...], medium, group_idx]], attn_dp_rank]
+```
+
+where `kv_cache_spec_kind` is `"full_attention"`, `"sliding_window"` (with
+`kv_cache_spec_sliding_window` set to the window size in tokens), or `"mamba"`
+for recurrent/state groups. Coalescing merges chains and removal batches per
+`(medium, group_idx)` and never merges blocks across different cache groups.
+
 Only each replica's leader (attention-TP rank 0 on the first pipeline stage)
 with a publishing backend (`None` or `"zmq"`) records, drains, and publishes KV
 cache events; non-leader TP/PP ranks and `"null"` skip scheduler-side recording
-and draining. Active publishers require a model layout with at least one
-continuous Full/history cache group (State-only and SWA-only layouts are
-rejected symmetrically across all ranks). With attention data parallelism, each
+and draining. When `per_group_events` is `false` (default), active publishers
+require a model layout with at least one continuous Full/history cache group
+(State-only, SWA-only, and State + SWA layouts require `per_group_events: true`
+and are otherwise rejected symmetrically across all ranks). With attention data parallelism, each
 attention DP leader offsets its port from the configured `endpoint` (and
 `replay_endpoint`, when set), so both endpoints must use TCP (`tcp://...`)
 whenever `data_parallel_size > 1`.

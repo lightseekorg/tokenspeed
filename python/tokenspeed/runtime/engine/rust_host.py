@@ -318,12 +318,23 @@ def validate_kv_events_cache_groups(
     ``collective_addresses()`` while the leader throws. Validating here
     ensures every rank fails fast with the same error before any collective.
     """
-    if _publishing_kv_events_config(config_cli) is None or not cache_groups:
+    kv_events_config = _publishing_kv_events_config(config_cli)
+    if kv_events_config is None or not cache_groups:
+        return
+    if kv_events_config.per_group_events:
+        if len(cache_groups) > 64:
+            raise ValueError(
+                "Scheduler: per_group_events supports at most 64 cache groups"
+            )
+        if all(group.replayable for group in cache_groups):
+            raise ValueError(
+                "Scheduler: KV cache events require at least one non-replayable cache group"
+            )
         return
     if not any(group.attn_kind == AttnKind.Full for group in cache_groups):
         raise ValueError(
             "Scheduler: KV cache events require a continuous Full/history cache group; "
-            "State-only, SWA-only, and State + SWA layouts are unsupported. "
+            "State-only, SWA-only, and State + SWA layouts require per_group_events. "
             "Disable enable_kv_cache_events to use these layouts without KV event routing."
         )
 
@@ -2005,6 +2016,11 @@ class HostBootstrap:
                 decode_input_tokens=decode_input_tokens,
                 overlap_schedule_depth=overlap_schedule_depth,
                 enable_kv_cache_events=kv_events,
+                per_group_events=(
+                    bool(kv_events_publisher.per_group_events)
+                    if kv_events_publisher is not None
+                    else False
+                ),
                 peer_config=peer_config,
                 prefix_replay_tokens=resolve_dspark_prefix_replay_tokens(
                     speculative_algorithm=spec_algorithm,

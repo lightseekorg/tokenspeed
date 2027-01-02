@@ -240,6 +240,7 @@ result=ts.Scheduler(cfg)
                 buffer_steps: 1,
                 max_queue_size: n("queue_capacity"),
                 topic: "kv".to_owned(),
+                per_group_events: false,
             },
             0,
         )

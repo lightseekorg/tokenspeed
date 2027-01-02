@@ -201,6 +201,18 @@ std::int32_t CacheStore::TailBlocksFor(std::int32_t i, std::int32_t tail_tokens)
     return CeilDiv(tail_tokens, block_granularity);
 }
 
+std::int32_t CacheStore::ExpectedBoundaryKeysForGroup(std::size_t group_index, std::int32_t tail_tokens) const {
+    _assert(tail_tokens >= 0 && tail_tokens < prefix_granularity_, "a tail lies strictly inside a prefix page");
+    const auto i = static_cast<std::int32_t>(group_index);
+    if (GroupIsReplayable(i)) {
+        return 0;
+    }
+    if (tail_tokens > 0) {
+        return std::max<std::int32_t>(0, TailBlocksFor(i, tail_tokens) - FirstTailBlockNeeded(i, tail_tokens));
+    }
+    return BlocksPerBoundary(i);
+}
+
 CacheStore::BlockRange CacheStore::SlidingWindowBlocks(std::int32_t i, std::int32_t boundary_tokens) const {
     const CacheGroupSpec& spec = groups_[static_cast<std::size_t>(i)].Spec();
     _assert(spec.attn_kind == AttnKind::kSlidingWindow, "only a sliding group has a window behind a boundary");
