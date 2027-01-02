@@ -722,10 +722,11 @@ summary and the task artifact. Start it in one of two ways:
 The task prepares the runner with the shared CUDA install (`install_deps.sh`)
 and sets `FLASHINFER_CUDA_ARCH_LIST=10.0a` so the coordinator's per-revision
 `tokenspeed-kernel` editable builds inside each worktree target sm100 rather
-than compiling unused architectures (`--environment-mode current` skips those
-per-revision builds locally). `Slurm Dispatch` does not offer the task, and
-`slurm_submit.py` rejects `kernel-benchmark` configs with an error and omits
-them from `--all`, because only the ARC task action passes the comparison
+than compiling unused architectures. A full sm100 comparison requires the
+default `venv` mode, because `--environment-mode current` leaves both worktrees
+without the compiled CUDA libraries. `Slurm Dispatch` does not offer the task,
+and `slurm_submit.py` rejects `kernel-benchmark` configs with an error and
+omits them from `--all`, because only the ARC task action passes the comparison
 revisions. Changes under `tokenspeed-kernel/benchmarks/nvidia/` start no AMD
 benchmark.
 
