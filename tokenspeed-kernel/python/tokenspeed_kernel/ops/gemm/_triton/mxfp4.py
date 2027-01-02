@@ -56,7 +56,14 @@ def _mxfp4_mm_kernel(
 ):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    # Row offsets grow with M (the BF16-expanded A doubles its row stride), so
+    # advance the row bases in int64 once and keep in-tile offsets int32.
+    row_start = pid_m.to(tl.int64) * BLOCK_M
+    A += row_start * stride_am
+    A_scales += row_start * stride_asm
+    C += row_start * stride_cm
+    rows = tl.arange(0, BLOCK_M)
+    offs_m = pid_m * BLOCK_M + rows
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
 
@@ -66,7 +73,7 @@ def _mxfp4_mm_kernel(
         if A_BF16:
             offs_k = k_start + tl.arange(0, BLOCK_K)
             a = tl.load(
-                A + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                A + rows[:, None] * stride_am + offs_k[None, :] * stride_ak,
                 mask=(offs_m[:, None] < M) & (offs_k[None, :] < K),
                 other=0,
             )
@@ -74,12 +81,12 @@ def _mxfp4_mm_kernel(
             a_format: tl.constexpr = "bf16"
         else:
             a = tl.load(
-                A + offs_m[:, None] * stride_am + packed_k[None, :] * stride_ak,
+                A + rows[:, None] * stride_am + packed_k[None, :] * stride_ak,
                 mask=(offs_m[:, None] < M) & (packed_k[None, :] < K // 2),
                 other=0,
             )
             a_scale = tl.load(
-                A_scales + offs_m[:, None] * stride_asm + scale_k[None, :] * stride_asg,
+                A_scales + rows[:, None] * stride_asm + scale_k[None, :] * stride_asg,
                 mask=(offs_m[:, None] < M) & (scale_k[None, :] < K // 32),
                 other=127,
             )
@@ -108,7 +115,7 @@ def _mxfp4_mm_kernel(
         )
 
     tl.store(
-        C + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+        C + rows[:, None] * stride_cm + offs_n[None, :] * stride_cn,
         acc,
         mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
     )
@@ -131,7 +138,9 @@ def _mxfp4_dequantize_kernel(
     Out,
     K: tl.constexpr,
     stride_am,
+    stride_ak,
     stride_asm,
+    stride_asg,
     stride_om,
     BLOCK_K: tl.constexpr,
 ):
@@ -139,10 +148,13 @@ def _mxfp4_dequantize_kernel(
     row = tl.program_id(0).to(tl.int64)
     groups = tl.program_id(1) * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
     packed = tl.load(
-        A + row * stride_am + groups[:, None] * 16 + tl.arange(0, 16)[None, :]
+        A
+        + row * stride_am
+        + (groups[:, None] * 16 + tl.arange(0, 16)[None, :]) * stride_ak
     )
     scale = tl.exp2(
-        tl.load(A_scales + row * stride_asm + groups).to(tl.float32) - 127.0
+        tl.load(A_scales + row * stride_asm + groups * stride_asg).to(tl.float32)
+        - 127.0
     )
     values = tl.join(_e2m1_value(packed & 0xF), _e2m1_value(packed >> 4))
     values = tl.reshape(values, (BLOCK_K // 32, 32)) * scale[:, None]
@@ -173,9 +185,9 @@ def triton_mm_mxfp4(
     N = B.shape[0]
     if K % 32 != 0:
         raise ValueError("MXFP4 GEMM requires K divisible by 32")
-    rdna4 = current_platform().is_rdna4
-    block_m, block_n, block_k = (128, 128, 64) if rdna4 else (16, 32, 32)
-    if rdna4:
+    rdna = current_platform().is_rdna
+    block_m, block_n, block_k = (128, 128, 64) if rdna else (16, 32, 32)
+    if rdna:
         # Expanding the activations to BF16 once measured faster than
         # upcasting them in every tile.
         A_bf16 = torch.empty(M, K, device=A.device, dtype=torch.bfloat16)
@@ -186,7 +198,9 @@ def triton_mm_mxfp4(
             A_bf16,
             K,
             A.stride(0),
+            A.stride(1),
             A_scales.stride(0),
+            A_scales.stride(1),
             A_bf16.stride(0),
             BLOCK_K=dequant_k,
         )
@@ -215,7 +229,7 @@ def triton_mm_mxfp4(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        A_BF16=rdna4,
+        A_BF16=rdna,
         num_warps=4,
     )
     return C
