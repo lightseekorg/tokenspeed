@@ -401,8 +401,11 @@ def _two(key: int, short: float, long: float) -> list[dict]:
     ]
 
 
-# A roofline turning between batches 8 and 16 on _LADDER (max(1, key / 10)).
+# A roofline turning between batches 8 and 16 on _LADDER (max(1, key / 10)),
+# and a knee at batch 24 past a gap in the batch sizes through a few percent
+# of noise.
 _TURN_10 = (1.0, 1.0, 1.0, 1.0, 1.6, 2.4, 3.2)
+_KNEE_24 = (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2)
 
 
 @pytest.mark.parametrize(
@@ -414,11 +417,22 @@ _TURN_10 = (1.0, 1.0, 1.0, 1.0, 1.6, 2.4, 3.2)
         (_LADDER, (1.02, 1.02, 1.015, 1.0, 1.0, 1.0, 1.0), _TURN_10),
         (_LADDER, (1.04, 1.04, 1.03, 1.02, 1.01, 1.0, 0.998), _TURN_10),
         # A knee at batch 24 past a gap in the batch sizes at the longer
-        # context; the shorter one flat through a few percent of noise.
+        # context; the shorter one flat, or through a few percent of noise.
+        ((1, 2, 4, 8, 24, 32, 40, 48), (1.0,) * 8, _KNEE_24),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            (1.0, 1.0, 1.03, 0.97, 1.0, 1.0, 1.0, 1.0),
+            _KNEE_24,
+        ),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.01, 1.0, 1.0, 1.0),
+            _KNEE_24,
+        ),
         (
             (1, 2, 4, 8, 24, 32, 40, 48),
             (1.0, 1.0, 1.03, 0.97, 0.97, 1.0, 1.0, 1.0),
-            (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2),
+            _KNEE_24,
         ),
     ],
 )
@@ -440,17 +454,61 @@ def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
 
 
 @pytest.mark.parametrize(
-    "short",
-    [(1.0, 1.0, 1.0, 1.0, 0.8, 0.8, 0.8), tuple(1 - 0.02 * key for key in _LADDER)],
+    "keys, short, long",
+    [
+        # The shorter context's cost falling by more than _OFF_NEIGHBOURS
+        # between or past the keys the longer context's roofline turns
+        # between (in a step, on a line, or past the turn), or past a knee
+        # there.
+        (_LADDER, (1.0, 1.0, 1.0, 1.0, 0.8, 0.8, 0.8), _TURN_10),
+        (_LADDER, tuple(1 - 0.02 * key for key in _LADDER), _TURN_10),
+        (_LADDER, (1.18, 1.18, 1.18, 1.18, 1.18, 0.99, 0.8), _TURN_10),
+        (_LADDER, (1.15, 1.15, 1.15, 1.15, 1.25, 1.05, 0.85), _TURN_10),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 0.84, 0.8, 0.8),
+            _KNEE_24,
+        ),
+        # A slow flat block past a knee across a gap in the batch sizes at
+        # the longer context, the shorter one flat.
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            (1.0,) * 8,
+            (1.0, 1.0, 1.03, 0.97, 1.0, 1.29, 1.291, 1.29),
+        ),
+        # A slow end block past a knee at batch 24 at the longer context
+        # (max(1, key / 20)), a step at the shorter one.
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.2, 1.2),
+            (1.0, 1.0, 1.0, 1.0, 1.2, 1.92, 2.4, 2.88),
+        ),
+    ],
 )
-def test_fit_round_costs_refuses_a_turn_where_the_cost_falls(short) -> None:
-    """A cost does not fall with the batch: where the longer context's
-    roofline turns between batches 8 and 16, the shorter context's cost
-    falling by more than ``_OFF_NEIGHBOURS`` between them, in a step or on a
-    line, the fit refuses."""
-    records = sum((_two(k, s, l) for k, s, l in zip(_LADDER, short, _TURN_10)), [])
+def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
+    keys, short, long
+) -> None:
+    """A cost does not fall with the batch, and a slow block is no knee, at
+    any context: where the longer context's roofline reads as turning, the
+    shorter context's cost falling by more than ``_OFF_NEIGHBOURS`` from key
+    to key there, or the longer one's a slow flat block past a knee, or the
+    shorter one's stepping past a knee at the longer one, the fit refuses."""
+    records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
     with pytest.raises(ValueError, match="again"):
         fit_round_costs(records)
+
+
+@pytest.mark.parametrize(
+    "slow, scale", [((24, 32), 1.25), ((16,), 1.15), ((1,), 0.83), ((32,), 0.83)]
+)
+def test_fit_round_costs_reads_keys_disturbed_at_an_end_as_no_turn(slow, scale) -> None:
+    """Keys disturbed at or near an end of a flat cost, the keys beside them
+    on their neighbours' lines, are no roofline turning between keys: the fit
+    refuses, naming the keys to measure again, and no other batch size."""
+    records = sum((_scaled(k, scale if k in slow else 1.0) for k in _LADDER), [])
+    with pytest.raises(ValueError, match="again") as raised:
+        fit_round_costs(records)
+    assert "another batch size" not in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -503,6 +561,7 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         (_EIGHT, _rising, (48, 56, 64), 2.0),
         (_LADDER, _flat, (24, 32), 1.25),
         (_LADDER, _flat, (16,), 1.15),
+        (_LADDER, _flat, (8, 24), 1.15),
         ((1, 2, 4, 8, 16, 32, 64, 128), _roofline, (16, 32, 64), 1.5),
         (_EIGHT, _flat, (16, 24, 32), 1.3),
         (_LADDER, _roofline, (16,), 1.25),

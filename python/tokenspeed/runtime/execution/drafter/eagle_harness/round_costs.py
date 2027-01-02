@@ -63,14 +63,17 @@ neighbours' lines (a roofline's knee is on both lines of the keys either
 side of it) was measured disturbed. If one key is clearly the one whose
 drop leaves the rest on each other's, that key's line is dropped (it reads
 between its neighbours); with three or four keys and no such key, or where
-that key, the only one off, reads fast between and near the lines of the
-two keys on either side and not far below the key before it, the lines are
-kept (a knee or a wiggle cannot be told); so are they where the keys off
+that key, the only one off, reads fast where it is off, between and near the
+lines of the two keys on either side there, on the line after it elsewhere,
+and neither it nor the two keys after it far below the key before, the lines
+are kept (a knee or a wiggle cannot be told); so are they where the keys off
 are of two side by side, each on the line of the two keys beyond it, those
-lines crossing between them at each context either key is off (a roofline
-turning there), the second key not far below the first. Otherwise the fit
-refuses, naming the keys to measure again and, where one key only is beyond
-such a pair, another batch size near it to measure should they read alike.
+lines crossing between them at each context either key, or an end key beside
+them, is off (a roofline turning there) and at one at least, and no key far
+below the one before it (a cost does not fall with the batch). Otherwise the
+fit refuses, naming the keys to measure again and, where one key only is
+beyond such a pair, another batch size near it to measure should they read
+alike.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -537,19 +540,29 @@ def _at(key: int, a: tuple, b: tuple) -> list[float]:
 
 def _below(m: tuple, a: tuple, b: tuple) -> bool:
     """Whether ``m``'s line is below the line across ``a``'s and ``b``'s
-    (past them too) at every anchor context (nodes as :func:`_on`)."""
-    return all(ym < y for ym, y in zip(m[1], _at(m[0], a, b)))
+    (past them too) at every anchor context it is off that line
+    (:func:`_on_at`; a context it is on, as on a short context's flat cost,
+    does not tell), or, on it at each, at every anchor context (nodes as
+    :func:`_on`)."""
+    on = _on_at(m, a, b)
+    return all(
+        ym < y for ym, y, o in zip(m[1], _at(m[0], a, b), on) if not o or all(on)
+    )
 
 
 def _knee(nodes: list[tuple], i: int) -> bool:
-    """Whether the ``i``-th of ``nodes`` is, at every anchor context, between
-    the lines of the two keys before it and the two after it (past them), not
-    below the key before it by more than ``_OFF_NEIGHBOURS``, with the line
-    after it within twice ``_OFF_NEIGHBOURS`` of its value and it within that
-    of the line before it, as a roofline's knee is. Where the line before it
-    reads below the key before it (read on across a gap in the batch sizes),
-    it is within ``_OFF_NEIGHBOURS`` of that key and, at a context it is off
-    the line across its neighbours', the line after it rises by more than
+    """Whether, at every anchor context, the ``i``-th of ``nodes`` is not
+    below the key before it by more than ``_OFF_NEIGHBOURS``, nor either of
+    the two keys after it below the one before it by more than that (a cost
+    does not fall with the batch), and, at a context it is off the line
+    across its neighbours' (:func:`_on_at`), between the lines of the two
+    keys before it and the two after it (past them), with the line after it
+    within twice ``_OFF_NEIGHBOURS`` of its value and it within that of the
+    line before it, as a roofline's knee is; at a context it is on that line
+    (as on a short context's flat cost), the line after it is within
+    ``_OFF_NEIGHBOURS`` of its value. Where the line before it reads below
+    the key before it (read on across a gap in the batch sizes), it is within
+    ``_OFF_NEIGHBOURS`` of that key and the line after it rises by more than
     ``_OFF_NEIGHBOURS`` of its value to the next key, that line may instead
     be within twice ``_OFF_NEIGHBOURS`` of its value."""
     if not 2 <= i < len(nodes) - 2:
@@ -558,19 +571,33 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     left, right = _at(key, *nodes[i - 2 : i]), _at(key, *nodes[i + 1 : i + 3])
     on = _on_at(nodes[i], nodes[i - 1], nodes[i + 1])
     return all(
-        min(l, r) <= y <= max(l, r)
-        and y >= p * (1 - _OFF_NEIGHBOURS)
-        and l > 0
+        y >= p * (1 - _OFF_NEIGHBOURS)
+        and n >= y * (1 - _OFF_NEIGHBOURS)
+        and n2 >= n * (1 - _OFF_NEIGHBOURS)
         and (
-            abs(y / l - 1) <= 2 * _OFF_NEIGHBOURS
-            or l < p
-            and abs(y / p - 1) <= _OFF_NEIGHBOURS
-            and abs(l / y - 1) <= 2 * _OFF_NEIGHBOURS
-            and (o or n > r + y * _OFF_NEIGHBOURS)
+            abs(r / y - 1) <= _OFF_NEIGHBOURS
+            if o
+            else (
+                min(l, r) <= y <= max(l, r)
+                and l > 0
+                and (
+                    abs(y / l - 1) <= 2 * _OFF_NEIGHBOURS
+                    or l < p
+                    and abs(y / p - 1) <= _OFF_NEIGHBOURS
+                    and abs(l / y - 1) <= 2 * _OFF_NEIGHBOURS
+                    and n > r + y * _OFF_NEIGHBOURS
+                )
+                and abs(r / y - 1) <= 2 * _OFF_NEIGHBOURS
+            )
         )
-        and abs(r / y - 1) <= 2 * _OFF_NEIGHBOURS
-        for y, p, l, r, n, o in zip(
-            ys, nodes[i - 1][1], left, right, nodes[i + 1][1], on
+        for y, p, l, r, n, n2, o in zip(
+            ys,
+            nodes[i - 1][1],
+            left,
+            right,
+            nodes[i + 1][1],
+            nodes[i + 2][1],
+            on,
         )
     )
 
@@ -578,35 +605,41 @@ def _knee(nodes: list[tuple], i: int) -> bool:
 def _turn(nodes: list[tuple], i: int) -> bool:
     """Whether, at every anchor context, the ``i``-th of ``nodes`` is on the
     line of the two keys before it, the next on the line of the two keys
-    after it (past them), neither the ``i``-th below the first key of the
-    line before it nor the next below the ``i``-th by more than
-    ``_OFF_NEIGHBOURS`` (a cost does not fall with the batch), and, at a
-    context either of the two is off the line across its neighbours', those
-    lines cross between the two, the line after above the line before and
-    rising, as a roofline turning between them does (at a context both are
-    on it, as on a short context's flat cost, the lines need not cross).
-    With one key only on a side, that side's line is the one across it and
-    the pair's key (which the data cannot check)."""
+    after it (past them), the ``i``-th not below the first key of the line
+    before it, nor each key after it through the last of the line after
+    below the one before it, by more than ``_OFF_NEIGHBOURS`` (a cost does
+    not fall with the batch), and, at a context either of the two, or an end
+    key beside them, is off the line across its neighbours', those lines
+    cross between the two, the line after above the line before and rising,
+    as a roofline turning between them does (at a context all are on it, as
+    on a short context's flat cost, the lines need not cross; at one context
+    at least, they do). With one key only on a side, that side's line is the
+    one across it and the pair's key (which the data cannot check)."""
     before = nodes[i - 2 : i] if i >= 2 else nodes[max(i - 1, 0) : i + 1]
     after = nodes[i + 2 : i + 4] if i + 4 <= len(nodes) else nodes[i + 1 : i + 3]
     if len(before) < 2 or len(after) < 2:
         return False
     (a, ya), (b, yb) = nodes[i : i + 2]
-    on = [
-        p and q
-        for p, q in zip(
-            _on_at(nodes[i], nodes[i - 1], nodes[i + 1]),
-            _on_at(nodes[i + 1], nodes[i], nodes[i + 2]),
-        )
+    ons = [
+        _on_at(nodes[i], nodes[i - 1], nodes[i + 1]),
+        _on_at(nodes[i + 1], nodes[i], nodes[i + 2]),
     ]
+    if i == 1:
+        ons.append(_on_at(nodes[0], *nodes[1:3]))
+    if i == len(nodes) - 3:
+        ons.append(_on_at(nodes[-1], *nodes[-3:-1]))
+    on = [all(o) for o in zip(*ons)]
     return (
-        _on(nodes[i], *before)
+        not all(on)
+        and _on(nodes[i], *before)
         and _on(nodes[i + 1], *after)
         and all(
             (o or la > ra and lb < rb and ra < rb)
             and y0 >= y * (1 - _OFF_NEIGHBOURS)
             and y1 >= y0 * (1 - _OFF_NEIGHBOURS)
-            for la, ra, lb, rb, o, y, y0, y1 in zip(
+            and z0 >= y1 * (1 - _OFF_NEIGHBOURS)
+            and z1 >= z0 * (1 - _OFF_NEIGHBOURS)
+            for la, ra, lb, rb, o, y, y0, y1, z0, z1 in zip(
                 _at(a, *before),
                 _at(a, *after),
                 _at(b, *before),
@@ -615,6 +648,8 @@ def _turn(nodes: list[tuple], i: int) -> bool:
                 before[0][1],
                 ya,
                 yb,
+                after[0][1],
+                after[1][1],
             )
         )
     )
