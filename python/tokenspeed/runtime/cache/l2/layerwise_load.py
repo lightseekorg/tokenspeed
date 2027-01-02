@@ -35,7 +35,8 @@ _NUM_LOAD_EVENT_SETS = 3
 
 class _LayerwiseLoadEvents:
     def __init__(self, num_layers: int):
-        self.layer_done_events = [device_module.Event() for _ in range(num_layers)]
+        self._per_layer_events = [device_module.Event() for _ in range(num_layers)]
+        self.layer_done_events = list(self._per_layer_events)
         self.start_event = device_module.Event()
         self.layer_ready_init_event = device_module.Event()
         self.layer_ready_flags = None
@@ -61,6 +62,10 @@ class _LayerwiseLoadEvents:
     def set_completion(self, event) -> None:
         """Retire every layer behind one full-transfer completion event."""
         self.layer_done_events[:] = [event] * len(self.layer_done_events)
+
+    def restore_layer_events(self) -> None:
+        """Restore pre-allocated per-layer events after a set_completion override."""
+        self.layer_done_events[:] = self._per_layer_events
 
 
 class LayerwiseLoadTracker:

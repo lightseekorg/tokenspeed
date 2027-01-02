@@ -402,30 +402,99 @@ def build_transfer_geometry(
     return geometry
 
 
+DEFAULT_LANE_SLOTS = 3
+
+
 class HostTransferLane:
     """Staging for one kind of transfer submission.
 
-    A lane owns one transfer workspace and the event guarding that
-    workspace's pinned metadata staging. Two submissions that must never wait
+    A lane owns a multi-buffered ring of transfer workspaces and per-slot
+    events guarding each workspace's pinned metadata staging so consecutive
+    submissions rotate across slots without stalling the forward CPU thread
+    on ``metadata_done.synchronize()``. Two submissions that must never wait
     on each other's staging (L2's stream-ordered and pinned write-backs; the
-    snapshot executor's stores and restores) take separate lanes.
-    Device metadata uses the cache transfer pool, including later growth
-    on the transfer stream.
+    snapshot executor's stores and restores) still take separate lanes.
+    Device metadata uses the cache transfer pool, including later growth on
+    the transfer stream.
     """
 
-    __slots__ = ("metadata_done", "workspace", "_memory_saver_adapter")
+    __slots__ = (
+        "_active_slot",
+        "_memory_saver_adapter",
+        "_metadata_done",
+        "_next_slot",
+        "_slot_stage_seq",
+        "_stage_seq",
+        "_workspaces",
+    )
 
     def __init__(
         self,
         memory_saver_adapter: TorchMemorySaverAdapter,
         *,
         staging_buffer: StagingBuffer | None = None,
+        num_slots: int = DEFAULT_LANE_SLOTS,
     ) -> None:
-        self.workspace = HostTransferWorkspace()
+        if num_slots < 1:
+            raise ValueError(
+                f"HostTransferLane num_slots must be >= 1, got {num_slots}"
+            )
+        workspaces = [HostTransferWorkspace() for _ in range(num_slots)]
         if staging_buffer is not None:
-            self.workspace.bind_staging_buffer(staging_buffer)
-        self.metadata_done = None
+            for workspace in workspaces:
+                workspace.bind_staging_buffer(staging_buffer)
+        self._workspaces = workspaces
+        self._metadata_done: list[Any | None] = [None] * num_slots
+        self._slot_stage_seq: list[int] = [0] * num_slots
+        self._stage_seq = 0
+        self._active_slot = 0
+        self._next_slot = 0
         self._memory_saver_adapter = memory_saver_adapter
+
+    @property
+    def workspace(self) -> HostTransferWorkspace:
+        """The workspace of the most recently staged (or initial) slot."""
+        return self._workspaces[self._active_slot]
+
+    @workspace.setter
+    def workspace(self, value: HostTransferWorkspace) -> None:
+        self._workspaces[self._active_slot] = value
+
+    @property
+    def workspaces(self) -> tuple[HostTransferWorkspace, ...]:
+        """All buffered workspaces owned by this lane."""
+        return tuple(self._workspaces)
+
+    @property
+    def metadata_done(self):
+        """The metadata-retirement event of the active slot, or None."""
+        return self._metadata_done[self._active_slot]
+
+    @metadata_done.setter
+    def metadata_done(self, value) -> None:
+        self._metadata_done[self._active_slot] = value
+
+    def _acquire_slot(self) -> int:
+        """Select a ready metadata slot, synchronizing only if every slot is busy."""
+        num_slots = len(self._workspaces)
+        start = self._next_slot
+        for offset in range(num_slots):
+            idx = (start + offset) % num_slots
+            done = self._metadata_done[idx]
+            if done is None or done.query():
+                self._stage_seq += 1
+                self._slot_stage_seq[idx] = self._stage_seq
+                self._active_slot = idx
+                self._next_slot = (idx + 1) % num_slots
+                return idx
+        # Every slot's metadata H2D is still in flight; retire the least-recently-staged slot.
+        oldest = min(range(num_slots), key=self._slot_stage_seq.__getitem__)
+        self._metadata_done[oldest].synchronize()
+        self._stage_seq += 1
+        self._slot_stage_seq[oldest] = self._stage_seq
+        self._active_slot = oldest
+        self._next_slot = (oldest + 1) % num_slots
+        return oldest
 
     def _stage(
         self,
@@ -437,40 +506,39 @@ class HostTransferLane:
         stream,
         backend: str,
     ) -> int:
-        """Load this submission's block pairs into the lane's tables.
+        """Load this submission's block pairs into a free slot's tables.
 
         Returns the number of block rows staged. CPU writes are not ordered by
-        stream FIFO, so the previous metadata upload is retired before its
-        pinned source is refilled, not at submit. Address-table allocation and
-        the metadata H2D are enqueued on ``stream`` itself: the payload kernel
-        reads those tables from that stream, and a copy issued on the caller's
-        stream would sit behind the wait recorded before this call with
-        nothing ordering it first.
+        stream FIFO, so a slot's previous metadata upload is retired before its
+        pinned source is refilled, not at submit; multi-buffering rotates to a
+        free slot to avoid CPU synchronization stalls on consecutive batches.
+        Address-table allocation and the metadata H2D are enqueued on ``stream``
+        itself: the payload kernel reads those tables from that stream, and a
+        copy issued on the caller's stream would sit behind the wait recorded
+        before this call with nothing ordering it first.
         """
-        if self.metadata_done is not None and not self.metadata_done.query():
-            self.metadata_done.synchronize()
-        num_blocks, _ = self.workspace.load_block_transfers(
-            transfers, geometry=geometry
-        )
+        slot = self._acquire_slot()
+        workspace = self._workspaces[slot]
+        num_blocks, _ = workspace.load_block_transfers(transfers, geometry=geometry)
         with (
             device_module.stream(stream),
             self._memory_saver_adapter.named_region("cache_transfer"),
         ):
-            mode = self.workspace.prepare_backend(
+            mode = workspace.prepare_backend(
                 device_buffers, host_buffer, backend=backend
             )
             if mode.uses_device_tables:
-                if self.metadata_done is None:
-                    self.metadata_done = device_module.Event()
+                if self._metadata_done[slot] is None:
+                    self._metadata_done[slot] = device_module.Event()
                 try:
-                    self.workspace.commit_block_transfers(
+                    workspace.commit_block_transfers(
                         num_blocks, device_buffers[0].device, non_blocking=True
                     )
                 finally:
                     # Also protect a partially submitted upload if staging
                     # fails. This event excludes the payload transfer; Device
                     # table reuse remains ordered by the stream's FIFO.
-                    self.metadata_done.record(stream)
+                    self._metadata_done[slot].record(stream)
         return num_blocks
 
     def _start(
@@ -484,6 +552,7 @@ class HostTransferLane:
         stream,
         prerequisite_stream,
         backend: str,
+        finish_event_factory: Callable[[Callable[[], Any]], Any] | None = None,
     ):
         """Launch one whole-geometry batch on ``stream`` and return its event.
 
@@ -512,6 +581,9 @@ class HostTransferLane:
                 pages -- or None when the caller already ordered ``stream``
                 behind it.
             backend: The ``transfer_cache_blocks`` transport.
+            finish_event_factory: Optional allocator called with
+                ``device_module.Event`` to acquire a completion event (e.g.
+                from ``CompletionQueue.acquire_event``) after staging.
 
         Returns:
             The event recorded on ``stream`` after the copy.
@@ -544,7 +616,11 @@ class HostTransferLane:
                 grid_cap=None,
                 layer_ready_flags=None,
             )
-        finish = device_module.Event()
+        finish = (
+            device_module.Event()
+            if finish_event_factory is None
+            else finish_event_factory(device_module.Event)
+        )
         finish.record(stream)
         return finish
 
@@ -573,30 +649,71 @@ class CompletionQueue:
     lock covers every mutation.
     """
 
+    _MAX_POOLED_EVENTS = 64
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._pending: list[tuple[Any, Any]] = []
+        self._recyclable: set[int] = set()
+        self._free_events: list[Any] = []
 
-    def push(self, finish_event, payload) -> None:
+    def acquire_event(self, event_factory: Callable[[], Any] | None = None):
+        """Borrow a retired completion event or allocate one when the pool is empty.
+
+        Callers must keep the returned event exclusive to this queue (never
+        alias it into forward-thread stream fences) and pass ``recycle=True``
+        to :meth:`push` so :meth:`pop_ready` returns it once completed.
+        """
+        with self._lock:
+            if self._free_events:
+                return self._free_events.pop()
+        factory = device_module.Event if event_factory is None else event_factory
+        return factory()
+
+    def push(self, finish_event, payload, *, recycle: bool = False) -> None:
         """Queue ``payload`` to be released once ``finish_event`` has completed."""
         with self._lock:
             self._pending.append((finish_event, payload))
+            if recycle:
+                self._recyclable.add(id(finish_event))
 
     def pop_ready(self, *, on_ready: Callable[[Any], Any] | None = None) -> list:
         """Release ready payloads, oldest first; never wait for a device event.
 
         An optional, CPU-only observer freezes metadata immediately after each
         successful query, before later queries or the caller processes any ACKs.
+        If a fence query or observer raises, ``_pending`` is left untouched in
+        its original FIFO order and only the failing event's recyclability is
+        cleared so no ACK is dropped or reordered and no faulted event is
+        recycled.
         """
-        ready = []
+        ready: list[Any] = []
+        ready_entries: list[tuple[Any, Any]] = []
         with self._lock:
-            still = []
+            still: list[tuple[Any, Any]] = []
             for finish_event, payload in self._pending:
-                if finish_event.query():
-                    ready.append(payload if on_ready is None else on_ready(payload))
+                try:
+                    is_ready = bool(finish_event.query())
+                except BaseException:
+                    self._recyclable.discard(id(finish_event))
+                    raise
+                if is_ready:
+                    try:
+                        observed = payload if on_ready is None else on_ready(payload)
+                    except BaseException:
+                        self._recyclable.discard(id(finish_event))
+                        raise
+                    ready.append(observed)
+                    ready_entries.append((finish_event, payload))
                 else:
                     still.append((finish_event, payload))
             self._pending = still
+            for finish_event, _payload in ready_entries:
+                event_id = id(finish_event)
+                if event_id in self._recyclable:
+                    self._recyclable.remove(event_id)
+                    if len(self._free_events) < self._MAX_POOLED_EVENTS:
+                        self._free_events.append(finish_event)
         return ready
 
     def drop_all(self) -> list:
@@ -604,4 +721,6 @@ class CompletionQueue:
         with self._lock:
             dropped = [payload for _event, payload in self._pending]
             self._pending = []
+            self._recyclable.clear()
+            self._free_events.clear()
         return dropped

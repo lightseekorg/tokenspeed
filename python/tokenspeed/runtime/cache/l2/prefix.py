@@ -24,7 +24,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import torch
 from tokenspeed_kernel.ops.kvcache.host_transfer import (
@@ -77,6 +77,7 @@ class PrefixTransfer(Protocol):
         stream: torch.Stream,
         *,
         prerequisite_stream: torch.Stream,
+        finish_event_factory: Callable[[Callable[[], Any]], Any] | None = None,
     ) -> PrefixWrite: ...
     def prepare_load(
         self, rows: TransferRows, lane: HostTransferLane, stream: torch.Stream
@@ -110,16 +111,26 @@ class RawPrefix:
     def shutdown(self) -> None:
         """No background work remains after the transfer streams drain."""
 
-    def write_back(self, rows, lane, stream, *, prerequisite_stream) -> PrefixWrite:
-        finish = lane.start_d2h(
-            rows,
-            device_buffers=self._layout.buffers,
-            host_buffer=self._storage.host_buffer,
-            geometry=self._geometry,
-            stream=stream,
-            prerequisite_stream=prerequisite_stream,
-            backend=self._backend,
-        )
+    def write_back(
+        self,
+        rows,
+        lane,
+        stream,
+        *,
+        prerequisite_stream,
+        finish_event_factory: Callable[[Callable[[], Any]], Any] | None = None,
+    ) -> PrefixWrite:
+        launch_kwargs: dict[str, Any] = {
+            "device_buffers": self._layout.buffers,
+            "host_buffer": self._storage.host_buffer,
+            "geometry": self._geometry,
+            "stream": stream,
+            "prerequisite_stream": prerequisite_stream,
+            "backend": self._backend,
+        }
+        if finish_event_factory is not None:
+            launch_kwargs["finish_event_factory"] = finish_event_factory
+        finish = lane.start_d2h(rows, **launch_kwargs)
         return PrefixWrite(finish, None)
 
     def restore(self, rows, lane, stream) -> None:
