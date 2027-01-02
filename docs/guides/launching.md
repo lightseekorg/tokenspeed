@@ -12,6 +12,7 @@ start a server, confirm that it is ready, and send an inference request.
 - Install `curl` for the command-line verification examples.
 - Make TCP port `8000` available, or replace the port throughout the examples.
 
+<a id="minimal-launch"></a>
 ## Start a minimal server
 
 This example serves `openai/gpt-oss-20b` on port `8000` with tensor parallelism

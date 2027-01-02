@@ -142,7 +142,7 @@ Before you update weights:
   version 2 load admission and commit. Encode-only workers keep version 2.
   `--release-host-cache-on-sleep` and `--release-snapshot-on-sleep` each need
   a later version; see
-  [GPU memory release](../configuration/weight-updates.md#gpu-memory-release-with-the-enable-memory-saver-flag).
+  [GPU memory release](../configuration/weight-updates.md#releasing-gpu-memory---enable-memory-saver).
   For the guarantees of versions 2 and 3, see the
   [memory transition protocol](ascend-memory-saver.md#memory-transition-protocol).
 - [Choose a weight memory policy](#choose-a-weight-memory-policy). For

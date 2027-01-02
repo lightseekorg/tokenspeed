@@ -210,6 +210,7 @@ activated Python 3.11 or later environment:
    pip install -e "./python" --no-build-isolation
    ```
 
+<a id="verify"></a>
 ## Verify the installation
 
 Verify the installation from the same activated environment:

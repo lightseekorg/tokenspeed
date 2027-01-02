@@ -74,6 +74,7 @@ reloads (`update_weights_from_disk`), load independently per rank. Plain
 `URING` (direct I/O) or `MMAP` (for files in memory, mostly in the OS page
 cache, or when `io_uring` is unavailable).
 
+<a id="run-ai-model-streamer-options"></a>
 ### Run:ai model streamer options
 
 To install the dependency required by `runai_streamer` with TokenSpeed, run `pip install "tokenspeed[runai]"`. Pass the following options in `--model-loader-extra-config`:
