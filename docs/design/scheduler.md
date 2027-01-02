@@ -603,11 +603,10 @@ candidates removed from selection, and invalidating and refreshing remaining
 work after any admission); for a resident chunk, those pre-admission estimates
 are not reused by the post-admission fill, which re-ranks after publication.
 To avoid walking long cached prefixes on prompts that cannot fit the yield
-budget, bounded carry estimation checks in O(1) whether prefix-closed groups
-can reach the minimum required hit before running a full prefix probe, and an
-empty resident carry scan is memoized across rounds while the cache state,
-waiting set, and yield/page bounds are unchanged. A protected prompt the carry
-passes over can still fill the budget the chunk leaves.
+budget, bounded carry estimation first checks in O(1) whether prefix-closed
+groups hold the required boundary page or published tail before running a full
+prefix probe. A protected prompt the carry passes over can still fill the budget
+the chunk leaves.
 
 On the fused role, a first admission granted after capacity retraction also
 counts; a resident chunk granted capacity does not. Priority cannot bypass

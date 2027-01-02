@@ -283,15 +283,16 @@ TEST_CASE("CacheCoordinatorPreparedKeysTest.MayHavePromptHitAtLeastMatchesProbeP
         CHECK(check_all_bounds(/*expect_exact=*/true) == 10);
     }
 
-    // 3. Full pages 0..1 on Device (32 tokens) + page 2 on Host (48 tokens), plus
-    // partial group coverage on page 3 (only group 0 present -> still rejected).
+    // 3. Full pages 0..1 on Device (32 tokens), then partial group coverage on
+    // reachable page 2 (only group 0 cached -> rejected), then both groups on
+    // Host for page 2 (48 tokens).
     cache_page(0, 0, /*on_host=*/false);
     cache_page(0, 1, /*on_host=*/false);
     cache_page(1, 0, /*on_host=*/false);
     cache_page(1, 1, /*on_host=*/false);
     cache_page(2, 0, /*on_host=*/true);
+    CHECK(check_all_bounds(/*expect_exact=*/true) == 32);
     cache_page(2, 1, /*on_host=*/true);
-    cache_page(3, 0, /*on_host=*/false);
     CHECK(check_all_bounds(/*expect_exact=*/true) == 48);
 
     // 4. Published tail inside page 3 ([48, 58)) hanging off prior hashes[2].
