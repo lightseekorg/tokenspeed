@@ -1589,10 +1589,7 @@ def triton_quantize_fp8_group32_ue8m0(
 _FP8_GROUP32_PACKED_BLOCK_M: int = 16
 
 
-@triton.jit(
-    do_not_specialize=["rows", "x_row_stride", "q_row_stride", "s_col_stride"],
-    do_not_specialize_on_alignment=["x_ptr", "q_ptr", "s_ptr"],
-)
+@triton.jit(do_not_specialize=["rows", "s_col_stride"])
 def _fp8_group32_ue8m0_quantize_packed_kernel(
     x_ptr,
     q_ptr,
@@ -1642,7 +1639,12 @@ def _fp8_group32_ue8m0_quantize_packed_kernel(
         exponent << (tl.arange(0, 4) * 8)[None, :],
         axis=1,
     )
-    tl.store(s_ptr + word * s_col_stride + row_idx, packed, mask=row_mask)
+    packed_out = tl.where(row_mask, packed, 0)
+    tl.store(
+        s_ptr + word * s_col_stride + row_idx,
+        packed_out,
+        mask=row_idx < s_col_stride,
+    )
 
 
 def _alloc_packed_fp8_group32_outputs(
@@ -1752,7 +1754,9 @@ def triton_quantize_fp8_group32_packed_ue8m0(
         ``[M, K // 128]`` strided ``(1, round_up(M, 4))``.
     """
     if (
-        x.ndim != 2
+        not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or x.ndim != 2
         or x.shape[1] <= 0
         or x.shape[1] % 128
         or x.stride(1) != 1
@@ -1761,8 +1765,8 @@ def triton_quantize_fp8_group32_packed_ue8m0(
         or scale_encoding != "packed_ue8m0"
     ):
         raise ValueError(
-            "Packed group-32 FP8 UE8M0 quantization requires 2D [M, K] with "
-            "unit inner stride and positive K divisible by 128"
+            "Packed group-32 FP8 UE8M0 quantization requires 2D CUDA BF16/FP16 "
+            "[M, K] with unit inner stride and positive K divisible by 128"
         )
     codes, scales, scale_stride = _alloc_packed_fp8_group32_outputs(
         x.shape[0], x.shape[1], x.device

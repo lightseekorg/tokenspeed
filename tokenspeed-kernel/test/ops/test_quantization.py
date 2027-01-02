@@ -1021,6 +1021,30 @@ def test_quantize_fp8_group32_packed_ue8m0_and_concat_parity(
             assert got_scales.stride() == (1, (rows + 3) // 4 * 4)
             assert cat_scales.dtype == torch.int32
             assert cat_scales.stride() == (1, (rows + 3) // 4 * 4)
+            scale_stride = (rows + 3) // 4 * 4
+            if rows % 4 != 0:
+                flat_got = torch.empty(
+                    (cat_x.shape[1] // 128, scale_stride),
+                    dtype=torch.int32,
+                    device=device,
+                ).set_(
+                    got_scales.untyped_storage(),
+                    got_scales.storage_offset(),
+                    (cat_x.shape[1] // 128, scale_stride),
+                    (scale_stride, 1),
+                )
+                flat_cat = torch.empty(
+                    (cat_x.shape[1] // 128, scale_stride),
+                    dtype=torch.int32,
+                    device=device,
+                ).set_(
+                    cat_scales.untyped_storage(),
+                    cat_scales.storage_offset(),
+                    (cat_x.shape[1] // 128, scale_stride),
+                    (scale_stride, 1),
+                )
+                assert (flat_got[:, rows:] == 0).all()
+                assert (flat_cat[:, rows:] == 0).all()
 
             torch.testing.assert_close(
                 got_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
@@ -1040,6 +1064,58 @@ def test_quantize_fp8_group32_packed_ue8m0_and_concat_parity(
                 rtol=0,
                 atol=0,
             )
+
+    # Cover FP16, enable_pdl=True, and rows == 0 parity.
+    for dtype, enable_pdl in (
+        (torch.float16, False),
+        (torch.bfloat16, True),
+        (torch.float16, True),
+    ):
+        taps = tuple(
+            torch.randn((17, 256), dtype=dtype, device=device) for _ in range(2)
+        )
+        cat_x = torch.cat(taps, dim=-1)
+        ref_codes, ref_exp = quantize_fp8_ue8m0_groups(cat_x, 32, min_amax=1e-4)
+        cat_codes, cat_scales = quantize_fp8_group32_packed_concat(
+            taps, enable_pdl=enable_pdl
+        )
+        torch.testing.assert_close(
+            cat_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            unpack_ue8m0_words(cat_scales, cat_x.shape[1] // 32),
+            ref_exp.to(torch.uint8),
+            rtol=0,
+            atol=0,
+        )
+
+    empty_taps = (
+        torch.empty((0, 128), dtype=torch.bfloat16, device=device),
+        torch.empty((0, 256), dtype=torch.bfloat16, device=device),
+    )
+    empty_codes, empty_scales = quantize_fp8_group32_packed_concat(
+        empty_taps, enable_pdl=False
+    )
+    assert empty_codes.shape == (0, 384)
+    assert empty_scales.shape == (0, 3)
+
+    # Entry validation rejects CPU and non-BF16/FP16 inputs explicitly.
+    with pytest.raises(ValueError, match="CUDA BF16/FP16"):
+        quant_triton.triton_quantize_fp8_group32_packed_ue8m0(
+            torch.zeros((4, 128), dtype=torch.bfloat16, device="cpu"),
+            "token_group",
+            32,
+            "packed_ue8m0",
+            False,
+        )
+    with pytest.raises(ValueError, match="CUDA BF16/FP16"):
+        quant_triton.triton_quantize_fp8_group32_packed_ue8m0(
+            torch.zeros((4, 128), dtype=torch.float32, device=device),
+            "token_group",
+            32,
+            "packed_ue8m0",
+            False,
+        )
 
     # Keep both factors inside int32 (row 2 * 2**30 == 2**31) so only the
     # product overflows int32. Kept outside assert_no_triton_compile because
