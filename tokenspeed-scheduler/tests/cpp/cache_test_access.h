@@ -127,10 +127,9 @@ struct CacheCoordinatorTestAccess {
         return coordinator.store_.Boundaries();
     }
 
-    // Drops what BoundaryTree remembers of the Host prefixes that
-    // write-through drains walked (verified prefixes and gap jumps).
+    // Drops what BoundaryTree remembers of verified Host closed prefixes.
     static void ForgetHostClosedWalks(CacheCoordinator& coordinator) {
-        coordinator.store_.Boundaries().host_closed_walks_.reset();
+        coordinator.store_.Boundaries().ClearHostClosedWalks();
     }
 
     // The Host rows of prefix-closed groups at a boundary with no link to the

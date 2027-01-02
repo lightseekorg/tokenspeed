@@ -559,12 +559,34 @@ std::vector<CacheEvictor::EvictedSegment> CacheEvictor::TakeSegments() {
 
 std::optional<CacheKey> CacheEvictor::evictHostEntry(std::uint32_t group_id, CacheBlockLocation location,
                                                      HostEvictionCounts HostEvictionStats::*reason) {
+    if (store_.UsesSlru()) [[unlikely]] {
+        if (store_.HasPrefixClosedGroups() && !store_.HostPrefixAllowsEvict(group_id, location)) {
+            return std::nullopt;
+        }
+    }
     auto& index = store_.Groups()[group_id].Index();
     auto entry = index.FindEvictable(*store_.HostPool(), location);
     if (!entry) return std::nullopt;
     const bool paired = !store_.MutationSink() && entry.TracksCommonEntries(store_.DevicePool());
     const bool on_device = paired && entry.HasCommonCopy(store_.DevicePool());
     CacheKey removed = index.Evict(std::move(entry));
+#ifndef NDEBUG
+    if (store_.UsesSlru() && store_.HasPrefixClosedGroups()) {
+        if (const BoundaryTree::Node* after = store_.Boundaries().Find(removed.content_hash); after != nullptr) {
+            if (after->children_on_host > 0) {
+                _assert(after->OnHost() || after->PendingHostStores() > 0 ||
+                            (store_.WritesBackEvictions() && store_.DevicePrefixCovers(*after)),
+                        "Host SLRU eviction orphaned a Host child");
+            }
+            if (store_.Groups()[group_id].Matcher().IsPrefixClosed() && after->OnHost() &&
+                after->ClosedEntries(BoundaryTree::kHost) < store_.NumClosedBoundaryKeys(after->tail_tokens)) {
+                _assert(after->Entries(BoundaryTree::kHost) == after->ClosedEntries(BoundaryTree::kHost) ||
+                            (store_.WritesBackEvictions() && store_.DevicePrefixCovers(*after)),
+                        "Host SLRU eviction left non-closed Host entries without complete closed coverage");
+            }
+        }
+    }
+#endif
     auto& stats = host_evictions_.*reason;
     ++stats.blocks;
     if (paired ? on_device : index.Contains(store_.DevicePool(), removed)) ++stats.device_resident;
@@ -747,9 +769,16 @@ void CacheEvictor::RecordTail(const ContentHash& prior, const TailPublication& t
     // Host eviction. An eviction write-back still in flight publishes nothing
     // of the tail: its settlement finds the hint gone and cancels it. Under
     // write-back what stays is collected as a dead entry once released.
+    // Under Host SLRU prefix closure, evict non-closed Host entries on the
+    // dropped tail before prefix-closed ones so HostPrefixAllowsEvict does not
+    // hold back a closed tail block behind its own State/SWA companion.
+    std::vector<std::pair<std::size_t, CacheKey>> closed_tail_host_keys;
     store_.ForEachBoundaryKey(
         CacheKey{.content_hash = dropped->hash}, dropped->tail_tokens, [&](std::size_t i, const CacheKey& key) {
-            if (const std::optional<CacheBlockLocation> location = store_.LocationOf(*store_.HostPool(), i, key)) {
+            if (store_.UsesSlru() && store_.Groups()[i].Matcher().IsPrefixClosed()) {
+                closed_tail_host_keys.emplace_back(i, key);
+            } else if (const std::optional<CacheBlockLocation> location =
+                           store_.LocationOf(*store_.HostPool(), i, key)) {
                 EvictHostCachedBlock(store_.Groups()[i].Id(), *location, &HostEvictionStats::tail_cap);
             }
             if (store_.DiskPool() == nullptr) {
@@ -759,6 +788,11 @@ void CacheEvictor::RecordTail(const ContentHash& prior, const TailPublication& t
                 EvictDiskCachedBlock(store_.Groups()[i].Id(), *location, &DiskEvictionStats::tail_cap);
             }
         });
+    for (const auto& [i, key] : closed_tail_host_keys) {
+        if (const std::optional<CacheBlockLocation> location = store_.LocationOf(*store_.HostPool(), i, key)) {
+            EvictHostCachedBlock(store_.Groups()[i].Id(), *location, &HostEvictionStats::tail_cap);
+        }
+    }
     // What stayed in use on either tier goes once released.
     store_.Boundaries().QueueDeadCandidate(dropped->hash);
 }

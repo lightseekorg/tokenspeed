@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -204,6 +205,9 @@ std::vector<const CacheBlockRef*> DiskTransferManager::HeldHostBlockRefs() const
         for (const CacheBlockRef& block : ticket.host_blocks) {
             if (block) refs.push_back(&block);
         }
+        for (const auto& block : ticket.warm_host) {
+            if (block.ref) refs.push_back(&block.ref);
+        }
     }
     return refs;
 }
@@ -269,9 +273,18 @@ DiskTransferManager::ReadStartResult DiskTransferManager::TryStartRead(const Pro
         // operations, let the caller retry once credits return.
         return {.retryable = available_blocks < max_op_blocks && held > 0};
     }
+    std::vector<std::string> prefix_hashes;
+    if (coordinator_.Store().UsesSlru()) {
+        const auto full_pages =
+            static_cast<std::size_t>(reservation.num_tokens / coordinator_.Store().PrefixGranularity());
+        const auto pages = prompt.prefix_hashes.first(std::min(full_pages, prompt.prefix_hashes.size()));
+        prefix_hashes.assign(pages.begin(), pages.end());
+    }
     Ticket ticket{.kind = DiskOpKind::kRead,
                   .keys = std::move(reservation.keys),
                   .host_blocks = std::move(reservation.blocks),
+                  .warm_host = std::move(reservation.warm_host),
+                  .prefix_hashes = std::move(prefix_hashes),
                   .disk_blocks = std::move(reservation.sources),
                   .tail_prior = std::move(reservation.tail_prior),
                   .tail = std::move(reservation.tail),
@@ -406,6 +419,7 @@ void DiskTransferManager::Quarantine(std::uint64_t op_id) {
     // The operation will never receive a replica completion. Its buffer
     // references stay owned by this ticket, even after the request detaches.
     Ticket& ticket = it->second;
+    ticket.warm_host.clear();
     ticket.recovery_metadata = {};
     ticket.branches.clear();
     ticket.metadata.clear();
@@ -431,9 +445,44 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
             // The Host boundary is atomic: every owner must move every row
             // before publishing Full, SWA and State together with the tail.
             if (!disabled_ && !ticket.detached) {
-                for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
-                    coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
-                                                       /*inherited_metadata=*/std::nullopt);
+                const bool slru_closed_prefix =
+                    coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
+                BoundaryTree::Hold publication;
+                if (coordinator_.Store().UsesSlru() && (!ticket.prefix_hashes.empty() || ticket.tail)) {
+                    publication = coordinator_.Store().Boundaries().LinkPublication(
+                        CompletedPages{.prefix_hashes = ticket.prefix_hashes, .tail = ticket.tail});
+                }
+                if (slru_closed_prefix) {
+                    std::vector<std::size_t> order(ticket.keys.size());
+                    std::iota(order.begin(), order.end(), std::size_t{0});
+                    const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+                    std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
+                        const BoundaryTree::Node* na = boundaries.Find(ticket.keys[a].content_hash);
+                        const BoundaryTree::Node* nb = boundaries.Find(ticket.keys[b].content_hash);
+                        const std::int32_t ta =
+                            na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                        const std::int32_t tb =
+                            nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                        if (ta != tb) {
+                            return ta < tb;
+                        }
+                        const bool ca =
+                            coordinator_.Store().Groups()[ticket.keys[a].group_id].Matcher().IsPrefixClosed();
+                        const bool cb =
+                            coordinator_.Store().Groups()[ticket.keys[b].group_id].Matcher().IsPrefixClosed();
+                        return ca && !cb;
+                    });
+                    for (const std::size_t i : order) {
+                        if (!coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
+                                                                /*inherited_metadata=*/std::nullopt)) {
+                            ticket.host_blocks[i].reset();
+                        }
+                    }
+                } else {
+                    for (std::size_t i = 0; i < ticket.keys.size(); ++i) {
+                        coordinator_.Host().CacheHostBlock(ticket.host_blocks[i], ticket.keys[i],
+                                                           /*inherited_metadata=*/std::nullopt);
+                    }
                 }
                 if (ticket.tail) {
                     coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
@@ -449,6 +498,7 @@ void DiskTransferManager::Complete(const cache::DiskDone& event) {
                 coordinator_.Disk().DropUnreadableEntry(ticket.keys[i], ticket.disk_blocks[i]);
             ticket.host_blocks.clear();
         }
+        ticket.warm_host.clear();
         ticket.disk_blocks.clear();
         // A request still holds the published Host entries until its
         // admission acquires them (the Ready hold); one that gave up let go.
@@ -514,6 +564,7 @@ void DiskTransferManager::detach(std::uint64_t id) noexcept {
     FatalCheck(it != operations_.end() && !it->second.detached, "a Disk lease names an attached operation");
     Ticket& ticket = it->second;
     ticket.detached = true;
+    ticket.warm_host.clear();
     resetIdleScanBackoff();
     if (ticket.completed) {
         operations_.erase(it);

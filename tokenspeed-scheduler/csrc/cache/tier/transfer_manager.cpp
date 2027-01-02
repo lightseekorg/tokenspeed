@@ -21,6 +21,7 @@
 #include "cache/tier/transfer_manager.h"
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <iterator>
 #include <memory_resource>
@@ -94,20 +95,18 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
 
     // Under Host SLRU with prefix-closed groups:
     //  1. Reuse verified Host closed-prefix coverage across drains via
-    //     BoundaryTree::IsHostClosedPrefixVerified, stopping closed-row walks
-    //     at the nearest unbacked ancestor gap and jumping across cached gaps
-    //     for non-closed rows via BoundaryTree::HasHostClosedGap, while
-    //     pinning only the deepest complete resident boundary.
-    //  2. Apply the mandatory closed-prefix check only to prefix-closed groups,
-    //     so independently streamed non-closed rows (e.g. sliding-window blocks
-    //     written during decode while full-attention blocks stay on Device) are
-    //     preserved while still protecting any resident closed dependencies.
+    //     BoundaryTree::IsHostClosedPrefixVerified, stopping every walk at the
+    //     nearest verified boundary or unbacked closed ancestor while pinning
+    //     only the deepest complete resident boundary.
+    //  2. Apply the mandatory closed-prefix check to ALL rows (both closed and
+    //     non-closed State/SWA blocks) so no Host entry is ever placed without
+    //     complete closed coverage at its own boundary and every ancestor.
     //  3. Preserve publication order across independent boundaries (fitting
     //     each boundary's closed blocks together, then its queued non-closed
-    //     rows before moving to the next boundary) and allocate via
+    //     rows with the boundary's closed unit as parent) and allocate via
     //     AcquireHostUnits so a failed boundary rolls back its tentative
-    //     victims and skips only its closed descendants while unrelated chains
-    //     in other buckets continue landing.
+    //     victims and skips its descendants and same-boundary non-closed rows
+    //     while unrelated chains in other buckets continue landing.
     if (!protect_closed_prefix) {
         last_pending_store_boundary_visits_ = 0;
         last_pending_store_pin_acquisitions_ = 0;
@@ -168,15 +167,12 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     constexpr std::size_t kInvalidIdx = std::numeric_limits<std::size_t>::max();
     struct VisitedLocalBoundary {
         BoundaryTree::Node* parent{nullptr};
-        BoundaryTree::Node* gap_jump_target{nullptr};
         std::size_t first_seen{kInvalidIdx};
         bool complete_on_host{false};
         bool prefix_usable{false};
         bool has_unbacked_closed_key{false};
         bool inspected_keys{false};
-        bool closed_walked{false};
-        bool nonclosed_walked{false};
-        bool used_gap_jump{false};
+        bool walked{false};
         struct ResidentPin {
             std::uint32_t group_id{0};
             CacheBlockRef block;
@@ -258,11 +254,11 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
         });
     };
 
-    // Walk 1 (closed rows): stop immediately at verified Host coverage OR at
-    // the nearest ancestor with an unbacked closed key so gapped streams cost
-    // O(1) per drain instead of walking back to the original gap.
+    // Walk every row's boundary chain up to verified Host coverage OR the
+    // nearest unbacked closed ancestor so gapped streams cost O(1) per drain
+    // instead of walking back to the original gap.
     for (std::size_t i = 0; i < num_keys; ++i) {
-        if (!is_closed[i] || key_nodes[i] == nullptr) {
+        if (key_nodes[i] == nullptr) {
             continue;
         }
         for (BoundaryTree::Node* cur = key_nodes[i]; cur != nullptr; cur = cur->parent) {
@@ -270,10 +266,10 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             if (cur == key_nodes[i]) {
                 key_node_indices[i] = idx;
             }
-            if (visited_entries[idx].closed_walked) {
+            if (visited_entries[idx].walked) {
                 break;
             }
-            visited_entries[idx].closed_walked = true;
+            visited_entries[idx].walked = true;
             inspect_node_closed_keys(idx);
             if (visited_entries[idx].complete_on_host || visited_entries[idx].has_unbacked_closed_key) {
                 break;
@@ -281,49 +277,9 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
         }
     }
 
-    // Walk 2 (non-closed rows): walk past gaps only to pin resident/in-flight
-    // closed dependencies, jumping across previously cached gaps in O(1). No
-    // jump may pass a boundary of this batch: it may stop being a gap, and the
-    // boundaries below it are placed after it.
-    for (BoundaryTree::Node* node : key_nodes) {
-        if (node != nullptr) {
-            boundaries.InvalidateHostClosedGap(*node);
-        }
-    }
-    for (std::size_t i = 0; i < num_keys; ++i) {
-        if (is_closed[i] || key_nodes[i] == nullptr) {
-            continue;
-        }
-        for (BoundaryTree::Node* cur = key_nodes[i]; cur != nullptr;) {
-            const std::size_t idx = get_or_add_node(cur);
-            if (cur == key_nodes[i]) {
-                key_node_indices[i] = idx;
-            }
-            if (visited_entries[idx].nonclosed_walked) {
-                break;
-            }
-            visited_entries[idx].nonclosed_walked = true;
-            inspect_node_closed_keys(idx);
-            if (visited_entries[idx].complete_on_host) {
-                break;
-            }
-            if (boundaries.HasHostClosedGap(*cur)) {
-                BoundaryTree::Node* target = boundaries.HostClosedGapNext(*cur);
-                visited_entries[idx].used_gap_jump = true;
-                visited_entries[idx].gap_jump_target = target;
-                cur = target;
-                continue;
-            }
-            cur = cur->parent;
-        }
-    }
-
     // Resolve visited nodes in strict parent-before-child order iteratively so
     // deep chains cannot overflow the call stack.
-    const auto next_walk_node = [&](std::size_t idx) -> BoundaryTree::Node* {
-        const VisitedLocalBoundary& entry = visited_entries[idx];
-        return entry.used_gap_jump ? entry.gap_jump_target : entry.parent;
-    };
+    const auto next_walk_node = [&](std::size_t idx) -> BoundaryTree::Node* { return visited_entries[idx].parent; };
     std::vector<std::uint8_t> resolved(visited_nodes.size(), 0);
     std::vector<std::size_t> resolved_order;
     resolved_order.reserve(visited_nodes.size());
@@ -364,7 +320,10 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
                     parent_idx = pit->second;
                 }
             }
-            if (entry.has_unbacked_closed_key || entry.used_gap_jump) {
+            const std::int32_t span = cur->tail_tokens > 0 ? cur->tail_tokens : coordinator_.PrefixGranularity();
+            const bool unlinked_root =
+                cur->boundary_tokens <= 0 || (cur->boundary_tokens > span && cur->parent == nullptr);
+            if (entry.has_unbacked_closed_key || unlinked_root) {
                 entry.prefix_usable = false;
                 continue;
             }
@@ -387,44 +346,30 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
         }
     }
 
-    // Apply the mandatory closed-prefix check only to closed groups; preserve
-    // non-closed rows (such as sliding-window blocks streamed during decode
-    // while full-attention blocks remain on Device).
+    // Apply the mandatory closed-prefix check to ALL rows (closed and
+    // non-closed alike): no Host entry may land without complete prefix-closed
+    // coverage on its own boundary and every strict ancestor.
     std::vector<std::uint8_t> is_active_boundary(visited_nodes.size(), 0);
     std::vector<std::size_t> active_boundaries;
-    std::vector<std::size_t> standalone_rows;
     for (std::size_t i = 0; i < num_keys; ++i) {
         const std::size_t node_idx = key_node_indices[i];
+        if (node_idx == kInvalidIdx || !visited_entries[node_idx].prefix_usable) {
+            ++stats.no_placement;
+            continue;
+        }
+        if (!is_active_boundary[node_idx]) {
+            is_active_boundary[node_idx] = 1;
+            visited_entries[node_idx].first_seen = i;
+            active_boundaries.push_back(node_idx);
+        }
         if (is_closed[i]) {
-            if (node_idx != kInvalidIdx && !visited_entries[node_idx].prefix_usable) {
-                ++stats.no_placement;
-                continue;
-            }
-            if (node_idx == kInvalidIdx) {
-                standalone_rows.push_back(i);
-            } else {
-                if (!is_active_boundary[node_idx]) {
-                    is_active_boundary[node_idx] = 1;
-                    visited_entries[node_idx].first_seen = i;
-                    active_boundaries.push_back(node_idx);
-                }
-                visited_entries[node_idx].closed_rows.push_back(i);
-            }
+            visited_entries[node_idx].closed_rows.push_back(i);
         } else {
-            if (node_idx == kInvalidIdx) {
-                standalone_rows.push_back(i);
-            } else {
-                if (!is_active_boundary[node_idx]) {
-                    is_active_boundary[node_idx] = 1;
-                    visited_entries[node_idx].first_seen = i;
-                    active_boundaries.push_back(node_idx);
-                }
-                visited_entries[node_idx].nonclosed_rows.push_back(i);
-            }
+            visited_entries[node_idx].nonclosed_rows.push_back(i);
         }
     }
 
-    if (active_boundaries.empty() && standalone_rows.empty()) {
+    if (active_boundaries.empty()) {
         last_pending_store_boundary_visits_ = boundary_visits;
         last_pending_store_pin_acquisitions_ = 0;
         return std::nullopt;
@@ -480,18 +425,14 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
 
     struct ReadyItem {
         std::size_t first_seen{0};
-        bool is_boundary{false};
         std::size_t index{0};
         bool operator>(const ReadyItem& other) const noexcept { return first_seen > other.first_seen; }
     };
     std::priority_queue<ReadyItem, std::vector<ReadyItem>, std::greater<>> ready;
     for (const std::size_t b_idx : active_boundaries) {
         if (in_degree[b_idx] == 0) {
-            ready.push(ReadyItem{.first_seen = visited_entries[b_idx].first_seen, .is_boundary = true, .index = b_idx});
+            ready.push(ReadyItem{.first_seen = visited_entries[b_idx].first_seen, .index = b_idx});
         }
-    }
-    for (const std::size_t row : standalone_rows) {
-        ready.push(ReadyItem{.first_seen = row, .is_boundary = false, .index = row});
     }
 
     std::vector<std::size_t> unit_source_rows;
@@ -511,20 +452,6 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     while (!ready.empty()) {
         const ReadyItem item = ready.top();
         ready.pop();
-        if (!item.is_boundary) {
-            const std::size_t first_row = unit_source_rows.size();
-            unit_source_rows.push_back(item.index);
-            unit_groups.push_back(sources.group_ids[item.index]);
-            unit_buckets.push_back(sources.buckets[item.index]);
-            units.push_back(HostCache::HostPlacementUnit{
-                .first_row = first_row,
-                .past_end_row = unit_source_rows.size(),
-                .parent_unit = HostCache::HostPlacementUnit::kNoParentUnit,
-            });
-            unit_node_idx.push_back(kInvalidIdx);
-            unit_children.emplace_back();
-            continue;
-        }
         const std::size_t b_idx = item.index;
         const VisitedLocalBoundary& entry = visited_entries[b_idx];
         const std::size_t anc_idx = nearest_active_ancestor[b_idx];
@@ -551,12 +478,12 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             }
         } else {
             // Carry the nearest ancestor's closed placement unit through
-            // window-only active boundaries so closed descendants still depend
-            // on it (resident and in-flight boundaries are already bridged by
-            // nearest_active_ancestor).
+            // non-closed active boundaries so descendants still depend on it.
             closed_unit_of_node[b_idx] = inherited_closed_unit;
         }
+        const std::size_t nonclosed_parent_unit = closed_unit_of_node[b_idx];
         for (const std::size_t row : entry.nonclosed_rows) {
+            const std::size_t unit_idx = units.size();
             const std::size_t first_row = unit_source_rows.size();
             unit_source_rows.push_back(row);
             unit_groups.push_back(sources.group_ids[row]);
@@ -564,15 +491,17 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             units.push_back(HostCache::HostPlacementUnit{
                 .first_row = first_row,
                 .past_end_row = unit_source_rows.size(),
-                .parent_unit = HostCache::HostPlacementUnit::kNoParentUnit,
+                .parent_unit = nonclosed_parent_unit,
             });
             unit_node_idx.push_back(b_idx);
             unit_children.emplace_back();
+            if (nonclosed_parent_unit != HostCache::HostPlacementUnit::kNoParentUnit) {
+                unit_children[nonclosed_parent_unit].push_back(unit_idx);
+            }
         }
         for (const std::size_t child_idx : active_children[b_idx]) {
             if (--in_degree[child_idx] == 0) {
-                ready.push(ReadyItem{
-                    .first_seen = visited_entries[child_idx].first_seen, .is_boundary = true, .index = child_idx});
+                ready.push(ReadyItem{.first_seen = visited_entries[child_idx].first_seen, .index = child_idx});
             }
         }
     }
@@ -842,7 +771,6 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
     std::vector<CacheTransfer> transfers;
     std::vector<StoreTicket> tickets;
     std::vector<std::size_t> granted_node_indices;
-    std::vector<std::uint8_t> granted_closed_node(visited_nodes.size(), 0);
     transfers.reserve(unit_alloc.stats.allocated);
     tickets.reserve(unit_alloc.stats.allocated);
     for (std::size_t j = 0; j < unit_source_rows.size(); ++j) {
@@ -854,9 +782,6 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
         const std::size_t node_idx = key_node_indices[i];
         if (node_idx != kInvalidIdx) {
             granted_node_indices.push_back(node_idx);
-            if (is_closed[i]) {
-                granted_closed_node[node_idx] = 1;
-            }
         }
         const GroupAllocator& manager = coordinator_.Allocator(static_cast<std::int32_t>(sources.group_ids[i]));
         _assert(
@@ -875,48 +800,6 @@ std::optional<WriteBackOperation> TierTransferManager::StartPendingStores(StoreS
             std::move(host_block_ref),
         });
         ++stats.blocks[sources.group_ids[i]];
-    }
-
-    // Cache known gaps along non-closed walks so later drains jump past them
-    // in O(1).
-    std::vector<std::uint8_t> gap_eligible(visited_nodes.size(), 0);
-    std::vector<BoundaryTree::Node*> gap_target(visited_nodes.size(), nullptr);
-    for (const std::size_t idx : resolved_order) {
-        const VisitedLocalBoundary& entry = visited_entries[idx];
-        BoundaryTree::Node* cur = visited_nodes[idx];
-        if (!entry.nonclosed_walked || cur->ClosedEntries(BoundaryTree::kHost) > 0 || !entry.in_flight_deps.empty() ||
-            granted_closed_node[idx]) {
-            continue;
-        }
-        if (boundaries.HasHostClosedGap(*cur)) {
-            BoundaryTree::Node* target = boundaries.HostClosedGapNext(*cur);
-            if (target != nullptr) {
-                if (const auto tit = node_to_idx.find(target); tit != node_to_idx.end() && gap_eligible[tit->second]) {
-                    target = gap_target[tit->second];
-                    boundaries.MarkHostClosedGap(*cur, target);
-                }
-            }
-            gap_eligible[idx] = 1;
-            gap_target[idx] = target;
-            continue;
-        }
-        BoundaryTree::Node* next = entry.parent;
-        if (next == nullptr) {
-            gap_eligible[idx] = 1;
-            gap_target[idx] = nullptr;
-            boundaries.MarkHostClosedGap(*cur, nullptr);
-        } else if (next->ClosedEntries(BoundaryTree::kHost) > 0) {
-            gap_eligible[idx] = 1;
-            gap_target[idx] = next;
-            boundaries.MarkHostClosedGap(*cur, next);
-        } else {
-            const auto pit = node_to_idx.find(next);
-            if (pit != node_to_idx.end() && gap_eligible[pit->second]) {
-                gap_eligible[idx] = 1;
-                gap_target[idx] = gap_target[pit->second];
-                boundaries.MarkHostClosedGap(*cur, gap_target[idx]);
-            }
-        }
     }
 
     if (transfers.empty()) {
@@ -1129,7 +1012,7 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
     // The runtime emits this ACK only after the asynchronous copy completes.
     // Transfer errors terminate the runtime and must never publish cache state.
     auto it = write_backs_.find(op_id);
-    if (it == write_backs_.end()) {
+    if (it == write_backs_.end() || it->second.acked) {
         return {};
     }
     if (const auto* host = coordinator_.Store().HostPool(); host && host->HostTails()) {
@@ -1141,75 +1024,122 @@ std::vector<HostPublication> TierTransferManager::CompleteWriteBack(std::uint32_
         }
         tails->Commit(blocks);
     }
-    // An eviction write-back's tickets publish through their segments: they
-    // go with the op, and the segments hold the same Host blocks. Erasing the
-    // record lands every StoreWait on the op.
-    std::vector<StoreTicket> stores =
-        it->second.publishes_at_ack ? std::move(it->second.tickets) : std::vector<StoreTicket>{};
-    std::vector<CacheBlockRef> prefix_pins = std::move(it->second.prefix_pins);
-    // Released once the Host entries below hold their boundaries themselves.
-    std::vector<BoundaryTree::Hold> boundary_holds = std::move(it->second.boundary_holds);
-    write_backs_.erase(it);
-    // Publishing the Host entry also drops the tickets' Device pins (if any)
-    // when `stores` goes out of scope: the source is evictable again. When
-    // the key already has a canonical Host entry (an L3 prefetch of it landed
-    // first), Register re-points the ticket's reference to that entry and the
-    // ticket's own block goes unindexed; the returned publication names the
-    // canonical block so the images pinned on the ticket's block follow.
-    std::vector<HostPublication> published;
-    published.reserve(stores.size());
-    for (StoreTicket& ticket : stores) {
-        coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key, /*inherited_metadata=*/std::nullopt);
-        published.push_back(HostPublication{.key = ticket.key, .block = ticket.host_block_ref});
+    it->second.acked = true;
+    // If an ancestor write-back has not ACKed yet, drop Device source pins
+    // immediately (the DMA already completed) but defer Host publication until
+    // every waited-on closed prefix key resolves, keeping `in_flight` alive so
+    // retraction images do not restore before their Host L2 rows publish.
+    if (it->second.publishes_at_ack && !it->second.prefix_waiters.Empty()) {
+        for (StoreTicket& ticket : it->second.tickets) {
+            ticket.device_block_ref.reset();
+        }
+        return {};
     }
-    boundary_holds.clear();
-    // Under Host SLRU, advance verified Host closed-prefix coverage for newly
-    // published closed boundaries whose parent is already verified so later
-    // drains stop at the deepest complete resident boundary in O(1).
-    if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
-        BoundaryTree& boundaries = coordinator_.Store().Boundaries();
-        for (const HostPublication& pub : published) {
-            if (!coordinator_.Store().Groups()[pub.key.group_id].Matcher().IsPrefixClosed()) {
-                continue;
-            }
-            BoundaryTree::Node* node = boundaries.Find(pub.key.content_hash);
-            if (node == nullptr || node->boundary_tokens <= 0 || boundaries.IsHostClosedPrefixVerified(*node)) {
-                continue;
-            }
-            if (node->ClosedEntries(BoundaryTree::kHost) ==
-                    coordinator_.Store().NumClosedBoundaryKeys(node->tail_tokens) &&
-                (node->parent == nullptr || boundaries.IsHostClosedPrefixVerified(*node->parent))) {
-                boundaries.MarkHostClosedPrefixVerified(*node);
+
+    std::vector<HostPublication> published;
+    std::deque<std::uint32_t> ready_ops;
+    ready_ops.push_back(op_id);
+    while (!ready_ops.empty()) {
+        const std::uint32_t current_op = ready_ops.front();
+        ready_ops.pop_front();
+        auto cur_it = write_backs_.find(current_op);
+        if (cur_it == write_backs_.end()) {
+            continue;
+        }
+        // An eviction write-back's tickets publish through their segments: they
+        // go with the op, and the segments hold the same Host blocks. Erasing
+        // the record lands every StoreWait on the op.
+        std::vector<StoreTicket> stores =
+            cur_it->second.publishes_at_ack ? std::move(cur_it->second.tickets) : std::vector<StoreTicket>{};
+        std::vector<CacheBlockRef> prefix_pins = std::move(cur_it->second.prefix_pins);
+        // Released once the Host entries below hold their boundaries themselves.
+        std::vector<BoundaryTree::Hold> boundary_holds = std::move(cur_it->second.boundary_holds);
+        write_backs_.erase(cur_it);
+        // Publishing the Host entry also drops the tickets' Device pins (if any)
+        // when `stores` goes out of scope: the source is evictable again. When
+        // the key already has a canonical Host entry (an L3 prefetch of it
+        // landed first), Register re-points the ticket's reference to that entry
+        // and the ticket's own block goes unindexed; the returned publication
+        // names the canonical block so the images pinned on the ticket's block
+        // follow.
+        std::vector<HostPublication> op_published;
+        op_published.reserve(stores.size());
+        if (!stores.empty() && coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
+            const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+            std::ranges::stable_sort(stores, [&](const StoreTicket& a, const StoreTicket& b) {
+                const BoundaryTree::Node* na = boundaries.Find(a.key.content_hash);
+                const BoundaryTree::Node* nb = boundaries.Find(b.key.content_hash);
+                const std::int32_t ta = na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                const std::int32_t tb = nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                if (ta != tb) {
+                    return ta < tb;
+                }
+                const bool ca = coordinator_.Store().Groups()[a.key.group_id].Matcher().IsPrefixClosed();
+                const bool cb = coordinator_.Store().Groups()[b.key.group_id].Matcher().IsPrefixClosed();
+                return ca && !cb;
+            });
+        }
+        for (StoreTicket& ticket : stores) {
+            if (coordinator_.Host().CacheHostBlock(ticket.host_block_ref, ticket.key,
+                                                   /*inherited_metadata=*/std::nullopt)) {
+                op_published.push_back(HostPublication{.key = ticket.key, .block = ticket.host_block_ref});
             }
         }
-    }
-    // Attach pins onto any open write-through ops waiting on newly published
-    // closed prefix keys before dropping this op's own prefix pins.
-    if (!write_back_prefix_waiters_.empty() && coordinator_.Store().HasPrefixClosedGroups()) {
-        for (const HostPublication& pub : published) {
-            if (!coordinator_.Store().Groups()[pub.key.group_id].Matcher().IsPrefixClosed()) {
-                continue;
-            }
-            const auto waiter_it = write_back_prefix_waiters_.find(pub.key);
-            if (waiter_it == write_back_prefix_waiters_.end()) {
-                continue;
-            }
-            const CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(pub.key);
-            if (!cached) {
-                continue;
-            }
-            std::vector<std::uint32_t> waiting_ops = std::move(waiter_it->second);
-            write_back_prefix_waiters_.erase(waiter_it);
-            for (const std::uint32_t waiting_op_id : waiting_ops) {
-                const auto wb_it = write_backs_.find(waiting_op_id);
-                FatalCheck(wb_it != write_backs_.end(), "a write-back prefix waiter belongs to an open write-back");
-                if (wb_it->second.prefix_waiters.Consume(pub.key)) {
-                    wb_it->second.prefix_pins.push_back(cached);
+        boundary_holds.clear();
+        // Under Host SLRU, advance verified Host closed-prefix coverage for
+        // newly published closed boundaries whose parent is already verified so
+        // later drains stop at the deepest complete resident boundary in O(1).
+        if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
+            BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+            for (const HostPublication& pub : op_published) {
+                if (!coordinator_.Store().Groups()[pub.key.group_id].Matcher().IsPrefixClosed()) {
+                    continue;
+                }
+                BoundaryTree::Node* node = boundaries.Find(pub.key.content_hash);
+                if (node == nullptr || node->boundary_tokens <= 0 || boundaries.IsHostClosedPrefixVerified(*node)) {
+                    continue;
+                }
+                if (node->ClosedEntries(BoundaryTree::kHost) ==
+                        coordinator_.Store().NumClosedBoundaryKeys(node->tail_tokens) &&
+                    (node->parent == nullptr || boundaries.IsHostClosedPrefixVerified(*node->parent))) {
+                    boundaries.MarkHostClosedPrefixVerified(*node);
                 }
             }
         }
+        // Attach pins onto any open write-backs waiting on this op's closed
+        // prefix keys (and drain any already-ACKed ops whose last waiter just
+        // resolved, including keys that failed to publish so no deferred op can
+        // stall) before dropping this op's own prefix pins.
+        if (!write_back_prefix_waiters_.empty() && coordinator_.Store().HasPrefixClosedGroups()) {
+            for (const StoreTicket& ticket : stores) {
+                if (!coordinator_.Store().Groups()[ticket.key.group_id].Matcher().IsPrefixClosed()) {
+                    continue;
+                }
+                const auto waiter_it = write_back_prefix_waiters_.find(ticket.key);
+                if (waiter_it == write_back_prefix_waiters_.end()) {
+                    continue;
+                }
+                const CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(ticket.key);
+                std::vector<std::uint32_t> waiting_ops = std::move(waiter_it->second);
+                write_back_prefix_waiters_.erase(waiter_it);
+                for (const std::uint32_t waiting_op_id : waiting_ops) {
+                    const auto wb_it = write_backs_.find(waiting_op_id);
+                    FatalCheck(wb_it != write_backs_.end(), "a write-back prefix waiter belongs to an open write-back");
+                    if (wb_it->second.prefix_waiters.Consume(ticket.key)) {
+                        if (cached) {
+                            wb_it->second.prefix_pins.push_back(cached);
+                        }
+                        if (wb_it->second.acked && wb_it->second.prefix_waiters.Empty()) {
+                            ready_ops.push_back(waiting_op_id);
+                        }
+                    }
+                }
+            }
+        }
+        prefix_pins.clear();
+        published.insert(published.end(), std::make_move_iterator(op_published.begin()),
+                         std::make_move_iterator(op_published.end()));
     }
-    prefix_pins.clear();
     // A segment publishes at the last ACK it waits for, in drain order,
     // less the members that became dead meanwhile.
     WriteBackStats& eviction_stats = write_back_stats_[static_cast<std::size_t>(HostStoreCause::kEviction)];
@@ -1471,6 +1401,64 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
     // the retraction's own write-back -- one row to place.
     if (coordinator_.Host().HasPool()) {
         const InFlightHostBlocks in_flight = inFlightHostBlocks();
+        // Under Host SLRU with prefix-closed groups, new Host L2 write-backs
+        // may only be planned for boundaries whose closed prefix from token 0
+        // is contiguously covered by `published` (e.g. a request restored from
+        // the snapshot pool has private unindexed early pages, so later
+        // published pages after that gap must ride the snapshot pool instead of
+        // creating an orphaned Host suffix). Compute this purely from
+        // `published` without touching BoundaryTree so imageShortfall and
+        // retractVictim agree.
+        const bool slru_closed_prefix = coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
+        std::unordered_set<ContentHash> allowed_new_host_hashes;
+        if (slru_closed_prefix) {
+            const CacheStore& store = coordinator_.Store();
+            const std::int32_t page_tokens = store.PrefixGranularity();
+            const std::int32_t full_pages = num_tokens / page_tokens;
+            const std::int32_t tail_tokens = num_tokens % page_tokens;
+            std::int32_t covered_full_pages = full_pages;
+            bool covered_tail = tail_tokens > 0;
+            std::int32_t sample_closed_group = -1;
+            for (std::int32_t g = 0; g < num_groups; ++g) {
+                if (!coordinator_.GroupMatcher(g).IsPrefixClosed()) {
+                    continue;
+                }
+                if (sample_closed_group < 0) {
+                    sample_closed_group = g;
+                }
+                const auto& slots = published[static_cast<std::size_t>(g)];
+                std::int32_t contiguous = 0;
+                for (const ImageSlot& s : slots) {
+                    if (s.slot_index == contiguous) {
+                        ++contiguous;
+                    } else if (s.slot_index > contiguous) {
+                        break;
+                    }
+                }
+                const std::int32_t bpp = store.BlocksPerBoundary(g);
+                const std::int32_t group_full_pages = std::min(full_pages, contiguous / bpp);
+                covered_full_pages = std::min(covered_full_pages, group_full_pages);
+                if (tail_tokens > 0) {
+                    const std::int32_t tail_end = full_pages * bpp + store.TailBlocksFor(g, tail_tokens);
+                    covered_tail = covered_tail && group_full_pages == full_pages && contiguous >= tail_end;
+                }
+            }
+            if (sample_closed_group >= 0) {
+                const auto& sample_slots = published[static_cast<std::size_t>(sample_closed_group)];
+                const std::int32_t bpp = store.BlocksPerBoundary(sample_closed_group);
+                allowed_new_host_hashes.reserve(static_cast<std::size_t>(covered_full_pages) +
+                                                (covered_tail ? 1u : 0u));
+                for (std::int32_t p = 0; p < covered_full_pages; ++p) {
+                    allowed_new_host_hashes.insert(
+                        sample_slots[static_cast<std::size_t>(p) * static_cast<std::size_t>(bpp)].key.content_hash);
+                }
+                if (covered_tail) {
+                    allowed_new_host_hashes.insert(
+                        sample_slots[static_cast<std::size_t>(full_pages) * static_cast<std::size_t>(bpp)]
+                            .key.content_hash);
+                }
+            }
+        }
         // The rows to place by boundary, each content hash numbered in the
         // order the image's slots first name it, the prefix-closed groups'
         // slots first so the shallowest boundary comes first whatever order
@@ -1510,6 +1498,9 @@ TierTransferManager::RetractionImageSplit TierTransferManager::SplitRetractionIm
                     }
                     slot.block = it->second.block;
                     split.host_slots[static_cast<std::size_t>(g)].push_back(std::move(slot));
+                    continue;
+                }
+                if (slru_closed_prefix && !allowed_new_host_hashes.contains(slot.key.content_hash)) {
                     continue;
                 }
                 const std::int32_t bucket = allocator.BucketOf(slot.block->Location());
@@ -1635,25 +1626,18 @@ std::optional<TierTransferManager::RetractionStores> TierTransferManager::StartR
         std::vector<BoundaryTree::Hold> boundary_holds;
         WriteBackPrefixWaitGuard prefix_waiters;
         if (coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups()) {
-            bool has_closed_ticket = false;
             BoundaryTree& boundaries = coordinator_.Store().Boundaries();
             for (const StoreTicket& ticket : tickets) {
-                const bool closed_ticket =
-                    coordinator_.GroupMatcher(static_cast<std::int32_t>(ticket.key.group_id)).IsPrefixClosed();
-                has_closed_ticket = has_closed_ticket || closed_ticket;
                 BoundaryTree::Node* node = boundaries.Find(ticket.key.content_hash);
                 if (node == nullptr) {
                     continue;
-                }
-                if (closed_ticket) {
-                    boundaries.InvalidateHostClosedGap(*node);
                 }
                 // One hold per boundary, whose tickets are adjacent.
                 if (boundary_holds.empty() || &boundary_holds.back().node() != node) {
                     boundary_holds.push_back(boundaries.HoldForStore(*node));
                 }
             }
-            if (has_closed_ticket && !pre_existing_closed_keys.empty()) {
+            if (!pre_existing_closed_keys.empty()) {
                 prefix_waiters = WriteBackPrefixWaitGuard{op_id, write_back_prefix_waiters_};
                 for (const CacheKey& key : pre_existing_closed_keys) {
                     if (CacheBlockRef cached = coordinator_.Store().AcquireHostCachedBlock(key)) {

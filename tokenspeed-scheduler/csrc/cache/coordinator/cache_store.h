@@ -239,6 +239,13 @@ public:
     }
     // The number of prefix-closed keys one boundary holds (ForEachClosedBoundaryKey).
     std::int32_t NumClosedBoundaryKeys(std::int32_t tail_tokens) const;
+    // Centralized Host SLRU prefix-closure enforcement predicates and full
+    // audit check (all no-ops / empty when Host SLRU or prefix-closed groups
+    // are disabled).
+    bool DevicePrefixCovers(const BoundaryTree::Node& node) const noexcept;
+    bool HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree::Node* node) const noexcept;
+    bool HostPrefixAllowsEvict(std::uint32_t group_id, CacheBlockLocation location) const noexcept;
+    std::vector<std::string> HostPrefixClosureViolations() const;
 
     // One entry a BoundaryTree node holds on the tier of `pool`: in use when
     // anything beside the index holds its block.

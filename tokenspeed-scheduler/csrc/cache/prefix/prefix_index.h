@@ -760,7 +760,7 @@ public:
             SlruState& slru = *cache_index->slru;
             const bool is_prot = entry_it->slru_tier != 0;
             const bool is_leaf =
-                slru.track_host_leaves && entry_it->boundary && entry_it->boundary.node().children_on_host == 0;
+                slru.track_host_leaves && entry_it->boundary && entry_it->boundary.node().IsClosedEvictableHostLeaf();
             const bool is_disk_clean = entry_it->disk_peer != nullptr && slru.tracksDiskCleanEntry(*entry_it);
             const std::optional<SlruProtectedKey> old_prot_key =
                 is_prot ? std::optional<SlruProtectedKey>{makeSlruProtectedKey(*entry_it)} : std::nullopt;
@@ -2466,7 +2466,7 @@ private:
 
         bool tracksDiskCleanEntry(const CacheEntry& entry) const noexcept {
             if (track_host_leaves) {
-                return entry.boundary && entry.boundary.node().children_on_host == 0;
+                return entry.boundary && entry.boundary.node().IsClosedEvictableHostLeaf();
             }
             return track_disk_clean_all;
         }
@@ -2522,7 +2522,8 @@ private:
                 const bool tie_inserted = tie_order[0].emplace(tieOrderKey(entry), entry_it).second;
                 FatalCheck(tie_inserted, "registered SLRU entry must have a unique tie-order key");
             }
-            const bool is_leaf = track_host_leaves && entry.boundary && entry.boundary.node().children_on_host == 0;
+            const bool is_leaf =
+                track_host_leaves && entry.boundary && entry.boundary.node().IsClosedEvictableHostLeaf();
             const bool is_disk_clean = entry.disk_peer != nullptr && tracksDiskCleanEntry(entry);
             if (is_leaf) {
                 host_leaf_order[0].emplace(hostLeafOrder(entry), entry_it);
@@ -2545,7 +2546,8 @@ private:
                 };
                 RekeyProtectedDemotion(entry, old_prot_key, makeSlruProtectedKey(entry));
             }
-            const bool is_leaf = track_host_leaves && entry.boundary && entry.boundary.node().children_on_host == 0;
+            const bool is_leaf =
+                track_host_leaves && entry.boundary && entry.boundary.node().IsClosedEvictableHostLeaf();
             const bool is_disk_clean = entry.disk_peer != nullptr && tracksDiskCleanEntry(entry);
             if (is_leaf) {
                 const HostLeafOrder old_leaf_key{
@@ -2575,7 +2577,7 @@ private:
                     protected_demotion_order.erase(makeSlruProtectedKey(entry));
                 }
             }
-            if (track_host_leaves && entry.boundary && entry.boundary.node().children_on_host == 0) {
+            if (track_host_leaves && entry.boundary && entry.boundary.node().IsClosedEvictableHostLeaf()) {
                 if (entry.available_order.Suspended()) {
                     suspended_leaf_nodes.erase(&entry);
                 } else {
@@ -2615,7 +2617,7 @@ private:
                 const bool inserted = suspended_demotion_nodes.emplace(&entry, std::move(node)).second;
                 FatalCheck(inserted, "suspended Protected demotion node must be unique");
             }
-            if (track_host_leaves && entry.boundary && entry.boundary.node().children_on_host == 0) {
+            if (track_host_leaves && entry.boundary && entry.boundary.node().IsClosedEvictableHostLeaf()) {
                 const std::uint8_t tier = entry.slru_tier;
                 auto& leaf_map = host_leaf_order[tier];
                 const auto it = leaf_map.find(hostLeafOrder(entry));
@@ -3133,7 +3135,8 @@ private:
             }
             return;
         }
-        const bool is_leaf = slru.track_host_leaves && entry.boundary && entry.boundary.node().children_on_host == 0;
+        const bool is_leaf =
+            slru.track_host_leaves && entry.boundary && entry.boundary.node().IsClosedEvictableHostLeaf();
         const bool is_disk_clean = entry.disk_peer != nullptr && slru.tracksDiskCleanEntry(entry);
         const std::optional<HostLeafOrder> old_leaf_key =
             is_leaf ? std::optional<HostLeafOrder>{hostLeafOrder(entry)} : std::nullopt;

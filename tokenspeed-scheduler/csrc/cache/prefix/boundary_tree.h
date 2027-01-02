@@ -304,6 +304,12 @@ public:
         // Some group indexes this hash on the Host tier, or a store is
         // bringing one there.
         bool OnHost() const noexcept { return entries_[kHost] > 0 || pending_stores_ > 0; }
+        // Whether this node's prefix-closed Host entries are evictable under
+        // Host SLRU prefix closure: no Host children beneath it and no
+        // non-closed Host entries (State or sliding-window) left on it.
+        bool IsClosedEvictableHostLeaf() const noexcept {
+            return OnHost() && children_on_host == 0 && entries_[kHost] == closed_entries_[kHost];
+        }
         // Some group indexes this hash on the Disk tier.
         bool OnDisk() const noexcept { return entries_[kDisk] > 0; }
         // Some State group holds this boundary's checkpoint on `tier` (on the
@@ -907,41 +913,22 @@ public:
         return it == node_storage_.end() ? nullptr : &*it;
     }
 
-    // What a write-through drain under Host SLRU learned about a node by
-    // walking up from it, kept until it stops being true. Either kind reaches
-    // up without a hole: a verified node's parent is verified, and every node a
-    // jump passes has a jump of its own.
-    enum class HostClosedWalk : std::uint8_t {
-        // The node and every ancestor hold all their prefix-closed blocks on
-        // the Host.
-        kVerified,
-        // The node holds none, and has a jump to the nearest ancestor that held
-        // one when it was cached (null: none did). A jump outlives that block:
-        // the ancestor stays while the node does, and a walk goes on from it.
-        kGap,
-    };
+    // What a write-through drain under Host SLRU verified about a node: the
+    // node and every ancestor hold all their prefix-closed blocks on the Host.
+    // Verified marks reach up without a hole: a verified node's parent is
+    // verified as well.
     bool IsHostClosedPrefixVerified(const Node& node) const noexcept {
-        return hasHostClosedWalk(node, HostClosedWalk::kVerified);
+        return host_closed_verified_ != nullptr && host_closed_verified_->contains(&node);
     }
     void MarkHostClosedPrefixVerified(Node& node) {
         _assert(node.boundary_tokens > 0, "only linked boundaries can be marked host-prefix verified");
-        ensureHostClosedWalks()[&node] = HostClosedState{.walk = HostClosedWalk::kVerified};
+        if (host_closed_verified_ == nullptr) {
+            host_closed_verified_ = std::make_unique<HostClosedVerifiedSet>();
+        }
+        host_closed_verified_->insert(&node);
     }
-    bool HasHostClosedGap(const Node& node) const noexcept { return hasHostClosedWalk(node, HostClosedWalk::kGap); }
-    Node* HostClosedGapNext(const Node& node) const noexcept {
-        _assert(HasHostClosedGap(node), "HostClosedGapNext requires a valid gap mark");
-        return host_closed_walks_->find(&node)->second.gap_next;
-    }
-    void MarkHostClosedGap(Node& node, Node* next_closed_ancestor) {
-        _assert(node.closed_entries_[kHost] == 0, "only nodes without Host closed entries can be marked as gaps");
-        _assert(next_closed_ancestor != &node, "a gap jump must advance to a strict ancestor");
-        ensureHostClosedWalks()[&node] =
-            HostClosedState{.walk = HostClosedWalk::kGap, .gap_next = next_closed_ancestor};
-    }
-    // `node` may gain a Host closed block: no jump may pass it.
-    void InvalidateHostClosedGap(Node& node) noexcept { forgetHostClosedWalks(node, HostClosedWalk::kGap); }
-    // Drops cached Host SLRU closed-prefix walks (e.g. when leaving SLRU).
-    void ClearHostClosedWalks() noexcept { host_closed_walks_.reset(); }
+    // Drops cached Host SLRU closed-prefix verification marks (e.g. when leaving SLRU).
+    void ClearHostClosedWalks() noexcept { host_closed_verified_.reset(); }
 
     // The oldest root; next_sibling walks the rest.
     Node* FirstRoot() { return first_root_; }
@@ -1129,8 +1116,8 @@ public:
                     "a cleared cache leaves no Host State ranking state behind");
             host_state_ranking_->device_ckpts_seeded = false;
         }
-        if (host_closed_walks_ != nullptr) {
-            _assert(host_closed_walks_->empty(), "a cleared cache leaves no Host closed-prefix state behind");
+        if (host_closed_verified_ != nullptr) {
+            _assert(host_closed_verified_->empty(), "a cleared cache leaves no Host closed-prefix state behind");
         }
         tails_.Clear();
         dead_candidates_.clear();
@@ -1207,6 +1194,7 @@ private:
         const bool old_has_dev = track_gds && node.HasDevCkptInSubtree();
         const bool was_on_host = node.OnHost();
         const bool was_host_leaf = isHostLeaf(node);
+        const bool was_closed_evictable_leaf = host_leaf_observer_ && node.IsClosedEvictableHostLeaf();
         const bool was_disk_orphan = track_gds && isDiskOrphan(node);
         const bool had_duplicate = node.HasHostKvDuplicate();
         switch (hold.kind_) {
@@ -1216,8 +1204,8 @@ private:
                 node.closed_entries_[hold.tier_] += hold.closed_ ? delta : 0;
                 node.closed_pairs_ += hold.paired_ ? delta : 0;
                 node.disk_host_pairs_ += hold.disk_paired_ ? delta : 0;
-                if (host_closed_walks_ != nullptr && hold.tier_ == kHost && hold.closed_) [[unlikely]] {
-                    onHostClosedEntryChanged(node, delta);
+                if (host_closed_verified_ != nullptr && hold.tier_ == kHost && hold.closed_ && delta < 0) [[unlikely]] {
+                    forgetHostClosedVerified(node);
                 }
                 if ((hold.tier_ != kDevice || (hold.state_ && config_.has_disk_tier)) && lower_tier_entries_observer_) {
                     lower_tier_entries_observer_(node.hash);
@@ -1268,6 +1256,9 @@ private:
         }
         if (node.OnHost() != was_on_host) {
             carryHostPresence(node, was_host_leaf);
+        }
+        if (host_leaf_observer_) [[unlikely]] {
+            syncClosedEvictableHostLeaf(node, was_closed_evictable_leaf);
         }
         if (node.HasHostKvDuplicate() != had_duplicate) {
             host_kv_duplicates_ += had_duplicate ? -1 : 1;
@@ -1392,8 +1383,8 @@ private:
             (node.next_sibling != nullptr ? node.next_sibling->prev_sibling : last_root_) = node.prev_sibling;
             node.prev_sibling = nullptr;
             node.next_sibling = nullptr;
-            if (host_closed_walks_ != nullptr) [[unlikely]] {
-                onHostClosedNodeReparented(node);
+            if (host_closed_verified_ != nullptr) [[unlikely]] {
+                forgetHostClosedVerified(node);
             }
         }
         node.parent = parent;
@@ -1444,8 +1435,13 @@ private:
                 }
                 if (node.OnHost()) {
                     const bool parent_was_host_leaf = isHostLeaf(*parent);
+                    const bool parent_was_closed_evictable_leaf =
+                        host_leaf_observer_ && parent->IsClosedEvictableHostLeaf();
                     ++parent->children_on_host;
                     updateHostLeafList(*parent, parent_was_host_leaf);
+                    if (host_leaf_observer_) [[unlikely]] {
+                        syncClosedEvictableHostLeaf(*parent, parent_was_closed_evictable_leaf);
+                    }
                 }
             }
         } else {
@@ -1532,9 +1528,13 @@ private:
         if (node.parent != nullptr) {
             Node& parent = *node.parent;
             const bool parent_was_host_leaf = isHostLeaf(parent);
+            const bool parent_was_closed_evictable_leaf = host_leaf_observer_ && parent.IsClosedEvictableHostLeaf();
             parent.children_on_host += node.OnHost() ? 1 : -1;
             FatalCheck(parent.children_on_host >= 0, "a node has a negative number of children on the Host");
             updateHostLeafList(parent, parent_was_host_leaf);
+            if (host_leaf_observer_) [[unlikely]] {
+                syncClosedEvictableHostLeaf(parent, parent_was_closed_evictable_leaf);
+            }
         }
     }
 
@@ -1558,13 +1558,14 @@ private:
             node.next_host_leaf = nullptr;
         }
         syncCheckpointlessHostLeaf(node);
-        if (host_leaf_observer_) [[unlikely]] {
-            notifyHostLeafObserver(node, is_host_leaf);
-        }
     }
 
-    [[gnu::noinline]] void notifyHostLeafObserver(const Node& node, bool is_host_leaf) const noexcept {
-        host_leaf_observer_(node, is_host_leaf);
+    [[gnu::noinline]] void syncClosedEvictableHostLeaf(const Node& node,
+                                                       bool was_closed_evictable_leaf) const noexcept {
+        const bool is_closed_evictable_leaf = node.IsClosedEvictableHostLeaf();
+        if (is_closed_evictable_leaf != was_closed_evictable_leaf) {
+            host_leaf_observer_(node, is_closed_evictable_leaf);
+        }
     }
 
     void syncCheckpointlessHostLeaf(Node& node) noexcept {
@@ -2281,8 +2282,8 @@ private:
         if (auto* sink = PrefixMutations()) {
             sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryErase, .hash = node.hash});
         }
-        if (host_closed_walks_ != nullptr) [[unlikely]] {
-            host_closed_walks_->erase(&node);
+        if (host_closed_verified_ != nullptr) [[unlikely]] {
+            eraseHostClosedVerified(node);
         }
         // Erase by iterator: the node's own key must not be read after the
         // node is gone.
@@ -2391,45 +2392,21 @@ private:
     std::int32_t host_kv_duplicates_{0};
     // How many nodes currently satisfy isLocallyDeadOrGap.
     std::int32_t locally_dead_or_gap_nodes_{0};
-    // What Host SLRU's write-through drains learned (HostClosedWalk). Kept out
-    // of the nodes and allocated by the first Mark, so that default LRU keeps
-    // BoundaryTree::Node identical in size and avoids per-entry work.
-    struct HostClosedState {
-        HostClosedWalk walk{HostClosedWalk::kVerified};
-        Node* gap_next{nullptr};
-    };
-    using HostClosedWalks = std::unordered_map<const Node*, HostClosedState>;
-    HostClosedWalks& ensureHostClosedWalks() {
-        if (host_closed_walks_ == nullptr) {
-            host_closed_walks_ = std::make_unique<HostClosedWalks>();
-        }
-        return *host_closed_walks_;
-    }
-    bool hasHostClosedWalk(const Node& node, HostClosedWalk walk) const noexcept {
-        if (host_closed_walks_ == nullptr) {
-            return false;
-        }
-        const auto it = host_closed_walks_->find(&node);
-        return it != host_closed_walks_->end() && it->second.walk == walk;
-    }
-    // Forgets what `node` knows of this kind, and what the nodes under it
-    // learned through it: as neither kind has a hole, the search ends at the
-    // first node without one. Other branches keep theirs, and whatever a drain
-    // learned is forgotten at most once.
-    void forgetHostClosedWalks(Node& node, HostClosedWalk walk) noexcept {
-        const auto forget = [&](const Node& known) {
-            if (!hasHostClosedWalk(known, walk)) {
-                return false;
-            }
-            host_closed_walks_->erase(&known);
-            return true;
-        };
-        if (!forget(node)) {
+    // Nodes whose Host closed prefix has been verified by a Host SLRU
+    // write-through drain. Kept out of Node and allocated on first Mark, so
+    // default LRU keeps BoundaryTree::Node identical in size and avoids work.
+    using HostClosedVerifiedSet = std::unordered_set<const Node*>;
+    [[gnu::noinline]] void eraseHostClosedVerified(const Node& node) noexcept { host_closed_verified_->erase(&node); }
+    // Forgets verified marks on `node` and every verified descendant under it:
+    // because verified marks reach up without a hole, the search ends at the
+    // first unverified child.
+    [[gnu::noinline]] void forgetHostClosedVerified(Node& node) noexcept {
+        if (host_closed_verified_->erase(&node) == 0) {
             return;
         }
         Node* current = node.first_child;
         while (current != nullptr) {
-            if (forget(*current) && current->first_child != nullptr) {
+            if (host_closed_verified_->erase(current) > 0 && current->first_child != nullptr) {
                 current = current->first_child;
                 continue;
             }
@@ -2439,15 +2416,8 @@ private:
             current = current == &node ? nullptr : current->next_sibling;
         }
     }
-    [[gnu::noinline]] void onHostClosedEntryChanged(Node& node, std::int32_t delta) noexcept {
-        forgetHostClosedWalks(node, delta > 0 ? HostClosedWalk::kGap : HostClosedWalk::kVerified);
-    }
-    [[gnu::noinline]] void onHostClosedNodeReparented(Node& node) noexcept {
-        forgetHostClosedWalks(node, HostClosedWalk::kVerified);
-        forgetHostClosedWalks(node, HostClosedWalk::kGap);
-    }
 
-    std::unique_ptr<HostClosedWalks> host_closed_walks_;
+    std::unique_ptr<HostClosedVerifiedSet> host_closed_verified_;
     TailTable tails_;
     std::deque<ContentHash> dead_candidates_;
 };

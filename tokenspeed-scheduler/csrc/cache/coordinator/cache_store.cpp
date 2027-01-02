@@ -756,4 +756,147 @@ void CacheStore::SetMutationSink(CacheMutationSink sink) {
     });
 }
 
+bool CacheStore::DevicePrefixCovers(const BoundaryTree::Node& node) const noexcept {
+    for (const BoundaryTree::Node* anc = &node; anc != nullptr; anc = anc->parent) {
+        const std::int32_t span = anc->tail_tokens > 0 ? anc->tail_tokens : prefix_granularity_;
+        if (anc->boundary_tokens <= 0 || (anc->boundary_tokens > span && anc->parent == nullptr)) {
+            return false;
+        }
+        if (anc->ClosedEntries(BoundaryTree::kDevice) < NumClosedBoundaryKeys(anc->tail_tokens)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CacheStore::HostPrefixAllowsPublish(const CacheKey& key, const BoundaryTree::Node* node) const noexcept {
+    if (!UsesSlru() || !HasPrefixClosedGroups() || host_pool_ == nullptr) [[likely]] {
+        return true;
+    }
+    if (node == nullptr) {
+        node = boundary_tree_.Find(key.content_hash);
+        if (node == nullptr) {
+            return false;
+        }
+    }
+    const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : prefix_granularity_;
+    if (node->boundary_tokens <= 0 || (node->boundary_tokens > span && node->parent == nullptr)) {
+        return false;
+    }
+    const auto closed_covered = [&](const BoundaryTree::Node& n) noexcept -> bool {
+        const std::int32_t needed = NumClosedBoundaryKeys(n.tail_tokens);
+        if (needed == 0) {
+            return true;
+        }
+        if (n.ClosedEntries(BoundaryTree::kHost) == needed) {
+            return true;
+        }
+        return write_back_evictions_ && n.ClosedEntries(BoundaryTree::kDevice) == needed;
+    };
+    // Every strict ancestor must hold all of its prefix-closed blocks on Host
+    // (or on Device under write-back). In write-through, an already-complete
+    // Host closed ancestor inductively guarantees its own ancestors are
+    // complete on Host as well (O(1) check).
+    for (const BoundaryTree::Node* anc = node->parent; anc != nullptr; anc = anc->parent) {
+        const std::int32_t anc_span = anc->tail_tokens > 0 ? anc->tail_tokens : prefix_granularity_;
+        if (anc->boundary_tokens <= 0 || (anc->boundary_tokens > anc_span && anc->parent == nullptr)) {
+            return false;
+        }
+        const std::int32_t needed = NumClosedBoundaryKeys(anc->tail_tokens);
+        if (!closed_covered(*anc)) {
+            return false;
+        }
+        if (needed > 0 && anc->ClosedEntries(BoundaryTree::kHost) == needed &&
+            (!write_back_evictions_ || boundary_tree_.IsHostClosedPrefixVerified(*anc))) {
+            break;
+        }
+    }
+    if (!groups_[key.group_id].Matcher().IsPrefixClosed()) {
+        if (!closed_covered(*node)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CacheStore::HostPrefixAllowsEvict(std::uint32_t group_id, CacheBlockLocation location) const noexcept {
+    if (!UsesSlru() || !HasPrefixClosedGroups() || host_pool_ == nullptr) [[likely]] {
+        return true;
+    }
+    const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(*host_pool_, location);
+    if (node == nullptr) {
+        return true;
+    }
+    if (groups_[group_id].Matcher().IsPrefixClosed()) {
+        if (node->children_on_host == 0 &&
+            node->Entries(BoundaryTree::kHost) == node->ClosedEntries(BoundaryTree::kHost)) {
+            return true;
+        }
+        return write_back_evictions_ && DevicePrefixCovers(*node);
+    }
+    if (node->children_on_host == 0 || node->PendingHostStores() > 0) {
+        return true;
+    }
+    if (GroupIsState(group_id)) {
+        return node->Entries(BoundaryTree::kHost) > node->StateEntries(BoundaryTree::kHost);
+    }
+    return node->Entries(BoundaryTree::kHost) > 1;
+}
+
+std::vector<std::string> CacheStore::HostPrefixClosureViolations() const {
+    std::vector<std::string> violations;
+    if (!UsesSlru() || !HasPrefixClosedGroups() || host_pool_ == nullptr) {
+        return violations;
+    }
+    const auto closed_keys_present_on = [&](const BoundaryTree::Node& n, const BlockPool& pool) -> bool {
+        bool all_present = true;
+        ForEachClosedBoundaryKey(n, [&](std::size_t g, const CacheKey& closed_key) {
+            if (all_present && !groups_[g].Index().Contains(pool, closed_key)) {
+                all_present = false;
+            }
+        });
+        return all_present;
+    };
+    const auto boundary_covered = [&](const BoundaryTree::Node& n) -> bool {
+        if (closed_keys_present_on(n, *host_pool_)) {
+            return true;
+        }
+        if (write_back_evictions_ && (n.PendingHostStores() > 0 || closed_keys_present_on(n, pool_))) {
+            return true;
+        }
+        return false;
+    };
+    for (const CacheGroup& group : groups_) {
+        const bool is_closed = group.Matcher().IsPrefixClosed();
+        group.Index().ForEachEntryWithBoundary(
+            *host_pool_,
+            [&](const CacheKey&, const PrefixCacheIndex::CachedBlockSnapshot&, const BoundaryTree::Node* node) {
+                if (node == nullptr) {
+                    violations.push_back("Host group " + std::to_string(group.Id()) + " entry has null boundary");
+                    return;
+                }
+                const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : prefix_granularity_;
+                if (node->boundary_tokens <= 0 || (node->boundary_tokens > span && node->parent == nullptr)) {
+                    violations.push_back("Host group " + std::to_string(group.Id()) + " entry " +
+                                         node->hash.ToString() + " has no link to the page before it");
+                    return;
+                }
+                if (!is_closed && !boundary_covered(*node)) {
+                    violations.push_back("Host non-closed group " + std::to_string(group.Id()) + " entry " +
+                                         node->hash.ToString() + " is missing its boundary's prefix-closed block(s)");
+                    return;
+                }
+                for (const BoundaryTree::Node* anc = node->parent; anc != nullptr; anc = anc->parent) {
+                    if (!boundary_covered(*anc)) {
+                        violations.push_back("Host group " + std::to_string(group.Id()) + " entry " +
+                                             node->hash.ToString() + " outlived missing closed ancestor " +
+                                             anc->hash.ToString());
+                        return;
+                    }
+                }
+            });
+    }
+    return violations;
+}
+
 }  // namespace tokenspeed

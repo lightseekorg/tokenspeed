@@ -481,10 +481,12 @@ void Scheduler::handleEvent(const cache::WriteBackDone& event) {
     // follows the Host entries as published, which may differ from the
     // ticket's blocks it pinned when the index redirected a key to an entry
     // an L3 prefetch landed first.
-    for (const std::unique_ptr<Request>& request : requests_) {
-        fsm::Retracted* retracted = request->GetIf<fsm::Retracted>();
-        if (retracted != nullptr && retracted->WaitsForStore(event.op_id)) {
-            retracted->image.FollowPublished(published);
+    if (!published.empty()) {
+        for (const std::unique_ptr<Request>& request : requests_) {
+            fsm::Retracted* retracted = request->GetIf<fsm::Retracted>();
+            if (retracted != nullptr) {
+                retracted->image.FollowPublished(published);
+            }
         }
     }
     if (storage_transfers_ && storage_allowed_) {

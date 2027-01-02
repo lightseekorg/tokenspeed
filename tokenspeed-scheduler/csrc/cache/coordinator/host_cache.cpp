@@ -354,28 +354,66 @@ HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::
             // same unrelated-bucket victims.
             struct ReachableState {
                 ReachableState(const BlockPool& pool, std::span<const CacheGroup> cache_groups)
-                    : shadow{pool, cache_groups}, removed{&scratch}, rem_entries{&scratch}, rem_children{&scratch} {}
+                    : shadow{pool, cache_groups}, removed{&scratch}, nodes{&scratch} {}
                 std::pmr::monotonic_buffer_resource scratch;
                 ShadowOccupancy shadow;
                 CacheEvictionCandidates::LocationSet removed;
-                FlatHashMap<const BoundaryTree::Node*, std::int32_t> rem_entries;
-                FlatHashMap<const BoundaryTree::Node*, std::int32_t> rem_children;
+                FlatHashMap<const BoundaryTree::Node*, TierEvictionPlanner::ShadowNodeCounts> nodes;
             };
             std::optional<ReachableState> reachable_state;
             std::optional<TierEvictionPlanner> planner;
             bool planner_needs_rebuild = false;
             bool any_pins_released = false;
 
+            const auto get_reachable_counts =
+                [&](const BoundaryTree::Node* node) -> TierEvictionPlanner::ShadowNodeCounts& {
+                return *reachable_state->nodes
+                            .TryEmplace(node,
+                                        TierEvictionPlanner::ShadowNodeCounts{
+                                            .entries = node->Entries(BoundaryTree::kHost),
+                                            .non_closed = node->Entries(BoundaryTree::kHost) -
+                                                          node->ClosedEntries(BoundaryTree::kHost),
+                                            .state = node->StateEntries(BoundaryTree::kHost),
+                                            .children = node->children_on_host,
+                                        })
+                            .first;
+            };
+            const auto enqueue_reachable_node_entries =
+                [&](const BoundaryTree::Node* target, bool closed_only,
+                    std::vector<std::pair<std::uint32_t, CacheBlockLocation>>& worklist) {
+                    const auto push_key = [&](std::size_t pg, const CacheKey& key) {
+                        const auto entry = groups[pg].Index().Inspect(host_pool, key);
+                        if (entry && !entry->pinned && !reachable_state->removed.contains(entry->location)) {
+                            worklist.emplace_back(groups[pg].Id(), entry->location);
+                        }
+                    };
+                    if (closed_only) {
+                        store_.ForEachClosedBoundaryKey(*target, push_key);
+                    } else {
+                        store_.ForEachBoundaryKey(CacheKey{.content_hash = target->hash}, target->tail_tokens,
+                                                  [&](std::size_t pg, const CacheKey& key) {
+                                                      if (!groups[pg].Matcher().IsPrefixClosed()) {
+                                                          push_key(pg, key);
+                                                      }
+                                                  });
+                    }
+                };
+
             const auto on_reachable_unpinned = [&](std::uint32_t group_id, CacheBlockLocation loc) {
                 if (!reachable_state || reachable_state->removed.contains(loc)) {
                     return;
                 }
-                if (enforce_closure && groups[group_id].Matcher().IsPrefixClosed()) {
+                if (enforce_closure) {
                     const BoundaryTree::Node* node = groups[group_id].Index().BoundaryOf(host_pool, loc);
                     if (node != nullptr) {
-                        const std::int32_t* rem = reachable_state->rem_children.Find(node);
-                        const std::int32_t rem_c = rem != nullptr ? *rem : node->children_on_host;
-                        if (rem_c > 0) {
+                        const auto& counts = get_reachable_counts(node);
+                        if (groups[group_id].Matcher().IsPrefixClosed()) {
+                            if (counts.children > 0 || counts.non_closed > 0) {
+                                return;
+                            }
+                        } else if (counts.children > 0 &&
+                                   (store_.GroupIsState(group_id) ? (counts.entries <= counts.state)
+                                                                  : (counts.entries <= 1))) {
                             return;
                         }
                     }
@@ -396,27 +434,31 @@ HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::
                     if (node == nullptr) {
                         continue;
                     }
-                    std::int32_t& rem_e =
-                        *reachable_state->rem_entries.TryEmplace(node, node->Entries(BoundaryTree::kHost)).first;
-                    if (rem_e == 0) {
+                    auto& counts = get_reachable_counts(node);
+                    if (counts.entries == 0) {
                         continue;
                     }
-                    --rem_e;
-                    if (rem_e == 0 && node->PendingHostStores() == 0 && node->parent != nullptr &&
+                    --counts.entries;
+                    if (!groups[g].Matcher().IsPrefixClosed()) {
+                        if (counts.non_closed > 0) {
+                            --counts.non_closed;
+                        }
+                        if (store_.GroupIsState(g) && counts.state > 0) {
+                            --counts.state;
+                        }
+                        if (counts.non_closed == 0 && counts.children == 0 && counts.entries > 0) {
+                            enqueue_reachable_node_entries(node, /*closed_only=*/true, worklist);
+                        }
+                    }
+                    if (counts.entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr &&
                         node->parent->OnHost()) {
                         const BoundaryTree::Node* parent = node->parent;
-                        std::int32_t& rem_c =
-                            *reachable_state->rem_children.TryEmplace(parent, parent->children_on_host).first;
-                        if (rem_c > 0) {
-                            --rem_c;
-                            if (rem_c == 0) {
-                                store_.ForEachClosedBoundaryKey(*parent, [&](std::size_t pg, const CacheKey& key) {
-                                    const auto entry = groups[pg].Index().Inspect(host_pool, key);
-                                    if (entry && !entry->pinned &&
-                                        !reachable_state->removed.contains(entry->location)) {
-                                        worklist.emplace_back(groups[pg].Id(), entry->location);
-                                    }
-                                });
+                        auto& parent_counts = get_reachable_counts(parent);
+                        if (parent_counts.children > 0) {
+                            --parent_counts.children;
+                            if (parent_counts.children == 0 && parent_counts.entries > 0) {
+                                enqueue_reachable_node_entries(parent, /*closed_only=*/parent_counts.non_closed == 0,
+                                                               worklist);
                             }
                         }
                     }
@@ -480,7 +522,7 @@ HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::
                 _assert(shadow.Fits(final_demand), "accumulated Host victims must satisfy final accepted demand");
                 if (enforce_closure) {
                     std::pmr::monotonic_buffer_resource min_scratch;
-                    TierEvictionPlanner::MinimizeWithPrefixClosure(groups, host_pool, shadow, all_victims, final_demand,
+                    TierEvictionPlanner::MinimizeWithPrefixClosure(store_, host_pool, shadow, all_victims, final_demand,
                                                                    /*seeded_locations=*/{}, &min_scratch);
                     return;
                 }
@@ -631,8 +673,7 @@ HostCache::HostAllocationBatch HostCache::AcquireHostUnits(std::span<const std::
                     }
                     reachable_state.emplace(host_pool, groups);
                     reachable_state->shadow.CopyFrom(planner->Shadow());
-                    planner->CopyTakenAndClosureState(reachable_state->removed, reachable_state->rem_entries,
-                                                      reachable_state->rem_children);
+                    planner->CopyTakenAndClosureState(reachable_state->removed, reachable_state->nodes);
                     const bool exceeds_optimistic_bound =
                         optimistic_shadow && !optimistic_shadow->Fits(accepted_demand);
                     for (std::size_t row = unit.first_row; row < unit.past_end_row; ++row) {
@@ -1181,7 +1222,7 @@ void HostCache::resolveSlruLogicalBlockIndex(const CacheKey& key, BoundaryTree::
     }
 }
 
-void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
+bool HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
                                std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata) {
     _assert(store_.HostPool() != nullptr, "CacheHostBlock requires a host pool");
     _assert(key.group_id < store_.Groups().size(), "CacheHostBlock group id out of range");
@@ -1205,6 +1246,9 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     BoundaryTree::Node* node = nullptr;
     if (store_.UsesSlru()) [[unlikely]] {
         resolveSlruLogicalBlockIndex(key, node, metadata.eviction.logical_block_index);
+        if (store_.HasPrefixClosedGroups() && !store_.HostPrefixAllowsPublish(key, node)) {
+            return false;
+        }
     }
     // The entry holds the node of its hash: a store's the node its Device
     // publication linked, while either tier holds the hash; an L3 GET's, or a
@@ -1216,6 +1260,11 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     index.Register(*store_.HostPool(), block_ref, key, metadata.eviction.last_access_epoch,
                    metadata.eviction.logical_block_index, metadata.eviction.boundary_kind, /*newly_cached=*/nullptr,
                    metadata.session);
+#ifndef NDEBUG
+    if (store_.UsesSlru() && store_.HasPrefixClosedGroups()) {
+        _assert(store_.HostPrefixAllowsPublish(key, node), "Host SLRU publish violated prefix closure");
+    }
+#endif
     // A copy a demotion reached on its way (TierTransferManager::
     // DemoteInFlightEvictions) lands demoted, unless the entry is newer.
     if (metadata.demoted) {
@@ -1266,6 +1315,7 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
             }
         }
     }
+    return true;
 }
 
 void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
@@ -1311,27 +1361,36 @@ void HostCache::CacheHostTail(const ContentHash& prior, const TailPublication& t
 std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::EvictedSegment segment,
                                                              bool placed_on_host) {
     std::vector<HostPublication> published;
-    // In eviction order, each hold dropped as soon as its member is decided: a
-    // checkpoint boundary is decided before the pages above it, which judge it
-    // as the Host then holds it. Within a boundary the order does not matter:
-    // its members are cancelled alike, and while one of its checkpoints is
-    // still held or was published the boundary is a checkpoint boundary on the
-    // Host.
-    for (CacheEvictor::EvictedBlock& member : segment.members) {
+    const bool slru_prefix_order = store_.UsesSlru() && store_.HasPrefixClosedGroups();
+    // Pass 1 (eviction order, child before parent): decide cancellation for
+    // each member while dropping cancelled holds immediately so ancestors judge
+    // live checkpoint residency accurately. Surviving members keep their
+    // pending holds through Pass 2 so Host SLRU can publish parents before
+    // children and closed groups before non-closed groups.
+    std::vector<std::size_t> to_publish;
+    if (slru_prefix_order && placed_on_host) {
+        to_publish.reserve(segment.members.size());
+    }
+    for (std::size_t i = 0; i < segment.members.size(); ++i) {
+        CacheEvictor::EvictedBlock& member = segment.members[i];
         const ContentHash& hash = member.key.content_hash;
         _assert(static_cast<bool>(member.pending), "a recorded store holds its tree node until it settles");
         BoundaryTree::Node& node = member.pending.node();
-        // The cap dropped the tail's hint while the copy was out, or no
-        // checkpoint boundary at or under the boundary is left on either tier:
-        // no probe could resume from it on the Host.
         const bool cancelled = (node.tail_tokens > 0 && !store_.Boundaries().Tails().Contains(hash)) ||
                                (store_.NumStateGroups() > 0 && !node.HasCheckpointBoundaryInSubtree());
         const bool publishes = placed_on_host && !cancelled;
+        if (publishes && slru_prefix_order) {
+            to_publish.push_back(i);
+            continue;
+        }
         if (publishes) {
             _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
-            CacheHostBlock(member.host_block, member.key, member.metadata);
-            node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
-            published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
+            if (CacheHostBlock(member.host_block, member.key, member.metadata)) {
+                node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
+                published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
+            } else {
+                member.host_block.reset();
+            }
         } else if (placed_on_host && member.host_block &&
                    store_.Groups()[member.key.group_id].Index().Contains(*store_.HostPool(),
                                                                          member.host_block->Location())) {
@@ -1344,11 +1403,41 @@ std::vector<HostPublication> HostCache::SettleEvictedSegment(CacheEvictor::Evict
             member.host_block.reset();
         }
         member.preservation_holds.reset();
-        // The node may leave here; it is not read below.
         member.pending.reset();
-        // What was not published is judged again by the next collection.
         if (!publishes) {
             store_.Boundaries().QueueDeadCandidate(hash);
+        }
+    }
+    if (!to_publish.empty()) {
+        std::ranges::stable_sort(to_publish, [&](std::size_t a, std::size_t b) {
+            const CacheEvictor::EvictedBlock& ma = segment.members[a];
+            const CacheEvictor::EvictedBlock& mb = segment.members[b];
+            const std::int32_t ta = ma.pending.node().boundary_tokens;
+            const std::int32_t tb = mb.pending.node().boundary_tokens;
+            if (ta != tb) {
+                return ta < tb;
+            }
+            const bool closed_a = store_.Groups()[ma.key.group_id].Matcher().IsPrefixClosed();
+            const bool closed_b = store_.Groups()[mb.key.group_id].Matcher().IsPrefixClosed();
+            return closed_a && !closed_b;
+        });
+        for (const std::size_t i : to_publish) {
+            CacheEvictor::EvictedBlock& member = segment.members[i];
+            const ContentHash hash = member.key.content_hash;
+            BoundaryTree::Node& node = member.pending.node();
+            _assert(static_cast<bool>(member.host_block), "a placed segment carries a Host block for every member");
+            const bool ok = CacheHostBlock(member.host_block, member.key, member.metadata);
+            if (ok) {
+                node.written_back_group_bits |= std::uint64_t{1} << member.key.group_id;
+                published.push_back(HostPublication{.key = member.key, .block = std::move(member.host_block)});
+            } else {
+                member.host_block.reset();
+            }
+            member.preservation_holds.reset();
+            member.pending.reset();
+            if (!ok) {
+                store_.Boundaries().QueueDeadCandidate(hash);
+            }
         }
     }
     // Parameter destruction timing is ABI-defined (under the Itanium ABI, the

@@ -1264,6 +1264,7 @@ struct HostSlruCase {
     const char* name{""};
     Role role{Role::kP};
     LoopKnobs groups{};
+    SeedRange seeds{0, 16};
 };
 
 namespace {
@@ -2025,25 +2026,37 @@ PARAMETERIZED_TEST_CASE(RetractionAbortPressureClosedLoopTest, NeverRaisesAndDra
 class HostSlruClosedLoopTest : public scheduler_test::Fixture, public scheduler_test::Parameter<HostSlruCase> {};
 
 const auto kHostSlruClosedLoopTestCases = scheduler_test::NamedCases<HostSlruClosedLoopTest::ParamType>(
-    std::array{HostSlruCase{"FusedFullAttention", Role::kFused, LoopKnobs{.full_attention_only = true}},
-               HostSlruCase{"FusedSlidingWindow", Role::kFused, LoopKnobs{.history_and_window_only = true}},
-               HostSlruCase{"FusedHybrid", Role::kFused, LoopKnobs{}},
-               HostSlruCase{"PrefillSlidingWindow", Role::kP, LoopKnobs{.history_and_window_only = true}}},
+    std::array{
+        HostSlruCase{"FusedFullAttentionSeeds0To15", Role::kFused, LoopKnobs{.full_attention_only = true}, {0, 16}},
+        HostSlruCase{"FusedFullAttentionSeeds16To31", Role::kFused, LoopKnobs{.full_attention_only = true}, {16, 32}},
+        HostSlruCase{"FusedFullAttentionSeeds32To47", Role::kFused, LoopKnobs{.full_attention_only = true}, {32, 48}},
+        HostSlruCase{"FusedSlidingWindowSeeds0To15", Role::kFused, LoopKnobs{.history_and_window_only = true}, {0, 16}},
+        HostSlruCase{
+            "FusedSlidingWindowSeeds16To31", Role::kFused, LoopKnobs{.history_and_window_only = true}, {16, 32}},
+        HostSlruCase{
+            "FusedSlidingWindowSeeds32To47", Role::kFused, LoopKnobs{.history_and_window_only = true}, {32, 48}},
+        HostSlruCase{"FusedHybridSeeds0To15", Role::kFused, LoopKnobs{}, {0, 16}},
+        HostSlruCase{"FusedHybridSeeds16To31", Role::kFused, LoopKnobs{}, {16, 32}},
+        HostSlruCase{"FusedHybridSeeds32To47", Role::kFused, LoopKnobs{}, {32, 48}},
+        HostSlruCase{"PrefillSlidingWindowSeeds0To15", Role::kP, LoopKnobs{.history_and_window_only = true}, {0, 16}},
+        HostSlruCase{"PrefillSlidingWindowSeeds16To31", Role::kP, LoopKnobs{.history_and_window_only = true}, {16, 32}},
+        HostSlruCase{
+            "PrefillSlidingWindowSeeds32To47", Role::kP, LoopKnobs{.history_and_window_only = true}, {32, 48}}},
     [](const HostSlruCase& param) { return std::string{param.name}; });
 
-// Host SLRU over an L3 store, with retractions, finishes and aborts, on two
-// ranks: one reuses what its write-through drains learned of the Host prefixes
-// they walked, the other walks every prefix in full. Reuse may only save
-// visits: the ranks plan alike and hold the same Host blocks. Every Host row
-// of a prefix-closed group is linked to the page before it
-// (scheduler_invariants_oracle.h), whichever path registered it.
+// Host SLRU over an L3 store, with retractions, snapshot-pool restores,
+// finishes and aborts, on two ranks: one reuses what its write-through drains
+// learned of the Host prefixes they walked, the other walks every prefix in
+// full. Reuse may only save visits: the ranks plan alike and hold the same
+// Host blocks. Every Host row across all groups satisfies strict Host prefix
+// closure (scheduler_invariants_oracle.h), whichever path registered it.
 PARAMETERIZED_TEST_CASE(HostSlruClosedLoopTest, ReusedHostWalksChangeNoPlanAndNoEviction, "ClosedLoopRandomTest") {
-    const HostSlruCase param = GetParam();
+    const HostSlruCase& param = GetParam();
     std::uint64_t retraction_stores = 0;
     std::uint64_t l3_read_blocks = 0;
     std::uint64_t aborts = 0;
     std::array<std::uint64_t, 2> visits{};
-    for (unsigned seed = 0; seed < 16; ++seed) {
+    for (unsigned seed = param.seeds.begin; seed < param.seeds.end; ++seed) {
         LoopKnobs knobs = param.groups;
         knobs.eviction_policy = "slru";
         knobs.write_back = false;
@@ -2080,6 +2093,75 @@ PARAMETERIZED_TEST_CASE(HostSlruClosedLoopTest, ReusedHostWalksChangeNoPlanAndNo
     }
     if (param.role != Role::kP) {
         CHECK(retraction_stores > 0u);
+    }
+}
+
+class HostSlruWriteBackDiskClosedLoopTest : public scheduler_test::Fixture,
+                                            public scheduler_test::Parameter<HostSlruCase> {};
+
+const auto kHostSlruWriteBackDiskClosedLoopTestCases =
+    scheduler_test::NamedCases<HostSlruWriteBackDiskClosedLoopTest::ParamType>(
+        std::array{HostSlruCase{"FusedFullAttentionDiskSeeds0To15",
+                                Role::kFused,
+                                LoopKnobs{.full_attention_only = true, .disk_pages = 33},
+                                {0, 16}},
+                   HostSlruCase{"FusedFullAttentionDiskSeeds16To31",
+                                Role::kFused,
+                                LoopKnobs{.full_attention_only = true, .disk_pages = 33},
+                                {16, 32}},
+                   HostSlruCase{"FusedSlidingWindowDiskSeeds0To15",
+                                Role::kFused,
+                                LoopKnobs{.disk_pages = 33, .history_and_window_only = true},
+                                {0, 16}},
+                   HostSlruCase{"FusedSlidingWindowDiskSeeds16To31",
+                                Role::kFused,
+                                LoopKnobs{.disk_pages = 33, .history_and_window_only = true},
+                                {16, 32}},
+                   HostSlruCase{"FusedHybridDiskSeeds0To15", Role::kFused, LoopKnobs{.disk_pages = 33}, {0, 16}},
+                   HostSlruCase{"FusedHybridDiskSeeds16To31", Role::kFused, LoopKnobs{.disk_pages = 33}, {16, 32}},
+                   HostSlruCase{"PrefillHybridDiskSeeds0To15", Role::kP, LoopKnobs{.disk_pages = 33}, {0, 16}},
+                   HostSlruCase{"PrefillHybridDiskSeeds16To31", Role::kP, LoopKnobs{.disk_pages = 33}, {16, 32}},
+                   HostSlruCase{"FusedHybridWriteBackSeeds0To15", Role::kFused, LoopKnobs{}, {0, 16}},
+                   HostSlruCase{"FusedHybridWriteBackSeeds16To31", Role::kFused, LoopKnobs{}, {16, 32}},
+                   HostSlruCase{"FusedFullAttentionWriteBackRetractSeeds0To15",
+                                Role::kFused,
+                                LoopKnobs{.full_attention_only = true, .force_retraction_interval = 3},
+                                {0, 16}},
+                   HostSlruCase{"FusedFullAttentionWriteBackRetractSeeds16To31",
+                                Role::kFused,
+                                LoopKnobs{.full_attention_only = true, .force_retraction_interval = 3},
+                                {16, 32}}},
+        [](const HostSlruCase& param) { return std::string{param.name}; });
+
+// Host SLRU under write-back eviction with Disk tier (cleaning, repair, reads)
+// or Host-only write-back, plus forced retractions, snapshot restores, and aborts.
+PARAMETERIZED_TEST_CASE(HostSlruWriteBackDiskClosedLoopTest, NeverRaisesAndDrains, "ClosedLoopRandomTest") {
+    const HostSlruCase& param = GetParam();
+    std::uint64_t disk_writes = 0;
+    std::uint64_t disk_reads = 0;
+    for (unsigned seed = param.seeds.begin; seed < param.seeds.end; ++seed) {
+        LoopKnobs knobs = param.groups;
+        knobs.eviction_policy = "slru";
+        knobs.write_back = true;
+        knobs.abort_retracting = true;
+        ClosedLoop loop(seed, param.role, /*mirrored_ranks=*/seed % 4 == 0, knobs);
+        INFO(param.name << " seed " << seed << " shards " << loop.kv_shards);
+        try {
+            loop.Run();
+        } catch (const std::exception& error) {
+            FAIL_CHECK("raised: " << error.what());
+            continue;
+        }
+        for (const std::unique_ptr<Scheduler>& scheduler : loop.schedulers) {
+            CHECK(scheduler->HostPoolPinnedBlocks() == 0);
+            CHECK_FALSE(scheduler->StoragePending());
+        }
+        disk_writes += loop.disk_writes;
+        disk_reads += loop.disk_reads;
+    }
+    if (param.groups.disk_pages > 0) {
+        CHECK(disk_writes > 0u);
+        CHECK(disk_reads > 0u);
     }
 }
 }  // namespace tokenspeed::test

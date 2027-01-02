@@ -75,6 +75,12 @@ public:
         // Distinct parents whose occupancy was simulated during replacement.
         std::size_t parent_candidates{0};
     };
+    struct ShadowNodeCounts {
+        std::int32_t entries{0};
+        std::int32_t non_closed{0};
+        std::int32_t state{0};
+        std::int32_t children{0};
+    };
 
     // `pool` is `tier`'s pool; `tier` selects the checkpoint retention ranks.
     TierEvictionPlanner(const CacheStore& store, const AdmissionHistory& history, const BlockPool& pool, CacheTier tier)
@@ -186,6 +192,9 @@ public:
                     const std::size_t undo_before = closure_undo_.size();
                     VictimSet set;
                     takeLocation(clean.group_id, clean.location, /*record_undo=*/true);
+                    if (copy_cursor_) {
+                        copy_cursor_->NotifyTaken(clean.group_id, clean.location);
+                    }
                     set.members.push_back({clean.group_id, clean.location});
                     victims_.push_back(std::move(set));
                     victim_meta_.push_back(VictimMeta{.closure_undo_before = undo_before, .from_copy_cursor = false});
@@ -194,6 +203,7 @@ public:
             }
             while (const auto candidate = nextCandidate(no_request_reclaims, skip_victim)) {
                 if (taken_.contains(candidate->location)) continue;
+                if (!isShadowEvictableOnHost(candidate->group_id, candidate->location)) continue;
                 if (skip_victim && skip_victim(candidate->group_id, candidate->location)) continue;
                 const std::size_t undo_before = closure_undo_.size();
                 VictimSet set;
@@ -301,14 +311,22 @@ public:
             const ClosureUndo undo = closure_undo_.back();
             closure_undo_.pop_back();
             if (undo.decremented_children) {
-                if (std::int32_t* rem = remaining_host_children_.Find(undo.parent)) {
-                    ++(*rem);
+                if (ShadowNodeCounts* parent_st = shadow_nodes_.Find(undo.parent)) {
+                    ++parent_st->children;
                 }
                 unlocked_parents_.Erase(undo.parent);
+                unlocked_nonclosed_parents_.Erase(undo.parent);
             }
             if (undo.decremented_entries) {
-                if (std::int32_t* rem = remaining_host_entries_.Find(undo.node)) {
-                    ++(*rem);
+                if (ShadowNodeCounts* node_st = shadow_nodes_.Find(undo.node)) {
+                    ++node_st->entries;
+                    if (undo.decremented_non_closed) {
+                        ++node_st->non_closed;
+                        unlocked_parents_.Erase(undo.node);
+                    }
+                    if (undo.decremented_state) {
+                        ++node_st->state;
+                    }
                 }
             }
         }
@@ -358,7 +376,7 @@ public:
         if (store_.GroupIsState(group_id) && (aging_.tree != nullptr || store_.DiskPool() != nullptr)) {
             return false;
         }
-        if (!isShadowClosedLeaf(group_id, location)) {
+        if (!isShadowEvictableOnHost(group_id, location)) {
             return true;
         }
         if (store_.DiskPool() != nullptr) {
@@ -384,13 +402,15 @@ public:
     // victims still restore newest-first.
     template <typename ShadowLike>
     static void MinimizeWithPrefixClosure(
-        const std::vector<CacheGroup>& groups, const BlockPool& pool, ShadowLike& shadow,
-        std::vector<VictimSet>& victims, std::span<const BlockPlacementDemand> block_demands,
+        const CacheStore& store, const BlockPool& pool, ShadowLike& shadow, std::vector<VictimSet>& victims,
+        std::span<const BlockPlacementDemand> block_demands,
         std::span<const std::pair<std::uint32_t, CacheBlockLocation>> seeded_locations,
         std::pmr::memory_resource* scratch) {
         if (victims.empty()) {
             return;
         }
+        const std::vector<CacheGroup>& groups = store.Groups();
+        const bool write_back = store.WritesBackEvictions();
         FlatHashMap<const BoundaryTree::Node*, std::int32_t> seeded_counts{scratch};
         FlatHashSet<const BoundaryTree::Node*> seeded_broken_nodes{scratch};
         for (const auto& [group_id, location] : seeded_locations) {
@@ -400,8 +420,10 @@ public:
             }
             std::int32_t& count = *seeded_counts.TryEmplace(node, 0).first;
             ++count;
-            if (groups[group_id].Matcher().IsPrefixClosed() ||
-                (count >= node->Entries(BoundaryTree::kHost) && node->PendingHostStores() == 0)) {
+            const bool dev_covered = write_back && store.DevicePrefixCovers(*node);
+            if ((groups[group_id].Matcher().IsPrefixClosed() && !dev_covered) ||
+                (count >= node->Entries(BoundaryTree::kHost) && node->PendingHostStores() == 0 &&
+                 !(dev_covered && node->Entries(BoundaryTree::kHost) == node->ClosedEntries(BoundaryTree::kHost)))) {
                 seeded_broken_nodes.insert(node);
             }
         }
@@ -414,18 +436,24 @@ public:
             std::int32_t kept_entries_on_host{0};
             std::size_t pending_sets{0};
             std::size_t pending_closed_sets{0};
+            std::size_t pending_nonclosed_sets{0};
             std::size_t parent_victim_node{kNoNode};
+            bool device_covered{false};
             bool parent_broken{false};
             bool closed_evicted{false};
+            bool nonclosed_evicted{false};
+            bool closed_finalized{false};
             bool finalized{false};
             bool broken{false};
             std::vector<std::size_t> child_nodes;
             std::vector<std::size_t> dependent_sets;
+            std::vector<std::size_t> same_node_nonclosed_sets;
         };
         struct SetNodeRef {
             std::size_t node_idx{0};
             std::int32_t member_count{0};
             bool has_closed{false};
+            bool has_nonclosed{false};
         };
         struct SetInfo {
             std::vector<SetNodeRef> node_refs;
@@ -444,6 +472,7 @@ public:
             const std::size_t idx = node_states.size();
             node_states.push_back(NodeState{
                 .node = node,
+                .device_covered = write_back && store.DevicePrefixCovers(*node),
                 .closed_evicted = seeded_broken_nodes.contains(node),
             });
             node_to_idx.TryEmplace(node, idx);
@@ -470,14 +499,19 @@ public:
                 if (it != info.node_refs.end()) {
                     ++it->member_count;
                     it->has_closed = it->has_closed || is_closed;
+                    it->has_nonclosed = it->has_nonclosed || !is_closed;
                 } else {
-                    info.node_refs.push_back(SetNodeRef{.node_idx = u, .member_count = 1, .has_closed = is_closed});
+                    info.node_refs.push_back(SetNodeRef{
+                        .node_idx = u, .member_count = 1, .has_closed = is_closed, .has_nonclosed = !is_closed});
                 }
             }
             for (const SetNodeRef& ref : info.node_refs) {
                 ++node_states[ref.node_idx].pending_sets;
                 if (ref.has_closed) {
                     ++node_states[ref.node_idx].pending_closed_sets;
+                }
+                if (ref.has_nonclosed) {
+                    ++node_states[ref.node_idx].pending_nonclosed_sets;
                 }
             }
         }
@@ -510,7 +544,7 @@ public:
                     resolved = *cached;
                     break;
                 }
-                if (anc->ClosedEntries(BoundaryTree::kHost) > 0) {
+                if (anc->ClosedEntries(BoundaryTree::kHost) > 0 || (write_back && store.DevicePrefixCovers(*anc))) {
                     resolved = kNoNode;
                     break;
                 }
@@ -538,7 +572,31 @@ public:
             }
             SetInfo& info = set_infos[s];
             for (const SetNodeRef& ref : info.node_refs) {
-                const std::size_t anc = node_states[ref.node_idx].parent_victim_node;
+                const std::size_t u = ref.node_idx;
+                // A non-closed set on `u` waits for `u`'s closed victim sets to
+                // finalize when `u` is not Device-covered (under write-back, a
+                // Device-covered boundary's closed eviction does not invalidate
+                // its Host non-closed blocks). Skip the edge if `s` already
+                // contains an ancestor of `u` (which `u`'s closed sets depend
+                // on) so multi-node segment victims stay acyclic.
+                bool has_ancestor_in_same_set = false;
+                for (std::size_t cur_anc = node_states[u].parent_victim_node; cur_anc != kNoNode;
+                     cur_anc = node_states[cur_anc].parent_victim_node) {
+                    if (std::ranges::any_of(info.node_refs,
+                                            [cur_anc](const SetNodeRef& other) { return other.node_idx == cur_anc; })) {
+                        has_ancestor_in_same_set = true;
+                        break;
+                    }
+                }
+                if (!ref.has_closed && !node_states[u].device_covered && !has_ancestor_in_same_set &&
+                    node_states[u].pending_closed_sets > 0) {
+                    auto& same_deps = node_states[u].same_node_nonclosed_sets;
+                    if (same_deps.empty() || same_deps.back() != s) {
+                        same_deps.push_back(s);
+                        ++info.pending_parent_nodes;
+                    }
+                }
+                const std::size_t anc = node_states[u].parent_victim_node;
                 if (anc == kNoNode) {
                     continue;
                 }
@@ -559,7 +617,28 @@ public:
             if (st.parent_victim_node != kNoNode && !node_states[st.parent_victim_node].finalized) {
                 return false;
             }
-            if (st.parent_broken || st.closed_evicted) {
+            if (st.parent_broken) {
+                out_broken = true;
+                return true;
+            }
+            if (st.device_covered) {
+                // Under write-back with complete Device prefix coverage, only
+                // stripping a node completely off Host via a non-closed victim
+                // breaks children (HostPrefixAllowsEvict forbids removing the
+                // last Host entry via a non-closed block while children remain
+                // on Host, whereas closed eviction succeeds under Device cover).
+                if (st.kept_entries_on_host > 0 || st.node->PendingHostStores() > 0 ||
+                    (st.pending_nonclosed_sets == 0 && !st.nonclosed_evicted)) {
+                    out_broken = false;
+                    return true;
+                }
+                if (st.pending_sets == 0) {
+                    out_broken = st.nonclosed_evicted;
+                    return true;
+                }
+                return false;
+            }
+            if (st.closed_evicted) {
                 out_broken = true;
                 return true;
             }
@@ -576,8 +655,28 @@ public:
 
         std::vector<std::size_t> ready_sets;
         ready_sets.reserve(non_empty_sets);
+        const auto try_finalize_closed_sets = [&](std::size_t idx, bool push_ready_sets) {
+            NodeState& st = node_states[idx];
+            if (st.closed_finalized) {
+                return;
+            }
+            if (st.parent_victim_node != kNoNode && !node_states[st.parent_victim_node].finalized) {
+                return;
+            }
+            if (st.parent_broken || st.device_covered || st.closed_evicted || st.pending_closed_sets == 0) {
+                st.closed_finalized = true;
+                for (const std::size_t dep_set : st.same_node_nonclosed_sets) {
+                    --set_infos[dep_set].pending_parent_nodes;
+                    if (set_infos[dep_set].pending_parent_nodes == 0 && push_ready_sets) {
+                        ready_sets.push_back(dep_set);
+                        std::ranges::push_heap(ready_sets);
+                    }
+                }
+            }
+        };
         std::vector<std::size_t> propagate_queue;
         const auto try_finalize = [&](std::size_t start_idx, bool push_ready_sets) {
+            try_finalize_closed_sets(start_idx, push_ready_sets);
             bool broken = false;
             if (node_states[start_idx].finalized || !is_node_determined(node_states[start_idx], broken)) {
                 return;
@@ -588,11 +687,13 @@ public:
             propagate_queue.push_back(start_idx);
             for (std::size_t head = 0; head < propagate_queue.size(); ++head) {
                 const std::size_t p = propagate_queue[head];
+                try_finalize_closed_sets(p, push_ready_sets);
                 const bool p_broken = node_states[p].broken;
                 for (const std::size_t child : node_states[p].child_nodes) {
                     if (p_broken) {
                         node_states[child].parent_broken = true;
                     }
+                    try_finalize_closed_sets(child, push_ready_sets);
                     bool child_broken = false;
                     if (!node_states[child].finalized && is_node_determined(node_states[child], child_broken)) {
                         node_states[child].finalized = true;
@@ -631,15 +732,16 @@ public:
 
             VictimSet& set = victims[s];
             const SetInfo& info = set_infos[s];
-            bool parent_broken = false;
+            bool closure_blocked = false;
             for (const SetNodeRef& ref : info.node_refs) {
-                if (node_states[ref.node_idx].parent_broken) {
-                    parent_broken = true;
+                const NodeState& st = node_states[ref.node_idx];
+                if (st.parent_broken || (!ref.has_closed && !st.device_covered && st.closed_evicted)) {
+                    closure_blocked = true;
                     break;
                 }
             }
             bool restored = false;
-            if (!parent_broken) {
+            if (!closure_blocked) {
                 for (const Member& m : set.members) {
                     shadow.Restore(m.group_id, m.location);
                 }
@@ -661,6 +763,12 @@ public:
                         st.closed_evicted = true;
                     }
                 }
+                if (ref.has_nonclosed) {
+                    --st.pending_nonclosed_sets;
+                    if (!restored) {
+                        st.nonclosed_evicted = true;
+                    }
+                }
                 if (restored) {
                     st.kept_entries_on_host += ref.member_count;
                 }
@@ -678,18 +786,16 @@ public:
             victims_ = plan_.Minimize(std::move(victims_), block_demands);
             return;
         }
-        MinimizeWithPrefixClosure(groups_, pool_, plan_, victims_, block_demands, seeded_locations_, &scratch_);
+        MinimizeWithPrefixClosure(store_, pool_, plan_, victims_, block_demands, seeded_locations_, &scratch_);
     }
     const std::vector<VictimSet>& Victims() const { return victims_; }
     std::vector<VictimSet> TakeVictims() { return std::move(victims_); }
     const ShadowOccupancy& Shadow() const noexcept { return plan_.Shadow(); }
     const CacheEvictionCandidates::LocationSet& TakenLocations() const noexcept { return taken_; }
     void CopyTakenAndClosureState(CacheEvictionCandidates::LocationSet& out_taken,
-                                  FlatHashMap<const BoundaryTree::Node*, std::int32_t>& out_rem_entries,
-                                  FlatHashMap<const BoundaryTree::Node*, std::int32_t>& out_rem_children) const {
+                                  FlatHashMap<const BoundaryTree::Node*, ShadowNodeCounts>& out_nodes) const {
         out_taken.CopyFrom(taken_);
-        out_rem_entries.CopyFrom(remaining_host_entries_);
-        out_rem_children.CopyFrom(remaining_host_children_);
+        out_nodes.CopyFrom(shadow_nodes_);
     }
     Stats GetStats() const {
         if (used_parent_fit_) {
@@ -772,34 +878,132 @@ private:
         });
     }
 
+    void unlockNonClosedBoundary(const BoundaryTree::Node* node) {
+        const bool check_disk_clean = store_.DiskPool() != nullptr;
+        store_.ForEachBoundaryKey(CacheKey{.content_hash = node->hash}, node->tail_tokens,
+                                  [&](std::size_t g, const CacheKey& key) {
+                                      const CacheGroup& group = groups_[g];
+                                      if (group.Matcher().IsPrefixClosed()) {
+                                          return;
+                                      }
+                                      const auto entry = group.Index().Inspect(pool_, key);
+                                      if (!entry || entry->pinned || taken_.contains(entry->location) ||
+                                          !in_unlocked_.insert(entry->location)) {
+                                          return;
+                                      }
+                                      const PrefixCacheIndex::EvictionCandidate evict_cand{
+                                          .location = entry->location,
+                                          .metadata = entry->metadata.eviction,
+                                      };
+                                      CacheEvictionCandidates::Candidate candidate =
+                                          CacheEvictionCandidates::MakeCandidate(group, evict_cand);
+                                      if (check_disk_clean && !store_.GroupIsState(g) && entry->has_disk_peer) {
+                                          unlocked_clean_.push_back(std::move(candidate));
+                                          std::ranges::push_heap(unlocked_clean_, candidateAfter);
+                                      } else {
+                                          unlocked_.push_back(std::move(candidate));
+                                          std::ranges::push_heap(unlocked_, candidateAfter);
+                                      }
+                                      ++unlocked_candidates_;
+                                  });
+    }
+
     void drainNewlyExposedParents() {
         if (newly_exposed_parents_.empty()) {
             return;
         }
         for (const BoundaryTree::Node* parent : newly_exposed_parents_) {
-            if (parent != nullptr && unlocked_parents_.insert(parent)) {
-                unlockClosedParent(parent);
+            if (parent == nullptr) {
+                continue;
+            }
+            if (effectiveRemainingHostChildren(parent) > 0) {
+                continue;
+            }
+            if (effectiveRemainingNonClosedHostEntries(parent) == 0) {
+                if (unlocked_parents_.insert(parent)) {
+                    unlockClosedParent(parent);
+                }
+            } else if (unlocked_nonclosed_parents_.insert(parent)) {
+                unlockNonClosedBoundary(parent);
             }
         }
         newly_exposed_parents_.clear();
+    }
+
+    ShadowNodeCounts& shadowNodeCounts(const BoundaryTree::Node* node) {
+        return *shadow_nodes_
+                    .TryEmplace(
+                        node,
+                        ShadowNodeCounts{
+                            .entries = node->Entries(BoundaryTree::kHost),
+                            .non_closed = node->Entries(BoundaryTree::kHost) - node->ClosedEntries(BoundaryTree::kHost),
+                            .state = node->StateEntries(BoundaryTree::kHost),
+                            .children = node->children_on_host,
+                        })
+                    .first;
+    }
+
+    std::int32_t effectiveRemainingHostEntries(const BoundaryTree::Node* node) const {
+        if (node == nullptr) {
+            return 0;
+        }
+        if (const ShadowNodeCounts* st = shadow_nodes_.Find(node)) {
+            return st->entries;
+        }
+        return node->Entries(BoundaryTree::kHost);
+    }
+
+    std::int32_t effectiveRemainingNonClosedHostEntries(const BoundaryTree::Node* node) const {
+        if (node == nullptr) {
+            return 0;
+        }
+        if (const ShadowNodeCounts* st = shadow_nodes_.Find(node)) {
+            return st->non_closed;
+        }
+        return node->Entries(BoundaryTree::kHost) - node->ClosedEntries(BoundaryTree::kHost);
+    }
+
+    std::int32_t effectiveRemainingStateHostEntries(const BoundaryTree::Node* node) const {
+        if (node == nullptr) {
+            return 0;
+        }
+        if (const ShadowNodeCounts* st = shadow_nodes_.Find(node)) {
+            return st->state;
+        }
+        return node->StateEntries(BoundaryTree::kHost);
     }
 
     std::int32_t effectiveRemainingHostChildren(const BoundaryTree::Node* node) const {
         if (node == nullptr) {
             return 0;
         }
-        if (const std::int32_t* rem = remaining_host_children_.Find(node)) {
-            return *rem;
+        if (const ShadowNodeCounts* st = shadow_nodes_.Find(node)) {
+            return st->children;
         }
         return node->children_on_host;
     }
 
-    bool isShadowClosedLeaf(std::uint32_t group_id, CacheBlockLocation location) const {
-        if (!enforce_host_prefix_closure_ || !groups_[group_id].Matcher().IsPrefixClosed()) {
+    bool isShadowEvictableOnHost(std::uint32_t group_id, CacheBlockLocation location) const {
+        if (!enforce_host_prefix_closure_) {
             return true;
         }
         const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(pool_, location);
-        return node == nullptr || effectiveRemainingHostChildren(node) == 0;
+        if (node == nullptr) {
+            return true;
+        }
+        if (groups_[group_id].Matcher().IsPrefixClosed()) {
+            if (effectiveRemainingHostChildren(node) == 0 && effectiveRemainingNonClosedHostEntries(node) == 0) {
+                return true;
+            }
+            return store_.WritesBackEvictions() && store_.DevicePrefixCovers(*node);
+        }
+        if (effectiveRemainingHostChildren(node) == 0 || node->PendingHostStores() > 0) {
+            return true;
+        }
+        if (store_.GroupIsState(group_id)) {
+            return effectiveRemainingHostEntries(node) > effectiveRemainingStateHostEntries(node);
+        }
+        return effectiveRemainingHostEntries(node) > 1;
     }
 
     void enqueueCandidate(const CacheGroup& group, const PrefixCacheIndex::CachedBlockSnapshot& entry,
@@ -823,7 +1027,7 @@ private:
     }
 
     void enqueueAvailableBlock(std::uint32_t group_id, CacheBlockLocation location, bool allow_disk_clean_heap) {
-        if (taken_.contains(location) || !isShadowClosedLeaf(group_id, location)) {
+        if (taken_.contains(location) || !isShadowEvictableOnHost(group_id, location)) {
             return;
         }
         const CacheGroup& group = groups_[group_id];
@@ -861,7 +1065,7 @@ private:
         while (!unlocked_clean_.empty()) {
             const CacheEvictionCandidates::Candidate& top = unlocked_clean_.front();
             if (taken_.contains(top.location) || isLocationPinned(top.group_id, top.location) ||
-                !isShadowClosedLeaf(top.group_id, top.location) ||
+                !isShadowEvictableOnHost(top.group_id, top.location) ||
                 (skip_victim && skip_victim(top.group_id, top.location))) {
                 in_unlocked_.Erase(top.location);
                 std::ranges::pop_heap(unlocked_clean_, candidateAfter);
@@ -891,24 +1095,37 @@ private:
         if (node == nullptr) {
             return;
         }
-        std::int32_t& rem_entries = *remaining_host_entries_.TryEmplace(node, node->Entries(BoundaryTree::kHost)).first;
-        if (rem_entries == 0) {
+        ShadowNodeCounts& node_st = shadowNodeCounts(node);
+        if (node_st.entries == 0) {
             return;
         }
-        --rem_entries;
+        --node_st.entries;
         ClosureUndo undo{.node = node, .decremented_entries = true};
-        if (rem_entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr && node->parent->OnHost()) {
+        if (!groups_[group_id].Matcher().IsPrefixClosed()) {
+            if (node_st.non_closed > 0) {
+                --node_st.non_closed;
+                undo.decremented_non_closed = true;
+            }
+            if (store_.GroupIsState(group_id) && node_st.state > 0) {
+                --node_st.state;
+                undo.decremented_state = true;
+            }
+            if (node_st.non_closed == 0 && node_st.children == 0 && node_st.entries > 0) {
+                newly_exposed_parents_.push_back(node);
+            }
+        }
+        if (node_st.entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr &&
+            node->parent->OnHost()) {
             // The node leaves the Host: its parent counts that once. A parent that
             // was emptied before left its own parent's count then, so this must
             // not climb past it.
             const BoundaryTree::Node* parent = node->parent;
-            std::int32_t& rem_children = *remaining_host_children_.TryEmplace(parent, parent->children_on_host).first;
-            if (rem_children > 0) {
-                --rem_children;
+            ShadowNodeCounts& parent_st = shadowNodeCounts(parent);
+            if (parent_st.children > 0) {
+                --parent_st.children;
                 undo.parent = parent;
                 undo.decremented_children = true;
-                if (rem_children == 0 &&
-                    *remaining_host_entries_.TryEmplace(parent, parent->Entries(BoundaryTree::kHost)).first > 0) {
+                if (parent_st.children == 0 && parent_st.entries > 0) {
                     newly_exposed_parents_.push_back(parent);
                 }
             }
@@ -929,14 +1146,14 @@ private:
             if (buffered_candidate_ &&
                 (taken_.contains(buffered_candidate_->location) ||
                  isLocationPinned(buffered_candidate_->group_id, buffered_candidate_->location) ||
-                 !isShadowClosedLeaf(buffered_candidate_->group_id, buffered_candidate_->location) ||
+                 !isShadowEvictableOnHost(buffered_candidate_->group_id, buffered_candidate_->location) ||
                  (skip_victim && skip_victim(buffered_candidate_->group_id, buffered_candidate_->location)))) {
                 buffered_candidate_.reset();
             }
             while (!unlocked_.empty() &&
                    (taken_.contains(unlocked_.front().location) ||
                     isLocationPinned(unlocked_.front().group_id, unlocked_.front().location) ||
-                    !isShadowClosedLeaf(unlocked_.front().group_id, unlocked_.front().location) ||
+                    !isShadowEvictableOnHost(unlocked_.front().group_id, unlocked_.front().location) ||
                     (skip_victim && skip_victim(unlocked_.front().group_id, unlocked_.front().location)))) {
                 in_unlocked_.Erase(unlocked_.front().location);
                 std::ranges::pop_heap(unlocked_, candidateAfter);
@@ -954,7 +1171,8 @@ private:
                         break;
                     }
                     if (taken_.contains(candidate->location) ||
-                        isLocationPinned(candidate->group_id, candidate->location)) {
+                        isLocationPinned(candidate->group_id, candidate->location) ||
+                        !isShadowEvictableOnHost(candidate->group_id, candidate->location)) {
                         continue;
                     }
                     if (skip_victim && skip_victim(candidate->group_id, candidate->location)) {
@@ -1003,17 +1221,21 @@ private:
                 if (!peeked_copy_.has_value()) return nullptr;
             }
             bool any_untaken = false;
-            bool any_pinned = false;
+            bool any_pinned_or_blocked = false;
             for (const auto& [group_id, location] : peeked_copy_->members) {
                 if (check_live_pins_ && isLocationPinned(group_id, location)) {
-                    any_pinned = true;
+                    any_pinned_or_blocked = true;
                     break;
                 }
                 if (!taken_.contains(location)) {
+                    if (enforce_host_prefix_closure_ && !isShadowEvictableOnHost(group_id, location)) {
+                        any_pinned_or_blocked = true;
+                        break;
+                    }
                     any_untaken = true;
                 }
             }
-            if (!any_pinned && any_untaken) {
+            if (!any_pinned_or_blocked && any_untaken) {
                 return &*peeked_copy_;
             }
             peeked_copy_.reset();
@@ -1057,9 +1279,9 @@ private:
     CacheEvictionCandidates::LocationSet taken_{&scratch_};
     CacheEvictionCandidates::LocationSet in_unlocked_{&scratch_};
     // Host SLRU prefix-closure state (empty when enforce_host_prefix_closure_ is false).
-    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_entries_{&scratch_};
-    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_children_{&scratch_};
+    FlatHashMap<const BoundaryTree::Node*, ShadowNodeCounts> shadow_nodes_{&scratch_};
     FlatHashSet<const BoundaryTree::Node*> unlocked_parents_{&scratch_};
+    FlatHashSet<const BoundaryTree::Node*> unlocked_nonclosed_parents_{&scratch_};
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> seeded_locations_;
     std::vector<const BoundaryTree::Node*> newly_exposed_parents_;
     std::vector<CacheEvictionCandidates::Candidate> unlocked_clean_;
@@ -1068,6 +1290,8 @@ private:
         const BoundaryTree::Node* node{nullptr};
         const BoundaryTree::Node* parent{nullptr};
         bool decremented_entries{false};
+        bool decremented_non_closed{false};
+        bool decremented_state{false};
         bool decremented_children{false};
     };
     struct VictimMeta {

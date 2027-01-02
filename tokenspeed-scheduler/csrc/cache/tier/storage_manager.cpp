@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -115,6 +116,9 @@ std::vector<const CacheBlockRef*> StorageTransferManager::HeldBlockRefs() const 
     for (const auto& [id, ticket] : operations_) {
         for (const auto& block : ticket.blocks) {
             if (block) refs.push_back(&block);
+        }
+        for (const auto& block : ticket.warm_host) {
+            if (block.ref) refs.push_back(&block.ref);
         }
     }
     return refs;
@@ -210,7 +214,7 @@ StorageLease StorageTransferManager::StartQuery(std::vector<CacheKey> keys, std:
     _assert(keys.size() == key_tokens.size(), "Each storage query key needs a token span");
     StorageQueryOperation op{nextId(), std::move(keys)};
     const auto id = op.op_id;
-    operations_.emplace(id, Ticket{decltype(op)::kKind, op.keys, std::move(key_tokens), {}, {}});
+    operations_.emplace(id, Ticket{decltype(op)::kKind, op.keys, std::move(key_tokens), {}, {}, {}});
     commands_.push_back(std::move(op));
     return StorageLease{*this, id};
 }
@@ -250,6 +254,7 @@ StorageLease StorageTransferManager::StartRead(const PromptPrefix& prompt, std::
                                    op.keys,
                                    {},
                                    std::move(reservation.blocks),
+                                   std::move(reservation.warm_host),
                                    {},
                                    std::move(reservation.tail_prior),
                                    std::move(reservation.tail)});
@@ -300,6 +305,7 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
     ticket.quarantined = !event.retired;
     const auto kind = ticket.kind;
     if (kind == StorageKind::kGet) {
+        const bool slru_closed_prefix = coordinator_.Store().UsesSlru() && coordinator_.Store().HasPrefixClosedGroups();
         BoundaryTree::Hold publication;
         if (coordinator_.Store().UsesSlru() && event.retired && !ticket.detached &&
             (!ticket.prefix_hashes.empty() || ticket.tail) &&
@@ -307,22 +313,54 @@ void StorageTransferManager::Complete(const cache::StorageDone& event) {
             publication = coordinator_.Store().Boundaries().LinkPublication(
                 CompletedPages{.prefix_hashes = ticket.prefix_hashes, .tail = ticket.tail});
         }
+        std::vector<std::size_t> publish_order;
+        if (slru_closed_prefix && event.retired && !ticket.detached) {
+            publish_order.reserve(ticket.success.size());
+        }
         for (std::size_t i = 0; i < ticket.success.size(); ++i) {
             if (!ticket.detached && event.object_failures[i]) {
                 rememberNegative(ticket.keys[i]);
                 if (published_.erase(ticket.keys[i]) > 0) std::erase(published_order_, ticket.keys[i]);
             }
             if (event.retired && !ticket.detached && ticket.success[i]) {
-                coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
-                                                   /*inherited_metadata=*/std::nullopt);
+                if (slru_closed_prefix) {
+                    publish_order.push_back(i);
+                } else {
+                    coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
+                                                       /*inherited_metadata=*/std::nullopt);
+                }
                 // A successful accepted GET proves the immutable object also
                 // existed remotely. A later producer need not PUT it again.
                 rememberPublished(ticket.keys[i]);
             }
         }
+        if (!publish_order.empty()) {
+            const BoundaryTree& boundaries = coordinator_.Store().Boundaries();
+            std::ranges::stable_sort(publish_order, [&](std::size_t a, std::size_t b) {
+                const BoundaryTree::Node* na = boundaries.Find(ticket.keys[a].content_hash);
+                const BoundaryTree::Node* nb = boundaries.Find(ticket.keys[b].content_hash);
+                const std::int32_t ta = na != nullptr ? na->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                const std::int32_t tb = nb != nullptr ? nb->boundary_tokens : std::numeric_limits<std::int32_t>::max();
+                if (ta != tb) {
+                    return ta < tb;
+                }
+                const bool ca = coordinator_.Store().Groups()[ticket.keys[a].group_id].Matcher().IsPrefixClosed();
+                const bool cb = coordinator_.Store().Groups()[ticket.keys[b].group_id].Matcher().IsPrefixClosed();
+                return ca && !cb;
+            });
+            for (const std::size_t i : publish_order) {
+                if (!coordinator_.Host().CacheHostBlock(ticket.blocks[i], ticket.keys[i],
+                                                        /*inherited_metadata=*/std::nullopt)) {
+                    ticket.blocks[i].reset();
+                }
+            }
+        }
         if (event.retired && !ticket.detached && ticket.tail) {
             coordinator_.Host().CacheHostTail(ticket.tail_prior, *ticket.tail);
         }
+        // Warm prefix pins are not DMA targets: release them immediately on
+        // completion or quarantine so they never pin Host capacity past publish.
+        ticket.warm_host.clear();
     }
     if (!event.retired) return;  // Quarantine is charged until a process/transport teardown proves safety.
     if (kind == StorageKind::kPut && !ticket.detached) {
@@ -339,6 +377,7 @@ void StorageTransferManager::detach(std::uint64_t id) noexcept {
     FatalCheck(it != operations_.end() && !it->second.detached, "a storage lease names an attached operation");
     Ticket& ticket = it->second;
     ticket.detached = true;
+    ticket.warm_host.clear();
     if (ticket.quarantined) return;
     if (ticket.Completed()) {
         operations_.erase(it);
@@ -416,7 +455,7 @@ void StorageTransferManager::StartBackups() {
     }
     if (refs.empty()) return;
     op.op_id = nextId();
-    operations_.emplace(op.op_id, Ticket{decltype(op)::kKind, op.keys, {}, std::move(refs), {}});
+    operations_.emplace(op.op_id, Ticket{decltype(op)::kKind, op.keys, {}, std::move(refs), {}, {}});
     commands_.push_back(std::move(op));
 }
 

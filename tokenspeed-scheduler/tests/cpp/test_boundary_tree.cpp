@@ -507,48 +507,6 @@ TEST_CASE("BoundaryTreeTest.HostLeavesFollowPresence") {
     CHECK(tree.FirstHostLeaf() == nullptr);
 }
 
-TEST_CASE("BoundaryTreeTest.CoveringAGapDropsOnlyTheJumpsThatPassIt") {
-    BoundaryTree tree{TreeConfig(/*closed_blocks_per_page=*/1, /*queue_dead_candidates=*/false),
-                      /*checkpoints=*/nullptr};
-    // root <- a1 <- a2 <- a3, a1 <- c1, and root <- b1 <- b2. The Host holds
-    // the root's block, and every other page has a jump to it.
-    BoundaryTree::Hold a = Publish(tree, {"root", "a1", "a2", "a3"}, 0, std::nullopt);
-    BoundaryTree::Hold c = Publish(tree, {"root", "a1", "c1"}, 2, std::nullopt);
-    BoundaryTree::Hold b = Publish(tree, {"root", "b1", "b2"}, 1, std::nullopt);
-    BoundaryTree::Hold root = tree.HoldEntry(ContentHash{"root"}, kHostKv);
-    const std::vector<std::string> gaps{"a1", "a2", "a3", "c1", "b1", "b2"};
-    for (const std::string& page : gaps) {
-        tree.MarkHostClosedGap(*tree.Find(ContentHash{page}), tree.Find(ContentHash{"root"}));
-    }
-    const auto jumps = [&] {
-        std::vector<std::string> kept;
-        for (const std::string& page : gaps) {
-            if (tree.HasHostClosedGap(NodeOf(tree, page))) {
-                kept.push_back(page);
-            }
-        }
-        return kept;
-    };
-    REQUIRE(jumps() == gaps);
-
-    // a2 gets its block: a3's jump passed it, a1's and c1's did not.
-    BoundaryTree::Hold a2 = tree.HoldEntry(ContentHash{"a2"}, kHostKv);
-    CHECK(jumps() == std::vector<std::string>{"a1", "c1", "b1", "b2"});
-
-    // A jump that ends at a2 survives a1 getting its block, and a2 losing its.
-    tree.MarkHostClosedGap(*tree.Find(ContentHash{"a3"}), tree.Find(ContentHash{"a2"}));
-    BoundaryTree::Hold a1 = tree.HoldEntry(ContentHash{"a1"}, kHostKv);
-    a2.reset();
-    CHECK(jumps() == std::vector<std::string>{"a3", "b1", "b2"});
-
-    // A page started without a parent drops its jump to no page once linked.
-    BoundaryTree::Hold orphan = tree.HoldEntry(ContentHash{"d1"}, kDeviceWindow);
-    tree.MarkHostClosedGap(orphan.node(), nullptr);
-    const BoundaryTree::Hold linked = Publish(tree, {"root", "d1"}, 1, std::nullopt);
-    CHECK_FALSE(tree.HasHostClosedGap(orphan.node()));
-    CHECK(jumps() == std::vector<std::string>{"a3", "b1", "b2"});
-}
-
 TEST_CASE("BoundaryTreeTest.ANodeLeavesWithItsTailHint") {
     BoundaryTree tree{TreeConfig(1, false), /*checkpoints=*/nullptr};
     const std::vector<std::string> pages{"page0"};

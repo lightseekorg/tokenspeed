@@ -341,6 +341,7 @@ private:
             }
         }
         bool Consume(const CacheKey& key) { return keys_.erase(key) > 0; }
+        bool Empty() const noexcept { return keys_.empty(); }
         void reset() noexcept {
             if (waiters_ == nullptr) {
                 return;
@@ -380,6 +381,10 @@ private:
         // publish through the segments that wait for this op instead, which
         // may wait for later ops or be cancelled.
         bool publishes_at_ack{false};
+        // Set when the runtime ACK arrives while `prefix_waiters` is still
+        // non-empty; the record stays open until those prefix keys resolve so
+        // publication strictly follows parent-before-child order.
+        bool acked{false};
         // The op's lifetime, made with the record: every StoreWait on the op
         // lands when the ACK erases the record.
         std::shared_ptr<const StoreInFlight> in_flight{std::make_shared<StoreInFlight>()};

@@ -188,22 +188,31 @@ StorageQuery StorageQueries::MissingStorageKeys(const PromptPrefix& prompt, std:
         std::vector<std::int32_t> additional_tokens;
         std::unordered_set<CacheKey, CacheKeyHash> distinct;
         bool fits = true;
-        forEachStorageDependency(
-            probe, *local.group_keys, suffix.device.full_page_tokens,
-            [&](const CacheKey& key, std::int32_t logical_block) {
-                if (!fits || host_.ContainsHostCachedBlock(key) || selected.contains(key) ||
-                    !distinct.insert(key).second)
-                    return;
-                if (additional.size() == max_keys - query.keys.size()) {
-                    fits = false;
-                    return;
+        const auto visit_missing = [&](const CacheKey& key, std::int32_t logical_block) {
+            if (!fits || host_.ContainsHostCachedBlock(key) || selected.contains(key) || !distinct.insert(key).second) {
+                return;
+            }
+            if (additional.size() == max_keys - query.keys.size()) {
+                fits = false;
+                return;
+            }
+            additional.push_back(key);
+            const auto grain = store_.GroupIsState(key.group_id) ? store_.PrefixGranularity()
+                                                                 : store_.Geometry()[key.group_id].BlockGranularity();
+            additional_tokens.push_back(std::min(grain, candidate.max_tokens - logical_block * grain));
+        };
+        if (store_.UsesSlru() && store_.HasPrefixClosedGroups() && !store_.WritesBackEvictions() &&
+            suffix.device.full_page_tokens > 0) {
+            const std::int32_t dev_pages = suffix.device.full_page_tokens / store_.PrefixGranularity();
+            for (const std::size_t i : store_.MatchOrder()) {
+                if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
+                const std::int32_t blocks = dev_pages * store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
+                for (std::int32_t b = 0; b < blocks; ++b) {
+                    visit_missing((*local.group_keys)[i][static_cast<std::size_t>(b)], b);
                 }
-                additional.push_back(key);
-                const auto grain = store_.GroupIsState(key.group_id)
-                                       ? store_.PrefixGranularity()
-                                       : store_.Geometry()[key.group_id].BlockGranularity();
-                additional_tokens.push_back(std::min(grain, candidate.max_tokens - logical_block * grain));
-            });
+            }
+        }
+        forEachStorageDependency(probe, *local.group_keys, suffix.device.full_page_tokens, visit_missing);
         if (!fits) continue;
         query.max_tokens = std::max(query.max_tokens, candidate.max_tokens);
         selected.insert(additional.begin(), additional.end());
@@ -310,8 +319,42 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
                 buckets.push_back(bucket);
             }
         };
-        // Protect local dependencies during allocation. An exact peer read
-        // also needs these entries until admission claims the completed hit.
+        // Protect local dependencies during allocation. Under Host SLRU with
+        // prefix-closed groups, also pin resident Host closed ancestors below
+        // the Device split (and in write-through, fetch any missing Host closed
+        // ancestor from `remote`) so the read never lands an orphaned suffix.
+        std::vector<WarmHostBlock> prefix_warm_blocks;
+        const bool enforce_slru_prefix = store_.UsesSlru() && store_.HasPrefixClosedGroups();
+        if (enforce_slru_prefix && suffix.device.full_page_tokens > 0) {
+            const std::int32_t dev_pages = suffix.device.full_page_tokens / store_.PrefixGranularity();
+            for (const std::size_t i : store_.MatchOrder()) {
+                if (!store_.Groups()[i].Matcher().IsPrefixClosed()) continue;
+                const std::int32_t blocks = dev_pages * store_.BlocksPerBoundary(static_cast<std::int32_t>(i));
+                for (std::int32_t b = 0; b < blocks; ++b) {
+                    if (unavailable) break;
+                    const CacheKey& key = group_keys[i][static_cast<std::size_t>(b)];
+                    if (auto ref = store_.AcquireHostCachedBlock(key)) {
+                        if (budget) {
+                            const auto& cache_group = store_.Groups()[i];
+                            const auto bucket = cache_group.Allocator().BucketOf(ref->Location());
+                            if (!budget->Charge(static_cast<std::uint32_t>(i), bucket, cache_group.Spec().shard_count,
+                                                &*ref)) {
+                                unavailable = true;
+                                break;
+                            }
+                        }
+                        prefix_warm_blocks.push_back({static_cast<std::uint32_t>(i), std::move(ref)});
+                    } else if (!store_.WritesBackEvictions()) {
+                        if (!remote.contains(key)) {
+                            unavailable = true;
+                            break;
+                        }
+                        pin(key, b);
+                    }
+                }
+            }
+        }
+        if (unavailable) return {};
         forEachStorageDependency(probe, group_keys, suffix.device.full_page_tokens, pin);
         if (unavailable) return {};
         if (probe.tail) {
@@ -329,7 +372,11 @@ StorageReservation StorageQueries::reserveStoragePrefix(const PromptPrefix& prom
             if (allocation.stats.allocated == groups.size()) {
                 result.num_tokens = probe.num_common_tokens;
                 result.blocks = std::move(allocation.blocks);
-                if (budget) result.warm_host = std::move(warm_blocks);
+                if (budget || enforce_slru_prefix) {
+                    result.warm_host = std::move(warm_blocks);
+                    result.warm_host.insert(result.warm_host.end(), std::make_move_iterator(prefix_warm_blocks.begin()),
+                                            std::make_move_iterator(prefix_warm_blocks.end()));
+                }
                 return result;
             }
         }

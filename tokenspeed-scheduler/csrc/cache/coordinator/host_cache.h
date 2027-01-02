@@ -280,12 +280,14 @@ public:
     std::int32_t NumHostCachedBlocks() const;
     std::int32_t NumPinnedHostCachedBlocks() const;
     // Publishes a Host block under key; a key that already has a Host entry
-    // re-points block_ref to it. inherited_metadata carries the Device entry's
+    // re-points block_ref to it. Returns false (without indexing the block)
+    // when Host SLRU prefix closure refuses publishing a block whose required
+    // closed prefix is absent. inherited_metadata carries the Device entry's
     // metadata an eviction write-back publishes under (the newer of its
     // epoch and an existing entry's; a demoted one lands demoted unless the
     // existing entry is newer); nullopt publishes as a fresh access with no
     // logical block index, at a chunk boundary.
-    void CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
+    bool CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
                         std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata);
     void CacheHostTail(const ContentHash& prior, const TailPublication& tail);
     // Refreshes the Host entries of `keys` as a Device hit on them does; a

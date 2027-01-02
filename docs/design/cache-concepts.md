@@ -2144,20 +2144,32 @@ Its responsibilities:
   tails leave before prefix roots—before touching Protected entries. Closed
   Host leaf indices store leaves in eviction tie order so strict prefix-tree
   leaf closure streams lazily in O(log N) per evicted leaf even across
-  bulk-demoted ranks. L3 reads and write-back ACKs link their boundaries
-  before their blocks register, so a chain the Device no longer holds is still
-  evicted from its deepest page. Local write-through stores plan required
-  closed blocks together per boundary in prefix order (rolling back tentative
-  victims and releasing dependency pins exclusive to rejected subtrees so
-  independent placements can retry), reuse verified Host closed-prefix
-  coverage across drains by pinning the deepest complete resident boundary
-  through acknowledgement (relying on leaf eviction for its ancestors while
-  tracking gaps and in-flight dependencies explicitly), and preserve
-  independently streamed non-closed rows (such as sliding-window blocks during
-  decode) while protecting their resident closed dependencies. Retraction
-  write-backs under Host SLRU likewise attach closed-prefix pins and in-flight
-  waiters to their `InFlightWriteBack` so aborting or finishing a retracted
-  request before its write-back acknowledges cannot leave a closed-prefix gap.
+  bulk-demoted ranks. Strict Host prefix closure is enforced centrally at
+  `HostCache::CacheHostBlock` (refusing to publish any closed or non-closed
+  block without complete closed-prefix coverage on its own boundary and every
+  ancestor, on Host under write-through or Host/Device under write-back) and
+  `CacheEvictor::evictHostEntry` (refusing to evict a closed block while
+  non-closed siblings or Host children remain unless Device covers the prefix
+  under write-back, or to strip a node's last Host entry while Host children
+  remain). L3 reads, Disk reads, and write-back ACKs link their boundaries and
+  pin warm resident closed prefixes before publishing in parent-before-child,
+  closed-before-non-closed order; out-of-order write-back ACKs whose closed
+  prefix waiters have not resolved yet defer Host publication until those
+  ancestor stores land. Local write-through stores check the mandatory
+  closed-prefix requirement across all rows (closed and non-closed alike),
+  plan each boundary's closed blocks together ahead of its non-closed blocks
+  in prefix order (rolling back tentative victims and releasing dependency
+  pins exclusive to rejected subtrees so independent placements can retry),
+  and reuse verified Host closed-prefix coverage across drains by pinning the
+  deepest complete resident boundary through acknowledgement. Retraction
+  splits under Host SLRU keep post-gap pages in the snapshot pool, and
+  retraction write-backs attach closed-prefix pins and in-flight waiters to
+  their `InFlightWriteBack` even when only non-closed tickets are copied so
+  aborting or finishing a retracted request before its write-back acknowledges
+  cannot leave a closed-prefix gap. Disk cleaning under Host SLRU also avoids
+  evicting Host-resident Disk copies whose Host SLRU rank is at least as
+  urgent as the branch being cleaned so Disk LRU cannot ping-pong against Host
+  SLRU.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
   Host segment planning uses the same lower bound on removals as Device

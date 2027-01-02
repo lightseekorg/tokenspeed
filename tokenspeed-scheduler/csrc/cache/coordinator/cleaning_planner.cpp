@@ -1004,12 +1004,22 @@ private:
     static std::optional<RepairScanResumeCursor> computeNextResumeCursor(
         bool hit_scan_budget, bool exact_tie_seek,
         const std::optional<PrefixCacheIndex::EvictionRank>& last_completed_rank,
+        const std::optional<PrefixCacheIndex::EvictionRank>& last_seen_rank,
         const std::optional<CacheEvictionCandidates::Candidate>& last_candidate) {
         if (!hit_scan_budget) {
             return std::nullopt;
         }
-        if (!exact_tie_seek && last_completed_rank) {
-            return RepairScanResumeCursor{.rank = *last_completed_rank};
+        if (!exact_tie_seek) {
+            // Tiers without a tie-order index (LRU/GDS) skip an entire
+            // oversized epoch rather than reloading and re-filtering it every
+            // tick.
+            if (last_completed_rank) {
+                return RepairScanResumeCursor{.rank = *last_completed_rank};
+            }
+            if (last_seen_rank) {
+                return RepairScanResumeCursor{.rank = *last_seen_rank};
+            }
+            return std::nullopt;
         }
         if (last_candidate) {
             return RepairScanResumeCursor{
@@ -1111,9 +1121,9 @@ private:
         if (!placed) {
             // Resume strictly after the last consumed candidate when SLRU's
             // tie-order index can seek directly past tie-breakers in O(log N),
-            // or after the last completed rank on LRU tiers.
-            next_resume_cursor =
-                computeNextResumeCursor(hit_scan_budget, store_.UsesSlru(), last_completed_rank, last_candidate);
+            // or after the last completed (or seen) rank on LRU tiers.
+            next_resume_cursor = computeNextResumeCursor(hit_scan_budget, store_.UsesSlru(), last_completed_rank,
+                                                         last_seen_rank, last_candidate);
         }
         return next_resume_cursor;
     }
@@ -1301,8 +1311,8 @@ private:
         }
         repair_fallback_entries_visited_ = candidates.ScannedCandidates();
         if (!placed) {
-            next_resume_cursor =
-                computeNextResumeCursor(hit_scan_budget, store_.UsesSlru(), last_completed_rank, last_candidate);
+            next_resume_cursor = computeNextResumeCursor(hit_scan_budget, store_.UsesSlru(), last_completed_rank,
+                                                         last_seen_rank, last_candidate);
         }
         return next_resume_cursor;
     }

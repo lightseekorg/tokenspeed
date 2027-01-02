@@ -302,6 +302,10 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
     if (store.UsesSlru()) {
         const std::vector<std::string> unlinked = CacheCoordinatorTestAccess::UnlinkedHostRows(coordinator);
         violations.insert(violations.end(), unlinked.begin(), unlinked.end());
+        if (store.HasPrefixClosedGroups() && !store.WritesBackEvictions()) {
+            const std::vector<std::string> closure = store.HostPrefixClosureViolations();
+            violations.insert(violations.end(), closure.begin(), closure.end());
+        }
     }
 
     // A Host SLRU write-back holds its boundaries until its ACK.

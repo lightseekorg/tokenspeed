@@ -5663,7 +5663,8 @@ TEST_CASE("DiskTierTest.LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries
         const auto repair_chain = cache.OnHostOnly(Prompt(2, 900000));  // P0, P1, State1
         const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
         CopyToDisk(cache, tip_keys);
-        cache.EvictFromHost(tip_keys);
+        const std::array<CacheKey, 2> tip_evict_order{repair_chain[2], repair_chain[1]};
+        cache.EvictFromHost(tip_evict_order);
 
         // Fill remaining Host parents so empty_parents < target.
         std::int32_t filler_seed = 800000;
@@ -5811,7 +5812,8 @@ TEST_CASE("DiskTierTest.LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries
             1u);
         const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
         CopyToDisk(cache, tip_keys);
-        cache.EvictFromHost(tip_keys);
+        const std::array<CacheKey, 2> tip_evict_order{repair_chain[2], repair_chain[1]};
+        cache.EvictFromHost(tip_evict_order);
 
         for (int i = 0; i < kProbPrompts; ++i) {
             cache.OnHostOnly(Prompt(20, 400000 + i));
@@ -5892,7 +5894,8 @@ TEST_CASE("DiskTierTest.SlruRepairFallbackResumesWithinSingleOversizedDemotionRa
         const CacheKey& repair_ancestor = repair_chain[0];
         const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
         CopyToDisk(cache, tip_keys);
-        cache.EvictFromHost(tip_keys);
+        const std::array<CacheKey, 2> tip_evict_order{repair_chain[2], repair_chain[1]};
+        cache.EvictFromHost(tip_evict_order);
 
         // Promote the 34,000 bulk KV blocks and P0 into Protected (weight 34,001).
         cache.coordinator.Host().TouchHostKeys(bulk_kv_keys);
@@ -6538,6 +6541,130 @@ TEST_CASE("DiskTierTest.LruModeHasZeroGdsSideEffectsAndSwitchesCleanlyToGds") {
     REQUIRE(coordinator.ClearCache());
     coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Lru());
     expect_lru_isolated();
+}
+
+TEST_CASE("DiskTierTest.LruRepairFallbackSkipsSingleOversizedEpochWithoutRereading") {
+    // Regression test: under default LRU (no tie-order index),
+    // when a single epoch-0 bucket has > 4 * 16,384 non-repairable entries
+    // ahead of a repairable dirty ancestor at epoch > 0, the fallback scan
+    // must skip the exhausted epoch 0 on tick 0 (matching origin/main's exact
+    // rule) instead of re-reading epoch 0 across multiple backoff cycles.
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 32, .block_granularity = kGrain},
+        {.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = 2 * kGrain;
+    limits.require_reuse_for_cleaning = true;
+    limits.max_host_blocks = 256;
+    limits.max_write_host_blocks = 256;
+    limits.max_blocks_per_operation = 1;
+
+    constexpr int kEpoch0Prompts = 330;  // 330 * 200 = 66,000 epoch-0 KV blocks
+    constexpr int kPagesPerPrompt = 200;
+    constexpr std::int32_t kHostParents = 2500;
+    DiskTierCache cache(specs, /*disk_parents=*/64, limits, kHostParents);
+    REQUIRE_FALSE(cache.coordinator.Store().UsesSlru());
+
+    // Seed 66,000 non-repairable Host KV entries demoted to epoch 0.
+    for (int i = 0; i < kEpoch0Prompts; ++i) {
+        const auto keys = cache.OnHostOnly(Prompt(kPagesPerPrompt, 700000 + i));
+        for (int p = 0; p < kPagesPerPrompt; ++p) {
+            cache.coordinator.GroupPrefixIndex(0).Demote(cache.host, keys[static_cast<std::size_t>(p)], /*epoch=*/0,
+                                                         /*write_back_holds=*/0);
+        }
+    }
+    // Add one dirty repairable ancestor at epoch > 0 whose tip lives on Disk.
+    const auto repair_chain = cache.OnHostOnly(Prompt(2, 790000));
+    const CacheKey& repair_ancestor = repair_chain[0];
+    const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
+    CopyToDisk(cache, tip_keys);
+    cache.EvictFromHost(tip_keys);
+    // Mark `repair_ancestor` reused so `require_reuse_for_cleaning` admits it.
+    cache.coordinator.Host().TouchHostKeys(std::span{&repair_ancestor, 1});
+
+    std::int32_t filler_seed = 780000;
+    while (cache.host.NumEmptyLcmBlocks() > 0) {
+        cache.OnHostOnly(Prompt(1, filler_seed++));
+    }
+    REQUIRE_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+    // Tick 0 scans 16,384 entries of epoch 0, skips epoch 0 (backoff 8 ticks),
+    // and Tick 9 (the very next scan after backoff) immediately repairs the
+    // epoch > 0 ancestor! Total ticks <= 15 (vs 124 ticks when re-reading epoch 0).
+    int ticks_to_repair = -1;
+    std::size_t active_scan_ticks = 0;
+    for (int tick = 0; tick < 20; ++tick) {
+        cache.disks.StartCleaning();
+        if (cache.disks.LastRepairScanEntriesVisited() > 0u) {
+            ++active_scan_ticks;
+        }
+        const auto writes = cache.disks.TakeCommands();
+        if (!writes.empty()) {
+            REQUIRE(writes.size() == 1u);
+            cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+            if (cache.coordinator.Disk().ContainsDiskCachedBlock(repair_ancestor)) {
+                ticks_to_repair = tick + 1;
+                break;
+            }
+        }
+    }
+    CHECK(ticks_to_repair > 0);
+    CHECK(ticks_to_repair <= 15);
+    CHECK(active_scan_ticks <= 2u);
+}
+
+TEST_CASE("DiskTierTest.SlruCleaningDoesNotPingPongWithDiskLru") {
+    // Regression test: when Disk holds a single-parent capacity smaller than
+    // Host and Host runs SLRU (Probationary vs Protected) while Disk runs plain
+    // LRU by epoch, cleaning must terminate instead of ping-ponging a
+    // Probationary high-epoch block and a Protected low-epoch block indefinitely.
+    const std::vector<CacheGroupSpec> specs{
+        {.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 4, .block_granularity = kGrain},
+    };
+    DiskConfig limits = Limits();
+    limits.min_clean_tokens = kGrain;
+    limits.require_reuse_for_cleaning = false;
+    limits.max_host_blocks = 8;
+    limits.max_write_host_blocks = 8;
+    limits.max_blocks_per_operation = 2;
+    limits.clean_reserve_host_blocks = 8;
+
+    // Host has 3 parents (12 blocks); Disk has 1 parent (4 blocks).
+    DiskTierCache cache(specs, /*disk_parents=*/1, limits, /*host_parents=*/3);
+    cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    // Older prompt promoted to Protected (tier 1, low epoch).
+    const auto prot_keys = cache.OnHostOnly(Prompt(4, 810000));
+    cache.coordinator.Host().TouchHostKeys(prot_keys);
+    // Newer prompts stay Probationary (tier 0, higher epochs).
+    cache.OnHostOnly(Prompt(4, 810001));
+    cache.OnHostOnly(Prompt(4, 810002));
+    REQUIRE(cache.host.NumEmptyLcmBlocks() == 0);
+
+    // Run cleaning ticks: after Disk fills with the highest-urgency Host SLRU
+    // entries, cleaning must stop issuing new writes (no infinite ping-pong).
+    std::size_t write_ops = 0;
+    std::size_t consecutive_idle = 0;
+    for (int tick = 0; tick < 64; ++tick) {
+        cache.disks.StartCleaning();
+        const auto writes = cache.disks.TakeCommands();
+        if (writes.empty()) {
+            ++consecutive_idle;
+            if (consecutive_idle >= 10u) {
+                break;
+            }
+            continue;
+        }
+        consecutive_idle = 0;
+        write_ops += writes.size();
+        for (const auto& op : writes) {
+            cache.disks.Complete(cache::DiskDone{.op_id = op.op_id, .success = true});
+        }
+    }
+    CHECK(write_ops > 0u);
+    CHECK(write_ops <= 8u);
+    CHECK(consecutive_idle >= 10u);
 }
 
 }  // namespace

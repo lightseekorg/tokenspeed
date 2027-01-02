@@ -193,8 +193,51 @@ CleaningTicketBuilder::PlaceOutcome CleaningTicketBuilder::tryPlaceBranch(const 
         sources.push_back(std::move(source));
     }
 
+    DiskCache::VictimAvoidPredicate avoid_victim = avoid_clean_parent_;
+    if (store.UsesSlru() && store.HostPool() != nullptr && store.DiskPool() != nullptr && !metadata.empty()) {
+        PrefixCacheIndex::EvictionRank max_branch_rank{
+            .slru_tier = metadata[0].eviction.slru_tier,
+            .epoch = metadata[0].eviction.last_access_epoch,
+        };
+        for (std::size_t i = 1; i < metadata.size(); ++i) {
+            const PrefixCacheIndex::EvictionRank r{
+                .slru_tier = metadata[i].eviction.slru_tier,
+                .epoch = metadata[i].eviction.last_access_epoch,
+            };
+            if (r > max_branch_rank) {
+                max_branch_rank = r;
+            }
+        }
+        const BlockPool* host_pool_ptr = store.HostPool();
+        const BlockPool* disk_pool_ptr = store.DiskPool();
+        avoid_victim = [this, host_pool_ptr, disk_pool_ptr, max_branch_rank](std::uint32_t gid,
+                                                                             CacheBlockLocation disk_loc) {
+            if (avoid_clean_parent_ && avoid_clean_parent_(gid, disk_loc)) {
+                return true;
+            }
+            const CacheStore& cur_store = coordinator_.Store();
+            const auto vkey = cur_store.Groups()[gid].Index().KeyOf(*disk_pool_ptr, disk_loc);
+            if (!vkey) {
+                return false;
+            }
+            const auto hentry = cur_store.Groups()[gid].Index().Inspect(*host_pool_ptr, *vkey);
+            if (!hentry) {
+                return false;
+            }
+            const PrefixCacheIndex::EvictionRank vrank{
+                .slru_tier = hentry->metadata.eviction.slru_tier,
+                .epoch = hentry->metadata.eviction.last_access_epoch,
+            };
+            // Disk evicts by plain LRU epoch while Host SLRU cleans by
+            // (slru_tier, epoch): never evict a Host-resident Disk copy whose
+            // Host SLRU rank is at least as urgent as this branch, or cleaning
+            // can ping-pong indefinitely between Disk-LRU and Host-SLRU.
+            return vrank <= max_branch_rank;
+        };
+    }
+
     DiskCache::DiskAllocationBatch allocation =
-        coordinator_.Disk().AcquireDiskBlocksPrefix(groups, buckets, avoid_clean_parent_);
+        coordinator_.Disk().AcquireDiskBlocksPrefix(groups, buckets, avoid_victim);
     std::size_t kept = 0;
     while (kept < new_rows.size() && allocation.blocks[kept]) {
         ++kept;
