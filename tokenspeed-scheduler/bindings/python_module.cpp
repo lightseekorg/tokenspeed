@@ -67,8 +67,8 @@ namespace {
 const std::int32_t* Int32ViewData(const std::vector<std::int32_t>& values) {
     // NumPy treats a null data pointer as a request for writable storage,
     // even for an empty array. A non-null sentinel preserves read-only views.
-    static constexpr std::int32_t empty = 0;
-    return values.empty() ? &empty : values.data();
+    static constexpr std::int32_t kEmpty = 0;
+    return values.empty() ? &kEmpty : values.data();
 }
 
 nb::ndarray<nb::numpy, const std::int32_t, nb::ndim<1>> ReadonlyTokenView(const std::vector<std::int32_t>& tokens,
