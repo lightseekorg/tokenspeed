@@ -1523,6 +1523,7 @@ def test_query_warmup_bounds_fused_joint_q_to_decode_rows(
                 encoder_only=True,
             )
             self.attn = layer
+            self.monokernel = None
 
         def post_load_weights(self) -> None:
             v41.DeepseekV41ForCausalLM.post_load_weights(self)

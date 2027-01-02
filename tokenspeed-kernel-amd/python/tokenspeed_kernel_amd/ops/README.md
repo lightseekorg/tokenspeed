@@ -317,6 +317,10 @@ a few BF16 rows against a cold `[N, K]` weight whose read dominates.
   column `n` is element `(s * 256 + m) * N + n`. Split `s` covers
   `K[s * K / SPLIT_K : (s + 1) * K / SPLIT_K]`; rows at and past M are not
   written. `_SKINNY_CONFIGS[(N, K)]` gives `SPLIT_K`.
+  `launch_gluon_mm_a16w16_skinny_parts_gfx950` runs only that first launch and
+  returns `(partials, split_k)` so a fused consumer (such as TP4 `moetail`)
+  can sum the partials in split order without a separate reduce launch. Its
+  shapes are in `_SKINNY_PARTS_CONFIGS`; `gemm.mm` does not take them.
 
 #### Algorithm
 

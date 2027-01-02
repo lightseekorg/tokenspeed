@@ -152,10 +152,11 @@ when a layer other than a boundary layer cannot be packed after loading. The
 switch never serves such a layer without its kernel. A draft model with
 monokernels of its own takes the switch too when its target is one they serve
 (`DRAFT_MONOKERNEL_TARGETS` in `server_args.py`: the DFlash2 draft of a Muse
-Spark target, the MTP drafts of Qwen3.8, GLM Loop and GLM-5.3 targets) and follows the
-same rule: when a piece of it cannot be packed, startup fails and names each
-piece and why. Every other draft keeps the regular path. The model's layer loop is the
-same with and without the switch.
+Spark target, the DSpark draft of a DeepSeek V4.1 target, the MTP drafts of
+Qwen3.8, GLM Loop and GLM-5.3 targets) and follows the same rule: when a
+piece of it cannot be packed, startup fails and names each piece and why.
+Every other draft keeps the regular path. The model's layer loop is the same
+with and without the switch.
 
 The Muse Spark greedy target head can use the BF16 shard already tiled
 for DFlash2. The sampler must need only IDs. The target's scale, rounding
@@ -205,6 +206,13 @@ have the bits of a pair. A plan can declare which regions hold plain words
 (`Plan.words`); a kernel that uses a region in the other format then does not
 compile. All layers share the scratch buffer, and nothing
 clears it but the stages that zero zero-sentinel words (below).
+
+A captured block draft can combine its length broadcast and KV slot
+lookup with input preparation. The attention leaf must expose every
+length buffer that this replaces. MHA writes the clamped block end
+once per position and once per request, and the draft launches read the
+contiguous request view. Both views must stay current on every replay.
+Other backends keep their own updates unless they opt in.
 
 The GLM-5.4 launches use a second scheme, which needs no host counter. Each
 scratch buffer has one step counter per CTA. A CTA reads its counter at the

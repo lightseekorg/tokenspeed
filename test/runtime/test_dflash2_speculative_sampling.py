@@ -939,6 +939,36 @@ def test_unbound_selector_refuses_to_publish_a_greedy_chain():
         )
 
 
+@pytest.mark.parametrize(
+    "prefill_only, points, launches",
+    [(False, True, 0), (True, True, 1), (True, False, 0)],
+)
+def test_only_a_prefill_worker_warms_the_draft_publish(
+    monkeypatch, prefill_only, points, launches
+):
+    """A decode warmup already reaches the publish of the other roles."""
+    from tokenspeed.runtime.execution import model_executor
+
+    seen = []
+    publish = model_executor.publish_point_window
+
+    def record_publish(slots, window, future, samples, ready, vocab_size):
+        publish(slots, window, future, samples, ready, vocab_size)
+        seen.append((window.dtype, tuple(window.shape)))
+
+    monkeypatch.setattr(model_executor, "publish_point_window", record_publish)
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.config = SimpleNamespace(prefill_only=prefill_only)
+    states = executor.runtime_states = RuntimeStates(POOL, VOCAB, VOCAB, N, "cpu")
+    if points:
+        states.init_point_proposals(N)
+    before = states.future_input_map.clone(), states.spec_candidates_ready.clone()
+    executor._warmup_draft_publish(torch.full((1,), POOL, dtype=torch.int64))
+    assert seen == [(torch.int32, (1, N))] * launches
+    assert torch.equal(states.future_input_map, before[0])
+    assert torch.equal(states.spec_candidates_ready, before[1])
+
+
 def _executor_config(spec_algo: str | None) -> ModelExecutorConfig:
     """Build a chain-drafting executor config with speculative sampling on."""
     return ModelExecutorConfig(
@@ -1010,8 +1040,9 @@ def test_v41_greedy_keeps_raw_proposals_without_dense_q():
     assert drafter._sampled_workspace is None
 
     window = torch.tensor([[VOCAB, 4, -1, VOCAB]], dtype=torch.int32)
-    drafter._clamp_output_ids(window)
-    assert window.tolist() == [[VOCAB - 1, 4, -1, VOCAB]]
+    states.publish_draft_window(torch.tensor([1]), window, proposed=True)
+    assert states.future_input_map[1].tolist() == [VOCAB - 1, 4, -1, VOCAB]
+    assert states.draft_sample_ids[1].tolist() == [4, -1, VOCAB]
 
 
 def test_dspark_keeps_the_dense_q_and_the_shared_sampler():

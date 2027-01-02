@@ -592,6 +592,34 @@ def test_verify_context_write_rides_the_side_stream_from_the_last_tap(tmp_path):
         assert torch.equal(pool.get_value_buffer(i), value)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("fused", [False, True])
+def test_decode_round_joins_the_context_stream_and_keeps_the_metadata_flag(
+    tmp_path, monkeypatch, fused
+):
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    drafter, _, _, _, _ = build_native_drafter(tmp_path, 3, "cuda", {}, 40)
+    calls = []
+
+    def draft(self, current_tokens, prepared=False, fused_metadata=False, *, base_ctx):
+        calls.append((prepared, fused_metadata, base_ctx, self._context_written))
+        return current_tokens
+
+    monkeypatch.setattr(DFlash, "_draft_native", draft)
+    drafter._context_join_event.record()
+    drafter._context_written = True
+    ctx = _context(2, 0, 8)
+    # The call of a decode round in DFlash.run.
+    drafter._draft_native(
+        torch.zeros(2, dtype=torch.int32, device="cuda"),
+        prepared=True,
+        fused_metadata=fused,
+        base_ctx=ctx,
+    )
+    assert calls == [(True, fused, ctx, False)]
+
+
 def test_padded_shard_argmax_ids_map_to_vocabulary_ids():
     # Four shards of 6 vocabulary rows padded to 8 columns.
     rank = torch.tensor([0, 0, 1, 2, 3, 3])

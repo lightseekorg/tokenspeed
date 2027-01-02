@@ -1286,10 +1286,9 @@ def dspark_checkpoint_dir(request, tmp_path):
     return root
 
 
-def test_online_eplb_draft_choice(dspark_checkpoint_dir):
+def _eplb_configs(checkpoint, *, rank, **options):
     args = ServerArgs(
-        model=dspark_checkpoint_dir,
-        device="cpu",
+        model=checkpoint,
         data_parallel_size=2,
         ep_size=2,
         speculative_algorithm="DSPARK",
@@ -1297,12 +1296,18 @@ def test_online_eplb_draft_choice(dspark_checkpoint_dir):
         ep_dispatch_algorithm="static",
         expert_distribution_recorder_mode="stat",
         eplb_rebalance_num_iterations=10,
+        **options,
     )
-    args.mapping.rank = 0
+    args.mapping.rank = rank
     target = ModelConfig(args.model, model_override_args="{}", server_args=args)
     draft = ModelConfig(
         args.model, model_override_args="{}", server_args=args, is_draft_worker=True
     )
+    return args, target, draft
+
+
+def test_online_eplb_draft_choice(dspark_checkpoint_dir):
+    args, target, draft = _eplb_configs(dspark_checkpoint_dir, rank=0, device="cpu")
     assert build_expert_placement(args, target, draft=False) is not None
     # The target architecture only supports EPLB in the target role.
     assert build_expert_placement(args, target, draft=True) is None
@@ -1371,21 +1376,14 @@ def test_draft_ep_num_redundant_experts_placement_and_cli(dspark_checkpoint_dir)
 
     # Independent target/draft redundancy under online EPLB with draft
     # rebalancing off keeps draft load counters disabled.
-    no_bal = ServerArgs(
-        model=dspark_checkpoint_dir,
+    no_bal, target, draft = _eplb_configs(
+        dspark_checkpoint_dir,
+        rank=0,
         device="cpu",
-        data_parallel_size=2,
-        ep_size=2,
-        speculative_algorithm="DSPARK",
-        enable_eplb=True,
         eplb_balance_draft=False,
         ep_num_redundant_experts=2,
         draft_ep_num_redundant_experts=4,
-        ep_dispatch_algorithm="static",
-        expert_distribution_recorder_mode="stat",
-        eplb_rebalance_num_iterations=10,
     )
-    no_bal.mapping.rank = 0
     target_pl = build_expert_placement(no_bal, target, draft=False)
     draft_static = build_expert_placement(no_bal, draft, draft=True)
     assert target_pl is not None and target_pl.physical_load is not None
@@ -1767,7 +1765,13 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
         for module in (v41, v4, expert_module):
             ordinary.setattr(module, "get_moe_backend", lambda: MoeBackend.TRITON)
         layer = v41.DeepseekV41MoE(
-            adapter.model.config, mapping, _quant(), 0, "ordinary", None
+            adapter.model.config,
+            mapping,
+            _quant(),
+            0,
+            "ordinary",
+            None,
+            load_stream=None,
         )
     adapter.model.layers[0].ffn = layer
     with pytest.raises(ValueError, match="target and draft MegaMoE"):
@@ -2336,6 +2340,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(
         process_group_manager.init_process_group(mapping.attn.tp_group, backend="nccl")
     drafter.draft_model = Mock(spec=ModelRunner)
     drafter.draft_model.mapping = mapping
+    drafter.draft_model.monokernel = None
     drafter.tp_group = mapping.attn.tp_group
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None
@@ -3291,6 +3296,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     mapping = _mapping(0, 1, 1)
     drafter.draft_model = Mock(spec=ModelRunner)
     drafter.draft_model.mapping = mapping
+    drafter.draft_model.monokernel = None
     drafter.tp_group = mapping.attn.tp_group
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None

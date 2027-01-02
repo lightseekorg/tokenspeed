@@ -263,6 +263,10 @@ class _LatentDown:
 
         return num_tokens > DOWN_MAILBOX_MAX_TOKENS
 
+    def publishes_to_mailbox(self, num_tokens: int) -> bool:
+        """Never: this stand-in projects locally, without the one-hop mailbox."""
+        return False
+
 
 def _build_layer(
     rank: int, device: torch.device, tail

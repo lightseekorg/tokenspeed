@@ -1014,6 +1014,23 @@ def _pre_poll(scratch, hints, tag, SCOPE: gl.constexpr, stuck, plan: gl.constexp
 
 
 @gluon.constexpr_function
+def _numel(shape):
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
+@gluon.constexpr_function
+def _wave_layout(n, num_warps):
+    """``[n]`` held whole by every wave (``n / 64`` a lane, at least one)."""
+    per = max(int(n) // 64, 1)
+    return gl.SliceLayout(
+        0, gl.BlockedLayout([1, per], [1, 64], [int(num_warps), 1], [1, 0])
+    )
+
+
+@gluon.constexpr_function
 def lane_layout(num_warps):
     """One-element-per-thread 1-D layout: thread ``i`` holds element ``i``."""
     return gl.BlockedLayout([1], [64], [num_warps], [0])
@@ -1045,7 +1062,11 @@ class Peers:
         """``ptrs`` (on this rank's heap) as seen on rank ``peer``'s heap."""
         i = gl.arange(0, self.deltas.shape[0], self.deltas.type.layout)
         delta = gl.sum(gl.where(i == peer, self.deltas, 0), axis=0)
-        return (ptrs.to(gl.int64) + delta).to(ptrs.dtype)
+        # In elements: the heap bases are 16-byte aligned, so the pointer
+        # keeps its alignment (16-byte accesses; a peer store a lane of 4
+        # bytes runs at a quarter of the links' rate).
+        EB: gl.constexpr = ptrs.dtype.element_ty.primitive_bitwidth // 8
+        return ptrs + gl.multiple_of(delta // EB, 16 // EB)
 
     @gluon.jit
     def translate_lanes(self, ptrs, peers):
@@ -1057,7 +1078,8 @@ class Peers:
         for p in gl.static_range(self.deltas.shape[0]):
             d = gl.sum(gl.where(i == p, self.deltas, 0), axis=0)
             delta = gl.where(gl.minimum(peers, self.deltas.shape[0] - 1) == p, d, delta)
-        return (ptrs.to(gl.int64) + delta).to(ptrs.dtype)
+        EB: gl.constexpr = ptrs.dtype.element_ty.primitive_bitwidth // 8
+        return ptrs + delta // EB
 
 
 @gluon.jit
@@ -1243,6 +1265,19 @@ class Mailbox:
         _put(ptrs, payload, self.tag, mask, "sys")
 
     @gluon.jit
+    def put_lanes(self, region: gl.constexpr, peers, index, payload, mask=None):
+        """:meth:`put_peer` with a rank a value: ``payload[i]`` to rank
+        ``peers[i]``'s copy (``peers`` a tensor like ``index``)."""
+        gl.static_assert(
+            schedule.is_peer(self.plan, region), "put_lanes needs a peer region"
+        )
+        self._check_world()
+        ptrs = self.peers.translate_lanes(
+            self.scratch + self._base(region) + index, peers
+        )
+        _put(ptrs, payload, self.tag, mask, "sys")
+
+    @gluon.jit
     def _words(self, region: gl.constexpr):
         """``int32`` base pointer of this rank's copy of ``region``'s 32-bit
         words (a region of ``n`` pairs holds ``2 n`` words)."""
@@ -1420,11 +1455,13 @@ class Mailbox:
         another wave's flags publish (:meth:`load_words`). A peer region must
         be declared in ``Plan.flags``.
 
-        A plan without ``flag_poll_loop`` (the default) waits in
-        ``gl.atomic_poll`` instead (``indices`` a tensor), which reads the
-        clock and waits for it on every retry; its failure bits are summed
-        over the CTA, so the waves meet here, and a timeout records the
-        failed pair (:func:`_record_flag_timeout`) and stops the kernel.
+        A plan without ``flag_poll_loop`` (the default; ``indices`` a tensor)
+        spins on up to 256 flags with wave 0 alone when no stuck buffer is
+        supplied (the waves meet at the caller's barrier). Otherwise it waits
+        in ``gl.atomic_poll``, which reads the clock and waits for it on every
+        retry; its failure bits are summed over the CTA, so the waves meet
+        here, and a timeout records the failed pair
+        (:func:`_record_flag_timeout`) and stops the kernel.
         """
         gl.static_assert(
             not schedule.is_peer(self.plan, region)
@@ -1448,27 +1485,54 @@ class Mailbox:
                 True,
             )
         else:
-            ptrs = self.scratch + self._pair_base(region) + indices
-            expected = (self.tag.to(gl.int64) << 32) | 1
-            # The clock reads serve only the stuck record: a mailbox without a
-            # stuck buffer skips them.
+            N: gl.constexpr = _numel(indices.shape)
+            if N <= 256 and self.stuck is None:
+                # Wave 0 alone spins, a lane a flag (up to 4), then the CTA
+                # waits at the caller's barrier: every lane of every wave
+                # spinning on the same few lines delays the producers' stores
+                # to them. A flag carries the tag, so the tag check suffices.
+                flat = indices
+                if len(indices.shape) > 1:
+                    flat = gl.reshape(indices, [N])
+                flat = gl.convert_layout(flat, _wave_layout(N, gl.num_warps()))
+                lanes = gl.arange(0, 64 * gl.num_warps(), lane_layout(gl.num_warps()))
+                _poll_n(
+                    self.scratch + self._pair_base(region),
+                    (flat,),
+                    self.tag,
+                    (lanes < 64).to(gl.int32),
+                    _scope(self.plan, region),
+                    None,
+                    self.plan,
+                    False,
+                )
+            else:
+                self._poll_flags_all(region, indices)
+
+    @gluon.jit
+    def _poll_flags_all(self, region: gl.constexpr, indices):
+        """:meth:`poll_flags` with every lane spinning on its flags."""
+        ptrs = self.scratch + self._pair_base(region) + indices
+        expected = (self.tag.to(gl.int64) << 32) | 1
+        # The clock reads serve only the stuck record: a mailbox without a
+        # stuck buffer skips them.
+        if self.stuck is not None:
+            start = trace.now()
+        ready = gl.atomic_poll(
+            ptrs,
+            expected,
+            sem="relaxed",
+            scope="sys" if schedule.is_peer(self.plan, region) else "gpu",
+            timeout_ns=gl.full((), _poll_timeout_ns(self.plan), gl.int64),
+        )
+        failed = (~ready).to(gl.int32)
+        for _ in gl.static_range(len(indices.shape)):
+            failed = gl.sum(failed, 0)
+        if failed != 0:
             if self.stuck is not None:
-                start = trace.now()
-            ready = gl.atomic_poll(
-                ptrs,
-                expected,
-                sem="relaxed",
-                scope="sys" if schedule.is_peer(self.plan, region) else "gpu",
-                timeout_ns=gl.full((), _poll_timeout_ns(self.plan), gl.int64),
-            )
-            failed = (~ready).to(gl.int32)
-            for _ in gl.static_range(len(indices.shape)):
-                failed = gl.sum(failed, 0)
-            if failed != 0:
-                if self.stuck is not None:
-                    now = trace.now()
-                    _record_flag_timeout(ptrs, ~ready, self.tag, start, now, self.stuck)
-                _trap()
+                now = trace.now()
+                _record_flag_timeout(ptrs, ~ready, self.tag, start, now, self.stuck)
+            _trap()
 
     @gluon.jit
     def poll(self, region: gl.constexpr, index):
@@ -1863,3 +1927,27 @@ __all__ = [
     "zs_dec",
     "zs_enc",
 ]
+
+
+@gluon.jit
+def warm_code(SPAN: gl.constexpr):
+    """Read the kernel's code from here on (``SPAN`` bytes at most, clamped
+    at the code object's text end) into this XCD's L2: a dword of each
+    128-byte line. The CTA waits for the loads."""
+    NW: gl.constexpr = gl.num_warps()
+    pc, tail = gl.inline_asm(
+        ".hidden _etext\ns_getpc_b64 $0\ns_mov_b32 $1, _etext@rel32@lo+4",
+        "=s,=s",
+        [],
+        (gl.int64, gl.int32),
+    )
+    base = pc & -128
+    size = tail + (pc & 127).to(gl.int32)
+    ll: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
+    lines = gl.arange(0, 64 * NW, ll)
+    code = base.to(gl.pointer_type(gl.int32))
+    acc = gl.zeros([64 * NW], gl.int32, ll)
+    for k in gl.static_range((SPAN + 64 * NW * 128 - 1) // (64 * NW * 128)):
+        line = k * 64 * NW + lines
+        acc = acc | gl.load(code + line * 32, mask=line * 128 < size, other=0)
+    gl.inline_asm("; code warm $0", "v", [acc])

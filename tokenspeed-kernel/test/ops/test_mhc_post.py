@@ -18,6 +18,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import gc
+
 import pytest
 import torch
 from tokenspeed_kernel.ops.quantization import quantize_fp8
@@ -27,6 +29,9 @@ from tokenspeed_kernel.ops.residual import (
     normalized_dot_gate,
 )
 from tokenspeed_kernel.ops.residual.triton import (
+    _mhc_post_engram_split_max_tokens,
+    _mhc_post_engram_stage1_hc4_kernel,
+    _mhc_post_engram_stage2_hc4_kernel,
     _mhc_post_hc4_triton_kernel,
     _mhc_post_normalized_dot_gate_hc4_kernel,
     _mhc_pre_layer_norm_fp8_group32_hc4_kernel,
@@ -34,7 +39,8 @@ from tokenspeed_kernel.ops.residual.triton import (
     mhc_pre_layer_norm_hc4,
     triton_mhc_post,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from utils import assert_no_triton_compile
 
 _requires_cuda = pytest.mark.skipif(
@@ -262,10 +268,161 @@ def test_mhc_post_normalized_dot_gate_matches_unfused_and_no_recompile() -> None
         if (~mask).any():
             torch.testing.assert_close(got[~mask], ref_post[~mask], rtol=0, atol=0)
 
-    run(8)
-    with assert_no_triton_compile(_mhc_post_normalized_dot_gate_hc4_kernel):
-        for tokens in (1, 17, 129, 1152):
+    split_max = _mhc_post_engram_split_max_tokens(qw.device)
+    with kernel_warmup(enabled=True):
+        run(8)
+    with assert_no_triton_compile(
+        _mhc_post_normalized_dot_gate_hc4_kernel,
+        _mhc_post_engram_stage1_hc4_kernel,
+        _mhc_post_engram_stage2_hc4_kernel,
+    ):
+        for tokens in (
+            1,
+            17,
+            48,
+            128,
+            split_max - 1,
+            split_max,
+            split_max + 1,
+            max(1152, split_max + 64),
+        ):
             run(tokens)
+
+        # Verify bit-exact parity between 2-stage low-M and single-CTA kernel
+        # across both low-M and mid-M (< split_max) decode token counts.
+        for tokens in (48, min(304, split_max - 1)):
+            x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda")
+            residual = torch.randn(
+                (tokens, 4, hidden), dtype=torch.bfloat16, device="cuda"
+            )
+            post = torch.randn((tokens, 4), dtype=torch.float32, device="cuda")
+            comb = torch.randn((tokens, 4, 4), dtype=torch.float32, device="cuda")
+            kv = torch.randn((tokens, 5 * hidden), dtype=torch.bfloat16, device="cuda")
+            mask = torch.arange(tokens, device="cuda") % 3 != 0
+            got_split = mhc_post_normalized_dot_gate(
+                x, residual, post, comb, kv, qw, kw, mask, eps
+            )
+            ref_single = torch.empty_like(residual)
+            enable_pdl = pdl_enabled()
+            _mhc_post_normalized_dot_gate_hc4_kernel[(tokens,)](
+                x,
+                residual,
+                post,
+                comb,
+                kv,
+                qw,
+                kw,
+                mask,
+                ref_single,
+                float(eps),
+                dim=hidden,
+                block_d=1024,
+                enable_pdl=enable_pdl,
+                num_warps=2,
+                num_stages=2,
+                enable_fp_fusion=False,
+                **({"launch_pdl": True} if enable_pdl else {}),
+            )
+            torch.testing.assert_close(got_split, ref_single, rtol=0, atol=0)
+
+    # Also verify warming from the single-CTA regime (>= split_max) compiles
+    # the 2-stage kernels so subsequent low-M calls never recompile.
+    hidden_alt = 2560
+    qw_alt = torch.randn((4, hidden_alt), dtype=torch.bfloat16, device="cuda")
+    kw_alt = torch.randn((4, hidden_alt), dtype=torch.bfloat16, device="cuda")
+
+    def run_alt(tokens: int) -> None:
+        x = torch.randn((tokens, hidden_alt), dtype=torch.bfloat16, device="cuda")
+        residual = torch.randn(
+            (tokens, 4, hidden_alt), dtype=torch.bfloat16, device="cuda"
+        )
+        post = torch.randn((tokens, 4), dtype=torch.float32, device="cuda")
+        comb = torch.randn((tokens, 4, 4), dtype=torch.float32, device="cuda")
+        kv = torch.randn((tokens, 5 * hidden_alt), dtype=torch.bfloat16, device="cuda")
+        mask = torch.arange(tokens, device="cuda") % 2 == 0
+        got = mhc_post_normalized_dot_gate(
+            x, residual, post, comb, kv, qw_alt, kw_alt, mask, eps
+        )
+        ref = normalized_dot_gate(
+            triton_mhc_post(x, residual, post, comb), kv, qw_alt, kw_alt, mask, eps
+        )
+        torch.testing.assert_close(got, ref, rtol=2**-7, atol=1e-3)
+
+    with kernel_warmup(enabled=True):
+        run_alt(split_max)
+    with assert_no_triton_compile(
+        _mhc_post_normalized_dot_gate_hc4_kernel,
+        _mhc_post_engram_stage1_hc4_kernel,
+        _mhc_post_engram_stage2_hc4_kernel,
+    ):
+        for tokens in (1, 17, 48):
+            run_alt(tokens)
+
+
+@_requires_cuda
+def test_mhc_post_normalized_dot_gate_graph_replay_and_zero_occupancy() -> None:
+    """Verify 2-stage graph replay across masks and zero retained memory."""
+    torch.manual_seed(29)
+    tokens, hidden, eps = 48, 5120, 1e-6
+
+    def ordinary_bytes() -> int:
+        dev = torch.cuda.current_device()
+        return sum(
+            seg["total_size"]
+            for seg in torch.cuda.memory_snapshot()
+            if seg["device"] == dev and tuple(seg["segment_pool_id"]) == (0, 0)
+        )
+
+    torch.cuda.synchronize()
+    gc.collect()
+    torch.cuda.empty_cache()
+    baseline = ordinary_bytes()
+
+    for _cycle in range(2):
+        qw = torch.randn((4, hidden), dtype=torch.bfloat16, device="cuda")
+        kw = torch.randn((4, hidden), dtype=torch.bfloat16, device="cuda")
+        x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda")
+        residual = torch.randn((tokens, 4, hidden), dtype=torch.bfloat16, device="cuda")
+        post = torch.randn((tokens, 4), dtype=torch.float32, device="cuda")
+        comb = torch.randn((tokens, 4, 4), dtype=torch.float32, device="cuda")
+        kv = torch.randn((tokens, 5 * hidden), dtype=torch.bfloat16, device="cuda")
+        mask = torch.ones((tokens,), dtype=torch.bool, device="cuda")
+
+        # Eager warmup before CUDA graph capture.
+        mhc_post_normalized_dot_gate(x, residual, post, comb, kv, qw, kw, mask, eps)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = mhc_post_normalized_dot_gate(
+                x, residual, post, comb, kv, qw, kw, mask, eps
+            )
+
+        for pattern in (
+            torch.zeros((tokens,), dtype=torch.bool, device="cuda"),
+            torch.arange(tokens, device="cuda") % 3 != 0,
+            torch.ones((tokens,), dtype=torch.bool, device="cuda"),
+        ):
+            x.normal_()
+            residual.normal_()
+            post.normal_()
+            comb.normal_()
+            kv.normal_()
+            mask.copy_(pattern)
+            graph.replay()
+            ref_post = triton_mhc_post(x, residual, post, comb)
+            ref = normalized_dot_gate(ref_post, kv, qw, kw, mask, eps)
+            torch.testing.assert_close(g_out, ref, rtol=2**-7, atol=1e-3)
+            if (~mask).any():
+                torch.testing.assert_close(
+                    g_out[~mask], ref_post[~mask], rtol=0, atol=0
+                )
+
+        graph.reset()
+        del graph, g_out, ref_post, ref, pattern
+        del qw, kw, x, residual, post, comb, kv, mask
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        assert ordinary_bytes() == baseline
 
 
 def test_mhc_apply_pre_fp8_and_engram_post_cpu_validation() -> None:
