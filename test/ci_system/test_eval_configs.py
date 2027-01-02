@@ -291,7 +291,7 @@ def test_glm54_aime26_samples_each_problem_twice_and_retries_once():
     eval_tokens = shlex.split(task["eval"]["command"])
     generation_config = json.loads(flag_value(eval_tokens, "--generation-config"))
 
-    assert task["triggers"] == ["manual"]
+    assert task["triggers"] == ["nightly", "manual"]
     assert task["runner"]["labels"] == ["amd-mi350-8gpu"]
     assert task["retries"] == 1
     # AMD samples only with this backend; the default ignores temperature and top_p.

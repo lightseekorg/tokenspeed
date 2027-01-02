@@ -130,7 +130,7 @@ jobs:
         run: python -m pytest -q test/ci_system/test_pipeline.py test/ci_system/test_slurm_submit.py test/ci_system/test_serving_startup.py
 
       - name: Check CI test planning and dispatch workflows
-        run: python -m pytest -q test/ci_system/test_dispatch_workflows.py
+        run: python -m pytest -q test/ci_system/test_dispatch_workflows.py test/ci_system/test_nightly_eval_issue.py
 
       - name: Lint scheduler Python and file starts
         run: |
