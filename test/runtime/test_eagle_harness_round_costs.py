@@ -437,6 +437,25 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         (_LADDER, _roofline, (32,), 1.5),
         (_LADDER, _roofline, (32,), 1.3),
         (_LADDER, _roofline, (24,), 0.86),
+        # A slow first block, its cost falling into the clean keys, a key
+        # reading fast two keys past a slow one (no turn), and a slow flat
+        # block past a knee across a gap in the batch sizes.
+        (_LADDER, _flat, (1, 2, 4), (1.56, 1.47, 1.45)),
+        (_LADDER, _flat, (1, 2, 4), (1.648, 1.552, 1.552)),
+        (_LADDER, _flat, (1, 2, 4), (2.2, 2.0, 1.6)),
+        (_LADDER, _roofline, (2, 8), (1.1, 0.8)),
+        (
+            (1, 2, 4, 8, 16, 32, 64, 128),
+            _flat,
+            (1, 2, 4, 8),
+            (1.45, 1.45 * 1.025, 1.45 * 0.975, 1.45),
+        ),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
+            (32, 40, 48),
+            1.29,
+        ),
         # Fast keys near a roofline's knee are no knee: a dip beside it, a dip
         # on a rising line, a roofline turning at batch 12, _roofline through
         # a few percent of noise, and a key before a slow end block (past a
@@ -490,9 +509,12 @@ def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
     one side is off the line of the two beyond on the other (a disturbed end
     block), and from an end two keys further: the disturbed ones among
     them. Measured again in a newer file, they clear it."""
+    scales = dict(
+        zip(slow, scale if isinstance(scale, tuple) else (scale,) * len(slow))
+    )
     records = []
     for key in keys:
-        records += _scaled(key, shape(key) * (scale if key in slow else 1.0))
+        records += _scaled(key, shape(key) * scales.get(key, 1.0))
     with pytest.raises(ValueError, match="again") as raised:
         fit_round_costs(records)
     named = re.search(r"measure batch sizes \[([\d, ]+)\] again", str(raised.value))
