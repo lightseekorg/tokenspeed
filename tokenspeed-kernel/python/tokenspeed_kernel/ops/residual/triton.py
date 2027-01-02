@@ -27,13 +27,13 @@ from functools import cache
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from tokenspeed_kernel._triton import tl, triton
 from tokenspeed_kernel.ops.activation.deferred_moe import DeferredMoEOutput
 from tokenspeed_kernel.ops.activation.triton import (
     moe_finalize_gate_add_columns,
     moe_finalize_num_warps,
 )
+from tokenspeed_kernel.ops.gemm import mm
 from tokenspeed_kernel.ops.layernorm.triton import gated_residual_combine_norm_store
 from tokenspeed_kernel.ops.tuning import is_warming_up
 from tokenspeed_kernel.platform import (
@@ -305,14 +305,25 @@ def triton_hyperconnection_mix(
     weights_independent: bool,
     packed_up_weight: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """GEMM plus Triton-epilogue path for general decode and prefill shapes."""
+    """GEMM plus Triton-epilogue path for general decode and prefill shapes.
+
+    Both projections dispatch through the GEMM registry, so decode rows reach
+    the platform's weight-streaming kernels where one is registered.
+    """
     # Model loading aligns BF16/FP16 GEMM output widths; discard only the
     # extra output columns, preserving the GEMM's aligned row stride.
-    projected = F.linear(normalized, projection_weight)[:, :projection_rows]
+    # The first projection may run before a PDL producer finishes writing the
+    # weights; keep it on torch_mm then, which loads nothing until the
+    # producer is done. The second projection follows the epilogue's PDL wait.
+    projected = mm(
+        normalized,
+        projection_weight,
+        override=None if weights_independent else "torch_mm",
+    )[:, :projection_rows]
     activated, inject = _launch_projection_epilogue(
         projected, lowrank, hc_count, projection_scale
     )
-    gate = F.linear(activated, up_weight)
+    gate = mm(activated, up_weight)
     return _launch_mix_epilogue(gate, normalized, hc_count, hidden_size), inject
 
 

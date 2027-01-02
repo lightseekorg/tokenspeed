@@ -149,7 +149,7 @@ def test_batched_default_dispatch_respects_row_limit(
     )
     if rows > 256 and current_platform().arch_version != ArchVersion(10, 7):
         expected_kernel = "triton_hyperconnection_mix"
-    assert capture._records[-1].kernel_name == expected_kernel
+    assert utils.last_mix_kernel(capture) == expected_kernel
     check(result, reference(values, 0.25), dtype)
 
 
@@ -181,7 +181,7 @@ def test_h2048_default_row_limit(rows):
         solution=None,
     )
     fused = current_platform().arch_version == ArchVersion(10, 7) and rows <= 576
-    assert capture._records[-1].kernel_name == (
+    assert utils.last_mix_kernel(capture) == (
         "cute_fused_hyperconnection_mix" if fused else "triton_hyperconnection_mix"
     )
     expected = torch_hyperconnection_mix(
@@ -216,7 +216,7 @@ def test_sm107_default_dispatch_is_continuous(rows, has_inject):
         if rows <= 448
         else "triton_hyperconnection_mix"
     )
-    assert capture._records[-1].kernel_name == expected_kernel
+    assert utils.last_mix_kernel(capture) == expected_kernel
     check(result, reference(values, 0.25), torch.bfloat16)
 
 
@@ -268,7 +268,7 @@ def test_default_dispatch_boundary_graph_replays(rows, expected_kernel, dtype):
         outputs = [run() for _ in range(3)]
     if rows > 256 and current_platform().arch_version != ArchVersion(10, 7):
         expected_kernel = "triton_hyperconnection_mix"
-    assert all(record.kernel_name == expected_kernel for record in capture._records)
+    assert all(name == expected_kernel for name in utils.mix_kernels(capture))
     for factor in (0.75, -0.5):
         values[0].mul_(factor)
         graph.replay()
@@ -313,7 +313,7 @@ def test_default_dispatch_matches_eager_and_graph(rows, has_inject, dtype):
     expected_fused = rows <= 256 or (
         current_platform().arch_version == ArchVersion(10, 7) and rows <= 448
     )
-    selected = capture._records[-1].kernel_name
+    selected = utils.last_mix_kernel(capture)
     assert selected == (
         "cute_fused_hyperconnection_mix"
         if expected_fused
@@ -323,18 +323,18 @@ def test_default_dispatch_matches_eager_and_graph(rows, has_inject, dtype):
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         run()
-        assert capture._records[-1].kernel_name == selected
+        assert utils.last_mix_kernel(capture) == selected
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
     with assert_no_cute_compile(), torch.cuda.graph(graph, stream=stream):
         outputs = run()
-    assert capture._records[-1].kernel_name == selected
+    assert utils.last_mix_kernel(capture) == selected
     values[0].mul_(-0.5)
     graph.replay()
     torch.cuda.synchronize()
     check(outputs, reference(values, 0.25), dtype)
     run()
-    assert capture._records[-1].kernel_name == selected
+    assert utils.last_mix_kernel(capture) == selected
 
 
 @pytest.mark.parametrize(
