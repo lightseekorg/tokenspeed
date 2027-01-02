@@ -425,8 +425,7 @@ public:
     // per-prior cap has dropped since start.
     std::size_t TailEntries() const { return coordinator_.NumTailEntries(); }
     std::int64_t TailCapEvictions() const { return coordinator_.TailCapEvictions(); }
-    // The entries superseded checkpoint demotion demoted since start
-    // (demoteSupersededCheckpoint), on either tier or on an eviction
+    // The checkpoint entries demoted since start, on either tier or on an eviction
     // write-back's way to the Host; always 0 without
     // SchedulerConfig::demote_superseded_state_checkpoints. Accounting only.
     std::uint64_t DemotedCheckpointEntries() const { return demoted_checkpoint_entries_; }
@@ -746,9 +745,9 @@ private:
     // conversations, so another conversation's boundary only this one
     // resumed from so far is demoted like its own.
     void demoteSupersededCheckpoint(const fsm::CacheProgress& progress);
-    // Records, at a finish, the in-forward State checkpoint the request
-    // published past the point it resumed from.
-    void recordCheckpointPublication(const fsm::CacheProgress& progress);
+    void demoteCheckpointEntries(std::span<const CacheKey> keys);
+    // Record the publication and select the checkpoint to refresh at finish.
+    void finishStateCheckpoint(fsm::CacheProgress& progress, std::int32_t generated_tokens);
 
     std::size_t groupIndex(const std::string& group_id) const;
     Request* findRequest(const std::string& request_id);

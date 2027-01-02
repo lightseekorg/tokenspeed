@@ -631,6 +631,9 @@ class ServerArgs:
     # Checkpoints within this many later requests of the newest on their
     # branch rank as it does. None is the scheduler's default, 0.
     checkpoint_retention_leaf_distance: int | None = None
+    checkpoint_retention_short_reply: list[int] | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     # JSON on the CLI, normalized once to generic runtime options.
     kv_offload_config: str | dict | None = None
     # special kv cache
@@ -1223,6 +1226,15 @@ class ServerArgs:
             raise ValueError("proactive eviction requires prefix caching")
         if self.prefix_cache_evict_policy not in ("lru", "gds"):
             raise ValueError("prefix-cache-evict-policy must be lru or gds")
+        if self.checkpoint_retention_short_reply is not None and (
+            self.disaggregation_mode != "null"
+            or not self.enable_prefix_caching
+            or not self.checkpoint_config.retention.demote_superseded
+        ):
+            raise ValueError(
+                "--checkpoint-retention-short-reply requires fused serving, "
+                "LRU, prefix caching and --enable-state-checkpoint-in-forward"
+            )
         if self.kvstore_evict_tail_checkpoints_first and (
             self.kvstore_write_policy != "write_back"
             or self.prefix_cache_evict_policy != "lru"
@@ -1273,6 +1285,16 @@ class ServerArgs:
         ):
             raise ValueError(
                 "--cpu-collective-timeout-seconds must be finite and positive"
+            )
+        limits = self.checkpoint_retention_short_reply
+        if limits is not None and (
+            len(limits) != 3
+            or not all(type(n) is int and 0 < n < 2**31 for n in limits)
+            or limits[2] < 2
+        ):
+            raise ValueError(
+                "--checkpoint-retention-short-reply requires three positive "
+                "int32 token limits with MAX_REPLY at least 2"
             )
         self.validate_prefix_cache_eviction()
         self.validate_decode_extra_slots()
@@ -5066,6 +5088,17 @@ class ServerArgs:
             "does under --checkpoint-retention-requests. 0 protects only the "
             "newest request's checkpoints; 1 also the previous turn's. From 0 "
             "to 4. Default: 0.",
+        )
+        parser.add_argument(
+            "--checkpoint-retention-short-reply",
+            type=int,
+            nargs=3,
+            metavar=("MIN_RESUME", "MAX_EXTENSION", "MAX_REPLY"),
+            help="Prefer the resumed State checkpoint after a short reply. "
+            "Set positive limits in tokens for minimum hit depth, maximum "
+            "checkpoint advance and maximum reply length (at least 2). "
+            "Requires fused LRU serving with "
+            "--enable-state-checkpoint-in-forward. Disabled by default.",
         )
 
         # KVStore

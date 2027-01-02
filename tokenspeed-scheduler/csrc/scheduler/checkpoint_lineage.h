@@ -37,8 +37,9 @@ namespace tokenspeed {
 // that point and the request's access epoch; and how many first admissions
 // resumed at each page boundary. Both are keyed by the boundary's chain hash
 // and bounded: an entry with kMaxEntries newer ones belongs to a long finished
-// conversation, and a forgotten boundary reads as one never seen, which no
-// demotion takes.
+// conversation, and a forgotten boundary reads as one never seen. A forgotten
+// publication cannot identify an ancestor. A forgotten resume no longer
+// protects a newly published checkpoint after a short reply.
 class CheckpointLineage {
 public:
     static constexpr std::size_t kMaxEntries = std::size_t{1} << 16;

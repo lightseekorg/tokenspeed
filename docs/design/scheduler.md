@@ -949,6 +949,17 @@ a demotion marks an entry demoted
 (`DemoteSessions`) and superseded inputs sit at epoch 0 too, but keep their own
 rules with the flag on or off.
 
+**Short replies.** On a fused LRU server with in-forward checkpoints,
+`--checkpoint-retention-short-reply MIN_RESUME MAX_EXTENSION MAX_REPLY`
+opts into refreshing the resumed page boundary R when the next prompt may
+diverge before the newly published checkpoint C. All limits count tokens.
+R must reach `MIN_RESUME`, C must advance by 1 to `MAX_EXTENSION`, and the reply
+must contain 2 to `MAX_REPLY` tokens. The request must still hold C and be
+able to retain R with its windows. A recorded resume at C, a newer access,
+or another holder of any State copy on either tier keeps the usual refresh
+of C. Otherwise only C's State entries are demoted, including eviction
+write-backs in flight. Both checkpoints remain matchable until eviction.
+
 **Aligned state checkpoints.** A State group can declare
 `checkpoint_granularity`, a multiple of the prefix-hash grain. Its published
 and matched states must end on that boundary. Intermediate prefill forwards
