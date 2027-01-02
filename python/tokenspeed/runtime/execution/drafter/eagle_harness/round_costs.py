@@ -64,8 +64,9 @@ side of it) was measured disturbed. If one key is clearly the one whose
 drop leaves the rest on each other's, that key's line is dropped (it reads
 between its neighbours); with three or four keys and no such key, or where
 that key, the only one off, reads fast between and near the lines of the
-two keys on either side, the lines are kept (a knee or a wiggle cannot be
-told); otherwise the fit refuses, naming the keys to measure again.
+two keys on either side and not far below the key before it, the lines are
+kept (a knee or a wiggle cannot be told); otherwise the fit refuses, naming
+the keys to measure again.
 
 The file is not a ``verify_calibration.VerifyCalibrationCache``: that cache
 is filled at boot, under a digest of the whole runtime (the weight files and
@@ -534,17 +535,18 @@ def _below(m: tuple, a: tuple, b: tuple) -> bool:
 
 def _knee(nodes: list[tuple], i: int) -> bool:
     """Whether the ``i``-th of ``nodes`` is between the lines of the two keys
-    before it and the two after it (past them), and within twice
-    ``_OFF_NEIGHBOURS`` of each, at every anchor context, as a roofline's
-    knee is."""
+    before it and the two after it (past them), within twice
+    ``_OFF_NEIGHBOURS`` of each, and not below the key before it by more than
+    ``_OFF_NEIGHBOURS``, at every anchor context, as a roofline's knee is."""
     if not 2 <= i < len(nodes) - 2:
         return False
     key, ys = nodes[i]
     left, right = _at(key, *nodes[i - 2 : i]), _at(key, *nodes[i + 1 : i + 3])
     return all(
         min(l, r) <= y <= max(l, r)
+        and y >= p * (1 - _OFF_NEIGHBOURS)
         and all(s > 0 and abs(y / s - 1) <= 2 * _OFF_NEIGHBOURS for s in (l, r))
-        for y, l, r in zip(ys, left, right)
+        for y, p, l, r in zip(ys, nodes[i - 1][1], left, right)
     )
 
 
@@ -581,8 +583,8 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
     three keys, or four with no candidate to drop, cannot tell a disturbed
     key from a roofline's knee or a wiggle, and their lines are kept, with a
     warning; so are those of a candidate, the only key off, below that line
-    but between and near the lines of the two keys on either side
-    (:func:`_knee`).
+    but between and near the lines of the two keys on either side and not far
+    below the key before it (:func:`_knee`).
 
     Raises:
         ValueError: Of more keys, no candidate to drop (but a knee), or more
