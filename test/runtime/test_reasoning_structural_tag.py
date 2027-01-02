@@ -255,6 +255,209 @@ def test_inkling_reasoning_parser_wraps_json_schema_in_content_text_block():
     assert elements[1]["end"] == "<|end_message|>"
 
 
+def test_hy4_reasoning_parser_detects_suffixed_think_markers():
+    class _Hy4Tokenizer:
+        def get_vocab(self):
+            return {
+                "<think:opensource>": 10,
+                "</think:opensource>": 11,
+                "hello": 12,
+            }
+
+        def convert_tokens_to_ids(self, token):
+            return self.get_vocab().get(token)
+
+        def convert_ids_to_tokens(self, ids):
+            inv = {v: k for k, v in self.get_vocab().items()}
+            return [inv.get(i) for i in ids]
+
+    tok = _Hy4Tokenizer()
+    assert reasoning_block_markers("hy_v4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+    grammar = reasoning_grammar("hy_v4", tok)
+    assert grammar is not None
+    assert grammar.markers == (10, 11)
+    assert grammar.bounded is not None
+    bounded_payload = json.loads(
+        grammar.bounded.replace(grammar.budget_slot, "16", 1).replace(
+            grammar.schema_slot, json.dumps(_SCHEMA), 1
+        )
+    )
+    assert bounded_payload["format"]["elements"][0]["end"] == {
+        "type": "token",
+        "token": 11,
+    }
+
+    # Prompt ended inside <think:opensource> -> continues thinking then JSON.
+    cont_tag = _host_tag(grammar, [12, 10])
+    assert _accepts(cont_tag, "reasoning text</think:opensource>" + _ANSWER)
+    assert not _accepts(cont_tag, _ANSWER)
+
+    # Prompt ended with </think:opensource> (no_think) -> optional think or direct JSON.
+    closed_tag = _host_tag(grammar, [12, 10, 11])
+    assert _accepts(closed_tag, _ANSWER)
+    assert _accepts(closed_tag, "<think:opensource>hi</think:opensource>" + _ANSWER)
+    assert not _accepts(closed_tag, _WRONG_ANSWER)
+
+
+def test_hy4_reasoning_markers_honor_smg_tokenizer_disk_templates_and_comments(
+    tmp_path,
+):
+    """Engine resolves HY4 markers from SmgTokenizer.path, strips Jinja comments,
+    rejects multi-suffix ambiguity, and enforces single-token round-trips."""
+
+    class _SmgLikeTokenizer:
+        """Exposes SmgTokenizer's real interface (path + vocab methods, no chat_template)."""
+
+        def __init__(self, path: str, entries: list[tuple[str, int]]):
+            self.path = path
+            self._lookup = dict(entries)
+            self._inv = {v: k for k, v in entries}
+
+        def get_vocab(self):
+            return dict(self._lookup)
+
+        def convert_tokens_to_ids(self, token):
+            return self._lookup.get(token)
+
+        def convert_ids_to_tokens(self, ids):
+            return [self._inv.get(i) for i in ids]
+
+    entries = [
+        ("<think>", 1),
+        ("</think>", 2),
+        ("<think:opensource>", 10),
+        ("</think:opensource>", 11),
+        ("hello", 12),
+    ]
+    ckpt_dir = tmp_path / "hy4_mixed"
+    ckpt_dir.mkdir()
+    tok = _SmgLikeTokenizer(str(ckpt_dir), entries)
+
+    # Without a checkpoint template, mixed bare + :opensource defaults to :opensource.
+    assert reasoning_block_markers("hy_v4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+    assert reasoning_block_markers("HY_V4", tok) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+    grammar = reasoning_grammar("HY4", tok)
+    assert grammar is not None
+    assert grammar.markers == (10, 11)
+    assert grammar.bounded is not None
+
+    # On-disk chat_template.jinja is read via SmgTokenizer.path, matching SMG.
+    (ckpt_dir / "chat_template.jinja").write_text(
+        "{# <think:opensource></think:opensource> #}{{ '<think>' }}",
+        encoding="utf-8",
+    )
+    assert reasoning_block_markers("hy_v4", tok) == ("<think>", "</think>")
+    bare_grammar = reasoning_grammar("hy_v4", tok)
+    assert bare_grammar is not None and bare_grammar.markers == (1, 2)
+
+    # Multiple distinct suffixed pairs in vocab without template disambiguation fail
+    # instead of picking a lexicographically earliest suffix.
+    ambiguous_dir = tmp_path / "hy4_ambiguous"
+    ambiguous_dir.mkdir()
+    ambiguous_tok = _SmgLikeTokenizer(
+        str(ambiguous_dir),
+        [*entries, ("<think:aaa>", 20), ("</think:aaa>", 21)],
+    )
+    with pytest.raises(ValueError, match="ambiguous HY4 reasoning markers"):
+        reasoning_block_markers("hy_v4", ambiguous_tok)
+
+    # Conflicting openers (even when one appears as a complete historical pair) must fail.
+    with pytest.raises(ValueError, match="conflicting HY4 reasoning"):
+        reasoning_block_markers(
+            "hy_v4",
+            ambiguous_tok,
+            chat_template="{{ '<think>' if bare else '<think:opensource>' }}",
+        )
+    with pytest.raises(ValueError, match="conflicting HY4 reasoning"):
+        reasoning_block_markers(
+            "hy_v4",
+            ambiguous_tok,
+            chat_template="{{ '<think:opensource>hist</think:opensource>' }}{{ '<think>' }}",
+        )
+
+    # A marker that maps in vocab lookup but splits into multiple tokens under encode() fails.
+    class _SplitEncodeTokenizer(_SmgLikeTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            return [10, 99] if text == "<think:opensource>" else [self._lookup[text]]
+
+    split_tok = _SplitEncodeTokenizer(str(ckpt_dir), entries)
+    with pytest.raises(ValueError, match="single"):
+        reasoning_block_markers(
+            "hy_v4", split_tok, chat_template="{{ '<think:opensource>' }}"
+        )
+
+    # Explicit --chat-template file and inline overrides take precedence over disk default.
+    override_file = tmp_path / "override_opensource.jinja"
+    override_file.write_text(
+        "{{ '<think:opensource>' }}{{ '</think:opensource>' }}", encoding="utf-8"
+    )
+    assert reasoning_block_markers("hy4", tok, chat_template=str(override_file)) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+
+    long_inline = "{# " + ("x" * 5000) + " #}{{ '<|assistant|><think>\\n' }}"
+    assert reasoning_block_markers("hy4", tok, chat_template=long_inline) == (
+        "<think>",
+        "</think>",
+    )
+    with pytest.raises(FileNotFoundError, match="Chat template file not found"):
+        reasoning_block_markers(
+            "hy4", tok, chat_template=str(tmp_path / "missing.jinja")
+        )
+    with pytest.raises(ValueError, match="must not be empty"):
+        reasoning_block_markers("hy4", tok, chat_template="")
+
+    # Empty non-JSON file and bad JSON file both fail consistently.
+    empty_jinja = tmp_path / "empty.jinja"
+    empty_jinja.write_text("   \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="is empty"):
+        reasoning_block_markers("hy4", tok, chat_template=str(empty_jinja))
+    bad_json = tmp_path / "bad_template.json"
+    bad_json.write_text(json.dumps({"other": "value"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="chat_template"):
+        reasoning_block_markers("hy_v4", tok, chat_template=str(bad_json))
+
+    # JSON overrides decode string or {"chat_template": str} and ignore other keys.
+    json_cfg = tmp_path / "tokenizer_config.json"
+    json_cfg.write_text(
+        json.dumps(
+            {
+                "chat_template": "{{ '<|assistant|><think:opensource>\\n' }}",
+                "added_tokens_decoder": {
+                    "1": {"content": "<think>"},
+                    "2": {"content": "</think>"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert reasoning_block_markers("hy_v4", tok, chat_template=str(json_cfg)) == (
+        "<think:opensource>",
+        "</think:opensource>",
+    )
+
+    # Markers that do not round-trip to single token IDs are rejected.
+    suffixed_only_tok = _BlockTokenizer("<think:opensource>", "</think:opensource>")
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_block_markers(
+            "hy_v4", suffixed_only_tok, chat_template="{{ '<think>' }}"
+        )
+    bare_only_tok = _BlockTokenizer("<think>", "</think>")
+    bare_only_tok.chat_template = "{{ '<think:opensource>' }}"
+    with pytest.raises(ValueError, match="single token IDs"):
+        reasoning_grammar("hy_v4", bare_only_tok)
+
+
 def test_a_parser_without_a_template_defers_nothing():
     assert reasoning_grammar("passthrough", _NoTokenizer()) is None
 
@@ -463,6 +666,9 @@ class _BlockTokenizer:
     def __init__(self, opener: str, closer: str):
         self._ids = {opener: 1, closer: 2}
 
+    def get_vocab(self):
+        return dict(self._ids)
+
     def convert_tokens_to_ids(self, token):
         return self._ids.get(token)
 
@@ -471,7 +677,8 @@ class _BlockTokenizer:
         return [names.get(token_id) for token_id in ids]
 
     def encode(self, text, add_special_tokens=True):
-        return []
+        tok_id = self._ids.get(text)
+        return [tok_id] if tok_id is not None else []
 
 
 # Ids 1 and 2 are the block's markers. "<" and "</" are the prefixes of the
@@ -498,6 +705,8 @@ _OPEN, _CLOSE, _GAP, _EOS = 1, 2, 12, len(_VOCAB) - 1
 _THINKING_PARSERS = [
     ("ergo", "<ctrl1>", "<ctrl2>"),
     ("longcat_xml", "<longcat_think>", "</longcat_think>"),
+    ("hy_v4", "<think>", "</think>"),
+    ("hy_v4", "<think:opensource>", "</think:opensource>"),
     ("deepseek_r1", "<think>", "</think>"),
     ("deepseek_v31", "<think>", "</think>"),
     ("deepseek_v41", "<think>", "</think>"),

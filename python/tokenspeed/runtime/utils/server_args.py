@@ -1122,6 +1122,9 @@ class ServerArgs:
     allreduce_quantization: str = "none"
 
     enable_expert_parallel: bool = False
+    # Optional chat template override (path or inline Jinja) used to resolve
+    # template-dependent reasoning markers on the engine.
+    chat_template: str | None = None
 
     # Resolved in __post_init__; not options.
     _extra_server_args_ready: bool = dataclasses.field(
@@ -6298,6 +6301,15 @@ class ServerArgs:
                 "Reasoning parser name (e.g. 'minimax', 'kimi_k25'). "
                 "Used to defer json_schema grammars past the model's "
                 "reasoning channel."
+            ),
+        )
+        parser.add_argument(
+            "--chat-template",
+            type=str,
+            default=ServerArgs.chat_template,
+            help=(
+                "Optional chat template path or Jinja string used to resolve "
+                "template-dependent reasoning markers on the engine."
             ),
         )
         parser.add_argument(

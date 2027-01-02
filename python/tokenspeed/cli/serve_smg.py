@@ -77,6 +77,19 @@ from tokenspeed.cli._proc import (
     zmq_handshake_port,
     zmq_socket_dir,
 )
+from tokenspeed.runtime.grammar.hy4_format import (
+    BARE_THINK_MARKERS,
+    HY4_PARSER_NAMES,
+    OPENSOURCE_THINK_MARKERS,
+    hy4_template_think_markers,
+    hy4_template_tool_suffix,
+    hy4_think_markers_from_vocab,
+    hy4_tool_suffix_from_template_and_vocab,
+    load_serving_tokenizer_vocab,
+    read_checkpoint_chat_templates,
+    resolve_chat_template_text,
+    resolve_checkpoint_primary_templates,
+)
 from tokenspeed.runtime.utils.launcher import _ephemeral_port_range, detect_topology
 from tokenspeed.runtime.utils.network import get_free_port, join_host_port
 from tokenspeed.runtime.utils.process import kill_process_tree
@@ -90,6 +103,8 @@ DEFAULT_REASONING_PARSER = "passthrough"
 DEEPSEEK_V41_REASONING_PARSER = "deepseek_v41"
 GLM_REASONING_PARSER = "glm45"
 GLM_TOOL_CALL_PARSER = "glm47_moe"
+HY4_REASONING_PARSER = "hy_v4"
+HY4_TOOL_CALL_PARSER = "hy_v4"
 INKLING_REASONING_PARSER = "inkling"
 INKLING2_REASONING_PARSER = "inkling2"
 INKLING_TOOL_CALL_PARSER = "inkling"
@@ -186,16 +201,17 @@ def _gateway_args_with_default_port(gateway_args: list[str]) -> list[str]:
 
 
 def _gateway_args_with_default_reasoning_parser(
-    gateway_args: list[str], tokenizer: str | None = None
+    gateway_args: list[str],
+    tokenizer: str | None = None,
+    *,
+    revision: str | None = None,
 ) -> list[str]:
     """Select the tokenizer template or fall back to plain text for unknown models."""
-    if (
-        "--reasoning-parser" in gateway_args
-        or _get_from_args(gateway_args, "--tool-call-parser") == "hf"
-    ):
+    tool_parser = (_get_from_args(gateway_args, "--tool-call-parser") or "").lower()
+    if "--reasoning-parser" in gateway_args or tool_parser == "hf":
         return gateway_args
     if "--tool-call-parser" not in gateway_args and _declares_response_template(
-        tokenizer
+        tokenizer, revision=revision
     ):
         if "--parser" in gateway_args:
             return gateway_args
@@ -225,6 +241,7 @@ _SMG_PARSER_NAMES = {
     "glm45": "glm",
     "glm45_moe": "glm4",
     "glm47_moe": "glm",
+    "hy_v4": "hy4",
     "kimi_k25": "kimi_k2",
     "kimik2": "kimi_k2",
     "longcat_xml": "longcat",
@@ -237,11 +254,55 @@ _SMG_PARSER_NAMES = {
     "qwen_xml": "qwen3_tagged",
 }
 
+_CANONICAL_PARSER_NAMES = frozenset(
+    {
+        *_SMG_PARSER_NAMES,
+        *_SMG_PARSER_NAMES.values(),
+        "deepseek_v4",
+        "ergo",
+        "hf",
+        "hy4",
+        "inkling",
+        "inkling2",
+        "json",
+        "kimi",
+        "kimi_k3",
+        "none",
+        "plain",
+    }
+)
 
-def _smg_parser_args(gateway_args: list[str]) -> list[str]:
+
+def _canonicalize_parser_argv(args: list[str]) -> list[str]:
+    """Lowercase recognized parser aliases so engine, defaults, and gateway agree."""
+    result: list[str] = []
+    it = iter(args)
+    for arg in it:
+        result.append(arg)
+        if arg in ("--reasoning-parser", "--tool-call-parser"):
+            val = next(it, None)
+            if val is not None:
+                lowered = val.lower()
+                result.append(lowered if lowered in _CANONICAL_PARSER_NAMES else val)
+    return result
+
+
+def _smg_parser_args(
+    gateway_args: list[str], *, revision: str | None = None
+) -> list[str]:
     """Convert split_argv's canonical flag/value pairs to SMG launch arguments."""
+    gateway_args = _canonicalize_parser_argv(gateway_args)
+    hy4_reasoning_format = _resolve_hy4_gateway_reasoning_format(
+        gateway_args, revision=revision
+    )
+    pinned_tokenizer_dir: str | None = None
+    if revision is not None:
+        tok_source = _template_tokenizer(gateway_args)
+        if tok_source and not os.path.isdir(tok_source):
+            pinned_tokenizer_dir = _resolve_tokenizer_dir(tok_source, revision=revision)
     result = []
     args = iter(gateway_args)
+    saw_tokenizer_path = False
     for arg in args:
         if arg == "--parser":
             if next(args, None) != "symphony":
@@ -249,11 +310,30 @@ def _smg_parser_args(gateway_args: list[str]) -> list[str]:
                     "the bundled gateway supports only --parser symphony"
                 )
             continue
+        if arg == "--tokenizer-path":
+            val = next(args, None)
+            saw_tokenizer_path = True
+            result.append(arg)
+            if val is not None:
+                result.append(
+                    pinned_tokenizer_dir
+                    if pinned_tokenizer_dir is not None and not os.path.isdir(val)
+                    else val
+                )
+            continue
         result.append(arg)
         if arg in ("--reasoning-parser", "--tool-call-parser"):
             name = next(args, None)
             if name is not None:
-                result.append(_SMG_PARSER_NAMES.get(name, name))
+                lowered = name.lower()
+                if arg == "--reasoning-parser" and lowered in HY4_PARSER_NAMES:
+                    result.append(hy4_reasoning_format)
+                elif lowered in HY4_PARSER_NAMES:
+                    result.append("hy4")
+                else:
+                    result.append(_SMG_PARSER_NAMES.get(lowered, name))
+    if pinned_tokenizer_dir is not None and not saw_tokenizer_path:
+        result.extend(["--tokenizer-path", pinned_tokenizer_dir])
     return result
 
 
@@ -436,15 +516,30 @@ def _gateway_args_with_default_prometheus_port(gateway_args: list[str]) -> list[
     ]
 
 
-def _load_model_config(model_id: str | None, filename: str = "config.json") -> dict:
-    """Best-effort read of ``<model_id>/<filename>`` (empty dict on any miss)."""
+def _load_model_config(
+    model_id: str | None,
+    filename: str = "config.json",
+    *,
+    revision: str | None = None,
+) -> dict:
+    """Best-effort read of ``<model_id>/<filename>`` from disk or the local HF cache."""
     if not model_id:
         return {}
     config_path = Path(model_id) / filename
     if not config_path.is_file():
-        return {}
+        if os.path.isdir(model_id):
+            return {}
+        try:
+            from tokenspeed.runtime.model_hub import try_to_load_from_cache
+
+            cached = try_to_load_from_cache(model_id, filename, revision=revision)
+        except Exception:  # noqa: BLE001 - missing package or invalid repo id
+            return {}
+        if cached is None:
+            return {}
+        config_path = Path(cached)
     try:
-        with config_path.open() as f:
+        with config_path.open(encoding="utf-8") as f:
             config = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -491,7 +586,28 @@ def _gateway_args_with_engine_identity(
     return result
 
 
-def _declares_response_template(tokenizer: str | None) -> bool:
+def _resolve_tokenizer_dir(
+    tokenizer: str | None, *, revision: str | None = None
+) -> str | None:
+    if not tokenizer:
+        return None
+    if os.path.isdir(tokenizer):
+        return tokenizer
+    try:
+        from tokenspeed.runtime.model_hub import try_to_load_from_cache
+
+        for filename in ("tokenizer_config.json", "tokenizer.json"):
+            cached = try_to_load_from_cache(tokenizer, filename, revision=revision)
+            if cached is not None:
+                return os.path.dirname(cached)
+    except Exception:  # noqa: BLE001 - missing package, invalid repo id
+        return None
+    return None
+
+
+def _declares_response_template(
+    tokenizer: str | None, *, revision: str | None = None
+) -> bool:
     """Whether ``tokenizer``'s ``tokenizer_config.json`` sets ``response_template``.
 
     smg would read the same key, and only for a ``tokenizer.json`` tokenizer (not
@@ -501,23 +617,177 @@ def _declares_response_template(tokenizer: str | None) -> bool:
     (``run_smg_from_args`` prewarms the cache first); any miss counts as no
     template.
     """
-    if not tokenizer:
-        return False
-    tokenizer_dir = tokenizer
-    if not os.path.isdir(tokenizer_dir):
-        try:
-            from tokenspeed.runtime.model_hub import try_to_load_from_cache
-
-            cached = try_to_load_from_cache(tokenizer, "tokenizer_config.json")
-        except Exception:  # noqa: BLE001 - missing package, invalid repo id
-            return False
-        if not isinstance(cached, str):
-            return False
-        tokenizer_dir = os.path.dirname(cached)
-    if not os.path.isfile(os.path.join(tokenizer_dir, "tokenizer.json")):
+    tokenizer_dir = _resolve_tokenizer_dir(tokenizer, revision=revision)
+    if tokenizer_dir is None or not os.path.isfile(
+        os.path.join(tokenizer_dir, "tokenizer.json")
+    ):
         return False
     config = _load_model_config(tokenizer_dir, "tokenizer_config.json")
     return isinstance(config.get("response_template"), dict)
+
+
+def _hy4_format_for_markers(
+    think_markers: tuple[str, str] | None,
+    tool_suffix: str | None,
+    *,
+    qwen3_tool_suffix: str | None,
+    uses_hy4_reasoning: bool,
+    uses_hy4_tool: bool,
+    raw_reasoning: str,
+    raw_tool: str,
+) -> str:
+    mapped_tool = _SMG_PARSER_NAMES.get(raw_tool, raw_tool) if raw_tool else ""
+    if uses_hy4_tool:
+        if raw_reasoning and not uses_hy4_reasoning:
+            raise ServeConfigError(
+                f"bundled SMG 'hy4' tool-call format is incompatible with "
+                f"--reasoning-parser={raw_reasoning!r}; use matching reasoning "
+                "and tool-call parsers for the checkpoint format"
+            )
+        if (
+            think_markers is not None and think_markers != OPENSOURCE_THINK_MARKERS
+        ) or tool_suffix not in (None, ":opensource"):
+            raise ServeConfigError(
+                "bundled SMG 'hy4' format recognizes only '<think:opensource>' / "
+                "'</think:opensource>' and ':opensource' tool markers, which does "
+                f"not match resolved markers (reasoning={think_markers!r}, "
+                f"tool_suffix={tool_suffix!r}); use a ':opensource' chat template, "
+                "or pass '--tool-call-parser qwen3' when serving bare <think> "
+                "output without HY4 tool markers"
+            )
+        return "hy4"
+
+    if think_markers is None:
+        if mapped_tool not in ("", "hy4"):
+            raise ServeConfigError(
+                f"cannot verify HY4 reasoning compatibility with "
+                f"--tool-call-parser={raw_tool!r} without tokenizer/template "
+                "metadata; pass an explicit '--chat-template' or matching parser"
+            )
+        return "hy4"
+    if think_markers == OPENSOURCE_THINK_MARKERS:
+        if mapped_tool not in ("", "hy4"):
+            raise ServeConfigError(
+                f"resolved ':opensource' HY4 reasoning markers require SMG's 'hy4' "
+                f"format table, which is incompatible with "
+                f"--tool-call-parser={raw_tool!r}"
+            )
+        return "hy4"
+    if think_markers == BARE_THINK_MARKERS:
+        if mapped_tool == "qwen3":
+            if qwen3_tool_suffix not in (None, ""):
+                raise ServeConfigError(
+                    "resolved bare '<think>' / '</think>' with '--tool-call-parser qwen3' "
+                    "is incompatible with suffixed HY4 tool markers "
+                    f"(tool_suffix={qwen3_tool_suffix!r})"
+                )
+            return "qwen3"
+        raise ServeConfigError(
+            "resolved bare '<think>' / '</think>' HY4 reasoning markers require "
+            "'--tool-call-parser qwen3' so the bundled SMG gateway selects the "
+            f"qwen3 format table (got --tool-call-parser={raw_tool or None!r})"
+        )
+    raise ServeConfigError(
+        f"bundled SMG gateway has no format matching HY4 reasoning markers {think_markers!r}"
+    )
+
+
+def _resolve_hy4_gateway_reasoning_format(
+    gateway_args: list[str], *, revision: str | None = None
+) -> str:
+    raw_reasoning = (_get_from_args(gateway_args, "--reasoning-parser") or "").lower()
+    raw_tool = (_get_from_args(gateway_args, "--tool-call-parser") or "").lower()
+    uses_hy4_reasoning = raw_reasoning in HY4_PARSER_NAMES
+    uses_hy4_tool = raw_tool in HY4_PARSER_NAMES
+    if not uses_hy4_reasoning and not uses_hy4_tool:
+        return "hy4"
+
+    chat_template = _get_from_args(gateway_args, "--chat-template")
+    override_text: str | None = None
+    if chat_template is not None:
+        try:
+            override_text = resolve_chat_template_text(chat_template)
+        except (OSError, ValueError) as exc:
+            raise ServeConfigError(str(exc)) from exc
+
+    tokenizer_dir = _resolve_tokenizer_dir(
+        _template_tokenizer(gateway_args), revision=revision
+    )
+    vocab: set[str] = set()
+    single_tokens: set[str] = set()
+    has_tokenizer_asset = False
+    templates = None
+
+    if tokenizer_dir is not None:
+        has_tokenizer_asset = (Path(tokenizer_dir) / "tokenizer.json").is_file()
+        vocab, single_tokens = load_serving_tokenizer_vocab(tokenizer_dir)
+        if override_text is None:
+            templates = read_checkpoint_chat_templates(tokenizer_dir)
+
+    try:
+        if override_text is not None:
+            active_template: str | None = override_text
+            tool_template: str | None = override_text
+        elif templates is not None:
+            active_template, tool_template = resolve_checkpoint_primary_templates(
+                templates, check_think_conflict=uses_hy4_reasoning
+            )
+        else:
+            active_template = None
+            tool_template = None
+
+        think_markers: tuple[str, str] | None
+        if vocab:
+            think_markers = hy4_think_markers_from_vocab(
+                vocab,
+                override_template=override_text,
+                default_template=None if override_text is not None else active_template,
+            )
+        elif active_template is not None:
+            think_markers = hy4_template_think_markers(active_template)
+        else:
+            think_markers = None
+
+        template_tool_suffix = (
+            hy4_template_tool_suffix(tool_template)
+            if tool_template is not None
+            else None
+        )
+        tool_suffix = (
+            hy4_tool_suffix_from_template_and_vocab(tool_template, vocab)
+            if (tool_template is not None or vocab)
+            else None
+        )
+        qwen3_tool_suffix = (
+            template_tool_suffix if tool_template is not None else tool_suffix
+        )
+    except ValueError as exc:
+        raise ServeConfigError(str(exc)) from exc
+
+    if uses_hy4_reasoning and has_tokenizer_asset:
+        if think_markers is None:
+            raise ServeConfigError(
+                f"checkpoint tokenizer in {tokenizer_dir!r} exposes no valid "
+                "single-token HY4 reasoning markers"
+            )
+        if (
+            think_markers[0] not in single_tokens
+            or think_markers[1] not in single_tokens
+        ):
+            raise ServeConfigError(
+                f"HY4 reasoning markers {think_markers!r} do not round-trip to "
+                "single token IDs in the checkpoint serving tokenizer"
+            )
+
+    return _hy4_format_for_markers(
+        think_markers,
+        tool_suffix,
+        qwen3_tool_suffix=qwen3_tool_suffix,
+        uses_hy4_reasoning=uses_hy4_reasoning,
+        uses_hy4_tool=uses_hy4_tool,
+        raw_reasoning=raw_reasoning,
+        raw_tool=raw_tool,
+    )
 
 
 def _is_deepseek_v41_model(model_id: str | None) -> bool:
@@ -597,6 +867,109 @@ def _is_kimi_k3_model(model_id: str | None) -> bool:
     )
 
 
+def _is_hy4_model(model_id: str | None, *, revision: str | None = None) -> bool:
+    if not model_id:
+        return False
+    config = _load_model_config(model_id, revision=revision)
+    if config:
+        architectures = config.get("architectures") or []
+        return config.get("model_type") in {
+            "hy_v4",
+            "hy_v4_flash",
+            "hy_v4_flash_text",
+        } or any(
+            arch
+            in {
+                "HYV4ForCausalLM",
+                "HYV4FlashForConditionalGeneration",
+                "HYV4FlashForCausalLM",
+            }
+            for arch in architectures
+        )
+    basename = os.path.basename(model_id.rstrip("/"))
+    return bool(
+        re.search(r"(?<![a-z0-9])hy[-_]?v?4(?:[-_]|$)", basename, re.IGNORECASE)
+    )
+
+
+def _model_family_from_config(config: dict) -> str | None:
+    """Resolve model family from checkpoint ``config.json`` metadata when available."""
+    if not config:
+        return None
+    model_type = config.get("model_type")
+    architectures = set(config.get("architectures") or [])
+    if model_type == "ergo" or "ErgoForCausalLM" in architectures:
+        return "ergo"
+    if (
+        model_type == "muse_spark"
+        or "MuseSparkForConditionalGeneration" in architectures
+    ):
+        return "muse_spark"
+    if (
+        model_type in {"deepseek_v41", "deepseek_v41_text"}
+        or "DeepseekV41ForCausalLM" in architectures
+    ):
+        return "deepseek_v41"
+    if model_type in {"glm_moe_dsa", "glm_loop"} or bool(
+        architectures & {"GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN"}
+    ):
+        return "glm_dsa"
+    if model_type in {"inkling2", "inkling2_loop"} or bool(
+        architectures
+        & {"Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration"}
+    ):
+        return "inkling2"
+    if (
+        model_type == "inkling_mm_model"
+        or "InklingForConditionalGeneration" in architectures
+    ):
+        return "inkling"
+    if model_type == "kimi_k3" or bool(
+        architectures
+        & {"KimiK3ForConditionalGeneration", "KimiK3ForConditionalGenerationNextN"}
+    ):
+        return "kimi_k3"
+    if model_type in {"hy_v4", "hy_v4_flash", "hy_v4_flash_text"} or bool(
+        architectures
+        & {
+            "HYV4ForCausalLM",
+            "HYV4FlashForConditionalGeneration",
+            "HYV4FlashForCausalLM",
+        }
+    ):
+        return "hy4"
+    return None
+
+
+def _detect_model_family(
+    model_id: str | None, *, revision: str | None = None
+) -> str | None:
+    """Identify the model family: checkpoint metadata takes precedence over path heuristics."""
+    if not model_id:
+        return None
+    config = _load_model_config(model_id, revision=revision)
+    from_meta = _model_family_from_config(config)
+    if from_meta is not None:
+        return from_meta
+    if config:
+        return None
+    if _is_ergo_model(model_id):
+        return "ergo"
+    if _is_muse_spark_model(model_id):
+        return "muse_spark"
+    if _is_deepseek_v41_model(model_id):
+        return "deepseek_v41"
+    if _is_glm_dsa_model(model_id):
+        return "glm_dsa"
+    if _is_inkling_model(model_id):
+        return "inkling2" if _is_inkling2_model(model_id) else "inkling"
+    if _is_kimi_k3_model(model_id):
+        return "kimi_k3"
+    if _is_hy4_model(model_id, revision=revision):
+        return "hy4"
+    return None
+
+
 def _is_muse_spark_model(model_id: str | None) -> bool:
     if not model_id:
         return False
@@ -641,7 +1014,10 @@ def _args_select_tree_drafting(engine_args: list[str]) -> bool:
 
 
 def _args_with_default_model_parsers(
-    engine_args: list[str], gateway_args: list[str]
+    engine_args: list[str],
+    gateway_args: list[str],
+    *,
+    revision: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Apply model-family parser defaults before smg gateway defaults.
 
@@ -665,20 +1041,20 @@ def _args_with_default_model_parsers(
     grammar backend at startup; the launch keeps the pre-default ``none``
     behavior instead of failing on a flag the operator never passed.
     """
-    model_id = _get_from_args(gateway_args, "--model") or _get_from_args(
-        engine_args, "--model"
+    engine_result = _canonicalize_parser_argv(list(engine_args))
+    gateway_result = _canonicalize_parser_argv(list(gateway_args))
+    model_id = _get_from_args(gateway_result, "--model") or _get_from_args(
+        engine_result, "--model"
     )
-    engine_result = list(engine_args)
-    gateway_result = list(gateway_args)
+    effective_revision = (
+        revision
+        if revision is not None
+        else _get_from_args(engine_result, "--revision")
+    )
+    family = _detect_model_family(model_id, revision=effective_revision)
 
-    if _is_ergo_model(model_id):
-        symphony_table = "ergo"
-    elif _is_muse_spark_model(model_id):
-        symphony_table = "muse"
-    else:
-        symphony_table = None
-
-    if symphony_table is not None:
+    if family in ("ergo", "muse_spark"):
+        symphony_table = "ergo" if family == "ergo" else "muse"
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
@@ -694,7 +1070,7 @@ def _args_with_default_model_parsers(
         ):
             engine_result.extend(["--grammar-backend", "xgrammar"])
 
-    elif _is_deepseek_v41_model(model_id):
+    elif family == "deepseek_v41":
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
@@ -704,7 +1080,7 @@ def _args_with_default_model_parsers(
         if "--tool-call-parser" not in gateway_result:
             gateway_result.extend(["--tool-call-parser", "deepseek_v41"])
 
-    elif _is_glm_dsa_model(model_id):
+    elif family == "glm_dsa":
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
@@ -714,8 +1090,8 @@ def _args_with_default_model_parsers(
         if "--tool-call-parser" not in gateway_result:
             gateway_result.extend(["--tool-call-parser", GLM_TOOL_CALL_PARSER])
 
-    elif _is_inkling_model(model_id):
-        is_inkling2 = _is_inkling2_model(model_id)
+    elif family in ("inkling", "inkling2"):
+        is_inkling2 = family == "inkling2"
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
@@ -747,7 +1123,7 @@ def _args_with_default_model_parsers(
             else:
                 engine_result.extend(["--attention-backend", INKLING_ATTENTION_BACKEND])
 
-    elif _is_kimi_k3_model(model_id):
+    elif family == "kimi_k3":
         if (
             "--reasoning-parser" not in engine_result
             and "--reasoning-parser" not in gateway_result
@@ -757,10 +1133,49 @@ def _args_with_default_model_parsers(
         if "--tool-call-parser" not in gateway_result:
             gateway_result.extend(["--tool-call-parser", KIMI_K3_TOOL_CALL_PARSER])
 
+    elif family == "hy4":
+        explicit_reasoning = (
+            _get_from_args(gateway_result, "--reasoning-parser")
+            or _get_from_args(engine_result, "--reasoning-parser")
+            or ""
+        ).lower()
+        explicit_tool = (
+            _get_from_args(gateway_result, "--tool-call-parser") or ""
+        ).lower()
+        if (
+            "--reasoning-parser" not in engine_result
+            and "--reasoning-parser" not in gateway_result
+            and explicit_tool != "hf"
+        ):
+            engine_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+            gateway_result.extend(["--reasoning-parser", HY4_REASONING_PARSER])
+        # Preserve one-sided Symphony overrides: only inject HY4's tool parser
+        # when the reasoning parser is unset or also HY4.
+        if "--tool-call-parser" not in gateway_result and explicit_reasoning in (
+            "",
+            *HY4_PARSER_NAMES,
+        ):
+            gateway_result.extend(["--tool-call-parser", HY4_TOOL_CALL_PARSER])
+        if "--grammar-backend" not in engine_result and not _args_select_tree_drafting(
+            engine_result
+        ):
+            engine_result.extend(["--grammar-backend", "xgrammar"])
+
+    effective_reasoning = (
+        _get_from_args(engine_result, "--reasoning-parser") or ""
+    ).lower()
+    chat_template = _get_from_args(gateway_result, "--chat-template")
+    if (
+        chat_template is not None
+        and effective_reasoning in HY4_PARSER_NAMES
+        and "--chat-template" not in engine_result
+    ):
+        engine_result.extend(["--chat-template", chat_template])
+
     return engine_result, gateway_result
 
 
-def _prewarm_hf_tokenizer(model_id: str) -> None:
+def _prewarm_hf_tokenizer(model_id: str, *, revision: str | None = None) -> None:
     """Download tokenizer and chat-template assets before the gateway boots.
 
     smg fires its ``AddTokenizer`` job asynchronously after the engine
@@ -780,9 +1195,9 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
     except ImportError:
         return
     try:
-        snapshot_download(
-            repo_id=model_id,
-            allow_patterns=[
+        kwargs: dict[str, object] = {
+            "repo_id": model_id,
+            "allow_patterns": [
                 "tokenizer*",
                 "special_tokens_map*",
                 "vocab*",
@@ -790,16 +1205,25 @@ def _prewarm_hf_tokenizer(model_id: str) -> None:
                 "chat_template*",
                 "*.json",
             ],
-        )
+        }
+        if revision is not None:
+            kwargs["revision"] = revision
+        snapshot_download(**kwargs)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"HF tokenizer prewarm failed for {model_id!s}: {exc!s}")
 
 
 def _gateway_args_with_defaults(
-    gateway_args: list[str], attn_dp_size: int, tokenizer: str | None = None
+    gateway_args: list[str],
+    attn_dp_size: int,
+    tokenizer: str | None = None,
+    *,
+    revision: str | None = None,
 ) -> list[str]:
     gateway_args = _gateway_args_with_default_port(gateway_args)
-    gateway_args = _gateway_args_with_default_reasoning_parser(gateway_args, tokenizer)
+    gateway_args = _gateway_args_with_default_reasoning_parser(
+        gateway_args, tokenizer, revision=revision
+    )
     gateway_args = _gateway_args_with_smg_disable_defaults(gateway_args)
     gateway_args = _gateway_args_with_default_policy(gateway_args, attn_dp_size)
     gateway_args = _gateway_args_with_default_tokenizer_cache(gateway_args)
@@ -1043,7 +1467,10 @@ async def run_smg(
         gateway_args = _gateway_args_with_default_prometheus_port(gateway_args)
         with startup_phase("serve.gateway", role="orchestrator"):
             gateway = await spawn_gateway(
-                _smg_parser_args(gateway_args),
+                _smg_parser_args(
+                    gateway_args,
+                    revision=_get_from_args(engine_args, "--revision"),
+                ),
                 worker_url=worker_url,
                 engine_count=layout.count,
             )
@@ -1179,9 +1606,9 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
 
     _check_serve_extra_installed()
     split = split_argv(raw_argv)
-    engine_args, gateway_args = _args_with_default_model_parsers(
-        split.engine, split.gateway
-    )
+    engine_args = _canonicalize_parser_argv(split.engine)
+    gateway_args = _canonicalize_parser_argv(split.gateway)
+    revision = _get_from_args(engine_args, "--revision")
 
     node_rank_arg = _get_from_args(engine_args, "--node-rank")
     if node_rank_arg is None:
@@ -1200,11 +1627,25 @@ def run_smg_from_args(args: argparse.Namespace, raw_argv: list[str]) -> None:
     if node_rank == 0:
         gateway_args = _gateway_args_with_engine_identity(engine_args, gateway_args)
         model_id = _get_from_args(gateway_args, "--model")
-        if model_id is not None:
-            with startup_phase("serve.tokenizer_prewarm", role="orchestrator"):
-                _prewarm_hf_tokenizer(model_id)
         tokenizer = _template_tokenizer(gateway_args)
-    gateway_args = _gateway_args_with_defaults(gateway_args, layout.count, tokenizer)
+        prewarm_repos: list[str] = []
+        for repo in (model_id, tokenizer):
+            if repo is not None and repo not in prewarm_repos:
+                prewarm_repos.append(repo)
+        if prewarm_repos:
+            with startup_phase("serve.tokenizer_prewarm", role="orchestrator"):
+                for repo in prewarm_repos:
+                    if revision is not None:
+                        _prewarm_hf_tokenizer(repo, revision=revision)
+                    else:
+                        _prewarm_hf_tokenizer(repo)
+
+    engine_args, gateway_args = _args_with_default_model_parsers(
+        engine_args, gateway_args, revision=revision
+    )
+    gateway_args = _gateway_args_with_defaults(
+        gateway_args, layout.count, tokenizer, revision=revision
+    )
     gateway_args = _gateway_args_with_forward_reload(engine_args, gateway_args)
     user_host = _get_from_args(gateway_args, "--host", DEFAULT_GATEWAY_HOST)
     assert user_host is not None
