@@ -121,6 +121,9 @@ On Ascend without a drafter, it also writes the sampled IDs for the next
 forward to the request's slot. Only completing prefill requests have a
 sampled row. Decode requests use their packed output span. Padding slots
 receive no writes, and zero accepted inputs preserve the prepared history.
+On uniform decode, `prepare_ngram_inputs` can also read raw token IDs
+directly from a pool-indexed `future_inputs` table and write clamped model
+IDs into `bounded_ids` in one launch.
 
 ### Ascend prefill setup
 

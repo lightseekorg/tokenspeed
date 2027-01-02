@@ -1178,6 +1178,7 @@ class ForwardStepRunner:
             # Keep warmup seq_lens >= q_len_per_req so no query row gets an
             # empty causal span; a stale seq_len of 1 overflows to non-finite KV.
             self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+            self.input_buffers.mark_tails_dirty(bs=bs)
             self._init_capture_metadata(bs, query_tokens=query_tokens, variant=variant)
             run_once()
             # Finish stateful kernels before resetting the sampler.
@@ -1362,6 +1363,7 @@ class ForwardStepRunner:
                     variant=CUDA_GRAPH_VARIANT_DEFAULT,
                 )
                 self.input_buffers.seq_lens_buf[:bs].fill_(self.max_tokens_per_req)
+                self.input_buffers.mark_tails_dirty(bs=bs)
                 self._init_capture_metadata(bs, variant=CUDA_GRAPH_VARIANT_DEFAULT)
                 self._capture_forward(bs, ctx, sampling_info)
                 self.device_module.synchronize()
@@ -1933,6 +1935,7 @@ class ForwardStepRunner:
                         self.drafter.mark_packed_verify_rows(
                             self._expert_load_rows.rows(query_tokens), bs=bs
                         )
+                    self._expert_load_rows.mark_dirty(query_tokens)
                 elif self.dp_local_graph:
                     self._expert_load_rows.mark_local(
                         query_tokens, bs * self.max_tokens_per_req
@@ -1996,6 +1999,13 @@ class ForwardStepRunner:
                 if self._expert_load_rows is not None:
                     self._expert_load_rows.clear()
                 if padded_bs != bs:
+                    if self.config.spec_draft_tree:
+                        # _compact_accepted_tree shifts positions_buf for
+                        # padding rows inside the captured graph; force the
+                        # next pure-decode step to scrub the padded tail.
+                        self.input_buffers.mark_tails_dirty(
+                            num_tokens=padded_bs * self.max_tokens_per_req
+                        )
                     ctx.bs = bs
                     ctx.output_layout = live_output_layout
 
