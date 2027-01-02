@@ -124,6 +124,9 @@ _MULTI_CTA_WIDE_BLOCK_N = 4096
 _MULTI_CTA_GRANULE = 64
 _MULTI_CTA_NUM_WARPS = 8
 _MULTI_CTA_NUM_BUCKETS = 4096
+# 64 run sums, 64 finer bins and the window's starting rank and bin.
+# Pad to a cache line between rows.
+_MULTI_CTA_HISTOGRAM_TAIL = 160
 _MULTI_CTA_ARRIVAL_STRIDE = 32
 # The last CTA gathers these slots over these columns; the rest stream from overflow.
 _MULTI_CTA_GATHER = 4096
@@ -1198,7 +1201,35 @@ def _flat_shared_layout(size):
     return gl.PaddedSharedLayout.with_identity_for([[size, 1]], [size], [0])
 
 
-@gluon.jit(do_not_specialize=("logits_stride", "tile_capacity"))
+def _multi_cta_scan_metadata(grid, kernel, args):
+    # One pass over the scores at the row capacity. Runtime visible
+    # lengths live on the GPU.
+    return {"name": kernel.name, "bytes": args["logits"].nbytes}
+
+
+@gluon.jit
+def _fine_window_start(logits, candidate_len):
+    # Sample the middle four keys in each of 64 evenly sized intervals.
+    # Starting at position zero can bias the estimate towards attention sinks.
+    # At 540K, top 2048 is about one key in 264. Centering on the best
+    # sample changes the histogram resolution. All keys still count.
+    layout: gl.constexpr = gl.BlockedLayout([4], [64], [gl.num_warps()], [0])
+    ar = gl.arange(0, 256, layout=layout)
+    offset = (
+        (ar // 4) * ((candidate_len // 256) * 4) + ar % 4 + (candidate_len // 512) * 4
+    )
+    value = gl.amd.cdna4.buffer_load(
+        ptr=logits, offsets=gl.max_contiguous(gl.multiple_of(offset, 4), 4)
+    )
+    return gl.maximum(
+        (gl.min(_fp32_to_topk_key(value), axis=0) >> 20).to(gl.int32) - 4, 0
+    )
+
+
+@gluon.jit(
+    launch_metadata=_multi_cta_scan_metadata,
+    do_not_specialize=("logits_stride", "tile_capacity"),
+)
 def _dsa_multi_cta_histogram_kernel(
     logits,
     row_ends,
@@ -1211,8 +1242,10 @@ def _dsa_multi_cta_histogram_kernel(
     BLOCK_N: gl.constexpr,
     GRANULE: gl.constexpr,
     TILE_GROUP: gl.constexpr,
+    REFINE: gl.constexpr,
+    HISTOGRAM_STRIDE: gl.constexpr,
 ):
-    # Radix level 1: each CTA counts its tiles' 12-bit prefixes into the row
+    # Radix level 1: each CTA counts its tiles' prefixes into the row
     # histogram; a row with more tiles than CTAs gives each CTA several.
     row = gl.program_id(0)
     cta = gl.program_id(1)
@@ -1222,16 +1255,27 @@ def _dsa_multi_cta_histogram_kernel(
     )
     if (candidate_len <= topk) | (cta >= num_tiles):
         return
+    if REFINE:
+        first_bin = _fine_window_start(
+            logits + gl.multiple_of(row * logits_stride, 4), candidate_len
+        )
     value_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), BLOCK_N // (64 * gl.num_warps())
     )
     histogram_layout: gl.constexpr = _vector_layout(
         gl.num_warps(), NUM_BUCKETS // (64 * gl.num_warps())
     )
+    bins: gl.constexpr = 2 * NUM_BUCKETS if REFINE else NUM_BUCKETS
     shared_histogram = gl.allocate_shared_memory(
-        gl.int32, [NUM_BUCKETS], _flat_shared_layout(NUM_BUCKETS)
+        gl.int32, [bins], _flat_shared_layout(bins)
     )
-    shared_histogram.store(gl.zeros([NUM_BUCKETS], gl.int32, layout=histogram_layout))
+    coarse_histogram = shared_histogram.slice(0, NUM_BUCKETS)
+    coarse_histogram.store(gl.zeros([NUM_BUCKETS], gl.int32, layout=histogram_layout))
+    if REFINE:
+        fine_layout: gl.constexpr = _vector_layout(gl.num_warps(), 1)
+        fine_histogram = shared_histogram.slice(NUM_BUCKETS, 64)
+        fine_histogram.store(gl.zeros([64], gl.int32, layout=fine_layout))
+        gl.barrier()
     for tile in range(cta, num_tiles, gl.num_programs(1)):
         offsets, keys, valid = _load_multi_cta_tile(
             logits + gl.multiple_of(row * logits_stride, 4),
@@ -1242,15 +1286,37 @@ def _dsa_multi_cta_histogram_kernel(
             BLOCK_N,
             GRANULE,
         )
+        offset = (keys >> 20).to(gl.int32)
+        if REFINE:
+            # Eight consecutive 12-bit bins each split into eight. The
+            # unsigned difference wraps for keys below the window.
+            fine = (keys >> 17) - (first_bin.to(gl.uint32) << 3)
+            offset = gl.where(fine < 64, NUM_BUCKETS + fine.to(gl.int32), offset)
         shared_histogram.atomic_scatter_add(
             gl.full([BLOCK_N], 1, gl.int32, layout=value_layout),
-            (keys >> 20).to(gl.int32),
+            offset,
             axis=0,
             mask=valid,
         )
-    _add_histogram_to_global(
-        histograms + row * (NUM_BUCKETS + 64), shared_histogram, NUM_BUCKETS
-    )
+    row_histogram = histograms + row * HISTOGRAM_STRIDE
+    if REFINE:
+        gl.barrier()
+        window = row_histogram + NUM_BUCKETS + 64
+        fine_counts = fine_histogram.load(fine_layout)
+        gl.atomic_add(
+            window + gl.arange(0, 64, layout=fine_layout),
+            fine_counts,
+            mask=fine_counts != 0,
+            sem="relaxed",
+            scope="gpu",
+        )
+        counts = coarse_histogram.load(histogram_layout)
+        indices = gl.arange(0, NUM_BUCKETS, layout=histogram_layout)
+        before = gl.sum(gl.where(indices < first_bin, counts, 0), axis=0)
+        gl.atomic_add(window + 64, before, sem="relaxed", scope="gpu")
+        if cta == 0:
+            gl.store(window + 65, first_bin)
+    _add_histogram_to_global(row_histogram, coarse_histogram, NUM_BUCKETS)
 
 
 @gluon.jit
@@ -1781,7 +1847,229 @@ def _rank_multi_cta_ties(
     )
 
 
+@gluon.jit
+def _select_decode_bucket(
+    row_histogram,
+    runs,
+    topk: gl.constexpr,
+    NUM_BUCKETS: gl.constexpr,
+    TILE_GROUP: gl.constexpr,
+    REFINE: gl.constexpr,
+):
+    """First digit, number of better keys, digit count and residual width."""
+    if REFINE:
+        window = row_histogram + NUM_BUCKETS + 64
+        first_bin = gl.load(window + 65)
+        before = gl.load(window + 64)
+        counts = gl.load(window + runs)
+        total = gl.sum(gl.sum(counts, axis=1), axis=0)
+        if (before < topk) & (before + total >= topk):
+            fine, greater, count = _select_bins_in_wave(counts, topk - before)
+            # One list held in registers. The tile chunks double as
+            # order codes, so at least one full group must fit the row.
+            if (count <= NUM_BUCKETS) & (gl.num_programs(1) >= TILE_GROUP):
+                return (
+                    (first_bin << 3) + fine,
+                    before + greater,
+                    count,
+                    gl.full([], 17, gl.int32),
+                )
+            # Reconstruct the original bucket from its eight sub-bins.
+            coarse = fine >> 3
+            lower = gl.sum(
+                gl.sum(gl.where((runs >> 3) < coarse, counts, 0), axis=1), axis=0
+            )
+            same = gl.sum(
+                gl.sum(gl.where((runs >> 3) == coarse, counts, 0), axis=1), axis=0
+            )
+            return first_bin + coarse, before + lower, same, gl.full([], 20, gl.int32)
+        # The window counts were left out of the coarse histogram.
+        skip = gl.where(before >= topk, 0, total)
+    else:
+        skip = 0
+    run, run_greater, _ = _select_bins_in_wave(
+        gl.load(row_histogram + NUM_BUCKETS + runs), topk - skip
+    )
+    bucket, greater, listed_total = _select_bins_in_wave(
+        gl.load(row_histogram + run * 64 + runs), topk - skip - run_greater
+    )
+    return (
+        bucket + run * 64,
+        greater + run_greater + skip,
+        listed_total,
+        gl.full([], 20, gl.int32),
+    )
+
+
+@gluon.jit
+def _list_fine_bucket(
+    keys,
+    slots,
+    valid,
+    listed,
+    listed_ranks,
+    listed_count,
+    bucket,
+    row_overflow_cursor,
+    row_keys,
+    row_overflow_keys,
+    row_overflow_slots,
+    row_counts,
+    tile,
+    num_tiles,
+    BLOCK_N: gl.constexpr,
+    TILE_GROUP: gl.constexpr,
+    CHUNK: gl.constexpr,
+):
+    # The low word reserves a contiguous part of the fine list. The
+    # high word reserves the original 12-bit bucket's overflow order.
+    # Keep its listing positions for exact ties even though the narrower
+    # bucket has removed some entries from that list.
+    W: gl.constexpr = gl.num_warps()
+    SIZE: gl.constexpr = TILE_GROUP * CHUNK
+    coarse = valid & ((keys >> 20) == (bucket.to(gl.uint32) >> 3))
+    coarse_ranks, tile_count = _block_exclusive_ranks(
+        coarse.to(gl.int32), BLOCK_N // (64 * W)
+    )
+    spilled_keys = gl.maximum(tile_count - CHUNK, 0)
+    ticket = gl.atomic_add(
+        row_overflow_cursor,
+        listed_count.to(gl.int64) + (spilled_keys.to(gl.int64) << 32),
+        sem="relaxed",
+        scope="gpu",
+    )
+    idx = ticket.to(gl.int32) + listed_ranks
+    over_base = (ticket >> 32).to(gl.int32)
+    start = gl.cdiv(num_tiles, TILE_GROUP) * SIZE
+    order = gl.where(
+        coarse_ranks < CHUNK,
+        tile * CHUNK + coarse_ranks,
+        start + over_base + coarse_ranks - CHUNK,
+    )
+    gl.amd.cdna4.buffer_store(order, row_keys, idx, mask=listed, cache=".wt")
+    gl.amd.cdna4.buffer_store(
+        keys.to(gl.int32, bitcast=True),
+        row_overflow_keys,
+        idx,
+        mask=listed,
+        cache=".wt",
+    )
+    gl.amd.cdna4.buffer_store(slots, row_overflow_slots, idx, mask=listed, cache=".wt")
+    gl.store(row_counts + tile, gl.minimum(tile_count, CHUNK), cache_modifier=".wt")
+    return spilled_keys
+
+
+@gluon.jit
+def _emit_fine_bucket(
+    row_overflow_keys,
+    row_overflow_slots,
+    row_keys,
+    row_counts,
+    num_tiles,
+    listed_total,
+    overflow_count,
+    greater,
+    row_out,
+    topk: gl.constexpr,
+    SIZE: gl.constexpr,
+    TILE_GROUP: gl.constexpr,
+    CHUNK: gl.constexpr,
+    TILES_LOG2: gl.constexpr,
+):
+    # Only the last CTA visits this compact list. Its 15 high bits
+    # agree, leaving a 12-bit digit and five low bits.
+    W: gl.constexpr = gl.num_warps()
+    layout: gl.constexpr = gl.BlockedLayout([4], [64], [W], [0])
+    ids = gl.arange(0, SIZE, layout=layout)
+    valid = ids < listed_total
+    keys = gl.amd.cdna4.buffer_load(
+        ptr=row_overflow_keys, offsets=ids, mask=valid, other=0, cache=".cv"
+    ).to(gl.uint32, bitcast=True)
+    slots = gl.amd.cdna4.buffer_load(
+        ptr=row_overflow_slots, offsets=ids, mask=valid, other=0, cache=".cv"
+    )
+    hist = gl.allocate_shared_memory(gl.int32, [SIZE], _flat_shared_layout(SIZE))
+    zeros = gl.zeros([SIZE], gl.int32, layout=_vector_layout(W, SIZE // (64 * W)))
+    rem = topk - greater
+    residual = keys & 0x1FFFF
+    hist.store(zeros)
+    gl.barrier()
+    hist.atomic_scatter_add(
+        gl.full([SIZE], 1, gl.int32, layout=layout),
+        (residual >> 5).to(gl.int32),
+        axis=0,
+        mask=valid,
+    )
+    gl.barrier()
+    digit, lower, total = _select_shared_digit(hist, rem, SIZE)
+    gl.barrier()
+    same = valid & ((residual >> 5) == digit.to(gl.uint32))
+    if total <= 64:
+        threshold, count, tied = _select_in_small_bucket(
+            residual, same, total, rem - lower, hist, SIZE, 64
+        )
+    else:
+        hist.store(zeros)
+        gl.barrier()
+        hist.atomic_scatter_add(
+            gl.full([SIZE], 1, gl.int32, layout=layout),
+            (residual & 31).to(gl.int32),
+            axis=0,
+            mask=same,
+        )
+        gl.barrier()
+        last, count, tied = _select_bins_in_wave(
+            _load_wave_bins(hist.slice(0, 64), 1), rem - lower
+        )
+        threshold = (digit.to(gl.uint32) << 5) | last.to(gl.uint32)
+    below = lower + count
+    keep = valid & (residual <= threshold)
+    if tied > rem - below:
+        # Same order as _emit_ties_in_listing_order. The old list packs
+        # tile chunks and overflow into one group when they fit together.
+        # Otherwise each group is visited separately, then the overflow.
+        code = gl.amd.cdna4.buffer_load(
+            ptr=row_keys, offsets=ids, mask=valid, other=0, cache=".cv"
+        )
+        if (num_tiles > TILE_GROUP) | (overflow_count > 0):
+            shared_ends = gl.allocate_shared_memory(
+                gl.int32, [1 << TILES_LOG2], _flat_shared_layout(1 << TILES_LOG2)
+            )
+            total, _ = _compact_listed_ends(
+                row_counts, num_tiles, shared_ends, TILES_LOG2
+            )
+            if total + overflow_count <= SIZE:
+                tile_id = gl.minimum(code // CHUNK, num_tiles - 1)
+                starts = gl.where(
+                    tile_id > 0,
+                    shared_ends.gather(gl.maximum(tile_id - 1, 0), axis=0),
+                    0,
+                )
+                over = code - gl.cdiv(num_tiles, TILE_GROUP) * SIZE
+                code = gl.where(over >= 0, total + over, starts + code % CHUNK)
+        order = (code // SIZE * SIZE + _gathered_rank(code % SIZE, SIZE, W)).to(
+            gl.uint32
+        )
+        same = valid & (residual == threshold)
+        gl.barrier()
+        last, _, _ = _radix_select_candidates(
+            order,
+            same,
+            rem - below,
+            gl.max(gl.where(same, order, 0), axis=0),
+            hist,
+            zeros,
+            layout,
+            SIZE,
+            SIZE,
+        )
+        keep = keep & (~same | (order <= last))
+    ranks, _ = _block_exclusive_ranks(keep.to(gl.int32), 4)
+    gl.amd.cdna4.buffer_store(slots, row_out, greater + ranks, mask=keep)
+
+
 @gluon.jit(
+    launch_metadata=_multi_cta_scan_metadata,
     do_not_specialize=(
         "logits_stride",
         "candidate_stride",
@@ -1824,6 +2112,8 @@ def _dsa_multi_cta_select_kernel(
     SPREAD_TILES: gl.constexpr,
     EMIT_POSITIONS: gl.constexpr,
     FLASHINFER_TIES: gl.constexpr,
+    REFINE: gl.constexpr,
+    HISTOGRAM_STRIDE: gl.constexpr,
 ):
     # Level 2: CTAs list bucket keys; the last to arrive resolves and re-zeroes the row.
     gl.static_assert(
@@ -1876,7 +2166,7 @@ def _dsa_multi_cta_select_kernel(
     counter_layout: gl.constexpr = _vector_layout(W, 1)
     run_layout: gl.constexpr = _wave_bins_layout(W, 1)
 
-    row_histogram = histograms + row * (NUM_BUCKETS + 64)
+    row_histogram = histograms + row * HISTOGRAM_STRIDE
     runs = gl.expand_dims(gl.arange(0, 64, layout=gl.SliceLayout(1, run_layout)), 1)
     row_arrival = arrivals + row * ARRIVAL_STRIDE
     row_overflow_cursor = row_arrival + ARRIVAL_STRIDE // 2
@@ -1899,17 +2189,11 @@ def _dsa_multi_cta_select_kernel(
     slots = _selected_index(
         block_table, req, block_table_cols, offsets, valid, page_size, EMIT_POSITIONS
     )
-    # Find the threshold's 64-bin run from the run sums, then the bin within it.
-    run, run_greater, _ = _select_bins_in_wave(
-        gl.load(row_histogram + NUM_BUCKETS + runs), topk
+    bucket, greater, listed_total, shift = _select_decode_bucket(
+        row_histogram, runs, topk, NUM_BUCKETS, TILE_GROUP, REFINE
     )
-    bucket, greater, listed_total = _select_bins_in_wave(
-        gl.load(row_histogram + run * 64 + runs), topk - run_greater
-    )
-    bucket += run * 64
-    greater += run_greater
     SIZE: gl.constexpr = TILE_GROUP * CHUNK
-    high = keys >> 20
+    high = keys >> shift
     winner = valid & (high < bucket.to(gl.uint32))
     listed = valid & (high == bucket.to(gl.uint32))
     # Ranks of the tile's winners (low half) and listed keys (high half).
@@ -1918,43 +2202,67 @@ def _dsa_multi_cta_select_kernel(
     )
     listed_ranks = ranks >> 16
     listed_count = totals >> 16
-    in_chunk = listed & (listed_ranks < CHUNK)
-    gl.amd.cdna4.buffer_store(
-        keys.to(gl.int32, bitcast=True),
-        row_keys + tile * CHUNK,
-        listed_ranks,
-        mask=in_chunk,
-        cache=".wt",
-    )
-    gl.amd.cdna4.buffer_store(
-        slots, row_slots + tile * CHUNK, listed_ranks, mask=in_chunk, cache=".wt"
-    )
-    if listed_count > CHUNK:
-        overflow_start = (
-            gl.atomic_add(
-                row_overflow_cursor,
-                (listed_count - CHUNK).to(gl.int64),
-                sem="relaxed",
-                scope="gpu",
-            ).to(gl.int32)
-            - CHUNK
+    if REFINE and shift == 17:
+        spilled_keys = _list_fine_bucket(
+            keys,
+            slots,
+            valid,
+            listed,
+            listed_ranks,
+            listed_count,
+            bucket,
+            row_overflow_cursor,
+            row_keys,
+            row_overflow_keys,
+            row_overflow_slots,
+            row_counts,
+            tile,
+            num_tiles,
+            BLOCK_N,
+            TILE_GROUP,
+            CHUNK,
         )
-        spilled = listed & (listed_ranks >= CHUNK)
+    else:
+        spilled_keys = gl.maximum(listed_count - CHUNK, 0)
+        in_chunk = listed & (listed_ranks < CHUNK)
         gl.amd.cdna4.buffer_store(
             keys.to(gl.int32, bitcast=True),
-            row_overflow_keys,
-            overflow_start + listed_ranks,
-            mask=spilled,
+            row_keys + tile * CHUNK,
+            listed_ranks,
+            mask=in_chunk,
             cache=".wt",
         )
         gl.amd.cdna4.buffer_store(
-            slots,
-            row_overflow_slots,
-            overflow_start + listed_ranks,
-            mask=spilled,
-            cache=".wt",
+            slots, row_slots + tile * CHUNK, listed_ranks, mask=in_chunk, cache=".wt"
         )
-    gl.store(row_counts + tile, gl.minimum(listed_count, CHUNK), cache_modifier=".wt")
+        if listed_count > CHUNK:
+            overflow_start = (
+                gl.atomic_add(
+                    row_overflow_cursor,
+                    (listed_count - CHUNK).to(gl.int64),
+                    sem="relaxed",
+                    scope="gpu",
+                ).to(gl.int32)
+                - CHUNK
+            )
+            spilled = listed & (listed_ranks >= CHUNK)
+            gl.amd.cdna4.buffer_store(
+                keys.to(gl.int32, bitcast=True),
+                row_overflow_keys,
+                overflow_start + listed_ranks,
+                mask=spilled,
+                cache=".wt",
+            )
+            gl.amd.cdna4.buffer_store(
+                slots,
+                row_overflow_slots,
+                overflow_start + listed_ranks,
+                mask=spilled,
+                cache=".wt",
+            )
+        gl.store(
+            row_counts + tile, gl.minimum(listed_count, CHUNK), cache_modifier=".wt"
+        )
     row_digits = tile_digits + row.to(gl.int64) * gl.num_programs(1) * (
         NUM_BUCKETS + 64
     )
@@ -1995,7 +2303,6 @@ def _dsa_multi_cta_select_kernel(
     wait_vmem()
     gl.barrier()
     # The arrival also sums the overflow above 32 bits, so the last CTA reads no cursor.
-    spilled_keys = gl.maximum(listed_count - CHUNK, 0)
     arrived = gl.atomic_add(
         row_arrival,
         (1 + ((totals & 0xFFFF) << 12)).to(gl.int64)
@@ -2015,6 +2322,34 @@ def _dsa_multi_cta_select_kernel(
     # Others have read the histogram and arrived; listed keys load past the caches.
     overflow_count = ((arrived >> 32) + spilled_keys).to(gl.int32)
     gather_layout: gl.constexpr = gl.BlockedLayout([4], [64], [W], [0])
+    gl.store(row_arrival, 0)
+    gl.store(row_overflow_cursor, 0)
+    bucket_offsets = gl.arange(0, NUM_BUCKETS, layout=histogram_layout)
+    gl.store(row_histogram + bucket_offsets, gl.zeros_like(bucket_offsets))
+    gl.store(row_histogram + NUM_BUCKETS + runs, gl.zeros_like(runs))
+    if REFINE:
+        window = row_histogram + NUM_BUCKETS + 64
+        gl.store(window + runs, gl.zeros_like(runs))
+        gl.store(window + 64, 0)
+        gl.store(window + 65, 0)
+        if shift == 17:
+            _emit_fine_bucket(
+                row_overflow_keys,
+                row_overflow_slots,
+                row_keys,
+                row_counts,
+                num_tiles,
+                listed_total,
+                overflow_count,
+                greater,
+                row_out,
+                topk,
+                SIZE,
+                TILE_GROUP,
+                CHUNK,
+                TILES_LOG2,
+            )
+            return
     # Spread loads go out before the tile counts arrive; unused unless every tile fits.
     spread_tiles_ok = (
         (num_tiles > TILE_GROUP) & (num_tiles <= SPREAD_TILES) & (listed_total <= SIZE)
@@ -2031,11 +2366,6 @@ def _dsa_multi_cta_select_kernel(
             SPREAD_TILES,
         )
     )
-    gl.store(row_arrival, 0)
-    gl.store(row_overflow_cursor, 0)
-    bucket_offsets = gl.arange(0, NUM_BUCKETS, layout=histogram_layout)
-    gl.store(row_histogram + bucket_offsets, gl.zeros_like(bucket_offsets))
-    gl.store(row_histogram + NUM_BUCKETS + runs, gl.zeros_like(runs))
     shared_histogram = gl.allocate_shared_memory(
         gl.int32, [2 * NUM_BUCKETS], _flat_shared_layout(2 * NUM_BUCKETS)
     )
@@ -5499,7 +5829,9 @@ def _allocate_multi_cta_topk_workspace(
     # Per row: histogram + run sums, then arrival and overflow counters on own lines.
     return (
         torch.zeros(
-            (row_bucket, _MULTI_CTA_NUM_BUCKETS + 64), dtype=torch.int32, device=device
+            (row_bucket, _MULTI_CTA_NUM_BUCKETS + _MULTI_CTA_HISTOGRAM_TAIL),
+            dtype=torch.int32,
+            device=device,
         ),
         torch.zeros(
             (row_bucket, _MULTI_CTA_ARRIVAL_STRIDE), dtype=torch.int64, device=device
@@ -5713,6 +6045,11 @@ def _dsa_multi_cta_topk(
         )
         histogram = _dsa_multi_cta_histogram_kernel[histogram_grid]
         select = _dsa_multi_cta_select_kernel[grid]
+    # A single eight-row verify request. FlashInfer owns its tie policy.
+    # The 4096-element fine list and its tile metadata reuse the original
+    # int32-indexed per-row scratch. Its offsets fit the 12-bit tile limit.
+    refine = topk == 2048 and q_len_per_req == 8 and not flashinfer_ties
+    histogram_stride = _MULTI_CTA_NUM_BUCKETS + _MULTI_CTA_HISTOGRAM_TAIL
     histogram(
         logits,
         row_ends,
@@ -5725,6 +6062,8 @@ def _dsa_multi_cta_topk(
         BLOCK_N=block_n,
         GRANULE=_MULTI_CTA_GRANULE,
         TILE_GROUP=tile_group,
+        REFINE=refine,
+        HISTOGRAM_STRIDE=histogram_stride,
         num_warps=_MULTI_CTA_NUM_WARPS,
     )
     select(
@@ -5762,6 +6101,8 @@ def _dsa_multi_cta_topk(
         EMIT_POSITIONS=emit_positions,
         FLASHINFER_TIES=flashinfer_ties,
         num_warps=_MULTI_CTA_NUM_WARPS,
+        REFINE=refine,
+        HISTOGRAM_STRIDE=histogram_stride,
         **extern_compile_options(),
     )
     return out, lens_out

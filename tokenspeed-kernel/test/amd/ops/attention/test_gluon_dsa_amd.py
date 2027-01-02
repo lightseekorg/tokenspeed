@@ -1592,6 +1592,69 @@ def test_dsa_decode_topk_multi_cta_selects_the_exact_set_of_verify_rows() -> Non
 
 
 @pytest.mark.skipif(not is_cdna4(), reason="the multi-CTA decode top-k is gfx950's")
+def test_dsa_verify_preserves_coarse_listing_order_on_ties() -> None:
+    """Compare eight verify rows with eight independent coarse selections.
+
+    The first 12 bits group 16.125 with 17.125, the first 15 do not.
+    Cover both original listing orders, both residual digit paths and
+    bypassing the narrower path on either side of the sample window.
+    """
+    rows, cols, page_size, topk = 8, 1 << 18, 64, 2048
+    gen = _generator("cuda", 2351)
+    table = torch.randperm(cols // page_size, device="cuda", generator=gen).int()[None]
+    lengths = torch.arange(cols - rows + 1, cols + 1, device="cuda", dtype=torch.int32)
+    keys = torch.randperm(cols - rows, generator=gen, device="cuda")
+    logits = torch.empty((rows, cols), device="cuda", dtype=torch.float32)
+
+    def run(group):
+        seq_lens = lengths[group - 1 :: group].clone()
+        out = torch.empty((rows, topk), device="cuda", dtype=torch.int32)
+        lens_out = torch.empty((rows,), device="cuda", dtype=torch.int32)
+        dsa_topk_backend._dsa_topk_indices(
+            logits,
+            seq_lens,
+            seq_lens,
+            block_table=table.repeat(rows // group, 1),
+            page_size=page_size,
+            topk=topk,
+            q_len_per_req=group,
+            out=out,
+            lens_out=lens_out,
+            emit_positions=False,
+        )
+        assert torch.all(lens_out == topk)
+        return out.sort(dim=1).values
+
+    # Even the largest bucket has far fewer than 256 entries per tile,
+    # so no tile's ties depend on atomic overflow order.
+    for row, (coarse, ties) in enumerate(
+        [
+            (3000, 2),
+            (3500, 128),
+            (8000, 2),
+            (8000, 128),
+            (8500, 5000),
+            (8000, 16),
+            (8000, 16),
+            (8000, 64),
+        ]
+    ):
+        logits[row].fill_(14.125)
+        logits[row, keys[:coarse]] = 16.125
+        winners = max(0, topk - ties // 2)
+        logits[row, keys[:winners]] = 17.375
+        logits[row, keys[winners : winners + ties]] = 17.125
+    # Move the sample far above and below the threshold on two rows.
+    for row, value in ((5, 128.0), (6, -128.0)):
+        count = cols - rows + 1 + row
+        ids = torch.arange(256, device="cuda")
+        offsets = (ids // 4) * ((count // 256) * 4) + ids % 4 + (count // 512) * 4
+        logits[row, offsets] = value
+    for _ in range(2):
+        assert torch.equal(run(rows), run(1))
+
+
+@pytest.mark.skipif(not is_cdna4(), reason="the multi-CTA decode top-k is gfx950's")
 def test_dsa_decode_topk_multi_cta_reuses_its_kernels_across_batches() -> None:
     # Rows and lengths are runtime values; the workspace re-zeroes after every call.
     page_size = 64

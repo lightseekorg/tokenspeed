@@ -2307,6 +2307,29 @@ either ranks the few keys sharing the resulting 24-bit prefix in LDS or
 counts their last 8 bits, then emits the rest of the row's top-k and zeroes
 the row's histogram and counters.
 
+For one eight-row verify request selecting 2048 keys, the first
+histogram also resolves a window of eight consecutive 12-bit bins into
+64 finer bins. FlashInfer keeps its own tie policy and the coarse path.
+Every workgroup samples the same four adjacent keys near the middle of
+each of 64 equal intervals. At 540K tokens the best of the 256 samples
+is typically near rank 2048, so the window centers on its prefix. Only
+the resolution depends on the sample. Each live key contributes to
+exactly one bin. The histogram also records how many keys precede the
+window. If the cut lies outside, the select kernel skips the window and
+uses the coarse histogram. If the fine bucket is too large, summing its
+siblings reconstructs the original coarse bucket.
+
+When the 15-bit bucket fits in 4096 entries and the scratch has at least
+one full tile group, the workgroups write a contiguous list into the
+existing overflow buffers. The last workgroup resolves the remaining 17
+bits in registers and LDS, with a 12-bit pass followed by a rank of up
+to 64 ties or a five-bit pass. To preserve the original tie policy the
+workgroups also save each listed key's position in its 12-bit bucket.
+Only when an exact tie straddles the cut does the last workgroup use
+those positions, reconstructing the compact or streamed order above.
+Overflow among tiles still follows atomic arrival order. This adds 96
+int32 words of workspace per row and no extra kernel launches.
+
 #### One sampled kernel (12-72 rows)
 
 `_dsa_sampled_multi_cta_topk_kernel` reads the logits once and takes no
