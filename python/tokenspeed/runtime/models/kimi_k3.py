@@ -3287,8 +3287,11 @@ class KimiLinearMoE(nn.Module):
         shared_out: torch.Tensor | None,
         precompute_topk: bool,
     ) -> tuple[torch.Tensor, StandardTopKOutput, torch.Tensor] | None:
-        """Project, gather and route replicated rows and run the shared down
-        projection in the gather's launch.
+        """Project, gather and route replicated rows with the shared projection.
+
+        Narrow batches route in the gather. For wider batches the packed
+        sort also projects the shared input and can quantize the gathered
+        latent using row maxima from the gather.
 
         The route ids and their expert sort match the separate sorted routing
         launch bit for bit; the FP32 weights agree up to rounding. Returns
