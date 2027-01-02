@@ -96,6 +96,106 @@ seq_lens, *, forward_mode, block_tables, num_extends, for_graph_replay,
 DECODE call raises. There is deliberately no fresh-allocation decode arm
 anywhere. `init_forward_metadata_replay_cuda_graph` no longer exists.
 
+#### In-graph decode refresh and steady-state fast path
+
+When a backend declares `supports_in_graph_decode_refresh() == True` (CUDA
+`CacheGroupRouter` with persistent slot-indexed block tables and copy-only
+paged leaves, CUDA `MambaAttnBackend`/`GdnAttnBackend` or `Qwen4ExpPLEBackend`
+with persistent slot-indexed state tables and initialized graph tables,
+`QSAIndexerBackend` with persistent slot-indexed compressed/recent block tables,
+or composites such as `HybridLinearAttnBackend` and `Qwen4ExpBackend`
+delegating to such children), a distinct draft backend must also opt in.
+`ForwardStepRunner` checks the same backend capabilities for automatic draft
+overlap selection and executor initialization. Refresh requires in-forward ID
+gather and excludes adaptive verify, `DecodeGraphOverlap`, draft trees, Engram,
+request-token history, compact decode groups, eager grammar, and `TOKENSPEED_VALIDATE_PAGE_IDS`.
+The following rules govern eligible batches.
+
+* Pure-decode input preparation (`fused_decode_input_prep_padded`),
+  slot-indexed metadata refresh (`refresh_decode_metadata_in_graph`), and
+  decode input-ID gather (`gather_decode_input_ids`) run in that order inside
+  `_forward_step`'s prologue across graph capture, graph replay, and eager
+  decode. For M-RoPE models (`model_is_mrope`), `MultimodalRuntime` stages
+  per-request decode deltas into `mrope_position_deltas_buf` only when deltas
+  change (zero H2D on unchanged multimodal or all-zero text-only decode), and
+  `fused_decode_input_prep_padded` computes `mrope_positions_buf[0..2, t] =
+  pos[t] + delta[row]` for live rows and zeros padded/tail rows in the same
+  single in-graph launch.
+* `prepare_decode_tables` supports length-only leaf targets `(leaf_lengths,
+  None, floor)` (used by `QSAIndexerBackend` to clamp its decode lengths in the
+  same launch as its page tables and write locations) and per-target row
+  repetition (`target_repeats`) so target-verify decode leaves can expand rows
+  inside the same single kernel. `refresh_state_decode_metadata` accepts
+  optional `seq_lens` so `Qwen4ExpPLEBackend` maps `seq_len <= 1` rows to
+  `s_in = 0` (preserving EOS-token substitution) on single-token decode while
+  keeping checkpoint-rotation indexing on speculative verify.
+* `ForwardStepRunner` owns a persistent 2-element int32 device control pair
+  `_decode_step_ctrl` (`[actual_bs, padded_bs]`) allocated in
+  `named_region("runtime_states")` so memory release/resume preserves its
+  address and contents. Both `fused_decode_input_prep_padded` and
+  `prepare_decode_tables` read `actual_bs` from `_decode_step_ctrl[:1]`, so
+  one captured graph for `padded_bs` serves any `0 <= actual_bs <= padded_bs`
+  (including `actual_bs == 0` capture warmup and idle replay). The host uploads `_decode_step_ctrl` only when
+  `(actual_bs, padded_bs)` changes.
+* When pure-decode batch membership (`admission_ids`, `req_pool_indices`,
+  `execution_slots`, `padded_bs`) is unchanged with no fresh execution slots,
+  no `decode_input_ids` override, and no intervening non-steady transition,
+  `ModelExecutor` and `InputBuffers` elide the `_stage_row_slots` H2D copy.
+  Each backend retains ownership of its persistent device tables.
+  `PagedSlotTables` (router and QSA) and `StateSlotTables` (Mamba/GDN and PLE)
+  compare scheduler windows and spans against independent CPU snapshots.
+  They reuse the same read-only mapping on a match. Restoring a slot
+  invalidates its admission while preserving the bounds needed to clear stale
+  pages. Composites (`HybridLinearAttnBackend`, `Qwen4ExpBackend`) cache their merged
+  view by child identity, and the executor reuses the validated all-slot
+  `BatchBlockTables` view. Steps with explicit `decode_input_ids` (such as a
+  disaggregated first decode or a restored request after retraction) skip
+  steady-state no-op elision so `_prepare_decode_handoff` writes the explicit
+  token into `future_input_map` before replay, while staying eligible for
+  in-graph refresh and CUDA graph replay across active and idle DP peers
+  because the captured `gather_decode_input_ids` reads from
+  `future_input_map`. A single rank can run eager decode when a group needs
+  dense staging. With attention DP, every rank checks the same per-peer
+  token and request counts. A width mismatch sends all ranks to eager
+  execution. Losing refresh eligibility after graph agreement raises an
+  error. State groups that share one bank always stage together, even
+  when the target and draft share only some groups.
+  The QSA host refresh uses the current incremental page counts when the
+  shared slot-table view carries no spans.
+* Triton `GdnRetainedHistory` joins this path for chain decode with bound
+  execution slots and request stop flags. After the State table refresh,
+  retained selection copies the live execution slots and zeros padded slots,
+  lengths and ring heads using the same device count. Dense folds run on
+  `_fold_stream` until the first GDN layer needs the state. The executor
+  also joins the stream on exit from the target forward. A captured commit
+  reads the prepared rows and final stop flags, so idle replay leaves the
+  history untouched. Eager decode uses the same preparation and publishes
+  after the forward. `GdnFlashInferHistory` (both layouts) and
+  `GdnPendingState` keep host-driven refresh and acceptance.
+* For composite verified-state commits (`Qwen4ExpBackend`),
+  `prepare_graph_state_commit(bs)` returns a composite `GraphStateCommit` that
+  dispatches GDN (including retained history), PLE, and QSA commits on a private
+  `_commit_stream` bracketed by non-external CUDA events inside the decode
+  graph, overlapping state publication with `drafter.run(...)` on the main
+  stream without dynamic allocations. All persistent slot-table and verify
+  commit scratch buffers reside in `named_region("attention_state")` so CUDA
+  memory release preserves zero ordinary allocator occupancy. Dense PLE
+  refresh also writes live destinations for the captured commit and marks
+  padding with `-1` when page validation bypasses slot tables.
+
+Refresh and publication have independent owners for Triton retained GDN.
+
+| Refresh | Commit | Binding and acceptance |
+| --- | --- | --- |
+| Host | Host | Ordinary preparation binds live views. Legacy acceptance keeps at least one token per live row. |
+| Host | Graph | Capture binds the shared page bank. The recorded writer skips zero counts. |
+| Graph | Host | After each replay the runner binds the live prefix for one host commit, which skips zero counts. |
+| Graph | Graph | The recorded writer uses the prepared views and skips zero counts. |
+
+Padding never publishes state. The device batch count limits the live rows.
+The separate `mask_zero_counts` argument controls publication for a live
+row that accepted no tokens. Graph reconstruction invalidates borrowed views.
+
 Its extend inputs are one required, keyword-only bundle on every node —
 runner-facing (`backends/base.py`: router, V4.1, Mamba/KDA, composites)
 and leaf (`backends/paged/base.py`) alike: `extend_seq_lens`,
@@ -590,10 +690,12 @@ and clear right after it, on the same stream. Eager forwards are unpadded
 and read the all-True mask; the router counts a route if and only if its row is marked.
 
 DeepGEMM MegaMoE also routes no experts for the filler rows of a padded
-decode replay. `ForwardStepRunner` writes the replay's live and padded
-request counts into one int32 device pair (`mega_moe_live_requests`) that
-every MegaMoE input staging reads, and writes (1, 1) back right after the
-replay, on the same stream, also when the replay raises. Staging gives each
+decode replay. `ForwardStepRunner` tracks the last written pair on the host
+and updates one int32 device pair (`mega_moe_live_requests`) that every
+MegaMoE input staging reads only when `(live, padded)` changes; consecutive
+padded replays with the same `(live, padded)` reuse it without launching, and
+transitions to an unpadded, packed, eager, prefill, idle, or failed forward
+restore `(1, 1)` on the same stream. Staging gives each
 row at or past `num_tokens * live // padded` expert id -1 and weight 0, which
 MegaMoE skips in dispatch and combine; a filler row's MoE output is then
 zero, or the fused shared expert's alone. Eager forwards and ordinary prefill
@@ -3514,12 +3616,12 @@ Triton backend each execution slot owns its accepted count, FP32 records,
 and pre-convolution ring. These survive reordering and rounds where the
 request is absent. A fresh owner starts with an empty slot.
 
-One cross-layer launch prepares the live rows before eager or graph decode.
+One cross-layer selection prepares the live rows for eager or graph decode.
 It folds accepted records when the next full window would exceed capacity. A
 State page move copies the dense base and keeps the records when they still
 fit. The ring is seeded from the input page on the first verify and follows
 the execution slot across page moves. Verify writes convolution inputs and
-recurrent records for its candidates. One acceptance launch advances the
+recurrent records for its candidates. Acceptance advances the
 accepted counts and ring heads and materializes both states for ended
 requests. The recurrent fold reads the prepared counts and heads while the
 slot metadata is updated.
@@ -3593,3 +3695,34 @@ so retraction images omit them. `import_slot_state` invalidates the restored
 slot's host mirror entries so the next decode step re-uploads the full page
 table for that slot, and `_publish_cache_pool` clears both device tables and
 host mirrors on a cache-pool rebind.
+
+## Packed output slab and dedicated D2H stream
+
+`SamplingBackend` allocates one contiguous int32 device slab (`_output_slab_buf`)
+inside the CPU-backed `runtime_states` memory-saver region with layout
+`[predict, accept_length, accept_index, request_ends, nan_flags]`. The leading
+verify triple (`_output_pack_buf`) keeps the exact `verify_outputs_words` extent
+for `broadcast_verify_outputs`, so TP sync never broadcasts `request_ends` or
+`nan_flags`. `ModelExecutor.request_ends` and `NanGuard.flags` alias the slab's
+tail views so all per-step int32 outputs ship in one contiguous D2H transfer
+(`copy_packed_step_outputs_d2h`) into an 8-slot pinned host ring fenced by both
+the D2H completion event (`event.query()`) and a `StorageImpl`-bound lease
+`weakref` (surviving derived tensor slices and `.numpy()` views), falling back
+to a fresh host allocation if all ring slots are still live.
+
+On NVIDIA CUDA, `ModelExecutor` runs output D2H copies on a dedicated
+`_d2h_stream` ordered behind `execution_stream` via `_outputs_ready_event`,
+keeping D2H transfers off `execution_stream` (non-slab device tensors read by
+`_d2h_stream`, including all prompt logprob tensors, call
+`record_stream(_d2h_stream)` so caching-allocator blocks
+cannot be reused early). To prevent write-after-read races
+across overlapped steps without stalling between graphs, `_d2h_stream` records
+an external CUDA event (`_d2h_done_event`, materialized in the completed state
+at initialization) after each step's D2H, and `_forward_step` waits on it inside
+the captured graph right before `nan_guard.clear_flags()` and sampling (after
+the target model forward). The next target forward hides the wait when
+the previous copy finishes before sampling. Otherwise sampling waits for
+the remaining copy time. Eager extends wait and clear before
+`_input_logprob_rows` to preserve prompt-logprob audit flags. `output_tokens.clamp_` runs immediately after
+`nan_guard.merge_oov` and before drafting so `DecodeGraphOverlap.record_prefix`
+always releases finalized tokens.

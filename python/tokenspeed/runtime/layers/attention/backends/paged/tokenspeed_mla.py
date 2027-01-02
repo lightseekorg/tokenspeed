@@ -689,6 +689,39 @@ class CuteDSLMLABackend(PagedMLABackend):
         self._refresh_split_kvs(self.seq_lens_buf[:bs], metadata.q_len_per_req)
         self.forward_decode_metadata = metadata
 
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            type(self).refresh_decode_metadata
+            is not CuteDSLMLABackend.refresh_decode_metadata
+            or self.block_decode_active
+            or self._dcp is not None
+            or len(self.kvp_group) > 1
+            or self.tree_verify is not None
+            or self.seq_lens_buf is None
+            or self.page_table_buf is None
+            or self.page_table_buf.shape[1] < self.max_num_pages
+        ):
+            return None
+        return self.seq_lens_buf[:bs], self.page_table_buf[:bs, : self.max_num_pages]
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self.verify_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        del seq_lens
+        metadata = self._decode_views(bs)
+        metadata.num_extends = num_extends
+        self._refresh_tree_prefix(bs, self.seq_lens_buf)
+        # seq_lens_buf[:bs] already holds the floored lengths; refresh the
+        # per-request split-KV plan in place (CUDA-graph-capturable).
+        self._refresh_split_kvs(self.seq_lens_buf[:bs], metadata.q_len_per_req)
+        self.forward_decode_metadata = metadata
+
     # ---- Forward: Decode ----
 
     def cache_placement(self, layer: PagedAttention) -> CachePlacement | None:

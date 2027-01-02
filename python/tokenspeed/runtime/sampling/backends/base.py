@@ -21,11 +21,13 @@
 from __future__ import annotations
 
 import math
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel.ops.metadata.synthetic_lengths import draw_synthetic_lengths
@@ -47,6 +49,7 @@ from tokenspeed.runtime.execution.slot_state import (
 )
 from tokenspeed.runtime.sampling.prefill import PrefillSamplingState
 from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+from tokenspeed.runtime.utils import is_pin_memory_available
 
 if TYPE_CHECKING:
     import numpy as np
@@ -64,6 +67,43 @@ from tokenspeed.runtime.sampling.registry import DEFAULT_RANDOM_SEED
 CUDA_GRAPH_VARIANT_DEFAULT = "default"
 SPECULATIVE_ACCEPT_THRESHOLD_SINGLE = 1.0
 SPECULATIVE_ACCEPT_THRESHOLD_ACC = 1.0
+_D2H_RING_SLOTS = 8
+
+
+class _PinnedLease(np.ndarray):
+    """Weak-referenceable ndarray view tied to a pinned host slab's StorageImpl.
+
+    ``torch.from_numpy(lease)`` attaches ``lease`` to the underlying C++
+    ``StorageImpl`` deleter, so ``weakref.ref(lease)`` stays alive across every
+    derived ``torch.Tensor`` slice, sub-slice, and ``.numpy()`` view until all
+    consumers drop them.
+    """
+
+
+class _PinnedOutputSlot:
+    """One reusable host slab slot fenced by StorageImpl lifetime and D2H event."""
+
+    __slots__ = ("buf", "np_buf", "done_event", "lease_ref")
+
+    def __init__(self, buf: torch.Tensor) -> None:
+        self.buf: torch.Tensor = buf
+        self.np_buf: np.ndarray = buf.numpy()
+        self.done_event: object | None = None
+        self.lease_ref: weakref.ref[_PinnedLease] | None = None
+
+    def is_free(self) -> bool:
+        ref = self.lease_ref
+        if ref is not None and ref() is not None:
+            return False
+        event = self.done_event
+        if event is not None and not event.query():
+            return False
+        return True
+
+    def acquire(self, size: int) -> torch.Tensor:
+        lease = self.np_buf[:size].view(_PinnedLease)
+        self.lease_ref = weakref.ref(lease)
+        return torch.from_numpy(lease)
 
 
 def verify_outputs_words(max_rows: int, max_n: int) -> int:
@@ -362,20 +402,36 @@ class SamplingBackend(ABC):
             self._tp_pg = pg_manager.get_device_process_group(config.tp_group)
             self._tp_src_global_rank = config.tp_group[0]
 
-        # Verify outputs live in one packed int32 buffer so a single broadcast
-        # syncs predict, accept_length and accept_index across TP ranks.
-        # Backends with DP padding re-carve it for their padded batch.
+        # Verify outputs, request_ends, and nan_flags live in one contiguous
+        # int32 slab (_output_slab_buf). The leading verify_outputs_words slice
+        # (_output_pack_buf) holds predict, accept_length, and accept_index so a
+        # single TP broadcast syncs only the verify triple, while one packed D2H
+        # ships predict, accept_length, request_ends, and nan_flags together.
+        # Backends with DP padding re-carve the slab for their padded batch.
+        self._max_output_rows: int = 0
         self._predict_max: int = 0
-        self._output_pack_buf: torch.Tensor = torch.empty(
+        self._request_ends_offset: int = 0
+        self._nan_flags_offset: int = 0
+        self._output_slab_buf: torch.Tensor = torch.empty(
             (0,), dtype=torch.int32, device=config.device
         )
-        self._predict_buf: torch.Tensor = self._output_pack_buf
-        self._accept_length_buf: torch.Tensor = self._output_pack_buf
-        self._accept_index_buf: torch.Tensor = self._output_pack_buf
-        self._host_outputs_buf: torch.Tensor = self._output_pack_buf
+        self._output_pack_buf: torch.Tensor = self._output_slab_buf
+        self._host_outputs_buf: torch.Tensor = self._output_slab_buf
+        self._predict_buf: torch.Tensor = self._output_slab_buf
+        self._accept_length_buf: torch.Tensor = self._output_slab_buf
+        self._accept_index_buf: torch.Tensor = self._output_slab_buf
         # Per row, whether the device ended the request; the executor's stop
         # conditions write it.
-        self.request_ends_buf: torch.Tensor = self._output_pack_buf
+        self.request_ends_buf: torch.Tensor = self._output_slab_buf
+        self._request_ends_buf: torch.Tensor = self._output_slab_buf
+        self._nan_flags_buf: torch.Tensor = self._output_slab_buf
+        self._d2h_pin_memory: bool = (
+            config.device is not None
+            and torch.device(config.device).type != "cpu"
+            and is_pin_memory_available()
+        )
+        self._d2h_ring: list[_PinnedOutputSlot] = []
+        self._d2h_ring_cursor: int = 0
         self._allocate_verify_outputs(config.max_bs, config.max_draft_tokens_per_req)
 
     @staticmethod
@@ -451,36 +507,98 @@ class SamplingBackend(ABC):
         return draft_probs
 
     def _allocate_verify_outputs(self, max_rows: int, max_n: int) -> None:
-        """Carve predict / accept_length / accept_index out of one buffer.
+        """Carve verify outputs, request_ends, and nan_flags out of one slab.
 
-        Layout: ``[0, max_rows * max_n)`` predict, then ``max_rows``
-        accept_length entries, then ``max_rows * max_n`` accept_index entries.
-        Each region is flat so ``[:bs * n].view(bs, n)`` is contiguous for
-        any bs/n, and the whole buffer is what ``broadcast_verify_outputs``
-        sends.
+        Contiguous int32 slab layout:
+        - ``[0, max_rows * max_n)``: ``predict``
+        - ``[max_rows * max_n, max_rows * max_n + max_rows)``: ``accept_length``
+        - ``[max_rows * max_n + max_rows, verify_words)``: ``accept_index``
+        - ``[verify_words, verify_words + max_rows)``: ``request_ends``
+        - ``[verify_words + max_rows, verify_words + 2 * max_rows)``: ``nan_flags``
+
+        ``_output_pack_buf`` is the leading ``verify_words`` view sent by
+        ``broadcast_verify_outputs``, keeping TP broadcast restricted to the
+        verify triple. Each region is flat so ``[:bs * n].view(bs, n)`` is
+        contiguous for any bs/n.
         """
+        self._max_output_rows = max_rows
         self._predict_max = max_rows * max_n
-        self._allocate_output_pack(verify_outputs_words(max_rows, max_n), max_rows)
+        verify_words = verify_outputs_words(max_rows, max_n)
+        self._allocate_output_pack(verify_words, max_rows)
         self._predict_buf = self._output_pack_buf[: self._predict_max]
         self._accept_length_buf = self._output_pack_buf[
             self._predict_max : self._predict_max + max_rows
         ]
-        self._accept_index_buf = self._output_pack_buf[self._predict_max + max_rows :]
+        self._accept_index_buf = self._output_pack_buf[
+            self._predict_max + max_rows : verify_words
+        ]
+
+    def request_ends_view(self, max_bs: int) -> torch.Tensor:
+        """Return the ``[max_bs]`` int32 ``request_ends`` slice of the output slab."""
+        if max_bs < 0 or max_bs > self._max_output_rows:
+            raise ValueError(
+                f"request_ends view size {max_bs} out of range [0, {self._max_output_rows}]"
+            )
+        return self._request_ends_buf[:max_bs]
+
+    def nan_flags_view(self, max_bs: int) -> torch.Tensor:
+        """Return the ``[max_bs]`` int32 ``nan_flags`` slice of the output slab."""
+        if max_bs < 0 or max_bs > self._max_output_rows:
+            raise ValueError(
+                f"nan_flags view size {max_bs} out of range [0, {self._max_output_rows}]"
+            )
+        return self._nan_flags_buf[:max_bs]
+
+    def _acquire_d2h_host_slot(
+        self, size: int
+    ) -> tuple[torch.Tensor, _PinnedOutputSlot | None]:
+        """Acquire a free ring-buffered pinned host slab, or allocate fresh."""
+        ring = self._d2h_ring
+        ring_len = len(ring)
+        if ring_len > 0:
+            start = self._d2h_ring_cursor
+            for offset in range(ring_len):
+                idx = (start + offset) % ring_len
+                slot = ring[idx]
+                if slot.buf.numel() >= size and slot.is_free():
+                    self._d2h_ring_cursor = (idx + 1) % ring_len
+                    return slot.acquire(size), slot
+        return (
+            torch.empty(size, dtype=torch.int32, pin_memory=self._d2h_pin_memory),
+            None,
+        )
 
     def _allocate_output_pack(self, words: int, max_rows: int) -> None:
-        """Allocate the packed outputs, with ``max_rows`` request ends behind them.
+        """Allocate packed outputs, ``request_ends``, and ``nan_flags`` in one slab.
 
-        One host copy covers both. The request ends are no part of the pack:
-        every rank writes its own after ``broadcast_verify_outputs``. They start
-        on 16 bytes, as in the startup warmup: Triton compiles a kernel once
-        more for a pointer that does not.
+        ``_output_pack_buf`` is the leading ``words`` slice sent by
+        ``broadcast_verify_outputs``. Both ``request_ends_buf`` and
+        ``_nan_flags_buf`` start on 16-byte boundaries behind it so Triton
+        kernels see aligned pointers and one D2H can ship all step outputs.
         """
         ends_at = -(-words // 4) * 4
-        self._host_outputs_buf = torch.zeros(
-            (ends_at + max_rows,), dtype=torch.int32, device=self.config.device
+        nan_flags_at = ends_at + -(-max_rows // 4) * 4
+        slab_words = nan_flags_at + max_rows
+        self._max_output_rows = max_rows
+        self._request_ends_offset = ends_at
+        self._nan_flags_offset = nan_flags_at
+        self._output_slab_buf = torch.zeros(
+            (slab_words,), dtype=torch.int32, device=self.config.device
         )
-        self._output_pack_buf = self._host_outputs_buf[:words]
-        self.request_ends_buf = self._host_outputs_buf[ends_at:]
+        self._output_pack_buf = self._output_slab_buf[:words]
+        self._host_outputs_buf = self._output_slab_buf[: ends_at + max_rows]
+        self.request_ends_buf = self._output_slab_buf[ends_at : ends_at + max_rows]
+        self._request_ends_buf = self.request_ends_buf
+        self._nan_flags_buf = self._output_slab_buf[nan_flags_at:slab_words]
+        self._d2h_ring = [
+            _PinnedOutputSlot(
+                torch.empty(
+                    (slab_words,), dtype=torch.int32, pin_memory=self._d2h_pin_memory
+                )
+            )
+            for _ in range(_D2H_RING_SLOTS)
+        ]
+        self._d2h_ring_cursor = 0
 
     def _allocate_pool_index_buffer(self, max_rows: int) -> None:
         """Size the int32 pool-index staging buffer for up to ``max_rows`` rows."""
@@ -1099,18 +1217,99 @@ class SamplingBackend(ABC):
             return None
         n_t = output_tokens.numel()
         n_l = output_lengths.numel()
-        # Copy the whole buffer, with the rows this batch does not use and
-        # accept_index in between — small enough that the saved launches beat
-        # the wasted bandwidth.
-        cpu_pack = torch.empty(
-            self._host_outputs_buf.numel(), dtype=torch.int32, pin_memory=True
-        )
+        # Copy the leading output pack and request_ends in one host transfer.
+        size = self._host_outputs_buf.numel()
+        cpu_pack, slot = self._acquire_d2h_host_slot(size)
         cpu_pack.copy_(self._host_outputs_buf, non_blocking=True)
-        return (
-            cpu_pack[:n_t].view(output_tokens.shape),
-            cpu_pack[self._predict_max : self._predict_max + n_l],
-            cpu_pack[-self.request_ends_buf.numel() :],
-        )
+        tokens_cpu = cpu_pack[:n_t].view(output_tokens.shape)
+        lengths_cpu = cpu_pack[self._predict_max : self._predict_max + n_l]
+        ends_cpu = cpu_pack[-self.request_ends_buf.numel() :]
+        if slot is not None:
+            done_event = None
+            if output_tokens.device.type != "cpu":
+                done_event = torch.get_device_module(output_tokens.device).Event()
+                done_event.record()
+            slot.done_event = done_event
+        return tokens_cpu, lengths_cpu, ends_cpu
+
+    def copy_packed_step_outputs_d2h(
+        self,
+        output_tokens: torch.Tensor,
+        output_lengths: torch.Tensor,
+        request_ends: torch.Tensor,
+        nan_flags: torch.Tensor | None,
+        *,
+        done_event: object | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+        """Copy predict, accept_length, request_ends, and optional nan_flags in one D2H.
+
+        Applies when each contiguous device tensor aliases its slice of
+        ``_output_slab_buf``. Uses the event- and weakref-fenced pinned host
+        ring to avoid per-step ``cudaHostAlloc`` while never overwriting a slot
+        still in flight on the GPU or held by the completion thread. Returns
+        ``None`` when any tensor does not alias the slab so the caller falls
+        back to individual copies.
+
+        Args:
+            output_tokens: Device int32 token tensor.
+            output_lengths: Device int32 accepted-length tensor.
+            request_ends: Device int32 per-request end flags.
+            nan_flags: Optional device int32 per-request NaN/invalid flags.
+            done_event: Device event recorded on the active D2H stream right
+                after this copy so the ring slot cannot be reused while DMA is
+                still running, or ``None`` on synchronous CPU execution.
+
+        Returns:
+            ``(tokens_cpu, lengths_cpu, request_ends_cpu, nan_flags_cpu)``
+            views into one host slab, or ``None`` for incompatible views.
+
+        Raises:
+            ValueError: A device copy has no completion event.
+        """
+        n_t = output_tokens.numel()
+        n_l = output_lengths.numel()
+        bs = request_ends.numel()
+        if (
+            bs <= 0
+            or not output_tokens.is_contiguous()
+            or not output_lengths.is_contiguous()
+            or not request_ends.is_contiguous()
+            or output_tokens.dtype != torch.int32
+            or output_lengths.dtype != torch.int32
+            or request_ends.dtype != torch.int32
+            or output_tokens.data_ptr() != self._output_slab_buf.data_ptr()
+            or output_lengths.data_ptr() != self._accept_length_buf.data_ptr()
+            or request_ends.data_ptr() != self._request_ends_buf.data_ptr()
+            or n_t > self._predict_max
+            or n_l > self._max_output_rows
+            or bs > self._max_output_rows
+        ):
+            return None
+        if nan_flags is not None:
+            if (
+                not nan_flags.is_contiguous()
+                or nan_flags.dtype != torch.int32
+                or nan_flags.data_ptr() != self._nan_flags_buf.data_ptr()
+                or nan_flags.numel() != bs
+            ):
+                return None
+            size = self._nan_flags_offset + bs
+        else:
+            size = self._request_ends_offset + bs
+        if done_event is None and self._output_slab_buf.device.type != "cpu":
+            raise ValueError("Asynchronous packed copies require a done_event")
+        cpu_pack, slot = self._acquire_d2h_host_slot(size)
+        cpu_pack.copy_(self._output_slab_buf[:size], non_blocking=True)
+        tokens_cpu = cpu_pack[:n_t].view(output_tokens.shape)
+        lengths_cpu = cpu_pack[self._predict_max : self._predict_max + n_l]
+        ends_cpu = cpu_pack[self._request_ends_offset : self._request_ends_offset + bs]
+        if nan_flags is not None:
+            nan_cpu = cpu_pack[self._nan_flags_offset : self._nan_flags_offset + bs]
+        else:
+            nan_cpu = None
+        if slot is not None:
+            slot.done_event = done_event
+        return tokens_cpu, lengths_cpu, ends_cpu, nan_cpu
 
     @abstractmethod
     def sample(

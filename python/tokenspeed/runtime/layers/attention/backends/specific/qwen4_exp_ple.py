@@ -23,7 +23,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import torch
@@ -36,21 +38,35 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     copy_state_rows_compact,
     state_verify_commit_rows,
 )
+from tokenspeed_kernel.ops.metadata.state_decode import (
+    prepare_state_verify_commit,
+    refresh_state_decode_metadata,
+    update_slot_state_tables,
+)
 
+from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
     CudaGraphSupport,
+    GraphCommitBinding,
+    GraphStateCommit,
     reject_bounded_replay,
     reject_query_shard,
 )
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
+from tokenspeed.runtime.layers.attention.backends.slot_tables import StateSlotTables
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
+    STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
     compute_state_block_indices,
     in_forward_state_checkpoints,
 )
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_PLE_CACHE_GROUP,
     qwen4_exp_ple_conv_field,
@@ -84,10 +100,48 @@ class PLEForwardMetadata:
     state_checkpoints: InForwardStateCheckpoints | None = None
 
 
+class _PLEGraphStateCommit:
+    """In-graph PLE verify state commit bound to one captured decode bucket."""
+
+    def __init__(
+        self,
+        backend: Qwen4ExpPLEBackend,
+        *,
+        bs: int,
+        width: int,
+        generation: int,
+    ) -> None:
+        self._backend = backend
+        self._binding = GraphCommitBinding(generation, bs)
+        self._width = width
+
+    def prepare_replay(self) -> None:
+        self._binding.check_generation(self._backend._graph_state_generation)
+        self._backend._clear_verify_commit()
+
+    @contextmanager
+    def during_draft(self, accepted_lengths: torch.Tensor):
+        self._binding.check_acceptance(
+            self._backend._graph_state_generation, accepted_lengths
+        )
+        self._backend._commit_verified_state_in_graph(
+            accepted_lengths,
+            bs=self._binding.bs,
+            width=self._width,
+        )
+        yield
+
+
+_EMPTY_SLOT_TABLES = MappingProxyType({})
+
+
 class Qwen4ExpPLEBackend(AttentionBackend):
     """Bind PLE cache fields and own their metadata and verify workspace."""
 
     cache_consumer_attn_kinds = frozenset({"state"})
+    # Scheduler-rebuilt slot-indexed PLE state block table; never copied into
+    # retraction snapshots (import_slot_state invalidates host mirrors).
+    token_derived_slot_state: tuple[str, ...] = ("_slot_state_tables",)
     # The PLE layer stores its context and short-conv window at every
     # in-forward State checkpoint (Qwen4ExpPLELayer._write_checkpoints).
     stores_in_forward_state_checkpoints = True
@@ -103,10 +157,17 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         self._ple_verify_scratch: dict[str, torch.Tensor] = {}
         self._ple_verify_tables: dict | None = None
         self._ple_commit_rows: torch.Tensor | None = None
-        self._verify_commit_ctx: tuple[torch.Tensor, int, int] | None = None
+        self._ple_verify_output_blocks: torch.Tensor | None = None
+        self._ple_commit_pages_buf: torch.Tensor | None = None
+        self._ple_commit_steps_buf: torch.Tensor | None = None
+        self._verify_commit_ctx: tuple[torch.Tensor | None, int, int] | None = None
         self._decode_input_blocks: torch.Tensor | None = None
         self._decode_output_blocks: torch.Tensor | None = None
         self._decode_views_by_bs: dict[int, PLEForwardMetadata] = {}
+        self._request_stopped: torch.Tensor | None = None
+        self._slot_state_tables: torch.Tensor | None = None
+        self._slot_mirror: StateSlotTables | None = None
+        self._graph_state_generation: int = 0
 
     def _cache_fields(
         self, cache_pool: CachePool
@@ -165,7 +226,19 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         # The commit tables point into the old arena; preallocation rebuilds them.
         self._ple_verify_tables = None
         self._ple_commit_rows = None
+        self._ple_verify_output_blocks = None
+        self._ple_commit_pages_buf = None
+        self._ple_commit_steps_buf = None
         self._verify_commit_ctx = None
+        self._slot_state_tables = None
+        self._slot_mirror = None
+        self._graph_state_generation += 1
+
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        """Bind per-request stop flags used to mask stopped rows on decode."""
+        if stopped.ndim != 1 or stopped.dtype != torch.bool:
+            raise ValueError("request stop flags must be a bool vector")
+        self._request_stopped = stopped
 
     def _block_rows(self, block_tables: Mapping[str, torch.Tensor]) -> torch.Tensor:
         rows = block_tables.get(QWEN4_EXP_PLE_CACHE_GROUP)
@@ -174,15 +247,225 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         return rows
 
     def init_cuda_graph_state(self, max_bs: int, **kwargs) -> None:
-        del kwargs
-        if self._decode_input_blocks is not None:
-            if max_bs > self._decode_input_blocks.numel():
-                raise RuntimeError("PLE decode batch exceeds the preallocated capacity")
+        self._clear_verify_commit()
+        if self._decode_input_blocks is None:
+            with attention_state_region(self.cache_pool):
+                self._decode_input_blocks = torch.full(
+                    (max_bs,), -1, dtype=torch.int32, device=self.device
+                )
+                self._decode_output_blocks = torch.full_like(
+                    self._decode_input_blocks, -1
+                )
+        elif max_bs > self._decode_input_blocks.numel():
+            raise RuntimeError("PLE decode batch exceeds the preallocated capacity")
+
+        if (
+            self.spec_num_tokens > 1
+            and not self.is_draft
+            and max_bs > 0
+            and (
+                self._ple_commit_pages_buf is None
+                or self._ple_commit_pages_buf.shape[1] < max_bs
+                or self._ple_verify_output_blocks is None
+                or self._ple_verify_output_blocks.numel() < max_bs
+            )
+        ):
+            if self._ple_commit_pages_buf is not None:
+                self._graph_state_generation += 1
+            with attention_state_region(self.cache_pool):
+                self._ple_verify_output_blocks = torch.full(
+                    (max_bs,), -1, dtype=torch.int32, device=self.device
+                )
+                self._ple_commit_pages_buf = torch.empty(
+                    (1, max_bs), dtype=torch.int32, device=self.device
+                )
+                self._ple_commit_steps_buf = torch.empty(
+                    (max_bs,), dtype=torch.int32, device=self.device
+                )
+
+        incremental_slot_count = int(kwargs.get("incremental_slot_count", 0))
+        if incremental_slot_count > 0:
+            self.init_incremental_slot_tables(incremental_slot_count)
+
+    def init_incremental_slot_tables(self, num_slots: int) -> None:
+        """Allocate persistent ``[1, num_slots, 2]`` slot-indexed PLE state table."""
+        device_type = torch.device(self.device).type
+        if (
+            device_type not in ("cuda", "cpu")
+            or num_slots <= 0
+            or self.is_draft
+            or not self._conv_field_ids
+        ):
             return
-        self._decode_input_blocks = torch.full(
-            (max_bs,), -1, dtype=torch.int32, device=self.device
+        shape = (1, int(num_slots), STATE_TABLE_SLOTS)
+        if (
+            self._slot_state_tables is not None
+            and tuple(self._slot_state_tables.shape) == shape
+        ):
+            return
+        with attention_state_region(self.cache_pool):
+            self._slot_state_tables = torch.full(
+                shape, -1, dtype=torch.int32, device=self.device
+            )
+        self._slot_mirror = StateSlotTables(
+            (QWEN4_EXP_PLE_CACHE_GROUP,), self._slot_state_tables, -1
         )
-        self._decode_output_blocks = torch.full_like(self._decode_input_blocks, -1)
+
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        """Restore slot state and invalidate cached slot-table mirrors."""
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        if self._slot_mirror is not None:
+            self._slot_mirror.invalidate_slot(slot)
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, SlotBlockTable]:
+        if not self._conv_field_ids:
+            return _EMPTY_SLOT_TABLES
+        if self._slot_mirror is None or self.is_draft or cache_debug_enabled():
+            return {}
+        result, _ = self._slot_mirror.update(
+            self._slot_state_tables, forward_op, admission_ids
+        )
+        return result
+
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """Whether pure decode/verify PLE metadata refresh can run in-graph."""
+        if (
+            torch.device(self.device).type != "cuda"
+            or self.is_draft
+            or cache_debug_enabled()
+        ):
+            return False
+        if not self._conv_field_ids:
+            return True
+        return (
+            self._slot_state_tables is not None
+            and self._decode_input_blocks is not None
+            and self._decode_output_blocks is not None
+            and (
+                self.spec_num_tokens == 1 or self._ple_verify_output_blocks is not None
+            )
+        )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh PLE decode/verify input and output block ids in one launch."""
+        if not self.supports_in_graph_decode_refresh():
+            raise RuntimeError(
+                "Qwen4ExpPLEBackend does not support in-graph decode refresh"
+            )
+        self._verify_commit_ctx = None
+        self.forward_metadata = None
+        if not self._conv_field_ids:
+            return
+        metadata = self._decode_view(padded_bs)
+        if metadata.verify_width is not None and self._ple_commit_rows is None:
+            raise RuntimeError("PLE verify workspace was not preallocated")
+        stop_flags = stopped if stopped is not None else self._request_stopped
+        # Plain decode (width == 1) writes live output_blocks directly and
+        # checks seq_len > 1 for EOS default context; speculative verify
+        # (width > 1) keeps forward_metadata.output_blocks at -1 (so layers do
+        # not overwrite live pages before acceptance) and writes verify
+        # destinations into _ple_verify_output_blocks.
+        is_verify = metadata.verify_width is not None
+        eos_seq_lens = None if is_verify else seq_lens[:padded_bs]
+        out_blocks = (
+            self._ple_verify_output_blocks[:padded_bs]
+            if is_verify
+            else self._decode_output_blocks[:padded_bs]
+        )
+        refresh_state_decode_metadata(
+            self._slot_state_tables,
+            req_pool_indices[:padded_bs],
+            self._decode_input_blocks[:padded_bs].unsqueeze(0),
+            out_blocks.unsqueeze(0),
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            stopped=stop_flags,
+            seq_lens=eos_seq_lens,
+            query_start_loc=None,
+            tokens_per_req=self.spec_num_tokens,
+            pad_slot_id=-1,
+        )
+        if is_verify:
+            self._verify_commit_ctx = (None, padded_bs, metadata.verify_width)
+        self.forward_metadata = metadata
+
+    def warmup_decode_kernels(self) -> None:
+        """Precompile PLE slot-table and in-graph refresh/commit kernels."""
+        super().warmup_decode_kernels()
+        if (
+            torch.device(self.device).type != "cuda"
+            or self.is_draft
+            or not self._conv_field_ids
+        ):
+            return
+        scratch_slot_tables = torch.full(
+            (1, 2, STATE_TABLE_SLOTS), -1, dtype=torch.int32, device=self.device
+        )
+        scratch_updates = torch.tensor(
+            [[0, 1, 0, 1]], dtype=torch.int32, device=self.device
+        )
+        update_slot_state_tables(scratch_slot_tables, scratch_updates)
+        scratch_req_i64 = torch.tensor([1], dtype=torch.int64, device=self.device)
+        scratch_actual_dev = torch.tensor([1], dtype=torch.int32, device=self.device)
+        scratch_stopped = torch.zeros((2,), dtype=torch.bool, device=self.device)
+        scratch_seq_lens = torch.tensor([2], dtype=torch.int32, device=self.device)
+        scratch_sin = torch.empty((1, 1), dtype=torch.int32, device=self.device)
+        scratch_sout = torch.empty((1, 1), dtype=torch.int32, device=self.device)
+        seq_args = (scratch_seq_lens,) if self.spec_num_tokens == 1 else (None,)
+        for seq_arg in seq_args:
+            for stop_arg in (scratch_stopped, None):
+                refresh_state_decode_metadata(
+                    scratch_slot_tables,
+                    scratch_req_i64,
+                    scratch_sin,
+                    scratch_sout,
+                    padded_bs=1,
+                    actual_bs_dev=scratch_actual_dev,
+                    stopped=stop_arg,
+                    seq_lens=seq_arg,
+                    query_start_loc=None,
+                    tokens_per_req=self.spec_num_tokens,
+                    pad_slot_id=-1,
+                )
+                refresh_state_decode_metadata(
+                    scratch_slot_tables,
+                    scratch_req_i64,
+                    scratch_sin,
+                    scratch_sout,
+                    padded_bs=1,
+                    actual_bs=1,
+                    stopped=stop_arg,
+                    seq_lens=seq_arg,
+                    query_start_loc=None,
+                    tokens_per_req=self.spec_num_tokens,
+                    pad_slot_id=-1,
+                )
+        if self.spec_num_tokens > 1:
+            scratch_pages = torch.empty((1, 1), dtype=torch.int32, device=self.device)
+            scratch_steps = torch.empty((1,), dtype=torch.int32, device=self.device)
+            for acc_dtype in (torch.int32, torch.int64):
+                scratch_acc = torch.ones((1,), dtype=acc_dtype, device=self.device)
+                for mask_zero in (False, True):
+                    prepare_state_verify_commit(
+                        scratch_acc,
+                        scratch_sout,
+                        scratch_pages,
+                        scratch_steps,
+                        verify_width=self.spec_num_tokens,
+                        mask_zero_counts=mask_zero,
+                    )
 
     def _decode_view(self, bs: int) -> PLEForwardMetadata:
         if (
@@ -287,7 +570,7 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         block_tables: Mapping[str, torch.Tensor],
         **kwargs,
     ) -> None:
-        del req_pool_indices, kwargs
+        del kwargs
         self._verify_commit_ctx = None
         self.forward_metadata = None
         if not forward_mode.is_decode_or_idle():
@@ -297,15 +580,81 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         if not self._conv_field_ids:
             return
         metadata = self._decode_view(bs)
+        slot_tables = (
+            block_tables.slot_tables
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
+        )
+        ple_slot_table = slot_tables.get(QWEN4_EXP_PLE_CACHE_GROUP)
+        if ple_slot_table is not None:
+            if metadata.verify_width is not None and self._ple_commit_rows is None:
+                raise RuntimeError("PLE verify workspace was not preallocated")
+            row_slots = (
+                ple_slot_table.row_slots
+                if ple_slot_table.row_slots is not None
+                else req_pool_indices
+            )
+            stacked = (
+                self._slot_state_tables
+                if self._slot_state_tables is not None
+                and ple_slot_table.slot_table.data_ptr()
+                == self._slot_state_tables[0].data_ptr()
+                else ple_slot_table.slot_table[:, :STATE_TABLE_SLOTS]
+                .unsqueeze(0)
+                .contiguous()
+            )
+            is_verify = metadata.verify_width is not None
+            eos_seq_lens = seq_lens[:actual_bs] if not is_verify else None
+            if is_verify:
+                metadata.output_blocks.fill_(-1)
+                if (
+                    self._ple_verify_output_blocks is None
+                    or bs > self._ple_verify_output_blocks.numel()
+                ):
+                    raise RuntimeError(
+                        "PLE verify output blocks were not initialized for this batch"
+                    )
+                out_blocks = self._ple_verify_output_blocks[:bs]
+            else:
+                out_blocks = self._decode_output_blocks[:bs]
+            refresh_state_decode_metadata(
+                stacked,
+                row_slots,
+                self._decode_input_blocks[:bs].unsqueeze(0),
+                out_blocks.unsqueeze(0),
+                padded_bs=bs,
+                actual_bs=actual_bs,
+                stopped=self._request_stopped,
+                seq_lens=eos_seq_lens,
+                query_start_loc=None,
+                tokens_per_req=self.spec_num_tokens,
+                pad_slot_id=-1,
+            )
+            if actual_bs and is_verify and forward_mode.is_decode():
+                self._verify_commit_ctx = (None, actual_bs, metadata.verify_width)
+            self.forward_metadata = metadata
+            return
+
         metadata.input_blocks.fill_(-1)
         metadata.output_blocks.fill_(-1)
+        # Captured commits read these destinations even on dense refresh.
+        live_pages = None
+        if (
+            metadata.verify_width is not None
+            and self._ple_verify_output_blocks is not None
+        ):
+            live_pages = self._ple_verify_output_blocks[:bs]
+            live_pages[actual_bs:].fill_(-1)
         if actual_bs:
             rows = self._block_rows(block_tables)
             if metadata.verify_width is not None:
                 if self._ple_commit_rows is None:
                     raise RuntimeError("PLE verify workspace was not preallocated")
                 verify_state_blocks(
-                    rows, batch_size=actual_bs, pages_out=metadata.input_blocks
+                    rows,
+                    batch_size=actual_bs,
+                    pages_out=metadata.input_blocks,
+                    live_pages_out=live_pages,
                 )
                 if forward_mode.is_decode():
                     self._verify_commit_ctx = (rows, actual_bs, metadata.verify_width)
@@ -331,17 +680,18 @@ class Qwen4ExpPLEBackend(AttentionBackend):
                 raise RuntimeError("PLE verify batch exceeds the preallocated capacity")
         else:
             rows = max_bs * (draft_token_num + 1)
-            for field_id in (self._context_field_id, *self._conv_field_ids):
-                field = self.cache_pool.arena.field(field_id)
-                self._ple_verify_scratch[field_id] = field.new_zeros(
-                    (rows, *field.shape[1:])
+            with attention_state_region(self.cache_pool):
+                for field_id in (self._context_field_id, *self._conv_field_ids):
+                    field = self.cache_pool.arena.field(field_id)
+                    self._ple_verify_scratch[field_id] = field.new_zeros(
+                        (rows, *field.shape[1:])
+                    )
+                self._ple_commit_rows = torch.empty(
+                    (2, max_bs * len(self._conv_field_ids)),
+                    dtype=torch.int64,
+                    device=self.device,
                 )
-            self._ple_commit_rows = torch.empty(
-                (2, max_bs * len(self._conv_field_ids)),
-                dtype=torch.int64,
-                device=self.device,
-            )
-            self._ple_verify_tables = self._build_verify_tables()
+                self._ple_verify_tables = self._build_verify_tables()
         return (
             sum(tensor.nbytes for tensor in self._ple_verify_scratch.values())
             + self._ple_verify_tables["conv_dst_stride"].nbytes
@@ -432,8 +782,66 @@ class Qwen4ExpPLEBackend(AttentionBackend):
             "conv_row_bytes": conv_fields[0][0].numel() * conv_fields[0].element_size(),
         }
 
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Bind an in-graph PLE verify commit for one captured decode bucket."""
+        if (
+            not self._conv_field_ids
+            or self.is_draft
+            or self.spec_num_tokens <= 1
+            or bs <= 0
+            or self._ple_verify_output_blocks is None
+            or bs > self._ple_verify_output_blocks.numel()
+            or self._ple_commit_pages_buf is None
+            or bs > self._ple_commit_pages_buf.shape[1]
+            or self._ple_commit_steps_buf is None
+            or bs > self._ple_commit_steps_buf.numel()
+            or self._ple_commit_rows is None
+            or bs * len(self._conv_field_ids) > self._ple_commit_rows.shape[1]
+            or self._ple_verify_tables is None
+        ):
+            return None
+        return _PLEGraphStateCommit(
+            self,
+            bs=bs,
+            width=self.spec_num_tokens,
+            generation=self._graph_state_generation,
+        )
+
+    def _clear_verify_commit(self) -> None:
+        self._verify_commit_ctx = None
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Use only the live rows of the PLE destinations written by replay."""
+        self._clear_verify_commit()
+        if (
+            bs
+            and self._conv_field_ids
+            and not self.is_draft
+            and self.spec_num_tokens > 1
+        ):
+            self._verify_commit_ctx = (None, bs, self.spec_num_tokens)
+
+    def _commit_verified_state_in_graph(
+        self, accepted_lengths: torch.Tensor, *, bs: int, width: int
+    ) -> None:
+        """Record zero-allocation PLE verify commit directly into the active graph."""
+        self._verify_commit_ctx = (None, bs, width)
+        self._commit_verified_state_impl(accepted_lengths, mask_zero_counts=True)
+
     def commit_verified_state(self, accepted_lengths: torch.Tensor) -> None:
         """Commit the accepted PLE checkpoint with a fused page resolve."""
+        self._commit_verified_state_impl(accepted_lengths, mask_zero_counts=False)
+
+    def _commit_verified_state_impl(
+        self, accepted_lengths: torch.Tensor, *, mask_zero_counts: bool
+    ) -> None:
         context = self._verify_commit_ctx
         if context is None:
             return
@@ -448,18 +856,59 @@ class Qwen4ExpPLEBackend(AttentionBackend):
         row_count = bs * num_layers
         if rows is None or rows.shape[1] < row_count:
             raise RuntimeError("PLE commit rows exceed the preallocated capacity")
-        pages, steps = torch.empty(
-            (2, bs), dtype=torch.int32, device=accepted_lengths.device
-        ).unbind(0)
-        commit_state_pages(
-            accepted_lengths,
-            rows_table,
-            batch_size=bs,
-            draft_tokens=width,
-            pages_out=pages.unsqueeze(0),
-            out_row=0,
-            steps_out=steps,
+        has_prealloc = (
+            self._ple_commit_pages_buf is not None
+            and self._ple_commit_steps_buf is not None
+            and bs <= self._ple_commit_pages_buf.shape[1]
         )
+        if rows_table is None:
+            if (
+                self._ple_verify_output_blocks is None
+                or bs > self._ple_verify_output_blocks.numel()
+            ):
+                raise RuntimeError("PLE verify output blocks exceed capacity")
+            if has_prealloc:
+                pages_2d = self._ple_commit_pages_buf[:, :bs]
+                steps = self._ple_commit_steps_buf[:bs]
+            else:
+                pages_2d = torch.empty(
+                    (1, bs), dtype=torch.int32, device=accepted_lengths.device
+                )
+                steps = torch.empty(
+                    (bs,), dtype=torch.int32, device=accepted_lengths.device
+                )
+            prepare_state_verify_commit(
+                accepted_lengths,
+                self._ple_verify_output_blocks[:bs].unsqueeze(0),
+                pages_2d,
+                steps,
+                verify_width=width,
+                mask_zero_counts=mask_zero_counts,
+            )
+            pages = pages_2d[0]
+        else:
+            if has_prealloc:
+                pages_2d = self._ple_commit_pages_buf[:, :bs]
+                steps = self._ple_commit_steps_buf[:bs]
+                pages = pages_2d[0]
+            else:
+                pages, steps = torch.empty(
+                    (2, bs), dtype=torch.int32, device=accepted_lengths.device
+                ).unbind(0)
+                pages_2d = pages.unsqueeze(0)
+            commit_state_pages(
+                accepted_lengths,
+                rows_table,
+                batch_size=bs,
+                draft_tokens=width,
+                pages_out=pages_2d,
+                out_row=0,
+                steps_out=steps,
+            )
+            if mask_zero_counts:
+                zero_mask = accepted_lengths <= 0
+                pages.masked_fill_(zero_mask, -1)
+                steps.masked_fill_(zero_mask, 0)
         src_rows, dst_rows = rows[0, :row_count], rows[1, :row_count]
         state_verify_commit_rows(
             steps,

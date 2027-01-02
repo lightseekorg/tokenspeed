@@ -25,7 +25,10 @@ import torch
 from tokenspeed_kernel.numerics.torch.metadata import (
     torch_advance_accepted_frontier,
 )
-from tokenspeed_kernel.ops.metadata import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata import (
+    FrontierNextInputs,
+    advance_accepted_frontier,
+)
 
 
 def _accelerator_device() -> str:
@@ -170,3 +173,152 @@ def test_advance_runs_on_cpu_tensors_as_tensor_ops():
     assert torch.equal(valid.cpu(), cpu[3])
     with pytest.raises(ValueError, match="colocated"):
         advance_accepted_frontier(cpu[0], inputs, accepts, valid, 2, pool - 1)
+
+
+@pytest.mark.parametrize(
+    ("batch", "num_extends", "prefill_outputs", "decode_width", "padding_rows"),
+    (
+        (8, 0, 0, 1, 0),
+        (8, 0, 0, 1, 3),
+        (8, 0, 0, 4, 2),
+        (6, 6, 4, 1, 0),
+        (10, 4, 2, 3, 2),
+        (300, 12, 9, 2, 17),
+    ),
+)
+def test_fused_advance_with_next_inputs_matches_eager(
+    batch, num_extends, prefill_outputs, decode_width, padding_rows
+):
+    pool = max(64, batch + 2)
+    slots, inputs, accepts, valid = _batch(
+        batch, num_extends, pool, padding_rows, seed=batch + decode_width
+    )
+    decode_requests = batch - num_extends
+    emitted = torch.randint(
+        0,
+        1000,
+        (prefill_outputs + decode_requests * decode_width,),
+        dtype=torch.int32,
+        device=_DEVICE,
+    )
+    future_gpu = torch.full(
+        (pool, max(decode_width, 4)), -7, dtype=torch.int32, device=_DEVICE
+    )
+    future_ref = future_gpu.clone()
+    valid_ref = valid.clone()
+
+    # CPU reference via tensor path
+    advance_accepted_frontier(
+        slots.cpu(),
+        inputs.cpu(),
+        accepts.cpu(),
+        valid_ref_cpu := valid_ref.cpu(),
+        num_extends,
+        pool - 1,
+        next_inputs=FrontierNextInputs(
+            emitted.cpu(),
+            future_ref_cpu := future_ref.cpu(),
+            prefill_outputs,
+            decode_requests,
+            decode_width,
+        ),
+    )
+
+    advance_accepted_frontier(
+        slots,
+        inputs,
+        accepts,
+        valid,
+        num_extends,
+        pool - 1,
+        next_inputs=FrontierNextInputs(
+            emitted, future_gpu, prefill_outputs, decode_requests, decode_width
+        ),
+    )
+    _synchronize()
+
+    assert torch.equal(valid.cpu(), valid_ref_cpu)
+    assert torch.equal(future_gpu.cpu(), future_ref_cpu)
+    # Padding slot must stay untouched.
+    assert torch.all(future_gpu[pool - 1] == -7)
+
+
+def test_fused_advance_next_inputs_compiles_once_across_shapes():
+    """Varying batch, extend/decode counts, decode width, and strides must not recompile."""
+    from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+        _advance_accepted_frontier_ascend_kernel,
+        _advance_accepted_frontier_kernel,
+    )
+    from utils import assert_no_triton_compile
+
+    def run(batch, num_extends, prefill_outputs, decode_width, future_cols):
+        pool = 512
+        slots, inputs, accepts, valid = _batch(batch, num_extends, pool, 1, seed=batch)
+        decode_requests = batch - num_extends
+        emitted = torch.arange(
+            prefill_outputs + decode_requests * decode_width,
+            dtype=torch.int32,
+            device=_DEVICE,
+        )
+        future = torch.zeros((pool, future_cols), dtype=torch.int32, device=_DEVICE)
+        advance_accepted_frontier(
+            slots,
+            inputs,
+            accepts,
+            valid,
+            num_extends,
+            pool - 1,
+            next_inputs=FrontierNextInputs(
+                emitted, future, prefill_outputs, decode_requests, decode_width
+            ),
+        )
+
+    run(8, 0, 0, 1, 1)
+    kernel = (
+        _advance_accepted_frontier_ascend_kernel
+        if _DEVICE == "npu"
+        else _advance_accepted_frontier_kernel
+    )
+    with assert_no_triton_compile(kernel):
+        for cfg in (
+            (1, 0, 0, 1, 1),
+            (4, 0, 0, 1, 4),
+            (16, 4, 2, 3, 4),
+            (64, 0, 0, 5, 8),
+            (260, 10, 10, 1, 2),
+        ):
+            run(*cfg)
+
+
+@pytest.mark.skipif(_DEVICE != "cuda", reason="int64 offset test on CUDA")
+def test_fused_advance_next_inputs_handles_int32_overflow_offset():
+    """Global-memory offsets past 2^31 elements in future_inputs must stay in int64."""
+    stride0 = 1 << 20
+    # Logical element offset 2048 * 2^20 = 2,147,483,648 = 2^31 > INT32_MAX.
+    # Use int8 so the allocation is 2.05 GiB while the element offset computed
+    # by the kernel (slots * future_stride0) genuinely overflows int32.
+    num_rows = 2050
+    width = 1
+    storage = torch.zeros(num_rows * stride0, dtype=torch.int8, device=_DEVICE)
+    future = storage.as_strided((num_rows, width), (stride0, 1))
+    slots = torch.tensor([0, 2048], dtype=torch.int64, device=_DEVICE)
+    inputs = torch.tensor([1, 1], dtype=torch.int32, device=_DEVICE)
+    accepts = torch.tensor([1, 1], dtype=torch.int32, device=_DEVICE)
+    valid = torch.zeros(num_rows, dtype=torch.int32, device=_DEVICE)
+    emitted = torch.tensor([123, 45], dtype=torch.int32, device=_DEVICE)
+
+    advance_accepted_frontier(
+        slots,
+        inputs,
+        accepts,
+        valid,
+        0,
+        num_rows - 1,
+        next_inputs=FrontierNextInputs(emitted, future, 0, 2, 1),
+    )
+    _synchronize()
+    assert int(future[0, 0]) == 123
+    assert int(future[2048, 0]) == 45
+    assert int(valid[2048]) == 1
+    del storage, future
+    torch.cuda.empty_cache()

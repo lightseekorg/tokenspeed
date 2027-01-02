@@ -845,6 +845,21 @@ class KdaAttnBackend(CapacityPrefillBackend):
         self._replay_workspace_ready = True
 
     @override
+    def _init_verify_commit_scratch(self, max_bs: int) -> None:
+        del max_bs
+
+    @override
+    def supports_in_graph_decode_refresh(self) -> bool:
+        # KDA retained-history decode prepares per-execution-slot records and
+        # ring heads outside the graph via refresh_decode_metadata.
+        return False
+
+    @override
+    def prepare_graph_state_commit(self, bs: int):
+        # KDA retained-history commit binds per-step request slots outside the graph.
+        return None
+
+    @override
     def refresh_decode_metadata(
         self,
         bs: int,

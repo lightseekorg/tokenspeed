@@ -1265,3 +1265,261 @@ def test_deepseek_v41_slot_tables_slot_state_is_complete_and_invalidates_on_impo
     st2 = backend.prepare_incremental_decode_tables(op2, [77])
     assert st2[R1].slot_table[3, :3].tolist() == [10, 99, 12]
     assert st2[R2].slot_table[3, :2].tolist() == [20, 88]
+
+
+def test_cache_group_router_slot_tables_slot_state_is_complete_and_invalidates_on_import():
+    """Verify CacheGroupRouter slot tables pass completeness and invalidate on import."""
+    from tokenspeed.runtime.layers.attention.backends.paged.cache_group_geometry import (
+        learn_cache_group_geometry,
+    )
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.attention.kv_cache.recipes.spec import (
+        CacheGroupSpec,
+    )
+
+    class _MinimalLeaf:
+        def __init__(self, page_size: int, max_num_pages: int) -> None:
+            self.kernel_page_size = page_size
+            self.max_num_pages = max_num_pages
+            self.decode_seq_lens_floor = 1
+
+        def init_cuda_graph_state(self, max_bs: int) -> None:
+            del max_bs
+
+        def decode_buffer_targets(self, bs: int):
+            del bs
+            return None
+
+    class _MinimalPool:
+        def atom_pages_per_block(self, gid: str, page_size: int, *, write_slot_dtype):
+            del write_slot_dtype
+            return 4 // page_size
+
+    router = CacheGroupRouter(
+        lambda gid, gran: _MinimalLeaf(4, 16),
+        is_draft=False,
+        spec_num_tokens=1,
+        device="cpu",
+        consumed_group_ids=None,
+    )
+    geometry = learn_cache_group_geometry(
+        (
+            CacheGroupSpec(
+                group_id="full_attention",
+                attn_kind="full_history",
+                rows_per_page=4,
+                entry_stride_tokens=1,
+                sliding_window_tokens=None,
+                shard_count=1,
+                replayable=False,
+            ),
+            CacheGroupSpec(
+                group_id="sliding_attention",
+                attn_kind="sliding_window",
+                rows_per_page=4,
+                entry_stride_tokens=1,
+                sliding_window_tokens=16,
+                shard_count=1,
+                replayable=True,
+            ),
+        )
+    )
+    router.bind(
+        geometry,
+        {
+            "full_attention": _MinimalLeaf(4, 16),
+            "sliding_attention": _MinimalLeaf(2, 32),
+        },
+    )
+    router.cache_pool = _MinimalPool()
+    router.init_cuda_graph_state(MAX_BS, incremental_slot_count=POOL_ROWS)
+
+    discovered = _per_slot_tensors(router, {POOL_ROWS})
+    assert "_slot_block_tables" in discovered
+    _assert_slot_state_complete(router, exporter=router, slot_domains={POOL_ROWS})
+    assert router.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={
+            "full_attention": (np.array([[10, 11, 12, 13]], dtype=np.int32), 4),
+            "sliding_attention": (np.array([[20, 21, 22]], dtype=np.int32), 3),
+        },
+        spans={
+            "full_attention": np.array([[0, 4]], dtype=np.int32),
+            "sliding_attention": np.array([[0, 3]], dtype=np.int32),
+        },
+    )
+    st1 = router.prepare_incremental_decode_tables(op1, [77])
+    assert st1["full_attention"].slot_table[3, :4].tolist() == [10, 11, 12, 13]
+    assert st1["sliding_attention"].slot_table[3, :3].tolist() == [20, 21, 22]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate cached host mirrors so replaced interior pages re-upload and
+    # shrunk tail columns are cleared to zero.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    router.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={
+            "full_attention": (np.array([[10, 99]], dtype=np.int32), 2),
+            "sliding_attention": (np.array([[20, 88]], dtype=np.int32), 2),
+        },
+        spans={
+            "full_attention": np.array([[0, 2]], dtype=np.int32),
+            "sliding_attention": np.array([[0, 2]], dtype=np.int32),
+        },
+    )
+    st2 = router.prepare_incremental_decode_tables(op2, [77])
+    assert st2["full_attention"].slot_table[3, :4].tolist() == [10, 99, 0, 0]
+    assert st2["sliding_attention"].slot_table[3, :3].tolist() == [20, 88, 0]
+
+
+def test_mamba_slot_state_tables_slot_state_is_complete_and_invalidates_on_import():
+    """Verify MambaAttnBackend slot state tables pass completeness and invalidate on import."""
+    from test.runtime.test_gdn_state_paging import _ContractPool, _mamba_config_pair
+
+    from tokenspeed.runtime.layers.attention.backends.state.mamba import (
+        MambaAttnBackend,
+    )
+
+    conv = torch.zeros((16, 12, 3), dtype=torch.bfloat16)
+    ssm = torch.zeros((16, 2, 4, 4), dtype=torch.float32)
+    pool = _ContractPool({0: ("linear_attention", conv, ssm)})
+    config, spec = _mamba_config_pair(
+        torch, heads=2, head_dim=4, spec_tokens=1, max_bs=MAX_BS, device="cpu"
+    )
+    backend = MambaAttnBackend(config, spec)
+    backend.set_kv_pool(pool)
+    backend.init_cuda_graph_state(MAX_BS, incremental_slot_count=POOL_ROWS)
+
+    discovered = _per_slot_tensors(backend, {POOL_ROWS})
+    assert "_slot_state_tables" in discovered
+    _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
+    assert backend.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={"linear_attention": (np.array([[10, 11]], dtype=np.int32), 2)},
+        spans={"linear_attention": np.array([[0, 2]], dtype=np.int32)},
+    )
+    st1 = backend.prepare_incremental_decode_tables(op1, [77])
+    assert st1["linear_attention"].slot_table[3].tolist() == [10, 11]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate cached host mirrors so restored state blocks re-upload.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    backend.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={"linear_attention": (np.array([[0, 15]], dtype=np.int32), 2)},
+        spans={"linear_attention": np.array([[0, 2]], dtype=np.int32)},
+    )
+    st2 = backend.prepare_incremental_decode_tables(op2, [77])
+    assert st2["linear_attention"].slot_table[3].tolist() == [0, 15]
+
+
+def test_qwen4_exp_ple_slot_state_is_complete_and_invalidates_on_import():
+    """Verify Qwen4ExpPLEBackend slot tables pass completeness and invalidate on import."""
+    from test.runtime.test_qwen4_exp_ple_backend import _make_backend
+
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        QWEN4_EXP_PLE_CACHE_GROUP,
+    )
+
+    backend = _make_backend(1, False, "cpu")
+    backend.init_cuda_graph_state(MAX_BS, incremental_slot_count=POOL_ROWS)
+
+    discovered = _per_slot_tensors(backend, {POOL_ROWS})
+    assert "_slot_state_tables" in discovered
+    _assert_slot_state_complete(backend, exporter=backend, slot_domains={POOL_ROWS})
+    assert backend.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={QWEN4_EXP_PLE_CACHE_GROUP: (np.array([[10, 11]], dtype=np.int32), 2)},
+        spans={QWEN4_EXP_PLE_CACHE_GROUP: np.array([[0, 2]], dtype=np.int32)},
+    )
+    st1 = backend.prepare_incremental_decode_tables(op1, [77])
+    assert st1[QWEN4_EXP_PLE_CACHE_GROUP].slot_table[3].tolist() == [10, 11]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate cached host mirrors so restored PLE state blocks re-upload.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    backend.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={QWEN4_EXP_PLE_CACHE_GROUP: (np.array([[0, 15]], dtype=np.int32), 2)},
+        spans={QWEN4_EXP_PLE_CACHE_GROUP: np.array([[0, 2]], dtype=np.int32)},
+    )
+    st2 = backend.prepare_incremental_decode_tables(op2, [77])
+    assert st2[QWEN4_EXP_PLE_CACHE_GROUP].slot_table[3].tolist() == [0, 15]
+
+
+def test_qsa_indexer_slot_state_is_complete_and_invalidates_on_import():
+    """Verify QSAIndexerBackend slot tables pass completeness and invalidate on import."""
+    from test.runtime.test_qsa_backend import _qsa_config, _qsa_pool, _root_with_indexer
+
+    from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
+        QWEN4_EXP_QSA_CACHE_GROUP,
+        QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
+    )
+
+    pool = _qsa_pool(device="cpu", layer_offset=0)
+    root, indexer = _root_with_indexer(
+        _qsa_config(max_bs=MAX_BS, is_draft=False, device="cpu"), pool
+    )
+    root.init_cuda_graph_state(MAX_BS, incremental_slot_count=POOL_ROWS)
+
+    discovered = _per_slot_tensors(indexer, {POOL_ROWS})
+    assert "_slot_block_tables" in discovered
+    for owner in root.slot_state_exporters():
+        _assert_slot_state_complete(owner, exporter=owner, slot_domains={POOL_ROWS})
+    assert indexer.slot_state_bytes() == 0
+
+    op1 = _V41SlotOp(
+        slots=[3],
+        windows={
+            QWEN4_EXP_QSA_CACHE_GROUP: (np.array([[10, 11, 12]], dtype=np.int32), 3),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: (
+                np.array([[20, 21, 22]], dtype=np.int32),
+                3,
+            ),
+        },
+        spans={
+            QWEN4_EXP_QSA_CACHE_GROUP: np.array([[0, 3]], dtype=np.int32),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: np.array([[0, 3]], dtype=np.int32),
+        },
+    )
+    st1 = indexer.prepare_incremental_decode_tables(op1, [77])
+    assert st1[QWEN4_EXP_QSA_CACHE_GROUP].slot_table[3, :3].tolist() == [10, 11, 12]
+    assert st1[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].slot_table[3, :3].tolist() == [
+        20,
+        21,
+        22,
+    ]
+
+    # Retraction restore into the same slot with the same admission_id must
+    # invalidate mirrors while preserving dirty bounds so shrunk tails clear.
+    empty_image = torch.empty((0,), dtype=torch.uint8)
+    indexer.import_slot_state(3, empty_image, None, admission_id=77)
+    op2 = _V41SlotOp(
+        slots=[3],
+        windows={
+            QWEN4_EXP_QSA_CACHE_GROUP: (np.array([[10, 99]], dtype=np.int32), 2),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: (np.array([[0, 88]], dtype=np.int32), 2),
+        },
+        spans={
+            QWEN4_EXP_QSA_CACHE_GROUP: np.array([[0, 2]], dtype=np.int32),
+            QWEN4_EXP_QSA_RECENT_CACHE_GROUP: np.array([[1, 2]], dtype=np.int32),
+        },
+    )
+    st2 = indexer.prepare_incremental_decode_tables(op2, [77])
+    assert st2[QWEN4_EXP_QSA_CACHE_GROUP].slot_table[3, :3].tolist() == [10, 99, 0]
+    assert st2[QWEN4_EXP_QSA_RECENT_CACHE_GROUP].slot_table[3, :3].tolist() == [
+        0,
+        88,
+        0,
+    ]

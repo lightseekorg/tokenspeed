@@ -26,13 +26,20 @@ from typing import NamedTuple
 
 import tokenspeed_kernel.ops.metadata.admission  # noqa: F401
 import torch
-from tokenspeed_kernel.ops.metadata.accepted_frontier import advance_accepted_frontier
+from tokenspeed_kernel.ops.metadata.accepted_frontier import (
+    FrontierNextInputs,
+    advance_accepted_frontier,
+)
 from tokenspeed_kernel.ops.metadata.accepted_rows import gather_last_accepted_rows
 from tokenspeed_kernel.ops.metadata.block_lengths import broadcast_block_lengths
 from tokenspeed_kernel.ops.metadata.block_table_rows import (
     BLOCK_TABLE_ROW_FIELDS,
     expand_block_table_rows,
     uses_compact_block_table_upload,
+)
+from tokenspeed_kernel.ops.metadata.decode_tables import (
+    prepare_decode_tables,
+    update_slot_block_tables,
 )
 from tokenspeed_kernel.ops.metadata.draft_chain import advance_draft_chain_step
 from tokenspeed_kernel.ops.metadata.drafted_rows import commit_drafted_rows
@@ -64,6 +71,7 @@ __all__ = [
     "prefill_input_rows",
     "stages_packed_prefill_inputs",
     "uses_packed_prefill_metadata",
+    "FrontierNextInputs",
     "PrefillAdmission",
     "PrefillTokenIds",
     "PrepTape",
@@ -81,6 +89,8 @@ __all__ = [
     "expand_k_row_lengths",
     "expand_k_row_requests",
     "gather_last_accepted_rows",
+    "prepare_decode_tables",
+    "update_slot_block_tables",
 ]
 
 

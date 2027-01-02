@@ -569,6 +569,43 @@ class FlashMLABackend(PagedMLABackend):
             self._renew_decode_tile_metadata(for_graph=False)
         self.forward_decode_metadata = metadata
 
+    def decode_buffer_targets(
+        self, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if (
+            type(self).refresh_decode_metadata
+            is not FlashMLABackend.refresh_decode_metadata
+            or self.block_decode_active
+            or len(self.kvp_group) > 1
+            or self.tree_verify is not None
+            or self.seq_lens_buf is None
+            or self.page_table_buf is None
+            or self.page_table_buf.shape[1] < self.max_num_pages
+        ):
+            return None
+        return self.seq_lens_buf[:bs], self.page_table_buf[:bs, : self.max_num_pages]
+
+    @property
+    def decode_seq_lens_floor(self) -> int:
+        return self.verify_floor
+
+    def publish_decode_metadata(
+        self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
+    ) -> None:
+        del seq_lens
+        metadata = self._decode_views(bs)
+        metadata.num_extends = num_extends
+        # Renew the tile-schedule object whenever seq_lens_buf is rewritten:
+        # eager steps rebuild their schedule on the next kernel call, while
+        # in-graph capture binds a kept-alive object whose recorded
+        # schedule-build replays against live seq_lens_buf without calling
+        # back into Python.
+        self._renew_decode_tile_metadata(
+            for_graph=torch.cuda.is_available()
+            and torch.cuda.is_current_stream_capturing()
+        )
+        self.forward_decode_metadata = metadata
+
     def advance_draft_forward_metadata(self, seq_lens: torch.Tensor) -> None:
         """A drafter's per-step seq_lens edit (chain step, step-0 accept
         correction, MTP re-anchor): republish the rows and renew the schedule

@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.attention.qsa.triton import (
     qwen4_exp_qsa_commit_verify_layers,
 )
 
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.qwen4_exp import (
     QWEN4_EXP_QSA_RECENT_CACHE_GROUP,
     qsa_rope_position_field,
@@ -137,28 +138,31 @@ class QSAVerifyState:
                 raise RuntimeError("QSA verify cache fields must have uniform geometry")
 
         shape = (max_bs, draft_token_num)
-        self._verify_workspace = _QSAVerifyWorkspace(
-            token_k=torch.empty(
-                (len(fields), *shape, *raw.shape[2:]),
-                dtype=self.dtype,
-                device=self.device,
-            ),
-            position_values=positions.new_empty((*shape, *positions.shape[1:])),
-            logical_positions=torch.empty(shape, dtype=torch.int64, device=self.device),
-            recent_locs=torch.empty(shape, dtype=torch.int64, device=self.device),
-            raw_addresses=torch.tensor(
-                [tensor.data_ptr() for tensor in raw_fields],
-                dtype=torch.uint64,
-                device=self.device,
-            ),
-            position_addresses=torch.tensor(
-                [tensor.data_ptr() for tensor in position_fields],
-                dtype=torch.uint64,
-                device=self.device,
-            ),
-            raw_cache=raw,
-            position_cache=positions,
-        )
+        with attention_state_region(pool):
+            self._verify_workspace = _QSAVerifyWorkspace(
+                token_k=torch.empty(
+                    (len(fields), *shape, *raw.shape[2:]),
+                    dtype=self.dtype,
+                    device=self.device,
+                ),
+                position_values=positions.new_empty((*shape, *positions.shape[1:])),
+                logical_positions=torch.empty(
+                    shape, dtype=torch.int64, device=self.device
+                ),
+                recent_locs=torch.empty(shape, dtype=torch.int64, device=self.device),
+                raw_addresses=torch.tensor(
+                    [tensor.data_ptr() for tensor in raw_fields],
+                    dtype=torch.uint64,
+                    device=self.device,
+                ),
+                position_addresses=torch.tensor(
+                    [tensor.data_ptr() for tensor in position_fields],
+                    dtype=torch.uint64,
+                    device=self.device,
+                ),
+                raw_cache=raw,
+                position_cache=positions,
+            )
         return self._verify_workspace.nbytes
 
     def verify_staging_buffers(
@@ -183,6 +187,74 @@ class QSAVerifyState:
             workspace.position_values[:bs],
             workspace.logical_positions[:bs],
             workspace.recent_locs[:bs],
+        )
+
+    def can_commit_in_graph(self, bs: int) -> bool:
+        """Whether preallocated staging supports an in-graph verify commit for ``bs``."""
+        workspace = self._verify_workspace
+        return (
+            workspace is not None
+            and 0 < bs <= workspace.token_k.shape[1]
+            and workspace.token_k.shape[2] == self.spec_num_tokens
+        )
+
+    def warmup_commit_kernel(self) -> None:
+        """Precompile the batched QSA verify commit kernel before serving."""
+        workspace = self._verify_workspace
+        if (
+            workspace is None
+            or torch.device(self.device).type != "cuda"
+            or workspace.token_k.shape[1] < 1
+        ):
+            return
+        for acc_dtype in (torch.int32, torch.int64):
+            # Zero accepted length masks every row so warmup writes no cache state.
+            zero_accepted = torch.zeros((1,), dtype=acc_dtype, device=self.device)
+            qwen4_exp_qsa_commit_verify_layers(
+                workspace.raw_addresses,
+                workspace.position_addresses,
+                workspace.token_k,
+                workspace.logical_positions[:1].reshape(-1),
+                workspace.recent_locs[:1].reshape(-1),
+                workspace.position_values[:1].flatten(0, 1),
+                zero_accepted,
+                workspace.raw_cache,
+                workspace.position_cache,
+                self._recent_page_size,
+                workspace.raw_cache.shape[1],
+                verify_width=self.spec_num_tokens,
+            )
+
+    def commit_after_mtp_verify_in_graph(self, accepted_lengths: torch.Tensor) -> None:
+        """Record zero-allocation batched QSA verify commit into the active graph.
+
+        Padded rows carry ``recent_locs == 0`` and stopped/rejected rows carry
+        ``accepted_lengths <= 0``; both are masked by the kernel without host sync.
+        """
+        workspace = self._verify_workspace
+        if workspace is None:
+            raise RuntimeError(
+                "QSA verify workspace must be preallocated before in-graph commit"
+            )
+        bs = accepted_lengths.shape[0]
+        if not 0 < bs <= workspace.token_k.shape[1]:
+            raise ValueError(
+                f"QSA in-graph verify commit batch {bs} exceeds capacity "
+                f"{workspace.token_k.shape[1]}"
+            )
+        qwen4_exp_qsa_commit_verify_layers(
+            workspace.raw_addresses,
+            workspace.position_addresses,
+            workspace.token_k,
+            workspace.logical_positions[:bs].reshape(-1),
+            workspace.recent_locs[:bs].reshape(-1),
+            workspace.position_values[:bs].flatten(0, 1),
+            accepted_lengths,
+            workspace.raw_cache,
+            workspace.position_cache,
+            self._recent_page_size,
+            workspace.raw_cache.shape[1],
+            verify_width=self.spec_num_tokens,
         )
 
     def commit_after_mtp_verify(

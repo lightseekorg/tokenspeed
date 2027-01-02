@@ -93,16 +93,25 @@ program per row. Other devices use equivalent tensor operations.
 ## Decode tables and write locations
 
 `prepare_decode_tables` refreshes page tables and write locations once per batch.
-On Ascend, int32 page tables select a registered `metadata.prepare_decode_tables`
-implementation (`npu_prepare_decode_tables` via `tokenspeed_kernel_npu` when
-`flash_ops` provides `custom::npu_prepare_decode_tables`, falling back to the
-Torch reference otherwise). Other non-CUDA devices call the Torch reference
-directly.
+Sources may be dense batch-indexed tables or persistent slot-indexed tables
+gathered via optional `source_row_indices` (with optional `source_row_pages` and
+`source_columns` bounds). On CUDA/ROCm, dense and int64-indexed slot sources
+share the same compiled Triton kernel.
+On Ascend, dense int32 page tables select a registered
+`metadata.prepare_decode_tables` implementation (`npu_prepare_decode_tables` via
+`tokenspeed_kernel_npu` when `flash_ops` provides
+`custom::npu_prepare_decode_tables`, falling back to the Torch reference
+otherwise). Other non-CUDA devices call the Torch reference directly.
 The Torch implementation gathers each request's pages along its own table row,
 keeping page holes and padded requests zero. Positions and physical-slot
 arithmetic use int64; destinations retain their integer dtypes and
 storage addresses. Query width changes the columns gathered for each row and
 does not introduce per-request Python work.
+
+`update_slot_block_tables` applies packed per-group, per-slot delta writes and
+in-place zero clears (`val_offset < 0`) to a `[num_groups, num_slots, max_cols]`
+persistent slot block table in one launch, using 64-bit global offsets and
+non-specialized runtime strides/counts.
 
 ## Engram seed validation
 

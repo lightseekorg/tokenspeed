@@ -581,7 +581,13 @@ _COMMIT_ROWS = 128
         "emitted_stride",
         "future_stride0",
         "future_stride1",
-    ]
+    ],
+    do_not_specialize_on_alignment=[
+        "lengths",
+        "accepted",
+        "emitted",
+        "future_inputs",
+    ],
 )
 def _commit_ngram(
     slots,
@@ -657,14 +663,26 @@ def _commit_ngram(
         # into the future map, even if it shares the padding slot with a peer.
         prefill = live & (rows < output_prefills)
         decode = live & (rows >= num_extends) & (rows < num_extends + output_decodes)
+        decode_width_i64 = tl.cast(decode_width, tl.int64)
         source = tl.where(
-            prefill, rows, output_prefills + (rows - num_extends) * decode_width
+            prefill,
+            rows,
+            tl.cast(output_prefills, tl.int64)
+            + (rows - tl.cast(num_extends, tl.int64)) * decode_width_i64,
         )
+        emitted_stride_i64 = tl.cast(emitted_stride, tl.int64)
+        future_stride0_i64 = tl.cast(future_stride0, tl.int64)
+        future_stride1_i64 = tl.cast(future_stride1, tl.int64)
         for col in range(decode_width):
+            col_i64 = tl.cast(col, tl.int64)
             publish = decode | (prefill & (col == 0))
-            next_token = tl.load(emitted + (source + col) * emitted_stride, publish, 0)
+            next_token = tl.load(
+                emitted + (source + col_i64) * emitted_stride_i64, publish, 0
+            ).to(future_inputs.dtype.element_ty)
             tl.store(
-                future_inputs + slot * future_stride0 + col * future_stride1,
+                future_inputs
+                + slot * future_stride0_i64
+                + col_i64 * future_stride1_i64,
                 next_token,
                 publish,
             )

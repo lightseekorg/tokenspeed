@@ -29,6 +29,7 @@ forwards dispatch per layer id.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import torch
@@ -69,6 +70,10 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = set(full_attn_layers)
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        self._cached_child_slot_tables: (
+            tuple[Mapping[str, object], Mapping[str, object]] | None
+        ) = None
+        self._cached_merged_slot_tables: Mapping[str, object] = MappingProxyType({})
         self._init_pool_binding()
 
     # The MLA full-attention sub-backend owns the spec-decode token width and
@@ -272,9 +277,16 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_backend.init_forward_metadata(*args, **kwargs)
         self.linear_attn_backend.init_forward_metadata(*args, **kwargs)
 
+    def _publish_cache_pool(self, cache_pool) -> None:
+        super()._publish_cache_pool(cache_pool)
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
+
     def init_cuda_graph_state(self, max_bs: int, **kwargs):
         # Both children are runner-facing nodes whose init_cuda_graph_state
         # absorbs the runner extras (cache_group_specs, ...) through **kwargs.
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
         self.full_attn_backend.init_cuda_graph_state(max_bs, **kwargs)
         self.linear_attn_backend.init_cuda_graph_state(max_bs, **kwargs)
 
@@ -321,6 +333,95 @@ class HybridLinearAttnBackend(AttentionBackend):
         # its side stream overlaps with full-attention and draft metadata prep.
         self.linear_attn_backend.refresh_decode_metadata(*args, **kwargs)
         self.full_attn_backend.refresh_decode_metadata(*args, **kwargs)
+
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """Require both children to support the captured prologue."""
+        return (
+            self.full_attn_backend.supports_in_graph_decode_refresh()
+            and self.linear_attn_backend.supports_in_graph_decode_refresh()
+        )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh recurrent and paged metadata for the same live rows."""
+        self.linear_attn_backend.refresh_decode_metadata_in_graph(
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            stopped=stopped,
+        )
+        self.full_attn_backend.refresh_decode_metadata_in_graph(
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            stopped=stopped,
+        )
+
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Collect staging constraints from each cache owner."""
+        return tuple(
+            group
+            for backend in self.child_backends()
+            for group in backend.atomic_incremental_table_groups()
+        )
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind each child's live state views for host publication."""
+        for backend in self.child_backends():
+            backend.prepare_host_state_commit_after_graph_replay(
+                bs=bs,
+                padded_bs=padded_bs,
+                req_pool_indices=req_pool_indices,
+                actual_bs_dev=actual_bs_dev,
+            )
+
+    def prepare_incremental_decode_tables(self, forward_op, admission_ids):
+        """Merge the paged and recurrent views for this batch."""
+        full_tables = self.full_attn_backend.prepare_incremental_decode_tables(
+            forward_op, admission_ids
+        )
+        linear_tables = (
+            self.linear_attn_backend.prepare_incremental_decode_tables(
+                forward_op, admission_ids
+            )
+            if isinstance(self.linear_attn_backend, AttentionBackend)
+            else MappingProxyType({})
+        )
+        cached = self._cached_child_slot_tables
+        if (
+            cached is not None
+            and full_tables is cached[0]
+            and linear_tables is cached[1]
+        ):
+            return self._cached_merged_slot_tables
+        merged = dict(full_tables)
+        merged.update(linear_tables)
+        if isinstance(full_tables, MappingProxyType) and isinstance(
+            linear_tables, MappingProxyType
+        ):
+            proxy = MappingProxyType(merged)
+            self._cached_child_slot_tables = (full_tables, linear_tables)
+            self._cached_merged_slot_tables = proxy
+            return proxy
+        self._cached_child_slot_tables = None
+        self._cached_merged_slot_tables = MappingProxyType({})
+        return merged
 
     def arm_async_decode_prep(self) -> None:
         self.linear_attn_backend.arm_async_decode_prep()
@@ -472,6 +573,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         return TreeSupport(verify_blocker=None, draft_blocker=None)
 
     def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Delegate verify publication to the recurrent state owner."""
         return self.linear_attn_backend.prepare_graph_state_commit(bs)
 
     def commit_state_after_acceptance(

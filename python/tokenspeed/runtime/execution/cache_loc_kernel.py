@@ -229,11 +229,280 @@ def fused_decode_input_prep(
 
 @triton.jit(
     do_not_specialize=[
+        "actual_bs",
+        "use_actual_bs_ptr",
+        "padded_bs",
+        "clear_bs",
+        "clear_tokens",
+        "clear_input_lengths",
+        "clear_mrope_tokens",
+        "input_ids_clear_start",
+        "uniform_input_length",
+        "req_pool_padding_slot",
+        "state_write_padding_slot",
+        "mrope_row_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "req_pool_indices_ptr",
+        "valid_cache_lengths_ptr",
+        "positions_ptr",
+        "seq_lens_out_ptr",
+        "state_write_req_pool_indices_out_ptr",
+        "input_lengths_out_ptr",
+        "input_ids_ptr",
+        "mrope_positions_ptr",
+        "mrope_position_deltas_ptr",
+        "actual_bs_ptr",
+    ],
+)
+def fused_decode_input_prep_padded_kernel(
+    req_pool_indices_ptr,  # [max_bs] int64 (live [:actual_bs], padded in place)
+    valid_cache_lengths_ptr,  # [req_pool_size+1] int32
+    positions_ptr,  # [max_num_tokens] int64
+    seq_lens_out_ptr,  # [max_bs] int32
+    state_write_req_pool_indices_out_ptr,  # [max_bs] int64
+    input_lengths_out_ptr,  # [max_num_tokens] int32
+    input_ids_ptr,  # [max_num_tokens] int32
+    mrope_positions_ptr,  # [3, max_num_tokens] int64
+    mrope_position_deltas_ptr,  # [max_bs] int64 or None
+    actual_bs_ptr,  # [1] int32 device scalar (unread when use_actual_bs_ptr == 0)
+    actual_bs,
+    use_actual_bs_ptr,
+    padded_bs,
+    clear_bs,
+    clear_tokens,
+    clear_input_lengths,
+    clear_mrope_tokens,
+    input_ids_clear_start,
+    uniform_input_length,
+    req_pool_padding_slot,
+    state_write_padding_slot,
+    mrope_row_stride,
+    BLOCK_SIZE: tl.constexpr,
+    ENABLE_PDL: tl.constexpr,
+):
+    """Fuse uniform decode input prep, padding-tail scrub, and graph padding.
+
+    Replaces ``fused_decode_input_prep`` + ``_pad_tape`` (H2D + kernel) +
+    ``_pad_graph_inputs`` (2 fills) with one launch. When ``use_actual_bs_ptr``
+    is non-zero, reads the live batch size from ``actual_bs_ptr`` so one
+    captured graph serves any ``actual_bs <= padded_bs`` (including idle 0).
+    When ``mrope_positions_ptr`` and ``mrope_position_deltas_ptr`` are both
+    provided, writes ``mrope_positions[0..2, t] = pos[t] + delta[row]`` for
+    live tokens and zeros padded/tail rows in the same launch.
+    """
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_wait()
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+
+    padded_bs_i64 = tl.cast(padded_bs, tl.int64)
+    if use_actual_bs_ptr != 0:
+        actual_bs_i64 = tl.minimum(
+            padded_bs_i64, tl.maximum(tl.load(actual_bs_ptr).to(tl.int64), 0)
+        )
+    else:
+        actual_bs_i64 = tl.cast(actual_bs, tl.int64)
+    clear_bs_i64 = tl.cast(clear_bs, tl.int64)
+    clear_tokens_i64 = tl.cast(clear_tokens, tl.int64)
+    clear_il_i64 = tl.cast(clear_input_lengths, tl.int64)
+    clear_mrope_i64 = tl.cast(clear_mrope_tokens, tl.int64)
+    ids_clear_start_i64 = tl.cast(input_ids_clear_start, tl.int64)
+    width_i64 = tl.cast(uniform_input_length, tl.int64)
+    live_tokens = actual_bs_i64 * width_i64
+
+    # Request-level buffers: [0, actual_bs) live, [actual_bs, clear_bs) padded/cleared.
+    in_req = offs < clear_bs_i64
+    in_live_req = offs < actual_bs_i64
+    pool_idx = tl.load(req_pool_indices_ptr + offs, mask=in_live_req, other=0).to(
+        tl.int64
+    )
+    cache_start = tl.load(valid_cache_lengths_ptr + pool_idx, mask=in_live_req, other=0)
+    pad_seq_val = tl.where(
+        offs < padded_bs_i64,
+        tl.cast(uniform_input_length, cache_start.dtype),
+        1,
+    )
+    seq_val = tl.where(
+        in_live_req,
+        cache_start + tl.cast(uniform_input_length, cache_start.dtype),
+        pad_seq_val,
+    )
+    tl.store(seq_lens_out_ptr + offs, seq_val, mask=in_req)
+    sw_val = tl.where(
+        in_live_req, pool_idx, tl.cast(state_write_padding_slot, tl.int64)
+    )
+    tl.store(state_write_req_pool_indices_out_ptr + offs, sw_val, mask=in_req)
+
+    # Graph padding slots in [actual_bs, padded_bs) and 0-tail in [padded_bs, clear_bs).
+    # Disjoint from live indices [0, actual_bs) read below.
+    in_pad_req = in_req & ~in_live_req
+    rp_pad = tl.where(offs < padded_bs_i64, tl.cast(req_pool_padding_slot, tl.int64), 0)
+    tl.store(req_pool_indices_ptr + offs, rp_pad, mask=in_pad_req)
+
+    # input_lengths_buf: [0, actual_bs) = width, [actual_bs, clear_input_lengths) = 0.
+    in_il = offs < clear_il_i64
+    il_val = tl.where(in_live_req, uniform_input_length, 0)
+    tl.store(input_lengths_out_ptr + offs, il_val, mask=in_il)
+
+    # Token-level buffers: positions [0, live_tokens) live, [live_tokens, clear_tokens) = 0;
+    # input_ids [input_ids_clear_start, clear_tokens) = 1.
+    in_tok = offs < clear_tokens_i64
+    tok_live = offs < live_tokens
+    tok_row = offs // width_i64
+    tok_col = offs - tok_row * width_i64
+    safe_tok_row = tl.where(tok_live, tok_row, 0)
+    t_pool = tl.load(req_pool_indices_ptr + safe_tok_row, mask=tok_live, other=0).to(
+        tl.int64
+    )
+    t_start = tl.load(valid_cache_lengths_ptr + t_pool, mask=tok_live, other=0).to(
+        tl.int64
+    )
+    pos_val = tl.where(tok_live, t_start + tok_col, 0)
+    tl.store(positions_ptr + offs, pos_val, mask=in_tok)
+
+    clear_id_mask = (offs >= ids_clear_start_i64) & in_tok
+    tl.store(input_ids_ptr + offs, 1, mask=clear_id_mask)
+
+    if mrope_positions_ptr is not None and mrope_position_deltas_ptr is not None:
+        mrope_delta = tl.load(
+            mrope_position_deltas_ptr + safe_tok_row, mask=tok_live, other=0
+        ).to(tl.int64)
+        mrope_val = tl.where(tok_live, pos_val + mrope_delta, 0)
+        mrope_end = tl.maximum(clear_tokens_i64, clear_mrope_i64)
+        mrope_mask = offs < mrope_end
+        stride_i64 = tl.cast(mrope_row_stride, tl.int64)
+        tl.store(mrope_positions_ptr + offs, mrope_val, mask=mrope_mask)
+        tl.store(mrope_positions_ptr + stride_i64 + offs, mrope_val, mask=mrope_mask)
+        tl.store(
+            mrope_positions_ptr + 2 * stride_i64 + offs, mrope_val, mask=mrope_mask
+        )
+    elif mrope_positions_ptr is not None:
+        if clear_mrope_i64 > live_tokens:
+            mrope_mask = (offs >= live_tokens) & (offs < clear_mrope_i64)
+            stride_i64 = tl.cast(mrope_row_stride, tl.int64)
+            tl.store(mrope_positions_ptr + offs, 0, mask=mrope_mask)
+            tl.store(mrope_positions_ptr + stride_i64 + offs, 0, mask=mrope_mask)
+            tl.store(mrope_positions_ptr + 2 * stride_i64 + offs, 0, mask=mrope_mask)
+
+    if ENABLE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def fused_decode_input_prep_padded(
+    *,
+    req_pool_indices: torch.Tensor,
+    valid_cache_lengths: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    state_write_req_pool_indices: torch.Tensor,
+    input_lengths: torch.Tensor,
+    input_ids: torch.Tensor,
+    mrope_positions: torch.Tensor,
+    actual_bs: int,
+    padded_bs: int,
+    clear_bs: int,
+    clear_tokens: int,
+    clear_input_lengths: int,
+    clear_mrope_tokens: int,
+    input_ids_clear_start: int,
+    uniform_input_length: int,
+    req_pool_padding_slot: int,
+    state_write_padding_slot: int,
+    actual_bs_dev: torch.Tensor | None = None,
+    mrope_position_deltas: torch.Tensor | None = None,
+) -> None:
+    """One launch for uniform decode input prep, padding scrub, and graph padding.
+
+    When ``actual_bs_dev`` is supplied (a 1-element int32 device tensor), the
+    kernel reads the live batch size from device memory instead of scalar
+    ``actual_bs``. When ``mrope_position_deltas`` is supplied (a 1D int64
+    device tensor of per-request deltas), the kernel populates all three rows
+    of ``mrope_positions`` with ``pos + delta`` for live rows and zeros padded
+    and tail rows in the same launch.
+    """
+    if not 0 <= actual_bs <= padded_bs:
+        raise ValueError(
+            f"Expected 0 <= actual_bs <= padded_bs, got {actual_bs}, {padded_bs}"
+        )
+    max_elems = max(clear_bs, clear_tokens, clear_input_lengths, clear_mrope_tokens)
+    if max_elems == 0 or uniform_input_length <= 0:
+        return
+    if actual_bs_dev is not None:
+        if (
+            actual_bs_dev.dtype != torch.int32
+            or actual_bs_dev.numel() != 1
+            or actual_bs_dev.device != req_pool_indices.device
+        ):
+            raise ValueError(
+                "actual_bs_dev must be a 1-element int32 tensor on req_pool_indices' device"
+            )
+        actual_bs_ptr = actual_bs_dev
+        use_actual_bs_ptr = 1
+    else:
+        actual_bs_ptr = seq_lens
+        use_actual_bs_ptr = 0
+    if mrope_position_deltas is not None:
+        if (
+            mrope_position_deltas.ndim != 1
+            or mrope_position_deltas.dtype != torch.int64
+            or not mrope_position_deltas.is_contiguous()
+            or mrope_position_deltas.device != req_pool_indices.device
+        ):
+            raise ValueError(
+                "mrope_position_deltas must be a contiguous 1D int64 tensor "
+                "on req_pool_indices' device"
+            )
+        if (
+            mrope_positions.ndim != 2
+            or mrope_positions.shape[0] != 3
+            or mrope_positions.stride(1) != 1
+        ):
+            raise ValueError(
+                "mrope_positions must have shape (3, N) with contiguous rows"
+            )
+    BLOCK_SIZE = 128
+    grid = (triton.cdiv(max_elems, BLOCK_SIZE),)
+    use_pdl = pdl_enabled() and req_pool_indices.is_cuda
+    launch_kwargs = {"launch_pdl": True} if use_pdl else {}
+    fused_decode_input_prep_padded_kernel[grid](
+        req_pool_indices,
+        valid_cache_lengths,
+        positions,
+        seq_lens,
+        state_write_req_pool_indices,
+        input_lengths,
+        input_ids,
+        mrope_positions,
+        mrope_position_deltas,
+        actual_bs_ptr,
+        actual_bs,
+        use_actual_bs_ptr,
+        padded_bs,
+        clear_bs,
+        clear_tokens,
+        clear_input_lengths,
+        clear_mrope_tokens,
+        input_ids_clear_start,
+        uniform_input_length,
+        req_pool_padding_slot,
+        state_write_padding_slot,
+        mrope_positions.stride(0),
+        BLOCK_SIZE=BLOCK_SIZE,
+        ENABLE_PDL=use_pdl,
+        **launch_kwargs,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
         "batch_size",
         "width",
         "src_row_stride",
         "input_vocab_limit",
         "draft_vocab_limit",
+        "padding_index",
+        "pad_token_id",
     ],
     do_not_specialize_on_alignment=["out_ptr"],
 )
@@ -246,13 +515,17 @@ def gather_decode_input_ids_kernel(
     src_row_stride,
     input_vocab_limit,
     draft_vocab_limit,
+    padding_index,
+    pad_token_id,
     BLOCK_TOKENS: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
 ):
     """Gather decode input IDs from ``future_input_map`` and clamp in one launch.
 
     Column 0 is clamped to ``[0, input_vocab_limit]``; draft columns (``col >= 1``)
-    are clamped to ``[0, draft_vocab_limit]``.
+    are clamped to ``[0, draft_vocab_limit]``. Rows whose slot equals
+    ``padding_index`` (when non-negative) write ``pad_token_id`` without
+    dereferencing ``future_input_map``.
     """
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -264,10 +537,14 @@ def gather_decode_input_ids_kernel(
     row = offs // width_i64
     col = offs - row * width_i64
     pool_idx = tl.load(req_pool_indices_ptr + row, mask=mask, other=0).to(tl.int64)
-    src_idx = pool_idx * tl.cast(src_row_stride, tl.int64) + col
-    tok = tl.load(future_input_map_ptr + src_idx, mask=mask, other=0)
+    pad_idx_i64 = tl.cast(padding_index, tl.int64)
+    is_pad = (pad_idx_i64 >= 0) & (pool_idx == pad_idx_i64)
+    safe_pool = tl.where(is_pad, 0, pool_idx)
+    src_idx = safe_pool * tl.cast(src_row_stride, tl.int64) + col
+    tok = tl.load(future_input_map_ptr + src_idx, mask=mask & ~is_pad, other=0)
     upper = tl.where(col == 0, input_vocab_limit, draft_vocab_limit).to(tok.dtype)
     tok = tl.minimum(tl.maximum(tok, 0), upper)
+    tok = tl.where(is_pad, tl.cast(pad_token_id, tok.dtype), tok)
     tl.store(out_ptr + offs, tok, mask=mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -280,6 +557,8 @@ def gather_decode_input_ids(
     *,
     input_vocab_size: int,
     vocab_size: int,
+    padding_index: int | None = None,
+    pad_token_id: int = 1,
 ) -> None:
     """Gather and clamp pure-decode input IDs in a single kernel launch."""
     batch_size = req_pool_indices.shape[0]
@@ -298,6 +577,7 @@ def gather_decode_input_ids(
         )
     input_vocab_limit = max(input_vocab_size - 1, 0)
     draft_vocab_limit = max(min(vocab_size, input_vocab_size) - 1, 0)
+    pad_idx = -1 if padding_index is None else int(padding_index)
     BLOCK_TOKENS = 128
     grid = (triton.cdiv(total_tokens, BLOCK_TOKENS),)
     use_pdl = pdl_enabled() and out.is_cuda
@@ -311,6 +591,8 @@ def gather_decode_input_ids(
         future_input_map.stride(0),
         input_vocab_limit,
         draft_vocab_limit,
+        pad_idx,
+        int(pad_token_id),
         BLOCK_TOKENS=BLOCK_TOKENS,
         ENABLE_PDL=use_pdl,
         **launch_kwargs,

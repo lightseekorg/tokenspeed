@@ -623,6 +623,29 @@ class CachePoolBinding:
         """
 
 
+@dataclass(frozen=True, slots=True)
+class GraphCommitBinding:
+    """Identify a captured publication by backend generation and bucket."""
+
+    generation: int
+    bs: int
+
+    def check_generation(self, generation: int) -> None:
+        """Reject a writer whose tables have been replaced."""
+        if generation != self.generation:
+            raise RuntimeError(
+                "GraphStateCommit binding is stale after backend rebind or reset"
+            )
+
+    def check_acceptance(self, generation: int, accepted_lengths: torch.Tensor) -> None:
+        """Require one final count for each row in the captured bucket."""
+        self.check_generation(generation)
+        if accepted_lengths.shape != (self.bs,):
+            raise ValueError(
+                f"expected {self.bs} accepted lengths, got {accepted_lengths.shape}"
+            )
+
+
 class GraphStateCommit(Protocol):
     """A target state commit owned by one captured decode graph."""
 
@@ -964,6 +987,27 @@ class AttentionBackend(CachePoolBinding, ABC):
             f"{type(self).__name__} must implement refresh_decode_metadata"
         )
 
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """Whether this backend can refresh pure-decode metadata inside the forward/graph."""
+        return False
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh pure-decode metadata in place inside ``_forward_step`` / CUDA graph.
+
+        Reads persistent slot-indexed tables and device-resident ``actual_bs_dev``
+        so one captured graph for ``padded_bs`` serves any live batch size
+        ``0 <= actual_bs <= padded_bs`` without host-side pre-graph launches.
+        """
+        raise NotImplementedError
+
     def arm_async_decode_prep(self) -> None:
         """Allow the next ``refresh_decode_metadata`` to overlap async prep work.
 
@@ -1204,6 +1248,20 @@ class AttentionBackend(CachePoolBinding, ABC):
 
     def register_step_counter(self, step_counter: StepCounter) -> None:
         self.step_counter = step_counter
+
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Return sets of cache groups that must use the same staging path."""
+        return ()
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind live rows for host publication when replay owns only refresh."""
 
     def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
         """Optionally take over the entire post-acceptance step for this graph.

@@ -69,6 +69,8 @@ from tokenspeed.runtime.engine import rank_setup  # noqa: E402
 from tokenspeed.runtime.engine import rust_host, zmq_wire  # noqa: E402
 from tokenspeed.runtime.engine.io_struct import (  # noqa: E402
     MsgpackEncoder,
+    ProfileReq,
+    ProfileReqType,
     TokenizedGenerateReqInput,
 )
 from tokenspeed.runtime.engine.profiler import Profiler  # noqa: E402
@@ -1356,6 +1358,7 @@ class _CpuExecutor:
         self.idle_forwards: list = []
         self.logprob_plans: list = []
         self.history_seeds: list = []
+        self.grammar_inputs: list = []
 
     def execute_forward_op(self, forward_op, sampling_params_list, **kwargs):
         rows = len(forward_op.request_ids)
@@ -1373,6 +1376,7 @@ class _CpuExecutor:
             )
         )
         self.history_seeds.append(kwargs["request_history_seeds"])
+        self.grammar_inputs.append(kwargs["grammar_inputs"])
         plan = kwargs["input_logprob_plan"]
         sampled_top_k = kwargs["sampled_top_k"]
         self.logprob_plans.append((plan, sampled_top_k))
@@ -1528,9 +1532,11 @@ def test_the_data_plane_runs_a_plan_with_the_admitted_requests(
 
     assert pending is not None
     completed = plane.complete(pending)
+    assert completed[0].tolist() == [100]
+    assert completed[1].tolist() == [1]
     assert completed[2].tolist() == [-0.5]
     # The stand-in executor reports no request ends.
-    assert completed[:2] + completed[3:] == ([100], [1]) + (None,) * 8
+    assert completed[3:] == (None,) * 8
     ((rids, sampling_params, stop_criteria),) = executor.forwards
     assert rids == ["r1"]
     assert sampling_params == [params]
@@ -1702,7 +1708,7 @@ def test_a_data_parallel_forward_carries_every_ranks_batch(executor):
         None,
     )
 
-    assert plane.complete(pending)[0] == [100]
+    assert plane.complete(pending)[0].tolist() == [100]
     (metadata,) = executor.dp_metadata
     assert not metadata.prompt_logprob_ranks
     assert metadata.global_num_tokens == [3, 0]
@@ -1917,7 +1923,7 @@ def test_a_forward_lands_once_and_counts_toward_a_profile_at_its_note(executor):
         _plan_with_one_request("r1"), None, None, None, (None, 0), None
     )
 
-    assert profiled.complete(launched)[0] == [100]
+    assert profiled.complete(launched)[0].tolist() == [100]
     assert launched.results.copy_event.waits == 1
     with pytest.raises(RuntimeError, match="exactly once"):
         profiled.complete(launched)
@@ -2013,3 +2019,221 @@ def test_reused_external_id_binds_the_new_admissions_stops(executor):
         scheduler.next_execution_plan()
         assert scheduler.request_token_size("reused") == -1
         plane.release(["reused"])
+
+
+def test_profiler_active_tracks_step_counts_delayed_start_and_stages(
+    executor, tmp_path
+):
+    """``profiler_active`` stays false when idle, tracks delayed start and
+    auto-stop, and preserves exact ``start_step`` counts after skipped steps."""
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    plane.admit([("r1", 1, msgspec.msgpack.encode(_resolved("r1")), [], 11, None)])
+    assert not plane.profiler_active()
+
+    # Five committed forwards were elided while profiling was off.
+    plane.advance_profiler_steps(5)
+    assert plane._profiler.forward_ct == 5
+    assert not plane.profiler_active()
+
+    # Delayed start at step 7 for 2 steps (activities=[] avoids CUPTI in CPU test).
+    start_payload = zmq_wire.encode(
+        ProfileReq(
+            type=ProfileReqType.START_PROFILE,
+            output_dir=str(tmp_path),
+            start_step=7,
+            num_steps=2,
+            activities=[],
+        )
+    )
+    ok, _ = plane.profile(start_payload)
+    assert ok
+    assert plane._profiler.profiler_start_forward_ct == 7
+    assert plane._profiler.profiler_target_forward_ct == 9
+    assert plane.profiler_active()
+
+    launched = plane.execute(
+        _plan_with_one_request("r1"), None, None, None, (None, 0), None
+    )
+    plane.complete(launched)
+    # Step 6: still waiting for start_step == 7.
+    plane.note_committed(launched)
+    assert plane._profiler.forward_ct == 6
+    assert plane.profiler_active()
+    # Step 7: hits start_step == 7 (activities=[] keeps profile_in_progress False,
+    # so once start_step is reached no further committed wakeups are needed).
+    plane.note_committed(launched)
+    assert plane._profiler.forward_ct == 7
+    assert not plane.profiler_active()
+
+    # note_committed_mode preserves ForwardMode accounting when the handle was dropped early.
+    plane.note_committed_mode(0, 1)
+    assert plane._profiler.forward_ct == 8
+
+    # Active immediate profile with num_steps=2 stays active until auto-stop.
+    plane._profiler.init_profiler()
+    plane._profiler.profiler_output_dir = str(tmp_path)
+    plane._profiler.profile_in_progress = True
+    plane._profiler.profiler_activities = []
+    plane._profiler.profiler_target_forward_ct = plane._profiler.forward_ct + 2
+    assert plane.profiler_active()
+    plane.note_committed(launched)
+    assert plane.profiler_active()
+    plane.note_committed(launched)
+    assert not plane.profiler_active()
+
+    # Stage-based profile stays active until both prefill and decode targets complete.
+    plane._profiler.init_profiler()
+    stage_payload = zmq_wire.encode(
+        ProfileReq(
+            type=ProfileReqType.START_PROFILE,
+            output_dir=str(tmp_path),
+            num_steps=1,
+            activities=[],
+            profile_by_stage=True,
+        )
+    )
+    ok, _ = plane.profile(stage_payload)
+    assert ok
+    assert plane.profiler_active()
+    # 2 extend forwards exhaust prefill (ct goes 0->1->2 > target 1).
+    plane._profiler.note_forward(ForwardMode.EXTEND)
+    plane._profiler.note_forward(ForwardMode.EXTEND)
+    assert plane.profiler_active()
+    # 2 decode forwards exhaust decode (ct goes 0->1->2 > target 1).
+    plane._profiler.note_forward(ForwardMode.DECODE)
+    assert plane.profiler_active()
+    plane._profiler.note_forward(ForwardMode.DECODE)
+    assert not plane.profiler_active()
+
+
+def test_execute_reads_forward_op_vectors_once_and_invalidates_batch_cache(executor):
+    """Steady-state decode reuses cached per-request metadata and avoids
+    redundant nanobind vector reads, while admit/release invalidate the cache."""
+    plane = _data_plane(DeviceHandle(executor, fence_l2_transfers_before_forward=False))
+    params_v1 = _resolved("r1", temperature=0.0, max_new_tokens=8, stop_token_ids={9})
+    plane.admit([("r1", 10, msgspec.msgpack.encode(params_v1), [9], 11, None)])
+
+    class _CountingForwardOp:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+            self.request_ids_reads = 0
+            self.pool_indices_reads = 0
+            self.num_extends_calls = 0
+
+        @property
+        def request_ids(self):
+            self.request_ids_reads += 1
+            return list(self._wrapped.request_ids)
+
+        @property
+        def request_pool_indices(self):
+            self.pool_indices_reads += 1
+            return list(self._wrapped.request_pool_indices)
+
+        def num_extends(self):
+            self.num_extends_calls += 1
+            return 0
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    class _PlanWrapper:
+        def __init__(self, plan, wrapped_op):
+            self._plan = plan
+            self.forward = [wrapped_op]
+            self.cache = []
+            self.aborts = []
+
+        def __getattr__(self, name):
+            return getattr(self._plan, name)
+
+    raw_plan = _plan_with_one_request("r1")
+    for _ in range(2):
+        op = _CountingForwardOp(raw_plan.forward[0])
+        pending = plane.execute(
+            _PlanWrapper(raw_plan, op), None, None, None, (None, 0), None
+        )
+        assert pending is not None
+        assert pending.forward_mode == ForwardMode.DECODE
+        # HostDataPlane.execute reads request_ids once (the stand-in executor
+        # reads it twice more inside execute_forward_op).
+        assert op.request_ids_reads == 3
+        assert op.num_extends_calls == 1
+        assert op.pool_indices_reads == 1  # only executor's bind_stop_criteria
+        plane.complete(pending)
+
+    # Attaching a grammar after a batch-cache hit must be picked up on the
+    # next execute() without clearing the cached admission metadata.
+    import ctypes
+
+    freed_handles: list[int] = []
+    free_cb = ctypes.PYFUNCTYPE(None, ctypes.c_uint64)(freed_handles.append)
+    noop_u64 = ctypes.PYFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)(lambda h: 0)
+    noop_u64_i32 = ctypes.PYFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32)(
+        lambda h, t: 0
+    )
+    noop_fill = ctypes.PYFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int32,
+    )(lambda *args: 0)
+    noop_tree = ctypes.PYFUNCTYPE(
+        ctypes.c_int32,
+        ctypes.c_uint64,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+        ctypes.c_size_t,
+        ctypes.c_int64,
+    )(lambda *args: 0)
+    plane.set_grammar_entries(
+        [
+            ("is_terminated", ctypes.cast(noop_u64, ctypes.c_void_p).value),
+            ("accept_token", ctypes.cast(noop_u64_i32, ctypes.c_void_p).value),
+            ("rollback", ctypes.cast(noop_u64_i32, ctypes.c_void_p).value),
+            ("fill_bitmask", ctypes.cast(noop_fill, ctypes.c_void_p).value),
+            ("traverse_draft_tree", ctypes.cast(noop_tree, ctypes.c_void_p).value),
+            ("free", ctypes.cast(free_cb, ctypes.c_void_p).value),
+        ]
+    )
+    plane.attach_grammars([("r1", 77, [9])])
+    op_grammar = _CountingForwardOp(raw_plan.forward[0])
+    pending = plane.execute(
+        _PlanWrapper(raw_plan, op_grammar), None, None, [True], (None, 0), None
+    )
+    assert pending is not None
+    plane.complete(pending)
+    assert executor.grammar_inputs[-1] is not None
+    assert executor.grammar_inputs[-1].grammars[0].handle == 77
+    assert executor.grammar_inputs[-1].advance_mask == [True]
+
+    # Re-admitting the same rid with a new admission/params must invalidate the cache.
+    plane.release(["r1"])
+    assert freed_handles == [77]
+    params_v2 = _resolved("r1", temperature=0.5, max_new_tokens=4, stop_token_ids={7})
+    plane.admit([("r1", 20, msgspec.msgpack.encode(params_v2), [7], 15, None)])
+    op_v2 = _CountingForwardOp(raw_plan.forward[0])
+    pending = plane.execute(
+        _PlanWrapper(raw_plan, op_v2), None, None, None, (None, 0), None
+    )
+    assert pending is not None
+    plane.complete(pending)
+    _, last_params, last_stops = executor.forwards[-1]
+    assert last_params == [params_v2]
+    assert last_stops == (StopCriteria(stop_token_ids=(7,), token_limit=15),)
+
+    # Re-entering extend under deferred recurrent state clears any stale replay_slot.
+    deferred_plane = _data_plane(
+        DeviceHandle(executor, fence_l2_transfers_before_forward=False),
+        defer_recurrent_state=True,
+    )
+    deferred_plane.admit([("r1", 30, msgspec.msgpack.encode(params_v2), [7], 15, None)])
+    deferred_plane._requests["r1"].replay_slot = 3
+    extend_pending = deferred_plane.execute(raw_plan, None, None, None, (None, 0), None)
+    assert extend_pending is not None
+    deferred_plane.complete(extend_pending)
+    assert deferred_plane._requests["r1"].replay_slot is None

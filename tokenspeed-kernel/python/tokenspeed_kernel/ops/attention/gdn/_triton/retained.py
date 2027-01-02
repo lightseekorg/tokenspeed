@@ -707,12 +707,31 @@ def gdn_retained_prefill_kernel(
 @triton.jit(
     do_not_specialize=[
         "batch",
+        "source_stride",
+        "copy_slots",
+        "use_actual_bs_ptr",
+        "mask_zero_counts",
         "slot_count",
         "request_count",
         "read_stride",
         "write_stride",
     ],
-    do_not_specialize_on_alignment=["accepted", "request_slots"],
+    do_not_specialize_on_alignment=[
+        "slots",
+        "source_slots",
+        "actual_bs_dev",
+        "read_pages",
+        "write_pages",
+        "request_slots",
+        "stopped",
+        "accepted",
+        "prepared_lengths",
+        "prepared_heads",
+        "selected_rows",
+        "selected_lens",
+        "selected_heads",
+        "selected_count",
+    ],
 )
 def gdn_retained_round_select_kernel(
     slot_state,
@@ -728,6 +747,12 @@ def gdn_retained_round_select_kernel(
     selected_lens,
     selected_heads,
     selected_count,
+    source_slots,
+    actual_bs_dev,
+    source_stride,
+    copy_slots,
+    use_actual_bs_ptr,
+    mask_zero_counts,
     batch,
     slot_count,
     request_count,
@@ -745,13 +770,20 @@ def gdn_retained_round_select_kernel(
     """Update per-row retained metadata and compact rows needing dense folding."""
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
+    live_batch = batch
+    if use_actual_bs_ptr:
+        live_batch = tl.maximum(0, tl.minimum(batch, tl.load(actual_bs_dev)))
     count = tl.full((), 0, tl.int32)
     groups = tl.arange(0, GROUP_BLOCK).to(tl.int64)
     gmask = groups < GROUPS
     for first in range(tl.cdiv(batch, BLOCK)):
         row = first.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-        valid = row < batch
-        slot = tl.load(slots + row, valid, 0).to(tl.int64)
+        valid = row < live_batch
+        if copy_slots:
+            slot = tl.load(source_slots + row * source_stride, valid, 0).to(tl.int64)
+            tl.store(slots + row, slot, row < batch)
+        else:
+            slot = tl.load(slots + row, valid, 0).to(tl.int64)
         owned = valid & (slot > 0) & (slot < slot_count - 1)
         w_pages = tl.load(
             write_pages + groups[:, None] * write_stride + row[None, :],
@@ -762,15 +794,15 @@ def gdn_retained_round_select_kernel(
             request = tl.load(request_slots + row, valid, 0).to(tl.int64)
             owned &= (request > 0) & (request < request_count - 1)
             ended = tl.load(stopped + request, owned, False)
-            acc_val = tl.load(accepted + row, valid, 1)
-            keep_n = tl.maximum(1, tl.minimum(WIDTH, acc_val))
+            acc_val = tl.load(accepted + row, valid, 0)
+            keep_n = tl.maximum(1, tl.minimum(WIDTH, acc_val)).to(tl.int32)
             length = tl.load(prepared_lengths + row, valid, 0) + keep_n
             prev_head = tl.load(prepared_heads + row, valid, 0)
             head = (tl.where(prev_head > 0, prev_head - 1, TAPS) + keep_n) % (
                 WIDTH + TAPS
             ) + 1
             any_pos = tl.sum((w_pages > 0).to(tl.int32), axis=0) > 0
-            pub = owned & any_pos
+            pub = owned & any_pos & ((mask_zero_counts == 0) | (acc_val > 0))
             tl.store(slot_state + slot * 2, tl.where(ended, 0, length), pub)
             tl.store(slot_state + slot * 2 + 1, tl.where(ended, 0, head), pub)
             keep_row = pub & ended
@@ -780,8 +812,8 @@ def gdn_retained_round_select_kernel(
             cnt = tl.load(slot_state + slot * 2, owned, 0)
             head = tl.load(slot_state + slot * 2 + 1, owned, 0)
             overflow = cnt > CAPACITY - WIDTH
-            tl.store(prepared_lengths + row, tl.where(overflow, 0, cnt), valid)
-            tl.store(prepared_heads + row, head, valid)
+            tl.store(prepared_lengths + row, tl.where(overflow, 0, cnt), row < batch)
+            tl.store(prepared_heads + row, head, row < batch)
             r_pages = tl.load(
                 read_pages + groups[:, None] * read_stride + row[None, :],
                 gmask[:, None] & valid[None, :],
@@ -818,6 +850,14 @@ def gdn_retained_round_select_kernel(
         "write_stride",
         "record_slot_stride",
         "record_layer_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "slots",
+        "read_pages",
+        "write_pages",
+        "selected_rows",
+        "selected_lens",
+        "selected_count",
     ],
 )
 def gdn_retained_round_head_fold_kernel(
@@ -949,6 +989,15 @@ def gdn_retained_round_head_fold_kernel(
         "record_layer_stride",
         "ring_slot_stride",
         "ring_layer_stride",
+    ],
+    do_not_specialize_on_alignment=[
+        "slots",
+        "read_pages",
+        "write_pages",
+        "selected_rows",
+        "selected_lens",
+        "selected_heads",
+        "selected_count",
     ],
 )
 def gdn_retained_round_compact_tile_kernel(

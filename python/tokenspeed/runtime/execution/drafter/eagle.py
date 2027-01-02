@@ -212,6 +212,19 @@ class Eagle(HiddenStateDrafter):
 
     supports_request_token_history = True
 
+    @property
+    def supports_in_graph_decode_refresh(self) -> bool:
+        # Exact-type opt-in so unaudited subclasses (e.g. Eagle4 / EagleHarness)
+        # keep their existing host metadata refresh path.
+        return type(self) is Eagle
+
+    @property
+    def supports_concurrent_state_commit(self) -> bool:
+        # Exact-type opt-in: Eagle reads only target hidden states, verified
+        # tokens, and its own draft backend/cache, disjoint from target state
+        # commit scratch and slabs.
+        return type(self) is Eagle
+
     def __init__(
         self,
         spec_num_tokens: int,

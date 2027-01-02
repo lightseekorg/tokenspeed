@@ -564,20 +564,26 @@ class MHAAttnBackend(PagedAttentionBackend):
     def decode_buffer_targets(
         self, bs: int
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        if self.block_decode_active:
+        if self.seq_lens_buf is None or self.page_table_buf is None:
             return None
-        return self.seq_lens_buf[:bs], self.page_table_buf[:bs]
+        entries = bs * self.decode_buffer_repeat
+        return self.seq_lens_buf[:entries], self.page_table_buf[:entries]
+
+    @property
+    def decode_buffer_repeat(self) -> int:
+        return self.block_decode_expansion
 
     @property
     def decode_seq_lens_floor(self) -> int:
-        return self.verify_floor
+        return self.spec_num_tokens if self.block_decode_active else self.verify_floor
 
     def publish_decode_metadata(
         self, bs: int, seq_lens: torch.Tensor, *, num_extends: int
     ) -> None:
         del seq_lens, num_extends
         # The router filled seq_lens_buf (floored) through decode_buffer_targets.
-        self._refresh_tree_prefix(bs, self.seq_lens_buf)
+        if not self.block_decode_active:
+            self._refresh_tree_prefix(bs, self.seq_lens_buf)
         self.forward_decode_metadata = self._decode_views(bs)
         self._schedule_stale = True
 

@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from tokenspeed_kernel.ops.attention.prologue import HeadKVCache, LatentKVCache
+from tokenspeed_kernel.workspace import persistent_workspace_region
 
 from tokenspeed.runtime.layers.attention.kv_cache.arena import CacheArena
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
@@ -43,6 +44,13 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.cache.l2.layerwise_load import LayerwiseLoadTracker
 
 logger = get_colorful_logger(__name__)
+
+
+def attention_state_region(cache_pool: CachePool | None):
+    """Allocate persistent attention state with the bound pool or pre-bind workspace."""
+    if cache_pool is None:
+        return persistent_workspace_region()
+    return cache_pool.arena.memory_saver_adapter.named_region("attention_state")
 
 
 def _layer_plane(

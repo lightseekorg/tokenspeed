@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -79,9 +80,14 @@ from tokenspeed_kernel.ops.kvcache.triton import (
     state_verify_commit_rows,
     store_state_rows,
 )
+from tokenspeed_kernel.ops.metadata.state_decode import (
+    prepare_state_verify_commit,
+    refresh_state_decode_metadata,
+    update_slot_state_tables,
+)
 from tokenspeed_kernel.platform import current_platform
-from tokenspeed_kernel.workspace import persistent_workspace_region
 
+from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.adaptive_verify_layout import packed_commit_lengths
 from tokenspeed.runtime.execution.breakable_cuda_graph import (
     scrub_padding_tail,
@@ -90,11 +96,17 @@ from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.query_shard import QueryShardPlan
 from tokenspeed.runtime.layers.attention.backends.base import (
     AttentionBackend,
+    GraphCommitBinding,
+    GraphStateCommit,
     PrefillRequestLayout,
     reject_bounded_replay,
     reject_query_shard,
     tree_verify_query_width,
 )
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
+)
+from tokenspeed.runtime.layers.attention.backends.slot_tables import StateSlotTables
 from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
     STATE_TABLE_SLOTS,
     InForwardStateCheckpoints,
@@ -105,6 +117,7 @@ from tokenspeed.runtime.layers.attention.backends.state.checkpoint import (
 from tokenspeed.runtime.layers.attention.backends.state.utils import row_stride_i32
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 from tokenspeed.runtime.layers.attention.configs.linear_attn import LinearAttnConfig
+from tokenspeed.runtime.layers.attention.kv_cache.base import attention_state_region
 from tokenspeed.runtime.layers.attention.kv_cache.recipes.cache_runtime import (
     cache_debug_enabled,
 )
@@ -331,6 +344,38 @@ _StateLayerGeometry = tuple[
 ]
 
 
+class _MambaGraphStateCommit:
+    """In-graph verify state commit bound to one captured decode bucket."""
+
+    def __init__(
+        self,
+        backend: MambaAttnBackend,
+        *,
+        bs: int,
+        draft_token_num: int,
+        generation: int,
+    ) -> None:
+        self._backend = backend
+        self._binding = GraphCommitBinding(generation, bs)
+        self._draft_token_num = draft_token_num
+
+    def prepare_replay(self) -> None:
+        self._binding.check_generation(self._backend._graph_state_generation)
+        self._backend._clear_verify_commit()
+
+    @contextmanager
+    def during_draft(self, accepted_lengths: torch.Tensor):
+        self._binding.check_acceptance(
+            self._backend._graph_state_generation, accepted_lengths
+        )
+        self._backend._commit_verified_state_in_graph(
+            accepted_lengths,
+            bs=self._binding.bs,
+            draft_token_num=self._draft_token_num,
+        )
+        yield
+
+
 class MambaAttnBackend(AttentionBackend):
     """Attention backend for Mamba/GDN linear attention layers."""
 
@@ -340,6 +385,9 @@ class MambaAttnBackend(AttentionBackend):
     # declarations, so a Kimi-K3 contract (history + state) is covered once
     # both consumers exist.
     cache_consumer_attn_kinds = frozenset({"state"})
+    # Persistent slot-indexed state block tables are rebuilt incrementally from
+    # scheduler block tables on every decode step (and invalidated on import).
+    token_derived_slot_state = ("_slot_state_tables",)
     _verify_reads_committed_recurrent_state: bool = False
     _prefill_needs_request_slots: bool = False
     _verify_packed_qkv_views: bool = False
@@ -352,6 +400,7 @@ class MambaAttnBackend(AttentionBackend):
     # Whether a chain verify's conv update writes dense q/k/v rows and the
     # ReplaySSM payload (GDN's q | k | v channels and scalar a/b gates).
     _verify_conv_writes_rows: bool = False
+    _graph_state_generation: int = 0
 
     def __init__(self, config: AttnConfig, spec: SoftmaxAttnConfig):
         super().__init__(config, spec)
@@ -388,10 +437,20 @@ class MambaAttnBackend(AttentionBackend):
         # itself (resolved when a pool binds; see GdnAttnBackend).
         self._verify_fuses_output_norm = False
         self._verify_commit_ctx = None
+        self._verify_commit_packed: bool = False
         # Rows per request of the round's narrower verify graph (None: the
         # window); the verify metadata refresh clears it.
         self._verify_payload_width: int | None = None
         self._verify_copy_tables: dict[str, torch.Tensor | int | None] | None = None
+        self._request_stopped: torch.Tensor | None = None
+        self._slot_state_tables: torch.Tensor | None = None
+        self._slot_mirror: StateSlotTables | None = None
+        self._verify_commit_rows: torch.Tensor | None = None
+        self._verify_commit_write_buf: torch.Tensor | None = None
+        self._verify_commit_steps_buf: torch.Tensor | None = None
+        self._verify_commit_read_buf: torch.Tensor | None = None
+        self._verify_commit_max_bs: int = 0
+        self._graph_state_generation: int = 0
 
     @property
     def kv_pool(self) -> CachePool | None:
@@ -401,8 +460,26 @@ class MambaAttnBackend(AttentionBackend):
     def stores_in_forward_state_checkpoints(self) -> bool:
         return self._stores_in_forward_state_checkpoints
 
+    def _clear_verify_commit(self) -> None:
+        self._verify_commit_ctx = None
+        self._verify_commit_packed = False
+
+    def prepare_host_state_commit_after_graph_replay(
+        self,
+        *,
+        bs: int,
+        padded_bs: int,
+        req_pool_indices: torch.Tensor,
+        actual_bs_dev: torch.Tensor,
+    ) -> None:
+        """Bind the live prefix of the shared page bank refreshed by replay."""
+        self._clear_verify_commit()
+        if bs and self.deferred_state_commit:
+            self._bind_graph_verify_commit(bs, int(self.speculative_num_draft_tokens))
+
     def _reset_graph_state(self) -> None:
         """Index buffers init_cuda_graph_state rebuilds; a rebind keeps them."""
+        self._clear_verify_commit()
         self.query_start_loc_list: list[torch.Tensor] = []
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor | None = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor | None = None
@@ -414,7 +491,10 @@ class MambaAttnBackend(AttentionBackend):
         self.state_out_by_group: dict[str, list[torch.Tensor]] = {}
         # The same buffers as INT32 [state groups, bs] views, indexed by
         # ``bs - 1``: row i is group ``_state_group_ids[i]``'s buffer, so one
-        # kernel can read every group's pages.
+        # kernel can read every group's pages. All buckets alias one shared
+        # [2, state groups, max_pitch] allocation so post-graph commits read
+        # the refreshed rows regardless of which padded bucket replayed.
+        self._state_io_tables: torch.Tensor | None = None
         self.state_in_tables: list[torch.Tensor] = []
         self.state_out_tables: list[torch.Tensor] = []
         self._verify_seed_dst_cache: dict[tuple[int, int, int], torch.Tensor] = {}
@@ -496,6 +576,7 @@ class MambaAttnBackend(AttentionBackend):
         self._verify_scratch = None
         self._verify_copy_tables = None
         self._verify_commit_ctx = None
+        self._verify_commit_packed = False
         self._mixed_forward_metadata = None
         self._gdn_replay = None
         self._tree_node_states = None
@@ -503,6 +584,166 @@ class MambaAttnBackend(AttentionBackend):
         self._replay_payload_rows = None
         self._replay_state_tapes = {}
         self.forward_metadata = None
+        self._slot_state_tables = None
+        self._slot_mirror = None
+        self._verify_commit_rows = None
+        self._verify_commit_write_buf = None
+        self._verify_commit_steps_buf = None
+        self._verify_commit_read_buf = None
+        self._verify_commit_max_bs = 0
+        self._graph_state_generation += 1
+
+    def bind_request_stop_flags(self, stopped: torch.Tensor) -> None:
+        """Bind per-request stop flags used to mask stopped rows on decode."""
+        if stopped.ndim != 1 or stopped.dtype != torch.bool:
+            raise ValueError("request stop flags must be a bool vector")
+        self._request_stopped = stopped
+
+    def init_incremental_slot_tables(self, num_slots: int) -> None:
+        """Allocate persistent ``[G, num_slots, 2]`` slot-indexed state tables."""
+        device_type = torch.device(self.device).type
+        if (
+            device_type not in ("cuda", "cpu")
+            or num_slots <= 0
+            or not self.state_paging_active
+            or not self._state_group_ids
+        ):
+            return
+        num_groups = len(self._state_group_ids)
+        shape = (num_groups, int(num_slots), STATE_TABLE_SLOTS)
+        if (
+            self._slot_state_tables is not None
+            and tuple(self._slot_state_tables.shape) == shape
+        ):
+            return
+        with self._verify_workspace_region():
+            self._slot_state_tables = torch.full(
+                shape,
+                self.pad_slot_id,
+                dtype=torch.int32,
+                device=self.device,
+            )
+        self._slot_mirror = StateSlotTables(
+            self._state_group_ids, self._slot_state_tables, self.pad_slot_id
+        )
+
+    def reset_incremental_slot_tables(self) -> None:
+        """Invalidate the host mirror so subsequent decodes re-upload live slots."""
+        if self._slot_mirror is not None:
+            self._slot_mirror.reset()
+
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        """Restore slot state and invalidate cached slot-state mirrors."""
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        if self._slot_mirror is not None:
+            self._slot_mirror.invalidate_slot(slot)
+
+    def atomic_incremental_table_groups(self) -> tuple[frozenset[str], ...]:
+        """Stage a multi-group state bank as a unit."""
+        return (
+            (frozenset(self._state_group_ids),)
+            if len(self._state_group_ids) > 1
+            else ()
+        )
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, SlotBlockTable]:
+        if (
+            self._slot_mirror is None
+            or not self.state_paging_active
+            or cache_debug_enabled()
+        ):
+            return {}
+        result, _ = self._slot_mirror.update(
+            self._slot_state_tables, forward_op, admission_ids
+        )
+        return result if all(gid in result for gid in self._state_group_ids) else {}
+
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """Whether pure decode state metadata refresh can execute inside the graph."""
+        return (
+            self.state_paging_active
+            and not self.is_draft
+            and torch.device(self.device).type == "cuda"
+            and self._slot_state_tables is not None
+            and bool(self._state_group_ids)
+            and bool(self.state_in_tables)
+            and not cache_debug_enabled()
+        )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh state_in/state_out tables and query_start_loc in one in-graph launch."""
+        del seq_lens
+        if not self.supports_in_graph_decode_refresh():
+            raise RuntimeError(
+                f"{type(self).__name__} does not support in-graph decode refresh"
+            )
+        if not 1 <= padded_bs <= len(self.state_in_tables):
+            raise ValueError(
+                f"padded_bs={padded_bs} outside initialized range [1, {len(self.state_in_tables)}]"
+            )
+        stop_flags = stopped if stopped is not None else self._request_stopped
+        tokens_per_req = (
+            int(self.speculative_num_draft_tokens) if self.spec_num_tokens > 1 else 1
+        )
+        qsl = self.query_start_loc_list[padded_bs - 1]
+        refresh_state_decode_metadata(
+            self._slot_state_tables,
+            req_pool_indices,
+            self.state_in_tables[padded_bs - 1],
+            self.state_out_tables[padded_bs - 1],
+            padded_bs=padded_bs,
+            actual_bs_dev=actual_bs_dev,
+            stopped=stop_flags,
+            query_start_loc=qsl,
+            tokens_per_req=tokens_per_req,
+            pad_slot_id=self.pad_slot_id,
+        )
+        self._qsl_dirty[padded_bs - 1] = True
+        self._qsl_last_mode[padded_bs - 1] = (
+            ForwardMode.DECODE,
+            self.spec_num_tokens > 1,
+        )
+        state_in_blocks_by_group = {
+            gid: self.state_in_by_group[gid][padded_bs - 1]
+            for gid in self._state_group_ids
+        }
+        state_out_blocks_by_group = {
+            gid: self.state_out_by_group[gid][padded_bs - 1]
+            for gid in self._state_group_ids
+        }
+        mamba_output_indices = None
+        if self.deferred_state_commit:
+            draft_token_num = int(self.speculative_num_draft_tokens)
+            self._ensure_verify_scratch(padded_bs, draft_token_num)
+            mamba_output_indices = self._verify_scratch_grid(padded_bs, draft_token_num)
+            self._verify_commit_ctx = (
+                None,
+                draft_token_num,
+                state_in_blocks_by_group,
+            )
+            self._verify_commit_packed = False
+        self._prefill_request_layout = None
+        self._mixed_forward_metadata = None
+        self.forward_metadata = MambaForwardMetadata(
+            query_start_loc=qsl,
+            scan_query_start_loc=qsl,
+            mamba_output_indices=mamba_output_indices,
+            packed_verify=False,
+            state_in_blocks_by_group=state_in_blocks_by_group,
+            state_out_blocks_by_group=state_out_blocks_by_group,
+        )
 
     @staticmethod
     def _decode_state_tokens_before(bs: int, seq_lens: torch.Tensor) -> torch.Tensor:
@@ -569,13 +810,91 @@ class MambaAttnBackend(AttentionBackend):
         return not self.is_draft and self.spec_num_tokens > 1
 
     def warmup_decode_kernels(self) -> None:
-        """Compile the target verify's state paging (``_verify_state_blocks``):
-        one live request whose table holds no block resolves into the
-        batch-of-one page rows, which every refresh rewrites."""
+        """Compile state decode/verify metadata kernels before serving."""
         super().warmup_decode_kernels()
-        if not (self.state_paging_active and self.deferred_state_commit):
+        if not self.state_paging_active:
             return
         groups = self._state_groups()
+        if torch.device(self.device).type == "cuda":
+            scratch_slot_tables = torch.full(
+                (1, 2, STATE_TABLE_SLOTS),
+                self.pad_slot_id,
+                dtype=torch.int32,
+                device=self.device,
+            )
+            scratch_updates = torch.tensor(
+                [[0, 1, 0, 1]], dtype=torch.int32, device=self.device
+            )
+            update_slot_state_tables(scratch_slot_tables, scratch_updates)
+            scratch_req_i64 = torch.tensor([1], dtype=torch.int64, device=self.device)
+            scratch_actual_dev = torch.tensor(
+                [1], dtype=torch.int32, device=self.device
+            )
+            scratch_stopped = torch.zeros((2,), dtype=torch.bool, device=self.device)
+            scratch_sin = torch.empty((1, 1), dtype=torch.int32, device=self.device)
+            scratch_sout = torch.empty((1, 1), dtype=torch.int32, device=self.device)
+            scratch_qsl = torch.empty((2,), dtype=torch.int32, device=self.device)
+            for stop_arg in (scratch_stopped, None):
+                refresh_state_decode_metadata(
+                    scratch_slot_tables,
+                    scratch_req_i64,
+                    scratch_sin,
+                    scratch_sout,
+                    padded_bs=1,
+                    actual_bs_dev=scratch_actual_dev,
+                    stopped=stop_arg,
+                    query_start_loc=scratch_qsl,
+                    tokens_per_req=1,
+                    pad_slot_id=self.pad_slot_id,
+                )
+                refresh_state_decode_metadata(
+                    scratch_slot_tables,
+                    scratch_req_i64,
+                    scratch_sin,
+                    scratch_sout,
+                    padded_bs=1,
+                    actual_bs=1,
+                    stopped=stop_arg,
+                    query_start_loc=scratch_qsl,
+                    tokens_per_req=1,
+                    pad_slot_id=self.pad_slot_id,
+                )
+                refresh_state_decode_metadata(
+                    scratch_slot_tables,
+                    scratch_req_i64,
+                    scratch_sin,
+                    scratch_sout,
+                    padded_bs=1,
+                    actual_bs=1,
+                    stopped=stop_arg,
+                    query_start_loc=None,
+                    tokens_per_req=1,
+                    pad_slot_id=self.pad_slot_id,
+                )
+            if self.deferred_state_commit:
+                scratch_write = torch.empty(
+                    (1, 1), dtype=torch.int32, device=self.device
+                )
+                scratch_steps = torch.empty((1,), dtype=torch.int32, device=self.device)
+                scratch_gsel = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                scratch_reads = torch.empty(
+                    (1, 1), dtype=torch.int32, device=self.device
+                )
+                for acc_dtype in (torch.int32, torch.int64):
+                    scratch_acc = torch.ones((1,), dtype=acc_dtype, device=self.device)
+                    prepare_state_verify_commit(
+                        scratch_acc,
+                        scratch_sout,
+                        scratch_write,
+                        scratch_steps,
+                        verify_width=1,
+                        mask_zero_counts=False,
+                        state_in_table=scratch_sin if self.replay_ssm else None,
+                        group_indices=scratch_gsel if self.replay_ssm else None,
+                        read_indices_out=scratch_reads if self.replay_ssm else None,
+                    )
+        if not self.deferred_state_commit:
+            return
         table = torch.zeros((1, 2), dtype=torch.int32, device=self.device)
         self._verify_state_blocks(
             1,
@@ -804,12 +1123,7 @@ class MambaAttnBackend(AttentionBackend):
         return tables
 
     def _verify_workspace_region(self):
-        # Follow the bound pool even without a process-wide workspace factory;
-        # before binding, shape-only grids use the executor's workspace region.
-        pool = self.cache_pool
-        if pool is None:
-            return persistent_workspace_region()
-        return pool.arena.memory_saver_adapter.named_region("attention_state")
+        return attention_state_region(self.cache_pool)
 
     def _verify_seed_dst_rows(self, bs: int, draft_token_num: int) -> torch.Tensor:
         """Memoized layer-major ``[L*bs]`` scratch init-row ids (row
@@ -1032,22 +1346,180 @@ class MambaAttnBackend(AttentionBackend):
             cache[key] = rows
         return rows
 
-    def _resolve_verify_commit_pages(
-        self, accepted_length: torch.Tensor, group_ids: Sequence[str]
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Resolve the pending verify's write pages (every group's live slot)
-        in the supplied group order, and the clamped accepted step counts."""
-        tables, draft_token_num, _ = self._verify_commit_ctx
-        bs = accepted_length.shape[0]
-        write_stack = torch.empty(
-            (len(group_ids), bs), dtype=torch.int32, device=accepted_length.device
+    def _init_verify_commit_scratch(self, max_bs: int) -> None:
+        """Preallocate verify-commit scratch inside ``attention_state``."""
+        if (
+            not self.state_paging_active
+            or self.is_draft
+            or max_bs <= 0
+            or not self._state_group_ids
+            or self.kv_pool is None
+        ):
+            return
+        num_layers = len(self._state_layer_ids())
+        num_groups = len(self._state_group_ids)
+        if num_layers == 0 or num_groups == 0:
+            return
+        if (
+            self._verify_commit_rows is not None
+            and self._verify_commit_max_bs >= max_bs
+            and self._verify_commit_rows.shape
+            == (2, num_layers * self._verify_commit_max_bs)
+            and self._verify_commit_write_buf is not None
+            and self._verify_commit_write_buf.numel() >= num_groups * max_bs
+        ):
+            return
+        if self._verify_commit_rows is not None:
+            self._graph_state_generation += 1
+        with self._verify_workspace_region():
+            self._verify_commit_rows = torch.empty(
+                (2, num_layers * max_bs), dtype=torch.int32, device=self.device
+            )
+            self._verify_commit_write_buf = torch.empty(
+                (num_groups * max_bs,), dtype=torch.int32, device=self.device
+            )
+            self._verify_commit_steps_buf = torch.empty(
+                (max_bs,), dtype=torch.int32, device=self.device
+            )
+            self._verify_commit_read_buf = (
+                torch.empty(
+                    (num_layers * max_bs,), dtype=torch.int32, device=self.device
+                )
+                if self.replay_ssm
+                else None
+            )
+        self._verify_commit_max_bs = max_bs
+
+    def prepare_graph_state_commit(self, bs: int) -> GraphStateCommit | None:
+        """Bind an in-graph verify commit for captured fixed-width chain decode."""
+        if (
+            not self.state_paging_active
+            or not self.deferred_state_commit
+            or self.is_draft
+            or self.draft_tree
+            or self.tree_verify is not None
+            or bs <= 0
+            or bs > len(self.state_out_tables)
+            or self._state_io_tables is None
+        ):
+            return None
+        draft_token_num = int(self.speculative_num_draft_tokens)
+        self._ensure_verify_scratch(bs, draft_token_num)
+        self._verify_copy_tables_get()
+        self._init_verify_commit_scratch(max(bs, len(self.state_out_tables)))
+        return _MambaGraphStateCommit(
+            self,
+            bs=bs,
+            draft_token_num=draft_token_num,
+            generation=self._graph_state_generation,
         )
-        steps = torch.empty(bs, dtype=torch.int32, device=accepted_length.device)
-        packed = self.forward_metadata.packed_verify
+
+    def _commit_verified_state_in_graph(
+        self,
+        accepted_length: torch.Tensor,
+        *,
+        bs: int,
+        draft_token_num: int,
+    ) -> None:
+        """Record zero-allocation chain verify commit directly into the active graph."""
+        self._bind_graph_verify_commit(bs, draft_token_num)
+        self._commit_verified_state_impl(
+            accepted_length,
+            accepted_path=None,
+            mask_zero_counts=True,
+        )
+
+    def _bind_graph_verify_commit(self, bs: int, draft_token_num: int) -> None:
+        state_in_by_group = {
+            gid: self.state_in_by_group[gid][bs - 1] for gid in self._state_group_ids
+        }
+        self._verify_commit_ctx = (None, draft_token_num, state_in_by_group)
+        self._verify_commit_packed = False
+
+    def _resolve_verify_commit_pages(
+        self,
+        accepted_length: torch.Tensor,
+        group_ids: Sequence[str],
+        *,
+        mask_zero_counts: bool,
+        copy_tables: dict[str, torch.Tensor | int | None] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Resolve the pending verify's write pages (every group's live slot)
+        in the supplied group order, clamped accepted step counts, and optional
+        ReplaySSM layer-major read pages without dynamic allocations."""
+        tables, draft_token_num, read_pages_by_group = self._verify_commit_ctx
+        bs = accepted_length.shape[0]
+        packed = self._verify_commit_packed
         if packed:
             accepted_length = packed_commit_lengths(
                 accepted_length, self.forward_metadata.query_start_loc
             )
+        num_groups = len(group_ids)
+        has_prealloc_write = (
+            self._verify_commit_write_buf is not None
+            and self._verify_commit_steps_buf is not None
+            and bs <= self._verify_commit_max_bs
+        )
+        if (
+            tables is None
+            and self._state_io_tables is not None
+            and bs <= self._state_io_tables.shape[2]
+        ):
+            if has_prealloc_write:
+                write_stack = self._verify_commit_write_buf[: num_groups * bs].view(
+                    num_groups, bs
+                )
+                steps = self._verify_commit_steps_buf[:bs]
+            else:
+                write_stack = torch.empty(
+                    (num_groups, bs), dtype=torch.int32, device=accepted_length.device
+                )
+                steps = torch.empty(
+                    bs, dtype=torch.int32, device=accepted_length.device
+                )
+            read_indices = None
+            state_in_table = None
+            group_sel = None
+            if self.replay_ssm and copy_tables is not None:
+                num_layers = int(copy_tables["num_layers"])
+                if (
+                    self._verify_commit_read_buf is not None
+                    and bs <= self._verify_commit_max_bs
+                ):
+                    read_indices = self._verify_commit_read_buf[: num_layers * bs].view(
+                        num_layers, bs
+                    )
+                else:
+                    read_indices = torch.empty(
+                        (num_layers, bs),
+                        dtype=torch.int32,
+                        device=accepted_length.device,
+                    )
+                state_in_table = self._state_io_tables[0][:, :bs]
+                group_sel = copy_tables["group_sel"]
+            prepare_state_verify_commit(
+                accepted_length,
+                self._state_io_tables[1][:, :bs],
+                write_stack,
+                steps,
+                verify_width=draft_token_num,
+                mask_zero_counts=bool(packed or mask_zero_counts),
+                state_in_table=state_in_table,
+                group_indices=group_sel,
+                read_indices_out=read_indices,
+            )
+            return write_stack, steps, read_indices
+
+        if has_prealloc_write:
+            write_stack = self._verify_commit_write_buf[: num_groups * bs].view(
+                num_groups, bs
+            )
+            steps = self._verify_commit_steps_buf[:bs]
+        else:
+            write_stack = torch.empty(
+                (num_groups, bs), dtype=torch.int32, device=accepted_length.device
+            )
+            steps = torch.empty(bs, dtype=torch.int32, device=accepted_length.device)
         for out_row, group_id in enumerate(group_ids):
             commit_state_pages(
                 accepted_length,
@@ -1058,10 +1530,35 @@ class MambaAttnBackend(AttentionBackend):
                 out_row=out_row,
                 steps_out=steps,
             )
-        if packed:
-            write_stack.masked_fill_(accepted_length[None, :] == 0, -1)
-            steps.copy_(accepted_length)
-        return write_stack, steps
+        if packed or mask_zero_counts:
+            zero_mask = accepted_length <= 0
+            write_stack.masked_fill_(zero_mask[None, :], -1)
+            steps.masked_fill_(zero_mask, 0)
+        read_indices = None
+        if self.replay_ssm and copy_tables is not None:
+            num_layers = int(copy_tables["num_layers"])
+            if (
+                self._state_io_tables is not None
+                and self._verify_commit_read_buf is not None
+                and bs <= self._state_io_tables.shape[2]
+                and bs <= self._verify_commit_max_bs
+            ):
+                read_indices = self._verify_commit_read_buf[: num_layers * bs].view(
+                    num_layers, bs
+                )
+                torch.index_select(
+                    self._state_io_tables[0][:, :bs],
+                    0,
+                    copy_tables["group_sel"],
+                    out=read_indices,
+                )
+            else:
+                read_indices = (
+                    torch.stack([read_pages_by_group[gid][:bs] for gid in group_ids])
+                    .index_select(0, copy_tables["group_sel"])
+                    .to(torch.int32)
+                )
+        return write_stack, steps, read_indices
 
     def _replay_commit(
         self, payload: torch.Tensor, parameters: torch.Tensor, **tables: Any
@@ -1096,6 +1593,19 @@ class MambaAttnBackend(AttentionBackend):
     ) -> None:
         """Commit the accepted draft prefix with fused per-group page resolves;
         ``accepted_path`` is the accepted draft-tree path, ``None`` for a chain."""
+        self._commit_verified_state_impl(
+            accepted_length,
+            accepted_path=accepted_path,
+            mask_zero_counts=False,
+        )
+
+    def _commit_verified_state_impl(
+        self,
+        accepted_length: torch.Tensor,
+        *,
+        accepted_path: torch.Tensor | None,
+        mask_zero_counts: bool,
+    ) -> None:
         ctx = self._verify_commit_ctx
         if ctx is None:
             self._verify_payload_width = None
@@ -1106,18 +1616,30 @@ class MambaAttnBackend(AttentionBackend):
             self._verify_commit_ctx = None
             self._verify_payload_width = None
             return
-        _, draft_token_num, read_pages_by_group = ctx
+        _, draft_token_num, _ = ctx
         bs = accepted_length.shape[0]
+        if bs == 0:
+            self._verify_commit_ctx = None
+            return
         group_ids = self._state_groups()
-        write_stack, steps = self._resolve_verify_commit_pages(
-            accepted_length, group_ids
-        )
         copy_tables = self._verify_copy_tables_get()
-        src_tiled, dst_rows = torch.empty(
-            (2, copy_tables["num_layers"] * bs),
-            dtype=torch.int32,
-            device=accepted_length.device,
-        ).unbind(0)
+        num_layers = int(copy_tables["num_layers"])
+        write_stack, steps, read_indices = self._resolve_verify_commit_pages(
+            accepted_length,
+            group_ids,
+            mask_zero_counts=mask_zero_counts,
+            copy_tables=copy_tables,
+        )
+        if self._verify_commit_rows is not None and bs <= self._verify_commit_max_bs:
+            total_rows = num_layers * bs
+            src_tiled = self._verify_commit_rows[0, :total_rows]
+            dst_rows = self._verify_commit_rows[1, :total_rows]
+        else:
+            src_tiled, dst_rows = torch.empty(
+                (2, num_layers * bs),
+                dtype=torch.int32,
+                device=accepted_length.device,
+            ).unbind(0)
         source_steps = steps
         if accepted_path is not None:
             # Scratch row step s holds node s - 1: the last accepted node is path[steps - 1].
@@ -1129,7 +1651,7 @@ class MambaAttnBackend(AttentionBackend):
             src_tiled,
             dst_rows,
             verify_width=draft_token_num,
-            num_layers=copy_tables["num_layers"],
+            num_layers=num_layers,
             group_indices=copy_tables["group_sel"],
         )
         copy_state_rows(
@@ -1162,12 +1684,8 @@ class MambaAttnBackend(AttentionBackend):
                 replay.parameters,
                 state_addresses=copy_tables["ssm_comp"],
                 state_row_strides=copy_tables["ssm_element_stride"],
-                read_indices=torch.stack(
-                    [read_pages_by_group[group_id][:bs] for group_id in group_ids]
-                )
-                .index_select(0, copy_tables["group_sel"])
-                .to(torch.int32),
-                write_indices=dst_rows.view(copy_tables["num_layers"], bs),
+                read_indices=read_indices,
+                write_indices=dst_rows.view(num_layers, bs),
                 accepted_length=steps,
                 draft_token_num=payload_width,
                 geometry=replay.geometry,
@@ -1520,6 +2038,7 @@ class MambaAttnBackend(AttentionBackend):
             if accepted_path is not None:
                 accepted_path = accepted_path[num_extends:]
         self.commit_verified_state(accepted_lengths, accepted_path=accepted_path)
+        self._verify_commit_packed = False
         self._mixed_forward_metadata = None
 
     # ---- CUDA graph state ----
@@ -1527,25 +2046,40 @@ class MambaAttnBackend(AttentionBackend):
     def init_cuda_graph_state(self, max_bs: int, **kwargs):
         """Rebuild the index buffers before any graph that reads them is captured."""
         self._reset_graph_state()
+        self._graph_state_generation += 1
+        max_pitch = -(-max_bs // 32) * 32 if max_bs > 0 else 0
+        if max_bs > 0 and self._state_group_ids:
+            with self._verify_workspace_region():
+                io_tables = torch.full(
+                    (2, len(self._state_group_ids), max_pitch),
+                    self.pad_slot_id,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+            self._state_io_tables = io_tables
+        else:
+            io_tables = None
+            self._state_io_tables = None
         for i in range(max_bs):
             self.query_start_loc_list.append(
                 torch.empty((i + 2,), dtype=torch.int32, device=self.device)
             )
-            # Keep one graph-stable (state_in, state_out) buffer pair per state
-            # group: the rows of two [groups, bs] tables. Rows start on
-            # 128-byte boundaries, as separate allocations would.
-            pitch = -(-(i + 1) // 32) * 32
-            tables = torch.full(
-                (2, len(self._state_group_ids), pitch),
-                self.pad_slot_id,
-                dtype=torch.int32,
-                device=self.device,
-            )[..., : i + 1]
-            self.state_in_tables.append(tables[0])
-            self.state_out_tables.append(tables[1])
-            for row, gid in enumerate(self._state_group_ids):
-                self.state_in_by_group.setdefault(gid, []).append(tables[0, row])
-                self.state_out_by_group.setdefault(gid, []).append(tables[1, row])
+            if io_tables is not None:
+                self.state_in_tables.append(io_tables[0, :, : i + 1])
+                self.state_out_tables.append(io_tables[1, :, : i + 1])
+                for row, gid in enumerate(self._state_group_ids):
+                    self.state_in_by_group.setdefault(gid, []).append(
+                        io_tables[0, row, : i + 1]
+                    )
+                    self.state_out_by_group.setdefault(gid, []).append(
+                        io_tables[1, row, : i + 1]
+                    )
+            else:
+                empty_table = torch.empty(
+                    (0, i + 1), dtype=torch.int32, device=self.device
+                )
+                self.state_in_tables.append(empty_table)
+                self.state_out_tables.append(empty_table)
         self.cached_cuda_graph_decode_query_start_loc = torch.arange(
             0, max_bs + 1, dtype=torch.int32, device=self.device
         )
@@ -1561,6 +2095,11 @@ class MambaAttnBackend(AttentionBackend):
             )
         self._qsl_dirty = [False] * max_bs
         self._qsl_last_mode = [None] * max_bs
+        incremental_slot_count = int(kwargs.get("incremental_slot_count", 0))
+        if incremental_slot_count > 0:
+            self.init_incremental_slot_tables(incremental_slot_count)
+        if self.deferred_state_commit:
+            self._init_verify_commit_scratch(max_bs)
         self._prepare_replay_state_tapes(max_bs)
 
     def _prepare_replay_state_tapes(self, max_bs: int) -> None:
@@ -1746,6 +2285,16 @@ class MambaAttnBackend(AttentionBackend):
 
         state_in_blocks_by_group = None
         state_out_blocks_by_group = None
+        slot_tables = (
+            block_tables.slot_tables
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
+        )
+        use_slot_tables = (
+            self.state_paging_active
+            and bool(self._state_group_ids)
+            and all(gid in slot_tables for gid in self._state_group_ids)
+        )
         if self.state_paging_active and is_target_verify:
             # Target-verify replay: refresh the captured state_in buffers,
             # re-arm the post-round commit, and keep the recorded scratch grid.
@@ -1761,36 +2310,64 @@ class MambaAttnBackend(AttentionBackend):
                 for group_id in self._state_groups()
             }
             if real_bs > 0:
-                # The commit runs before the next refresh, so it may read the captured pages.
-                verify_tables = self._verify_state_blocks(
-                    real_bs,
-                    bs,
-                    block_tables,
-                    pages_out=state_in_blocks_by_group,
-                    live_pages_out=state_out_blocks_by_group,
-                )
-                self._verify_commit_ctx = (
-                    verify_tables,
-                    draft_token_num,
-                    state_in_blocks_by_group,
-                )
+                if use_slot_tables:
+                    self._refresh_from_slot_tables(
+                        bs, real_bs, req_pool_indices, slot_tables
+                    )
+                    self._verify_commit_ctx = (
+                        None,
+                        draft_token_num,
+                        state_in_blocks_by_group,
+                    )
+                    self._verify_commit_packed = layout is not None
+                else:
+                    # The commit runs before the next refresh, so it may read the captured pages.
+                    verify_tables = self._verify_state_blocks(
+                        real_bs,
+                        bs,
+                        block_tables,
+                        pages_out=state_in_blocks_by_group,
+                        live_pages_out=state_out_blocks_by_group,
+                    )
+                    self._verify_commit_ctx = (
+                        verify_tables,
+                        draft_token_num,
+                        state_in_blocks_by_group,
+                    )
+                    self._verify_commit_packed = layout is not None
                 # The drafter narrows it after this refresh (set_verify_query_width).
                 self._verify_payload_width = None
             else:
                 self._verify_commit_ctx = None
+                self._verify_commit_packed = False
                 for group_id in self._state_groups():
                     state_in_blocks_by_group[group_id].fill_(self.pad_slot_id)
                     state_out_blocks_by_group[group_id].fill_(self.pad_slot_id)
         elif self.state_paging_active:
-            # The state block resolve runs once per state group over the real
-            # rows. Padded rows get pad_slot_id (-1), which state kernels skip,
-            # so they never touch a live page. Validation defaults off on the
-            # replay hot path (host sync); TOKENSPEED_CACHE_DEBUG=1 arms it.
-            # bs==0 idle replay carries no operation-bound metadata; every row
-            # is a dummy padded row, so skip the resolve entirely.
-            state_in_blocks_by_group, state_out_blocks_by_group = (
-                self._replay_contract_state_blocks(bs, real_bs, seq_lens, block_tables)
-            )
+            if use_slot_tables:
+                self._refresh_from_slot_tables(
+                    bs, real_bs, req_pool_indices, slot_tables
+                )
+                state_in_blocks_by_group = {
+                    gid: self.state_in_by_group[gid][bs - 1]
+                    for gid in self._state_group_ids
+                }
+                state_out_blocks_by_group = {
+                    gid: self.state_out_by_group[gid][bs - 1]
+                    for gid in self._state_group_ids
+                }
+            else:
+                # The state block resolve runs once per state group over the real
+                # rows. Padded rows get pad_slot_id (-1), which state kernels skip,
+                # so they never touch a live page. Validation defaults off on the
+                # replay hot path (host sync); TOKENSPEED_CACHE_DEBUG=1 arms it.
+                # bs==0 idle replay carries no operation-bound metadata; every row
+                # is a dummy padded row, so skip the resolve entirely.
+                state_in_blocks_by_group, state_out_blocks_by_group = (
+                    self._replay_contract_state_blocks(
+                        bs, real_bs, seq_lens, block_tables
+                    )
+                )
 
         if layout is not None:
             self._qsl_dirty[bs - 1] = True
@@ -1809,6 +2386,49 @@ class MambaAttnBackend(AttentionBackend):
             packed_verify=layout is not None,
             state_in_blocks_by_group=state_in_blocks_by_group,
             state_out_blocks_by_group=state_out_blocks_by_group,
+        )
+
+    def _refresh_from_slot_tables(
+        self,
+        bs: int,
+        real_bs: int,
+        req_pool_indices: torch.Tensor,
+        slot_tables: Mapping[str, SlotBlockTable],
+    ) -> None:
+        """Fill state_in/state_out tables from slot-indexed state tables."""
+        gids = self._state_group_ids
+        first_st = slot_tables[gids[0]]
+        row_slots = (
+            first_st.row_slots if first_st.row_slots is not None else req_pool_indices
+        )
+        if (
+            self._slot_state_tables is not None
+            and len(self._slot_mirror.views) == len(gids)
+            and all(
+                slot_tables[gid].slot_table.data_ptr()
+                == self._slot_mirror.views[g].data_ptr()
+                for g, gid in enumerate(gids)
+            )
+        ):
+            stacked = self._slot_state_tables
+        else:
+            stacked = torch.stack(
+                [slot_tables[gid].slot_table[:, :STATE_TABLE_SLOTS] for gid in gids]
+            ).contiguous()
+        tokens_per_req = (
+            int(self.speculative_num_draft_tokens) if self.spec_num_tokens > 1 else 1
+        )
+        refresh_state_decode_metadata(
+            stacked,
+            row_slots,
+            self.state_in_tables[bs - 1],
+            self.state_out_tables[bs - 1],
+            padded_bs=bs,
+            actual_bs=real_bs,
+            stopped=self._request_stopped,
+            query_start_loc=None,
+            tokens_per_req=tokens_per_req,
+            pad_slot_id=self.pad_slot_id,
         )
 
     def _replay_contract_state_blocks(

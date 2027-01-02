@@ -578,7 +578,12 @@ runs a two-stage compact work-stealing launch instead of a sparse
    `slot_state` on `ACCEPT=True`) and compacts only rows requiring a dense
    fold (`overflow | (source != dest)` on prepare; ended requests on commit)
    into either caller-provided `round_scratch`/`round_count` buffers or the
-   shared Triton workspace.
+   shared Triton workspace. The optional device count `actual_bs_dev` masks
+   both stages to the live prefix. Prepare can copy `source_slots` into
+   `slots` in the same launch, clearing padded slots, lengths and heads.
+   Set `mask_zero_counts=True` to skip publication for nonpositive acceptance
+   counts regardless of how the live batch size is supplied. Legacy callers
+   retain the minimum of one token per live row.
 2. For single-tile FP32 prepares (`capacity <= 16`, `K <= 128`),
    `gdn_retained_round_head_fold_kernel` distributes `(selected_row, layer,
    value_head)` work evenly across all SMs (`num_warps=4` on NVIDIA), loads

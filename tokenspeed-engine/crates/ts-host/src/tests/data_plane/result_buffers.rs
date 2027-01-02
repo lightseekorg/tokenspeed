@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 use super::interpreter;
-use crate::data_plane::result_buffers::{float_vector, full_vocab_topk, top_logprobs};
+use crate::data_plane::result_buffers::{float_vector, full_vocab_topk, i32_vector, top_logprobs};
 use pyo3::{prelude::*, types::PyDict};
 
 #[test]
@@ -175,5 +175,78 @@ fn binary_rows_are_flat_owned_bytes_with_preserved_float_bits() {
             )
             .unwrap();
         assert!(full_vocab_topk(&values, &wrong).is_err());
+    });
+}
+
+#[test]
+fn int32_buffers_preserve_values_strides_empty_and_validate_types() {
+    interpreter();
+    Python::attach(|py| {
+        let scope = PyDict::new(py);
+        py.run(c"from array import array", Some(&scope), None)
+            .unwrap();
+        let contiguous = py
+            .eval(c"array('i', [7, -1, 0, 120000])", Some(&scope), None)
+            .unwrap();
+        assert_eq!(i32_vector(&contiguous).unwrap(), [7, -1, 0, 120000]);
+        let strided = py
+            .eval(
+                c"memoryview(array('i', [10, 11, 12, 13]))[::2]",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+        assert_eq!(i32_vector(&strided).unwrap(), [10, 12]);
+        let int64 = py
+            .eval(c"array('q', [3, 100000, -5])", Some(&scope), None)
+            .unwrap();
+        assert_eq!(i32_vector(&int64).unwrap(), [3, 100000, -5]);
+        let empty_i32 = py.eval(c"array('i')", Some(&scope), None).unwrap();
+        assert!(i32_vector(&empty_i32).unwrap().is_empty());
+        let empty_i64 = py.eval(c"array('q')", Some(&scope), None).unwrap();
+        assert!(i32_vector(&empty_i64).unwrap().is_empty());
+
+        // Reject out-of-range i64, wrong dtype, wrong rank, and non-buffer objects.
+        let overflow = py
+            .eval(c"array('q', [1 << 40])", Some(&scope), None)
+            .unwrap();
+        assert!(i32_vector(&overflow)
+            .unwrap_err()
+            .is_instance_of::<pyo3::exceptions::PyOverflowError>(py));
+        let floats = py
+            .eval(c"array('f', [1.0, 2.0])", Some(&scope), None)
+            .unwrap();
+        assert!(i32_vector(&floats)
+            .unwrap_err()
+            .is_instance_of::<pyo3::exceptions::PyBufferError>(py));
+        let rank2 = py
+            .eval(
+                c"memoryview(array('i', [1, 2, 3, 4])).cast('B').cast('i', [2, 2])",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+        assert!(i32_vector(&rank2)
+            .unwrap_err()
+            .is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        let py_list = py.eval(c"[1, 2, 3]", Some(&scope), None).unwrap();
+        assert!(i32_vector(&py_list)
+            .unwrap_err()
+            .is_instance_of::<pyo3::exceptions::PyTypeError>(py));
+
+        // Buffer exports are released on both success and failure.
+        let weakref = py.import("weakref").unwrap();
+        let array_cls = py.import("array").unwrap().getattr("array").unwrap();
+        for kind in ["i", "h"] {
+            let owner = array_cls.call1((kind, vec![1, 2, 3])).unwrap();
+            let weak = weakref.call_method1("ref", (&owner,)).unwrap();
+            let copied = i32_vector(&owner);
+            assert_eq!(copied.is_ok(), kind == "i");
+            drop(owner);
+            assert!(weak.call0().unwrap().is_none());
+            if let Ok(copied) = copied {
+                assert_eq!(copied, [1, 2, 3]);
+            }
+        }
     });
 }

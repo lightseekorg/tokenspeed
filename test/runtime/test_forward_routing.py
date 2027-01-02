@@ -396,6 +396,11 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     executor.execution_stream = SimpleNamespace(wait_stream=lambda _s: None)
     executor.default_stream = SimpleNamespace(query=lambda: True)
     executor.log_step = 0
+    executor._d2h_stream = None
+    executor._outputs_ready_event = None
+    executor._d2h_done_event = None
+    executor._gather_decode_ids_in_forward = False
+    executor._update_runtime_state_in_forward = False
     executor.config = SimpleNamespace(
         enable_adaptive_verify=False,
         output_length=1,
@@ -410,7 +415,13 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
     executor.drafter = _Drafter()
     executor.dspark_context_producer = None
     executor.tree_spec = None
-    executor.nan_guard = SimpleNamespace(reset=lambda _bs: None, flags_cpu=None)
+    executor.nan_guard = SimpleNamespace(
+        set_batch_size=lambda _bs: None,
+        clear_flags=lambda: None,
+        flags_device_view=lambda _bs: None,
+        reset=lambda _bs: None,
+        flags_cpu=None,
+    )
     executor.request_ends = torch.zeros(4, dtype=torch.bool)
     executor.token_to_kv_pool = None
     executor.memory_saver_adapter = SimpleNamespace(
@@ -439,6 +450,7 @@ def test_prefill_bootstrap_captures_next_input_ids_after_completing_drafter_roun
         set_prefill_chunks=lambda *a: None,
         prepare_step=lambda **k: None,
         get_packed_output_d2h=lambda *a: None,
+        copy_packed_step_outputs_d2h=lambda *a, **k: None,
     )
     executor.runtime_states = states
     req_pool_indices_buf = torch.tensor([slot, 0, 0, 0], dtype=torch.int64)

@@ -75,7 +75,7 @@ from tokenspeed_engine.scheduler import (
     SharedL2Config,
 )
 from tokenspeed_kernel.compile_monitor import compile_stats
-from tokenspeed_kernel.ops.tuning import kernel_warmup
+from tokenspeed_kernel.ops.tuning import is_warming_up, kernel_warmup
 
 from tokenspeed.runtime.cache.disk import (
     DiskSettings,
@@ -890,6 +890,18 @@ class _AdmittedRequest:
     replay_slot: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedBatchMetadata:
+    """Hold admission-stable inputs in scheduler row order."""
+
+    request_ids: list[str]
+    requests: list[_AdmittedRequest]
+    admission_ids: tuple[int, ...]
+    sampling_params: list[SamplingParams]
+    stop_criteria: tuple[StopCriteria, ...]
+    has_multimodal: bool
+
+
 @dataclass(frozen=True)
 class _Dispatched:
     """A launched forward as the host holds it until its commit."""
@@ -963,6 +975,26 @@ class HostDataPlane:
             wait_for_prefill=prefills,
         )
         self._signal_emitter = None
+        # Steady-state batch metadata cache keyed on ordered request_ids and
+        # cleared whenever admissions change.
+        self._cached_batch: _CachedBatchMetadata | None = None
+
+    def _batch_metadata(self, request_ids: list[str]) -> _CachedBatchMetadata:
+        cached = self._cached_batch
+        if cached is not None and cached.request_ids == request_ids:
+            return cached
+        requests = [self._requests[rid] for rid in request_ids]
+        batch = _CachedBatchMetadata(
+            request_ids=request_ids,
+            requests=requests,
+            admission_ids=tuple(request.admission_id for request in requests),
+            sampling_params=[request.sampling_params for request in requests],
+            stop_criteria=tuple(request.stop_criteria for request in requests),
+            has_multimodal=self._max_encoder_tokens is not None
+            and any(request.multimodal_inputs is not None for request in requests),
+        )
+        self._cached_batch = batch
+        return batch
 
     def supports_cache_signals(self) -> bool:
         """Keep cache polling in Python when a write has a completion callback."""
@@ -1033,6 +1065,7 @@ class HostDataPlane:
         # collective, which must not overlap a draft round whose own
         # collectives a peer blocked there would never launch.
         self._device.settle()
+        self._cached_batch = None
         carriers = []
         for (
             rid,
@@ -1124,114 +1157,135 @@ class HostDataPlane:
         dp_metadata = None
         idle_forward = False
         if dp is not None:
-            num_tokens, batch_sizes, num_extends, prompt_ranks, idle_forward = dp
+            num_tokens, batch_sizes, dp_num_extends, prompt_ranks, idle_forward = dp
             dp_metadata = DpForwardMetadata.from_ranks(
                 global_num_tokens=num_tokens,
                 global_batch_size=batch_sizes,
-                global_num_extends=num_extends,
+                global_num_extends=dp_num_extends,
                 prompt_logprob_ranks=frozenset(prompt_ranks),
                 need_idle_forward=idle_forward,
             )
         forward_ops = plan.forward
         planned = None
+        batch_size = 0
+        num_extends = 0
         # The control plane commits a forward exactly when this holds.
-        if (
-            not idle_forward
-            and len(forward_ops) > 0
-            and len(forward_ops[0].request_ids) > 0
-        ):
+        if not idle_forward and len(forward_ops) > 0:
             forward_op = forward_ops[0]
-            requests = [self._requests[rid] for rid in forward_op.request_ids]
-            input_rows, sampled_top_k = logprobs
-            planned = PlannedForward(
-                forward_op=forward_op,
-                admission_ids=tuple(request.admission_id for request in requests),
-                sampling_params_list=[request.sampling_params for request in requests],
-                dp_metadata=dp_metadata,
-                grammar_inputs=(
-                    GrammarStepInputs(
-                        grammars=[request.grammar for request in requests],
-                        advance_mask=grammar_advance,
-                    )
-                    if grammar_advance is not None
-                    else None
-                ),
-                multimodal_context=(
+            # Materialize the C++ request_ids vector once per round; each
+            # attribute access on a nanobind vector copies it into a new list.
+            request_ids = forward_op.request_ids
+            batch_size = len(request_ids)
+            if batch_size > 0:
+                num_extends = forward_op.num_extends()
+                batch = self._batch_metadata(request_ids)
+                requests = batch.requests
+                input_rows, sampled_top_k = logprobs
+                multimodal_context = (
                     multimodal_context_for_forward(
                         forward_op, self._requests, self._max_encoder_tokens
                     )
-                    if self._max_encoder_tokens is not None
+                    if batch.has_multimodal
                     else None
-                ),
-                ngram_inputs=(
-                    NGramInputs(
-                        tokens=tuple(tuple(window) for window in ngram[0]),
-                        positions=tuple(ngram[1]),
-                    )
-                    if ngram is not None
-                    else None
-                ),
-                request_history_seeds=(
-                    RequestHistorySeeds(
-                        slots=tuple(history[0]),
-                        prefix_lengths=tuple(history[1]),
-                        tokens=tuple(tuple(prefix) for prefix in history[2]),
-                    )
-                    if history is not None
-                    else None
-                ),
-                input_logprob_plan=(
-                    InputLogprobPlan(
-                        row_starts=tuple(input_rows[0]),
-                        counts=tuple(input_rows[1]),
-                        position_starts=tuple(input_rows[2]),
-                        top_k=input_rows[3],
-                        token_id_counts=tuple(input_rows[4]),
-                        token_ids=input_rows[5],
-                    )
-                    if input_rows is not None
-                    else None
-                ),
-                sampled_top_k=sampled_top_k,
-                stop_criteria=tuple(request.stop_criteria for request in requests),
-            )
-            # Every handshaked image this forward scatters was received at
-            # admission; one that was not is a bug, not a cue to encode.
-            if self._epd is not None and planned.multimodal_context is not None:
-                planned.multimodal_context.on_embedding_replaced = (
-                    self._epd.propagate_rebuild
                 )
-            assert_embeddings_received(self._epd, planned.multimodal_context)
+                planned = PlannedForward(
+                    forward_op=forward_op,
+                    admission_ids=batch.admission_ids,
+                    sampling_params_list=batch.sampling_params,
+                    dp_metadata=dp_metadata,
+                    grammar_inputs=(
+                        GrammarStepInputs(
+                            grammars=[request.grammar for request in requests],
+                            advance_mask=grammar_advance,
+                        )
+                        if grammar_advance is not None
+                        else None
+                    ),
+                    multimodal_context=multimodal_context,
+                    ngram_inputs=(
+                        NGramInputs(
+                            tokens=tuple(tuple(window) for window in ngram[0]),
+                            positions=tuple(ngram[1]),
+                        )
+                        if ngram is not None
+                        else None
+                    ),
+                    request_history_seeds=(
+                        RequestHistorySeeds(
+                            slots=tuple(history[0]),
+                            prefix_lengths=tuple(history[1]),
+                            tokens=tuple(tuple(prefix) for prefix in history[2]),
+                        )
+                        if history is not None
+                        else None
+                    ),
+                    input_logprob_plan=(
+                        InputLogprobPlan(
+                            row_starts=tuple(input_rows[0]),
+                            counts=tuple(input_rows[1]),
+                            position_starts=tuple(input_rows[2]),
+                            top_k=input_rows[3],
+                            token_id_counts=tuple(input_rows[4]),
+                            token_ids=input_rows[5],
+                        )
+                        if input_rows is not None
+                        else None
+                    ),
+                    sampled_top_k=sampled_top_k,
+                    stop_criteria=batch.stop_criteria,
+                )
+                if multimodal_context is not None:
+                    # Every handshaked image this forward scatters was received
+                    # at admission; one that was not is a bug, not a cue to
+                    # encode.
+                    if self._epd is not None:
+                        multimodal_context.on_embedding_replaced = (
+                            self._epd.propagate_rebuild
+                        )
+                    assert_embeddings_received(self._epd, multimodal_context)
         # Each op once, validated before any owner runs one: the Host copies
         # go to the device; the host's L3 executor took the storage
         # operations.
-        cache_ops = cache_ops_from_plan(
-            plan,
-            request_admission=self._admission_id,
-            record_observations=self._record_cache_observations,
-        )
+        if plan.cache:
+            device_cache_ops = cache_ops_from_plan(
+                plan,
+                request_admission=self._admission_id,
+                record_observations=self._record_cache_observations,
+            ).device
+        else:
+            device_cache_ops = ()
         retirement_slots = (
-            self._retiring_replay_slots(plan, cache_ops.device)
+            self._retiring_replay_slots(plan, device_cache_ops)
             if retirement_id is not None
             else ()
         )
-        if (
-            self._defer_recurrent_state
-            and planned is not None
-            and planned.forward_op.num_extends() == 0
-            and any(request.replay_slot is None for request in requests)
-        ):
-            for request, slot in zip(
-                requests, planned.forward_op.request_pool_indices, strict=True
-            ):
-                request.replay_slot = slot
+        if self._defer_recurrent_state and planned is not None:
+            if num_extends > 0:
+                for request in requests[:num_extends]:
+                    request.replay_slot = None
+            elif any(request.replay_slot is None for request in requests):
+                for request, slot in zip(
+                    requests, forward_op.request_pool_indices, strict=True
+                ):
+                    request.replay_slot = slot
         # The engine's own startup requests let the kernels they reach
         # prepare their compile variants, as model-only warmup does.
-        with kernel_warmup(enabled=self._starting):
+        if self._starting or is_warming_up():
+            with kernel_warmup(enabled=self._starting):
+                results = self._device.execute(
+                    plan,
+                    planned,
+                    cache_ops=device_cache_ops,
+                    retirement_slots=retirement_slots,
+                    retirement_id=retirement_id,
+                )
+                if idle_forward:
+                    self._device.run_idle_forward(dp_metadata)
+        else:
             results = self._device.execute(
                 plan,
                 planned,
-                cache_ops=cache_ops.device,
+                cache_ops=device_cache_ops,
                 retirement_slots=retirement_slots,
                 retirement_id=retirement_id,
             )
@@ -1242,7 +1296,7 @@ class HostDataPlane:
         if dp_metadata is not None:
             prefilled = not dp_metadata.all_decode_or_idle
         else:
-            prefilled = planned is not None and planned.forward_op.num_extends() > 0
+            prefilled = num_extends > 0
         self._gc_hooks.note_round(
             forwarded=results is not None or idle_forward, prefilled=prefilled
         )
@@ -1250,12 +1304,12 @@ class HostDataPlane:
             return None
         if self._signal_emitter is not None:
             self._signal_emitter.emit_forward_done(results.copy_event)
-        return _Dispatched(
-            results,
-            ForwardMode.from_num_extends(
-                planned.forward_op.num_extends(), len(planned.forward_op.request_ids)
-            ),
+        forward_mode = (
+            ForwardMode.DECODE
+            if num_extends == 0 and batch_size > 0
+            else ForwardMode.from_num_extends(num_extends, batch_size)
         )
+        return _Dispatched(results, forward_mode)
 
     def complete(self, dispatched: _Dispatched) -> tuple:
         """Wait for a forward's host copies to land (the completion thread
@@ -1268,8 +1322,8 @@ class HostDataPlane:
         grammar; and, when the forward computed any, its planned prompt rows'
         logprobs, their top-k alternatives and the prefill rows' sampled-token
         alternatives (values and ids each), None for those it did not. Numeric
-        logprob buffers retain CPU storage while Rust copies them into owned
-        vectors; no per-element Python list is built."""
+        output and logprob buffers retain CPU storage while Rust copies them
+        into owned vectors; no per-element Python list is built."""
         results = dispatched.results
         results.sync()
         compiles = compile_stats() if self._report_compiles else None
@@ -1280,14 +1334,56 @@ class HostDataPlane:
                 if compiles is not None
                 else None
             ),
-            grammar_terminated_at=resolve_grammar_completion(results),
+            grammar_terminated_at=(
+                resolve_grammar_completion(results)
+                if results.grammar_completion is not None
+                else None
+            ),
         )
+
+    def profiler_active(self) -> bool:
+        """Whether the profiler needs ``note_committed`` notifications on the
+        forward thread (active trace, pending ``start_step``, or pending
+        stage)."""
+        profiler = self._profiler
+        if profiler.profile_in_progress:
+            return True
+        if (
+            profiler.profiler_start_forward_ct is not None
+            and profiler.forward_ct < profiler.profiler_start_forward_ct
+        ):
+            return True
+        if profiler.profile_by_stage:
+            prefill_pending = (
+                profiler.profiler_prefill_ct is not None
+                and profiler.profiler_target_prefill_ct is not None
+                and profiler.profiler_prefill_ct <= profiler.profiler_target_prefill_ct
+            )
+            decode_pending = (
+                profiler.profiler_decode_ct is not None
+                and profiler.profiler_target_decode_ct is not None
+                and profiler.profiler_decode_ct <= profiler.profiler_target_decode_ct
+            )
+            return prefill_pending or decode_pending
+        return False
+
+    def advance_profiler_steps(self, count: int) -> None:
+        """Flush committed forwards whose ``note_committed`` wakeup was elided
+        while profiling was inactive."""
+        self._profiler.forward_ct += count
 
     def note_committed(self, dispatched: _Dispatched) -> None:
         """A committed forward counts toward a profile's steps. The forward
         thread runs this, after the commit's ``complete``: the profiler
         starts and stops on the thread whose launches it traces."""
         self._profiler.note_forward(dispatched.forward_mode)
+
+    def note_committed_mode(self, num_extends: int, batch_size: int) -> None:
+        """Count a committed forward whose ``_Dispatched`` handle was dropped
+        on ``ts-complete`` before profiling became active."""
+        self._profiler.note_forward(
+            ForwardMode.from_num_extends(num_extends, batch_size)
+        )
 
     def poll_cache_events(self) -> list[tuple[str, int]]:
         """The cache ops acknowledged since the last poll, in the order they
@@ -1321,6 +1417,7 @@ class HostDataPlane:
         """Forget requests that ended. Their grammar matchers and
         shared-memory features go behind every forward launched before this,
         the ones that may read them."""
+        self._cached_batch = None
         requests = [(rid, self._requests.pop(rid)) for rid in rids]
         retirement_slots = []
         if retirement_id is not None:

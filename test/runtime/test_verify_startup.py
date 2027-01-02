@@ -35,6 +35,7 @@ from tokenspeed.runtime.execution.drafter.verify_calibration import (
 )
 from tokenspeed.runtime.execution.drafter.verify_startup import (
     agree_startup_profile,
+    measure_checked_startup_graph,
     measure_startup_graph,
     plan_profile_cache,
     preserve_profile_tensors,
@@ -244,6 +245,35 @@ def test_startup_graph_measurement_replays_and_restores():
     assert len(calls) == 5
     assert len(times) == 3 and all(t > 0 for t in times)
     assert torch.equal(value, torch.zeros_like(value))
+
+
+@pytest.mark.parametrize("failure", [0, 1, None])
+def test_startup_checks_every_replay(monkeypatch, failure):
+    from tokenspeed.runtime.execution.nan_guard import NanGuard
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    guard = NanGuard.create(True, 2, "cpu")
+    replays = iter(range(3))
+
+    def replay():
+        guard.clear_flags()
+        if next(replays) == failure:
+            guard.flags[1] = 1
+
+    times, valid = measure_checked_startup_graph(
+        replay,
+        lambda: None,
+        nan_guard=guard,
+        batch_size=2,
+        device=torch.device("cuda"),
+        host_group=None,
+        warmup=1,
+        samples=2,
+    )
+    assert len(times) == 2
+    assert valid == (failure is None)
+    assert not guard.flags.any()
 
 
 def test_startup_measurement_includes_host_budget_time(monkeypatch):

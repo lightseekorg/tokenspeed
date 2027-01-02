@@ -348,7 +348,11 @@ def _assert_rows(ib, expected, mask):
 def _sample(ib, runtime, ids, num_extends, accept_lengths, has_drafter):
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.drafter = object() if has_drafter else None
-    executor.config = SimpleNamespace(output_length=runtime.future_input_map.shape[1])
+    executor.config = SimpleNamespace(
+        output_length=runtime.future_input_map.shape[1],
+        pp_rank=0,
+        pp_size=1,
+    )
     executor.runtime_states = runtime
     executor.input_buffers = ib
     bs = len(accept_lengths)
@@ -1117,7 +1121,7 @@ def test_executor_input_capacity_covers_decode_capture(
     class BuffersReady(Exception):
         pass
 
-    def stop_before_model_setup(*args):
+    def stop_before_model_setup(*args, **kwargs):
         raise BuffersReady
 
     monkeypatch.setattr(
@@ -1499,7 +1503,10 @@ def test_execute_idle_forward_passes_empty_engram_views(buffers, staged, monkeyp
     executor.attn_backend = SimpleNamespace()
     executor.token_to_kv_pool = SimpleNamespace()
     executor.model_runner = SimpleNamespace(forward=forward)
-    executor.forward_step = SimpleNamespace(can_run=lambda bs, ctx: False)
+    executor.forward_step = SimpleNamespace(
+        can_run=lambda bs, ctx: False,
+        reset_mega_moe_live_requests=lambda: None,
+    )
     executor.drafter = None
     if staged:
         monkeypatch.setenv("TOKENSPEED_ENABLE_TORCH_INFERENCE_MODE", "1")

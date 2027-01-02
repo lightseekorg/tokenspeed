@@ -315,6 +315,9 @@ fn completed_prefill_kv_does_not_wait_for_the_forward_thread() {
             &CString::new(
                 r#"
 class BlockingForwardPlane(Base):
+    def profiler_active(self):
+        return True
+
     def execute(self, plan, *args):
         if not plan.forward or not plan.forward[0].request_ids:
             return None

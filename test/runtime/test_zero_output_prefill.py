@@ -286,15 +286,23 @@ def test_dspark_anchors_do_not_read_or_write_incomplete_prefill():
 
 @pytest.mark.parametrize("width", [1, 3])
 def test_cache_progress_is_independent_of_generated_tokens(width):
+    from dataclasses import dataclass
+
     advance = load_symbol(
         "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
         "_advance_accepted_frontier_torch",
+    )
+    next_inputs_cls = load_symbol(
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
+        "FrontierNextInputs",
+        dataclass=dataclass,
     )
     update = load_symbol(
         RUNTIME + "execution/model_executor.py",
         "_update_runtime_state",
         owner="ModelExecutor",
         advance_accepted_frontier=advance,
+        FrontierNextInputs=next_inputs_cls,
     )
     states = SimpleNamespace(
         future_input_map=torch.full((6, width), 77, dtype=torch.int32),
@@ -307,7 +315,11 @@ def test_cache_progress_is_independent_of_generated_tokens(width):
         ngram_token_mask_buf=None,
     )
     executor = SimpleNamespace(
-        tree_spec=None, drafter=None, runtime_states=states, input_buffers=buffers
+        tree_spec=None,
+        drafter=None,
+        _pp_is_last_stage=True,
+        runtime_states=states,
+        input_buffers=buffers,
     )
     update(
         executor,
@@ -327,6 +339,67 @@ def test_cache_progress_is_independent_of_generated_tokens(width):
         [11] + [77] * (width - 1),
         [21, 22, 23][:width],
     ]
+
+
+@pytest.mark.parametrize(
+    ("num_extends", "prefill_outputs", "decode_width"),
+    ((0, 0, 4), (2, 1, 4), (2, 1, 1)),
+)
+def test_mid_pp_update_runtime_state_skips_next_inputs(
+    num_extends: int, prefill_outputs: int, decode_width: int
+):
+    """Non-last PP stages emit placeholder outputs (bs,) and must advance
+    valid_cache_lengths without failing FrontierNextInputs shape validation."""
+    from dataclasses import dataclass
+
+    advance = load_symbol(
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
+        "_advance_accepted_frontier_torch",
+    )
+    next_inputs_cls = load_symbol(
+        "tokenspeed-kernel/python/tokenspeed_kernel/ops/metadata/accepted_frontier.py",
+        "FrontierNextInputs",
+        dataclass=dataclass,
+    )
+    update = load_symbol(
+        RUNTIME + "execution/model_executor.py",
+        "_update_runtime_state",
+        owner="ModelExecutor",
+        advance_accepted_frontier=advance,
+        FrontierNextInputs=next_inputs_cls,
+    )
+    bs = 4
+    states = SimpleNamespace(
+        future_input_map=torch.full((6, decode_width), 77, dtype=torch.int32),
+        valid_cache_lengths=torch.zeros(6, dtype=torch.int32),
+        ngram_accepted_tokens=None,
+    )
+    buffers = SimpleNamespace(
+        state_write_padding_pool_index=0,
+        ngram_previous_tokens_buf=None,
+        ngram_token_mask_buf=None,
+    )
+    executor = SimpleNamespace(
+        tree_spec=None,
+        drafter=None,
+        _pp_is_last_stage=False,
+        runtime_states=states,
+        input_buffers=buffers,
+    )
+    update(
+        executor,
+        torch.tensor([4, 2, 5, 1]),
+        torch.zeros(bs, dtype=torch.int32),
+        torch.ones(bs, dtype=torch.int32),
+        torch.tensor([8, 8, decode_width, decode_width], dtype=torch.int32),
+        num_extends,
+        output_layout=ForwardOutputLayout(
+            num_extends, prefill_outputs, bs - num_extends, decode_width
+        ),
+    )
+    expected_valid = [0, 1, 8 if num_extends else 1, 0, 8 if num_extends else 1, 1]
+    assert states.valid_cache_lengths.tolist() == expected_valid
+    assert (states.future_input_map == 77).all()
 
 
 def test_zero_rows_return_before_lm_head_and_retain_empty_taps():
@@ -556,6 +629,8 @@ def test_idle_graph_grammar_adds_an_identity_batch():
         forward_step=step,
         config=SimpleNamespace(output_length=1),
         capturable_grammar=grammar,
+        _invalidate_steady_decode_state=lambda: None,
+        _in_graph_decode_refresh_enabled=False,
     )
     idle(
         executor,
@@ -604,7 +679,15 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
     )
     tokens = torch.tensor([11, 21, 22, 23, 31, 32, 33])
     lengths = torch.tensor([1, 0, 2, 1])
-    executor = SimpleNamespace(
+
+    class Executor(SimpleNamespace):
+        _prepare_and_run_target = load_symbol(
+            RUNTIME + "execution/model_executor.py",
+            "_prepare_and_run_target",
+            owner="ModelExecutor",
+        )
+
+    executor = Executor(
         tree_spec=None,
         capturable_grammar=None,
         dspark_context_producer=None,
@@ -632,15 +715,21 @@ def test_drafter_future_inputs_keep_original_request_rows(proposes_on_prefill):
         _decode_candidates=lambda ctx: None,
         _run_sampling=lambda *args: (tokens, lengths),
         _record_draft_final_cache_step=lambda num_extends: None,
+        _gather_decode_ids_in_forward=False,
+        _update_runtime_state_in_forward=False,
+        _in_graph_decode_refresh_enabled=False,
+        _wait_d2h_done=lambda: None,
     )
     ctx = SimpleNamespace(
         forward_mode=ForwardMode.MIXED,
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
+        in_graph_decode_refresh=False,
         adaptive_verify_layout=None,
         decode_query_indptr=None,
         graph_state_commit=None,
+        input_logprob_rows=None,
     )
     forward(executor, 4, ctx, None)
     assert states.future_input_map.tolist() == [
@@ -895,6 +984,11 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         "_pad_graph_inputs",
         owner="ForwardStepRunner",
     )
+    set_mega_moe_live = load_symbol(
+        RUNTIME + "execution/forward_step.py",
+        "_set_mega_moe_live_requests",
+        owner="ForwardStepRunner",
+    )
     width, padded_bs = 3, 4
     live_layout = ForwardOutputLayout(0, 0, live_bs, width)
     ctx = SimpleNamespace(
@@ -924,9 +1018,14 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             bs,
         ),
         _graph_debug=False,
+        in_graph_decode_refresh_enabled=False,
+        _published_group_ids=frozenset(),
+        _last_validated_block_tables=None,
         _expert_load_rows=None,
         moe_source_rows=(),
         _mega_moe_live_requests=live_requests,
+        _mega_moe_live_state=(1, 1),
+        decode_padding_slot=21,
         device="cuda",
         config=SimpleNamespace(
             spec_algo="DFLASH", max_req_pool_size=21, spec_draft_tree=False
@@ -946,6 +1045,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         input_buffers=SimpleNamespace(
             req_pool_indices_buf=req_pool_indices,
             seq_lens_buf=seq_lens,
+            decode_padding_matches=lambda *args: False,
         ),
         graphs={
             (CUDA_GRAPH_VARIANT_DEFAULT, padded_bs): captured_graph(
@@ -966,6 +1066,7 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         },
     )
     runner._pad_graph_inputs = pad_graph_inputs.__get__(runner)
+    runner._set_mega_moe_live_requests = set_mega_moe_live.__get__(runner)
     empty = torch.empty(0, dtype=torch.int32)
     tokens, lengths, _, _, _ = run(
         runner,
@@ -983,11 +1084,14 @@ def test_graph_padding_restores_live_output_layout(live_bs):
         settle=lambda: None,
     )
     # A padded replay routes only the live requests' MegaMoE rows; an unpadded
-    # one routes every row. Either way the counts are (1, 1) afterwards.
+    # one routes every row. Padded state persists across consecutive replays and
+    # restores to (1, 1) on reset / non-padded transitions.
     counts = [live_bs, padded_bs] if live_bs < padded_bs else [1, 1]
     assert observed == [
         (padded_bs, ForwardOutputLayout(0, 0, padded_bs, width), counts)
     ]
+    assert live_requests.tolist() == counts
+    runner._set_mega_moe_live_requests((1, 1))
     assert live_requests.tolist() == [1, 1]
     assert ctx.bs == live_bs
     assert ctx.output_layout is live_layout

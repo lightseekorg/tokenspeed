@@ -611,6 +611,151 @@ def test_ngram_hash_matches_reference_at_production_scale():
     torch.testing.assert_close(hashes.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
+@pytest.mark.parametrize(
+    ("bs", "num_extends", "prefill_outputs", "decode_width", "padding_rows"),
+    (
+        (6, 0, 0, 1, 2),
+        (8, 0, 0, 4, 2),
+        (7, 3, 2, 3, 1),
+    ),
+)
+def test_commit_ngram_next_inputs_matches_cpu_on_cuda(
+    bs, num_extends, prefill_outputs, decode_width, padding_rows
+):
+    from tokenspeed_kernel.ops.metadata.ngram import (
+        NGramNextInputs,
+        commit_ngram_inputs,
+    )
+
+    pool = bs + 4
+    pad_slot = pool - 1
+    torch.manual_seed(bs + decode_width)
+    slots_cpu = torch.randperm(pool - 1, dtype=torch.int64)[:bs]
+    slots_cpu[bs - padding_rows :] = pad_slot
+    lengths_cpu = torch.randint(1, 5, (bs,), dtype=torch.int32)
+    lengths_cpu[num_extends:] = decode_width
+    accepted_cpu = torch.randint(0, decode_width + 1, (bs,), dtype=torch.int32)
+    accepted_cpu[:num_extends] = 0
+    total = int(lengths_cpu.sum())
+    ids_cpu = torch.randint(0, 128, (total,), dtype=torch.int32)
+    previous_cpu = torch.randint(-1, 128, (total, 3), dtype=torch.int64)
+    mask_cpu = torch.ones(total, dtype=torch.bool)
+    prefix_cpu = torch.randint(-1, 128, (bs, 3), dtype=torch.int64)
+    tail_cpu = torch.full((pool, 3), -1, dtype=torch.int64)
+    needs_seed_cpu = torch.ones(pool, dtype=torch.bool)
+    cache_cpu = torch.randint(0, 50, (pool,), dtype=torch.int32)
+    decode_requests = bs - num_extends
+    emitted_cpu = torch.randint(
+        0,
+        1000,
+        (prefill_outputs + decode_requests * decode_width,),
+        dtype=torch.int32,
+    )
+    future_cpu = torch.full((pool, max(decode_width, 4)), -7, dtype=torch.int32)
+
+    gpu = [
+        t.cuda()
+        for t in (
+            slots_cpu,
+            lengths_cpu,
+            accepted_cpu,
+            ids_cpu,
+            previous_cpu,
+            mask_cpu,
+            prefix_cpu,
+            tail_cpu,
+            needs_seed_cpu,
+            cache_cpu,
+            emitted_cpu,
+            future_cpu,
+        )
+    ]
+    commit_ngram_inputs(
+        slots_cpu,
+        lengths_cpu,
+        accepted_cpu,
+        ids_cpu,
+        previous_cpu,
+        mask_cpu,
+        prefix_cpu,
+        tail_cpu,
+        needs_seed_cpu,
+        cache_cpu,
+        num_extends,
+        pad_slot,
+        next_inputs=NGramNextInputs(
+            emitted_cpu, future_cpu, prefill_outputs, decode_requests, decode_width
+        ),
+    )
+    commit_ngram_inputs(
+        *gpu[:10],
+        num_extends,
+        pad_slot,
+        next_inputs=NGramNextInputs(
+            gpu[10], gpu[11], prefill_outputs, decode_requests, decode_width
+        ),
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(gpu[7].cpu(), tail_cpu, rtol=0, atol=0)
+    torch.testing.assert_close(gpu[8].cpu(), needs_seed_cpu, rtol=0, atol=0)
+    torch.testing.assert_close(gpu[9].cpu(), cache_cpu, rtol=0, atol=0)
+    torch.testing.assert_close(gpu[11].cpu(), future_cpu, rtol=0, atol=0)
+    assert (gpu[11][pad_slot] == -7).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm")
+def test_commit_ngram_next_inputs_unaligned_slices_compile_once():
+    """Unaligned accepted/emitted/lengths slices must not recompile _commit_ngram."""
+    from tokenspeed_kernel.ops.metadata import ngram
+    from utils import assert_no_triton_compile
+
+    pool = 33
+    pad_slot = pool - 1
+    slots = torch.arange(16, dtype=torch.int64, device="cuda")
+    ids = torch.ones(128, dtype=torch.int32, device="cuda")
+    previous = torch.full((128, 3), -1, dtype=torch.int64, device="cuda")
+    mask = torch.ones(128, dtype=torch.bool, device="cuda")
+    prefix = torch.full((16, 3), -1, dtype=torch.int64, device="cuda")
+    tail = torch.full((pool, 3), -1, dtype=torch.int64, device="cuda")
+    needs_seed = torch.ones(pool, dtype=torch.bool, device="cuda")
+    cache = torch.zeros(pool, dtype=torch.int32, device="cuda")
+    packed = torch.arange(256, dtype=torch.int32, device="cuda")
+    future_buf = torch.zeros((pool + 4, 8), dtype=torch.int32, device="cuda")
+
+    def run(bs, width, offset):
+        lengths = packed[offset : offset + bs]
+        accepted = packed[offset + 1 : offset + 1 + bs]
+        emitted = packed[offset + 2 : offset + 2 + bs * width]
+        future = future_buf[offset : offset + pool, :width]
+        ngram.commit_ngram_inputs(
+            slots[:bs],
+            lengths,
+            accepted,
+            ids,
+            previous,
+            mask,
+            prefix[:bs],
+            tail,
+            needs_seed,
+            cache,
+            0,
+            pad_slot,
+            next_inputs=ngram.NGramNextInputs(emitted, future, 0, bs, width),
+        )
+
+    run(4, 1, 0)
+    with assert_no_triton_compile(ngram._commit_ngram):
+        for bs, width, offset in (
+            (1, 1, 1),
+            (3, 2, 2),
+            (5, 3, 3),
+            (8, 4, 1),
+            (11, 1, 3),
+        ):
+            run(bs, width, offset)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("width", [1, 4])
 def test_prepare_ngram_fused_future_inputs_matches_separate_gather(device, width):

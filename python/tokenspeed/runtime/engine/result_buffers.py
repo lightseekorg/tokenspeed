@@ -64,10 +64,11 @@ def completed_result(
 ) -> tuple:
     """Export a landed forward in the Rust host's positional result layout.
 
-    The caller waits for the copy event before entering here. Large numeric
-    columns retain CPU storage as NumPy views, readable both through the buffer
-    protocol and by older hosts using Python sequences. Rust copies before the
-    caller releases the result's ownership/reuse lease.
+    The caller waits for the copy event before entering here. Numeric columns
+    (including core int32 outputs and logprobs) retain CPU storage as NumPy
+    views, readable both through the buffer protocol and by older hosts using
+    Python sequences. Rust copies before the caller releases the result's
+    ownership/reuse lease.
     """
 
     def top(values, ids):
@@ -117,23 +118,15 @@ def completed_result(
             )
         }
     return (
-        results.output_tokens.tolist(),
-        results.output_lengths.tolist(),
+        result_buffer(results.output_tokens),
+        result_buffer(results.output_lengths),
         result_buffer(results.output_logprobs),
-        (
-            results.output_nan_flags.tolist()
-            if results.output_nan_flags is not None
-            else None
-        ),
+        result_buffer(results.output_nan_flags),
         next_input_ids,
         serving_compiles,
         grammar_terminated_at,
         logprobs,
         result_buffer(results.output_token_cumulative_probs),
-        (
-            results.output_request_ends.tolist()
-            if results.output_request_ends is not None
-            else None
-        ),
+        result_buffer(results.output_request_ends),
         draft_bootstrap,
     )

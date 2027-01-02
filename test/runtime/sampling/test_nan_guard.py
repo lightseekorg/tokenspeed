@@ -165,3 +165,108 @@ def test_flags_cpu_returns_this_steps_flags():
 
     assert flags.device.type == "cpu"
     assert flags.tolist() == [0, 1]
+
+
+def test_external_flags_view_set_batch_size_clear_and_invalid_drafts():
+    backing = torch.zeros(10, dtype=torch.int32)
+    flags_view = backing[4:8]
+    guard = NanGuard.create(True, 4, "cpu", flags=flags_view)
+    assert guard.flags is flags_view
+    assert guard.flags_device_view(3).data_ptr() == flags_view.data_ptr()
+
+    guard.set_batch_size(3)
+    guard.flags[0] = 1
+    # set_batch_size must not zero flags (e.g. target audit flags survive).
+    guard.set_batch_size(3)
+    assert guard.flags[:3].tolist() == [1, 0, 0]
+
+    # merge_invalid_drafts ORs bit 1 into decode rows without losing bit 0.
+    invalid = torch.tensor([True, False], dtype=torch.bool)
+    guard.merge_invalid_drafts(invalid, num_extends=1)
+    assert guard.flags[:3].tolist() == [1, 2, 0]
+    assert backing[4:7].tolist() == [1, 2, 0]
+
+    guard.clear_flags()
+    assert guard.flags.tolist() == [0, 0, 0, 0]
+
+    # Disabled guard stays inert with explicit None flags/view.
+    disabled = NanGuard.create(False, 4, "cpu", flags=flags_view)
+    assert disabled.flags is None
+    assert disabled.flags_device_view(3) is None
+    disabled.set_batch_size(3)
+    disabled.clear_flags()
+    disabled.merge_invalid_drafts(invalid, num_extends=1)
+    assert disabled.flags_with_invalid_drafts(invalid, num_extends=1).tolist() == [
+        0,
+        2,
+        0,
+    ]
+
+
+def test_prompt_logprob_target_audit_flags_survive_forward_step():
+    """Prefill steps with prompt logprobs audit targets ahead of _forward_step;
+    _forward_step must not clear nan_guard.flags when input_logprob_rows is set."""
+    from types import SimpleNamespace
+
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    guard = NanGuard(max_bs=4, device="cpu")
+    guard.reset(2)
+    guard.audit_input_logprob_targets(
+        targets=torch.tensor([5, 99], dtype=torch.int64),
+        slots=torch.tensor([0, 1], dtype=torch.int64),
+        num_extends=2,
+        vocab_size=32,
+    )
+    assert guard.flags[:2].tolist() == [0, 1]
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.device = "cpu"
+    executor.device_module = SimpleNamespace(current_stream=lambda *_a: None)
+    executor._gather_decode_ids_in_forward = False
+    executor._update_runtime_state_in_forward = False
+    executor._d2h_done_event = None
+    executor.grammar_runtime = None
+    executor.tree_spec = None
+    executor.drafter = None
+    executor.dspark_context_producer = None
+    executor.config = SimpleNamespace(pp_size=1, spec_num_tokens=1)
+    executor.nan_guard = guard
+    executor.runtime_states = SimpleNamespace(
+        valid_cache_lengths=torch.zeros(4, dtype=torch.int32),
+        draft_sample_ids=None,
+        vocab_size=32,
+    )
+    executor.input_buffers = SimpleNamespace(
+        req_pool_indices_buf=torch.tensor([1, 2], dtype=torch.int64),
+        state_write_req_pool_indices_buf=torch.tensor([1, 2], dtype=torch.int64),
+        input_lengths_buf=torch.tensor([2, 2], dtype=torch.int32),
+    )
+    from tokenspeed.runtime.layers.attention.backends.base import CachePoolBinding
+
+    executor.attn_backend = CachePoolBinding()
+    executor._run_target_forward = lambda _ctx: LogitsProcessorOutput(
+        next_token_logits=torch.zeros((2, 32))
+    )
+    executor._decode_candidates = lambda _ctx: None
+    executor._run_sampling = lambda *_args: (
+        torch.tensor([3, 4], dtype=torch.int32),
+        torch.tensor([1, 1], dtype=torch.int32),
+    )
+
+    ctx = _ctx(bs=2, num_extends=2, width=1)
+    ctx.input_logprob_rows = SimpleNamespace(slots=torch.tensor([0, 1]))
+    executor._forward_step(
+        bs=2, ctx=ctx, sampling_info=SimpleNamespace(vocab_mask=None)
+    )
+    # Target audit bit on slot 1 must survive _forward_step.
+    assert guard.flags[:2].tolist() == [0, 1]
+
+    # Without input_logprob_rows (decode / ordinary extend), _forward_step clears
+    # stale flags from the prior step before audit_logits.
+    ctx_plain = _ctx(bs=2, num_extends=2, width=1)
+    ctx_plain.input_logprob_rows = None
+    executor._forward_step(
+        bs=2, ctx=ctx_plain, sampling_info=SimpleNamespace(vocab_mask=None)
+    )
+    assert guard.flags[:2].tolist() == [0, 0]

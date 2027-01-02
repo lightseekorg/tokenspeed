@@ -939,14 +939,18 @@ class SlotBlockTable(NamedTuple):
 
     Attributes:
         slot_table: Persistent ``[num_slots, max_cols]`` int32 device table.
-        row_slots: ``[rows]`` int32 request slot index per batch row.
-        row_pages: ``[rows]`` int32 valid page count per batch row.
+        row_slots: Optional ``[rows]`` int32/int64 request slot index per batch
+            row. ``None`` when the consumer indexes ``slot_table`` with the
+            already-staged ``req_pool_indices`` buffer.
+        row_pages: Optional ``[rows]`` int32 valid page count per batch row.
+            ``None`` when ``slot_table`` keeps columns outside each slot's live
+            span zeroed in place.
         columns: Logical absolute column width reported by the scheduler.
     """
 
     slot_table: torch.Tensor
-    row_slots: torch.Tensor
-    row_pages: torch.Tensor
+    row_slots: torch.Tensor | None
+    row_pages: torch.Tensor | None
     columns: int
 
 

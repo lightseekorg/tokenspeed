@@ -176,6 +176,8 @@ def _runner(
         req_pool_indices_buf=torch.tensor([2, 3, 0, 0], dtype=torch.int32),
         seq_lens_buf=torch.tensor([10, 10, 1, 1], dtype=torch.int32),
         state_write_req_pool_indices_buf=torch.zeros(4, dtype=torch.int32),
+        state_write_padding_pool_index=0,
+        decode_padding_matches=lambda *args: False,
         mark_tails_dirty=lambda **_: None,
     )
     wrapper.token_to_kv_pool = SimpleNamespace(
@@ -192,6 +194,7 @@ def _runner(
     wrapper._prepare_request_token_history_graph_inputs = lambda **kwargs: None
     wrapper._expert_load_rows = None
     wrapper._mega_moe_live_requests = None
+    wrapper._mega_moe_live_state = (1, 1)
     wrapper._graph_debug = False
     wrapper._reported_query_graphs = set()
     wrapper.deepep_adapter = SimpleNamespace(replay=lambda: None)
@@ -395,11 +398,26 @@ def test_padded_replay_marks_filler_rows_then_restores(fail_forward, has_drafter
     ):
         _run(wrapper, ForwardMode.DECODE)
     # MegaMoE routes, and the counters count, the rows of the 2 live of 4
-    # padded requests. The replay, even a failed one, restores (1, 1) and the
-    # all-live mask, so later eager forwards route and count every row.
+    # padded requests. A failed replay restores (1, 1) immediately; a healthy
+    # padded replay keeps (2, 4) for consecutive same-shape replays until a
+    # non-padded / eager forward restores (1, 1).
     assert seen == [([2, 4], [True] * 8 + [False] * 8)]
-    assert live_requests.tolist() == [1, 1]
     assert load_rows.rows(16).tolist() == [True] * 16
+    if fail_forward:
+        assert live_requests.tolist() == [1, 1]
+    else:
+        assert live_requests.tolist() == [2, 4]
+        # Consecutive same-shape padded replay reuses (2, 4) with zero writes.
+        _run(wrapper, ForwardMode.DECODE)
+        assert seen == [
+            ([2, 4], [True] * 8 + [False] * 8),
+            ([2, 4], [True] * 8 + [False] * 8),
+        ]
+        assert live_requests.tolist() == [2, 4]
+        # Transitioning to an eager / extend forward restores (1, 1).
+        wrapper._can_use_graph = lambda bs, ctx: False
+        _run(wrapper, ForwardMode.EXTEND)
+        assert live_requests.tolist() == [1, 1]
 
 
 @pytest.mark.parametrize("fail_forward", [False, True])

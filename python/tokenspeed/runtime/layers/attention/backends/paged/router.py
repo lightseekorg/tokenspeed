@@ -52,7 +52,9 @@ from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.kvcache.triton import compact_window_rows
+from tokenspeed_kernel.ops.metadata.decode_tables import update_slot_block_tables
 
+from tokenspeed.runtime.engine.scheduler_utils import SlotBlockTable
 from tokenspeed.runtime.execution.adaptive_verify_layout import AdaptiveVerifyLayout
 from tokenspeed.runtime.execution.breakable_cuda_graph import break_point
 from tokenspeed.runtime.layers.attention.backends.base import (
@@ -60,6 +62,9 @@ from tokenspeed.runtime.layers.attention.backends.base import (
     DraftStepTargets,
     PrefillRequestLayout,
     reject_bounded_replay,
+)
+from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+    BatchBlockTables,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.base import (
     PagedAttentionBackend,
@@ -72,6 +77,10 @@ from tokenspeed.runtime.layers.attention.backends.paged.group_tables import (
     GROUP_WRITE_SLOT_DTYPE,
     GroupTableSpec,
     GroupTableStacks,
+)
+from tokenspeed.runtime.layers.attention.backends.slot_tables import (
+    PagedSlotTables,
+    paged_slot_capacity,
 )
 from tokenspeed.runtime.layers.attention.backends.support import TreeSupport
 
@@ -136,6 +145,11 @@ class PagedGroupView:
 
 class CacheGroupRouter(AttentionBackend):
     """One paged leaf per attention cache group; see the module docstring."""
+
+    # Scheduler-rebuilt slot-indexed block tables; never copied into retraction
+    # snapshots (import_slot_state invalidates host mirrors so restored pages
+    # re-upload cleanly on the next decode).
+    token_derived_slot_state: tuple[str, ...] = ("_slot_block_tables",)
 
     def __init__(
         self,
@@ -226,6 +240,10 @@ class CacheGroupRouter(AttentionBackend):
         self._decode_request_offset = 0
         # Groups whose pages are dealt over KVP owners (configure_runtime).
         self._page_sharded_groups: frozenset[str] = frozenset()
+        # Persistent slot-indexed block tables ([G, num_slots, max_blocks])
+        # and their host mirrors for incremental delta decode uploads.
+        self._slot_block_tables: torch.Tensor | None = None
+        self._slot_mirror: PagedSlotTables | None = None
 
     def _check_routable(
         self, geometry: CacheGroupGeometry, group_ids: tuple[str, ...]
@@ -413,8 +431,135 @@ class CacheGroupRouter(AttentionBackend):
             device=self.device,
         )
         self._decode_views = {}
+        incremental_slot_count = int(kwargs.get("incremental_slot_count", 0))
+        if incremental_slot_count > 0:
+            self.init_incremental_slot_tables(
+                incremental_slot_count,
+                max_tokens_per_req=int(
+                    kwargs.get("max_tokens_per_req", self.spec_num_tokens)
+                ),
+                overlap_schedule_depth=int(kwargs.get("overlap_schedule_depth", 0)),
+            )
         for leaf in self.leaves.values():
             leaf.init_cuda_graph_state(max_bs)
+
+    def init_incremental_slot_tables(
+        self,
+        num_slots: int,
+        *,
+        max_tokens_per_req: int | None = None,
+        overlap_schedule_depth: int = 0,
+    ) -> None:
+        """Allocate persistent slot-indexed tables for incremental decode uploads.
+
+        Args:
+            num_slots: Total request-pool slots (including null and padding).
+            max_tokens_per_req: Decode/verify token width for horizon sizing.
+            overlap_schedule_depth: Overlapped steps for reservation horizon.
+        """
+        device_type = torch.device(self.device).type
+        if device_type not in ("cuda", "cpu") or num_slots <= 0 or not self.leaves:
+            return
+        specs = self._table_specs()
+        max_blocks = paged_slot_capacity(
+            specs,
+            tokens_per_req=(
+                self.spec_num_tokens
+                if max_tokens_per_req is None
+                else max_tokens_per_req
+            ),
+            overlap_schedule_depth=overlap_schedule_depth,
+        )
+        num_groups = len(specs)
+        if self._slot_block_tables is not None and tuple(
+            self._slot_block_tables.shape
+        ) == (num_groups, num_slots, max_blocks):
+            return
+        self._slot_block_tables = torch.zeros(
+            (num_groups, num_slots, max_blocks), dtype=torch.int32, device=self.device
+        )
+        self._slot_mirror = PagedSlotTables(self.group_ids, self._slot_block_tables)
+
+    def import_slot_state(
+        self, slot: int, src: torch.Tensor, stream, *, admission_id: int
+    ) -> None:
+        """Restore slot state and invalidate cached slot-table mirrors."""
+        super().import_slot_state(slot, src, stream, admission_id=admission_id)
+        if self._slot_mirror is not None:
+            self._slot_mirror.invalidate_slot(slot)
+
+    def prepare_incremental_decode_tables(
+        self, forward_op, admission_ids
+    ) -> Mapping[str, SlotBlockTable]:
+        if self._slot_mirror is None:
+            return {}
+        result, _ = self._slot_mirror.update(
+            self._slot_block_tables, forward_op, admission_ids
+        )
+        return result
+
+    def warmup_decode_kernels(self) -> None:
+        """Precompile decode kernels only live requests invoke."""
+        if self._slot_block_tables is not None and self._slot_block_tables.is_cuda:
+            scratch_tables = torch.zeros(
+                (1, 2, 4), dtype=torch.int32, device=self.device
+            )
+            scratch_runs = torch.tensor(
+                [[0, 1, 0, 1, 0], [0, 1, 1, 1, -1]],
+                dtype=torch.int32,
+                device=self.device,
+            )
+            scratch_vals = torch.ones((1,), dtype=torch.int32, device=self.device)
+            update_slot_block_tables(scratch_tables, scratch_runs, scratch_vals)
+            if self._stacks is not None and self._stacks.max_bs >= 1:
+                # Warm the slot-indexed decode table kernel with the router's
+                # exact group geometry and persistent slot-table alignment so
+                # live decode never JITs even on Triton builds without nested
+                # NamedTuple do_not_specialize support.
+                max_blocks = self._slot_block_tables.shape[2]
+                slot_tables = BatchBlockTables(
+                    {},
+                    {},
+                    {},
+                    {
+                        gid: SlotBlockTable(
+                            slot_table=self._slot_mirror.views[g],
+                            row_slots=None,
+                            row_pages=None,
+                            columns=max_blocks,
+                        )
+                        for g, gid in enumerate(self.group_ids)
+                    },
+                )
+                dummy_slots = torch.zeros((1,), dtype=torch.int64, device=self.device)
+                dummy_lens = torch.ones((1,), dtype=torch.int32, device=self.device)
+                self._fill_decode_stacks(
+                    1, 1, slot_tables, dummy_lens, req_pool_indices=dummy_slots
+                )
+                self._fill_decode_stacks(
+                    1, 0, {}, dummy_lens, req_pool_indices=dummy_slots
+                )
+                # Warm the 1-column dense shape used by short extend/draft
+                # metadata refreshes (source_stride=(1, 1), columns=1) so the
+                # first live short prefill never triggers a Triton JIT compile.
+                dense_one_col = {
+                    gid: torch.zeros((1, 1), dtype=torch.int32, device=self.device)
+                    for gid in self.group_ids
+                }
+                self._fill_decode_stacks(
+                    1, 1, dense_one_col, dummy_lens, req_pool_indices=dummy_slots
+                )
+                if self.supports_in_graph_decode_refresh():
+                    dummy_actual_bs = torch.zeros(
+                        (1,), dtype=torch.int32, device=self.device
+                    )
+                    self.refresh_decode_metadata_in_graph(
+                        padded_bs=1,
+                        actual_bs_dev=dummy_actual_bs,
+                        req_pool_indices=dummy_slots,
+                        seq_lens=dummy_lens,
+                    )
+        super().warmup_decode_kernels()
 
     @property
     def stacks(self) -> GroupTableStacks:
@@ -726,11 +871,21 @@ class CacheGroupRouter(AttentionBackend):
         persistent decode buffers would otherwise serve stale pages."""
         if actual_bs <= 0:
             return
-        missing = [gid for gid in self.leaves if gid not in block_tables]
+        slot_tables = (
+            block_tables.slot_tables
+            if isinstance(block_tables, BatchBlockTables)
+            else {}
+        )
+        missing = [
+            gid
+            for gid in self.leaves
+            if gid not in block_tables and gid not in slot_tables
+        ]
         if missing:
+            delivered = sorted(set(block_tables) | set(slot_tables))
             raise RuntimeError(
                 f"{type(self).__name__}: block_tables at bs={actual_bs} is missing "
-                f"cache groups {missing} (delivered: {sorted(block_tables)})"
+                f"cache groups {missing} (delivered: {delivered})"
             )
 
     def init_forward_metadata(
@@ -851,6 +1006,70 @@ class CacheGroupRouter(AttentionBackend):
             else dict(verify_layout=layout, decode_query_indptr=layout.query_start_loc)
         )
 
+    def supports_in_graph_decode_refresh(self) -> bool:
+        """True when persistent CUDA slot tables and copy-only leaves allow
+        refreshing pure-decode metadata inside ``_forward_step`` / CUDA graph."""
+        return (
+            self._slot_block_tables is not None
+            and self._stacks is not None
+            and torch.device(self.device).type == "cuda"
+            and self._offload_adapter is None
+            and bool(self.leaves)
+            and all(
+                leaf.decode_buffer_targets(1) is not None
+                for leaf in self.leaves.values()
+            )
+        )
+
+    def refresh_decode_metadata_in_graph(
+        self,
+        *,
+        padded_bs: int,
+        actual_bs_dev: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        stopped: torch.Tensor | None = None,
+    ) -> None:
+        """Refresh page tables, decode write slots, and copy-only leaf views
+        inside ``_forward_step`` / CUDA graph from persistent slot tables."""
+        del stopped
+        if not self.supports_in_graph_decode_refresh():
+            raise RuntimeError(
+                "CacheGroupRouter.refresh_decode_metadata_in_graph requires "
+                "initialized CUDA slot tables and copy-only paged leaves"
+            )
+        self._prefill_request_layout = None
+        self._verify_layout = None
+        self.sparse_topk.clear()
+        targets = {}
+        repeats = tuple(self.leaves[gid].decode_buffer_repeat for gid in self.group_ids)
+        for gid, leaf in self.leaves.items():
+            pair = leaf.decode_buffer_targets(padded_bs)
+            if pair is None:
+                raise RuntimeError(
+                    f"leaf {gid!r} does not support copy-only in-graph decode refresh"
+                )
+            targets[gid] = (*pair, leaf.decode_seq_lens_floor)
+        repeat_kwargs = (
+            {"target_repeats": repeats} if any(r != 1 for r in repeats) else {}
+        )
+        self.stacks.fill_decode_from_slot_tables(
+            padded_bs,
+            actual_bs_dev,
+            self._slot_mirror.views,
+            req_pool_indices[:padded_bs],
+            seq_lens[:padded_bs],
+            self._decode_tokens_per_req,
+            targets=targets,
+            max_columns=self._slot_block_tables.shape[2],
+            **repeat_kwargs,
+        )
+        self._decode_request_offset = 0
+        self._publish_decode_locations(padded_bs, self._decode_tokens_per_req)
+        for leaf in self.leaves.values():
+            leaf.publish_decode_metadata(padded_bs, seq_lens, num_extends=0)
+            leaf.set_request_slots(req_pool_indices[:padded_bs])
+
     def refresh_decode_metadata(
         self,
         bs: int,
@@ -876,7 +1095,13 @@ class CacheGroupRouter(AttentionBackend):
                 f"refresh_decode_metadata serves decode only ({forward_mode})"
             )
         self._check_live_delivery(actual_bs, block_tables)
-        targets = self._fill_decode_stacks(bs, actual_bs, block_tables, seq_lens)
+        targets = self._fill_decode_stacks(
+            bs,
+            actual_bs,
+            block_tables,
+            seq_lens,
+            req_pool_indices=req_pool_indices,
+        )
         # Draft refreshes after mixed rounds still publish only their decode tail.
         self._decode_request_offset = num_extends
         self._publish_decode_locations(bs, self._decode_tokens_per_req)
@@ -903,6 +1128,8 @@ class CacheGroupRouter(AttentionBackend):
         actual_bs: int,
         block_tables: Mapping[str, torch.Tensor],
         seq_lens: torch.Tensor,
+        *,
+        req_pool_indices: torch.Tensor | None = None,
     ) -> dict:
         """Fill the stacks, the decode write window and the leaves' copy-only
         buffers for a decode step of ``actual_bs`` live requests (0: idle);
@@ -911,6 +1138,13 @@ class CacheGroupRouter(AttentionBackend):
         targets = {
             gid: leaf.decode_buffer_targets(bs) for gid, leaf in self.leaves.items()
         }
+        repeats = tuple(
+            self.leaves[gid].decode_buffer_repeat if targets[gid] is not None else 1
+            for gid in self.group_ids
+        )
+        repeat_kwargs = (
+            {"target_repeats": repeats} if any(r != 1 for r in repeats) else {}
+        )
         self.stacks.fill_decode(
             bs,
             actual_bs,
@@ -922,6 +1156,8 @@ class CacheGroupRouter(AttentionBackend):
                 for gid, pair in targets.items()
                 if pair is not None
             },
+            req_pool_indices=req_pool_indices,
+            **repeat_kwargs,
         )
         return targets
 
@@ -948,7 +1184,9 @@ class CacheGroupRouter(AttentionBackend):
         self._prefill_request_layout = None
         # The idle arm of the refresh replay runs, so capture compiles the
         # kernel replay launches.
-        self._fill_decode_stacks(bs, 0, block_tables, seq_lens)
+        self._fill_decode_stacks(
+            bs, 0, block_tables, seq_lens, req_pool_indices=req_pool_indices
+        )
         self._decode_request_offset = 0
         self._refresh_decode_locations(bs, seq_lens)
         for gid, leaf in self.leaves.items():

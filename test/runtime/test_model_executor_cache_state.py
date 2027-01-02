@@ -266,7 +266,11 @@ def _draft_executor(events):
         spec_algo="EAGLE3", pp_size=1, output_length=4, spec_num_tokens=4
     )
     executor.runtime_states = _States(1, 32, 32, 4, "cpu")
+    executor._gather_decode_ids_in_forward = False
+    executor._update_runtime_state_in_forward = False
+    executor._d2h_done_event = None
     executor.nan_guard = SimpleNamespace(
+        clear_flags=lambda: None,
         audit_logits=lambda *_args: None,
         merge_oov=lambda *_args: None,
     )
@@ -594,7 +598,14 @@ def test_rebound_slots_invalidate_cache_residency_on_execution_stream(
     executor.execution_stream = _TracedStream(calls, idle=False)
     executor.log_step = 0
     executor.forward_step = SimpleNamespace(draft_overlap=None)
-    executor.nan_guard = SimpleNamespace(reset=lambda _bs: None)
+    executor._d2h_stream = None
+    executor._outputs_ready_event = None
+    executor._d2h_done_event = None
+    executor.nan_guard = SimpleNamespace(
+        set_batch_size=lambda _bs: None,
+        clear_flags=lambda: None,
+        reset=lambda _bs: None,
+    )
     executor.attn_backend = _Backend()
     executor.draft_attn_backend = None
     executor.runtime_states = SimpleNamespace(

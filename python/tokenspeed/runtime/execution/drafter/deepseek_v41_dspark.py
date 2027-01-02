@@ -2345,7 +2345,7 @@ class DeepseekV41DSpark(BaseDrafter):
         from tokenspeed.runtime.execution.drafter.verify_feedback import VerifyFeedback
         from tokenspeed.runtime.execution.drafter.verify_startup import (
             agree_startup_profile,
-            measure_startup_graph,
+            measure_checked_startup_graph,
             plan_profile_cache,
             preserve_profile_tensors,
             profile_decode_context,
@@ -2526,6 +2526,9 @@ class DeepseekV41DSpark(BaseDrafter):
                                     )
                                     ib.seq_lens_buf[:bs].fill_(measured_context)
                                     states = executor.runtime_states
+                                    states.future_input_map[:bs].copy_(
+                                        ib.input_ids_buf[: bs * width].view(bs, width)
+                                    )
                                     states.valid_cache_lengths[:bs].fill_(
                                         measured_context - width
                                     )
@@ -2561,18 +2564,16 @@ class DeepseekV41DSpark(BaseDrafter):
                                     assert graph is not None
                                     graph.replay()
 
-                                executor.nan_guard.reset(bs)
-                                measured[q] = measure_startup_graph(
+                                measured[q], valid = measure_checked_startup_graph(
                                     replay,
                                     prepare,
+                                    nan_guard=executor.nan_guard,
+                                    batch_size=bs,
                                     device=device,
                                     host_group=group,
                                     warmup=STARTUP_WARMUP_REPLAYS,
                                     samples=STARTUP_MEASURED_REPLAYS,
                                 )
-                                flags = executor.nan_guard.flags_cpu
-                                module.synchronize(device)
-                                valid = flags is None or not bool(flags.any())
                                 if not agree_startup_profile(
                                     available=valid,
                                     batch_size=bs,

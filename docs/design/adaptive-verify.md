@@ -104,8 +104,13 @@ regression weights unchanged.
 Opt in with `--enable-adaptive-verify` on a supported chain model. Startup profiling calibrates captured tiers before admission. Each batch's context
 ladder is clipped to the largest synthetic working set that fits disjoint cache
 pages on every rank; no measurements are extrapolated beyond that coverage.
-Each timed replay has grammar work queued before timing, and post-replay NaN
-flags are consumed only after their host copy completes. Local padded batches
+DFlash and DSpark seed the consecutive profile slots in `future_input_map`
+with the same token windows as the input buffer. Adaptive DFlash keeps every
+tier, including full width, free of captured state writers so startup can
+profile the complete ladder. Grammar work is queued before timing. After each
+warmup and sample, profiling waits for the NaN flags to reach the host outside
+the timed interval. Any failure invalidates the tier, even if a later replay
+clears the flags. Local padded batches
 retain native verification because the fully occupied cost table does not
 measure their occupancy. Startup measures reachable verify sampling variants
 only. The device state uses asynchronous feedback from recorded dense or sparse
