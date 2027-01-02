@@ -307,9 +307,9 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     """Where a roofline turns, the knee is off the line across its
     neighbours' but on both lines of the two keys on either side of it:
     every key is kept. Through a few percent of noise, a knee reading fast
-    is between those lines (at batch 16, and at batch 8 of a roofline turning
-    there): every key is kept, with a warning. A disturbed knee is on
-    neither: it is dropped."""
+    is between those lines (at batch 16, at batch 8 of a roofline turning
+    there, and at batch 24 past a gap in the batch sizes): every key is
+    kept, with a warning. A disturbed knee is on neither: it is dropped."""
     keys = (1, 2, 4, 8, 16, 32, 64, 128)
     with caplog.at_level(logging.WARNING):
         fitted = fit_round_costs(sum((_scaled(k, _roofline(k)) for k in keys), []))
@@ -322,6 +322,12 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
     for costs_of in (
         {k: _roofline(k) * s for k, s in noise.items()},
         {k: (1.0 + 0.1 * max(k - 8, 0)) * s for k, s in zip(noise, knee8)},
+        dict(
+            zip(
+                (1, 2, 4, 8, 24, 32, 40, 48),
+                (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2),
+            )
+        ),
     ):
         caplog.clear()
         records = sum((_scaled(k, c) for k, c in costs_of.items()), [])
@@ -343,6 +349,34 @@ def test_fit_round_costs_keeps_a_roofline_knee(caplog) -> None:
                 assert costs.verify(key, 2000, 8) == pytest.approx(
                     _roofline(key) * _f(8, 2000)
                 )
+
+
+def test_fit_round_costs_keeps_a_roofline_turning_between_keys(caplog) -> None:
+    """A roofline turning between two keys leaves them off their neighbours'
+    lines, each on the line of the two keys beyond it, those lines crossing
+    between them: every key is kept, with a warning. With one key only
+    beyond them, a disturbed key reads the same: the fit refuses, naming the
+    keys to measure again and, should they read alike, another batch size
+    near them, and that batch size clears it."""
+    eight = (1, 2, 4, 8, 16, 32, 64, 128)
+    for keys, turn in ((_LADDER, 10), (eight, 20), (eight, 10)):
+        caplog.clear()
+        records = sum((_scaled(k, max(1.0, k / turn)) for k in keys), [])
+        with caplog.at_level(logging.WARNING):
+            costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+        assert any(m.endswith("knee: kept") for m in caplog.messages)
+        for key in keys:
+            cost = max(1.0, key / turn) * _f(8, 2000)
+            assert costs.verify(key, 2000, 8) == pytest.approx(cost)
+    records = sum((_scaled(k, max(1.0, k / 48)) for k in eight), [])
+    with pytest.raises(ValueError, match="again; .* another batch size near 32 and 64"):
+        fit_round_costs(records)
+    costs = RoundCosts(
+        {"version": 1, **fit_round_costs(records + _file(1.0, _scaled(48, 1.0)))}
+    )
+    for key in (*eight, 48):
+        cost = max(1.0, key / 48) * _f(8, 2000)
+        assert costs.verify(key, 2000, 8) == pytest.approx(cost)
 
 
 @pytest.mark.parametrize(
@@ -398,9 +432,16 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         ((1, 2, 4, 8, 16, 32, 64, 128), _roofline, (16, 32, 64), 1.5),
         (_EIGHT, _flat, (16, 24, 32), 1.3),
         (_LADDER, _roofline, (16,), 1.25),
+        # A slow last key on a roofline and a fast key before it read as a
+        # roofline turning before them: measured again, they clear it.
+        (_LADDER, _roofline, (32,), 1.5),
+        (_LADDER, _roofline, (32,), 1.3),
+        (_LADDER, _roofline, (24,), 0.86),
         # Fast keys near a roofline's knee are no knee: a dip beside it, a dip
         # on a rising line, a roofline turning at batch 12, _roofline through
-        # a few percent of noise, and a key before a slow end block.
+        # a few percent of noise, and a key before a slow end block (past a
+        # gap in the batch sizes, of a shallower line, and on the default
+        # ladder's first keys).
         (_LADDER, _roofline, (8,), 0.75),
         (_LADDER, _rising, (8,), 0.75),
         (_LADDER, lambda key: max(1.0, key / 12.0), (1, 2, 4), 1.5),
@@ -415,6 +456,24 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
             lambda key: 1.0 + 0.02 * max(key - 8, 0),
             (32, 40, 48),
             1.35,
+        ),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            lambda key: 1.0 + 0.018 * max(key - 8, 0),
+            (32, 40, 48),
+            1.35,
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            lambda key: 1.0 + 0.02 * max(key - 8, 0),
+            (24, 32, 40, 48),
+            1.35,
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            lambda key: 1.0 + 0.02 * max(key - 8, 0),
+            (24, 32, 40, 48),
+            1.4,
         ),
     ],
 )
