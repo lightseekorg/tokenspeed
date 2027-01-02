@@ -507,7 +507,8 @@ case-insensitive substrings such as `gb200, mi355`. Matching uses the resolved
 runner label after applying `TOKENSPEED_B200_RUNNER_LABEL`. `mi355` therefore
 matches `amd-mi355-*`. The workflow ignores empty entries. Excluding every
 runner in a workflow group skips its matrix job, while the workflow itself
-still finishes. This variable applies only to the three PR test workflows.
+still finishes. This variable applies to the three PR test workflows and manual
+K8s Dispatch, which always excludes `h100,gb300` in addition to these entries.
 Clear or unset it to restore all runner labels except the NVIDIA workflow's
 `h100` and `b300` baselines.
 
