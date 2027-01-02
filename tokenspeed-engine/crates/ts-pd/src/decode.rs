@@ -180,6 +180,9 @@ struct State {
     /// manifest names that cache, and so the transfer engine of that time.
     attached_caches: HashMap<u64, String>,
     waiting_since: HashMap<u64, Instant>,
+    /// When this rank last published a room's manifest: its admission queue
+    /// moved. A room waiting for admission waits on while it does.
+    admitted_at: Option<Instant>,
     /// When one of the room's Prefill ranks last reported that it still
     /// works toward the room's KV (`wire::prefill_progress_frames`): the
     /// waits for the Prefill node restart there.
@@ -1295,7 +1298,9 @@ fn receive_manifest(
         return;
     };
     state.admissions.insert(room, request_pool_index);
-    state.waiting_since.entry(room).or_insert_with(Instant::now);
+    let now = Instant::now();
+    state.admitted_at = Some(now);
+    state.waiting_since.entry(room).or_insert(now);
     state.rooms.update(room, TransferPoll::WaitingForInput);
     for target in targets.iter() {
         if let Err(error) = shared.transport.sockets.send(
@@ -1738,11 +1743,22 @@ impl TransferPeer for DecodePeer {
                 // Until its notices arrive, an announced room waits for the
                 // Prefill node's queue and computation, restarted by its
                 // progress reports. After them, and from registration under
-                // early allocation, it waits for this node's own admission.
+                // early allocation, it waits for this node's own admission,
+                // restarted whenever this rank admits another room. A room
+                // still connecting is not in that queue yet.
                 let admission_since = if awaiting_notice {
                     state.prefill_wait_start(receiver.room, receiver.started)
                 } else {
-                    receiver.noticed.unwrap_or(receiver.started)
+                    let since = receiver.noticed.unwrap_or(receiver.started);
+                    match state.admitted_at {
+                        Some(at)
+                            if state.rooms.get(receiver.room)
+                                == Some(TransferPoll::Bootstrapped) =>
+                        {
+                            at.max(since)
+                        }
+                        _ => since,
+                    }
                 };
                 let poll = match receiver.concluded {
                     Some(TransferPoll::Success)
