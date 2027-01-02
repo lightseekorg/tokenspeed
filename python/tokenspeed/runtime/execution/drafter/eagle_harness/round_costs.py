@@ -544,7 +544,7 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
     """Per line term (:func:`_terms`) of ``graph`` with keys off their
     neighbours' (:func:`_off_keys`), drop in place, with a warning, the line
     of the one key whose drop leaves the rest on each other's (of four keys
-    or more; of those off the line of the two keys on either side): the key
+    or more; not one on the line of the two keys on either side): the key
     reads between its neighbours (a dropped depth is ``None``). Three keys,
     or four no one key's drop does, cannot tell a disturbed key from a
     roofline's knee: their lines are kept, with a warning.
@@ -562,15 +562,19 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
         off = _off_keys(nodes)
         if not off:
             continue
-        # A clean key beside disturbed ones may be the drop that leaves them
-        # on the rest's lines: one on either side's line is not dropped.
         fits = [
-            node[0]
-            for i, node in enumerate(nodes if len(nodes) > 3 else ())
-            if not (i >= 2 and _on(node, *nodes[i - 2 : i]))
-            and not (i + 2 < len(nodes) and _on(node, *nodes[i + 1 : i + 3]))
-            and not _off_keys(nodes[:i] + nodes[i + 1 :])
+            i
+            for i in range(len(nodes) if len(nodes) > 3 else 0)
+            if not _off_keys(nodes[:i] + nodes[i + 1 :])
         ]
+        # A clean key beside disturbed ones may be the one drop that leaves
+        # them on the rest's lines: one on either side's line is not dropped.
+        if len(fits) == 1:
+            i = fits[0]
+            if (i >= 2 and _on(nodes[i], *nodes[i - 2 : i])) or (
+                i + 2 < len(nodes) and _on(nodes[i], *nodes[i + 1 : i + 3])
+            ):
+                fits = []
         if len(fits) != 1 and (len(nodes) == 3 or len(nodes) == 4 and not fits):
             logger.warning(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
@@ -579,14 +583,17 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
             )
             continue
         if len(fits) != 1:
-            # From the first key off to the last (of keys side by side
-            # disturbed alike, the inner ones are on each other's lines), and
-            # through the nearer end when the two keys beyond on each side
-            # are off each other's (a disturbed end block; both ends when as
-            # near).
+            # From the first key off, or whose drop fits, to the last (of keys
+            # side by side disturbed alike, the inner ones are on each other's
+            # lines), and through the nearer end when the key beyond on one
+            # side is off the line of the two beyond on the other (a disturbed
+            # end block; both ends when as near).
             keys = [key for key, _ in nodes]
-            lo, hi, n = keys.index(off[0]), keys.index(off[-1]) + 1, len(keys)
-            if _off_keys(nodes[max(lo - 2, 0) : lo] + nodes[hi : hi + 2]):
+            span = [keys.index(off[0]), keys.index(off[-1]), *fits]
+            lo, hi, n = min(span), max(span) + 1, len(keys)
+            if (lo >= 2 and hi < n and not _on(nodes[hi], *nodes[lo - 2 : lo])) or (
+                lo > 0 and hi + 2 <= n and not _on(nodes[lo - 1], *nodes[hi : hi + 2])
+            ):
                 lo, hi = (0 if lo <= n - hi else lo), (n if n - hi <= lo else hi)
             raise ValueError(
                 f"EAGLE-Harness round costs: the {name} lines of batch sizes "
@@ -594,11 +601,12 @@ def _drop_one_off(graph: dict[str, dict]) -> None:
                 "size's drop leaves the rest on each other's: measure batch sizes "
                 f"{keys[lo:hi]} again"
             )
+        key = nodes[fits[0]][0]
         logger.warning(
-            f"EAGLE-Harness round costs: dropped batch size {fits[0]}'s {name} "
+            f"EAGLE-Harness round costs: dropped batch size {key}'s {name} "
             "line, off its neighbours'"
         )
-        entry = graph[str(fits[0])]
+        entry = graph[str(key)]
         if term == "depth":
             entry["depth"] = None
         else:

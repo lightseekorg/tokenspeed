@@ -347,8 +347,12 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         (_LADDER, _rising, (24, 32), 1.5),
         (_LADDER, _flat, (1, 2, 4), 2.0),
         (_LADDER, _rising, (16, 24, 32), 2.0),
+        (_LADDER, _flat, (16, 24, 32), 1.5),
+        ((*_LADDER, 48, 64), _flat, (32, 48, 64), 1.5),
+        ((1, 2, 4, 8, 16, 32, 64, 128), _rising, (32, 64, 128), 1.5),
         (_EIGHT, _flat, (8, 16, 24), 2.0),
         (_EIGHT, _rising, (48, 56, 64), 2.0),
+        ((8, 16, 24, 32), _rising, (16,), 1.1),
     ],
 )
 def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
@@ -356,10 +360,12 @@ def test_fit_round_costs_refuses_two_or_three_disturbed_keys(
 ) -> None:
     """Keys side by side one run measured disturbed alike: no one key's drop
     leaves the rest on each other's lines (the clean key beside them, whose
-    drop would, is on its other side's line), so the fit refuses, naming
-    the keys from the first off its neighbours' to the last, and through the
-    nearer end when the two keys beyond on each side are off each other's (a
-    disturbed end block): the disturbed ones among them."""
+    drop would, is on its other side's line); or a key disturbed so little
+    that its neighbour's drop does too: the fit refuses, naming the keys
+    from the first off its neighbours' or whose drop does to the last, and
+    through the nearer end when the key beyond on one side is off the line
+    of the two beyond on the other (a disturbed end block): the disturbed
+    ones among them."""
     records = []
     for key in keys:
         records += _scaled(key, shape(key) * (scale if key in slow else 1.0))
