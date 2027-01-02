@@ -36,8 +36,9 @@
 #include <ranges>
 #include <span>
 #include <string>
-#include <utility>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "cache/cache_group.h"
@@ -313,6 +314,48 @@ public:
     const CacheMutationSink& MutationSink() const { return mutation_sink_; }
     void SetMutationSink(CacheMutationSink sink);
 
+    // A recorded write-back of one Device entry, held from eviction until its
+    // segment settles (HostCache::SettleEvictedSegment). While held, the
+    // entry's boundary node counts it as on its way to the Host (a Host
+    // checkpoint for a State group), keeping the node and its tail hint alive,
+    // and PendingHostKeys() includes its key for PrefixProber. When reserved,
+    // HasReservedHostKey() stays true and PrefixMutations() observes the
+    // kHostPromise transitions. Move-only; default-constructed holds nothing.
+    // The CacheStore must outlive it.
+    class PendingHostStore {
+    public:
+        PendingHostStore() noexcept = default;
+        PendingHostStore(const PendingHostStore&) = delete;
+        PendingHostStore& operator=(const PendingHostStore&) = delete;
+        PendingHostStore(PendingHostStore&& other) noexcept;
+        PendingHostStore& operator=(PendingHostStore&& other) noexcept;
+        ~PendingHostStore() { reset(); }
+
+        explicit operator bool() const noexcept { return static_cast<bool>(node_); }
+        // The boundary node the store holds; the store must not be empty.
+        BoundaryTree::Node& node() const noexcept { return node_.node(); }
+        const CacheKey& key() const noexcept { return *key_; }
+        // Releases the store now and leaves it empty.
+        void reset() noexcept;
+
+    private:
+        friend class CacheStore;
+        PendingHostStore(CacheStore& store, const CacheKey& interned_key) noexcept
+            : store_{&store}, key_{&interned_key} {}
+
+        CacheStore* store_{nullptr};
+        BoundaryTree::Hold node_;
+        // Points into store_->pending_host_keys_, which is node-based and
+        // stays stable while any PendingHostStore holds this key.
+        const CacheKey* key_{nullptr};
+        bool reserved_{false};
+    };
+
+    // Records an eviction write-back of `key`'s block under `node` (counted as
+    // a State checkpoint when `GroupIsState(key.group_id)`). When `reserved`,
+    // also holds a Host promise for GDS ranking.
+    [[nodiscard]] PendingHostStore HoldPendingHostStore(BoundaryTree::Node& node, const CacheKey& key, bool reserved);
+
     // Recorded write-back identities, maintained by PendingHostStore. They
     // protect a pending recovery route but are never readable Host hits.
     const std::unordered_set<CacheKey, CacheKeyHash>& PendingHostKeys() const { return pending_host_keys_; }
@@ -394,8 +437,10 @@ private:
     // its page's chain hash below the full pages, the tail hash from there on.
     CacheKey historyBlockKey(std::size_t group_index, const CompletedPages& completed, std::int32_t block) const;
 
+    // Releases one PendingHostStore's key and optional reservation.
+    void releasePendingHostKey(const CacheKey& key, bool reserved) noexcept;
+
     friend class CacheCoordinator;
-    friend class CacheEvictor;
     // Coordinator-only entry so store, evictor, and disk stay configured together.
     void ConfigureEviction(PrefixCacheEvictionConfig config) {
         _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
@@ -415,6 +460,9 @@ private:
         boundary_tree_.SetGdsEnabled(UsesGds());
     }
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
+    // Extra reference counts for keys held by more than one PendingHostStore;
+    // pending_host_keys_ stays a set for PrefixProber and pointer stability.
+    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> pending_host_key_extra_refs_;
     std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     bool write_back_evictions_;

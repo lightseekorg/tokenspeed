@@ -534,4 +534,75 @@ void CacheStore::SetMutationSink(CacheMutationSink sink) {
     });
 }
 
+CacheStore::PendingHostStore::PendingHostStore(PendingHostStore&& other) noexcept
+    : store_{std::exchange(other.store_, nullptr)},
+      node_{std::move(other.node_)},
+      key_{std::exchange(other.key_, nullptr)},
+      reserved_{std::exchange(other.reserved_, false)} {}
+
+CacheStore::PendingHostStore& CacheStore::PendingHostStore::operator=(PendingHostStore&& other) noexcept {
+    if (this != &other) {
+        reset();
+        store_ = std::exchange(other.store_, nullptr);
+        node_ = std::move(other.node_);
+        key_ = std::exchange(other.key_, nullptr);
+        reserved_ = std::exchange(other.reserved_, false);
+    }
+    return *this;
+}
+
+void CacheStore::PendingHostStore::reset() noexcept {
+    if (store_ != nullptr) {
+        store_->releasePendingHostKey(*key_, reserved_);
+        store_ = nullptr;
+        key_ = nullptr;
+        reserved_ = false;
+    }
+    node_.reset();
+}
+
+CacheStore::PendingHostStore CacheStore::HoldPendingHostStore(BoundaryTree::Node& node, const CacheKey& key,
+                                                              bool reserved) {
+    _assert(key.group_id < groups_.size(), "pending host store key group id out of range");
+    const auto [key_it, inserted] = pending_host_keys_.insert(key);
+    if (!inserted) {
+        ++pending_host_key_extra_refs_[key];
+    }
+    PendingHostStore guard{*this, *key_it};
+    guard.node_ = boundary_tree_.HoldPendingStore(node, GroupIsState(key.group_id));
+    if (reserved) {
+        const std::size_t refs = ++reserved_host_keys_[key];
+        guard.reserved_ = true;
+        if (refs == 1) {
+            if (auto* sink = PrefixMutations()) {
+                sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kHostPromise, .flag = true, .key = key});
+            }
+        }
+    }
+    return guard;
+}
+
+void CacheStore::releasePendingHostKey(const CacheKey& key, bool reserved) noexcept {
+    if (reserved) {
+        const auto it = reserved_host_keys_.find(key);
+        _assert(it != reserved_host_keys_.end(), "reserved pending host key missing on release");
+        if (--it->second == 0) {
+            if (auto* sink = PrefixMutations()) {
+                sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kHostPromise, .flag = false, .key = key});
+            }
+            reserved_host_keys_.erase(it);
+        }
+    }
+    // `key` may be the set's own element: find before erasing.
+    const auto extra = pending_host_key_extra_refs_.find(key);
+    if (extra == pending_host_key_extra_refs_.end()) {
+        const auto it = pending_host_keys_.find(key);
+        _assert(it != pending_host_keys_.end(), "pending host key missing on release");
+        pending_host_keys_.erase(it);
+        ++pending_host_key_settlements_;
+    } else if (--extra->second == 0) {
+        pending_host_key_extra_refs_.erase(extra);
+    }
+}
+
 }  // namespace tokenspeed

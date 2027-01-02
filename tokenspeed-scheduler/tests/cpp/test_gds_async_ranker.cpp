@@ -4056,8 +4056,7 @@ TEST_CASE("GdsAsyncRankerTest.LiveStateOracleMatchesIncrementalMirrorAcrossLifec
         REQUIRE(state_node != nullptr);
         const CacheKey state_key{.group_id = 1, .content_hash = prom_chain.Hash()};
 
-        CacheEvictor::PendingHostStore p1(cache.Evictor(), *state_node, state_key, /*checkpoint=*/true,
-                                          /*reserved=*/true);
+        CacheStore::PendingHostStore p1 = store.HoldPendingHostStore(*state_node, state_key, /*reserved=*/true);
         const auto dev_state = store.LocationOf(device, 1, state_key);
         REQUIRE(dev_state.has_value());
         REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dev_state));
@@ -4070,8 +4069,7 @@ TEST_CASE("GdsAsyncRankerTest.LiveStateOracleMatchesIncrementalMirrorAcrossLifec
             ExpectMatchesOracle(*prod, *oracle, "host-promise-0-to-1");
         }
 
-        CacheEvictor::PendingHostStore p2(cache.Evictor(), *state_node, state_key, /*checkpoint=*/true,
-                                          /*reserved=*/true);
+        CacheStore::PendingHostStore p2 = store.HoldPendingHostStore(*state_node, state_key, /*reserved=*/true);
         REQUIRE(store.HasReservedHostKey(state_key));
         {
             auto prod = cache.Evictor().GdsRanker()->SyncAndSnapshot();
@@ -4197,7 +4195,7 @@ TEST_CASE("GdsAsyncRankerTest.LiveStateOracleDetectsDroppedMutations") {
         CHECK_FALSE(SnapshotMismatches(*prod, *oracle, CkptMetaCompare::kExact).empty());
     }
 
-    // Case B: Dropping kHostPromise causes pending/broken divergence via CacheEvictor::PendingHostStore.
+    // Case B: Dropping kHostPromise causes pending/broken divergence via CacheStore::PendingHostStore.
     {
         BlockPool device{64, {1, 1}};
         BlockPool host{64, {1, 1}};
@@ -4219,8 +4217,8 @@ TEST_CASE("GdsAsyncRankerTest.LiveStateOracleDetectsDroppedMutations") {
         REQUIRE(state_node != nullptr);
         const CacheKey state_key{.group_id = 1, .content_hash = chain.Hash()};
 
-        CacheEvictor::PendingHostStore pending(cache.Evictor(), *state_node, state_key, /*checkpoint=*/true,
-                                               /*reserved=*/true);
+        const CacheStore::PendingHostStore pending =
+            store.HoldPendingHostStore(*state_node, state_key, /*reserved=*/true);
         const auto dev_state = store.LocationOf(device, 1, state_key);
         REQUIRE(dev_state.has_value());
         REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(cache, 1, *dev_state));

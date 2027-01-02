@@ -19,12 +19,19 @@
 // SOFTWARE.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/cache_store.h"
+#include "cache/prefix/prefix_mutation.h"
 #include "integration_test_helper.h"
 
 namespace tokenspeed::test {
@@ -702,6 +709,241 @@ TEST_CASE_METHOD(scheduler_test::Prepared<HostStoreHoldReadmissionTest>,
         CHECK_FALSE(WriteBackIds(blocked).empty());
     }
     CHECK_FALSE(scheduler_->HasUnplannedWriteBacks());
+}
+
+struct RecordingPrefixMutationSink final : PrefixMutationSink {
+    void Emit(PrefixMutationEvent event) noexcept override { events.push_back(std::move(event)); }
+    std::vector<PrefixMutationEvent> events;
+};
+
+struct StandaloneStoreFixture {
+    static constexpr std::int32_t kGrain = 4;
+
+    BlockPool device{8, {1, 1}};
+    BlockPool host{8, {1, 1}};
+    CacheStore store;
+
+    StandaloneStoreFixture() : store{makeStore()} {}
+
+    CacheStore makeStore() {
+        const std::array<CacheGroupSpec, 2> specs{{
+            CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kGrain},
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        }};
+        std::vector<CacheGroup> groups;
+        groups.reserve(specs.size());
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            auto allocator = std::make_unique<GroupAllocator>(specs[i].cache_blocks_per_lcm_block,
+                                                              static_cast<std::uint32_t>(i), specs[i].shard_count, 0);
+            groups.emplace_back(specs[i], std::move(allocator), MakePrefixMatcher(specs[i]));
+        }
+        return CacheStore{std::move(groups),
+                          kGrain,
+                          device,
+                          &host,
+                          /*disk_pool=*/nullptr,
+                          /*snapshot_pool=*/nullptr,
+                          /*write_back_evictions=*/true,
+                          /*checkpoint_retention_enabled=*/false,
+                          /*checkpoint_retention_leaf_distance=*/0,
+                          /*use_pinned_entry_bound=*/true};
+    }
+
+    BoundaryTree::Hold LinkPage(const std::string& page_hash) {
+        CompletedPages completed;
+        completed.prefix_hashes = std::span<const std::string>{&page_hash, 1};
+        completed.first_new_prefix_page = 0;
+        return store.Boundaries().LinkPublication(completed);
+    }
+};
+
+TEST_CASE("PendingPrefixStoreTest.PendingHostStoreMoveResetAndSelfAssignment") {
+    StandaloneStoreFixture fixture;
+    const std::string hash_a(64, 'a');
+    const std::string hash_b(64, 'b');
+    const BoundaryTree::Hold link_a = fixture.LinkPage(hash_a);
+    const BoundaryTree::Hold link_b = fixture.LinkPage(hash_b);
+    const CacheKey key_a{.group_id = 0, .content_hash = ContentHash{hash_a}, .page_offset = 0};
+    const CacheKey key_b{.group_id = 0, .content_hash = ContentHash{hash_b}, .page_offset = 0};
+
+    // Default-constructed guard is empty and resetting it is a no-op.
+    CacheStore::PendingHostStore empty;
+    CHECK_FALSE(static_cast<bool>(empty));
+    empty.reset();
+    CHECK(fixture.store.PendingHostKeys().empty());
+    CHECK(fixture.store.PendingHostKeySettlements() == 0u);
+
+    // Move construction transfers ownership without releasing or settling.
+    CacheStore::PendingHostStore first = fixture.store.HoldPendingHostStore(link_a.node(), key_a, /*reserved=*/false);
+    REQUIRE(static_cast<bool>(first));
+    CHECK(&first.node() == &link_a.node());
+    CHECK(first.key() == key_a);
+    CHECK(link_a.node().PendingHostStores() == 1);
+    CHECK(fixture.store.PendingHostKeys().contains(key_a));
+
+    CacheStore::PendingHostStore moved{std::move(first)};
+    CHECK_FALSE(static_cast<bool>(first));
+    REQUIRE(static_cast<bool>(moved));
+    CHECK(&moved.node() == &link_a.node());
+    CHECK(moved.key() == key_a);
+    first.reset();  // resetting moved-from guard is a no-op
+    CHECK(link_a.node().PendingHostStores() == 1);
+    CHECK(fixture.store.PendingHostKeys().contains(key_a));
+    CHECK(fixture.store.PendingHostKeySettlements() == 0u);
+
+    // Self-move-assignment preserves the active hold.
+    CacheStore::PendingHostStore& self_alias = moved;
+    moved = std::move(self_alias);
+    REQUIRE(static_cast<bool>(moved));
+    CHECK(moved.key() == key_a);
+    CHECK(link_a.node().PendingHostStores() == 1);
+    CHECK(fixture.store.PendingHostKeySettlements() == 0u);
+
+    // Move-assigning over an active hold settles the overwritten key and keeps the incoming key.
+    CacheStore::PendingHostStore second = fixture.store.HoldPendingHostStore(link_b.node(), key_b, /*reserved=*/false);
+    moved = std::move(second);
+    CHECK_FALSE(static_cast<bool>(second));
+    REQUIRE(static_cast<bool>(moved));
+    CHECK(&moved.node() == &link_b.node());
+    CHECK(moved.key() == key_b);
+    CHECK(link_a.node().PendingHostStores() == 0);
+    CHECK(link_b.node().PendingHostStores() == 1);
+    CHECK_FALSE(fixture.store.PendingHostKeys().contains(key_a));
+    CHECK(fixture.store.PendingHostKeys().contains(key_b));
+    CHECK(fixture.store.PendingHostKeySettlements() == 1u);
+
+    // Repeated reset() settles only once.
+    moved.reset();
+    CHECK_FALSE(static_cast<bool>(moved));
+    CHECK(link_b.node().PendingHostStores() == 0);
+    CHECK(fixture.store.PendingHostKeys().empty());
+    CHECK(fixture.store.PendingHostKeySettlements() == 2u);
+    moved.reset();
+    CHECK(fixture.store.PendingHostKeySettlements() == 2u);
+}
+
+TEST_CASE("PendingPrefixStoreTest.PendingHostStoreDuplicateKeyRefcountingAndPointerStability") {
+    StandaloneStoreFixture fixture;
+    const std::string page_hash(64, 'c');
+    const BoundaryTree::Hold link = fixture.LinkPage(page_hash);
+    const CacheKey key{.group_id = 0, .content_hash = ContentHash{page_hash}, .page_offset = 0};
+
+    CacheStore::PendingHostStore h1 = fixture.store.HoldPendingHostStore(link.node(), key, /*reserved=*/false);
+    CacheStore::PendingHostStore h2 = fixture.store.HoldPendingHostStore(link.node(), key, /*reserved=*/false);
+    CacheStore::PendingHostStore h3 = fixture.store.HoldPendingHostStore(link.node(), key, /*reserved=*/false);
+
+    // All holds for the same key share one interned key pointer in PendingHostKeys().
+    CHECK(&h1.key() == &h2.key());
+    CHECK(&h2.key() == &h3.key());
+    CHECK(fixture.store.PendingHostKeys().size() == 1u);
+    CHECK(link.node().PendingHostStores() == 3);
+    CHECK(fixture.store.PendingHostKeySettlements() == 0u);
+
+    h1.reset();
+    CHECK(fixture.store.PendingHostKeys().size() == 1u);
+    CHECK(link.node().PendingHostStores() == 2);
+    CHECK(fixture.store.PendingHostKeySettlements() == 0u);
+
+    h2.reset();
+    CHECK(fixture.store.PendingHostKeys().size() == 1u);
+    CHECK(link.node().PendingHostStores() == 1);
+    CHECK(fixture.store.PendingHostKeySettlements() == 0u);
+    CHECK(h3.key() == key);
+
+    h3.reset();
+    CHECK(fixture.store.PendingHostKeys().empty());
+    CHECK(link.node().PendingHostStores() == 0);
+    CHECK(fixture.store.PendingHostKeySettlements() == 1u);
+}
+
+TEST_CASE("PendingPrefixStoreTest.PendingHostStoreReservedPromiseRefcountingAndReleaseOrder") {
+    StandaloneStoreFixture fixture;
+    RecordingPrefixMutationSink sink;
+    fixture.store.Checkpoints().SetPrefixMutationSink(&sink);
+    struct SinkDetachGuard {
+        CheckpointTree& checkpoints;
+        ~SinkDetachGuard() { checkpoints.SetPrefixMutationSink(nullptr); }
+    } detach{fixture.store.Checkpoints()};
+
+    const std::string page_hash(64, 'd');
+    BoundaryTree::Hold link = fixture.LinkPage(page_hash);
+    const CacheKey kv_key{.group_id = 0, .content_hash = ContentHash{page_hash}, .page_offset = 0};
+    const CacheKey state_key{.group_id = 1, .content_hash = ContentHash{page_hash}, .page_offset = 0};
+
+    // Checkpoint classification follows store.GroupIsState(key.group_id).
+    {
+        const CacheStore::PendingHostStore kv_hold =
+            fixture.store.HoldPendingHostStore(link.node(), kv_key, /*reserved=*/false);
+        CHECK(link.node().PendingHostStores() == 1);
+        CHECK(link.node().PendingCheckpointStores() == 0);
+    }
+    CHECK(fixture.store.PendingHostKeySettlements() == 1u);
+
+    sink.events.clear();
+    const auto promise_events = [&] {
+        std::vector<bool> flags;
+        for (const PrefixMutationEvent& ev : sink.events) {
+            if (ev.kind == PrefixMutationKind::kHostPromise && ev.key == state_key) {
+                flags.push_back(ev.flag);
+            }
+        }
+        return flags;
+    };
+
+    // Overlapping reserved (0 -> 1 -> 2 -> 1 -> 0) plus unreserved hold on the same State key.
+    CacheStore::PendingHostStore r1 = fixture.store.HoldPendingHostStore(link.node(), state_key, /*reserved=*/true);
+    CHECK(link.node().PendingCheckpointStores() == 1);
+    CHECK(fixture.store.HasReservedHostKey(state_key));
+    CHECK(promise_events() == std::vector<bool>{true});
+
+    CacheStore::PendingHostStore r2 = fixture.store.HoldPendingHostStore(link.node(), state_key, /*reserved=*/true);
+    CacheStore::PendingHostStore unreserved =
+        fixture.store.HoldPendingHostStore(link.node(), state_key, /*reserved=*/false);
+    CHECK(link.node().PendingHostStores() == 3);
+    CHECK(link.node().PendingCheckpointStores() == 3);
+    CHECK(promise_events() == std::vector<bool>{true});
+
+    r1.reset();
+    CHECK(fixture.store.HasReservedHostKey(state_key));
+    CHECK(promise_events() == std::vector<bool>{true});
+
+    // Dropping the last reserved hold clears HasReservedHostKey and emits kHostPromise(false),
+    // while the unreserved hold keeps the key in PendingHostKeys() without settling yet.
+    r2.reset();
+    CHECK_FALSE(fixture.store.HasReservedHostKey(state_key));
+    CHECK(promise_events() == (std::vector<bool>{true, false}));
+    CHECK(fixture.store.PendingHostKeys().contains(state_key));
+    CHECK(fixture.store.PendingHostKeySettlements() == 1u);
+
+    // Dropping the final unreserved hold settles the key without emitting another kHostPromise.
+    unreserved.reset();
+    CHECK_FALSE(fixture.store.PendingHostKeys().contains(state_key));
+    CHECK(fixture.store.PendingHostKeySettlements() == 2u);
+    CHECK(promise_events() == (std::vector<bool>{true, false}));
+
+    // When a sole reserved hold drops the last reference to the boundary node, kHostPromise(false)
+    // must be emitted before boundary teardown (kBoundaryErase / kCheckpointRemove).
+    CacheStore::PendingHostStore sole = fixture.store.HoldPendingHostStore(link.node(), state_key, /*reserved=*/true);
+    link.reset();
+    sink.events.clear();
+    sole.reset();
+
+    std::size_t promise_false_idx = sink.events.size();
+    std::size_t first_teardown_idx = sink.events.size();
+    for (std::size_t i = 0; i < sink.events.size(); ++i) {
+        const PrefixMutationEvent& ev = sink.events[i];
+        if (ev.kind == PrefixMutationKind::kHostPromise && !ev.flag && ev.key == state_key &&
+            promise_false_idx == sink.events.size()) {
+            promise_false_idx = i;
+        }
+        if ((ev.kind == PrefixMutationKind::kBoundaryErase || ev.kind == PrefixMutationKind::kCheckpointRemove) &&
+            first_teardown_idx == sink.events.size()) {
+            first_teardown_idx = i;
+        }
+    }
+    REQUIRE(promise_false_idx < sink.events.size());
+    REQUIRE(first_teardown_idx < sink.events.size());
+    CHECK(promise_false_idx < first_teardown_idx);
 }
 
 }  // namespace
