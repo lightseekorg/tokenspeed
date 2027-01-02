@@ -329,10 +329,6 @@ a count that cannot fill the bucket with positive-length requests within the
 model context. This option does not change `--max-num-seqs` or force the
 scheduler to form batches of those sizes.
 
-The old spelling `--prefill-graph-capture-sizes` remains an alias for
-`--prefill-graph-capture-token-sizes`. Use only one spelling in a command.
-Specifying both is an error.
-
 The preceding example creates **12 merged capture configurations**: six token
 buckets times two request counts, assuming each combination fits the model
 context and request limit. It also retains six ordinary outer configurations

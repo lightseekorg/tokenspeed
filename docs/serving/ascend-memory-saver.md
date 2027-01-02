@@ -76,7 +76,7 @@ used `torch==2.9.0+cpu`, `torch-npu==2.9.0+gitee1742b`, and
    native host. Use the matching SMG gateway to supply HTTP control. These
    commands target the older primary stack separately from the prepared
    model-CI environment. If your CANN `9.0.0` toolkit uses a different
-   installation path, replace `TOKENSPEED_CANN_ROOT` with that path:
+   installation path, set `TOKENSPEED_CANN_ROOT` to that path:
 
    ```bash
    export TOKENSPEED_CANN_ROOT=/usr/local/Ascend/cann-9.0.0
@@ -341,8 +341,8 @@ following alternative procedure:
    | `--model-update-engine-type` | Provider's engine type |
    | `--model-update-draft-weights` | `retain` for frozen independent drafts; `refresh` for eligible complete target and draft replacement in one version |
 
-3. Replace step 6 of the checkpoint-cycle procedure with the following call.
-   Replace `42` with the committed checkpoint version:
+3. Replace step 6 of [Update a checkpoint](#update-a-checkpoint) with the
+   following call. Replace `42` with the committed checkpoint version:
 
    ```bash
    rl update_weights_from_mooncake '{"version":42,"flush_cache":true}'

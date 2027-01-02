@@ -110,6 +110,7 @@ each prefill node.
        --enforce-eager --disable-prefill-graph --prefill-graph-max-tokens 0 \
        --disable-overlap-schedule \
        --disable-kvstore --mamba-ssm-dtype bfloat16 \
+       --linear-attn-history-capacity 4 \
        --shared-l2-config "$shared_l2_config" \
        --checkpoint-retention-leaf-distance 1 \
        --trust-remote-code --language-model-only --mm-encoder-tp-mode weights \
@@ -127,8 +128,8 @@ each prefill node.
        --speculative-draft-model-path "$DRAFT_MODEL_PATH" \
        --speculative-num-steps 3 --speculative-num-draft-tokens 4 --speculative-eagle-topk 1 \
        --drafter-attention-backend tokenspeed_mla --sampling-backend greedy \
-       --seed 42 --host 0.0.0.0 --port 18446 \
-       --enable-metrics --metrics-port 19090 --enable-nvtx \
+       --host 0.0.0.0 --port 18446 \
+       --enable-metrics --metrics-host 0.0.0.0 --metrics-port 19090 --enable-nvtx \
        --enable-log-request-stats
    ```
 
@@ -154,16 +155,22 @@ Every forward streams the expert shards the worker does not own, so a DWDP
 prefill forward takes seconds whether it carries one token or the whole
 budget; the per-forward cost is paid in full by forwards well below the
 budget. Choose the chunk size and admission so forwards stay near the budget.
+
 Every timeout between the frontend and the decode side must then cover at
-least one full forward plus queueing: the gateway's per-worker silence bound
-(SMG `--worker-wedge-secs`, 3 s by default, after which every request on the
-worker returns 504), and in prefill/decode disaggregation
-`TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT` (120 s) and
-`TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` (300 s), which otherwise drop
-requests queued behind a saturated decode instance as `KV transfer failed`;
-the client's stream then ends with no content and no error. A larger token
-budget also grows the MoE activation workspace, which must fit beside the
-staging pools; if startup runs out of memory there, lower
+least one full forward plus queueing:
+
+- The gateway's per-worker silence bound, SMG `--worker-wedge-secs` (3 s by
+  default). After that bound, every request on the worker returns 504. See
+  [Gateway settings for long prompts and busy engines](../disaggregation.md#gateway-settings-for-long-prompts-and-busy-engines).
+- In prefill/decode disaggregation,
+  `TOKENSPEED_DISAGGREGATION_BOOTSTRAP_TIMEOUT` (120 s by default) and
+  `TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT` (300 s by default). Left too
+  short, they drop requests queued behind a saturated decode instance as
+  `KV transfer failed`; the client's stream then ends with no content and no
+  error. See [Admission timeouts](../../configuration/pd-transport.md#admission-timeouts).
+
+A larger token budget also grows the MoE activation workspace, which must fit
+beside the staging pools; if startup runs out of memory there, lower
 `--gpu-memory-utilization` rather than the budget.
 
 ## Check feature support

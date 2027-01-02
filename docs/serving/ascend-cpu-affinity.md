@@ -133,7 +133,8 @@ If the locality query fails for one visible device, its worker inherits the
 launcher's CPU mask and the other
 workers use their available GPU-local masks. When a taskset or container
 cpuset already restricts the launcher, all NVIDIA workers inherit that mask.
-Ascend partitions its allowed CPUs as described below. ROCm workers divide the
+Ascend partitions its allowed CPUs as described in
+[CPU placement behavior](#cpu-placement-behavior). ROCm workers divide the
 allowed CPUs that are local to their GPUs, also inside a taskset or container
 cpuset: workers whose GPUs share a NUMA node get equal numbers of that node's
 allowed physical cores, so core counts can differ between nodes. All ROCm

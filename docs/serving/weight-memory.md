@@ -136,15 +136,23 @@ replica.
 
 Before you update weights:
 
-- Rebuild the Python runtime, native host, and kernel package together. The
-  memory-saving startup handshake rejects native hosts without the replica-wide
-  update-commit protocol (version 2: load admission and commit).
+- Rebuild the Python runtime, native host, and kernel package together. With
+  memory saving enabled, startup rejects a native host older than protocol
+  version 3, which adds replica-wide agreement on release and resume to the
+  version 2 load admission and commit. Encode-only workers keep version 2.
+  `--release-host-cache-on-sleep` and `--release-snapshot-on-sleep` each need
+  a later version; see
+  [GPU memory release](../configuration/weight-updates.md#gpu-memory-release-with-the-enable-memory-saver-flag).
+  For the guarantees of versions 2 and 3, see the
+  [memory transition protocol](ascend-memory-saver.md#memory-transition-protocol).
 - [Choose a weight memory policy](#choose-a-weight-memory-policy). For
   `discard`, configure the Model Updater SDK, use an eligible model, and select
   the draft weight update policy.
 - Review the [allocator runtime requirements](#allocator-runtime-requirements).
 - Include resident communication allocations and expert placement state in the
   training headroom.
+
+### Update procedure
 
 Coordinate the following steps across every serving replica:
 
@@ -196,6 +204,8 @@ Prepare the following resources:
 - GPU and host-memory measurements for the deployment.
 - A full colocated training and rollout job that uses the intended parallelism
   and context length.
+
+### Validation procedure
 
 Complete the following validation before enabling memory saving in a training
 job:

@@ -26,8 +26,8 @@ the command passes `--kv-cache-dtype fp8`. The Mamba2 SSM state is FP32.
 ## Enable MTP speculative decoding
 
 The checkpoint's MTP head serves as the draft model. The
-**MTP speculative decoding** option adds three speculative steps and four
-draft tokens.
+**MTP speculative decoding** option adds `--speculative-algorithm MTP`, which
+uses the default three speculative steps and four draft tokens.
 
 ReplaySSM is on by default: verification leaves the committed Mamba2 state
 untouched, and one kernel then rebuilds every layer's accepted state instead

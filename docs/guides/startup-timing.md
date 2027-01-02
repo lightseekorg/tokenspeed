@@ -1,16 +1,16 @@
-# Measure startup timing {#startup-timing}
+# Measure startup timing
 
 Use `TOKENSPEED_STARTUP_TIMING=1` to measure scheduler initialization phases
 with `startup_timing` JSON records. Keep these phase measurements separate from
 HTTP readiness and first-request latency. Startup timing is off by default and
-adds no device synchronization or distributed collectives.
-CI turns it on for every task and summarizes the records in each task's
-`result.json` (see `serving_startup` in `test/ci/README.md`).
+adds no device synchronization or distributed collectives. CI turns it on for
+every task and summarizes the records in each task's `result.json` (see
+`serving_startup` in `test/ci/README.md`).
 
 ## Prerequisites
 
 - A working TokenSpeed launch command and access to the model checkpoint. For
-  command syntax, see [Launching a server](launching.md).
+  command syntax, see [Launch a server](launching.md).
 - Runtime logs from every rank and host that you want to compare.
 - The `curl` command for readiness and generation requests.
 - Synchronized clocks for cross-host timestamp comparisons.
@@ -199,7 +199,8 @@ Detailed weight phases cover the default loader. Other loaders still have the
 enclosing `weights.target` or `weights.draft` span. `weights.read_copy` includes
 any lazy checkpoint resolution and model-specific transforms that
 `load_weights` performs. `weights.prepare` separates locating or downloading
-the checkpoint; the rest does not isolate disk I/O from host-to-device copies. Optional phases can be near-zero no-ops.
+the checkpoint; the rest does not isolate disk I/O from host-to-device copies.
+Optional phases can be near-zero no-ops.
 
 ## Account for measurement boundaries
 

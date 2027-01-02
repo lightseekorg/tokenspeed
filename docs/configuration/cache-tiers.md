@@ -4,9 +4,12 @@ Use this reference to configure prefix reuse across Host L2, Mooncake Store L3, 
 
 ## Host L2 and Mooncake Store L3
 
-Host KVStore (`--kvstore-ratio` / `--kvstore-size`) is a compact pinned
-buffer under GPU cache (flat KV). `--kvstore-storage-backend mooncake`
-adds Mooncake Store as L3 under that buffer:
+Host L2, also called the Host KVStore after its `--kvstore-*` flags, is a
+compact pinned buffer under the GPU cache (flat KV). It is on by default on
+every role except encode; `--disable-kvstore` turns it off, and
+`--kvstore-ratio` or `--kvstore-size` sizes it (see
+[Host L2 sizing](#host-l2-sizing)). `--kvstore-storage-backend mooncake` adds
+Mooncake Store as L3 under that buffer:
 
 ```text
 GPU Device KV (L1)
@@ -125,9 +128,11 @@ Under `write_back`:
 - Not everything the GPU evicts reaches the Host: what a request releases
   itself, what nothing can resume from any more, and pages evicted together
   that the Host cannot fit as a whole are dropped.
-- [KV cache events](observability.md#kv-cache-events) keep describing the GPU cache only,
-  so a router reading them does not see the Host's share of the reusable
-  cache, which `write_back` makes larger.
+- [KV cache events](observability.md#kv-cache-events) report a page the GPU
+  evicts as `BlockRemoved` on the GPU and, once its copy lands, as
+  `BlockStored` on the Host (medium `CPU_PINNED`). A router that reads only
+  the GPU events does not see the Host's share of the reusable cache, which
+  `write_back` makes larger.
 - Under attention TP, every rank copies its own part of what the engine
   evicts to its own Host L2 (under `--kv-parallel-size`, the pages it owns),
   and an evicted page can be reused from the Host once every rank's copy has
@@ -484,9 +489,9 @@ default (`write_back` is refused). It cannot be combined with
 `--kvstore-storage-backend` or KV offloading, and `--enable-memory-saver` is
 refused: the pool's client registers the Device cache memory for RDMA once,
 and nothing registers it again after a memory release and resume. Peer
-prefix sharing (`--peer-prefix-port`) is refused: it needs the local Host L2
-(`--enable-kvstore`), and the scheduler's configuration check refuses the
-pair as well. A `DSPARK` draft that needs captured-context replay is refused,
+prefix sharing (`--peer-prefix-port`) is refused: it needs the local Host L2,
+which `--disable-kvstore` turns off, and the scheduler's configuration check
+refuses the pair as well. A `DSPARK` draft that needs captured-context replay is refused,
 as it is with the local Host L2: the Host tier cannot restore a
 drafter-private context. Pool ranks never retract: a fused instance runs
 without a retraction snapshot pool and refuses the
@@ -711,7 +716,7 @@ The following table lists the peer prefix sharing flags and their defaults:
 ### Peer prefix sharing requirements
 
 Peer sharing requires prefix caching. Prefill and fused workers also require
-Host L2 (`--enable-kvstore`). A Decode worker receives its prompt through
+Host L2 (omit `--disable-kvstore`). A Decode worker receives its prompt through
 the [PD path](../rfcs/0005-runtime-pd-roles.md) and offers the prompt and
 generated tokens to subsequent Prefill requests. With Host L2 enabled, use
 `--kvstore-write-policy write_back` to retain pages evicted from Device.

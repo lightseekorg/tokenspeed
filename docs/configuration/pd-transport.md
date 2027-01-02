@@ -1,6 +1,6 @@
 # PD transport
 
-Use this reference to configure prefill/decode (P/D) transport, decode receive
+Use this reference to configure prefill/decode (PD) transport, decode receive
 capacity, admission, and failed-receive retirement.
 
 ## Mooncake transport
@@ -76,7 +76,7 @@ supplies too little ready work.
 ### Capacity and memory effects
 
 A decode engine registers `max-num-seqs + E × attention DP size` as its
-request window with the SMG gateway, so P/D admission keeps up to `C`
+request window with the SMG gateway, so PD admission keeps up to `C`
 requests on each rank.
 
 Extra slots increase residency, not KV memory. Receiving, ready, and decoding
@@ -141,8 +141,7 @@ revision as the Python runtime. The serving host uses the scheduler embedded
 in `tokenspeed-engine`; upgrading the standalone scheduler wheel alone does
 not update that embedded copy.
 
-<a id="pd-admission"></a>
-## P/D admission
+## PD admission
 
 `--disaggregation-decode-allocation-policy` sets what a request's Decode
 allocation gates on a prefill server; the other roles refuse the flag. The

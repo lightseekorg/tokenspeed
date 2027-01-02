@@ -5,8 +5,6 @@ prev: false
 next: false
 ---
 
-<a id="start-here"></a><a id="common-workflow"></a><a id="minimal-server"></a><a id="high-performance-shape"></a>
-
 <HomeHero />
 
 ## Design notes and RFCs

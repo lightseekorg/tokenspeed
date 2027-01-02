@@ -11,7 +11,7 @@ pattern with Qwen3.5.
 - For Qwen3.8-2.4T-A95B, use two eight-GPU nodes and make
   `Qwen/Qwen3.8-2.4T-A95B` available on both. Make TCP port `25000` on node 0
   reachable from node 1, and TCP port `8000` on node 0 reachable from the
-  client. Qwen3.8-Max needs 16 GPUs.
+  client.
 - For Qwen3.8-27B, use one GPU and get access to `Qwen/Qwen3.8-27B-FP8`.
 
 ## Launch the server
@@ -20,9 +20,10 @@ Select the model, your hardware, and a layout.
 
 <RecipeBuilder :models="['qwen3-8', 'qwen3-8-27b']" />
 
-This family has no parser auto-selection, so the commands set
-`--reasoning-parser qwen3_thinking` and `--tool-call-parser qwen_coder`. They
-also set `--speculative-algorithm MTP` and draft from the target checkpoint.
+This family has no parser auto-selection, so the Qwen3.8-2.4T-A95B commands
+set `--reasoning-parser qwen3_thinking` and `--tool-call-parser qwen_coder`.
+The Qwen3.8-27B command sets no parsers. Every command sets
+`--speculative-algorithm MTP` and drafts from the target checkpoint.
 
 ## Serve Qwen3.8-2.4T-A95B
 
