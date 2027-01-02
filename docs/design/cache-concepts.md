@@ -603,8 +603,8 @@ pool never sees it. Debug builds check it against a walk of the tables.
 The scheduler makes its decisions — admission, prefix matching, chunk
 alignment, capacity — in **exactly two token-based quantities**:
 `prefix_granularity` and the per-group `block_granularity`
-(`CacheGroupSpec.block_granularity`, wrapped by the coordinator's
-`GroupGeometry`; both declaration shapes fold to it at the bridge — see
+(`CacheGroupSpec.block_granularity`, wrapped by `GroupGeometry` in
+`cache/store/`; both declaration shapes fold to it at the bridge — see
 below). Physical geometry (LCM packing, storage counts, bytes) is confined
 to the scheduler's cache/allocator layer; scheduling, FSM, and
 config-consuming code must not reason about it.
@@ -3651,7 +3651,7 @@ no known exception, and the exceptions that remain say so explicitly.
 hierarchy), `tail_table.h` (the published tails under each last full page)
 and `prefix_hasher.h` (moved from `scheduler/`).
 `GroupAllocator` (`csrc/cache/allocator/`) is token-free physical placement
-only — `GroupGeometry` in the coordinator owns the token arithmetic — and
+only — `GroupGeometry` in `cache/store/` owns the token arithmetic — and
 `CacheGroup` pairs spec + allocator + matcher + index, the only place the
 two concerns meet. Remaining known item: `csrc/scheduler/kv_cache_events.cpp`
 still hosts a second, independent block-hash implementation for external KV
