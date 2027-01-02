@@ -405,8 +405,8 @@ One owner can reserve the first buffer of the heap with
 allocator, whose ranks all begin at the same offset within 64 MiB of address
 space, leaves a gap of less than 64 MiB before this buffer. The place of the
 buffer within 64 MiB then does not depend on where the heap begins. Other heaps
-leave no gap; if the ranks begin at different offsets, a warning lists the gaps
-they need.
+leave no gap. If only the offsets of the ranks rule it out, a warning lists the
+gaps they need.
 
 The heap spans the world. `discover_iris_world()`, called once during
 distributed initialization, decides whether one heap can map every rank: a
