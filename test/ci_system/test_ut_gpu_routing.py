@@ -234,7 +234,15 @@ os.execv(sys.executable, [sys.executable, *args, "--dry-run"])
         1,
         declared_runner="b200-1gpu" if effective_runner == "gb300-1gpu" else None,
     )
-    script = render_script(task, source, tmp_path / "runs", tmp_path / "cache", "image")
+    script = render_script(
+        task,
+        source,
+        tmp_path / "runs",
+        tmp_path / "cache",
+        "image",
+        source_sha="a" * 40,
+        comparison=False,
+    )
     # Replace GPU device nodes at the same boundary as the fake srun above.
     devices = tmp_path / "devices"
     devices.mkdir()
@@ -300,7 +308,9 @@ sys.exit(1 if slot == 0 else 0)
         for slot in range(2)
     ]
     runs = tmp_path / "runs"
-    script = render_pack_script(packed, source, runs, tmp_path / "cache", "image")
+    script = render_pack_script(
+        packed, source, runs, tmp_path / "cache", "image", source_sha="a" * 40
+    )
     result = subprocess.run(
         ["bash", "-c", script],
         capture_output=True,

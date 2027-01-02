@@ -44,7 +44,7 @@ from ci_system.ci_register import register_cuda_ci
 register_cuda_ci(est_time=10, suite="runtime-1gpu")
 
 from tokenspeed.runtime.distributed.mapping import Mapping
-from tokenspeed.runtime.execution import forward_step
+from tokenspeed.runtime.execution import forward_step, input_buffer
 from tokenspeed.runtime.execution.drafter.dummy import DummyDrafter
 from tokenspeed.runtime.execution.forward_batch_info import ForwardMode
 from tokenspeed.runtime.execution.forward_step import (
@@ -52,6 +52,7 @@ from tokenspeed.runtime.execution.forward_step import (
     ForwardStepRunner,
     mega_moe_stages_whole_batches,
 )
+from tokenspeed.runtime.execution.input_buffer import InputBuffers
 from tokenspeed.runtime.execution.output_layout import ForwardOutputLayout
 from tokenspeed.runtime.execution.runtime_states import RuntimeStates
 from tokenspeed.runtime.layers.attention.backends.base import AttentionBackend
@@ -175,6 +176,7 @@ def _runner(
         req_pool_indices_buf=torch.tensor([2, 3, 0, 0], dtype=torch.int32),
         seq_lens_buf=torch.tensor([10, 10, 1, 1], dtype=torch.int32),
         state_write_req_pool_indices_buf=torch.zeros(4, dtype=torch.int32),
+        mark_tails_dirty=lambda **_: None,
     )
     wrapper.token_to_kv_pool = SimpleNamespace(
         arena=SimpleNamespace(cache_group_specs=())
@@ -414,6 +416,7 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
     load_rows = ExpertLoadRowMask(Mapping(rank=0, world_size=1), local_rows=False)
     load_rows.reserve(16, "cpu")
     load_rows.mask.zero_()
+    load_rows.mark_dirty(16)
     wrapper._expert_load_rows = load_rows
     wrapper.world_size = 1
     seen = []
@@ -439,6 +442,147 @@ def test_packed_replay_does_not_apply_uniform_request_count_mask(fail_forward):
     assert seen == [([1, 1], [True] * 6 + [False] * 10)]
     assert live_requests.tolist() == [1, 1]
     assert load_rows.rows(16).tolist() == [True] * 16
+
+
+@pytest.mark.parametrize("spec_draft_tree", [False, True])
+@pytest.mark.parametrize("fail_forward", [False, True])
+def test_padded_tree_replay_marks_input_buffer_tails_dirty(
+    monkeypatch, spec_draft_tree, fail_forward
+):
+    """Padded tree replay dirties input tails so steady decode scrubs them."""
+
+    def fake_bulk_pinned(self, *specs):
+        return [torch.empty(n, dtype=dtype) for n, dtype in specs]
+
+    def fake_decode_prep(
+        positions_ptr,
+        seq_lens_out_ptr,
+        req_pool_indices,
+        valid_cache_lengths,
+        uniform_input_length,
+        *,
+        state_write_req_pool_indices_out=None,
+        input_lengths_out=None,
+    ):
+        starts = valid_cache_lengths[req_pool_indices]
+        positions_ptr.copy_(
+            (starts[:, None] + torch.arange(uniform_input_length)).flatten()
+        )
+        seq_lens_out_ptr.copy_(starts + uniform_input_length)
+
+    monkeypatch.setattr(InputBuffers, "_bulk_pinned", fake_bulk_pinned)
+    monkeypatch.setattr(input_buffer, "fused_decode_input_prep", fake_decode_prep)
+
+    wrapper, _, _ = _runner(
+        use_graph=True,
+        has_drafter=False,
+        consumers=(),
+        fail_forward=fail_forward,
+    )
+    wrapper.config.spec_draft_tree = spec_draft_tree
+    wrapper.sampling_backend = SimpleNamespace(accepted_path=lambda bs, n: None)
+    ib = InputBuffers(
+        max_bs=4,
+        max_num_tokens=16,
+        state_write_padding_pool_index=4,
+        device="cpu",
+    )
+    runtime = RuntimeStates(
+        req_pool_size=8,
+        input_vocab_size=128,
+        vocab_size=128,
+        output_length=4,
+        device="cpu",
+    )
+    decode_op = SimpleNamespace(
+        request_ids=["r0", "r1"],
+        request_pool_indices=[2, 3],
+        input_lengths=[4, 4],
+        decode_input_ids=None,
+        execution_slots=[0, 1],
+        execution_slot_fresh=[False, False],
+        extend_prefix_lens=[],
+        prefill_lengths=[],
+        extend_replay_lens=[],
+        num_extends=lambda: 0,
+    )
+    # Establish a clean baseline for bs=2, total_tokens=8.
+    ib.fill_input_buffers(decode_op, runtime, 8)
+    wrapper.input_buffers = ib
+
+    graph_key = (CUDA_GRAPH_VARIANT_DEFAULT, 4)
+    replay = wrapper.graphs[graph_key].graph.replay
+
+    def tree_replay():
+        # Simulate _compact_accepted_tree shifting padding-row positions.
+        ib.positions_buf[8:16].add_(2)
+        return replay()
+
+    wrapper.graphs[graph_key] = replace(
+        wrapper.graphs[graph_key], graph=SimpleNamespace(replay=tree_replay)
+    )
+    with (
+        pytest.raises(RuntimeError, match="forward failed")
+        if fail_forward
+        else nullcontext()
+    ):
+        _run(wrapper, ForwardMode.DECODE)
+
+    # Next steady-size pure-decode step must scrub padding positions when
+    # spec_draft_tree is True, and skip the scrub when False.
+    ib.fill_input_buffers(decode_op, runtime, 8)
+    expected_tail = [0] * 8 if spec_draft_tree else [2] * 8
+    assert ib.positions_buf[8:16].tolist() == expected_tail
+
+
+@pytest.mark.parametrize(
+    "tree,use_graph,bs,padded_bs,rows,declared",
+    [
+        (True, True, 2, 4, 16, [None]),
+        (True, True, 2, 4, 8, [2]),
+        (True, True, 2, 4, 4, [1]),
+        (True, True, 1, 1, 2, [None]),
+        (True, True, 1, 1, 1, [1]),
+        (False, True, 2, 4, 8, []),
+        (True, False, 2, 4, 8, []),
+    ],
+)
+def test_a_tree_verify_replay_declares_its_rows_per_request(
+    tree, use_graph, bs, padded_bs, rows, declared
+):
+    """A replay runs none of the attention backend's Python, so the runner
+    declares a tree verify graph's rows per request
+    (``tree_verify_query_width`` of the padded batch; ``None``: the window,
+    where one request's narrower rows sit). A chain or an eager forward
+    (which the backend checks itself) declares none.
+    test_gdn_narrow_verify replays such graphs and commits their state."""
+    runner, _, _ = _runner(
+        use_graph=use_graph, has_drafter=True, consumers=(), fail_forward=False
+    )
+    widths = []
+
+    class Backend:
+        def set_verify_query_width(self, width):
+            widths.append(width)
+
+        def wait_pending_decode_prep(self):
+            pass
+
+        def commit_state_after_acceptance(
+            self, accepted, *, num_extends, accepted_path
+        ):
+            pass
+
+    runner.attn_backend = Backend()
+    runner.config.spec_draft_tree = tree
+    runner.sampling_backend = SimpleNamespace(accepted_path=lambda bs, n: None)
+    runner._padded_bs = lambda bs, ctx: padded_bs
+    runner.drafter.prepare_decode_graph_token_layout = lambda ctx, **kw: rows
+    runner.graphs[(CUDA_GRAPH_VARIANT_DEFAULT, padded_bs)] = runner.graphs[
+        (CUDA_GRAPH_VARIANT_DEFAULT, 4)
+    ]
+    _run(runner, ForwardMode.DECODE, bs=bs)
+    assert widths == declared
 
 
 @pytest.mark.parametrize(

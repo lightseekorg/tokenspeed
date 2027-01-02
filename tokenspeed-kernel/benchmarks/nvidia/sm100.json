@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "suite_id": "nvidia-sm100-registration-kernels",
+  "environment": {
+    "vendor": "nvidia",
+    "arch": "10.0"
+  },
+  "timer": {
+    "eager_warmup_iterations": 5,
+    "replay_warmup_iterations": 3,
+    "measurement_blocks": 30
+  },
+  "min_regression_absolute_us": 1.0,
+  "case_files": [
+    "sm100/dsv41_flash/quantization.json",
+    "sm100/dsv41_flash/residual.json",
+    "sm100/dsv41_flash/gemm.json",
+    "sm100/glm53_flash/residual.json",
+    "sm100/glm53_flash/moe.json",
+    "sm100/glm53_flash/dsa.json",
+    "sm100/glm53_flash/kda.json",
+    "sm100/kimi_k3/gemm.json",
+    "sm100/kimi_k3/kda.json",
+    "sm100/qwen38_flash/qsa.json",
+    "sm100/qwen38_flash/gdn.json",
+    "sm100/qwen38_flash/residual.json",
+    "sm100/qwen38_flash/moe.json",
+    "sm100/qwen38_flash/gemm.json",
+    "sm100/qwen4/qsa.json",
+    "sm100/qwen4/residual.json"
+  ],
+  "cases": []
+}

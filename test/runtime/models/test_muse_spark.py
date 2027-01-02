@@ -2121,6 +2121,19 @@ def test_layer_boundaries_write_an_fp8_copy_only_where_it_is_read(
     )
 
 
+@pytest.mark.parametrize(
+    "mode", ["post_norm_residual_pre_norm", "post_norm_residual_pre_norm_fp8"]
+)
+def test_an_override_of_either_boundary_form_is_seen(mode) -> None:
+    """The fused MLP boundary gives way to an override of either form."""
+    from tokenspeed_kernel.selection import kernel_override
+
+    assert not module._residual_boundary_overridden()
+    with kernel_override("residual", mode, "chosen"):
+        assert module._residual_boundary_overridden()
+    assert not module._residual_boundary_overridden()
+
+
 def test_weight_update_is_refused_with_dense_fp8_copies(
     bf16_default_dtype, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3111,8 +3124,27 @@ def test_weight_update_is_refused_while_output_projections_are_gathered() -> Non
         self_attn=SimpleNamespace(owned_output_proj=torch.empty(1)),
     )
     owner = SimpleNamespace(model=SimpleNamespace(layers=[layer]))
-    with pytest.raises(RuntimeError, match="owned-attention-output all-to-all"):
-        MuseSparkForConditionalGeneration.begin_weight_update(owner)
+    reason = MuseSparkForConditionalGeneration.weight_update_rejection(
+        owner, distributed=False
+    )
+    assert "--owned-attention-output all-to-all" in reason
+
+
+@requires_gpu
+def test_weight_update_is_refused_with_decode_monokernels(bf16_default_dtype) -> None:
+    """The launches and their captured graphs read weights packed after
+    loading: an update would leave them on the old weights. Admission must
+    see the refusal, before it flushes a cache or starts the update."""
+    model = _tiny_model()
+    assert model.weight_update_rejection(distributed=False) is None
+    model.model.config.decode_monokernel = True
+    for distributed in (False, True):
+        reason = model.weight_update_rejection(distributed=distributed)
+        assert "--decode-monokernel" in reason
+    with pytest.raises(RuntimeError, match="--decode-monokernel"):
+        with weight_update_session([model], require_complete=False, cpu_group=None):
+            pass
+    assert not model._weight_update_active
 
 
 def test_owned_row_flags_are_validated_in_server_args() -> None:

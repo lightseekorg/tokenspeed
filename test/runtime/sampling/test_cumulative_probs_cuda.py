@@ -38,20 +38,20 @@ VOCAB = 32768
 POOL = 8
 
 
-@pytest.fixture(params=["flashinfer", "flashinfer_full"])
+@pytest.fixture(params=["flashinfer", "deepinfer"])
 def backend_pair(request):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.flashinfer import (
         FlashInferSamplingBackend,
     )
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
-    )
 
+    if request.param == "flashinfer" and torch.version.hip is not None:
+        pytest.skip("FlashInfer requires an NVIDIA CUDA GPU")
     cls = (
         FlashInferSamplingBackend
         if request.param == "flashinfer"
-        else FlashInferFullSamplingBackend
+        else DeepInferSamplingBackend
     )
 
     def create(*, stream, logprob_order):
@@ -133,19 +133,7 @@ def _reference(logits, tokens):
 
 @pytest.mark.parametrize(
     "stream,logprob_order,numerics",
-    [
-        pytest.param(
-            "batch",
-            "torch",
-            "auto",
-            marks=pytest.mark.skipif(
-                torch.version.hip is not None,
-                reason="FlashInfer batch sampling requires an NVIDIA CUDA GPU",
-            ),
-        ),
-        ("per-request", "torch", "auto"),
-        ("per-request", "blockwise", "rl-bitwise"),
-    ],
+    [("per-request", "torch", "auto"), ("per-request", "blockwise", "rl-bitwise")],
 )
 @pytest.mark.parametrize("decode", [False, True], ids=["sample", "verify_n1"])
 @pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "cuda_graph"])

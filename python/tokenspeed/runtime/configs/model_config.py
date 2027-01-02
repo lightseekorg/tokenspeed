@@ -1052,7 +1052,9 @@ class ModelConfig:
             # draft's config has no such class: load_model_config declares
             # the field on it from its target.
             self.hf_text_config.decode_monokernel = True
-            if isinstance(self.hf_text_config, Glm53FlashTextConfig):
+            if isinstance(self.hf_text_config, Glm53FlashTextConfig) or (
+                resolve_architecture(self.hf_config) in _GLM_DSA_TARGET_ARCHITECTURES
+            ):
                 # Its launches serve decode steps of whole requests.
                 self.hf_text_config.decode_tokens_per_request = (
                     decode_tokens_per_request(server_args)

@@ -1710,13 +1710,8 @@ def _check_eplb_storage_on_cuda():
 
 def _check_prefill_count_weights_on_cuda():
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
-    from tokenspeed.runtime.sampling.backends.flashinfer_full import (
-        FlashInferFullSamplingBackend,
-    )
+    from tokenspeed.runtime.sampling.backends.deepinfer import DeepInferSamplingBackend
     from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
-    from tokenspeed.runtime.sampling.backends.triton_full import (
-        TritonFullSamplingBackend,
-    )
     from tokenspeed.runtime.sampling.sampling_params import SamplingParams
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
@@ -1732,8 +1727,7 @@ def _check_prefill_count_weights_on_cuda():
     )
     params = [SamplingParams(seed=3), SamplingParams(seed=4)]
     for backend_type in (
-        FlashInferFullSamplingBackend,
-        TritonFullSamplingBackend,
+        DeepInferSamplingBackend,
         SonicSamplingBackend,
     ):
         with saver.named_region("runtime_states"):
@@ -1988,10 +1982,18 @@ def _check_dsv41_fused_joint_q_and_compressor_on_cuda():
             _load_indexer_q_projection(attn, seed=4812, scale_exp=123)
             attn.prepare_fused_decode()
             attn.prepare_joint_compressor()
+        assert attn.wq_b.weight.data_ptr() == attn.fused_q_weight.data_ptr()
+        assert attn.wo_a.weight.data_ptr() == attn.fused_wo_a_weight.data_ptr()
+        index_rows = attn.fused_joint_q_weight[attn.wq_b.weight.shape[0] :]
+        assert attn.indexer.wq_b.weight.data_ptr() == index_rows.data_ptr()
         buffers = (
+            attn.wq_b.weight,
+            attn.wo_a.weight,
+            attn.indexer.wq_b.weight,
             attn.fused_joint_q_weight,
             attn.fused_joint_q_scales,
             attn.fused_q_weight,
+            attn.fused_wo_a_weight,
             attn.joint_compressor_weight,
         )
         assert all(b is not None for b in buffers)
@@ -2046,11 +2048,32 @@ def test_dsv41_fused_joint_q_and_compressor_survive_repeated_memory_release():
 
 @torch.inference_mode()
 def _check_gdn_prefill_state_pages_on_cuda():
-    from tokenspeed_kernel.ops.attention.gdn import gdn_chunk_prefill
+    from tokenspeed_kernel.ops.attention.gdn import (
+        GdnStateCheckpoints,
+        gdn_chunk_prefill,
+        warmup_gdn_prefill_checkpoints,
+    )
     from tokenspeed_kernel.ops.attention.gdn.triton import prepare_prefill_state_inputs
 
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    heads, dim, tokens = 2, 128, 192
+    rubin = torch.cuda.get_device_capability() == (10, 7)
+    heads, dim = 2, 128
+    # On Rubin 4224 tokens fit the indexed copy budget for up to two rows
+    # and split into three equal sequences aligned to 64-token checkpoints.
+    tokens = 4224 if rubin else 192
+    if rubin:
+        warmup_gdn_prefill_checkpoints(
+            torch.bfloat16,
+            device="cuda",
+            max_tokens=tokens,
+            head_dim=dim,
+            value_head_dim=dim,
+            num_q_heads=heads,
+            num_v_heads=heads,
+            qk_l2norm=True,
+            num_householder=1,
+            decay_lower_bound=None,
+        )
     with saver.region(tag="kv_cache"):
         conv = torch.zeros(4, 3 * heads * dim, 3, device="cuda", dtype=torch.bfloat16)
         states = torch.zeros(4, heads, dim, dim, device="cuda", dtype=torch.bfloat16)
@@ -2062,7 +2085,7 @@ def _check_gdn_prefill_state_pages_on_cuda():
         beta = torch.full_like(gate, 0.5)
 
     stream = torch.cuda.Stream()
-    for live_rows, rows in ((1, 1), (3, 3), (1, 3)):
+    for live_rows, rows in ((1, 1), (3, 3), (1, 2 if rubin else 3)):
         with saver.named_region("attention_state"):
             source = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
             source[:live_rows].zero_()
@@ -2071,10 +2094,17 @@ def _check_gdn_prefill_state_pages_on_cuda():
             offsets = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
             offsets.clamp_max_(live_rows).mul_(tokens // live_rows)
 
-        def scan():
-            pages, _ = prepare_prefill_state_inputs(
-                conv, states, source, destination, dtype=None
+        def scan(dtype):
+            initial, _ = prepare_prefill_state_inputs(
+                conv, states, source, destination, dtype=dtype
             )
+            checkpoints = None
+            if dtype is not None:
+                checkpoints = GdnStateCheckpoints(
+                    64,
+                    initial.new_empty((tokens // 64, heads, dim, dim)),
+                    offsets // 64,
+                )
             return gdn_chunk_prefill(
                 q,
                 q,
@@ -2082,20 +2112,28 @@ def _check_gdn_prefill_state_pages_on_cuda():
                 gate,
                 beta,
                 scale=dim**-0.5,
-                initial_state=pages,
+                initial_state=initial,
                 cu_seqlens=offsets,
                 qk_l2norm=True,
                 output_final_state=True,
                 output_h=False,
-                state_checkpoints=None,
+                state_checkpoints=checkpoints,
+                solution="flashinfer" if dtype is not None else None,
                 num_householder=1,
                 decay_lower_bound=None,
-            ).out
+            )
 
-        expected_out, expected_states = scan().cpu(), states.cpu()
+        def run_scans():
+            paged = scan(None)
+            if not rubin:
+                return paged.out, states
+            dense = scan(torch.float32)
+            return paged.out, states, dense.out, dense.final_state
+
+        expected = tuple(t.cpu() for t in run_scans())
         graph = torch.cuda.CUDAGraph()
         with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
-            output = scan()
+            outputs = run_scans()
         tensors = (source, destination, offsets)
         references = [(tensor.data_ptr(), tensor.cpu()) for tensor in tensors]
         for _ in range(2):
@@ -2110,8 +2148,9 @@ def _check_gdn_prefill_state_pages_on_cuda():
                 assert tensor.data_ptr() == address
                 torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
             graph.replay()
-            torch.testing.assert_close(output.cpu(), expected_out, rtol=0, atol=0)
-            torch.testing.assert_close(states.cpu(), expected_states, rtol=0, atol=0)
+            torch.testing.assert_close(
+                tuple(t.cpu() for t in outputs), expected, rtol=0, atol=0
+            )
 
 
 @pytest.mark.skipif(
@@ -3321,12 +3360,9 @@ def _check_sampled_drafting_on_cuda(layout: str):
         layout: ``dense-q`` binds base DFLASH; ``dflash2-sparse-q`` and
             ``dflash2-point-ids`` bind DFlash2.
     """
-    from functools import partial
     from test.runtime.test_mha_query_dtype import _backend as make_target_backend
 
     from tokenspeed_kernel.ops.sampling import sample_synthetic_targets
-    from tokenspeed_kernel.thirdparty.cuda.flashinfer_softmax import _get_workspace
-    from tokenspeed_kernel.workspace import register_workspace_region
 
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.drafter.dflash import DFlash
@@ -3338,21 +3374,15 @@ def _check_sampled_drafting_on_cuda(layout: str):
     from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
     from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
 
-    canonical = layout == "dflash2-canonical-sparse-q"
-    sparse = layout in ("dflash2-sparse-q", "dflash2-canonical-sparse-q")
+    sparse = layout == "dflash2-sparse-q"
     point = layout == "dflash2-point-ids"
 
     class TestVerifier(GreedySamplingBackend):
         def reads_sparse_draft_q(self) -> bool:
             return sparse
 
-        def uses_canonical_sparse_draft_q(self) -> bool:
-            return canonical
-
     vocab, pool, width, max_bs, top_k = 64, 6, 4, 4, 3
     saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    if canonical:
-        register_workspace_region(partial(saver.named_region, "workspace"))
     executor = ModelExecutor.__new__(ModelExecutor)
     executor.memory_saver_adapter = saver
     # The target backend is bound before sampled drafting during real init.
@@ -3375,7 +3405,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         executor.sampling_backend = TestVerifier(
             SamplingBackendConfig(
                 synthetic_acceptance_length=None,
-                sampling_stream="per-request" if canonical else "batch",
+                sampling_stream="per-request",
                 logprob_order="torch",
                 enable_packed_verify=False,
                 max_bs=max_bs,
@@ -3416,6 +3446,8 @@ def _check_sampled_drafting_on_cuda(layout: str):
     if sparse or point:
         drafter.selector_top_k = top_k
         drafter.device, drafter.draft_vocab_size = torch.device("cuda"), vocab
+        # No decode monokernels: the bind keeps the regular target projection.
+        drafter.model = SimpleNamespace(monokernel_state=None)
     executor.drafter = drafter
     executor._samples_from_vocab_shard = False
     executor._init_sampled_drafting(
@@ -3438,52 +3470,40 @@ def _check_sampled_drafting_on_cuda(layout: str):
         draft_q = states.future_draft_q
         assert draft_q is executor.drafter._draft_q
         retained = [draft_q.q, draft_q.q_ids, draft_q.slot, draft_q.pos]
-        if canonical:
-            ws = drafter._canonical_workspace
-            assert ws is not None and drafter._round_offsets is not None
-            with saver.named_region("runtime_states"):
-                slots = torch.tensor([2, 1], dtype=torch.int64, device="cuda")
-                buffers.req_pool_indices_buf[:2].copy_(slots)
-                buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
-                buffers.seq_lens_buf[:2].copy_(
-                    torch.tensor([16, 20], dtype=torch.int32, device="cuda")
-                )
-                states.valid_cache_lengths[slots] = torch.tensor(
-                    [10, 14], dtype=torch.int32, device="cuda"
-                )
-                accept_lengths = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
-                candidate_ids = torch.rand((2, width - 1, vocab), device="cuda")
-                candidate_ids = candidate_ids.argsort(dim=-1)[..., :top_k].contiguous()
-                scores = torch.randn((2, width - 1, top_k, top_k), device="cuda")
-                anchors = torch.tensor([5, 9], dtype=torch.int64, device="cuda")
-                window = torch.full((2, width), -1, dtype=torch.int32, device="cuda")
-            drafter._prepare_proposal_sampling(accept_lengths, num_extends=0)
-            drafter._walk(candidate_ids, scores, anchors, window, step=None)
-            proposed = window.cpu()
-            retained.extend(
-                [
-                    drafter._round_offsets,
-                    ws.scores,
-                    ws.probs,
-                    ws.ids,
-                    ws.temps,
-                    ws.valid,
-                    ws.greedy,
-                    ws.lane,
-                    _get_workspace(torch.device("cuda", torch.cuda.current_device())),
-                    states.draft_sample_ids,
-                    candidate_ids,
-                    scores,
-                    anchors,
-                    window,
-                ]
+        positions, pools = drafter._walk_positions, drafter._walk_pools
+        assert positions is not None and pools is not None
+        with saver.named_region("runtime_states"):
+            slots = torch.tensor([2, 1], dtype=torch.int64, device="cuda")
+            buffers.req_pool_indices_buf[:2].copy_(slots)
+            buffers.state_write_req_pool_indices_buf[:2].copy_(slots)
+            buffers.seq_lens_buf[:2].copy_(
+                torch.tensor([16, 20], dtype=torch.int32, device="cuda")
             )
-        else:
-            draft_q.q[3, 1, :] = torch.tensor([0.5, 0.25, 0.25], device="cuda")
-            draft_q.q_ids[3, 1, :] = torch.tensor(
-                [7, 8, 9], dtype=torch.int32, device="cuda"
+            states.valid_cache_lengths[slots] = torch.tensor(
+                [10, 14], dtype=torch.int32, device="cuda"
             )
-            draft_q.slot[3, :] = 1
+            accept_lengths = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+            candidate_ids = torch.rand((2, width - 1, vocab), device="cuda")
+            candidate_ids = candidate_ids.argsort(dim=-1)[..., :top_k].contiguous()
+            scores = torch.randn((2, width - 1, top_k, top_k), device="cuda")
+            anchors = torch.tensor([5, 9], dtype=torch.int64, device="cuda")
+            window = torch.full((2, width), -1, dtype=torch.int32, device="cuda")
+        drafter._prepare_proposal_sampling(accept_lengths, num_extends=1)
+        assert positions[slots].tolist() == [16, 15]
+        drafter._walk(candidate_ids, scores, anchors, window, step=None)
+        proposed = window.cpu()
+        assert (proposed >= 0).all()
+        torch.testing.assert_close(
+            draft_q.q[slots].sum(-1), torch.ones_like(draft_q.q[slots, :, 0])
+        )
+        assert torch.equal(draft_q.q_ids[slots], candidate_ids)
+        retained.extend(
+            [
+                positions,
+                *(pools.temperature, pools.top_k, pools.top_p, pools.seed),
+                *(states.draft_sample_ids, candidate_ids, scores, anchors, window),
+            ]
+        )
     elif point:
         # The point walk reads its row indices and pools on every round.
         assert states.point_proposals and states.draft_probs is None
@@ -3559,7 +3579,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
         for tensor, pointer, reference in snapshots:
             assert tensor.data_ptr() == pointer
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
-        if point or canonical:
+        if point or sparse:
             window.fill_(-1)
             drafter._walk(candidate_ids, scores, anchors, window, step=None)
             assert torch.equal(window.cpu(), proposed)
@@ -3586,7 +3606,7 @@ def _check_sampled_drafting_on_cuda(layout: str):
 )
 @pytest.mark.parametrize(
     "layout",
-    ["dense-q", "dflash2-sparse-q", "dflash2-canonical-sparse-q", "dflash2-point-ids"],
+    ["dense-q", "dflash2-sparse-q", "dflash2-point-ids"],
 )
 def test_sampled_drafting_state_survives_sleep_with_zero_ordinary_bytes(layout):
     memory_saver = pytest.importorskip("torch_memory_saver")
@@ -3737,7 +3757,13 @@ def _check_shared_draft_workspace_on_cuda(runtime_kind):
             drafter.logits_processor = model.logits_processor
             drafter.bind_memory_saver_adapter(saver)
             states, slots = bind_greedy_block(
-                drafter, rows, width, vocab, "cuda", point_proposals=False
+                drafter,
+                rows,
+                width,
+                vocab,
+                "cuda",
+                point_proposals=False,
+                shares_dp_head=False,
             )
             hidden = torch.randn(
                 rows, width, config.hidden_size, dtype=torch.bfloat16, device="cuda"
@@ -3866,6 +3892,345 @@ def test_shared_draft_scratch_survives_sleep_with_zero_ordinary_bytes(runtime_ki
         )
 
 
+def _check_draft_tree_state_on_cuda():
+    """Check the executor's draft-tree state across repeated weights releases.
+
+    ``ModelExecutor._init_tree_spec`` arms the real target router (its window
+    address table over a real KV pool) and an EAGLE-Harness drafter built as
+    in test_eagle_harness_round (a weightless draft model) whose draft layer
+    slides, so its lanes allocate per-row page tables on a lane forward. Every
+    buffer keeps its address and contents, the rounds drafted after each
+    release write the trees of a twin that is never released, and a lane
+    forward captured before the releases, which reads the per-row table,
+    replays to its output before them.
+    """
+    import random
+    import shutil
+    import tempfile
+    from test.runtime.cache_pool_test_utils import (
+        make_arena,
+        make_mha_memory_plan,
+        make_pool,
+    )
+    from test.runtime.test_eagle_harness_round import (
+        MAX_BS,
+        NODES,
+        POOL,
+        STEPS,
+        VOCAB,
+        K,
+        _DraftRunner,
+        _Rounds,
+        _write_cost_data,
+    )
+
+    from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
+
+    from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
+        EagleHarnessConfig,
+    )
+    from tokenspeed.runtime.execution.drafter.eagle_harness.drafter import (
+        EagleHarness,
+    )
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.attention.backends.paged.mha import MHAAttnBackend
+    from tokenspeed.runtime.layers.attention.backends.paged.router import (
+        CacheGroupRouter,
+    )
+    from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
+    from tokenspeed.runtime.layers.attention.configs.mha import MHAConfig
+    from tokenspeed.runtime.layers.attention.kv_cache.mha import MHATokenToKVPool
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.greedy import GreedySamplingBackend
+
+    page, kv_heads, head_dim = 64, 2, 64
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    root = tempfile.mkdtemp()
+    _write_cost_data(root)
+
+    def build():
+        routers = {}
+        for is_draft in (False, True):
+            spec = MHAConfig(
+                backend_name="mha",
+                num_attention_heads=8,
+                num_kv_heads=kv_heads,
+                head_dim=head_dim,
+                attn_tp_size=1,
+            )
+            leaf = MHAAttnBackend(
+                AttnConfig(
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    kv_cache_dtype=torch.bfloat16,
+                    kv_cache_quant_method="none",
+                    kernel_page_size=page,
+                    context_len=4096,
+                    max_bs=MAX_BS,
+                    max_resident_requests=POOL,
+                    speculative_num_draft_tokens=NODES,
+                    is_draft=is_draft,
+                    components=(spec,),
+                ),
+                spec,
+                kernel_page_size=page,
+            )
+            plan = make_mha_memory_plan(
+                size=8 * page,
+                prefix_granularity=page,
+                layer_num=1,
+                kv_heads=kv_heads,
+                head_dim=head_dim,
+                dtype=torch.bfloat16,
+            )
+            _, kv_pool = make_pool(
+                MHATokenToKVPool,
+                plan,
+                arena=make_arena(plan, "cuda", enable_memory_saver=True),
+                dtype=torch.bfloat16,
+                head_num=kv_heads,
+                head_dim=head_dim,
+                layer_num=1,
+                rank=0,
+            )
+            router = CacheGroupRouter(
+                lambda gid, grain, leaf=leaf: leaf,
+                is_draft=is_draft,
+                spec_num_tokens=NODES,
+                device="cuda",
+                consumed_group_ids=None,
+            )
+            # As the executor binds the pools and captures, in the attention
+            # state region.
+            with saver.named_region("attention_state"):
+                router.set_cache_pool(kv_pool)
+                router.init_cuda_graph_state(MAX_BS)
+            routers[is_draft] = router
+
+        executor = ModelExecutor.__new__(ModelExecutor)
+        executor.memory_saver_adapter = saver
+        executor.device = "cuda"
+        executor.config = SimpleNamespace(
+            spec_topk=K, spec_num_steps=STEPS, spec_num_tokens=NODES
+        )
+        executor.attn_backend = routers[False]
+        executor.draft_attn_backend = routers[True]
+        with saver.named_region("runtime_states"):
+            runner = _DraftRunner(forward_cycles=0)
+            # One sliding-window draft layer: each lane row decodes over its own
+            # table row.
+            runner.model.config.num_hidden_layers = 1
+            runner.model.config.layer_types = ["sliding_attention"]
+            executor.runtime_states = RuntimeStates(
+                req_pool_size=POOL,
+                input_vocab_size=VOCAB,
+                vocab_size=VOCAB,
+                output_length=NODES,
+                device="cuda",
+            )
+            buffers = InputBuffers(
+                max_bs=MAX_BS,
+                max_num_tokens=MAX_BS * NODES,
+                state_write_padding_pool_index=POOL,
+                device="cuda",
+            )
+            executor.sampling_backend = GreedySamplingBackend(
+                SamplingBackendConfig(
+                    synthetic_acceptance_length=None,
+                    sampling_stream="batch",
+                    logprob_order="torch",
+                    enable_packed_verify=False,
+                    max_bs=MAX_BS,
+                    max_req_pool_size=POOL,
+                    max_draft_tokens_per_req=NODES,
+                    vocab_size=VOCAB,
+                    device="cuda",
+                )
+            )
+            drafter = EagleHarness(
+                spec_num_tokens=NODES,
+                spec_num_steps=STEPS,
+                draft_model_runner=runner,
+                runtime_states=executor.runtime_states,
+                input_buffers=buffers,
+                attn_backend=executor.draft_attn_backend,
+                token_to_kv_pool=None,
+                vocab_size=VOCAB,
+                harness=EagleHarnessConfig(
+                    exec_mode=0,
+                    data_path=root,
+                    compute_intensity="high_intensity",
+                    is_moe_target=False,
+                    sampled_trees=False,
+                    seed=0,
+                    eos_token_id=None,
+                    chain_width_table=(),
+                    max_requests=MAX_BS,
+                    decode_graph_floors=(),
+                ),
+            )
+            drafter.bind_memory_saver_adapter(saver)
+        executor.drafter = drafter
+        executor.input_buffers = buffers
+
+        executor._init_tree_spec(MAX_BS)
+        return executor, _Rounds(drafter, buffers, executor.runtime_states, NODES)
+
+    def draft_rounds(rounds, rng):
+        trees = []
+        for bs in (1, 4, MAX_BS):
+            slots = rounds.draft(bs, rng)
+            rounds.finish_round(bs)
+            rounds.drafter.complete_round()
+            trees.append(rounds.verify_tree(slots).cpu())
+        return trees
+
+    def assert_trees(rounds, rng, reference):
+        for trees, expected in zip(draft_rounds(rounds, rng), reference, strict=True):
+            assert torch.equal(trees, expected)
+
+    def cuda_tensors(value):
+        if isinstance(value, torch.Tensor):
+            return [value] if value.is_cuda else []
+        if isinstance(value, dict):
+            value = list(value.values())
+        if isinstance(value, (list, tuple)):
+            return [tensor for item in value for tensor in cuda_tensors(item)]
+        return []
+
+    # A twin that is never released drafts the reference trees of the rounds.
+    _, twin = build()
+    rng = random.Random(0)
+    references = [draft_rounds(twin, rng) for _ in range(4)]
+
+    executor, rounds = build()
+    drafter = rounds.drafter
+    lanes = drafter.tree_lanes
+    assert lanes.slides
+    (draft_leaf,) = executor.draft_attn_backend.leaves.values()
+    assert draft_leaf.tree_draft is lanes
+
+    # A sliding-window lane forward of the draft layer, captured once: the
+    # leaf's lane cascade fills the per-row table, then each lane row decodes
+    # its prefix over that table and its frontier, as the trtllm leaf's lanes
+    # do (the MHA leaf decodes over the request table).
+    pool = executor.draft_attn_backend.cache_pool
+    layer = SimpleNamespace(
+        layer_id=0,
+        tp_q_head_num=8,
+        tp_k_head_num=kv_heads,
+        tp_v_head_num=kv_heads,
+        qk_head_dim=head_dim,
+        v_head_dim=head_dim,
+        scaling=head_dim**-0.5,
+        logit_cap=0.0,
+        sliding_window_size=63,
+        fp8_kv_scales=None,
+    )
+    gen = torch.Generator().manual_seed(0)
+    k_cache, v_cache = draft_leaf._get_kv_cache(layer, pool)
+    for cache in (k_cache, v_cache):
+        cache.copy_(torch.randn(cache.shape, generator=gen).to(cache.dtype))
+    # Prefixes past and inside the window, each followed by its lane window.
+    committed = [150, 40]
+    bs, lane_rows = len(committed), len(committed) * K
+    pages = [(c + lanes.num_slots + page - 1) // page for c in committed]
+    assert sum(pages) < k_cache.shape[0]
+    table = torch.zeros(bs, draft_leaf.max_num_pages, dtype=torch.int32)
+    table[0, : pages[0]], table[1, : pages[1]] = (
+        torch.randperm(sum(pages), generator=gen) + 1
+    ).split(pages)
+    bits = torch.randint(
+        0, 1 << lanes.num_slots, (lane_rows * lanes.mask_words,), generator=gen
+    )
+    with saver.named_region("runtime_states"):
+        q = torch.randn(lane_rows, 8, head_dim, generator=gen).bfloat16().cuda()
+        frontier = torch.tensor(committed, dtype=torch.int32).cuda()
+        table, bits = table.cuda(), bits.cuda()
+
+    def publish():
+        # The rounds rewrite the lanes' inputs between replays.
+        draft_leaf.refresh_decode_metadata(bs, bs, frontier, table)
+        lanes.set_frontier(bs, frontier)
+        lanes.lane_mask[: lane_rows * lanes.mask_words].copy_(bits)
+
+    def lane_forward():
+        with lanes.lane_forward():
+            out = draft_leaf.forward_decode(q, None, None, layer, None, pool, bs)
+        tree = lanes.cascade_rows(draft_leaf, bs)
+        prefix = mha_decode_with_kvcache(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=tree.row_page_table,
+            cache_seqlens=tree.row_prefix_lens,
+            max_seqlen_k=draft_leaf.max_context_len,
+            max_seqlen_q=1,
+            window_left=layer.sliding_window_size,
+            softmax_scale=layer.scaling,
+            solution="triton",
+            block_draft=False,
+            batch_invariant=False,
+        )
+        return out, prefix
+
+    def replay():
+        publish()
+        graph.replay()
+        return [out.cpu() for out in graph_outputs]
+
+    publish()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Allocates the per-row table and compiles outside the capture.
+        lane_forward()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+        graph_outputs = lane_forward()
+    lane_reference = replay()
+
+    rng = random.Random(0)
+    assert_trees(rounds, rng, references[0])
+    # Tree spec, draft-tree maps, the target's window table, the drafter's
+    # trees, lanes (their per-row tables), node pool, round buffers and policy
+    # state (verify_num), once allocated lazily.
+    owners = [
+        executor.tree_spec,
+        executor.runtime_states,
+        executor.attn_backend,
+        drafter,
+        lanes,
+        drafter.policy,
+        drafter._chain,
+    ]
+    retained = cuda_tensors(
+        [list(vars(owner).values()) for owner in owners if owner is not None]
+    )
+    for reference in references[1:]:
+        _check_weights_release_and_resume(
+            saver, [(t, t.data_ptr(), t.cpu()) for t in retained]
+        )
+        # The graph replays without recapture, as before any release.
+        for out, expected in zip(replay(), lane_reference, strict=True):
+            assert torch.equal(out, expected)
+        assert_trees(rounds, rng, reference)
+    shutil.rmtree(root)
+    # The subprocess owns these pools (see _check_retained_gdn_on_cuda).
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_draft_tree_state_survives_sleep_with_zero_ordinary_bytes():
+    _run_with_cuda_memory_saver(_check_draft_tree_state_on_cuda)
+
+
 def _bind_sampled_dspark_drafter(
     saver, make_sampler, *, sampling_stream: str, prefill_only: bool
 ):
@@ -3979,37 +4344,6 @@ def _assert_weights_release_keeps(saver, retained: list[torch.Tensor]) -> None:
             torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
 
 
-def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
-    """Check Sonic + DSpark sampled workspace and pools survive release."""
-    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
-
-    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
-    states, sampler, ws = _bind_sampled_dspark_drafter(
-        saver, SonicSamplingBackend, sampling_stream="batch", prefill_only=prefill_only
-    )
-    vocab = states.draft_probs.shape[-1]
-    assert sampler._proposal_top_k is not None
-    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
-    sampler._proposal_top_k[2] = 64
-    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
-    for tensor in ws.kernel_ws.draw_stats or ():
-        tensor.fill_(5)
-    _assert_weights_release_keeps(
-        saver,
-        [
-            states.draft_probs,
-            sampler._proposal_top_k,
-            sampler.state.temperature,
-            ws.kernel_ws.markov_embed,
-            ws.kernel_ws.probs,
-            ws.kernel_ws.partial_max,
-            *(ws.kernel_ws.draw_stats or ()),
-            ws.kernel_ws.top_ks,
-            ws.topk_topp_ws,
-        ],
-    )
-
-
 def _check_flashinfer_block_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
     """Check flashinfer block verification + DSpark workspace release/resume."""
     from tokenspeed.runtime.sampling.backends.flashinfer import (
@@ -4084,6 +4418,40 @@ def test_fixed_width_dspark_sampled_drafting_survives_sleep_with_zero_ordinary_b
             check=True,
             timeout=90,
         )
+
+
+def _check_sonic_dspark_sampled_drafting_on_cuda(*, prefill_only: bool):
+    """Check Sonic + DSpark sampled workspace and pools survive release."""
+    from tokenspeed.runtime.sampling.backends.sonic import SonicSamplingBackend
+
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    states, sampler, ws = _bind_sampled_dspark_drafter(
+        saver,
+        SonicSamplingBackend,
+        sampling_stream="per-request",
+        prefill_only=prefill_only,
+    )
+    vocab = states.draft_probs.shape[-1]
+    assert sampler._proposal_top_k is not None
+    states.draft_probs[2, 1, :] = torch.arange(vocab, device="cuda") / vocab
+    sampler._proposal_top_k[2] = 64
+    ws.kernel_ws.probs[0, :vocab].fill_(0.25)
+    for tensor in ws.kernel_ws.draw_stats or ():
+        tensor.fill_(5)
+    _assert_weights_release_keeps(
+        saver,
+        [
+            states.draft_probs,
+            sampler._proposal_top_k,
+            sampler.state.temperature,
+            ws.kernel_ws.markov_embed,
+            ws.kernel_ws.probs,
+            ws.kernel_ws.partial_max,
+            *(ws.kernel_ws.draw_stats or ()),
+            ws.kernel_ws.top_ks,
+            ws.topk_topp_ws,
+        ],
+    )
 
 
 def _build_dspark_adaptive_budget_drafter(saver):
@@ -5018,9 +5386,172 @@ def _check_flashinfer_deferred_verify_on_cuda() -> None:
     reason="requires native CUDA VMM memory-saver hooks",
 )
 def test_flashinfer_deferred_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
-    """Captured deferred verify leaves zero ordinary CUDA bytes on sleep."""
-    from tokenspeed_kernel.ops.sampling.cuda import fused_topk_topp_available
-
-    if not fused_topk_topp_available:
-        pytest.skip("requires fused Top-K/Top-P CUDA extension")
     _run_with_cuda_memory_saver(_check_flashinfer_deferred_verify_on_cuda, timeout=90)
+
+
+def _check_deepinfer_verify_on_cuda() -> None:
+    """Verify captured DeepInfer decode verify and mapped proposals leave zero ordinary bytes on sleep."""
+    from tokenspeed_kernel.workspace import register_workspace_region
+
+    from tokenspeed.runtime.execution.input_buffer import InputBuffers
+    from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.logits_processor import LogitsProcessorOutput
+    from tokenspeed.runtime.sampling.backends.base import SamplingBackendConfig
+    from tokenspeed.runtime.sampling.backends.deepinfer import (
+        DeepInferSamplingBackend,
+    )
+    from tokenspeed.runtime.sampling.sampling_batch_info import SamplingBatchInfo
+    from tokenspeed.runtime.sampling.sampling_params import SamplingParams
+    from tokenspeed.runtime.utils.env import global_server_args_dict
+
+    global_server_args_dict.update(
+        numerics="auto",
+        enable_memory_saver=True,
+        speculative_rejection_sample_method="standard",
+    )
+    saver = adapter.TorchMemorySaverAdapter.create(enable=True, device="cuda")
+    register_workspace_region(partial(saver.named_region, "workspace"))
+    vocab, rows, width, pool = 65536, 2, 3, 6
+    try:
+        with saver.named_region("runtime_states"):
+            backend = DeepInferSamplingBackend(
+                SamplingBackendConfig(
+                    synthetic_acceptance_length=None,
+                    sampling_stream="per-request",
+                    logprob_order="torch",
+                    enable_packed_verify=False,
+                    disaggregation_mode="decode",
+                    max_bs=rows,
+                    max_draft_tokens_per_req=width,
+                    max_req_pool_size=pool,
+                    vocab_size=vocab,
+                    device="cuda",
+                )
+            )
+            states = RuntimeStates(pool, vocab, vocab, width, device="cuda")
+            states.init_draft_probs(spec_num_tokens=width, reject_threshold=2.0)
+            buffers = InputBuffers(rows, rows * width, pool, device="cuda")
+            gen = torch.Generator(device="cuda").manual_seed(313)
+            logits = torch.randn(
+                (rows * width, vocab), device="cuda", generator=gen
+            ).bfloat16()
+            vocab_map = torch.tensor([3, 17, 1024, vocab - 1], device="cuda")
+            sampler = backend.create_draft_sampler(
+                runtime_states=states,
+                input_buffers=buffers,
+                spec_num_tokens=width,
+                vocab_map=vocab_map,
+            )
+            draft_logits = torch.randn(
+                (width - 1, rows, vocab_map.numel()), device="cuda", generator=gen
+            )
+            draft_out = torch.empty((rows, width - 1), dtype=torch.int32, device="cuda")
+            accept_lengths = torch.ones((rows,), dtype=torch.int32, device="cuda")
+            candidates = torch.randint(
+                0, vocab, (rows, width), dtype=torch.int32, device="cuda", generator=gen
+            )
+            slots = torch.tensor([1, 2], dtype=torch.int64, device="cuda")
+            buffers.req_pool_indices_buf[:rows].copy_(slots)
+            buffers.state_write_req_pool_indices_buf[:rows].copy_(slots)
+            frontier = torch.arange(pool + 1, dtype=torch.int32, device="cuda") * 13
+            states.valid_cache_lengths.copy_(frontier)
+        assert backend._pending_remote_anchor is not None
+        params = [
+            SamplingParams(temperature=0.9, top_k=-1, top_p=1.0, seed=401),
+            SamplingParams(temperature=0.9, top_k=32, top_p=0.9, seed=402),
+            SamplingParams(temperature=0.9, top_k=-1, top_p=1.0, seed=403),
+        ]
+        for idx, param in enumerate(params):
+            param.verify(vocab)
+            param.resolve_seed(f"deferred-verify-{idx}")
+            param.normalize(None)
+        backend.prepare_step([403], [4], [params[2]], num_tokens_per_req=width)
+        backend.prepare_step([401, 402], [1, 2], params[:2], num_tokens_per_req=width)
+        info = SamplingBatchInfo(
+            req_pool_indices=slots,
+            valid_cache_lengths=frontier,
+            vocab_size=vocab,
+            device="cuda",
+            draft_probs=states.draft_probs,
+        )
+
+        def run_verify() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            sampler.prepare_round(accept_lengths, num_extends=0)
+            sampler.propose(draft_logits, step=0, out=draft_out)
+            candidates[:, 1:].copy_(
+                sampler._vocab_map[draft_out.long()].to(torch.int32)
+            )
+            predict, lengths = backend.verify(
+                LogitsProcessorOutput(next_token_logits=logits),
+                info,
+                candidates,
+                tree=None,
+            )
+            return draft_out, predict, lengths
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            run_verify()
+        stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with saver.cuda_graph(graph, pool=None, stream=stream, tag="cuda_graph"):
+            g_draft, g_predict, g_lengths = run_verify()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        want_draft = g_draft.cpu().clone()
+        want_predict = g_predict.cpu().clone()
+        want_lengths = g_lengths.cpu().clone()
+        assert backend._pending_remote_anchor[4].item() == 1
+        snapshots = [
+            (tensor, tensor.data_ptr(), tensor.cpu())
+            for tensor in (
+                logits,
+                draft_logits,
+                states.draft_probs,
+                candidates,
+                slots,
+                frontier,
+                backend._pending_remote_anchor,
+                sampler._vocab_map,
+                sampler._inverse_map,
+                sampler._positions,
+            )
+        ]
+
+        for _ in range(3):
+            gc.collect()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            saver.pause(tag="cuda_graph")
+            saver.pause(tag="weights")
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            assert _ordinary_cuda_bytes() == 0, _ordinary_cuda_bytes()
+            saver.resume(tag="weights")
+            saver.resume(tag="cuda_graph")
+            for tensor, address, contents in snapshots:
+                assert tensor.data_ptr() == address
+                assert torch.equal(tensor.cpu(), contents)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            assert torch.equal(g_draft.cpu(), want_draft)
+            assert torch.equal(g_predict.cpu(), want_predict)
+            assert torch.equal(g_lengths.cpu(), want_lengths)
+        graph.reset()
+    finally:
+        register_workspace_region(None)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires native CUDA VMM memory-saver hooks",
+)
+def test_deepinfer_verify_survives_sleep_with_zero_ordinary_bytes() -> None:
+    """Captured DeepInfer verify leaves zero ordinary CUDA bytes on sleep."""
+    _run_with_cuda_memory_saver(_check_deepinfer_verify_on_cuda, timeout=90)

@@ -1345,8 +1345,7 @@ next step's inputs and the verifier's recorded draft distributions
 (`RuntimeStates`), the MTP stash, DSpark's context windows, Eagle's draft
 history frontier, the Inkling conv ring and its pending-hydration bit, the
 DSA KPool tail, and the sampling backend's per-request state (the sampling
-scalars, the penalty token counts and logit bias of the `*_full` backends,
-the FlashInfer backends' per-slot coin generator) — everything its rid-flip
+scalars, the per-request seed, penalty token counts and logit bias) — everything its rid-flip
 reset would otherwise reinitialize, so the import claims the new slot for
 the request and penalties and seeded sampling continue exactly. Each owner
 implements `SlotStateExporter` (`execution/slot_state.py`) by listing its

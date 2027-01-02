@@ -64,9 +64,8 @@ class SlotMoves:
         local_copy: ``(dst_slot, src_slot)`` the expert moved between two of
             this rank's slots; copied live -> staging before any live slot is
             overwritten (cycles), then staging -> live.
-        free_rider: ``(dst_slot, src_slot)`` an earlier local slot receives
-            the same expert in this update; copied live -> live after the
-            source landed, in increasing ``dst_slot`` order (``src < dst``).
+        free_rider: ``(dst_slot, src_slot)`` reuses the staging slot of the
+            first local receive of the same expert (``src_slot < dst_slot``).
     """
 
     recv: tuple[tuple[int, int], ...]
@@ -82,6 +81,12 @@ class SlotMoves:
     def num_changed_slots(self) -> int:
         """Local slots that receive a new expert (staging destinations and free-riders)."""
         return len(self.recv) + len(self.local_copy) + len(self.free_rider)
+
+    def staging_writes(self) -> list[tuple[int, int]]:
+        """Return (live destination, staging source) pairs that can run in parallel."""
+        writes = [(dst, dst) for dst, _ in self.recv + self.local_copy]
+        writes.extend(self.free_rider)
+        return writes
 
 
 def _spread(elements: Sequence[int], over: Sequence[int]) -> dict[int, int]:

@@ -73,7 +73,7 @@ def _round(monkeypatch, greedy_drafts: bool):
     backend = TritonSamplingBackend(
         SamplingBackendConfig(
             synthetic_acceptance_length=None,
-            sampling_stream="batch",
+            sampling_stream="per-request",
             logprob_order="torch",
             max_bs=ROWS,
             max_draft_tokens_per_req=WIDTH,
@@ -99,9 +99,12 @@ def _round(monkeypatch, greedy_drafts: bool):
         runtime_states=states,
         input_buffers=buffers,
         spec_num_tokens=WIDTH,
-        sampling_stream="batch",
+        sampling_stream="per-request",
         vocab_map=None,
         device=device,
+    )
+    sampler.prepare_round(
+        torch.ones(ROWS, dtype=torch.int32, device=device), num_extends=0
     )
     generator = torch.Generator().manual_seed(3)
     draft = torch.randn(VOCAB, generator=generator).to(device)

@@ -45,6 +45,28 @@ def rows(plan):
 
 
 @gluon.constexpr_function
+def token_parallel(plan):
+    """Whether each rank runs the per-row stages on its own rows."""
+    return plan.plan.token_parallel
+
+
+@gluon.constexpr_function
+def owner_rows(plan):
+    """Rows a rank owns in a token-parallel launch (``plan`` the launch's
+    plan), else the launch's rows."""
+    p = plan.plan
+    return p.rows // p.world if p.token_parallel else p.rows
+
+
+@gluon.constexpr_function
+def own_plan(plan):
+    """The plan of a rank's own rows (a mailbox of it at the rank's first
+    row addresses them), or ``plan`` itself without token parallel."""
+    p = plan.plan
+    return p.with_rows(p.rows // p.world).key if p.token_parallel else plan
+
+
+@gluon.constexpr_function
 def poll_check(plan):
     """Retries between tagged-poll clock checks."""
     return plan.plan.poll_check
@@ -152,6 +174,18 @@ def put_reach_fits(plan, name):
 def has_stage(plan, name):
     """Whether the plan has stage ``name``."""
     return plan.plan.has_stage(name)
+
+
+@gluon.constexpr_function
+def reads(plan, stage, region):
+    """Whether stage ``stage`` of the plan reads region ``region``."""
+    return plan.plan.has_stage(stage) and region in plan.plan.stage(stage).reads
+
+
+@gluon.constexpr_function
+def writes(plan, stage, region):
+    """Whether stage ``stage`` of the plan writes region ``region``."""
+    return plan.plan.has_stage(stage) and region in plan.plan.stage(stage).writes
 
 
 @gluon.constexpr_function

@@ -117,6 +117,30 @@ def reserve_iris_heap(owner: str, nbytes: int) -> None:
     reserve_heap(owner, nbytes)
 
 
+def reserve_iris_leading_buffer(
+    owner: str, shape: tuple[int, ...], dtype: torch.dtype
+) -> None:
+    """Reserve the one zeroed buffer at the start of the shared Iris heap,
+    ahead of the buffers other owners allocate. In a heap of automatic size
+    with the torch allocator, whose ranks all begin at the same offset within
+    64 MiB of address space, it lies at a fixed place within 64 MiB and does
+    not move when their sizes change; other heaps promise no place. Call it
+    before the heap exists. Raises when another owner has reserved that
+    buffer."""
+    from tokenspeed_kernel.ops.communication._iris import reserve_leading_buffer
+
+    reserve_leading_buffer(owner, shape, dtype)
+
+
+def take_iris_leading_buffer(owner: str) -> torch.Tensor:
+    """Hand over the buffer ``owner`` reserved with
+    ``reserve_iris_leading_buffer``, once the heap exists. A second call
+    raises."""
+    from tokenspeed_kernel.ops.communication._iris import take_leading_buffer
+
+    return take_leading_buffer(owner)
+
+
 def create_iris_heap() -> None:
     """Create the shared Iris heap now, at the minimum size plus every
     reservation, for a caller that allocates from it before any collective
@@ -157,6 +181,22 @@ def iris_symmetric_heap(group: dist.ProcessGroup, rank: int, device: torch.devic
 
     context = existing_context()
     return context, IrisGroup(context, group, rank, device)
+
+
+def uncached_symmetric_zeros(
+    numel: int,
+    dtype: torch.dtype,
+    group: dist.ProcessGroup,
+    rank: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A zeroed buffer in uncached device memory on every rank of ``group``
+    and the ranks' buffer addresses (``IrisGroup.bases``' form)."""
+    from tokenspeed_kernel.ops.communication._iris import (
+        uncached_symmetric_zeros as zeros,
+    )
+
+    return zeros(numel, dtype, group, rank, device)
 
 
 def iris_maps_world() -> bool | None:

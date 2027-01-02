@@ -33,7 +33,7 @@ all-reduce, ``wkv`` and ``normalized_dot_gate``):
 * ewk, ``5 H / 32 / world`` tasks: this rank's share of ``wkv``: 32 of
   its columns (the key of each stream, then the value) for every row
   (``shared.py``'s scaled E4M3 chain), rounded to BF16, to every rank's
-  ``ekv`` under the task's flag.
+  ``ekv`` (token parallel: a row's owner's) under the task's flag.
 * egg, a task a (row, stream): the stream's normalized-dot gate and the
   gated value added to it, the streams the next layer's entry starts from.
 """
@@ -73,8 +73,11 @@ FLAGS = ("egf", "ekf")
 
 
 def stages(
-    bases: dict[str, int], rows: int, hidden: int, world: int
+    bases: dict[str, int], rows: int, hidden: int, world: int, own: int = 0
 ) -> tuple[Stage, ...]:
+    """The Engram write's stages; with ``own`` (token parallel) egg runs on
+    the rank's own rows (egt gathers every row's hash columns: a rank holds a
+    shard of the table, not of the rows)."""
     egt, ewk, egg = placement(bases, ("egt", "ewk", "egg"))
     return (
         Stage("egt", rows * int(COLS), egt, writes=("egv", "egf")),
@@ -87,7 +90,7 @@ def stages(
         ),
         Stage(
             "egg",
-            rows * int(HC),
+            (own or rows) * int(HC),
             egg,
             reads=("ekv", "ekf", "yflag2"),
             writes=("egr",),
@@ -209,10 +212,11 @@ def ewk_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
     mb.stamp(STAGE, trace.READY)
     ev = mb._words("egv").to(gl.pointer_type(gl.uint8), bitcast=True)
     sam = gl.arange(0, 16, gl.SliceLayout(1, mfma))
-    word0 = 2 * mb.row_offset(sam)
-    word1 = 2 * mb.row_offset(gl.minimum(16 + sam, R - 1))
-    acc0 = gl.zeros([16, COLUMNS], gl.float32, mfma)
-    acc1 = acc0
+    # A 16-row tile an accumulator.
+    NT: gl.constexpr = (R + 15) // 16
+    accs = ()
+    for i in gl.static_range(NT):
+        accs += (gl.zeros([16, COLUMNS], gl.float32, mfma),)
     for h in gl.static_range(2):
         if h == 1:
             wts = shared._issue_groups(
@@ -225,33 +229,25 @@ def ewk_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
             )
         # The rows are read through L2: a launch writes them once before
         # any read, and a launch starts with L2 invalidated.
-        a_smem, s_smem = shared._stage_groups(
-            ev,
-            4 * word0,
-            h * GH * 32,
-            4 * (word0 + CODE_WORDS) + h * GH,
-            sam < R,
-            1,
-            GH,
-            "",
-        )
-        acc0 = shared._group_chain(a_smem, s_smem, wts, acc0)
-        if R > 16:
+        chained = ()
+        for i in gl.static_range(NT):
+            word = 2 * mb.row_offset(gl.minimum(16 * i + sam, R - 1))
             a_smem, s_smem = shared._stage_groups(
                 ev,
-                4 * word1,
+                4 * word,
                 h * GH * 32,
-                4 * (word1 + CODE_WORDS) + h * GH,
-                16 + sam < R,
+                4 * (word + CODE_WORDS) + h * GH,
+                16 * i + sam < R,
                 1,
                 GH,
                 "",
             )
-            acc1 = shared._group_chain(a_smem, s_smem, wts, acc1)
+            chained += (shared._group_chain(a_smem, s_smem, wts, accs[i]),)
+        accs = chained
     wl: gl.constexpr = gl.BlockedLayout([1, 4], [16, 4], [NW, 1], [1, 0])
     wl2: gl.constexpr = gl.BlockedLayout([1, 8], [16, 4], [NW, 1], [1, 0])
-    for i in gl.static_range((R + 15) // 16):
-        acc = acc0 if i == 0 else acc1
+    for i in gl.static_range(NT):
+        acc = accs[i]
         half = gl.convert_layout(
             acc.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF, wl2
         )
@@ -262,17 +258,24 @@ def ewk_stage(mb, task, ops, H: gl.constexpr, RANK: gl.constexpr, STAGE: gl.cons
         wc = gl.arange(0, COLUMNS // 2, gl.SliceLayout(0, wl))[None, :]
         at = 2 * mb.row_offset(gl.minimum(wr, R - 1)) + t * (COLUMNS // 2) + wc
         for p in gl.static_range(W):
-            mb.store_words_peer("ekv", p, at, packed, mask=wr < R)
+            if schedule.token_parallel(mb.plan):
+                # egg runs on a row's owner only: the row goes there.
+                live = (wr < R) & (wr // schedule.owner_rows(mb.plan) == p)
+            else:
+                live = wr < R
+            mb.store_words_peer("ekv", p, at, packed, mask=live)
     mb.raise_flag_peers("ekf", t)
     mb.stamp(STAGE, trace.END)
 
 
 @gluon.jit
-def egg_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
+def egg_stage(mb, mk, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     """Run task ``task`` of egg: a stream's normalized-dot gate.
 
     Task ``task`` of egg: stream ``task % 4`` of row ``task // 4``:
-    ``normalized_dot_gate``.
+    ``normalized_dot_gate``. ``mk`` is the launch's mailbox of every row,
+    whose row 0 holds ewk's flags (``mb`` a rank's own rows' view when token
+    parallel).
     """
     mb.stamp(STAGE, trace.START)
     NW: gl.constexpr = gl.num_warps()
@@ -281,7 +284,7 @@ def egg_stage(mb, task, ops, H: gl.constexpr, STAGE: gl.constexpr):
     T: gl.constexpr = (HC + 1) * H // COLUMNS
     lanes: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
     tt = gl.arange(0, triton.next_power_of_2(T), lanes)
-    mb.poll_flags("ekf", gl.minimum(tt, T - 1))
+    mk.poll_flags("ekf", gl.minimum(tt, T - 1))
     # The join's streams (written through before its flags).
     J: gl.constexpr = H // 32
     jt = gl.arange(0, triton.next_power_of_2(J), lanes)

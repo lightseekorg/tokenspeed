@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "M": 1,
+    "dtype": "bfloat16"
+  },
+  "cases": [
+    {
+      "id": "nvidia.sm100.qwen38_flash.gemm.mv/triton_rowcta_gemv/tp1-attn_qkv-m1-n13312-k2560-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "N": 13312,
+          "K": 2560
+        },
+        "registration": "triton_rowcta_gemv",
+        "cold_cache": true,
+        "seed": 5101
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.qwen38_flash.gemm.mv/triton_rowcta_gemv/tp1-o_proj-m1-n2560-k6144-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "N": 2560,
+          "K": 6144
+        },
+        "registration": "triton_rowcta_gemv",
+        "cold_cache": true,
+        "seed": 5102
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.qwen38_flash.gemm.mv/triton_rowcta_gemv/tp1-lm_head-m1-n248320-k2560-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "N": 248320,
+          "K": 2560
+        },
+        "registration": "triton_rowcta_gemv",
+        "cold_cache": true,
+        "seed": 5103
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.qwen38_flash.gemm.mm/torch_mm/tp1-lm_head-n248320-k2560-bfloat16",
+      "comparison_epoch": 1,
+      "definition": {
+        "family": "gemm",
+        "mode": "mm",
+        "parameters": {
+          "M": [64, 256],
+          "N": 248320,
+          "K": 2560,
+          "quant": "none"
+        },
+        "registration": "torch_mm",
+        "cold_cache": true,
+        "seed": 5104
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 5.0
+      }
+    }
+  ]
+}
