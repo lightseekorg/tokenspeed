@@ -2118,10 +2118,9 @@ class DeepseekV41DSpark(BaseDrafter):
         rows = sink.rows
         with device_module.stream(aux_stream):
             aux_stream.wait_event(fork_event)
-            sliced = [tap[:rows] for tap in taps]
-            packed = sliced[0] if len(sliced) == 1 else torch.cat(sliced, dim=-1)
+            sliced = tuple(tap[:rows] for tap in taps)
             self.model.write_context_kv(
-                packed,
+                sliced[0] if len(sliced) == 1 else sliced,
                 sink.positions,
                 sink.slots,
                 sink.pool,

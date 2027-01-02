@@ -50,9 +50,10 @@ from tokenspeed_kernel.ops.gemm import (
 from tokenspeed_kernel.ops.moe import MEGA_GATE_MIN_TOKENS
 from tokenspeed_kernel.ops.quantization import (
     plan_rmsnorm_quantize_fp8_group32,
+    quantize_fp8_group32_packed_concat,
     rmsnorm_quantize_fp8_group32,
 )
-from tokenspeed_kernel.platform import current_platform
+from tokenspeed_kernel.platform import current_platform, pdl_enabled
 from tokenspeed_kernel.selection import KernelPlan
 from torch import nn
 from typing_extensions import override
@@ -676,22 +677,83 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             and self.context_wkv.weight.dtype == torch.float8_e4m3fn
         )
 
-    def _context_kv(self, captured: torch.Tensor) -> torch.Tensor:
+    def _uses_packed_main_proj(self, sample: torch.Tensor) -> bool:
+        """Return whether ``main_proj`` uses packed-scale ``fp8_projection``."""
+        return (
+            sample.is_cuda
+            and sample.dtype == torch.bfloat16
+            and sample.stride(-1) == 1
+            and self.hidden_size > 0
+            and self.hidden_size % 128 == 0
+            and isinstance(self.main_proj.quant_method, _ReferenceFp8LinearMethod)
+            and self.main_proj.weight.dtype == torch.float8_e4m3fn
+            and "packed" in fp8_activation_scale_layouts(self.main_proj)
+        )
+
+    def _project_main_taps(
+        self, captured: torch.Tensor | Sequence[torch.Tensor]
+    ) -> torch.Tensor:
+        """Run ``main_proj`` from a packed tensor or raw per-layer tap sequence.
+
+        When ``main_proj`` holds packed DeepGEMM scales, quantizes directly into
+        MN-major packed UE8M0 FP8 (writing multi-tap inputs straight into their
+        column slices without an intermediate ``torch.cat``) and dispatches
+        ``fp8_projection`` instead of FlashInfer swizzled quantization + GEMM.
+
+        Args:
+            captured: Captured target hidden taps ``[..., taps * hidden_size]``
+                or a sequence of ``[tokens, hidden_size]`` tap tensors.
+
+        Returns:
+            Projected tensor ``[tokens, hidden_size]`` before ``main_norm``.
+        """
+        expected_width = len(self.target_layer_ids) * self.hidden_size
+        if isinstance(captured, torch.Tensor):
+            if captured.shape[-1] != expected_width:
+                raise ValueError("V4.1 DSpark capture width does not match target taps")
+            taps: tuple[torch.Tensor, ...] = (captured.reshape(-1, expected_width),)
+        else:
+            taps = tuple(captured)
+            if len(taps) != len(self.target_layer_ids):
+                raise ValueError("V4.1 DSpark capture count does not match target taps")
+            rows = taps[0].shape[0]
+            for tap in taps:
+                if tap.ndim != 2 or tap.shape != (rows, self.hidden_size):
+                    raise ValueError(
+                        "V4.1 DSpark capture width does not match target taps"
+                    )
+        if all(self._uses_packed_main_proj(tap) for tap in taps):
+            codes, scales = quantize_fp8_group32_packed_concat(
+                taps,
+                enable_pdl=pdl_enabled(),
+            )
+            projected, _ = self.main_proj(
+                codes,
+                block_scale=scales,
+                output_dtype=taps[0].dtype,
+            )
+            return projected
+        packed = taps[0] if len(taps) == 1 else torch.cat(taps, dim=-1)
+        projected, _ = self.main_proj(
+            packed.reshape(-1, expected_width),
+            block_scale=None,
+            output_dtype=None,
+        )
+        return projected
+
+    def _context_kv(
+        self, captured: torch.Tensor | Sequence[torch.Tensor]
+    ) -> torch.Tensor:
         """Project captured target taps into concatenated per-stage KV rows.
 
         Args:
-            captured: Captured target hidden taps ``[..., taps * hidden_size]``.
+            captured: Captured target hidden taps ``[..., taps * hidden_size]``
+                or a sequence of ``[tokens, hidden_size]`` tap tensors.
 
         Returns:
             Projected context KV tensor ``[tokens, stages * head_dim]``.
         """
-        if captured.shape[-1] != len(self.target_layer_ids) * self.hidden_size:
-            raise ValueError("V4.1 DSpark capture width does not match target taps")
-        projected, _ = self.main_proj(
-            captured.reshape(-1, captured.shape[-1]),
-            block_scale=None,
-            output_dtype=None,
-        )
+        projected = self._project_main_taps(captured)
         if self._uses_fused_main_norm_fp8(projected):
             _, codes, scales = rmsnorm_quantize_fp8_group32(
                 projected,
@@ -752,7 +814,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
 
     def write_context_kv(
         self,
-        captured_hidden_states: torch.Tensor,
+        captured_hidden_states: torch.Tensor | Sequence[torch.Tensor],
         positions: torch.Tensor,
         slots: torch.Tensor,
         cache_pool,
@@ -767,7 +829,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         SWA slots address them.
 
         Args:
-            captured_hidden_states: Target tap rows ``[tokens, taps * hidden]``.
+            captured_hidden_states: Target tap rows ``[tokens, taps * hidden]``
+                or a sequence of ``[tokens, hidden]`` per-tap tensors.
             positions: Token positions ``[tokens]``.
             slots: Physical SWA write slots ``[tokens]``.
             cache_pool: Cache pool exposing ``dspark_kv(stage)`` views.
@@ -779,7 +842,10 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         Returns:
             None; updates each stage's context window in place.
         """
-        if captured_hidden_states.numel() == 0:
+        if isinstance(captured_hidden_states, torch.Tensor):
+            if captured_hidden_states.numel() == 0:
+                return
+        elif not captured_hidden_states or captured_hidden_states[0].numel() == 0:
             return
         positions = positions.reshape(-1)
         slots = slots.reshape(-1)
@@ -1262,8 +1328,27 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
 
     @override
     def post_quant_warmup(self) -> None:
-        """Warm base V4.1 projections and DSpark's packed context projection."""
+        """Warm base V4.1 and DSpark's packed context projections."""
         super().post_quant_warmup()
+        max_tokens = _max_forward_tokens()
+        main_proj = self.model.main_proj
+        if (
+            main_proj.weight.is_cuda
+            and isinstance(main_proj.quant_method, _ReferenceFp8LinearMethod)
+            and main_proj.weight.dtype == torch.float8_e4m3fn
+            and self.model.hidden_size % 128 == 0
+            and "packed" in fp8_activation_scale_layouts(main_proj)
+        ):
+            # Compile the single size-agnostic packed quantizer before serving.
+            dummy = torch.zeros(
+                (16, 128), dtype=torch.bfloat16, device=main_proj.weight.device
+            )
+            quantize_fp8_group32_packed_concat((dummy,), enable_pdl=pdl_enabled())
+            warmup_fp8_projection(
+                main_proj.weight,
+                main_proj.quant_method.projection_weight_scales,
+                max_tokens,
+            )
         wkv = self.model.context_wkv
         if (
             wkv.weight.is_cuda
@@ -1274,7 +1359,7 @@ class DeepseekV41ForCausalLMDSpark(DeepseekV41ForCausalLM, TargetCaptureConfigur
             warmup_fp8_projection(
                 wkv.weight,
                 wkv.quant_method.projection_weight_scales,
-                _max_forward_tokens(),
+                max_tokens,
             )
 
 

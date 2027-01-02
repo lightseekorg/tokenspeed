@@ -798,6 +798,9 @@ def test_draft_forward_graph_and_context_seeding(
     # fused main_norm + context_wkv projection agrees with the unfused path and
     # each stage's own wkv columns.
     kv = model._context_kv(hidden)
+    taps = tuple(hidden.split(config.hidden_size, dim=-1))
+    kv_from_taps = model._context_kv(taps)
+    torch.testing.assert_close(kv_from_taps, kv, rtol=0, atol=0)
     main_x = model._main_input(hidden)
     unfused_kv, _ = model.context_wkv(main_x, block_scale=None, output_dtype=None)
     torch.testing.assert_close(kv, unfused_kv, rtol=0.02, atol=0.02)
@@ -3579,10 +3582,14 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
         _dspark_anchors_kernel,
         _dspark_rows_multi_kernel,
     )
-    from tokenspeed_kernel.ops.quantization.triton import _rmsnorm_fp8_group32_ue8m0
+    from tokenspeed_kernel.ops.quantization.triton import (
+        _fp8_group32_ue8m0_quantize_packed_kernel,
+        _rmsnorm_fp8_group32_ue8m0,
+    )
     from tokenspeed_kernel.ops.tuning import kernel_warmup
 
     from tokenspeed.runtime.execution.runtime_states import RuntimeStates
+    from tokenspeed.runtime.layers.dense.fp8 import fp8_activation_scale_layouts
 
     helper = _load_kernel_test_utils()
 
@@ -3613,6 +3620,20 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
             module.process_weights_after_loading(module)
     adapter.post_load_weights()
 
+    expects_packed_main_proj = (
+        isinstance(adapter.model.main_proj.quant_method, v41._ReferenceFp8LinearMethod)
+        and adapter.model.main_proj.weight.dtype == torch.float8_e4m3fn
+        and "packed" in fp8_activation_scale_layouts(adapter.model.main_proj)
+    )
+    assert (
+        adapter.model._uses_packed_main_proj(
+            torch.empty((1, config.hidden_size), dtype=torch.bfloat16, device=device)
+        )
+        == expects_packed_main_proj
+    )
+    assert not adapter.model._uses_packed_main_proj(
+        torch.empty((1, config.hidden_size), dtype=torch.float16, device=device)
+    )
     expects_fused_norm = (
         isinstance(
             adapter.model.context_wkv.quant_method, v41._ReferenceFp8LinearMethod
@@ -3656,15 +3677,19 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
     _dspark_anchors_kernel.device_caches.clear()
     _dspark_rows_multi_kernel.device_caches.clear()
     _rmsnorm_fp8_group32_ue8m0.device_caches.clear()
+    _fp8_group32_ue8m0_quantize_packed_kernel.device_caches.clear()
     with (
         kernel_warmup(enabled=True),
         helper.recorded_kernel_launches(
-            _dspark_rows_multi_kernel, _rmsnorm_fp8_group32_ue8m0
-        ) as (warm_rows, warm_norm),
+            _dspark_rows_multi_kernel,
+            _rmsnorm_fp8_group32_ue8m0,
+            _fp8_group32_ue8m0_quantize_packed_kernel,
+        ) as (warm_rows, warm_norm, warm_packed),
     ):
         drafter.warmup_extend(16)
     assert len(warm_rows) >= 1
     assert (len(warm_norm) >= 1) == expects_fused_norm
+    assert (len(warm_packed) >= 1) == expects_packed_main_proj
 
     # Use 16 pages so a pool whose page count is divisible by 16 is covered.
     windows = torch.zeros(3, 16, 64, 512, dtype=torch.bfloat16, device=device)
@@ -3674,10 +3699,13 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
             _dspark_anchors_kernel,
             _dspark_rows_multi_kernel,
             _rmsnorm_fp8_group32_ue8m0,
+            _fp8_group32_ue8m0_quantize_packed_kernel,
         ),
         helper.recorded_kernel_launches(
-            _dspark_rows_multi_kernel, _rmsnorm_fp8_group32_ue8m0
-        ) as (serve_rows, serve_norm),
+            _dspark_rows_multi_kernel,
+            _rmsnorm_fp8_group32_ue8m0,
+            _fp8_group32_ue8m0_quantize_packed_kernel,
+        ) as (serve_rows, serve_norm, serve_packed),
     ):
         next_tokens = torch.empty((1, 6), dtype=torch.int32, device=device)
         dsv41.dspark_anchors(
@@ -3704,14 +3732,27 @@ def test_dspark_warmup_extend_compiles_anchors_and_rows(monkeypatch):
             decode_query_indptr=torch.tensor([0, 2], dtype=torch.int64, device=device),
         )
         assert (next_tokens == 2).all()
+        cat_taps = torch.randn(
+            (2, drafter.hidden_width), dtype=torch.bfloat16, device=device
+        )
         adapter.model.write_context_kv(
-            torch.randn((2, drafter.hidden_width), dtype=torch.bfloat16, device=device),
+            cat_taps,
             torch.tensor([0, 1], dtype=torch.int64, device=device),
             torch.tensor([64, 65], dtype=torch.int64, device=device),
             pool,
         )
-    assert len(serve_rows) == 1
-    assert (len(serve_norm) == 1) == expects_fused_norm
+        adapter.model.write_context_kv(
+            tuple(cat_taps.split(config.hidden_size, dim=-1)),
+            torch.tensor([0, 1], dtype=torch.int64, device=device),
+            torch.tensor([64, 65], dtype=torch.int64, device=device),
+            pool,
+        )
+    assert len(serve_rows) == 2
+    assert (len(serve_norm) == 2) == expects_fused_norm
+    expected_packed_launches = (
+        1 + len(adapter.model.target_layer_ids) if expects_packed_main_proj else 0
+    )
+    assert len(serve_packed) == expected_packed_launches
     # Slots 64 and 65 are rows 0 and 1 of page 1 in every stage's window.
     assert windows[:, 1, :2].count_nonzero() > 0
     assert windows[:, 0].count_nonzero() == 0

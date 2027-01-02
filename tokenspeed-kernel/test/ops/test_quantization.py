@@ -23,20 +23,29 @@ from __future__ import annotations
 import pytest
 import torch
 from tokenspeed_kernel._triton import triton
+from tokenspeed_kernel.numerics.torch.quantization import (
+    quantize_fp8_ue8m0_groups,
+    unpack_ue8m0_words,
+)
 from tokenspeed_kernel.ops.quantization import (
     quantize_fp8,
+    quantize_fp8_group32_packed_concat,
     quantize_fp8_with_scale,
     quantize_mxfp4,
     quantize_mxfp8,
     quantize_nvfp4,
 )
 from tokenspeed_kernel.ops.quantization import triton as quant_triton
-from tokenspeed_kernel.ops.quantization.triton import fp8_quantize
+from tokenspeed_kernel.ops.quantization.triton import (
+    _fp8_group32_ue8m0_quantize_packed_kernel,
+    fp8_quantize,
+)
 from tokenspeed_kernel.platform import Platform
 from tokenspeed_kernel.registry import KernelRegistry
 from tokenspeed_kernel.selection import NoKernelFoundError
 from utils import (
     assert_fp8_same_or_adjacent_at_midpoint,
+    assert_no_triton_compile,
     kernel_supported,
     make_mxfp4_scale_ladder,
 )
@@ -975,3 +984,163 @@ def test_quantize_nvfp4_shape_and_scale(
     assert out.shape[:-1] == x.shape[:-1]
     assert out.shape[-1] == x.shape[-1] // 2
     assert scale.numel() > 0
+
+
+def test_quantize_fp8_group32_packed_ue8m0_and_concat_parity(
+    device: str, require
+) -> None:
+    """Verify packed group-32 UE8M0 quantization matches reference exactly."""
+    require("quantization", "fp8_group32_packed_concat", "triton", torch.bfloat16, "x")
+    torch.manual_seed(17)
+
+    # Warmup one tiny tensor so all subsequent M/K/stride shapes trigger zero
+    # Triton recompilations.
+    warm = torch.zeros((16, 128), dtype=torch.bfloat16, device=device)
+    quantize_fp8_group32_packed_concat((warm,), enable_pdl=False)
+
+    with assert_no_triton_compile(_fp8_group32_ue8m0_quantize_packed_kernel):
+        for rows in (1, 17, 144, 264):
+            taps = tuple(
+                torch.randn((rows, 512), dtype=torch.bfloat16, device=device)
+                for _ in range(3)
+            )
+            cat_x = torch.cat(taps, dim=-1)
+            ref_codes, ref_exp = quantize_fp8_ue8m0_groups(cat_x, 32, min_amax=1e-4)
+
+            got_codes, got_scales = quantize_fp8(
+                cat_x,
+                granularity="token_group",
+                group_size=32,
+                scale_encoding="packed_ue8m0",
+            )
+            cat_codes, cat_scales = quantize_fp8_group32_packed_concat(
+                taps, enable_pdl=False
+            )
+
+            assert got_scales.dtype == torch.int32
+            assert got_scales.stride() == (1, (rows + 3) // 4 * 4)
+            assert cat_scales.dtype == torch.int32
+            assert cat_scales.stride() == (1, (rows + 3) // 4 * 4)
+            scale_stride = (rows + 3) // 4 * 4
+            if rows % 4 != 0:
+                flat_got = torch.empty(
+                    (cat_x.shape[1] // 128, scale_stride),
+                    dtype=torch.int32,
+                    device=device,
+                ).set_(
+                    got_scales.untyped_storage(),
+                    got_scales.storage_offset(),
+                    (cat_x.shape[1] // 128, scale_stride),
+                    (scale_stride, 1),
+                )
+                flat_cat = torch.empty(
+                    (cat_x.shape[1] // 128, scale_stride),
+                    dtype=torch.int32,
+                    device=device,
+                ).set_(
+                    cat_scales.untyped_storage(),
+                    cat_scales.storage_offset(),
+                    (cat_x.shape[1] // 128, scale_stride),
+                    (scale_stride, 1),
+                )
+                assert (flat_got[:, rows:] == 0).all()
+                assert (flat_cat[:, rows:] == 0).all()
+
+            torch.testing.assert_close(
+                got_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                cat_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                unpack_ue8m0_words(got_scales, cat_x.shape[1] // 32),
+                ref_exp.to(torch.uint8),
+                rtol=0,
+                atol=0,
+            )
+            torch.testing.assert_close(
+                unpack_ue8m0_words(cat_scales, cat_x.shape[1] // 32),
+                ref_exp.to(torch.uint8),
+                rtol=0,
+                atol=0,
+            )
+
+    # Cover FP16, enable_pdl=True, and rows == 0 parity.
+    for dtype, enable_pdl in (
+        (torch.float16, False),
+        (torch.bfloat16, True),
+        (torch.float16, True),
+    ):
+        taps = tuple(
+            torch.randn((17, 256), dtype=dtype, device=device) for _ in range(2)
+        )
+        cat_x = torch.cat(taps, dim=-1)
+        ref_codes, ref_exp = quantize_fp8_ue8m0_groups(cat_x, 32, min_amax=1e-4)
+        cat_codes, cat_scales = quantize_fp8_group32_packed_concat(
+            taps, enable_pdl=enable_pdl
+        )
+        torch.testing.assert_close(
+            cat_codes.view(torch.uint8), ref_codes.view(torch.uint8), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            unpack_ue8m0_words(cat_scales, cat_x.shape[1] // 32),
+            ref_exp.to(torch.uint8),
+            rtol=0,
+            atol=0,
+        )
+
+    empty_taps = (
+        torch.empty((0, 128), dtype=torch.bfloat16, device=device),
+        torch.empty((0, 256), dtype=torch.bfloat16, device=device),
+    )
+    empty_codes, empty_scales = quantize_fp8_group32_packed_concat(
+        empty_taps, enable_pdl=False
+    )
+    assert empty_codes.shape == (0, 384)
+    assert empty_scales.shape == (0, 3)
+
+    # Entry validation rejects CPU and non-BF16/FP16 inputs explicitly.
+    with pytest.raises(ValueError, match="CUDA BF16/FP16"):
+        quant_triton.triton_quantize_fp8_group32_packed_ue8m0(
+            torch.zeros((4, 128), dtype=torch.bfloat16, device="cpu"),
+            "token_group",
+            32,
+            "packed_ue8m0",
+            False,
+        )
+    with pytest.raises(ValueError, match="CUDA BF16/FP16"):
+        quant_triton.triton_quantize_fp8_group32_packed_ue8m0(
+            torch.zeros((4, 128), dtype=torch.float32, device=device),
+            "token_group",
+            32,
+            "packed_ue8m0",
+            False,
+        )
+
+    # Keep both factors inside int32 (row 2 * 2**30 == 2**31) so only the
+    # product overflows int32. Kept outside assert_no_triton_compile because
+    # AMD ROCm Triton compiles a separate large-tensor specialization for
+    # buffers exceeding 2 GiB (32-bit buffer loads disabled).
+    far_stride = 2**30
+    backing = torch.empty((2 * far_stride + 128,), dtype=torch.bfloat16, device=device)
+    far_rows = torch.randn((3, 128), dtype=torch.bfloat16, device=device)
+    for idx in range(3):
+        backing[idx * far_stride : idx * far_stride + 128].copy_(far_rows[idx])
+    strided_x = backing.as_strided((3, 128), (far_stride, 1))
+    far_codes, far_scales = quantize_fp8_group32_packed_concat(
+        (strided_x,), enable_pdl=False
+    )
+    ref_far_codes, ref_far_exp = quantize_fp8_ue8m0_groups(far_rows, 32, min_amax=1e-4)
+    torch.testing.assert_close(
+        far_codes.view(torch.uint8),
+        ref_far_codes.view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        unpack_ue8m0_words(far_scales, 128 // 32),
+        ref_far_exp.to(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+    del backing

@@ -15,6 +15,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 import math
+from collections.abc import Sequence
 from typing import NamedTuple, Optional
 
 import torch
@@ -1503,6 +1504,8 @@ __all__ = [
     "triton_quantize_mxfp4",
     "triton_rmsnorm_nvfp4_quant",
     "triton_quantize_fp8_with_scale",
+    "triton_quantize_fp8_group32_packed_ue8m0",
+    "triton_quantize_fp8_group32_packed_concat",
 ]
 
 
@@ -1581,6 +1584,276 @@ def triton_quantize_fp8_group32_ue8m0(
             num_stages=1,
         )
     return quantized, scales
+
+
+_FP8_GROUP32_PACKED_BLOCK_M: int = 16
+
+
+@triton.jit(do_not_specialize=["rows", "s_col_stride"])
+def _fp8_group32_ue8m0_quantize_packed_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    rows,
+    x_row_stride,
+    q_row_stride,
+    s_col_stride,
+    block_m: tl.constexpr,
+    enable_pdl: tl.constexpr,
+):
+    """Quantize [M, K] into E4M3 codes and MN-major packed UE8M0 scales.
+
+    Each program handles a [block_m, 128] tile (four contiguous 32-element
+    groups per row) and packs their four UE8M0 exponent bytes into one int32
+    word stored coalesced across rows in MN-major layout.
+    """
+    if enable_pdl:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row_block = tl.program_id(0).to(tl.int64)
+    word = tl.program_id(1).to(tl.int64)
+    row_idx = row_block * block_m + tl.arange(0, block_m).to(tl.int64)
+    row_mask = row_idx < rows
+    col = word * 128 + tl.arange(0, 128)
+    values = tl.load(
+        x_ptr + row_idx[:, None] * x_row_stride + col[None, :],
+        mask=row_mask[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    grouped = tl.reshape(values, (block_m, 4, 32))
+    amax = tl.maximum(tl.max(tl.abs(grouped), axis=2), 1.0e-4)
+    raw = amax * (1.0 / 448.0)
+    bits = raw.to(tl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 255) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    inv_scale = 1.0 / scale
+    quantized = tl.reshape(grouped * inv_scale[:, :, None], (block_m, 128)).to(
+        tl.float8e4nv
+    )
+    tl.store(
+        q_ptr + row_idx[:, None] * q_row_stride + col[None, :],
+        quantized,
+        mask=row_mask[:, None],
+    )
+    packed = tl.sum(
+        exponent << (tl.arange(0, 4) * 8)[None, :],
+        axis=1,
+    )
+    packed_out = tl.where(row_mask, packed, 0)
+    tl.store(
+        s_ptr + word * s_col_stride + row_idx,
+        packed_out,
+        mask=row_idx < s_col_stride,
+    )
+
+
+def _alloc_packed_fp8_group32_outputs(
+    rows: int, width: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Allocate contiguous E4M3 codes and MN-major packed int32 scales.
+
+    Args:
+        rows: Number of rows ``M``.
+        width: Number of columns ``K`` (must be divisible by 128).
+        device: Target tensor device.
+
+    Returns:
+        Tuple of ``(codes, scales, scale_stride)`` where ``codes`` is
+        ``[rows, width]`` E4M3, ``scales`` is ``[rows, width // 128]`` int32
+        strided ``(1, scale_stride)``, and ``scale_stride`` is
+        ``round_up(rows, 4)``.
+    """
+    scale_stride = (rows + 3) // 4 * 4
+    codes = torch.empty((rows, width), dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.empty(
+        (width // 128 * scale_stride,), dtype=torch.int32, device=device
+    ).as_strided((rows, width // 128), (1, scale_stride))
+    return codes, scales, scale_stride
+
+
+def _launch_fp8_group32_packed(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    scale_stride: int,
+    *,
+    enable_pdl: bool,
+) -> None:
+    """Launch the packed group-32 UE8M0 quantization kernel for one view.
+
+    Writes quantized E4M3 codes into ``codes`` and packed int32 UE8M0 scale
+    words into ``scales`` in place.
+
+    Args:
+        x: 2D ``[M, K]`` BF16/FP16 input view with unit inner stride and
+            ``K % 128 == 0``.
+        codes: Destination ``[M, K]`` E4M3 tensor slice written in place.
+        scales: Destination ``[M, K // 128]`` MN-major int32 slice written in
+            place.
+        scale_stride: Column stride of ``scales`` (``round_up(M, 4)``).
+        enable_pdl: Whether to enable Programmatic Dependent Launch.
+    """
+    rows, width = x.shape
+    if rows == 0 or width == 0:
+        return
+    grid = (triton.cdiv(rows, _FP8_GROUP32_PACKED_BLOCK_M), width // 128)
+    kernel_launcher(_fp8_group32_ue8m0_quantize_packed_kernel, grid)(
+        x,
+        codes,
+        scales,
+        rows,
+        x.stride(0),
+        codes.stride(0),
+        scale_stride,
+        block_m=_FP8_GROUP32_PACKED_BLOCK_M,
+        enable_pdl=enable_pdl,
+        num_warps=4,
+        num_stages=1,
+        enable_fp_fusion=False,
+        **({"launch_pdl": True} if enable_pdl else {}),
+    )
+
+
+@register_kernel(
+    "quantization",
+    "fp8_with_scale",
+    name="triton_quantize_fp8_group32_packed_ue8m0",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
+    traits={
+        "granularity": frozenset({"token_group_32"}),
+        "scale_encoding": frozenset({"packed_ue8m0"}),
+        "scale_layout": frozenset({"mn_major"}),
+    },
+    priority=Priority.PORTABLE,
+)
+def triton_quantize_fp8_group32_packed_ue8m0(
+    x: torch.Tensor,
+    granularity: str,
+    group_size: int,
+    scale_encoding: str,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [M, K] rows to E4M3 with MN-major packed int32 UE8M0 scales.
+
+    Produces the exact group-32 UE8M0 quantization of
+    ``triton_quantize_fp8_group32_ue8m0`` in the TMA-aligned MN-major int32
+    layout consumed directly by Blackwell ``fp8_projection`` (DeepGEMM).
+
+    Args:
+        x: ``[M, K]`` BF16 or FP16 tensor with unit inner stride and
+            ``K % 128 == 0``.
+        granularity: Must be ``"token_group"``.
+        group_size: Must be ``32``.
+        scale_encoding: Must be ``"packed_ue8m0"``.
+        enable_pdl: Request Programmatic Dependent Launch when supported.
+
+    Returns:
+        Contiguous E4M3 codes ``[M, K]`` and MN-major int32 scales
+        ``[M, K // 128]`` strided ``(1, round_up(M, 4))``.
+    """
+    if (
+        not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16)
+        or x.ndim != 2
+        or x.shape[1] <= 0
+        or x.shape[1] % 128
+        or x.stride(1) != 1
+        or granularity != "token_group"
+        or group_size != 32
+        or scale_encoding != "packed_ue8m0"
+    ):
+        raise ValueError(
+            "Packed group-32 FP8 UE8M0 quantization requires 2D CUDA BF16/FP16 "
+            "[M, K] with unit inner stride and positive K divisible by 128"
+        )
+    codes, scales, scale_stride = _alloc_packed_fp8_group32_outputs(
+        x.shape[0], x.shape[1], x.device
+    )
+    use_pdl = enable_pdl and pdl_enabled()
+    _launch_fp8_group32_packed(x, codes, scales, scale_stride, enable_pdl=use_pdl)
+    return codes, scales
+
+
+@register_kernel(
+    "quantization",
+    "fp8_group32_packed_concat",
+    name="triton_quantize_fp8_group32_packed_concat",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"amd", "nvidia"})),
+    signatures=format_signatures("x", "dense", {torch.bfloat16, torch.float16}),
+    traits={},
+    priority=Priority.PORTABLE,
+)
+def triton_quantize_fp8_group32_packed_concat(
+    tensors: Sequence[torch.Tensor],
+    *,
+    enable_pdl: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize and concatenate 2D tensors into packed group-32 FP8 outputs.
+
+    Writes each input tensor directly into its disjoint column slice of the
+    shared E4M3 code buffer and MN-major packed int32 UE8M0 scale buffer,
+    avoiding an intermediate BF16/FP16 ``torch.cat`` materialization.
+
+    Args:
+        tensors: Non-empty sequence of 2D ``[M, K_i]`` tensors sharing rows,
+            dtype, and device, each with unit inner stride and positive
+            ``K_i % 128 == 0``.
+        enable_pdl: Request Programmatic Dependent Launch when supported.
+
+    Returns:
+        Contiguous E4M3 codes ``[M, sum(K_i)]`` and MN-major int32 scales
+        ``[M, sum(K_i) // 128]`` strided ``(1, round_up(M, 4))``.
+    """
+    if not tensors:
+        raise ValueError("quantize_fp8_group32_packed_concat requires >= 1 tensor")
+    first = tensors[0]
+    if (
+        first.ndim != 2
+        or first.dtype not in (torch.bfloat16, torch.float16)
+        or not first.is_cuda
+    ):
+        raise ValueError(
+            "quantize_fp8_group32_packed_concat requires 2D CUDA BF16/FP16 tensors"
+        )
+    rows = first.shape[0]
+    total_width = 0
+    for tensor in tensors:
+        if (
+            tensor.ndim != 2
+            or tensor.shape[0] != rows
+            or tensor.shape[1] <= 0
+            or tensor.shape[1] % 128
+            or tensor.stride(1) != 1
+            or tensor.dtype != first.dtype
+            or tensor.device != first.device
+        ):
+            raise ValueError(
+                "quantize_fp8_group32_packed_concat requires matching rows, "
+                "dtype, device, unit inner stride, and K_i divisible by 128"
+            )
+        total_width += tensor.shape[1]
+    codes, scales, scale_stride = _alloc_packed_fp8_group32_outputs(
+        rows, total_width, first.device
+    )
+    use_pdl = enable_pdl and pdl_enabled()
+    col_offset = 0
+    word_offset = 0
+    for tensor in tensors:
+        width = tensor.shape[1]
+        words = width // 128
+        _launch_fp8_group32_packed(
+            tensor,
+            codes[:, col_offset : col_offset + width],
+            scales[:, word_offset : word_offset + words],
+            scale_stride,
+            enable_pdl=use_pdl,
+        )
+        col_offset += width
+        word_offset += words
+    return codes, scales
 
 
 @triton.jit

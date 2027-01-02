@@ -102,6 +102,14 @@ FP32 scale exponent, matching vLLM, and initializes all row/K padding in
 the same launch. There is no separate transpose, pack or memset kernel.
 PDL and CUDA Graph replay use the same implementation.
 
+For 32-element groups (`group_size=32`, `scale_encoding="packed_ue8m0"`),
+`triton_quantize_fp8_group32_packed_ue8m0` emits bit-exact V4.1 group-32 UE8M0
+E4M3 codes `[M, K]` and MN-major int32 scales `[M, K / 128]` with strides
+`(1, round_up(M, 4))` consumed directly by Blackwell `fp8_projection`
+(DeepGEMM). `quantize_fp8_group32_packed_concat` quantizes a sequence of
+`[M, K_i]` tensors directly into disjoint column slices of one contiguous code
+matrix and one MN-major scale matrix without an intermediate `torch.cat`.
+
 ### CuTe DSL implementation
 
 The BF16/group128/packed-UE8M0 path selects CuTe DSL by default on
