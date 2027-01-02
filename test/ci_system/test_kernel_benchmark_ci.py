@@ -771,12 +771,27 @@ def test_main_sets_up_both_revisions_for_the_suite_vendor(
     assert status == 0
     assert report["comparisons"][0]["classification"] == "within_budget"
     assert summary.startswith(f"# {vendor.upper()} kernel benchmark comparison\n")
-    installs = [(command, cwd) for command, cwd, _ in calls if "pip" in command]
-    assert [cwd.name for _, cwd in installs] == ["candidate", "base"]
-    for command, cwd in installs:
+    requirement_installs = [
+        (command, cwd) for command, cwd, _ in calls if "-r" in command
+    ]
+    assert [cwd.name for _, cwd in requirement_installs] == ["candidate", "base"]
+    for command, cwd in requirement_installs:
         assert command[command.index("-r") + 1] == str(
             cwd / _REQUIREMENTS_DIR / requirements_name
         )
+    native_builds = [(command, cwd) for command, cwd, _ in calls if "-e" in command]
+    if vendor == "nvidia":
+        assert [cwd.name for _, cwd in native_builds] == ["candidate", "base"]
+        for command, cwd in native_builds:
+            assert "--no-build-isolation" in command
+            assert command[command.index("--constraint") + 1] == str(
+                cwd.parent / f"{cwd.name}-venv/benchmark-constraints.txt"
+            )
+            assert command[command.index("-e") + 1] == str(
+                cwd / "tokenspeed-kernel/python"
+            )
+    else:
+        assert native_builds == []
     probes = [command[2] for command, _, _ in calls if command[1] == "-c"]
     assert len(probes) == 4  # before and after each revision's install
     for probe in probes:

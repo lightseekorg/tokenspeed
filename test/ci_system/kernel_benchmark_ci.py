@@ -840,6 +840,27 @@ def _prepare_python_environment(
         log_path=log_path,
         attempts=3,
     )
+    if vendor == "nvidia":
+        # The worker imports the revision's source tree, so its native modules
+        # must be built inside that checkout rather than only in the outer one.
+        _run_logged(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-build-isolation",
+                "--constraint",
+                str(constraint),
+                "-e",
+                str(checkout / "tokenspeed-kernel/python"),
+            ],
+            cwd=checkout,
+            log_path=log_path,
+            attempts=3,
+        )
     _run_logged(torch_probe, cwd=checkout, log_path=log_path)
     return python
 

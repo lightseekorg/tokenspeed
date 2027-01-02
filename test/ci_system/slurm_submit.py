@@ -248,6 +248,15 @@ def select_tasks(args: argparse.Namespace, repo: Path) -> list[Task]:
         ]
         if not tasks:
             raise ValueError("the selected config does not match the task filters")
+        if any(
+            normalize_task(repo / task.config, repo).get("workflow_stage")
+            == "kernel-benchmark"
+            for task in tasks
+        ):
+            raise ValueError(
+                "kernel-benchmark tasks require ARC comparison revisions and "
+                "cannot run through Slurm"
+            )
         return tasks
     if runners and runner_aliases:
         raise ValueError("--runner and --runner-alias cannot be combined")
@@ -264,7 +273,9 @@ def select_tasks(args: argparse.Namespace, repo: Path) -> list[Task]:
     tasks = [
         load_task(repo, item["config"], item["runner"], aliases.get(item["runner"]))
         for item in matrix["include"]
-        if item["type"] in task_types and item["runner"] in selected_runners
+        if item["type"] in task_types
+        and item["runner"] in selected_runners
+        and item.get("workflow_stage") != "kernel-benchmark"
     ]
     tasks = [task for task in tasks if matches_filters(task)]
     if not tasks:
