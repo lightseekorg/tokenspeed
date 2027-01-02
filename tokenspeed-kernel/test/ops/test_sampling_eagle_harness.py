@@ -61,6 +61,14 @@ def _count(value: int) -> torch.Tensor:
     return torch.tensor([value], dtype=torch.int32, device=_DEVICE)
 
 
+def _state_count(value: int, index: int) -> torch.Tensor:
+    """A device int32 ``[1]`` count at ``index`` of a state buffer, as the
+    policy holds ``verify_num`` (an odd index: not 16-byte aligned)."""
+    state = torch.zeros(32, dtype=torch.int32, device=_DEVICE)
+    state[index] = value
+    return state[index : index + 1]
+
+
 def _distinct_scores(rows: int, cols: int, generator: torch.Generator) -> torch.Tensor:
     """Scores in (0, 1) whose values and products almost surely never tie."""
     return (torch.rand((rows, cols), generator=generator) * 0.98 + 0.01).to(_DEVICE)
@@ -681,6 +689,45 @@ def _sample_root_children(logits, cand, tokens, *, temperature, vocab, seed):
 
 
 @_sampled_trees
+def test_nodes_past_the_tree_leave_their_rows_unread() -> None:
+    """A node past the tree (parent -1) is never reached, so its target row,
+    which the top-k routes leave unset, is neither read nor written, even
+    when a later node names it as its parent."""
+    bs, n, vocab = 256, 4, 32
+    generator = torch.Generator().manual_seed(7)
+    tokens = torch.randint(0, vocab, (bs, n), generator=generator, dtype=torch.int32)
+    rows = torch.softmax(torch.randn((bs, n, vocab), generator=generator) * 1.5, -1)
+    rows[:, 2:] = float("nan")
+    tokens[:, 1] = rows[:, 0].argmax(-1)
+    coins = torch.rand((bs, n), generator=generator).to(_DEVICE)
+    final_coins = torch.rand(bs, generator=generator).to(_DEVICE)
+    q_tables = (
+        torch.full((1, n), -1, dtype=torch.int32, device=_DEVICE),
+        torch.zeros((1, n), dtype=torch.int32, device=_DEVICE),
+        torch.zeros((1, 1, 1), device=_DEVICE),
+        torch.zeros((1, 1, 1), dtype=torch.int32, device=_DEVICE),
+    )
+
+    def run(parents):
+        probas = rows.view(bs * n, vocab).to(_DEVICE)
+        out = _verify(
+            probas, tokens.to(_DEVICE),
+            torch.tensor(parents, dtype=torch.int32, device=_DEVICE).repeat(bs, 1),
+            None, q_tables, coins, final_coins, _no_top_k(bs * n),
+            torch.full((bs * n,), -1, dtype=torch.int64, device=_DEVICE),
+        )  # fmt: skip
+        return [probas.view(torch.int32), *out]
+
+    # Node 3 hangs off node 2, which is past the tree.
+    got = run([-1, 0, -1, 2])
+    want = run([-1, 0, -1, -1])
+    assert got[0].view(torch.float32).view(bs, n, vocab)[:, 2:].isnan().all()
+    for g, w in zip(got, want):
+        assert torch.equal(g, w)
+    assert (got[3] <= 2).all() and (got[3] == 2).any()
+
+
+@_sampled_trees
 def test_exhausted_residual_accepts_the_target_argmax() -> None:
     """q one-hot on the target's one-hot token (a logit gap past fp32 exp): the
     drawn child is accepted for every coin, even one just below 1."""
@@ -858,8 +905,10 @@ def test_residual_bonus_inverts_the_cdf_of_a_wide_row(vocab: int) -> None:
     assert torch.equal(predicts.view(bs, n)[:, -1].cpu().long(), expected)
 
 
-def _triton_tree_round(rows: int, depth: int, k: int = 2) -> None:
-    """One depth of the Triton build's tree kernels at ``rows`` live rows."""
+def _triton_tree_round(rows: int, depth: int, k: int = 2, verify_at: int = -1) -> None:
+    """One depth of the Triton build's tree kernels at ``rows`` live rows; the
+    verify tree's ``verify_num`` at ``verify_at`` of a state buffer (-1: a
+    tensor of its own)."""
     hidden_size, nodes, verify, num_slots = 64, 1024, 64, 64
 
     def zeros(*shape, dtype=torch.int64):
@@ -891,14 +940,16 @@ def _triton_tree_round(rows: int, depth: int, k: int = 2) -> None:
     eh_triton.triton_eagle_harness_write_verify_tree(
         indices, pool_tokens, pool_prev, zeros(rows, verify),
         zeros(rows, 16, dtype=torch.int32), zeros(rows, 16, dtype=torch.int32),
-        _count(rows), _count(k),
+        _count(rows), _count(k) if verify_at < 0 else _state_count(k, verify_at),
     )  # fmt: skip
 
 
 def test_triton_tree_kernels_do_not_recompile_across_rounds() -> None:
     """Row counts and depths are runtime arguments of the Triton build: rounds
-    at new batch sizes and depths reuse the compiled kernels."""
-    _triton_tree_round(rows=5, depth=2)
+    at new batch sizes and depths reuse the compiled kernels. So is the
+    verify tree's ``verify_num`` address: a W=0 round's own tensor reuses the
+    kernel the policy's state buffer compiled."""
+    _triton_tree_round(rows=5, depth=2, verify_at=19)
     with assert_no_triton_compile(
         eh_tree._draft_depth_update_kernel,
         eh_tree._update_node_data_kernel,
@@ -907,6 +958,7 @@ def test_triton_tree_kernels_do_not_recompile_across_rounds() -> None:
     ):
         for rows, depth in ((1, 1), (16, 16), (17, 31), (32, 3)):
             _triton_tree_round(rows=rows, depth=depth)
+            _triton_tree_round(rows=rows, depth=depth, verify_at=rows % 4)
 
 
 def _triton_sampled_round(bs: int, slot_base: int, launch: int, width: int) -> None:

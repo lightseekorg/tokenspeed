@@ -381,6 +381,7 @@ DecodeOperation applyDecodeEvent(Request& request, fsm::ScheduleDecodeEvent even
         .input_length = decode_input_tokens,
         .prefill_length = request.PrefillSize(),
     }};
+    operation.context_len = request.TokenSize();
     assignExecutionSlot(operation, request, role);
     fillBlockTables(operation, request, coordinator, group_ids);
     return operation;

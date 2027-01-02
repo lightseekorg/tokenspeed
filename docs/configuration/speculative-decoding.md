@@ -164,6 +164,63 @@ run on the draft-tree path and share its requirements, with these limits:
   conditional distribution and records the probabilities for recursive tree
   rejection sampling. Mode 2 measures execution costs.
 
+### Online verify width
+
+`TOKENSPEED_EAGLE_HARNESS_W_POLICY=online` (off by default) caps each tree
+round's verify width while serving, from the acceptance its rounds just
+reached; the device policy still sizes each round within its cap, and a
+batch's decode graph then forwards each request's first rows only, packed.
+It needs the run directory's round costs, which `measure_run`'s round pass
+measures on an exec-mode-0 engine of the served configuration (same capture
+size, attention and sampling backends):
+
+```bash
+python -m tokenspeed.runtime.execution.drafter.eagle_harness.measure_run \
+    --model TARGET --draft-model DRAFT --run-dir RUN --tp-size 1 \
+    --attention-backend mha --kv-cache-dtype auto \
+    --compute-intensity high_intensity --topk 4 --num-steps 12 \
+    --num-draft-tokens 16 --max-bs 256 --mamba-ssm-dtype float32 \
+    --sampling-backend triton --max-cudagraph-capture-size 256 \
+    --gpu-memory-utilization 0.85 --pass round
+```
+
+The round pass times every verify cap per decode graph batch size and
+prompt length (`--round-contexts`) and fits `RUN/cost/round_costs.json`: a
+round of verify width `w` drafting `D` depths at mean context `ctx` takes
+`F_w(ctx) + D * dep(ctx)`. Measure it per (target, draft, GPU, draft shape,
+compute intensity, capture size). Run the round pass two times at least,
+at the same `--round-contexts`: each pass writes its own round samples, and
+the fit reads every pass's, each batch size's fastest line per verify width
+and depth (another job on the host makes a pass slow, never fast), with a
+warning where a pass was more than 15% slower. The fit refuses a cost more
+than 15% below the batch size before it (a cost does not fall with the
+batch) and names the two batch sizes to measure again; where measuring them
+again reads the same, a line reads fast: run the round pass two times in a
+new run directory. After a code change that can alter the speed, use a new
+run directory: the fit also reads the older build's samples.
+`--round-batch-sizes` splits a run across GPUs: each part writes its round
+samples only, and `--pass fit` then fits every part's into the file. Before
+each decode graph's round the host picks the cap `C` maximizing
+
+```text
+rate(C) = AL(C) / (F(C, ctx) + D_C * dep(ctx))
+```
+
+where `AL(C)` is the accepted tokens per request of rounds at `C` (narrower
+caps learn from the same verifies) and `F`, `D_C` the verify widths and
+depths the device policy's rounds at `C` ran; the widest cap runs until 16
+requests ran it, and `online_w.py` describes the estimates, probes and
+hysteresis. Where the target's attention verifies a root alone
+(`--attention-backend mha`), cap 0 is a candidate too: a W=0
+round drafts nothing, and the next forward verifies each request's root
+alone, `rate(0) = 1 / F_1(ctx)`. Round stats
+(`TOKENSPEED_EAGLE_HARNESS_ROUND_STATS=N`) add the running cap, `AL` per cap
+and the switches. Where an attention backend of the target does not pack a
+batch's verify (`packed_tree_verify_supported`; MHA and GDN do), the run
+directory holds no round costs, or the rounds verify the full window only
+(chains, rounds chained on the device, attention DP, vocabulary-sharded or
+DP-sampled logits), the server warns and runs without caps.
+
 ## Draft-prob rejection sampling
 
 A real chain records the distribution `q` used to draw each candidate `x`.

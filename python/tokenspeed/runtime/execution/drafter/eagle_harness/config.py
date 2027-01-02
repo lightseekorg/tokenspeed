@@ -207,29 +207,34 @@ class EagleHarnessConfig:
         )
 
 
+def decode_graph_ladder(server_args: ServerArgs) -> list[int]:
+    """The decode graphs' padded batches a server captures, as its executor
+    builds them (``get_batch_sizes_to_capture``)."""
+    from tokenspeed.runtime.execution.forward_step import (
+        DecodeLadderArgs,
+        get_batch_sizes_to_capture,
+    )
+
+    return get_batch_sizes_to_capture(
+        DecodeLadderArgs(
+            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
+            max_num_seqs=server_args.max_num_seqs,
+            data_parallel_size=server_args.mapping.attn.dp_size,
+            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
+            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
+        )
+    )
+
+
 def decode_graph_floors(server_args: ServerArgs) -> tuple[tuple[int, int], ...]:
     """Each decode graph's padded batch and the largest live batch size below
     the forwards replaying it: the ladder entry before it when batches pad up
     to the ladder, else one below it. Empty under attention data parallelism,
     where any smaller live batch can replay a graph (a rank pads to the
     largest rank's batch)."""
-    from tokenspeed.runtime.execution.forward_step import (
-        DecodeLadderArgs,
-        get_batch_sizes_to_capture,
-    )
-
-    dp_size = server_args.mapping.attn.dp_size
-    if dp_size > 1:
+    if server_args.mapping.attn.dp_size > 1:
         return ()
-    ladder = get_batch_sizes_to_capture(
-        DecodeLadderArgs(
-            cudagraph_capture_sizes=server_args.cudagraph_capture_sizes,
-            max_num_seqs=server_args.max_num_seqs,
-            data_parallel_size=dp_size,
-            disable_cuda_graph_padding=server_args.disable_cuda_graph_padding,
-            max_cudagraph_capture_size=server_args.max_cudagraph_capture_size,
-        )
-    )
+    ladder = decode_graph_ladder(server_args)
     if server_args.disable_cuda_graph_padding:
         return tuple((bs, bs - 1) for bs in ladder)
     return tuple(zip(ladder, [0, *ladder[:-1]]))

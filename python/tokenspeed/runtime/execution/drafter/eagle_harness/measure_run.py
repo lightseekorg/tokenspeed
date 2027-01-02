@@ -35,6 +35,23 @@ lanes over the context range with the kernels serving runs
 ``cost/bs_<n>/model_{slm,llm}`` (:mod:`cost`). A batch whose averages do not
 converge is measured again (three retries).
 
+The round pass (``--pass round``; ``all`` runs both, the default only the
+cost data) serves on an exec-mode-0 engine of serving's configuration (same
+graphs, attention and sampling backends) with
+``TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep``, which runs every verify cap in
+turn and times each decode graph's round on the GPU: for each batch size
+(every decode graph's) and prompt length, that many requests of fresh
+tokens. The fit (:func:`fit_rounds`: every round sample file in the run
+directory of one config) replaces ``cost/round_costs.json``, which the
+online verify width (``TOKENSPEED_EAGLE_HARNESS_W_POLICY=online``) prices
+each cap with. Each round pass writes its own sample files, and the fit
+reads each batch size's fastest lines of all of them
+(:func:`round_costs.fit_round_costs`): run the round pass two times at
+least, at the same ``--round-contexts`` (one sweep cannot tell a
+disturbed batch size from a roofline's knee), and use a new run directory
+after a code change that can alter the speed. A round pass of ``--round-batch-sizes`` (a run split across GPUs)
+writes its samples only: ``--pass fit`` fits them once every part ran.
+
 Serving reads the run directory as its ``--speculative-data-path``, with the
 same draft shape, TP size, attention backends, KV-cache dtype and state dtype.
 """
@@ -46,6 +63,7 @@ import json
 import math
 import os
 import sys
+import uuid
 
 import torch
 from tokenspeed_kernel.ops.attention.mha import mha_decode_with_kvcache
@@ -57,9 +75,14 @@ from tokenspeed_kernel.ops.attention.tree import (
     tree_decode_query_dtype,
     tree_window_attention,
 )
+from tokenspeed_kernel.ops.sampling.eagle_harness import (
+    eagle_harness_device_chain_available,
+    eagle_harness_policy_verify_cap_supported,
+)
 
 from tokenspeed.runtime.execution.drafter.eagle_harness.config import (
     check_chain_measure_shape,
+    decode_graph_ladder,
 )
 from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
     CHAIN_RULE_MAX_BATCH_SIZE,
@@ -74,6 +97,14 @@ from tokenspeed.runtime.execution.drafter.eagle_harness.cost import (
 from tokenspeed.runtime.execution.drafter.eagle_harness.measurement import (
     draft_widths,
     verify_widths,
+)
+from tokenspeed.runtime.execution.drafter.eagle_harness.round_costs import (
+    ROUND_SAMPLES_DIR,
+    ROUND_SAMPLES_PREFIX,
+    fit_round_costs,
+    read_round_samples,
+    round_samples,
+    write_round_costs,
 )
 from tokenspeed.runtime.layers.attention.backends.paged.trtllm import (
     canonicalize_stride,
@@ -405,6 +436,227 @@ def measure_batch(args, engine, input_ids, batch_size, target_cfg, draft_cfg) ->
     return all(rates)
 
 
+def engine_argv(
+    args: argparse.Namespace, max_model_len: int, exec_mode: int
+) -> list[str]:
+    """The measuring engine's command line (the cost data's exec mode 2, the
+    round pass's 0): serving's draft shape, TP size, attention backend,
+    KV-cache and state dtypes. The cost data's verifies are greedy argmax;
+    the round pass runs serving's sampling backend and capture size
+    (``--sampling-backend``, ``--max-cudagraph-capture-size``; the server's
+    defaults when unset)."""
+    serving = ["--sampling-backend", "greedy"]
+    if exec_mode == 0:
+        serving = []
+        if args.sampling_backend is not None:
+            serving += ["--sampling-backend", args.sampling_backend]
+        if args.max_cudagraph_capture_size is not None:
+            serving += [
+                "--max-cudagraph-capture-size",
+                str(args.max_cudagraph_capture_size),
+            ]
+    return [
+        "--model", args.model, "--attn-tp-size", str(args.tp_size),
+        "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
+        "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
+        "--kv-cache-dtype", args.kv_cache_dtype,
+        *serving, "--disable-kvstore",
+        "--speculative-algorithm", "EAGLE4",
+        "--speculative-draft-model-path", args.draft_model,
+        "--speculative-eagle-topk", str(args.topk),
+        "--speculative-num-steps", str(args.num_steps),
+        "--speculative-num-draft-tokens", str(args.num_draft_tokens),
+        "--speculative-exec-mode", str(exec_mode), "--speculative-data-path", args.run_dir,
+        "--speculative-compute-intensity", args.compute_intensity,
+        "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
+        "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+    ]  # fmt: skip
+
+
+def round_batch_sizes(args: argparse.Namespace, ladder: list[int]) -> list[int]:
+    """The round pass's batch sizes within ``--start-bs``..``--max-bs``: the
+    decode graphs' padded batches the engine captures (``ladder``), or those
+    of ``--round-batch-sizes``. Another size's rounds pad to a larger graph
+    or run eagerly, which the fit drops (:func:`round_costs.round_samples`)."""
+    sizes = set(ladder)
+    if args.round_batch_sizes:
+        asked = {int(bs) for bs in args.round_batch_sizes.split(",")}
+        if asked - sizes:
+            print(
+                f"[measure] rounds: skipping batch sizes {sorted(asked - sizes)}, "
+                f"no decode graph's (the engine captures {ladder})",
+                flush=True,
+            )
+        sizes &= asked
+    return sorted(bs for bs in sizes if args.start_bs <= bs <= args.max_bs)
+
+
+def _sample_files(sample_dir: str) -> list[tuple[str, dict]]:
+    """The round sample files in ``sample_dir`` and their headers (each
+    file's first line, see :class:`round_costs.RoundTimer`), oldest first."""
+    files = []
+    names = sorted(os.listdir(sample_dir)) if os.path.isdir(sample_dir) else []
+    for name in names:
+        if not (name.startswith(ROUND_SAMPLES_PREFIX) and name.endswith(".jsonl")):
+            continue
+        path = os.path.join(sample_dir, name)
+        try:
+            with open(path) as f:
+                line = f.readline()
+        except FileNotFoundError:  # A concurrent cut-short sweep removed it.
+            continue
+        header = json.loads(line) if line.strip() else {}
+        if header.get("t") == "h":
+            files.append((path, header))
+    return sorted(files, key=lambda file: file[1]["time"])
+
+
+def fit_rounds(run_dir: str) -> str:
+    """Fit the round sample files in ``run_dir`` of the newest one's config
+    (every round pass's of it, each batch size's fastest lines:
+    :func:`round_costs.fit_round_costs`) into ``cost/round_costs.json``,
+    replacing it; returns its path. Exits, leaving
+    any earlier file, when no samples are there, the fit refuses (naming the
+    batch sizes to measure again) or no decode graph's rounds price."""
+    sample_dir = os.path.join(run_dir, ROUND_SAMPLES_DIR)
+    files = _sample_files(sample_dir)
+    if not files:
+        raise SystemExit(f"round fit: no round samples in {sample_dir}")
+    config = files[-1][1].get("config")
+    paths = [path for path, header in files if header.get("config") == config]
+    if len(paths) < len(files):
+        print(
+            f"[measure] rounds: fitting the {len(paths)} sample files of the "
+            f"newest one's config, not the {len(files) - len(paths)} of others",
+            flush=True,
+        )
+    records = read_round_samples(paths)
+    try:
+        fitted = fit_round_costs(records)
+    except ValueError as e:
+        raise SystemExit(
+            f"round fit: {e} (--pass round --round-batch-sizes, then --pass "
+            "fit; where that reads the same, a line reads fast: run the round "
+            "pass two times in a new run directory); the round costs are "
+            "unchanged"
+        ) from None
+    if not fitted["graph"]:
+        timed = sum(r.get("t") == "r" for r in records)
+        raise SystemExit(
+            f"round fit: no decode graph priced: of {timed} timed rounds "
+            f"{len(round_samples(records))} were undisturbed decode graph rounds "
+            "at their padded batch with a short host gap, too few per graph and "
+            "width (round_costs.fit_round_costs); the round costs are unchanged"
+        )
+    path = write_round_costs(os.path.join(run_dir, "cost"), fitted)
+    keys = sorted(int(k) for k in fitted["graph"])
+    print(
+        f"[measure] rounds: wrote {path} from {len(paths)} sample files, "
+        f"graph batches {keys}",
+        flush=True,
+    )
+    return path
+
+
+def measure_rounds(args: argparse.Namespace, input_ids: list[int]) -> list[str]:
+    """The round pass (see the module): serve each batch size at each prompt
+    length on a sweeping exec-mode-0 engine, which writes the rounds'
+    samples; returns its sample files. Exits when the engine could not
+    sweep."""
+    from tokenspeed.runtime.entrypoints.wire_driver import WireDriver, generate_request
+    from tokenspeed.runtime.utils.server_args import prepare_server_args
+
+    # The sweep's preconditions known before an engine starts (it warns of
+    # the rest and then writes no samples).
+    if args.compute_intensity == "chain_intensity":
+        raise SystemExit("--pass round: chain_intensity rounds verify the full window")
+    if eagle_harness_device_chain_available():
+        raise SystemExit("--pass round: device-chained rounds verify the full window")
+    if not eagle_harness_policy_verify_cap_supported():
+        raise SystemExit("--pass round: the policy kernels do not read a verify cap")
+    contexts = [int(c) for c in args.round_contexts.split(",")]
+    new_tokens = args.round_new_tokens
+    max_model_len = max(contexts) + new_tokens + 4 * args.num_draft_tokens
+    argv = engine_argv(args, max_model_len, exec_mode=0) + ["--disable-prefix-caching"]
+    runs = [
+        (batch_size, context)
+        for batch_size in round_batch_sizes(
+            args, decode_graph_ladder(prepare_server_args(argv))
+        )
+        for context in contexts
+        if batch_size * (context + new_tokens) <= args.round_token_budget
+    ]
+    if not runs:
+        raise SystemExit(
+            "--pass round: no decode graph's batch size and --round-contexts "
+            "prompt length within --round-token-budget"
+        )
+    sample_dir = os.path.join(args.run_dir, ROUND_SAMPLES_DIR)
+    # Each request's prompt starts at its own token of the repeated text, so
+    # the batch's trees (and their verify widths) differ as a served batch's.
+    reps = -(-max(contexts) // max(len(input_ids), 1)) + 1
+    tokens = input_ids * reps
+    sweep = uuid.uuid4().hex
+    engine = WireDriver(
+        argv,
+        num_engines=1,
+        routing="round_robin",
+        startup_timeout_s=3600,
+        env={
+            "TOKENSPEED_EAGLE_HARNESS_W_POLICY": "sweep",
+            "TOKENSPEED_EAGLE_HARNESS_SWEEP_ID": sweep,
+            "TOKENSPEED_EAGLE_HARNESS_SWEEP_BATCH_SIZES": ",".join(
+                str(bs) for bs in sorted({bs for bs, _ in runs})
+            ),
+        },
+    )
+    swept = False
+    try:
+        for batch_size, context in runs:
+            params = {
+                "temperature": 0.0,
+                "max_new_tokens": new_tokens,
+                "ignore_eos": True,
+            }
+            starts = [i % len(input_ids) for i in range(batch_size)]
+            completions = engine.generate(
+                [generate_request(tokens[s : s + context], params) for s in starts]
+            )
+            short = [
+                c
+                for c in completions
+                if c.finish_reason == "abort" or len(c.output_ids) != new_tokens
+            ]
+            if short:
+                raise SystemExit(
+                    f"--pass round: batch {batch_size}, context {context}: "
+                    f"{len(short)} of {batch_size} requests finished "
+                    f"{short[0].finish_reason!r} after {len(short[0].output_ids)} "
+                    f"of {new_tokens} tokens ({short[0].finish_details}); the "
+                    "round costs are unchanged"
+                )
+            print(
+                f"[measure] rounds: batch {batch_size}, context {context}", flush=True
+            )
+        swept = True
+    finally:
+        engine.shutdown()
+        if not swept:
+            # A sweep cut short holds a batch size's rounds of some prompt
+            # lengths only: the fit reads none of its rounds.
+            for path, header in _sample_files(sample_dir):
+                if header.get("sweep") == sweep:
+                    os.remove(path)
+    # Round passes splitting a run across GPUs share its sample directory.
+    paths = [p for p, h in _sample_files(sample_dir) if h.get("sweep") == sweep]
+    if not paths:
+        raise SystemExit(
+            f"--pass round: the engine wrote no round samples to {sample_dir}; "
+            "see its TOKENSPEED_EAGLE_HARNESS_W_POLICY=sweep warning"
+        )
+    return paths
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--model", required=True)
@@ -457,6 +709,51 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--context-step", type=int, default=64)
     parser.add_argument("--context-stop", type=int, default=8192)
     parser.add_argument(
+        "--pass",
+        dest="passes",
+        default="model",
+        choices=["all", "model", "round", "fit"],
+        help="model (the default): the cost data (cost/bs_<n>); round: the "
+        "round costs (cost/round_costs.json, on that cost data; run it two "
+        "times at least, the fit reads each batch size's fastest lines), which "
+        "only TOKENSPEED_EAGLE_HARNESS_W_POLICY=online reads; all: both; fit: "
+        "the round costs from the round samples of every pass and "
+        "--round-batch-sizes part, once all ran",
+    )
+    parser.add_argument(
+        "--sampling-backend",
+        default=None,
+        help="the round pass engine's sampling backend, as serving runs it "
+        "(the server default otherwise; the cost data verifies greedily)",
+    )
+    parser.add_argument(
+        "--max-cudagraph-capture-size",
+        type=int,
+        default=None,
+        help="the round pass engine's largest batch run in a CUDA graph, as "
+        "serving runs it (the server default otherwise)",
+    )
+    parser.add_argument(
+        "--round-batch-sizes",
+        default="",
+        help="the round pass's batch sizes, comma-separated (default: every "
+        "decode graph's): a part of a run split across GPUs, which writes its "
+        "round samples only (--pass fit fits every part's)",
+    )
+    parser.add_argument(
+        "--round-contexts",
+        default="256,2048,4096,7552",
+        help="the round pass's prompt lengths, comma-separated",
+    )
+    parser.add_argument("--round-new-tokens", type=int, default=512)
+    parser.add_argument(
+        "--round-token-budget",
+        type=int,
+        default=1 << 21,
+        help="skip a round pass batch whose tokens (batch size times prompt "
+        "and new tokens) exceed this",
+    )
+    parser.add_argument(
         "--fast",
         action="store_true",
         help="fewer attention repetitions and context points, checked against "
@@ -472,9 +769,11 @@ def main(argv: list[str] | None = None) -> None:
             check_chain_measure_shape(args.num_steps, args.num_draft_tokens)
         except ValueError as e:
             raise SystemExit(str(e)) from None
+    if args.passes == "fit":
+        fit_rounds(args.run_dir)
+        return
 
     from tokenspeed.runtime.configs.model_config import get_hf_text_config
-    from tokenspeed.runtime.entrypoints.wire_driver import WireDriver
     from tokenspeed.runtime.utils.hf_transformers_utils import (
         get_config,
         get_tokenizer,
@@ -485,30 +784,33 @@ def main(argv: list[str] | None = None) -> None:
     draft_cfg = get_config(args.draft_model, trust_remote_code=True)
     tokenizer = get_tokenizer(args.model)
     input_ids = list(tokenizer(_PROMPT, add_special_tokens=False)["input_ids"])
+    if args.passes in ("all", "model"):
+        measure_models(args, input_ids, target_cfg, draft_cfg)
+    if args.passes in ("all", "round"):
+        paths = measure_rounds(args, input_ids)
+        if args.round_batch_sizes:
+            print(
+                f"[measure] rounds: wrote {len(paths)} round sample files; "
+                "--pass fit fits them once every --round-batch-sizes part ran",
+                flush=True,
+            )
+        else:
+            fit_rounds(args.run_dir)
+
+
+def measure_models(args, input_ids, target_cfg, draft_cfg) -> None:
+    """The cost data: every batch size on an exec-mode-2 engine."""
+    from tokenspeed.runtime.entrypoints.wire_driver import WireDriver
+
     max_model_len = max(
         4096, len(input_ids) + _MAX_NEW_TOKENS + 2 * args.num_draft_tokens
     )
     engine = WireDriver(
-        [
-            "--model", args.model, "--attn-tp-size", str(args.tp_size),
-            "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
-            "--max-num-seqs", str(args.max_bs), "--attention-backend", args.attention_backend,
-            "--kv-cache-dtype", args.kv_cache_dtype,
-            "--sampling-backend", "greedy", "--disable-kvstore",
-            "--speculative-algorithm", "EAGLE4",
-            "--speculative-draft-model-path", args.draft_model,
-            "--speculative-eagle-topk", str(args.topk),
-            "--speculative-num-steps", str(args.num_steps),
-            "--speculative-num-draft-tokens", str(args.num_draft_tokens),
-            "--speculative-exec-mode", "2", "--speculative-data-path", args.run_dir,
-            "--speculative-compute-intensity", args.compute_intensity,
-            "--log-level", "warning", "--mamba-ssm-dtype", args.mamba_ssm_dtype,
-            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-        ],
+        engine_argv(args, max_model_len, exec_mode=2),
         num_engines=1,
         routing="round_robin",
         startup_timeout_s=3600,
-    )  # fmt: skip
+    )
     try:
         for batch_size in COST_BATCH_SIZES:
             if not args.start_bs <= batch_size <= args.max_bs:

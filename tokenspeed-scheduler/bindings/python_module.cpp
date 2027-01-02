@@ -839,6 +839,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
             [](const tokenspeed::ForwardBatch& op) -> const std::vector<std::int32_t>& { return op.prefill_lengths; },
             nb::rv_policy::reference_internal)
         .def_ro("decode_input_ids", &tokenspeed::ForwardBatch::decode_input_ids)
+        // Per decode row: the request's committed tokens at plan time.
+        .def_ro("decode_context_lens", &tokenspeed::ForwardBatch::decode_context_lens)
         .def_ro("spec_candidate_ids", &tokenspeed::ForwardBatch::spec_candidate_ids)
         .def_prop_ro("block_tables", &tokenspeed::ForwardBatch::BlockTables)
         .def("block_tables_arrays",

@@ -203,8 +203,8 @@ writes draft-cache slot `frontier + (s - 1) * K + r` through the attention
 prologue (`publish_draft_step_locations` with `K` tokens per request), like the
 chain's draft steps (`(S - 1) * K <= N`, checked in `server_args`). Their K/V
 are valid only while the round drafts its tree. The target's verify overwrites
-the window (a narrow verify, its first `R` keys; the next verify window starts
-at the new frontier and writes its keys before it reads them).
+the window (a narrow verify, each request's first `R` keys; the next verify
+window starts at the new frontier and writes its keys before it reads them).
 
 Draft writes reach past the verify window: lanes up to
 `frontier + (S - 1) * K - 1`, chain steps up to `frontier + S - 2`. Both stay
@@ -244,12 +244,19 @@ from this document in `drafter/eagle_harness/__init__.py`.
 
 A drafter that sizes its tree in that settle may also narrow the verify
 (`BaseDrafter.decode_graph_query_capacities`): the decode graph then forwards
-the window's first `R < N` rows, the narrowest captured width holding the
-tree's nodes, which come first, so the rows past them are never accepted.
+each request's first `R < N` window rows, the narrowest captured width holding
+every request's tree nodes, which come first, so the rows past them are never
+accepted. A batch gathers those rows request-major with their tree metadata
+in `BaseDrafter.target_forward_context`.
 `prepare_decode_graph_token_layout` picks the width on the host after the
-settle, and the drafter pads the target's outputs back to `N` rows. Only
-EAGLE-Harness does, for one request where its rounds do not chain on the GPU
-(ROCm); it describes this in `drafter/eagle_harness/__init__.py`.
+settle, and the drafter pads the target's outputs back to `N` rows per
+request. Only EAGLE-Harness does, where its rounds do not chain on the GPU
+(ROCm): one request always, a batch under a verify width policy
+(`TOKENSPEED_EAGLE_HARNESS_W_POLICY`) where the target's attention packs it
+(`packed_tree_verify_supported`); attention DP, vocabulary-sharded or
+DP-sampled logits, eager decodes and a batch holding a request the last
+round did not draft for verify the full window. It describes this in
+`drafter/eagle_harness/__init__.py`.
 
 ### The drafter scores, the tree selects
 
