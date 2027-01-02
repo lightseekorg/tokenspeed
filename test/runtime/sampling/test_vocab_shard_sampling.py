@@ -66,12 +66,10 @@ from tokenspeed_kernel.ops.sampling.triton.topk_topp import (  # noqa: E402
     _top_k_top_p_candidates_stage1_kernel,
     _top_k_top_p_gumbel_stage2_kernel,
 )
-from tokenspeed_kernel.ops.sampling.triton.topp import (  # noqa: E402
-    _top_p_parallel_repair_kernel,
-    _top_p_parallel_stage1_kernel,
-    _top_p_parallel_stage2_kernel,
-    _top_p_parallel_stage3_kernel,
-    _top_p_parallel_stage4_kernel,
+from tokenspeed_kernel.ops.sampling.triton.topp_threshold import (  # noqa: E402
+    _top_p_candidates_kernel,
+    _top_p_rare_level_kernel,
+    _top_p_select_kernel,
 )
 from tokenspeed_kernel.ops.sampling.triton.vocab_topk import (  # noqa: E402
     _vocab_shard_topk_kernel,
@@ -365,11 +363,9 @@ def _assert_first_tokens_compile_nothing(
         _gumbel_sample_pool_stage1_kernel,
         _gumbel_sample_stage2_kernel,
         _gumbel_sample_generic_pool_kernel,
-        _top_p_parallel_stage1_kernel,
-        _top_p_parallel_stage2_kernel,
-        _top_p_parallel_stage3_kernel,
-        _top_p_parallel_stage4_kernel,
-        _top_p_parallel_repair_kernel,
+        _top_p_candidates_kernel,
+        _top_p_select_kernel,
+        _top_p_rare_level_kernel,
     )
     with _kernel_test_utils().assert_no_triton_compile(*kernels):
         for step, (top_k, top_p) in enumerate(

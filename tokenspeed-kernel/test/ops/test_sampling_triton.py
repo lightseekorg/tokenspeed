@@ -39,7 +39,6 @@ from tokenspeed_kernel.ops.sampling.triton import (
     gumbel_sample_min_p_from_pools_parallel,
     gumbel_sample_top_k_top_p_from_pools,
     gumbel_sample_top_k_top_p_qrita_from_pools,
-    gumbel_sample_top_p_parallel_from_pools,
     gumbel_scratch_shape,
 )
 
@@ -248,46 +247,6 @@ def _top_k_top_p_gumbel_scratch(
     )
     out = torch.empty((rows,), dtype=torch.int32, device=device)
     return candidate_ids, candidate_logits, out
-
-
-def _top_p_parallel_scratch(
-    rows: int, vocab_size: int, block_size: int, attempts: int, device: str
-):
-    num_blocks = (vocab_size + block_size - 1) // block_size
-    local_max = torch.empty((rows, num_blocks), dtype=torch.float32, device=device)
-    local_sum = torch.empty_like(local_max)
-    local_argmax = torch.empty((rows, num_blocks), dtype=torch.int32, device=device)
-    local_scores = torch.empty(
-        (rows, num_blocks, attempts), dtype=torch.float32, device=device
-    )
-    local_logits = torch.empty_like(local_scores)
-    local_ids = torch.empty(
-        (rows, num_blocks, attempts), dtype=torch.int32, device=device
-    )
-    row_max = torch.empty((rows,), dtype=torch.float32, device=device)
-    row_total = torch.empty_like(row_max)
-    row_argmax = torch.empty((rows,), dtype=torch.int32, device=device)
-    row_candidate_logits = torch.empty(
-        (rows, attempts), dtype=torch.float32, device=device
-    )
-    row_candidate_ids = torch.empty((rows, attempts), dtype=torch.int32, device=device)
-    accepted = torch.empty((rows,), dtype=torch.int32, device=device)
-    out = torch.empty((rows,), dtype=torch.int32, device=device)
-    return (
-        local_max,
-        local_sum,
-        local_argmax,
-        local_scores,
-        local_logits,
-        local_ids,
-        row_max,
-        row_total,
-        row_argmax,
-        row_candidate_logits,
-        row_candidate_ids,
-        accepted,
-        out,
-    )
 
 
 def _qrita_gumbel_scratch(rows: int, vocab_size: int, device: str):
@@ -796,131 +755,6 @@ def test_gumbel_top_k_top_p_qrita_verify_idx_mapping_matches_expanded_rows(
         expanded_table,
         expanded_out,
         num_programs=rows,
-    ).clone()
-
-    torch.testing.assert_close(mapped, expanded)
-
-
-def test_gumbel_top_p_parallel_samples_allowed_set(device: str) -> None:
-    torch.manual_seed(456)
-    rows, vocab_size = 6, 4097
-    block_size, attempts = 512, 1
-    logits = torch.randn((rows, vocab_size), dtype=torch.float32, device=device) * 2.0
-    logits[:, -1] = float("-inf")
-    req_pool_indices = torch.tensor(
-        [1, 2, 3, 4, 5, 6], dtype=torch.int32, device=device
-    )
-    pool_rows = 7
-    temperature_pool = torch.linspace(
-        0.7, 1.2, pool_rows, dtype=torch.float32, device=device
-    )
-    top_p_pool = torch.full((pool_rows,), 0.25, dtype=torch.float32, device=device)
-    seed_pool = torch.arange(333, 333 + pool_rows, dtype=torch.int64, device=device)
-    offsets_pool = torch.arange(11, 11 + pool_rows, dtype=torch.int64, device=device)
-    first_scratch = _top_p_parallel_scratch(
-        rows, vocab_size, block_size, attempts, device
-    )
-    second_scratch = _top_p_parallel_scratch(
-        rows, vocab_size, block_size, attempts, device
-    )
-
-    first = gumbel_sample_top_p_parallel_from_pools(
-        logits,
-        req_pool_indices,
-        temperature_pool,
-        top_p_pool,
-        seed_pool,
-        offsets_pool,
-        *first_scratch,
-        block_size=block_size,
-        num_attempts=attempts,
-    )
-    second = gumbel_sample_top_p_parallel_from_pools(
-        logits,
-        req_pool_indices,
-        temperature_pool,
-        top_p_pool,
-        seed_pool,
-        offsets_pool,
-        *second_scratch,
-        block_size=block_size,
-        num_attempts=attempts,
-    )
-
-    torch.testing.assert_close(first, second)
-
-    for row, token_id in enumerate(first.cpu().tolist()):
-        pool_idx = int(req_pool_indices[row].item())
-        allowed = _top_k_topp_allowed_ids(
-            logits[row],
-            float(temperature_pool[pool_idx].item()),
-            vocab_size,
-            float(top_p_pool[pool_idx].item()),
-        )
-        assert token_id in allowed
-
-
-def test_gumbel_top_p_parallel_verify_idx_mapping_matches_expanded_rows(
-    device: str,
-) -> None:
-    torch.manual_seed(987)
-    bs, n, vocab_size = 2, 3, 521
-    rows = bs * n
-    block_size, attempts = 128, 3
-    logits = torch.randn((rows, vocab_size), dtype=torch.float32, device=device) * 2.0
-    req_pool_indices = torch.tensor([2, 4], dtype=torch.int32, device=device)
-    pool_rows = 6
-    temperature_pool = torch.linspace(
-        0.75, 1.25, pool_rows, dtype=torch.float32, device=device
-    )
-    top_p_pool = torch.full((pool_rows,), 0.8, dtype=torch.float32, device=device)
-    seed_pool = torch.arange(700, 700 + pool_rows, dtype=torch.int64, device=device)
-    offsets_pool = torch.arange(10, 10 + pool_rows, dtype=torch.int64, device=device)
-    mapped_scratch = _top_p_parallel_scratch(
-        rows, vocab_size, block_size, attempts, device
-    )
-    mapped = gumbel_sample_top_p_parallel_from_pools(
-        logits,
-        req_pool_indices,
-        temperature_pool,
-        top_p_pool,
-        seed_pool,
-        offsets_pool,
-        *mapped_scratch,
-        block_size=block_size,
-        num_attempts=attempts,
-        num_tokens_per_req=n,
-    ).clone()
-
-    expanded_req_pool_indices = torch.arange(
-        1, rows + 1, dtype=torch.int32, device=device
-    )
-    expanded_temperature = torch.empty((rows + 1,), dtype=torch.float32, device=device)
-    expanded_top_p = torch.empty((rows + 1,), dtype=torch.float32, device=device)
-    expanded_seed = torch.empty((rows + 1,), dtype=torch.int64, device=device)
-    expanded_offsets = torch.empty((rows + 1,), dtype=torch.int64, device=device)
-    for row in range(rows):
-        req_row = row // n
-        spec_pos = row - req_row * n
-        src_pool = int(req_pool_indices[req_row].item())
-        dst_pool = row + 1
-        expanded_temperature[dst_pool] = temperature_pool[src_pool]
-        expanded_top_p[dst_pool] = top_p_pool[src_pool]
-        expanded_seed[dst_pool] = seed_pool[src_pool]
-        expanded_offsets[dst_pool] = offsets_pool[src_pool] + spec_pos
-    expanded_scratch = _top_p_parallel_scratch(
-        rows, vocab_size, block_size, attempts, device
-    )
-    expanded = gumbel_sample_top_p_parallel_from_pools(
-        logits,
-        expanded_req_pool_indices,
-        expanded_temperature,
-        expanded_top_p,
-        expanded_seed,
-        expanded_offsets,
-        *expanded_scratch,
-        block_size=block_size,
-        num_attempts=attempts,
     ).clone()
 
     torch.testing.assert_close(mapped, expanded)

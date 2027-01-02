@@ -240,6 +240,50 @@ dense target row while selecting that tile's candidates. The next launch
 merges candidates, applies top-p and scatters the normalized probabilities.
 This keeps excluded tokens at zero when the output buffer is reused.
 
+## Exact top-p sampling (`triton/topp_threshold.py`, `triton/gumbel.py`)
+
+`top_p_thresholds_from_pools` finds each row's top-p nucleus: tokens ranked by
+`logits / T` descending, ties by lower id, kept while the mass before them is
+below `top_p` of the row. It returns the last kept token's scaled logit and id,
+and `gumbel_sample_from_pools_in_nucleus` then draws the plain Gumbel-Max over
+the kept tokens only, so the draw follows the nucleus distribution exactly,
+whatever the top-p. It adds the noise to each token's score above that
+boundary, so fp32 does not round the noise away when the logits are large.
+(A sampler that retries a bounded number of draws from the whole row and then
+takes the argmax over-draws the argmax when the nucleus holds little mass.)
+
+1. Per 1024-token block: the block's max, its sum of `exp(s - max)` and its 32
+   best tokens as rank keys (scaled-logit bits above the inverted id). Both
+   signs of zero use the same key bits so ties match the sampler's float
+   comparison.
+2. Per row: the total mass, then each block's first 4 candidates and, if their
+   mass cannot reach the target, all 32. Every token above the highest
+   last-candidate key of any block is a candidate, so the candidates above
+   that key are the row's exact top ranks. A candidate set whose mass cannot
+   reach the target is not sorted.
+3. Rare path, for rows whose nucleus reaches past the candidates (very flat
+   rows, about 0.25% of rows of a 27B chat model at T = 1): a fixed grid
+   builds radix histograms of each such row, one level per launch. Three
+   levels walk the scaled logit's order-preserving bits (12 + 12 + 8) down to
+   the boundary's value; two count the ids holding that value, so ties resolve
+   by lowest id. Masses are 2**-40 fixed point added with integer atomics, so
+   the result does not depend on the order programs add in; the first level
+   sorts each block by bin and adds once per bin, since a flat row puts most
+   of a block in one bin. Every row has histograms of its own (160 KiB, 40 MiB
+   for 256 rows). The grid shares itself out over the rare rows: a few rows
+   split their blocks over many programs each, and with more rows than
+   programs a program takes several. A token adds at most 2**40 units, so
+   vocabularies of 2**23 tokens or more are rejected: a row's total must stay
+   within int64.
+
+A row's boundary depends on that row only, whatever else is in the batch. A NaN
+mass (a NaN logit) counts as zero, which keeps every key's bin in range. A row
+whose maximum is infinite (an overflowing logit bias, say) has no finite
+masses: its nucleus is its infinite tokens, set before the rare path. A row
+without a finite logit keeps no token. The candidates sum masses in fp32, so a
+token whose mass before it is within rounding of the target may fall on either
+side of the boundary there.
+
 ## Packed probability sampling
 
 `sample_probs` draws from already filtered and normalized FP32 rows.

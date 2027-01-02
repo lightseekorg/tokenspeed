@@ -67,6 +67,8 @@ def _gumbel_sample_pool_stage1_kernel(
     row_max_ptr,
     local_ids_ptr,
     local_scores_ptr,
+    threshold_ptr,
+    limit_ptr,
     logits_row_stride: tl.constexpr,
     local_row_stride: tl.constexpr,
     vocab_size: tl.constexpr,
@@ -74,6 +76,8 @@ def _gumbel_sample_pool_stage1_kernel(
     NUM_TOKENS_PER_REQ: tl.constexpr,
     HAS_ROW_MAX: tl.constexpr,
 ):
+    """Each block's best Gumbel score; with ``threshold_ptr``, over the
+    tokens of the row's top-p nucleus only (``top_p_thresholds_from_pools``)."""
     row = tl.program_id(0)
     req_row = row // NUM_TOKENS_PER_REQ
     spec_pos = row - req_row * NUM_TOKENS_PER_REQ
@@ -100,7 +104,19 @@ def _gumbel_sample_pool_stage1_kernel(
     gumbel_seed = tl.randint(seed, offset)
     uniform = tl.maximum(tl.rand(gumbel_seed, token_offsets), 1.0e-7)
     gumbel = -tl.log(-tl.log(uniform))
-    scores = tl.where(mask, logits / temperature + gumbel, float("-inf"))
+    scaled = logits / temperature
+    kept = mask
+    if threshold_ptr is not None:
+        threshold = tl.load(threshold_ptr + row)
+        limit = tl.load(limit_ptr + row)
+        kept = mask & (
+            (scaled > threshold) | ((scaled == threshold) & (token_offsets <= limit))
+        )
+        # Score above the boundary: next to a large logit, fp32 would round
+        # the noise away.
+        finite = (threshold > float("-inf")) & (threshold < float("inf"))
+        scaled = scaled - tl.where(finite, threshold, 0.0)
+    scores = tl.where(kept, scaled + gumbel, float("-inf"))
 
     max_score = tl.max(scores, axis=0)
     token_id = tl.min(
@@ -291,6 +307,115 @@ def gumbel_sample_from_pools(
     maxima are subtracted from ``logits`` before temperature scaling and adding
     Gumbel noise, preventing FP32 mantissa swamping at very low temperatures.
     """
+    return _gumbel_sample(
+        logits,
+        req_pool_indices,
+        temperature_pool,
+        seed_pool,
+        offsets_pool,
+        local_ids,
+        local_scores,
+        out,
+        None,
+        fn_name="gumbel_sample_from_pools",
+        num_tokens_per_req=num_tokens_per_req,
+        row_max=row_max,
+    )
+
+
+def gumbel_sample_from_pools_in_nucleus(
+    logits: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    offsets_pool: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_scores: torch.Tensor,
+    out: torch.Tensor,
+    nucleus: tuple[torch.Tensor, torch.Tensor],
+    *,
+    num_tokens_per_req: int,
+) -> torch.Tensor:
+    """Gumbel-Max over each row's top-p nucleus: an exact top-p sample.
+
+    The same noise as ``gumbel_sample_from_pools``, added to each kept token's
+    score above the row's threshold, so fp32 does not round it away when the
+    logits are large. A row without a threshold (``-inf``, top-p 1) draws what
+    that sampler draws.
+
+    Args:
+        logits, req_pool_indices, temperature_pool, seed_pool, offsets_pool,
+        local_ids, local_scores, out: As for ``gumbel_sample_from_pools``; the
+            pools, ``req_pool_indices`` and ``out`` must be contiguous.
+        nucleus: Each row's ``([rows] fp32 threshold, [rows] int32 limit)``
+            from ``top_p_thresholds_from_pools``.
+        num_tokens_per_req: Rows per request.
+
+    Returns:
+        ``out[:rows]``, the sampled token ids.
+    """
+    threshold, limit = nucleus
+    rows = logits.shape[0]
+    # The kernels index every vector as a flat array.
+    for name, tensor in (
+        ("req_pool_indices", req_pool_indices),
+        ("temperature_pool", temperature_pool),
+        ("seed_pool", seed_pool),
+        ("offsets_pool", offsets_pool),
+        ("out", out),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"{name} must be contiguous, got {tuple(tensor.shape)} "
+                f"stride {tensor.stride()}"
+            )
+    for name, tensor, dtype in (
+        ("threshold", threshold, torch.float32),
+        ("limit", limit, torch.int32),
+    ):
+        if (
+            tensor.dtype != dtype
+            or tensor.ndim != 1
+            or tensor.shape[0] < rows
+            or not tensor.is_contiguous()
+        ):
+            raise ValueError(
+                f"nucleus {name} must be contiguous {dtype} [>= {rows}], got "
+                f"{tensor.dtype} {tuple(tensor.shape)} stride {tensor.stride()}"
+            )
+    return _gumbel_sample(
+        logits,
+        req_pool_indices,
+        temperature_pool,
+        seed_pool,
+        offsets_pool,
+        local_ids,
+        local_scores,
+        out,
+        nucleus,
+        fn_name="gumbel_sample_from_pools_in_nucleus",
+        num_tokens_per_req=num_tokens_per_req,
+        # The thresholds hold logits / T of the unshifted logits; the kernel
+        # subtracts them after it has compared.
+        row_max=None,
+    )
+
+
+def _gumbel_sample(
+    logits: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperature_pool: torch.Tensor,
+    seed_pool: torch.Tensor,
+    offsets_pool: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_scores: torch.Tensor,
+    out: torch.Tensor,
+    nucleus: tuple[torch.Tensor, torch.Tensor] | None,
+    *,
+    fn_name: str,
+    num_tokens_per_req: int,
+    row_max: torch.Tensor | None,
+) -> torch.Tensor:
     rows, vocab_size, num_blocks = _check_gumbel_pool_inputs(
         logits,
         req_pool_indices,
@@ -300,7 +425,7 @@ def gumbel_sample_from_pools(
         local_ids,
         local_scores,
         out,
-        fn_name="gumbel_sample_from_pools",
+        fn_name=fn_name,
         block_size=_GUMBEL_BLOCK_SIZE,
         num_tokens_per_req=num_tokens_per_req,
     )
@@ -316,8 +441,17 @@ def gumbel_sample_from_pools(
                 "row_max must be a contiguous CUDA fp32 [>= rows] tensor, "
                 f"got {row_max.dtype} {tuple(row_max.shape)} on {row_max.device}"
             )
+    # Both stages index the scores with the IDs' row stride.
+    if local_scores.stride(0) != local_ids.stride(0) or (
+        num_blocks > 1 and (local_ids.stride(1) != 1 or local_scores.stride(1) != 1)
+    ):
+        raise ValueError(
+            f"{fn_name} needs ID and score scratch with one row stride and unit "
+            f"column stride, got {local_ids.stride()} and {local_scores.stride()}"
+        )
     if rows == 0:
         return out[:0]
+    threshold, limit = (None, None) if nucleus is None else nucleus
 
     _gumbel_sample_pool_stage1_kernel[(rows, num_blocks)](
         logits,
@@ -328,6 +462,8 @@ def gumbel_sample_from_pools(
         row_max if row_max is not None else temperature_pool,
         local_ids,
         local_scores,
+        threshold,
+        limit,
         logits_row_stride=logits.stride(0),
         local_row_stride=local_ids.stride(0),
         vocab_size=vocab_size,

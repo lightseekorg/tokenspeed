@@ -140,3 +140,11 @@ backends); other built-in sampling backends fail during `ServerArgs` validation.
 When `--dp-sampling` is enabled, the logits processor owns the per-forward
 logits layout decision and carries the resulting plan to the sampling backend
 with the logits output.
+
+## Triton top-p sampling
+
+On `triton`, a batch whose requests set only `top_p` samples
+each request from its exact top-p nucleus. A top-p-only request batched with
+top-k or greedy requests instead takes up to eight whole-vocabulary draws and
+then the argmax. At low `top_p` it over-draws the argmax, and a seeded request
+can draw different tokens than it does in a batch of top-p-only requests.
