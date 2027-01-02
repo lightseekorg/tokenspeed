@@ -442,6 +442,9 @@ void Scheduler::SubmitRequests(const std::vector<RequestSpec>& request_specs) {
     }
 
     submitted_requests_ = submitted_requests_ || !pending_requests.empty();
+    if (!pending_requests.empty()) {
+        ++submitted_epoch_;
+    }
     if (const std::size_t needed = requests_.size() + pending_requests.size(); needed > requests_.capacity()) {
         requests_.reserve(std::max(needed, std::size_t{2} * requests_.capacity()));
     }

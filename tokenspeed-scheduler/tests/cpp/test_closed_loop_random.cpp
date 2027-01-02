@@ -864,14 +864,20 @@ struct ClosedLoop {
             if (incomplete) {
                 // The prompts its chunk carried: first chunks admitted after
                 // it -- beside a resident's chunk, which otherwise admits
-                // nothing behind it, every one; beside a new prompt's, those
-                // submitted after it.
+                // nothing behind it, every one; beside a new prompt's under
+                // FIFO, those submitted after it (under short-prefill-first,
+                // a pre-holder admission can also have a higher serial, so
+                // only resident holders identify carried prompts unambiguously
+                // from ForwardBatch alone).
                 const std::string& holder = batch->request_ids[*incomplete];
                 const bool resident = prefilling.contains(holder);
                 std::uint64_t carried = 0;
                 for (std::size_t i = 0; i < *incomplete; ++i) {
                     const std::string& id = batch->request_ids[i];
-                    carried += !prefilling.contains(id) && (resident || Serial(id) > Serial(holder)) ? 1 : 0;
+                    carried += !prefilling.contains(id) &&
+                                       (resident || (!knobs.short_prefill_first && Serial(id) > Serial(holder)))
+                                   ? 1
+                                   : 0;
                 }
                 if (carried > 0) {
                     ++yielding_chunks;

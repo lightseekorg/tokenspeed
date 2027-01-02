@@ -101,6 +101,76 @@ PrefixProbe PrefixProber::ProbePromptPrefix(const PromptPrefix& prompt) const {
     return probePrefixWithOrder(prompt, store_.MatchOrder(), /*claim_partial=*/true);
 }
 
+bool PrefixProber::MayHavePromptHitAtLeast(const PromptPrefix& prompt, std::int32_t min_hit_tokens) const {
+    if (min_hit_tokens <= 0) return true;
+    if (min_hit_tokens > prompt.max_tokens) return false;
+    if (!store_.HasPrefixClosedGroups() || prompt.tail || !prompt.shared_prefix_tokens.empty()) return true;
+    const std::int32_t granularity = store_.PrefixGranularity();
+    const std::int32_t req_pages = min_hit_tokens / granularity;
+    const std::int32_t req_tail = min_hit_tokens % granularity;
+    const std::size_t num_prefix_pages =
+        std::min(prompt.prefix_hashes.size(), static_cast<std::size_t>(prompt.max_tokens / granularity));
+    const auto& closed_groups = store_.RoutingHistoryGroups();
+    const BlockPool& device_pool = store_.DevicePool();
+    const BlockPool* host_pool = store_.HostPool();
+    const bool has_prepared = prompt.prepared_keys != nullptr && prompt.prepared_keys->size() == store_.Groups().size();
+    const auto group_holds_page = [&](std::size_t group_index, std::size_t page) {
+        const CacheGroup& group = store_.Groups()[group_index];
+        const PrefixCacheIndex& index = group.Index();
+        if (has_prepared) {
+            const auto per_page =
+                static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(group_index)));
+            const CacheKey& key = (*prompt.prepared_keys)[group_index][page * per_page];
+            return index.Contains(device_pool, key) || (host_pool != nullptr && index.Contains(*host_pool, key));
+        }
+        const CacheKey key{
+            .group_id = group.Id(), .content_hash = ContentHash{prompt.prefix_hashes[page]}, .page_offset = 0};
+        return index.Contains(device_pool, key) || (host_pool != nullptr && index.Contains(*host_pool, key));
+    };
+    const auto all_closed_hold_page = [&](std::size_t page) {
+        if (page >= num_prefix_pages) return false;
+        return std::ranges::all_of(closed_groups, [&](std::size_t g) { return group_holds_page(g, page); });
+    };
+    if (req_tail == 0) {
+        return req_pages > 0 && all_closed_hold_page(static_cast<std::size_t>(req_pages - 1));
+    }
+    if (all_closed_hold_page(static_cast<std::size_t>(req_pages))) {
+        return true;
+    }
+    if (prompt.tokens.empty() || store_.Boundaries().Tails().Size() == 0) {
+        return false;
+    }
+    if (req_pages > 0 && !all_closed_hold_page(static_cast<std::size_t>(req_pages - 1))) {
+        return false;
+    }
+    const ContentHash prior = [&] {
+        if (req_pages == 0) return ContentHash{};
+        const auto prev_page = static_cast<std::size_t>(req_pages - 1);
+        if (has_prepared) {
+            const std::size_t g0 = closed_groups.front();
+            const auto per_page = static_cast<std::size_t>(store_.BlocksPerBoundary(static_cast<std::int32_t>(g0)));
+            return (*prompt.prepared_keys)[g0][prev_page * per_page].content_hash;
+        }
+        return ContentHash{prompt.prefix_hashes[prev_page]};
+    }();
+    const std::span<const TailTable::Tail> published = store_.Boundaries().Tails().Tails(prior);
+    if (published.empty()) return false;
+    const std::int64_t page_tokens = std::int64_t{req_pages} * granularity;
+    const std::int32_t checkpoint_grain = store_.CheckpointGranularity();
+    for (const TailTable::Tail& tail : published) {
+        const std::int64_t boundary = page_tokens + tail.tail_tokens;
+        if (tail.tail_tokens < req_tail || boundary > prompt.max_tokens || boundary % checkpoint_grain != 0 ||
+            boundary > static_cast<std::int64_t>(prompt.tokens.size())) {
+            continue;
+        }
+        const ContentHash hash = HashPrefixPage(
+            prompt.tokens.subspan(static_cast<std::size_t>(page_tokens), static_cast<std::size_t>(tail.tail_tokens)),
+            prior);
+        if (hash == tail.hash) return true;
+    }
+    return false;
+}
+
 bool PrefixProber::EvictionStoresExtendPrefix(const PromptPrefix& prompt, const PrefixProbe& visible) const {
     const std::int32_t hit = std::max(visible.device.num_common_tokens, visible.host.num_common_tokens);
     const auto& pending_keys = store_.PendingHostKeys();

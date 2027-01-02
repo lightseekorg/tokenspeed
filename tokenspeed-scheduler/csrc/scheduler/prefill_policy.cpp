@@ -170,9 +170,16 @@ private:
     std::optional<std::vector<WholePrompt>> whole_prompts_;
 };
 
+struct EmptyCarryMemo {
+    CarryCacheState state;
+    std::int32_t max_yield{0};
+    std::int64_t page_budget{0};
+    std::vector<const Request*> scanned_submitted;
+};
+
 class ShortPrefillSelection {
 public:
-    explicit ShortPrefillSelection(PrefillSchedulingContext&) {}
+    explicit ShortPrefillSelection(std::optional<EmptyCarryMemo>& empty_carry) : empty_carry_{empty_carry} {}
     std::optional<PrefillCandidate> Next(PrefillSchedulingContext& context) {
         Load(context);
         // Ordinary admission changes only the popped request's state. Fill
@@ -181,20 +188,21 @@ public:
         // Stable ties and protected requests retain submission order. Age is
         // read after every successful first admission, including within a batch.
         const auto aging = context.Config().short_prefill_aging;
-        pending_overdue_promotion_ = false;
+        aging_.pending_overdue_promotion = false;
         auto selected = pending_.begin();
-        if (aging == ShortPrefillAging::kDisabled || (aging == ShortPrefillAging::kWaitTime && promoted_overdue_)) {
+        if (aging == ShortPrefillAging::kDisabled ||
+            (aging == ShortPrefillAging::kWaitTime && aging_.promoted_overdue)) {
             selected = std::ranges::min_element(pending_, {}, &Candidate::remaining_tokens);
         } else if (aging == ShortPrefillAging::kWaitTime) {
-            const auto cutoff = WaitTimeCutoff(context);
+            const auto cutoff = aging_.WaitTimeCutoff(context);
             selected = std::ranges::min_element(pending_, {}, [cutoff](const Candidate& prompt) {
                 const bool aged = prompt.request->SubmittedAt() <= cutoff &&
                                   prompt.remaining_tokens != std::numeric_limits<std::int32_t>::max();
                 return std::tuple{!aged, aged ? prompt.request->SubmittedAt() : cutoff,
                                   aged ? 0 : prompt.remaining_tokens};
             });
-            pending_overdue_promotion_ = selected->request->SubmittedAt() <= cutoff &&
-                                         selected->remaining_tokens != std::numeric_limits<std::int32_t>::max();
+            aging_.pending_overdue_promotion = selected->request->SubmittedAt() <= cutoff &&
+                                               selected->remaining_tokens != std::numeric_limits<std::int32_t>::max();
         } else if (aging == ShortPrefillAging::kWaitRounds) {
             selected = std::ranges::min_element(
                 pending_, {}, [chunk = context.Config().max_scheduled_tokens](const Candidate& prompt) {
@@ -221,10 +229,10 @@ public:
     void OnAdmitted() {
         admitted_any_ = true;
         carry_cache_.reset();
-        bypass_unfit_ = nullptr;
-        if (pending_overdue_promotion_) {
-            promoted_overdue_ = true;
-            pending_overdue_promotion_ = false;
+        aging_.bypass_unfit = nullptr;
+        if (aging_.pending_overdue_promotion) {
+            aging_.promoted_overdue = true;
+            aging_.pending_overdue_promotion = false;
         }
     }
     // Returns true when carry should hand the remaining budget to ranked Fill
@@ -234,9 +242,9 @@ public:
         admitted_any_ = true;
         carry_cache_.reset();
         const auto& config = context.Config();
-        if (config.short_prefill_aging == ShortPrefillAging::kWaitTime && !promoted_overdue_ &&
-            request.SubmittedAt() <= WaitTimeCutoff(context)) {
-            promoted_overdue_ = true;
+        if (config.short_prefill_aging == ShortPrefillAging::kWaitTime && !aging_.promoted_overdue &&
+            request.SubmittedAt() <= aging_.WaitTimeCutoff(context)) {
+            aging_.promoted_overdue = true;
         }
         if (has_more_carried && config.short_prefill_aging == ShortPrefillAging::kBypass && config.role == Role::kP) {
             const auto budget = context.Budget();
@@ -244,15 +252,15 @@ public:
                 for (Request* older : context.Candidates()) {
                     if (older == &request) break;
                     if (const auto* waiting = older->GetIf<fsm::Submitted>()) {
-                        if (waiting->admission.short_prefill_age >= kMaxPrefillBypasses && older != bypass_unfit_ &&
-                            context.Eligible(*older)) {
+                        if (waiting->admission.short_prefill_age >= kMaxPrefillBypasses &&
+                            older != aging_.bypass_unfit && context.Eligible(*older)) {
                             const bool fits_pages =
                                 config.max_kv_page_num == 0 ||
                                 CeilDiv(older->PrefillSize(), config.prefix_granularity) <= budget.kv_pages;
-                            if (fits_pages && context.EstimateRemaining(*older) <= budget.tokens) {
+                            if (fits_pages && context.EstimateRemainingWithin(*older, budget.tokens).has_value()) {
                                 return true;
                             }
-                            bypass_unfit_ = older;
+                            aging_.bypass_unfit = older;
                         }
                         break;
                     }
@@ -261,7 +269,7 @@ public:
         }
         return false;
     }
-    void OnPriorityCarrySkipped(const Request& request) { skipped_priority_carry_ = &request; }
+    void OnPriorityCarrySkipped(const Request& request) { aging_.skipped_priority_carry = &request; }
     std::vector<WholePrompt> Carry(PrefillSchedulingContext& context, std::size_t /*from*/, bool holder_is_new,
                                    Request& holder, std::int32_t holder_max_pages) {
         const auto& config = context.Config();
@@ -283,13 +291,37 @@ public:
             // A resident's admission publishes completed pages and checkpoints
             // that Fill must observe afterwards, so do not populate pending_
             // ahead of it.
-            const auto candidates = CollectCandidates(context, max_yield);
-            std::vector<CarryEntry> entries;
-            entries.reserve(candidates.size());
-            for (const Candidate& prompt : candidates) {
-                entries.push_back({prompt.request, prompt.index, prompt.remaining_tokens,
-                                   CeilDiv(prompt.request->PrefillSize(), config.prefix_granularity)});
+            const std::int64_t effective_page_budget =
+                config.max_kv_page_num > 0 ? page_budget : std::numeric_limits<std::int64_t>::max();
+            const CarryCacheState carry_state = context.CarryState();
+            if (empty_carry_ && empty_carry_->state == carry_state && max_yield <= empty_carry_->max_yield &&
+                effective_page_budget <= empty_carry_->page_budget &&
+                AllEligibleSubmittedScanned(context, empty_carry_->scanned_submitted)) {
+                return {};
             }
+            std::vector<const Request*> scanned_submitted;
+            std::vector<CarryEntry> entries;
+            const auto candidates = context.Candidates();
+            for (std::size_t index = 0; index < candidates.size(); ++index) {
+                Request* request = candidates[index];
+                if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
+                scanned_submitted.push_back(request);
+                const std::int32_t pages = CeilDiv(request->PrefillSize(), config.prefix_granularity);
+                if (config.max_kv_page_num > 0 && pages > page_budget) continue;
+                const auto remaining = context.EstimateRemainingWithin(*request, max_yield);
+                if (!remaining) continue;
+                entries.push_back({request, index, *remaining, pages});
+            }
+            if (entries.empty()) {
+                empty_carry_ = EmptyCarryMemo{
+                    .state = carry_state,
+                    .max_yield = max_yield,
+                    .page_budget = effective_page_budget,
+                    .scanned_submitted = std::move(scanned_submitted),
+                };
+                return {};
+            }
+            empty_carry_.reset();
             CarryPlan plan = BuildCarryPlan(context, budget, std::move(entries));
             return SelectCarry(context, plan, budget, max_yield, slots, page_budget, /*holder_is_new=*/false, &holder);
         }
@@ -303,9 +335,12 @@ public:
                     !context.Eligible(*prompt.request)) {
                     continue;
                 }
-                const std::int32_t remaining =
-                    admitted_any_ ? context.EstimateRemaining(*prompt.request) : prompt.remaining_tokens;
-                if (remaining > max_entry_remaining) continue;
+                std::int32_t remaining = prompt.remaining_tokens;
+                if (admitted_any_) {
+                    const auto refreshed = context.EstimateRemainingWithin(*prompt.request, max_entry_remaining);
+                    if (!refreshed) continue;
+                    remaining = *refreshed;
+                }
                 entries.push_back({prompt.request, prompt.index, remaining,
                                    CeilDiv(prompt.request->PrefillSize(), config.prefix_granularity)});
             }
@@ -322,8 +357,9 @@ public:
             // state or retries the blocked priority prompt.
             const auto budget = context.Budget();
             std::erase_if(pending_, [this, &context, budget](const auto& prompt) {
-                return prompt.request == skipped_priority_carry_ || !prompt.request->template Is<fsm::Submitted>() ||
-                       !context.Eligible(*prompt.request) || prompt.remaining_tokens > budget.tokens;
+                return prompt.request == aging_.skipped_priority_carry ||
+                       !prompt.request->template Is<fsm::Submitted>() || !context.Eligible(*prompt.request) ||
+                       prompt.remaining_tokens > budget.tokens;
             });
             const auto candidate = Next(context);
             if (!candidate) return;
@@ -358,9 +394,35 @@ private:
         std::vector<CarryEntry> ranked;
         std::vector<std::size_t> priority_order;
     };
+    struct RoundAgingState {
+        bool promoted_overdue{false};
+        bool pending_overdue_promotion{false};
+        const Request* skipped_priority_carry{nullptr};
+        const Request* bypass_unfit{nullptr};
+        std::optional<std::chrono::steady_clock::time_point> wait_time_cutoff;
+
+        std::chrono::steady_clock::time_point WaitTimeCutoff(const PrefillSchedulingContext& context) {
+            if (!wait_time_cutoff) {
+                wait_time_cutoff = std::chrono::steady_clock::now() -
+                                   std::chrono::seconds{context.Config().short_prefill_wait_seconds};
+            }
+            return *wait_time_cutoff;
+        }
+    };
     static bool SameCarryBudget(const PrefillBudget& a, const PrefillBudget& b) {
         return a.tokens == b.tokens && a.kv_pages == b.kv_pages && a.request_slots == b.request_slots &&
                a.batch_slots == b.batch_slots && a.stopped == b.stopped;
+    }
+    static bool AllEligibleSubmittedScanned(const PrefillSchedulingContext& context,
+                                            std::span<const Request* const> scanned) {
+        std::size_t pos = 0;
+        for (const Request* request : context.Candidates()) {
+            if (!request->Is<fsm::Submitted>() || !context.Eligible(*request)) continue;
+            while (pos < scanned.size() && scanned[pos] != request) ++pos;
+            if (pos == scanned.size()) return false;
+            ++pos;
+        }
+        return true;
     }
     CarryPlan BuildCarryPlan(PrefillSchedulingContext& context, const PrefillBudget& budget,
                              std::vector<CarryEntry> entries) {
@@ -375,8 +437,8 @@ private:
         } else {
             std::ranges::stable_sort(plan.ranked, {}, &CarryEntry::remaining_tokens);
         }
-        if (aging == ShortPrefillAging::kWaitTime && !promoted_overdue_) {
-            const auto cutoff = WaitTimeCutoff(context);
+        if (aging == ShortPrefillAging::kWaitTime && !aging_.promoted_overdue) {
+            const auto cutoff = aging_.WaitTimeCutoff(context);
             for (std::size_t i = 0; i < plan.ranked.size(); ++i) {
                 if (plan.ranked[i].request->SubmittedAt() <= cutoff) {
                     plan.priority_order.push_back(i);
@@ -424,7 +486,7 @@ private:
         const auto aging = config.short_prefill_aging;
         Request* priority_carried = nullptr;
         const bool check_priority =
-            (aging == ShortPrefillAging::kWaitTime && !promoted_overdue_ && !pending_overdue_promotion_) ||
+            (aging == ShortPrefillAging::kWaitTime && !aging_.promoted_overdue && !aging_.pending_overdue_promotion) ||
             aging == ShortPrefillAging::kBypass;
         if (check_priority) {
             for (const std::size_t idx : plan.priority_order) {
@@ -443,41 +505,24 @@ private:
         }
         return carried;
     }
-    std::chrono::steady_clock::time_point WaitTimeCutoff(const PrefillSchedulingContext& context) {
-        if (!wait_time_cutoff_) {
-            wait_time_cutoff_ =
-                std::chrono::steady_clock::now() - std::chrono::seconds{context.Config().short_prefill_wait_seconds};
-        }
-        return *wait_time_cutoff_;
-    }
-    static std::vector<Candidate> CollectCandidates(PrefillSchedulingContext& context, std::int32_t max_remaining) {
-        std::vector<Candidate> result;
-        const auto candidates = context.Candidates();
-        for (std::size_t index = 0; index < candidates.size(); ++index) {
-            Request* request = candidates[index];
-            if (request->Is<fsm::Submitted>() && context.Eligible(*request)) {
-                const std::int32_t remaining = context.EstimateRemaining(*request);
-                if (remaining <= max_remaining) {
-                    result.push_back({request, index, remaining});
-                }
-            }
-        }
-        return result;
-    }
     void Load(PrefillSchedulingContext& context) {
         if (loaded_) return;
         loaded_ = true;
-        removed_.assign(context.Candidates().size(), 0);
-        pending_ = CollectCandidates(context, std::numeric_limits<std::int32_t>::max());
+        const auto candidates = context.Candidates();
+        removed_.assign(candidates.size(), 0);
+        pending_.clear();
+        for (std::size_t index = 0; index < candidates.size(); ++index) {
+            Request* request = candidates[index];
+            if (request->Is<fsm::Submitted>() && context.Eligible(*request)) {
+                pending_.push_back({request, index, context.EstimateRemaining(*request)});
+            }
+        }
     }
+    std::optional<EmptyCarryMemo>& empty_carry_;
     bool loaded_{false};
     bool admitted_any_{false};
-    bool promoted_overdue_{false};
-    bool pending_overdue_promotion_{false};
     std::int32_t last_selected_remaining_{0};
-    const Request* skipped_priority_carry_{nullptr};
-    const Request* bypass_unfit_{nullptr};
-    std::optional<std::chrono::steady_clock::time_point> wait_time_cutoff_;
+    RoundAgingState aging_;
     std::vector<Candidate> pending_;
     std::vector<std::uint8_t> removed_;
     std::optional<CarryPlan> carry_cache_;
@@ -530,9 +575,8 @@ bool scheduleTier(PrefillSchedulingContext& context, Selection& selection, NewPr
 }
 
 template <typename Selection>
-void scheduleSerial(PrefillSchedulingContext& context) {
+void scheduleSerial(PrefillSchedulingContext& context, Selection& new_prompts) {
     FifoSelection residents{context};
-    Selection new_prompts{context};
     if (scheduleTier(context, residents, new_prompts, true)) {
         scheduleTier(context, new_prompts, new_prompts, false);
     }
@@ -540,14 +584,20 @@ void scheduleSerial(PrefillSchedulingContext& context) {
 
 class FifoPrefillPolicy final : public PrefillPolicy {
 public:
-    void Schedule(PrefillSchedulingContext& context) override { scheduleSerial<FifoSelection>(context); }
+    void Schedule(PrefillSchedulingContext& context) override {
+        FifoSelection new_prompts{context};
+        scheduleSerial(context, new_prompts);
+    }
     void FirstAdmissionSucceeded(std::span<Request* const>, const Request&) override {}
 };
 
 class ShortPrefillFirstPolicy final : public PrefillPolicy {
 public:
     explicit ShortPrefillFirstPolicy(ShortPrefillAging aging) : aging_{aging} {}
-    void Schedule(PrefillSchedulingContext& context) override { scheduleSerial<ShortPrefillSelection>(context); }
+    void Schedule(PrefillSchedulingContext& context) override {
+        ShortPrefillSelection new_prompts{empty_carry_};
+        scheduleSerial(context, new_prompts);
+    }
     void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
         if (aging_ != ShortPrefillAging::kBypass) return;
         // Only the oldest waiting prompt ages; aging every earlier prompt
@@ -564,6 +614,7 @@ public:
 
 private:
     ShortPrefillAging aging_;
+    std::optional<EmptyCarryMemo> empty_carry_;
 };
 
 }  // namespace

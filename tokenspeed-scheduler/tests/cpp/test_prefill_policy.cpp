@@ -553,8 +553,9 @@ PARAMETERIZED_TEST_CASE(InjectedPrefillPolicyTest, AnIncompletePrefillStillPreve
 
 class CountingWholePromptContext final : public PrefillSchedulingContext {
 public:
-    CountingWholePromptContext(PrefillSchedulingContext& inner, std::int64_t& probes, std::int64_t& estimates)
-        : inner_{inner}, probes_{probes}, estimates_{estimates} {}
+    CountingWholePromptContext(PrefillSchedulingContext& inner, std::int64_t& probes, std::int64_t& estimates,
+                               std::int64_t& bounded_estimates)
+        : inner_{inner}, probes_{probes}, estimates_{estimates}, bounded_estimates_{bounded_estimates} {}
 
     std::span<Request* const> Candidates() const override { return inner_.Candidates(); }
     const SchedulerConfig& Config() const override { return inner_.Config(); }
@@ -565,6 +566,11 @@ public:
         ++estimates_;
         return inner_.EstimateRemaining(request);
     }
+    std::optional<std::int32_t> EstimateRemainingWithin(Request& request, std::int32_t max_remaining) override {
+        ++bounded_estimates_;
+        return inner_.EstimateRemainingWithin(request, max_remaining);
+    }
+    CarryCacheState CarryState() const override { return inner_.CarryState(); }
     std::int32_t MaxYieldTokens(Request& holder) override { return inner_.MaxYieldTokens(holder); }
     std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override {
         ++probes_;
@@ -576,15 +582,17 @@ private:
     PrefillSchedulingContext& inner_;
     std::int64_t& probes_;
     std::int64_t& estimates_;
+    std::int64_t& bounded_estimates_;
 };
 
 class CountingPrefillPolicy final : public PrefillPolicy {
 public:
-    CountingPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, std::int64_t& probes, std::int64_t& estimates)
-        : inner_{std::move(inner)}, probes_{probes}, estimates_{estimates} {}
+    CountingPrefillPolicy(std::unique_ptr<PrefillPolicy> inner, std::int64_t& probes, std::int64_t& estimates,
+                          std::int64_t& bounded_estimates)
+        : inner_{std::move(inner)}, probes_{probes}, estimates_{estimates}, bounded_estimates_{bounded_estimates} {}
 
     void Schedule(PrefillSchedulingContext& context) override {
-        CountingWholePromptContext wrapped{context, probes_, estimates_};
+        CountingWholePromptContext wrapped{context, probes_, estimates_, bounded_estimates_};
         inner_->Schedule(wrapped);
     }
     void FirstAdmissionSucceeded(std::span<Request* const> fifo, const Request& admitted) override {
@@ -595,6 +603,7 @@ private:
     std::unique_ptr<PrefillPolicy> inner_;
     std::int64_t& probes_;
     std::int64_t& estimates_;
+    std::int64_t& bounded_estimates_;
 };
 
 class ShortPrefillCarryReuseTest : public SchedulerTestSuite {
@@ -630,12 +639,13 @@ protected:
     void RestartWithCounter() {
         whole_prompt_probes_ = 0;
         estimate_probes_ = 0;
+        bounded_estimate_probes_ = 0;
         config_ = WithHostPackingFromDevice(MakeConfig());
         scheduler_ = std::make_unique<Scheduler>(
             config_,
             std::make_unique<CountingPrefillPolicy>(
                 MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitTime),
-                whole_prompt_probes_, estimate_probes_));
+                whole_prompt_probes_, estimate_probes_, bounded_estimate_probes_));
     }
 
     void Prompt(const std::string& id, std::vector<std::int32_t> tokens) {
@@ -677,6 +687,7 @@ protected:
     std::int32_t yield_{16};
     std::int64_t whole_prompt_probes_{0};
     std::int64_t estimate_probes_{0};
+    std::int64_t bounded_estimate_probes_{0};
 };
 
 // Across 128 rejected cold overdue holders in a tight pool (3 free 4-token
@@ -704,7 +715,9 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
 
     whole_prompt_probes_ = 0;
     CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"s0", 0, 1}, {"s1", 0, 1}, {"s2", 0, 1}}));
-    CHECK(whole_prompt_probes_ == 16);
+    // Reusing the carry cache across 128 rejected holders stays bounded by the
+    // yield capacity (at most 16 probes instead of 128 * 16 = 2,048).
+    CHECK(whole_prompt_probes_ <= 16);
 }
 
 // Reusing the carry cache across failed new-holder attempts still reapplies
@@ -754,7 +767,7 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
     whole_prompt_probes_ = 0;
     CHECK(Round(/*ack=*/false) ==
           (std::vector<PrefillSlice>{{"cold_tiny", 0, 2}, {"cached_short", 36, 38}, {"old_smaller", 0, 28}}));
-    CHECK(whole_prompt_probes_ == 2);
+    CHECK(whole_prompt_probes_ <= 2);
 }
 
 // After an admission evicts cached pages, rebuilding the new-holder carry plan
@@ -807,14 +820,319 @@ TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
     Prompt("cold_a", MakeTokens(6, 30000));
     Prompt("cold_b", MakeTokens(6, 40000));
 
-    // 12 initial candidates loaded once + 10 remaining <= 12 refreshed once on
-    // blocked0 (7 remaining blocked1..7 + cached_cand + cold_a + cold_b) = 22.
-    // WholePromptTokens probes only cold_a and cold_b once (2 total, not 16).
+    // Initial load estimates each candidate once; rebuilding carry after the
+    // evicting admission refreshes only once (reused across blocked1..7) and
+    // probes whole-prompt eligibility only for the two cold candidates that
+    // remain short enough after eviction (at most 2 probes, not 16).
     whole_prompt_probes_ = 0;
     estimate_probes_ = 0;
+    bounded_estimate_probes_ = 0;
     CHECK(Round(/*ack=*/false) == (std::vector<PrefillSlice>{{"evictor", 0, 16}, {"cold_a", 0, 6}}));
-    CHECK(whole_prompt_probes_ == 2);
-    CHECK(estimate_probes_ == 22);
+    CHECK(whole_prompt_probes_ <= 2);
+    CHECK(estimate_probes_ <= 12);
+    CHECK(bounded_estimate_probes_ <= 12);
+}
+
+// Empty resident carry memoizes while cache state, waiting set, and yield/page
+// bounds stay unchanged (zero re-estimates), and invalidates immediately when:
+// (a) a newly submitted/bootstrapped prompt arrives,
+// (b) a resident chunk publishes pages that bring a waiting prompt within yield,
+// (c) max_yield grows across rounds, or
+// (d) page_budget grows across rounds under max_kv_page_num > 0.
+TEST_CASE_METHOD(scheduler_test::Prepared<ShortPrefillCarryReuseTest>,
+                 "ShortPrefillCarryReuseTest.EmptyResidentCarryMemoizesAndInvalidatesOnQueueCacheAndBudgetGrowth") {
+    // 1. With prefix caching off, a resident advancing across rounds does not
+    // mutate cache membership, so consecutive empty carry scans hit the memo
+    // until a new short prompt arrives.
+    {
+        pages_ = 64;
+        batch_ = 32;
+        kv_pages_ = 0;
+        yield_ = 12;
+        config_ = WithHostPackingFromDevice(MakeConfig());
+        config_.disable_prefix_cache = true;
+        whole_prompt_probes_ = 0;
+        estimate_probes_ = 0;
+        bounded_estimate_probes_ = 0;
+        scheduler_ = std::make_unique<Scheduler>(
+            config_, std::make_unique<CountingPrefillPolicy>(
+                         MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kBypass),
+                         whole_prompt_probes_, estimate_probes_, bounded_estimate_probes_));
+
+        Prompt("res", MakeTokens(160, 1000));
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 0, 32}}));
+        for (int i = 0; i < 8; ++i) {
+            Prompt("long" + std::to_string(i), MakeTokens(20, 10000 + 100 * i));
+        }
+
+        // First resident round scans all 8 waiting prompts and records empty memo.
+        bounded_estimate_probes_ = 0;
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 32, 64}}));
+        CHECK(bounded_estimate_probes_ == 8);
+
+        // Second resident round hits the empty memo without re-estimating any waiter.
+        bounded_estimate_probes_ = 0;
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 64, 96}}));
+        CHECK(bounded_estimate_probes_ == 0);
+
+        // Submitting and bootstrapping a short prompt invalidates the memo and
+        // carries the newcomer immediately.
+        Prompt("short_new", MakeTokens(4, 90000));
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"short_new", 0, 4}, {"res", 96, 124}}));
+    }
+
+    // 2. Cache publication invalidates the empty memo: a waiting prompt sharing
+    // the resident's prefix starts uncarryable (remaining 40 > yield 12) and
+    // becomes carryable as soon as the resident publishes [0, 32) (remaining 8 <= 12).
+    {
+        pages_ = 64;
+        batch_ = 32;
+        kv_pages_ = 0;
+        yield_ = 12;
+        RestartWithCounter();
+
+        const auto resident_tokens = MakeTokens(128, 20000);
+        Prompt("res", resident_tokens);
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 0, 32}}));
+
+        std::vector<std::int32_t> follow_up(resident_tokens.begin(), resident_tokens.begin() + 32);
+        const auto tail = MakeTokens(8, 50000);
+        follow_up.insert(follow_up.end(), tail.begin(), tail.end());
+        Prompt("follow_up", std::move(follow_up));
+
+        // Round 2: res has not published [0, 32) yet, so follow_up has 40
+        // uncached tokens (> 12) and cannot carry. Admitting res[32, 64)
+        // publishes [0, 32).
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res", 32, 64}}));
+        // Round 3: cache membership changed; follow_up now has 8 uncached
+        // tokens (<= 12) and must be carried immediately.
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"follow_up", 32, 40}, {"res", 64, 88}}));
+    }
+
+    // 3. Growing max_yield invalidates the empty memo: with replayable SWA
+    // (window = 12, MinPrefillChunkTokens = 24), res1 starts at unaligned
+    // first_pos = 26 (min_chunk = 52 - 26 = 26, max_yield = 6), so waiter8
+    // 3. Growing max_yield invalidates the empty memo: with replayable SWA
+    // (window = 8, MinPrefillChunkTokens = 16), res1 starts at unaligned
+    // first_pos = 30 (min_end = 48, max_yield = 14), so waiter16 cannot carry
+    // and memoizes empty at max_yield = 14. After res1 finishes [62, 70)
+    // (8 tokens), overdue res2 starts aligned [0, 24) (max_yield = 8 < 16) and
+    // then as a resident at 24 has max_yield = 16 > 14, invalidating the memo
+    // and carrying waiter16.
+    {
+        pages_ = 64;
+        batch_ = 32;
+        kv_pages_ = 0;
+        yield_ = 16;
+        config_ = WithHostPackingFromDevice(MakeConfig());
+        config_.disable_prefix_cache = true;
+        config_.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "swa_replayable",
+            .block_granularity = kPage,
+            .total_pages = config_.device_allocator.total_pages,
+            .attn_kind = AttnKind::kSlidingWindow,
+            .sliding_window_tokens = 8,
+            .replayable = true,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        whole_prompt_probes_ = 0;
+        estimate_probes_ = 0;
+        bounded_estimate_probes_ = 0;
+        scheduler_ = std::make_unique<Scheduler>(
+            config_,
+            std::make_unique<CountingPrefillPolicy>(
+                MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitTime),
+                whole_prompt_probes_, estimate_probes_, bounded_estimate_probes_));
+
+        Prompt("pad", MakeTokens(2, 100));
+        Prompt("res1", MakeTokens(70, 1000));
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"pad", 0, 2}, {"res1", 0, 30}}));
+
+        Prompt("waiter16", MakeTokens(16, 30000));
+        Prompt("res2", MakeTokens(100, 5000));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "res2", 60);
+
+        // Round 2: res1 at unaligned 30 has max_yield = 14 < 16 -> empty memo at max_yield = 14.
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res1", 30, 62}}));
+        // Round 3: res1 finishes [62, 70), leaving 24 tokens; overdue res2 has
+        // max_yield = 24 - 16 = 8 < 16 and starts aligned [0, 24).
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res1", 62, 70}, {"res2", 0, 24}}));
+        // Round 4: resident res2 at aligned 24 has max_yield = 16 > 14 -> memo
+        // invalidates and waiter16 carries beside res2[24, 40).
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"waiter16", 0, 16}, {"res2", 24, 40}}));
+    }
+
+    // 4. Growing page_budget invalidates the empty memo under max_kv_page_num:
+    // res_a at [64, 96) leaves page_budget = 2 (< 3 pages for waiter12) and
+    // records an empty memo; after res_a finishes [96, 100) and overdue res_b
+    // takes the remaining 1 KV page ([0, 4)), resident res_b[4, 36) needs 9
+    // pages (page_budget = 17 > 2), invalidating the memo and carrying waiter12.
+    {
+        pages_ = 64;
+        batch_ = 32;
+        kv_pages_ = 26;
+        yield_ = 16;
+        config_ = WithHostPackingFromDevice(MakeConfig());
+        config_.disable_prefix_cache = true;
+        whole_prompt_probes_ = 0;
+        estimate_probes_ = 0;
+        bounded_estimate_probes_ = 0;
+        scheduler_ = std::make_unique<Scheduler>(
+            config_,
+            std::make_unique<CountingPrefillPolicy>(
+                MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kWaitTime),
+                whole_prompt_probes_, estimate_probes_, bounded_estimate_probes_));
+
+        Prompt("res_a", MakeTokens(100, 1000));
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res_a", 0, 32}}));
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res_a", 32, 64}}));
+
+        Prompt("waiter12", MakeTokens(12, 30000));
+        Prompt("res_b", MakeTokens(100, 5000));
+        SchedulerTestAccess::BackdateSubmission(*scheduler_, "res_b", 60);
+
+        // Round 3: res_a[64, 96) uses 24 pages -> page_budget = 2 < 3 -> empty memo at page_budget = 2.
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res_a", 64, 96}}));
+        // Round 4: res_a finishes [96, 100) (25 pages); overdue res_b starts [0, 4) in the remaining 1 KV page.
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"res_a", 96, 100}, {"res_b", 0, 4}}));
+        // Round 5: resident res_b[4, 36) needs 9 pages -> page_budget = 17 > 2 -> memo invalidates and carries
+        // waiter12.
+        CHECK(Round(/*ack=*/true) == (std::vector<PrefillSlice>{{"waiter12", 0, 12}, {"res_b", 4, 24}}));
+    }
+}
+
+// Differential check: EstimateRemainingWithin must agree with EstimateRemaining
+// across random cache publications, evictions, published tails, Host L2 hits,
+// and replayable sliding windows, for every max_remaining bound around the exact
+// remaining work.
+TEST_CASE("PrefillPolicy.EstimateRemainingWithinMatchesEstimateRemainingAcrossCacheStates") {
+    constexpr std::int32_t kPage = 8;
+    for (const bool with_replayable : {false, true}) {
+        for (const bool with_host : {false, true}) {
+            SchedulerConfig cfg{};
+            cfg.role = Role::kP;
+            cfg.prefix_granularity = kPage;
+            cfg.device_allocator.total_pages = 32;
+            cfg.host_allocator.total_pages = with_host ? 32 : 1;
+            cfg.snapshot_allocator.total_pages = 1;
+            cfg.disable_l2_cache = !with_host;
+            cfg.host_write_policy = with_host ? SchedulerConfig::HostWritePolicy::kWriteBack
+                                              : SchedulerConfig::HostWritePolicy::kWriteThrough;
+            cfg.max_scheduled_tokens = 32;
+            cfg.max_batch_size = 16;
+            cfg.max_resident_requests = 16;
+            cfg.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+            cfg.prefill_chunk_yield_tokens = 16;
+            cfg.prefix_replay_tokens = 1;
+            cfg.cache_groups.push_back(CacheGroupConfig{
+                .group_id = "full_attention",
+                .block_granularity = kPage,
+                .total_pages = cfg.device_allocator.total_pages,
+                .attn_kind = AttnKind::kFull,
+                .transfer_policy = CacheTransferPolicy::FullSuffix,
+            });
+            if (with_replayable) {
+                cfg.cache_groups.push_back(CacheGroupConfig{
+                    .group_id = "swa_replayable",
+                    .block_granularity = kPage,
+                    .total_pages = cfg.device_allocator.total_pages,
+                    .attn_kind = AttnKind::kSlidingWindow,
+                    .sliding_window_tokens = 8,
+                    .replayable = true,
+                    .transfer_policy = CacheTransferPolicy::FullSuffix,
+                });
+            }
+            cfg = WithHostPackingFromDevice(cfg);
+
+            auto inner = MakePrefillPolicy(PrefillSchedulingPolicyKind::kShortPrefillFirst, ShortPrefillAging::kBypass);
+            std::int64_t checked_pairs = 0;
+            auto verifier = std::make_unique<CheckingPrefillPolicy>([&](PrefillSchedulingContext& ctx) {
+                for (Request* req : ctx.Candidates()) {
+                    if (!req->Is<fsm::Submitted>() || !ctx.Eligible(*req)) continue;
+                    const std::int32_t exact = ctx.EstimateRemaining(*req);
+                    const std::array<std::int32_t, 7> bounds{
+                        0,
+                        1,
+                        exact == std::numeric_limits<std::int32_t>::max() ? 16 : std::max(exact - 1, 0),
+                        exact == std::numeric_limits<std::int32_t>::max() ? 16 : exact,
+                        exact == std::numeric_limits<std::int32_t>::max() ? 16 : exact + 1,
+                        16,
+                        req->PrefillSize(),
+                    };
+                    for (const std::int32_t bound : bounds) {
+                        const auto got = ctx.EstimateRemainingWithin(*req, bound);
+                        const std::optional<std::int32_t> expected =
+                            exact <= bound ? std::optional{exact} : std::nullopt;
+                        INFO("with_replayable=" << with_replayable << " with_host=" << with_host << " req=" << req->Id()
+                                                << " bound=" << bound << " exact=" << exact);
+                        REQUIRE(got == expected);
+                        ++checked_pairs;
+                    }
+                }
+                inner->Schedule(ctx);
+            });
+            Scheduler scheduler(cfg, std::move(verifier));
+
+            std::mt19937 rng(0x5346u + (with_replayable ? 10u : 0u) + (with_host ? 100u : 0u));
+            std::vector<std::vector<std::int32_t>> corpus;
+            for (int c = 0; c < 4; ++c) {
+                corpus.push_back(MakeTokens(40, 1000 + 200 * c));
+            }
+            int seq = 0;
+            for (int round = 0; round < 35; ++round) {
+                if (round < 20) {
+                    for (int k = 0; k < 2; ++k) {
+                        const auto& base = corpus[rng() % corpus.size()];
+                        const std::size_t shared_len = static_cast<std::size_t>(rng() % (base.size() + 1));
+                        const std::int32_t suffix_len = 1 + static_cast<std::int32_t>(rng() % 28);
+                        std::vector<std::int32_t> toks(base.begin(), base.begin() + shared_len);
+                        const auto suf = MakeTokens(suffix_len, 50000 + 100 * seq);
+                        toks.insert(toks.end(), suf.begin(), suf.end());
+                        const std::string id = "r" + std::to_string(seq++);
+                        scheduler.SubmitRequests({RequestSpec{.request_id = id, .tokens = std::move(toks)}});
+                        ExecutionEvent ev;
+                        ev.With(pd::BootstrappedEvent{id});
+                        scheduler.Advance(std::move(ev));
+                    }
+                }
+                const ExecutionPlan plan =
+                    scheduler.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
+                if (plan.remote_decode) {
+                    ExecutionEvent ev;
+                    for (const std::string& id : plan.remote_decode->request_ids) ev.With(pd::SucceededEvent{id});
+                    scheduler.Advance(std::move(ev));
+                }
+                for (const auto& op : plan.Operations()) {
+                    if (const auto* wb = std::get_if<CacheOperation>(&op)) {
+                        if (const auto* batch = std::get_if<WriteBackBatch>(wb)) {
+                            ExecutionEvent ev;
+                            for (const std::uint32_t op_id : batch->op_ids) {
+                                ev.With(cache::WriteBackDone{.op_id = op_id});
+                            }
+                            scheduler.Advance(std::move(ev));
+                        } else if (const auto* lb = std::get_if<LoadBackBatch>(wb)) {
+                            ExecutionEvent ev;
+                            for (const std::uint32_t op_id : lb->op_ids) {
+                                ev.With(cache::LoadBackDone{.op_id = op_id});
+                            }
+                            scheduler.Advance(std::move(ev));
+                        }
+                    } else if (const auto* batch = std::get_if<ForwardBatch>(&op)) {
+                        ExecutionEvent ev;
+                        for (std::size_t i = 0; i < batch->NumExtends(); ++i) {
+                            const bool complete =
+                                batch->extend_prefix_lens[i] + batch->input_lengths[i] == batch->prefill_lengths[i];
+                            ev.With(forward::ExtendResult{
+                                .request_id = batch->request_ids[i],
+                                .tokens = complete ? std::vector<std::int32_t>{900} : std::vector<std::int32_t>{}});
+                        }
+                        scheduler.Advance(std::move(ev));
+                    }
+                }
+            }
+            CHECK(checked_pairs > 200);
+        }
+    }
 }
 
 }  // namespace

@@ -345,12 +345,14 @@ def make_config(
         prefill_chunk_yield_tokens:
             ``--prefill-chunk-yield-tokens``: the most tokens a prefill chunk
             that cannot finish its prompt gives up, page-aligned, so that
-            bootstrapped prompts waiting behind it that fit whole run in the
-            same forward. 0 is off: no chunk gives way; the prefill role only,
-            at most half of ``max_scheduled_tokens``
-            (``SchedulerConfig::Validate`` refuses it elsewhere). The prefill
-            role fills the budget a chunk leaves on its own whatever this
-            value (docs/design/scheduler.md section 1.1).
+            waiting bootstrapped prompts that fit whole run in the same
+            forward (a bounded FIFO window under ``fifo``; all eligible
+            waiting prompts ranked under ``short-prefill-first``). 0 is off:
+            no chunk gives way; the prefill role only, at most half of
+            ``max_scheduled_tokens`` (``SchedulerConfig::Validate`` refuses
+            it elsewhere). The prefill role fills the budget a chunk leaves
+            on its own whatever this value (docs/design/scheduler.md section
+            1.1).
         shared_l2_config: With a shared L2 pool as the Host tier
             (``--shared-l2-config``), the scheduler's limits on its writes, a
             ``SharedL2Config``: the Host pages are then the pool's proxy and

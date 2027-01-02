@@ -41,6 +41,11 @@ enum class WaitingQueueMode {
     // active decode batch with zero free or evictable pages, so waiting prompts
     // hit sustained KV capacity rejection on every round.
     kKvFull,
+    // P-role short-prefill-first with chunk yield enabled: one ongoing long
+    // resident prefill advances chunk-by-chunk while waiting_requests
+    // bootstrapped prompts share a context_tokens cached prefix plus an
+    // uncached suffix longer than the yield budget, so nothing can carry.
+    kShortPrefillYield,
 };
 
 struct WaitingQueueConfig {
@@ -55,19 +60,38 @@ struct WaitingQueueConfig {
     static constexpr std::int32_t kWaitingPromptTokens = 64;
     static constexpr std::int32_t kMaxAdmissionReserveTokens = 8192;
     static constexpr std::int32_t kOpenExtraSlots = 8;
+    static constexpr std::int32_t kShortPrefillChunkTokens = 8192;
+    static constexpr std::int32_t kShortPrefillYieldTokens = 4096;
+    static constexpr std::int32_t kShortPrefillUncachedSuffixTokens = 5000;
+
+    std::int64_t ResidentPromptTokens() const {
+        return std::int64_t{kShortPrefillChunkTokens} * (std::int64_t{num_rounds} + 3);
+    }
 
     void Validate() const {
         Require(
             active_requests > 0 && waiting_requests > 0 && context_tokens > 0 && decode_tokens > 0 && num_rounds > 0,
             "sizes must be positive");
         Require(context_tokens % kPageSize == 0, "context_tokens must be page aligned");
+        // Synthetic token IDs start at 1, so drawing at most INT32_MAX - 1
+        // tokens keeps next_token_ <= INT32_MAX without signed overflow.
+        constexpr std::int64_t kMaxSyntheticTokens = std::numeric_limits<std::int32_t>::max() - 1;
+        if (mode == WaitingQueueMode::kShortPrefillYield) {
+            Require(active_requests == 1, "short_prefill_yield runs one ongoing resident prefill");
+            const std::int64_t resident_tokens = ResidentPromptTokens();
+            Require(resident_tokens <= std::numeric_limits<std::int32_t>::max(), "resident prompt must fit int32");
+            const std::int64_t waiting_suffix_tokens =
+                std::int64_t{waiting_requests} * kShortPrefillUncachedSuffixTokens;
+            Require(waiting_suffix_tokens <= kMaxSyntheticTokens, "synthetic token IDs must fit int32");
+            const std::int64_t seed_and_resident = std::int64_t{context_tokens} + 1 + resident_tokens;
+            Require(seed_and_resident <= kMaxSyntheticTokens - waiting_suffix_tokens,
+                    "synthetic token IDs must fit int32");
+            return;
+        }
         const std::int64_t max_new_tokens = MaxNewTokens();
         if (mode == WaitingQueueMode::kKvFull) {
             Require(max_new_tokens <= kPageSize, "kv_full max_new_tokens must fit inside one reserved decode page");
         }
-        // Synthetic token IDs start at 1, so drawing at most INT32_MAX - 1
-        // tokens keeps next_token_ <= INT32_MAX without signed overflow.
-        constexpr std::int64_t kMaxSyntheticTokens = std::numeric_limits<std::int32_t>::max() - 1;
         const std::int64_t waiting_tokens = std::int64_t{waiting_requests} * kWaitingPromptTokens;
         Require(waiting_tokens <= kMaxSyntheticTokens, "synthetic token IDs must fit int32");
         const std::int64_t remaining_tokens = kMaxSyntheticTokens - waiting_tokens;
@@ -102,6 +126,44 @@ struct WaitingQueueConfig {
 
 inline SchedulerConfig MakeWaitingQueueSchedulerConfig(const WaitingQueueConfig& workload) {
     workload.Validate();
+    if (workload.mode == WaitingQueueMode::kShortPrefillYield) {
+        const std::int64_t seed_pages =
+            (std::int64_t{workload.context_tokens} + WaitingQueueConfig::kPageSize) / WaitingQueueConfig::kPageSize + 2;
+        const std::int64_t resident_pages =
+            (workload.ResidentPromptTokens() + WaitingQueueConfig::kPageSize - 1) / WaitingQueueConfig::kPageSize + 2;
+        const std::int64_t total_pages = seed_pages + resident_pages + 64;
+        Require(total_pages < std::numeric_limits<std::int32_t>::max(), "page count must fit int32");
+
+        SchedulerConfig config{};
+        config.prefix_granularity = WaitingQueueConfig::kPageSize;
+        config.device_allocator.total_pages = static_cast<std::int32_t>(total_pages);
+        config.host_allocator.total_pages = 1;
+        config.snapshot_allocator.total_pages = 1;
+        config.max_retracted_requests = 0;
+        config.max_scheduled_tokens = WaitingQueueConfig::kShortPrefillChunkTokens;
+        config.max_batch_size = 64;
+        config.max_resident_requests = config.max_batch_size;
+        config.decode_input_tokens = 1;
+        config.overlap_schedule_depth = 0;
+        config.disable_l2_cache = true;
+        config.enable_l3_storage = false;
+        config.enable_kv_cache_events = false;
+        config.prefill_scheduling_policy = PrefillSchedulingPolicyKind::kShortPrefillFirst;
+        config.prefill_chunk_yield_tokens = WaitingQueueConfig::kShortPrefillYieldTokens;
+        config.enable_mixed_prefill_decode = false;
+        config.role = Role::kP;
+        config.disable_prefix_cache = false;
+        config.prefix_replay_tokens = 1;
+        config.checkpoint_retention_requests = 0;
+        config.cache_groups.push_back(CacheGroupConfig{
+            .group_id = "full_attention",
+            .block_granularity = WaitingQueueConfig::kPageSize,
+            .total_pages = config.device_allocator.total_pages,
+            .attn_kind = AttnKind::kFull,
+            .transfer_policy = CacheTransferPolicy::FullSuffix,
+        });
+        return config;
+    }
     const std::int64_t pages_per_request = (std::int64_t{workload.context_tokens} + WaitingQueueConfig::kPageSize +
                                             workload.MaxNewTokens() + workload.decode_tokens) /
                                                WaitingQueueConfig::kPageSize +
@@ -158,6 +220,10 @@ public:
           generated_tokens_(0),
           rounds_run_(0),
           next_token_(1) {
+        if (config_.mode == WaitingQueueMode::kShortPrefillYield) {
+            setupShortPrefillYield();
+            return;
+        }
         // 1. Prefill active requests so they enter steady-state decoding.
         std::vector<RequestSpec> active_specs;
         active_specs.reserve(static_cast<std::size_t>(config_.active_requests));
@@ -221,9 +287,30 @@ public:
                 "all active requests must be decoding");
     }
 
+    // Marked noinline so Callgrind collects the P-role short-prefill-first
+    // chunk-yield round as one bounded step and the perf guard can bootstrap
+    // short_prefill_yield cases independently of older base binaries.
+    [[gnu::noinline]] WaitingQueueSample RunShortPrefillYieldStep() {
+        WaitingQueueSample sample;
+        ExecutionPlan plan;
+        sample.plan = Measure(
+            [&] { plan = scheduler_.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false}); });
+        const ForwardBatch* batch = test::FindForwardBatch(plan);
+        Require(batch != nullptr && batch->NumExtends() == 1U && batch->request_ids[0] == active_ids_[0],
+                "only the ongoing resident chunk must advance while waiting prompts cannot carry");
+        Require(scheduler_.WaitingSize() == static_cast<std::size_t>(config_.waiting_requests),
+                "waiting queue size must remain constant");
+        ExecutionEvent result;
+        result.With(forward::ExtendResult{.request_id = active_ids_[0], .tokens = {}});
+        sample.advance = Measure([&] { scheduler_.Advance(std::move(result)); });
+        return sample;
+    }
+
     WaitingQueueSample RunRound() {
         Require(rounds_run_ < config_.num_rounds, "no decode rounds left");
-        WaitingQueueSample sample = decodeOneRound(static_cast<std::size_t>(config_.waiting_requests));
+        WaitingQueueSample sample = config_.mode == WaitingQueueMode::kShortPrefillYield
+                                        ? RunShortPrefillYieldStep()
+                                        : decodeOneRound(static_cast<std::size_t>(config_.waiting_requests));
         ++rounds_run_;
         return sample;
     }
@@ -231,6 +318,91 @@ public:
     std::size_t WaitingSize() const { return scheduler_.WaitingSize(); }
 
 private:
+    void setupShortPrefillYield() {
+        auto bootstrap = [&](const std::string& id) {
+            ExecutionEvent ev;
+            ev.With(pd::BootstrappedEvent{id});
+            scheduler_.Advance(std::move(ev));
+        };
+
+        // 1. Populate the Device prefix cache with a shared context_tokens prefix.
+        std::vector<std::int32_t> shared(static_cast<std::size_t>(config_.context_tokens));
+        std::iota(shared.begin(), shared.end(), next_token_);
+        next_token_ += config_.context_tokens;
+        std::vector<std::int32_t> seed_tokens = shared;
+        seed_tokens.push_back(next_token_++);
+        scheduler_.SubmitRequests({RequestSpec{.request_id = "seed", .tokens = std::move(seed_tokens)}});
+        bootstrap("seed");
+        bool seed_done = false;
+        while (!seed_done) {
+            const ExecutionPlan plan =
+                scheduler_.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
+            if (plan.remote_decode) {
+                for (const std::string& id : plan.remote_decode->request_ids) {
+                    ExecutionEvent ev;
+                    ev.With(pd::SucceededEvent{id});
+                    scheduler_.Advance(std::move(ev));
+                    seed_done = true;
+                }
+            }
+            if (const ForwardBatch* batch = test::FindForwardBatch(plan)) {
+                for (std::size_t i = 0; i < batch->NumExtends(); ++i) {
+                    const bool complete =
+                        batch->extend_prefix_lens[i] + batch->input_lengths[i] == batch->prefill_lengths[i];
+                    ExecutionEvent ev;
+                    ev.With(forward::ExtendResult{
+                        .request_id = batch->request_ids[i],
+                        .tokens = complete ? std::vector<std::int32_t>{1} : std::vector<std::int32_t>{}});
+                    scheduler_.Advance(std::move(ev));
+                }
+            }
+        }
+
+        // 2. Start one long disjoint resident prefill so it stays Prefilling
+        // across every measured round.
+        const auto resident_len = static_cast<std::int32_t>(config_.ResidentPromptTokens());
+        std::vector<std::int32_t> resident_tokens(static_cast<std::size_t>(resident_len));
+        std::iota(resident_tokens.begin(), resident_tokens.end(), next_token_);
+        next_token_ += resident_len;
+        active_ids_.push_back("resident-0");
+        scheduler_.SubmitRequests({RequestSpec{.request_id = active_ids_[0], .tokens = std::move(resident_tokens)}});
+        bootstrap(active_ids_[0]);
+        {
+            const ExecutionPlan plan =
+                scheduler_.NextExecutionPlan({.allow_prefill = true, .apply_prefill_watermark = false});
+            const ForwardBatch* batch = test::FindForwardBatch(plan);
+            Require(batch != nullptr && batch->NumExtends() == 1U && batch->request_ids[0] == active_ids_[0],
+                    "resident prompt must start prefilling in setup");
+            ExecutionEvent ev;
+            ev.With(forward::ExtendResult{.request_id = active_ids_[0], .tokens = {}});
+            scheduler_.Advance(std::move(ev));
+        }
+
+        // 3. Queue waiting_requests bootstrapped prompts sharing the cached
+        // prefix plus a 5000-token disjoint uncached suffix (> yield_tokens).
+        std::vector<RequestSpec> waiting_specs;
+        waiting_specs.reserve(static_cast<std::size_t>(config_.waiting_requests));
+        for (std::int32_t i = 0; i < config_.waiting_requests; ++i) {
+            std::vector<std::int32_t> tokens;
+            tokens.reserve(static_cast<std::size_t>(config_.context_tokens) +
+                           static_cast<std::size_t>(WaitingQueueConfig::kShortPrefillUncachedSuffixTokens));
+            tokens.insert(tokens.end(), shared.begin(), shared.end());
+            for (std::int32_t j = 0; j < WaitingQueueConfig::kShortPrefillUncachedSuffixTokens; ++j) {
+                tokens.push_back(next_token_++);
+            }
+            waiting_specs.push_back(RequestSpec{
+                .request_id = "waiting-" + std::to_string(i), .tokens = std::move(tokens), .max_new_tokens = 1});
+        }
+        scheduler_.SubmitRequests(waiting_specs);
+        ExecutionEvent bootstrap_waiting;
+        for (std::int32_t i = 0; i < config_.waiting_requests; ++i) {
+            bootstrap_waiting.With(pd::BootstrappedEvent{"waiting-" + std::to_string(i)});
+        }
+        scheduler_.Advance(std::move(bootstrap_waiting));
+        Require(scheduler_.WaitingSize() == static_cast<std::size_t>(config_.waiting_requests),
+                "all waiting requests must remain queued after submission");
+        Require(scheduler_.PrefillSize() == 1U, "resident prompt must be prefilling");
+    }
     WaitingQueueSample decodeOneRound(std::size_t expected_waiting) {
         WaitingQueueSample sample;
         ExecutionPlan plan;

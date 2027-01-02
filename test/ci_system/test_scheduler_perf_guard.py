@@ -84,6 +84,7 @@ def _results(
     host_mutate_16k: float = 1050.0,
     waiting_1024_admit: float = 100.0,
     waiting_1024_api: float = 1200.0,
+    waiting_short_prefill_yield_32k_step: float = 205.0,
     aged_512_admit: float = 105.0,
     hit_reacquire_64k_admit: float = 105.0,
     hit_reacquire_64k_step: float = 205.0,
@@ -119,6 +120,9 @@ def _results(
     results["host_stats_mutations_16k"]["mutate"] = host_mutate_16k
     results["waiting_full_slots_1024"]["admit"] = waiting_1024_admit
     results["waiting_full_slots_1024"]["api"] = waiting_1024_api
+    results["waiting_short_prefill_yield_32k"][
+        "step"
+    ] = waiting_short_prefill_yield_32k_step
     results["aged_cache_512_dspark"]["admit"] = aged_512_admit
     results["hit_reacquire_64k"]["admit"] = hit_reacquire_64k_admit
     results["hit_reacquire_64k"]["step"] = hit_reacquire_64k_step
@@ -556,6 +560,9 @@ fi
 if [ "$name" = "tokenspeed_scheduler_group_allocator_benchmark" ] && [ "$side" = "candidate" ]; then
   echo "0000000000005080 T tokenspeed::benchmark::RunGroupAllocatorStep(int)"
 fi
+if [ "$name" = "tokenspeed_scheduler_waiting_queue_benchmark" ] && [ "$side" = "candidate" ]; then
+  echo "0000000000005090 W tokenspeed::benchmark::WaitingQueueWorkload::RunShortPrefillYieldStep()"
+fi
 """,
     )
 
@@ -659,6 +666,7 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
         "forward_batch_",
         "block_pool_",
         "group_allocator_",
+        "waiting_short_prefill_yield_",
     ):
         bootstrapped = [
             item for item in report["comparisons"] if item["case"].startswith(prefix)
@@ -677,6 +685,13 @@ printf '  %d (50.00%%)  ???:tokenspeed::benchmark::RunBlockPoolReleaseStep(int) 
     assert _status(report, "hit_reacquire_step_vs_cache_size") == "passed"
     assert _status(report, "all_pinned_reject_vs_entries") == "passed"
     assert _status(report, "all_pinned_wt_reject_vs_entries") == "passed"
+    assert _status(report, "waiting_short_prefill_yield_vs_cached_prefix") == "passed"
+    assert not (
+        out_dir / "base" / "waiting_short_prefill_yield_4k-2.callgrind"
+    ).exists()
+    assert (
+        out_dir / "candidate" / "waiting_short_prefill_yield_32k-6.callgrind"
+    ).exists()
     assert not (out_dir / "base" / "aged_cache_128_dspark-1.callgrind").exists()
     assert not (out_dir / "base" / "host_stats_query_4k-1.callgrind").exists()
     assert not (out_dir / "base" / "gds_intervals_wb_64-2.callgrind").exists()
@@ -785,6 +800,9 @@ if [ "$name" = "tokenspeed_scheduler_block_pool_benchmark" ]; then
 fi
 if [ "$name" = "tokenspeed_scheduler_group_allocator_benchmark" ]; then
   echo "0000000000005080 T tokenspeed::benchmark::RunGroupAllocatorStep(int)"
+fi
+if [ "$name" = "tokenspeed_scheduler_waiting_queue_benchmark" ]; then
+  echo "0000000000005090 W tokenspeed::benchmark::WaitingQueueWorkload::RunShortPrefillYieldStep()"
 fi
 """,
     )

@@ -74,6 +74,14 @@ struct PrefillAdmission {
     bool chunk_gave_way{false};
 };
 
+struct CarryCacheState {
+    std::uint64_t cache_membership{0};
+    std::uint64_t pending_settlements{0};
+    std::uint64_t submit_epoch{0};
+
+    bool operator==(const CarryCacheState&) const = default;
+};
+
 // Borrowed for one round. Policies choose requests, quotas and stop conditions;
 // this context reuses existing prefix checks, serial admission and progress.
 // Normal selections resolve peer work and the prefill gate before probing
@@ -91,6 +99,14 @@ public:
     // the gate is closed and the policy must skip this candidate.
     virtual bool PrefillAllowed(const Request& request) const = 0;
     virtual std::int32_t EstimateRemaining(Request& request) = 0;
+    // Returns EstimateRemaining(request) when it is at most max_remaining, or
+    // std::nullopt otherwise. May reject prompts that cannot fit without
+    // walking their full cached prefix.
+    virtual std::optional<std::int32_t> EstimateRemainingWithin(Request& request, std::int32_t max_remaining) = 0;
+    // Monotonic cache and submission state observed by carry scans. While
+    // unchanged, no waiting prompt's cache hit can grow and no newly submitted
+    // request can reuse an old Request* address.
+    virtual CarryCacheState CarryState() const = 0;
     // Maximum tokens this holder can yield from the remaining round budget
     // while retaining its minimum aligned chunk and replay (at most the
     // configured prefill_chunk_yield_tokens; 0 if it fits or cannot yield).

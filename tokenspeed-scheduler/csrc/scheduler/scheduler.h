@@ -909,6 +909,8 @@ private:
         bool Eligible(const Request& request) const override;
         bool PrefillAllowed(const Request& request) const override;
         std::int32_t EstimateRemaining(Request& request) override;
+        std::optional<std::int32_t> EstimateRemainingWithin(Request& request, std::int32_t max_remaining) override;
+        CarryCacheState CarryState() const override;
         std::int32_t MaxYieldTokens(Request& holder) override;
         std::optional<std::int32_t> WholePromptTokens(Request& request, Request* resident_holder) override;
         PrefillAdmission Admit(const PrefillAllocation& allocation) override;
@@ -1038,6 +1040,7 @@ private:
     // slots before the sink's last reference can be destroyed.
     std::shared_ptr<CacheEventSink> cache_event_sink_;
     bool submitted_requests_{false};
+    std::uint64_t submitted_epoch_{0};
     ReqPoolAllocator req_pool_allocator_;
     DecodeSlotAllocator decode_slots_;
     // One slot per retracted request: the index of its slot-state blob in

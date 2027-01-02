@@ -564,16 +564,18 @@ next oldest gets its own allowance. Priority is reevaluated after each
 admission, including within one batch. Failed admissions and resident chunks
 do not count. On the P role, first admissions filling the budget a chunk
 leaves, and those it gave way to with chunk yielding, count toward the same
-allowance. The fill follows the ranking, and so honors the protected
-prompt: a chunk that keeps the head of line fills the budget it leaves from
-the new prompts the ranking still holds (for a resident's chunk, ranked
-after its admission, which publishes what its last chunk completed), in
-rank order, priority reevaluated after each admission, whether submitted
-before the chunk's prompt or after, with no probe limit. It skips a prompt
-whose ranked work exceeds the budget left or whose first chunk would not
-complete it, such as one cut at its junction, and stops at a full batch or
-the first capacity failure. Under
-`--prefill-scheduling-policy short-prefill-first`, the carry ranks all
+allowance.
+
+The fill follows the ranking, and so honors the protected prompt: a chunk that
+keeps the head of line fills the budget it leaves from the new prompts the
+ranking still holds (for a resident's chunk, ranked after its admission, which
+publishes what its last chunk completed), in rank order, priority reevaluated
+after each admission, whether submitted before the chunk's prompt or after,
+with no probe limit. It skips a prompt whose ranked work exceeds the budget
+left or whose first chunk would not complete it, such as one cut at its
+junction, and stops at a full batch or the first capacity failure.
+
+Under `--prefill-scheduling-policy short-prefill-first`, the carry ranks all
 eligible waiting prompts without the eight-probe FIFO cap, whether submitted
 before or after the chunk's prompt, and skips carry construction for a new
 holder whose uncached suffix plus replay already fits the remaining token
@@ -590,21 +592,28 @@ priority before younger carries run; capacity failures on non-priority carries
 still end the carry and skip the fill. Under `bypass` aging, if a carried
 admission brings the oldest waiting prompt to the eight-bypass threshold and
 it fits the remaining budget, the carry hands the remaining budget to the
-ranked fill immediately. It caps the packed carry to what the holder can
-actually yield while retaining its minimum aligned chunk and replay, and
-probes whole-prompt eligibility only while remaining work fits that remaining
-yield budget, reusing the ranked short list and whole-prompt estimates across
-rejected new-holder attempts while the cache and budget are unchanged
-(excluding candidates removed from selection, and invalidating and refreshing
-remaining work after any admission); for a resident chunk, those pre-admission
-estimates are not reused by the post-admission fill, which re-ranks after
-publication. A protected prompt the carry passes over can still fill the
-budget the chunk leaves.
+ranked fill immediately.
+
+The carry caps what it packs to what the holder can actually yield while
+retaining its minimum aligned chunk and replay, and probes whole-prompt
+eligibility only while remaining work fits that remaining yield budget. Across
+rejected new-holder attempts within a round, it reuses the ranked short list
+and whole-prompt estimates while the cache and budget are unchanged (excluding
+candidates removed from selection, and invalidating and refreshing remaining
+work after any admission); for a resident chunk, those pre-admission estimates
+are not reused by the post-admission fill, which re-ranks after publication.
+To avoid walking long cached prefixes on prompts that cannot fit the yield
+budget, bounded carry estimation checks in O(1) whether prefix-closed groups
+can reach the minimum required hit before running a full prefix probe, and an
+empty resident carry scan is memoized across rounds while the cache state,
+waiting set, and yield/page bounds are unchanged. A protected prompt the carry
+passes over can still fill the budget the chunk leaves.
+
 On the fused role, a first admission granted after capacity retraction also
-counts; a resident chunk granted capacity does not.
-Priority cannot bypass resource or transfer dependencies. In the new-prompt
-phase an inadmissible protected prompt does not block other admissible
-requests; in a fill, its capacity failure ends the fill, as any prompt's does.
+counts; a resident chunk granted capacity does not. Priority cannot bypass
+resource or transfer dependencies. In the new-prompt phase an inadmissible
+protected prompt does not block other admissible requests; in a fill, its
+capacity failure ends the fill, as any prompt's does.
 
 With `--short-prefill-aging wait-rounds`, each waiting prompt ages once per
 local prefill scheduling opportunity. The scheduler counts the round before
@@ -647,10 +656,13 @@ disabled, there are no extra prefix probes for ranking or bypass counts.
 When the new-prompt phase runs with the option enabled, ranking probes every
 eligible submitted candidate, without a fixed scan window; so do a resident
 chunk's carry (before admission, when chunk yield is enabled) and fill (after
-admission) on the P role. This finds
-short work beyond the front of a deep queue, but adds prefix-index lookup
-cost on each such round. Request hashes and keys are reused; cache matches are not
-cached across rounds because publication, eviction and transfers can change them.
+admission) on the P role, with carry rejecting uncarryable prompts in O(1)
+under prefix-closed groups and memoizing an empty resident carry scan while
+cache membership, pending eviction settlements, submitted requests, and
+yield/page bounds stay unchanged. This finds short work beyond the front of a
+deep queue while avoiding repeated full-prefix scans when nothing can carry.
+Request hashes and keys are reused; positive cache matches are not cached
+across rounds because publication, eviction and transfers can change them.
 
 <a id="12-state-groups-two-slots-natural-checkpoints"></a>
 ### 1.2 State groups: two slots, natural checkpoints
