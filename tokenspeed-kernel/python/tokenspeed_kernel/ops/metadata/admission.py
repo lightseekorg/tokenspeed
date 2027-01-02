@@ -20,7 +20,9 @@
 
 """Fused device operations for request and token metadata at admission."""
 
+from collections.abc import Callable
 from itertools import accumulate
+from typing import NamedTuple
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
@@ -157,6 +159,270 @@ def ascend_triton_bind_stop_rows(slots, criteria, token_ids, token_limits):
             data, token_ids, token_limits, n, width, triton.next_power_of_2(width)
         )
     return data[0]
+
+
+DraftHandoff = Callable[[torch.Tensor, list[int]], torch.Tensor]
+
+
+class SparseDraftRows(NamedTuple):
+    """Chain probabilities and token IDs [pool, steps, K], with per-node
+    step and lane indices [pool, steps + 1] including the anchor.
+    """
+
+    probs: torch.Tensor
+    ids: torch.Tensor
+    slot: torch.Tensor
+    pos: torch.Tensor
+
+
+DraftProposals = (
+    torch.Tensor
+    | SparseDraftRows
+    | Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    | None
+)
+
+_HANDOFF_SIGNATURES = format_signatures("window", "dense", {torch.int32, torch.int64})
+
+
+def invalid_draft_rows(
+    slots: torch.Tensor,
+    candidates: torch.Tensor,
+    samples: torch.Tensor,
+    proposals: DraftProposals,
+    *,
+    vocab: int,
+    start: int,
+) -> torch.Tensor:
+    """Check recorded draws without consuming them, for export and handoff.
+
+    Args:
+        slots: Request pool indices in batch order.
+        candidates: Target token IDs by batch row and proposal step.
+        samples: Recorded draws by pool slot and step.
+        proposals: Dense rows, sparse rows, a verifier's mass lookup, or
+            None for deterministic point proposals.
+        vocab: Global target vocabulary size.
+        start: First token ID owned by a dense shard.
+
+    Returns:
+        One failure bit per batch row. Each dense shard checks its own columns.
+    """
+    valid = (candidates >= 0) & (candidates < vocab)
+    valid &= candidates == samples.index_select(0, slots)
+    if proposals is None:
+        return ~valid.all(dim=1)
+    if callable(proposals):
+        mass = proposals(slots, candidates)
+        valid &= (mass > 0) & (mass <= 1)
+    else:
+        steps = torch.arange(candidates.shape[1], device=candidates.device)
+        if isinstance(proposals, SparseDraftRows):
+            lanes = proposals.pos[slots, 1:].long()
+            safe = lanes.clamp(0, proposals.probs.shape[2] - 1)
+            index = (slots[:, None], steps, safe)
+            valid &= (proposals.slot[slots, 1:] == steps) & (safe == lanes)
+            valid &= proposals.ids[index] == candidates
+            mass = proposals.probs[index]
+            valid &= (mass > 0) & (mass <= 1)
+        else:
+            columns = proposals.shape[-1]
+            local = candidates.long() - start
+            mass = proposals[slots[:, None], steps, local.clamp(0, columns - 1)]
+            has_mass = (mass > 0) & (mass <= 1)
+            if columns != vocab:
+                has_mass |= (local < 0) | (local >= columns)
+            valid &= has_mass
+    return ~valid.all(dim=1)
+
+
+@register_kernel(
+    "metadata",
+    "prepare_draft_handoff",
+    name="torch_prepare_draft_handoff",
+    solution="torch",
+    signatures=_HANDOFF_SIGNATURES,
+    priority=Priority.REFERENCE,
+)
+def torch_prepare_draft_handoff(
+    window, samples, proposals, ready, stopped, vocab, start
+) -> DraftHandoff:
+    """Bind the tensor implementation for the same explicit chain operation."""
+    device = window.device
+
+    def consume(slots: torch.Tensor, anchors: list[int]) -> torch.Tensor:
+        _check_handoff_slots(slots, anchors, device)
+        # Select on the host so a mixed batch never needs a device nonzero.
+        explicit = [(i, token) for i, token in enumerate(anchors) if token != -1]
+        failures = torch.zeros_like(slots, dtype=torch.bool)
+        if not explicit:
+            return failures
+        packet = torch.tensor(
+            explicit, dtype=torch.int32, device="cpu", pin_memory=device.type != "cpu"
+        )
+        rows, ids = packet.to(device, non_blocking=True).unbind(1)
+        # index_fill_ requires int64 even when the caller supplied int32 slots.
+        selected = slots.index_select(0, rows).long()
+        original = window.index_select(0, selected)
+        bad = ~ready.index_select(0, selected) | (ids != original[:, 0])
+        bad |= invalid_draft_rows(
+            selected, original[:, 1:], samples, proposals, vocab=vocab, start=start
+        )
+        failures[rows] = bad & ~stopped.index_select(0, selected)
+        samples.index_fill_(0, selected, -2)
+        window[selected, 0] = ids.to(window.dtype)
+        ready.index_fill_(0, selected, False)
+        return failures
+
+    return consume
+
+
+def _check_handoff_slots(slots, anchors, device):
+    if slots.shape != (len(anchors),) or slots.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Draft handoff needs one integer slot per anchor")
+    if slots.device != device:
+        raise ValueError("Draft handoff tensors must share a device")
+
+
+class _DraftView(NamedTuple):
+    """Pass strides and sliced tensor addresses without specializing on them."""
+
+    data: torch.Tensor
+    strides: tuple[int, ...]
+    __triton_do_not_specialize__ = ("data", "strides")
+
+
+@triton.jit
+def _row(view, slot):
+    return view.data + slot * view.strides[0]
+
+
+@triton.jit
+def _proposal_ptr(view, slot, step, column):
+    return _row(view, slot) + step * view.strides[1] + column * view.strides[2]
+
+
+@triton.jit(do_not_specialize=["pool_size", "vocab", "start", "columns"])
+def _consume_draft_handoff(
+    Slots,
+    Anchors,
+    Window,
+    Samples,
+    Probs,
+    SparseIds,
+    SparseSlot,
+    SparsePos,
+    Ready,
+    Stopped,
+    Invalid,
+    pool_size,
+    vocab,
+    start,
+    columns,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    anchor = tl.load(Anchors + row)
+    if anchor == -1:
+        tl.store(Invalid + row, False)
+        return
+    slot = tl.load(_row(Slots, row)).to(tl.int64)
+    if (slot < 0) | (slot >= pool_size):
+        tl.store(Invalid + row, True)
+        return
+    token_base = _row(Window, slot)
+    step = tl.arange(0, BLOCK).to(tl.int64)
+    live = step < WIDTH - 1
+    draws = _row(Samples, slot) + step * Samples.strides[1]
+    token = tl.load(token_base + (step + 1) * Window.strides[1], live, 0)
+    sampled = tl.load(draws, live, -1)
+    valid = (token >= 0) & (token < vocab) & (token == sampled)
+    if Probs is not None:
+        if SparseIds is not None:
+            owner = tl.load(
+                _row(SparseSlot, slot) + (step + 1) * SparseSlot.strides[1], live, -1
+            )
+            lane = tl.load(
+                _row(SparsePos, slot) + (step + 1) * SparsePos.strides[1], live, -1
+            ).to(tl.int64)
+            owned = (owner == step) & (lane >= 0) & (lane < columns)
+            column = tl.where(owned, lane, 0)
+            recorded = tl.load(
+                _proposal_ptr(SparseIds, slot, step, column), live & owned, -1
+            )
+            valid &= owned & (recorded == token)
+        else:
+            # Only the owning vocabulary shard checks a dense probability.
+            local = token.to(tl.int64) - start
+            owned = (local >= 0) & (local < columns)
+            column = tl.where(owned, local, 0)
+        mass = tl.load(_proposal_ptr(Probs, slot, step, column), live & owned, 1.0)
+        valid &= (mass > 0.0) & (mass <= 1.0)
+    bad = tl.max((live & ~valid).to(tl.int32), 0) != 0
+    bad |= (anchor != tl.load(token_base)) | ~tl.load(_row(Ready, slot))
+    tl.store(Invalid + row, bad & ~tl.load(_row(Stopped, slot)))
+    tl.store(draws, -2, live)
+    tl.store(token_base, anchor)
+    tl.store(_row(Ready, slot), False)
+
+
+@register_kernel(
+    "metadata",
+    "prepare_draft_handoff",
+    name="triton_prepare_draft_handoff",
+    solution="triton",
+    signatures=_HANDOFF_SIGNATURES,
+    capability=CapabilityRequirement(vendors=frozenset({"nvidia", "amd"})),
+    priority=Priority.PORTABLE,
+)
+def triton_prepare_draft_handoff(
+    window, samples, proposals, ready, stopped, vocab, start
+) -> DraftHandoff:
+    """Bind the existing slot tables once. Only slots and anchors vary per call."""
+    pool, width = window.shape
+    device = window.device
+    sparse = isinstance(proposals, SparseDraftRows)
+    probs = proposals.probs if sparse else proposals
+
+    def view(t):
+        return _DraftView(t, t.stride())
+
+    tables = (
+        view(window),
+        view(samples),
+        view(probs) if probs is not None else None,
+        view(proposals.ids) if sparse else None,
+        view(proposals.slot) if sparse else None,
+        view(proposals.pos) if sparse else None,
+        view(ready),
+        view(stopped),
+    )
+    columns = probs.shape[2] if probs is not None else 0
+    block = triton.next_power_of_2(max(1, width - 1))
+
+    def consume(slots: torch.Tensor, anchors: list[int]) -> torch.Tensor:
+        _check_handoff_slots(slots, anchors, device)
+        invalid = torch.empty_like(slots, dtype=torch.bool)
+        if not slots.numel():
+            return invalid
+        host = torch.tensor(anchors, dtype=torch.int32, device="cpu", pin_memory=True)
+        _consume_draft_handoff[(slots.numel(),)](
+            view(slots),
+            host.to(device, non_blocking=True),
+            *tables,
+            invalid,
+            pool,
+            vocab,
+            start,
+            columns,
+            width,
+            block,
+            num_warps=1,
+        )
+        return invalid
+
+    return consume
 
 
 @triton.jit(

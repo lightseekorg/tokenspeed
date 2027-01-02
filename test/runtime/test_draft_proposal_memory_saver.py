@@ -173,6 +173,15 @@ def _check_on_cuda():
     ]
     snapshots = [(t, t.data_ptr(), t.cpu()) for t in retained]
     for _ in range(3):
+        states.future_input_map[1, 0] = 3
+        states.future_input_map[1, 1:].copy_(output[0])
+        states.spec_candidates_ready[1] = True
+        assert buffers._prepare_decode_handoff(
+            states, buffers.req_pool_indices_buf[:1], [3], 0
+        ).tolist() == [False]
+        assert states.draft_sample_ids[1].tolist() == [-2] * (width - 1)
+        graph.replay()
+        torch.cuda.synchronize()
         gc.collect()
         torch.cuda.empty_cache()
         saver.pause(tag="cuda_graph")

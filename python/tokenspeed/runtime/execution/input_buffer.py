@@ -1183,91 +1183,64 @@ class InputBuffers:
         num_extends: int,
     ) -> torch.Tensor | None:
         """Apply explicit anchors and check recorded proposals before clamping IDs."""
-        count = slots.numel()
-        chain = runtime_states.draft_sample_ids is not None
-        rows = None
+        if decode_input_ids is not None and len(decode_input_ids) != slots.numel():
+            raise RuntimeError(
+                f"decode_input_ids length mismatch: got {len(decode_input_ids)}, expected {slots.numel()}"
+            )
+        if runtime_states.uses_explicit_chain_handoff:
+            if decode_input_ids is None or all(
+                token == -1 for token in decode_input_ids
+            ):
+                return None
+            return runtime_states.consume_draft_handoff(slots, decode_input_ids)
+
+        return self._prepare_decode_bootstrap(
+            runtime_states, slots, decode_input_ids, num_extends
+        )
+
+    def _prepare_decode_bootstrap(
+        self,
+        runtime_states: RuntimeStates,
+        slots: torch.Tensor,
+        decode_input_ids: list[int] | None,
+        num_extends: int,
+    ) -> torch.Tensor | None:
+        """Validate local drafts and bootstrap rows that can start without candidates."""
         ids = None
         if decode_input_ids is not None:
-            if len(decode_input_ids) != count:
-                raise RuntimeError(
-                    f"decode_input_ids length mismatch: got {len(decode_input_ids)}, expected {count}"
-                )
-            # The host knows which rows came from PD or restore. Pack their
-            # indices with the anchors to keep one H2D and avoid GPU nonzero.
-            if (
-                chain
-                and not runtime_states.context_only_prefill
-                and not runtime_states.validate_local_drafts
-                and -1 in decode_input_ids
-            ):
-                explicit = [
-                    (i, token)
-                    for i, token in enumerate(decode_input_ids)
-                    if token != -1
-                ]
-                if not explicit:
-                    return None
-                packed = torch.tensor(
-                    explicit, dtype=torch.int32, device="cpu", pin_memory=True
-                )
-                rows, ids = packed.to(slots.device, non_blocking=True).unbind(1)
-                slots = slots.index_select(0, rows)
-            else:
-                ids = torch.tensor(
-                    decode_input_ids, dtype=torch.int32, device="cpu", pin_memory=True
-                ).to(slots.device, non_blocking=True)
+            ids = torch.tensor(
+                decode_input_ids, dtype=torch.int32, device="cpu", pin_memory=True
+            ).to(slots.device, non_blocking=True)
 
         ready = runtime_states.spec_candidates_ready.index_select(0, slots)
-        window = runtime_states.future_input_map
         force_single = None
         invalid = None
-        if chain:
-            # Compare the original anchor before an explicit input replaces it.
-            proposals = window.index_select(0, slots)
+        if runtime_states.draft_sample_ids is None or not (
+            runtime_states.context_only_prefill or runtime_states.validate_local_drafts
+        ):
+            assert ids is not None
+            force_single = (ids != -1) & ~ready
+        else:
+            # Context-only prefill allows a missing draw exactly once, including
+            # on local rows. Compare the original anchor before replacing it.
+            proposals = runtime_states.future_input_map.index_select(0, slots)
             invalid = ~ready | runtime_states.invalid_draft_rows(
                 slots, proposals[:, 1:]
             )
             if ids is not None:
                 invalid |= (ids != -1) & (ids != proposals[:, 0])
             if runtime_states.context_only_prefill:
-                # A fused context-only prefill can bootstrap without an explicit ID.
                 force_single = ~ready & runtime_states.context_bootstrap_rows(slots)
                 invalid &= ~force_single
             invalid &= ~runtime_states.stopped.index_select(0, slots)
             runtime_states.consume_draft_samples(slots)
-            if rows is not None:
-                failures = invalid.new_zeros(count)
-                failures[rows] = invalid
-                invalid = failures
-        else:
-            assert ids is not None
-            force_single = (ids != -1) & ~ready
 
         if force_single is not None:
-            self.force_single_token_verify_buf[num_extends : num_extends + count].copy_(
-                force_single
-            )
+            self.force_single_token_verify_buf[
+                num_extends : num_extends + slots.numel()
+            ].copy_(force_single)
         if ids is not None:
-            ids = torch.where(ids != -1, ids, window[slots, 0])
-            if force_single is not None:
-                # A bootstrap without candidates still feeds a full target window.
-                # Fill the tail with valid IDs and consume only one target token.
-                if window.shape[1] > 1:
-                    window[slots, 1:] = torch.where(
-                        force_single[:, None], ids[:, None], window[slots, 1:]
-                    )
-                if runtime_states.future_parent_map is not None:
-                    parents = runtime_states.future_parent_map
-                    parents[slots] = torch.where(
-                        force_single[:, None],
-                        runtime_states.chain_parents,
-                        parents[slots],
-                    )
-                if runtime_states.future_draft_q is not None:
-                    lanes = runtime_states.future_draft_q.slot
-                    lanes[slots] = torch.where(force_single[:, None], -1, lanes[slots])
-            window[slots, 0] = ids
-            runtime_states.spec_candidates_ready.index_fill_(0, slots, False)
+            runtime_states.apply_bootstrap_anchors(slots, ids, force_single)
         return invalid
 
     @nvtx_range("input_prep_load", color="cyan")

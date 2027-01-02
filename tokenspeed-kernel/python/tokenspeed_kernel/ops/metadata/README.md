@@ -155,3 +155,10 @@ are unique. Repeated trailing graph padding writes only the sink slot.
 The writes complete together at the existing stream boundary. The bit
 does not synchronize other streams. Invalid token IDs stay intact so a
 handoff can detect them. Dense proposals keep their own draw records.
+
+## Chain proposal handoff
+
+`prepare_draft_handoff` binds the proposal tables and selects an implementation
+at startup. CUDA and ROCm use one Triton launch for dense, point and sparse
+chains. The Torch reference also handles verifier-owned probability lookups.
+Both consume only rows with an explicit anchor and return one failure bit per row.

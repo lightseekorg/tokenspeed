@@ -36,7 +36,10 @@ from tokenspeed_kernel._triton import tl, triton
 __all__ = ["commit_drafted_rows"]
 
 
-@triton.jit(do_not_specialize=["vocab_size"])
+@triton.jit(
+    do_not_specialize=["vocab_size"],
+    do_not_specialize_on_alignment=["ids_ptr", "slots_ptr"],
+)
 def _commit_drafted_rows_kernel(
     ids_ptr,
     slots_ptr,
