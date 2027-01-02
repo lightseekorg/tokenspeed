@@ -536,10 +536,11 @@ def _below(m: tuple, a: tuple, b: tuple) -> bool:
 def _knee(nodes: list[tuple], i: int) -> bool:
     """Whether the ``i``-th of ``nodes`` is between the lines of the two keys
     before it and the two after it (past them), within twice
-    ``_OFF_NEIGHBOURS`` of each (of the larger of the two values, as a line
-    past its keys carries their noise further), and not below the key before
-    it by more than ``_OFF_NEIGHBOURS``, at every anchor context, as a
-    roofline's knee is."""
+    ``_OFF_NEIGHBOURS`` of the line before it, and of the line after it over
+    the larger of the two values (that rising line, read back past its keys,
+    carries their noise further), and not below the key before it by more
+    than ``_OFF_NEIGHBOURS``, at every anchor context, as a roofline's knee
+    is."""
     if not 2 <= i < len(nodes) - 2:
         return False
     key, ys = nodes[i]
@@ -547,7 +548,10 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     return all(
         min(l, r) <= y <= max(l, r)
         and y >= p * (1 - _OFF_NEIGHBOURS)
-        and all(s > 0 and abs(y - s) <= 2 * _OFF_NEIGHBOURS * max(y, s) for s in (l, r))
+        and l > 0
+        and abs(y / l - 1) <= 2 * _OFF_NEIGHBOURS
+        and r > 0
+        and abs(y - r) <= 2 * _OFF_NEIGHBOURS * max(y, r)
         for y, p, l, r in zip(ys, nodes[i - 1][1], left, right)
     )
 
