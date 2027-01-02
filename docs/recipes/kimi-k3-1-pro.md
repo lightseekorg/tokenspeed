@@ -168,8 +168,9 @@ Select the **DSpark draft** or **DFlash2 draft** configuration, and then your
 **Multimodal requests** defaults to **On**, which adds
 `--mm-encoder-tp-mode data` to run the vision encoder at TP1 on each rank while
 the language model stays at TP8. Select **Off** for text-only serving with
-`--language-model-only`. Install `ffmpeg` before serving multimodal requests.
-The concurrency option applies the rows of the following table:
+`--language-model-only`. Static images need no `ffmpeg`; video and some audio
+formats require it. The concurrency option applies the rows of the following
+table:
 
 | Concurrency | KVP / DCP | `--max-num-seqs` | DSpark drafts | DFlash2 drafts | `--prefill-decode-interval` | `--prefill-decode-min-interval` | Other |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
