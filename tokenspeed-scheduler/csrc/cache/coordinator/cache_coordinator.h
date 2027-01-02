@@ -606,7 +606,7 @@ public:
     std::vector<ContentHash> RefreshBoundaryRoutes(bool disk_enabled);
     BoundaryEventStatus BoundaryEventStatusFor(const CacheKey& boundary, std::int32_t tail_tokens) const;
     PerGroupBoundaryStatus PerGroupBoundaryStatusFor(const CacheKey& boundary, std::int32_t tail_tokens,
-                                                     bool disk_enabled) const;
+                                                     std::int32_t page_depth, bool disk_enabled) const;
     // Whether `content_hash` currently has a resident entry on Host or Disk.
     bool HasLowerTierBoundary(const ContentHash& content_hash) const;
     // Drains pending route changes for standalone queries. Do not interleave with DrainKvEventBatch.
@@ -661,6 +661,8 @@ private:
             stack.clear();
         }
     };
+    bool swaGroupCoversTier(const BoundaryTree::Node& node, std::size_t g, std::size_t tier, std::int32_t tail_tokens,
+                            std::int32_t page_depth) const;
     template <bool TrackStats>
     std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
 

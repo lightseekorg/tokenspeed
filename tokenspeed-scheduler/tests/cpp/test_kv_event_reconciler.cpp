@@ -965,5 +965,87 @@ TEST_CASE("KvEventReconcilerTest.PerGroupDiskRouteToggleAndMultiTierTracking") {
     }
 }
 
+TEST_CASE("KvEventReconcilerTest.PerGroupSwaPartialHostEvictionWithdrawsHostWhileKeepingDisk") {
+    // Prefix granularity = 4, SWA block granularity = 2 -> 2 SWA sub-blocks per
+    // page (window = 8, sink = 2). Evicting ONE of the 2 required SWA sub-blocks
+    // at the tip from Host must withdraw Host SWA while Disk SWA stays published.
+    constexpr std::int32_t kPage4 = 4;
+    BlockPool device_pool(24, {1, 2});
+    BlockPool host_pool(24, {1, 2});
+    BlockPool disk_pool(24, {1, 2});
+    const std::array specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage4},
+        CacheGroupSpec{.attn_kind = AttnKind::kSlidingWindow,
+                       .sliding_window = 8,
+                       .sink_tokens = 2,
+                       .cache_blocks_per_lcm_block = 2,
+                       .block_granularity = 2},
+    };
+    auto coordinator = MakeCoordinator(specs, kPage4, device_pool, /*enable_l3_storage=*/false, &host_pool, &disk_pool,
+                                       /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                       /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+    KvEventReconciler reconciler{coordinator, kPage4, /*enabled=*/true, /*per_group_events=*/true};
+    REQUIRE(reconciler.PerGroupActive());
+
+    Request req(RequestSpec{.request_id = "swa_partial", .tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}}, kPage4,
+                /*awaits_bootstrap=*/false);
+    const std::span<const std::string> hashes = req.PromptPrefixHashes();
+    REQUIRE(hashes.size() == 3u);
+    reconciler.RegisterPrefixPages(req, hashes, 0, 3);
+
+    // Populate Full (1 block/page) and SWA (2 blocks/page on pages 1..2, sink offset 0 on page 0)
+    // on both Host and Disk.
+    for (std::size_t p = 0; p < 3; ++p) {
+        const ContentHash h{hashes[p]};
+        const CacheKey full_key{.group_id = 0, .content_hash = h, .page_offset = 0};
+        CacheBlockRef host_f = coordinator.Host().AcquireHostBlock(0, 0);
+        REQUIRE(host_f);
+        coordinator.Host().CacheHostBlock(host_f, full_key, std::nullopt);
+        const auto host_f_entry = coordinator.Store().Groups()[0].Index().Inspect(host_pool, full_key);
+        REQUIRE(host_f_entry.has_value());
+        const std::array<std::uint32_t, 1> g0{0};
+        const std::array<std::int32_t, 1> b0{0};
+        auto disk_f = coordinator.Disk().AcquireDiskBlocks(g0, b0);
+        REQUIRE(disk_f.allocated == 1u);
+        coordinator.Disk().CacheDiskBlock(disk_f.blocks[0], full_key, host_f_entry->metadata);
+
+        const std::vector<std::int32_t> offsets =
+            (p == 0) ? std::vector<std::int32_t>{0} : std::vector<std::int32_t>{0, 1};
+        for (const std::int32_t off : offsets) {
+            const CacheKey swa_key{.group_id = 1, .content_hash = h, .page_offset = off};
+            CacheBlockRef host_s = coordinator.Host().AcquireHostBlock(1, 0);
+            REQUIRE(host_s);
+            coordinator.Host().CacheHostBlock(host_s, swa_key, std::nullopt);
+            const auto host_s_entry = coordinator.Store().Groups()[1].Index().Inspect(host_pool, swa_key);
+            REQUIRE(host_s_entry.has_value());
+            const std::array<std::uint32_t, 1> g1{1};
+            auto disk_s = coordinator.Disk().AcquireDiskBlocks(g1, b0);
+            REQUIRE(disk_s.allocated == 1u);
+            coordinator.Disk().CacheDiskBlock(disk_s.blocks[0], swa_key, host_s_entry->metadata);
+        }
+    }
+
+    const KvEventBatch initial = reconciler.DrainBatch(/*disk_routes_enabled=*/true);
+    // All 3 Full pages on Host+Disk (6) + SWA pages 1..2 on Host+Disk (4) = 10 stores (page 0 has no linked children).
+    REQUIRE(initial.Size() >= 10u);
+
+    // Evict ONLY ONE of the two required SWA sub-blocks at tip page 2 from Host.
+    const CacheKey tip_swa_off0{.group_id = 1, .content_hash = ContentHash{hashes[2]}, .page_offset = 0};
+    const auto tip_entry = coordinator.Store().Groups()[1].Index().Inspect(host_pool, tip_swa_off0);
+    REQUIRE(tip_entry.has_value());
+    REQUIRE(coordinator.Store().Groups()[1].Index().Evict(host_pool, tip_entry->location).has_value());
+
+    const KvEventBatch after_partial = reconciler.DrainBatch(/*disk_routes_enabled=*/true);
+    REQUIRE(after_partial.Size() == 1u);
+    const auto partial_events = after_partial.ToEvents();
+    const auto& removed = std::get<KvBlockRemovedEvent>(partial_events[0]);
+    CHECK(removed.group_idx == 1u);
+    CHECK(removed.medium == KvEventMedium::kHost);
+    const std::uint64_t h0 = HashKvBlock(std::array<std::int32_t, 4>{1, 2, 3, 4}, std::nullopt);
+    const std::uint64_t h1 = HashKvBlock(std::array<std::int32_t, 4>{5, 6, 7, 8}, h0);
+    const std::uint64_t h2 = HashKvBlock(std::array<std::int32_t, 4>{9, 10, 11, 12}, h1);
+    CHECK(removed.block_hashes == std::vector<std::uint64_t>{h2});
+}
+
 }  // namespace
 }  // namespace tokenspeed::test

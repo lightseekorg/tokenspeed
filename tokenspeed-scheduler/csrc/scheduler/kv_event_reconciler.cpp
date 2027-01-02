@@ -170,7 +170,8 @@ KvEventBatch KvEventReconciler::drainPerGroupBatch(bool disk_routes_enabled) {
                                      ? static_cast<std::int32_t>(descriptor_tokens)
                                      : 0;
         const CacheKey boundary_key{.content_hash = event_boundary->content_hash};
-        const auto status = coordinator_.PerGroupBoundaryStatusFor(boundary_key, tail_tokens, disk_routes_enabled);
+        const auto status = coordinator_.PerGroupBoundaryStatusFor(boundary_key, tail_tokens, event_boundary->depth,
+                                                                   disk_routes_enabled);
         if (status.group_resident_bits != event_boundary->published_groups) {
             const std::uint64_t any_bits =
                 status.group_resident_bits[0] | status.group_resident_bits[1] | status.group_resident_bits[2];

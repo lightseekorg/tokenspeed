@@ -748,11 +748,31 @@ KvEventBatch PerGroupKvEventView::ApplyMutations(std::span<const KvEventGroupMut
                 node->visible_bits[kHost] & parent_any_mask,
                 node->visible_bits[kDisk] & parent_any_mask,
             };
+            const bool parent_visited = (parent != nullptr && parent->visited_round == round_);
+            const bool parent_swapped_dev = parent_visited && (parent->was_visible_bits[kDev] != 0ULL) &&
+                                            ((parent->was_visible_bits[kDev] & parent->visible_bits[kDev]) == 0ULL) &&
+                                            (parent->visible_bits[kDev] != 0ULL);
+            const std::uint64_t parent_was_any =
+                parent_visited ? (parent->was_visible_bits[kDev] | parent->was_visible_bits[kHost] |
+                                  parent->was_visible_bits[kDisk])
+                               : 0ULL;
+            const std::uint64_t parent_now_any =
+                parent_visited
+                    ? (parent->visible_bits[kDev] | parent->visible_bits[kHost] | parent->visible_bits[kDisk])
+                    : 0ULL;
+            const std::uint64_t parent_staying_any =
+                parent_visited ? ((parent->was_visible_bits[kDev] & parent->visible_bits[kDev]) |
+                                  (parent->was_visible_bits[kHost] & parent->visible_bits[kHost]) |
+                                  (parent->was_visible_bits[kDisk] & parent->visible_bits[kDisk]))
+                               : 0ULL;
+            const bool parent_swapped_any =
+                (parent_was_any != 0ULL) && (parent_staying_any == 0ULL) && (parent_now_any != 0ULL);
             const bool parent_reanchored_dev =
-                (parent != nullptr && parent->visited_round == round_) && (parent->reanchor_bits[kDev] != 0ULL);
+                parent_visited && ((parent->reanchor_bits[kDev] != 0ULL) || parent_swapped_dev);
             const bool parent_reanchored_any =
-                (parent != nullptr && parent->visited_round == round_) &&
-                ((parent->reanchor_bits[kDev] | parent->reanchor_bits[kHost] | parent->reanchor_bits[kDisk]) != 0ULL);
+                parent_visited && (((parent->reanchor_bits[kDev] | parent->reanchor_bits[kHost] |
+                                     parent->reanchor_bits[kDisk]) != 0ULL) ||
+                                   parent_swapped_any);
             const std::array<std::uint64_t, kNumKvEventMedia> inherited_reanchor{
                 parent_reanchored_dev ? next_with_parent[kDev] : 0ULL,
                 parent_reanchored_any ? next_with_parent[kHost] : 0ULL,
@@ -820,10 +840,21 @@ KvEventBatch PerGroupKvEventView::ApplyMutations(std::span<const KvEventGroupMut
         }
     }
 
-    std::sort(removed_.begin(), removed_.end(), [](const PendingEvent& a, const PendingEvent& b) {
-        return std::tie(a.depth, a.spec_rank, a.group_idx, a.medium, a.hash) >
-               std::tie(b.depth, b.spec_rank, b.group_idx, b.medium, b.hash);
-    });
+    if (main_mask_ != 0) {
+        // Hybrid layouts: withdraw every non-main group (`Mamba -> SWA`)
+        // before `Main` while keeping each group strictly leaf-first.
+        std::sort(removed_.begin(), removed_.end(), [](const PendingEvent& a, const PendingEvent& b) {
+            return std::tie(a.spec_rank, a.depth, a.group_idx, a.medium, a.hash) >
+                   std::tie(b.spec_rank, b.depth, b.group_idx, b.medium, b.hash);
+        });
+    } else {
+        // No-main layouts: withdraw strictly leaf-first across groups sharing
+        // the prefix tree (`Mamba -> SWA` at each depth).
+        std::sort(removed_.begin(), removed_.end(), [](const PendingEvent& a, const PendingEvent& b) {
+            return std::tie(a.depth, a.spec_rank, a.group_idx, a.medium, a.hash) >
+                   std::tie(b.depth, b.spec_rank, b.group_idx, b.medium, b.hash);
+        });
+    }
     std::sort(stored_.begin(), stored_.end(), [](const PendingEvent& a, const PendingEvent& b) {
         return std::tie(a.depth, a.spec_rank, a.group_idx, a.medium, a.hash) <
                std::tie(b.depth, b.spec_rank, b.group_idx, b.medium, b.hash);

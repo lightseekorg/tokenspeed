@@ -371,8 +371,96 @@ CacheCoordinator::BoundaryEventStatus CacheCoordinator::BoundaryEventStatusFor(c
     return status;
 }
 
+bool CacheCoordinator::swaGroupCoversTier(const BoundaryTree::Node& node, std::size_t g, std::size_t tier,
+                                          std::int32_t tail_tokens, std::int32_t page_depth) const {
+    const std::int32_t count = node.GroupEntries(g, tier);
+    if (count <= 0) return false;
+    const std::int32_t expected = store_.ExpectedBoundaryKeysForGroup(g, tail_tokens);
+    if (expected <= 0) return false;
+    // Fast path: 1:1 granularity or all expected sub-blocks present on `tier`.
+    if (count >= expected) return true;
+
+    const BlockPool* pool = tier == BoundaryTree::kDevice
+                                ? &store_.DevicePool()
+                                : (tier == BoundaryTree::kHost ? store_.HostPool() : store_.DiskPool());
+    if (pool == nullptr) return false;
+
+    const auto group_id = static_cast<std::int32_t>(g);
+    const std::int32_t page_gran = store_.PrefixGranularity();
+    const std::int32_t block_gran = store_.Groups()[g].Spec().block_granularity;
+    const std::int32_t page_tokens = tail_tokens > 0 ? tail_tokens : page_gran;
+    const std::int32_t boundary_tokens =
+        node.boundary_tokens > 0 ? node.boundary_tokens : (page_depth * page_gran + page_tokens);
+    const std::int32_t page_start_block = (boundary_tokens - page_tokens) / block_gran;
+    const std::int32_t page_blocks =
+        tail_tokens > 0 ? store_.TailBlocksFor(group_id, tail_tokens) : store_.BlocksPerBoundary(group_id);
+    const std::int32_t page_end_block = page_start_block + page_blocks;
+    const auto& index = store_.Groups()[g].Index();
+    const auto has_range = [&](std::int32_t first_off, std::int32_t past_end_off) {
+        if (first_off >= past_end_off) return false;
+        for (std::int32_t off = first_off; off < past_end_off; ++off) {
+            if (!index.Contains(*pool, CacheKey{.group_id = static_cast<std::uint32_t>(g),
+                                                .content_hash = node.hash,
+                                                .page_offset = off})) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 1. Check whether `node` covers its own sliding window `[T - W + 1, T)`
+    //    within this page (covers partial tails and `sliding_window <
+    //    prefix_granularity`, while withdrawing immediately on partial eviction
+    //    of any required sub-block).
+    const CacheStore::BlockRange own_window = store_.SlidingWindowBlocks(group_id, boundary_tokens);
+    const std::int32_t own_first_off = std::max(own_window.first, page_start_block) - page_start_block;
+    if (has_range(own_first_off, page_blocks)) {
+        return true;
+    }
+    if (tail_tokens > 0) {
+        return false;
+    }
+
+    // 2. Check whether `node` is a leading partial window page (or sink page)
+    //    covering all sub-blocks required by a descendant resident on `tier`.
+    const std::int32_t window_tokens = store_.Groups()[g].Spec().sliding_window;
+    const std::int32_t sink_blocks = store_.Groups()[g].Allocator().KeptHeadBlocks();
+    const std::int32_t sink_in_page =
+        page_start_block < sink_blocks ? std::min(sink_blocks - page_start_block, page_blocks) : 0;
+    const std::int32_t max_desc_tokens = boundary_tokens + window_tokens;
+
+    std::vector<const BoundaryTree::Node*> stack;
+    for (const BoundaryTree::Node* child = node.first_child; child != nullptr; child = child->next_sibling) {
+        stack.push_back(child);
+    }
+    while (!stack.empty()) {
+        const BoundaryTree::Node* desc = stack.back();
+        stack.pop_back();
+        const std::int32_t desc_tokens = desc->boundary_tokens;
+        if (desc_tokens <= boundary_tokens) continue;
+        if (desc->GroupEntries(g, tier) > 0) {
+            const CacheStore::BlockRange desc_window = store_.SlidingWindowBlocks(group_id, desc_tokens);
+            if (desc_window.first > page_start_block && desc_window.first < page_end_block) {
+                const std::int32_t lead_off = desc_window.first - page_start_block;
+                const bool lead_ok = has_range(lead_off, page_blocks);
+                const bool sink_ok = (sink_in_page == 0) || has_range(0, std::min(sink_in_page, lead_off));
+                if (lead_ok && sink_ok) return true;
+            } else if (desc_window.first >= page_end_block && sink_in_page > 0) {
+                if (has_range(0, sink_in_page)) return true;
+            }
+        }
+        if (desc_tokens < max_desc_tokens) {
+            for (const BoundaryTree::Node* child = desc->first_child; child != nullptr; child = child->next_sibling) {
+                stack.push_back(child);
+            }
+        }
+    }
+    return false;
+}
+
 CacheCoordinator::PerGroupBoundaryStatus CacheCoordinator::PerGroupBoundaryStatusFor(const CacheKey& boundary,
                                                                                      std::int32_t tail_tokens,
+                                                                                     std::int32_t page_depth,
                                                                                      bool disk_enabled) const {
     const auto* node = store_.Boundaries().Find(boundary.content_hash);
     if (node == nullptr) return {};
@@ -385,19 +473,21 @@ CacheCoordinator::PerGroupBoundaryStatus CacheCoordinator::PerGroupBoundaryStatu
     for (std::size_t g = 0; g < num_groups; ++g) {
         const std::int32_t expected = store_.ExpectedBoundaryKeysForGroup(g, tail_tokens);
         if (expected <= 0) continue;
-        // Sliding-window groups with `block_granularity < prefix_granularity`
-        // publish only the sub-blocks covered by `[T - W + 1, T)` on partial
-        // leading window pages (or every page when `sliding_window <
-        // prefix_granularity`), so any cached sub-block counts as resident.
-        const std::int32_t required = store_.Groups()[g].Spec().attn_kind == AttnKind::kSlidingWindow ? 1 : expected;
+        const bool is_swa = store_.Groups()[g].Spec().attn_kind == AttnKind::kSlidingWindow;
         const std::uint64_t bit = std::uint64_t{1} << g;
-        if (node->GroupEntries(g, BoundaryTree::kDevice) >= required) {
+        const auto covers = [&](std::size_t tier) {
+            if (is_swa) {
+                return swaGroupCoversTier(*node, g, tier, tail_tokens, page_depth);
+            }
+            return node->GroupEntries(g, tier) >= expected;
+        };
+        if (covers(BoundaryTree::kDevice)) {
             status.group_resident_bits[BoundaryTree::kDevice] |= bit;
         }
-        if (has_host && node->GroupEntries(g, BoundaryTree::kHost) >= required) {
+        if (has_host && covers(BoundaryTree::kHost)) {
             status.group_resident_bits[BoundaryTree::kHost] |= bit;
         }
-        if (has_disk && node->GroupEntries(g, BoundaryTree::kDisk) >= required) {
+        if (has_disk && covers(BoundaryTree::kDisk)) {
             status.group_resident_bits[BoundaryTree::kDisk] |= bit;
         }
     }

@@ -249,7 +249,14 @@ std::string_view ModeName(EventMode mode) {
 }  // namespace tokenspeed::benchmark
 
 int main() {
-    using namespace tokenspeed::benchmark;
+    using tokenspeed::benchmark::BuildPrompts;
+    using tokenspeed::benchmark::CellStats;
+    using tokenspeed::benchmark::EventMode;
+    using tokenspeed::benchmark::LayoutKind;
+    using tokenspeed::benchmark::LayoutName;
+    using tokenspeed::benchmark::MeasureCell;
+    using tokenspeed::benchmark::ModeName;
+    using tokenspeed::benchmark::WorkloadPrompt;
     const std::vector<WorkloadPrompt> prompts = BuildPrompts();
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "layout,mode,rounds,plan_mean_us,plan_p50_us,drain_mean_us,drain_p99_us,stored,removed,batch_bytes\n";

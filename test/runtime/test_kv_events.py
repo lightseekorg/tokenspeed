@@ -37,14 +37,17 @@ from tokenspeed.runtime.pd.kv_events import (  # noqa: E402
     MEDIUM_HOST,
     BlockRemoved,
     BlockStored,
+    GroupedBlockRemoved,
+    GroupedBlockStored,
+    GroupedKVEventBatch,
     KVEventBatch,
     KVEventsConfig,
-    encode_kv_event_batch,
+    decode_kv_event_batch,
 )
 
 
 def test_kv_event_batch_msgpack_shape_is_dynamo_compatible() -> None:
-    payload = encode_kv_event_batch(
+    payload = msgspec.msgpack.encode(
         KVEventBatch(
             ts=1.5,
             events=[
@@ -82,7 +85,7 @@ def test_kv_event_batch_msgpack_shape_is_dynamo_compatible() -> None:
         ],
         2,
     ]
-    typed = msgspec.msgpack.decode(payload, type=KVEventBatch)
+    typed = decode_kv_event_batch(payload)
     assert len(typed.events) == 4
     assert all(event.group_idx is None for event in typed.events)
 
@@ -99,15 +102,15 @@ def test_kv_events_config_per_group_events_default_and_cli_parsing() -> None:
 
 
 def test_grouped_kv_event_batch_msgpack_shape_and_round_trip() -> None:
-    assert hasattr(BlockStored, "group_idx")
-    assert hasattr(BlockStored, "kv_cache_spec_kind")
-    assert hasattr(BlockStored, "kv_cache_spec_sliding_window")
-    assert hasattr(BlockRemoved, "group_idx")
+    assert hasattr(GroupedBlockStored, "group_idx")
+    assert hasattr(GroupedBlockStored, "kv_cache_spec_kind")
+    assert hasattr(GroupedBlockStored, "kv_cache_spec_sliding_window")
+    assert hasattr(GroupedBlockRemoved, "group_idx")
 
-    batch = KVEventBatch(
+    batch = GroupedKVEventBatch(
         ts=2.5,
         events=[
-            BlockStored(
+            GroupedBlockStored(
                 block_hashes=[10, 11],
                 parent_block_hash=None,
                 token_ids=[1, 2, 3, 4],
@@ -115,7 +118,7 @@ def test_grouped_kv_event_batch_msgpack_shape_and_round_trip() -> None:
                 group_idx=0,
                 kv_cache_spec_kind="full_attention",
             ),
-            BlockStored(
+            GroupedBlockStored(
                 block_hashes=[11],
                 parent_block_hash=10,
                 token_ids=[3, 4],
@@ -125,7 +128,7 @@ def test_grouped_kv_event_batch_msgpack_shape_and_round_trip() -> None:
                 kv_cache_spec_kind="sliding_window",
                 kv_cache_spec_sliding_window=128,
             ),
-            BlockStored(
+            GroupedBlockStored(
                 block_hashes=[11],
                 parent_block_hash=10,
                 token_ids=[3, 4],
@@ -134,13 +137,12 @@ def test_grouped_kv_event_batch_msgpack_shape_and_round_trip() -> None:
                 group_idx=2,
                 kv_cache_spec_kind="mamba",
             ),
-            BlockRemoved(block_hashes=[11], group_idx=1),
-            BlockRemoved(block_hashes=[11], medium=MEDIUM_DISK, group_idx=2),
+            GroupedBlockRemoved(block_hashes=[11], group_idx=1),
+            GroupedBlockRemoved(block_hashes=[11], medium=MEDIUM_DISK, group_idx=2),
         ],
         attn_dp_rank=0,
     )
     payload = msgspec.msgpack.encode(batch)
-    assert payload == encode_kv_event_batch(batch)
 
     raw = msgspec.msgpack.decode(payload)
     assert raw == [
@@ -194,5 +196,5 @@ def test_grouped_kv_event_batch_msgpack_shape_and_round_trip() -> None:
         0,
     ]
 
-    round_tripped = msgspec.msgpack.decode(payload, type=KVEventBatch)
+    round_tripped = decode_kv_event_batch(payload)
     assert round_tripped == batch
