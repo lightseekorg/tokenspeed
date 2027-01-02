@@ -304,6 +304,7 @@ class DeepseekV41Recipe(CacheRecipe):
         from tokenspeed_kernel.ops.attention.dsv41 import (
             index_logit_rows,
             paged_decode_index_workspace_bytes,
+            prefill_index_history_limit,
             prefill_indexer_batching_supported,
             tiled_index_logit_bytes,
             tiled_index_logits_supported,
@@ -440,13 +441,16 @@ class DeepseekV41Recipe(CacheRecipe):
         portable_scratch = min(local_queries, 256) * 24 * (512 + block_k) * 12
         # One scorer runs at a time, so its peak bounds the scratch. Dense
         # prefill also packs one gathered history per request in the call.
-        packed_histories = (
-            (min(max_bs, local_queries) if batched_indexer else 1)
-            * score_columns
-            * rows.index_row_bytes
-            if prefills
-            else 0
-        )
+        packed_histories = 0
+        if prefills:
+            one_history = score_columns * rows.index_row_bytes
+            packed_histories = one_history
+            if batched_indexer:
+                packed_histories *= min(max_bs, local_queries)
+                limit = prefill_index_history_limit()
+                if limit is not None and self.attn_config.kvp_size == 1:
+                    # The merger always admits a single history intact.
+                    packed_histories = min(packed_histories, max(one_history, limit))
         paged_decode_workspace = (
             paged_decode_index_workspace_bytes(
                 self.attn_config.device,

@@ -20,6 +20,7 @@
 
 import os
 import random
+import runpy
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -4503,6 +4504,7 @@ def test_canonical_prefill_batches_full_requests_into_one_index_topk(monkeypatch
 
 def test_full_prefill_packs_one_history_for_multiple_logits_tiles(monkeypatch):
     monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(dsv41, "prefill_index_history_limit", lambda: 1 << 20)
     backend = _backend("cpu", 1)
     span = V41PrefillSpan(0, 0, 2_000_000, 12_000, 0)
     width = backend._index_columns(span, 2)
@@ -4534,6 +4536,77 @@ def test_full_prefill_tiles_one_history_without_changing_a_mixed_tail(monkeypatc
     assert backend._merge_index_windows(windows, 2, True) == [
         (0, 12, ((first, 10), (second, 2)))
     ]
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_prefill_history_limit_uses_widest_padded_history(monkeypatch, ratio):
+    monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
+    monkeypatch.setattr(dsv41, "prefill_index_history_limit", lambda: 4 * 64 * 68)
+    backend = _backend("cpu", 4)
+    # One row into page three makes even two histories too large together.
+    first = V41PrefillSpan(0, 0, 64 * ratio - 2, 2, 0)
+    wide = V41PrefillSpan(1, 2, 129 * ratio - 1, 1, 0)
+    last = V41PrefillSpan(2, 3, 5, 3, 0)
+    end = V41PrefillSpan(3, 6, 128 * ratio - 2, 2, 0)
+    windows = [(0, 2, first), (2, 3, wide), (3, 6, last), (6, 8, end)]
+    assert backend._merge_index_windows(windows, ratio, False) == [
+        (0, 2, ((first, 2),)),
+        (2, 3, ((wide, 1),)),
+        (3, 8, ((last, 3), (end, 2))),
+    ]
+
+
+@pytest.mark.skipif(not current_platform().is_blackwell, reason="Blackwell indexer")
+@pytest.mark.parametrize("candidate_blocks,aligned", [(8, True), (2, True), (2, False)])
+def test_prefill_reindex_bounds_packed_keys_and_preserves_picks(
+    monkeypatch, candidate_blocks, aligned
+):
+    from tokenspeed_kernel.ops.attention.dsv41 import deep_gemm
+
+    if not dsv41.prefill_indexer_batching_supported(68):
+        pytest.skip("requires native indexer dependencies")
+    backend = _backend("cuda", 2)
+    backend.spec = replace(backend.spec, candidate_topk=candidate_blocks)
+    cache = backend.cache_pool.index_k(20)
+    if not aligned:
+        # A compact 4352-byte page forces dense scoring with a candidate mask.
+        cache = cache.contiguous()
+        monkeypatch.setattr(backend.cache_pool, "index_k", lambda owner: cache)
+    torch.manual_seed(21)
+    flat = cache.view(cache.shape[0], -1)
+    flat[:, :4096].random_(0, 256)
+    flat[:, 4096:].random_(122, 127)
+    meta = _extend(backend, _tables("cuda"), [4, 5], [32, 24], [0, 0], [36, 29])
+    q = torch.randn((9, 32, 128), dtype=torch.bfloat16, device="cuda")
+    inputs = q, torch.rand_like(q[..., 0]), meta.positions, meta.request_indices
+    packed = []
+    pack = deep_gemm._pack_index_keys
+
+    def measure(*args, **kwargs):
+        result = pack(*args, **kwargs)
+        packed.append(sum(t.nbytes for t in result[0]))
+        return result
+
+    monkeypatch.setattr(deep_gemm, "_pack_index_keys", measure)
+
+    def select(max_pages):
+        budget = max_pages * 64 * 68
+        monkeypatch.setattr(dsv41, "INDEX_HISTORY_BYTES", budget)
+        outputs = []
+        with backend.prefill_graph_scope():
+            for layer in (20, 24):
+                packed.clear()
+                picks = backend.select_global(
+                    layer, *inputs, ForwardMode.EXTEND, None, query_shard=None
+                )
+                sparse = layer == 24 and candidate_blocks == 2 and aligned
+                assert max(packed, default=0) == (0 if sparse else budget)
+                outputs.append((picks, backend.sparse_topk.prefill.logical_rows))
+            candidates = backend.sparse_topk.prefill.candidates
+        return outputs, candidates.block_ids, candidates.lengths
+
+    # Each request occupies one page. Compare separate gathers with a single batch.
+    torch.testing.assert_close(select(1), select(2), rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -6304,7 +6377,22 @@ def test_unbatched_indexer_preserves_request_windows(monkeypatch, reindex):
     assert backend._merge_index_windows(windows, 1, reindex) == windows
 
 
-def test_unbatched_indexer_reserves_one_history(monkeypatch):
+def test_prefill_history_budget_at_import(monkeypatch):
+    name = "TOKENSPEED_PREFILL_INDEX_HISTORY_MB"
+    path = dsv41_metadata.__file__
+    monkeypatch.delenv(name, raising=False)
+    assert runpy.run_path(path)["INDEX_HISTORY_BYTES"] == 1024 << 20
+    monkeypatch.setenv(name, "136")
+    assert runpy.run_path(path)["INDEX_HISTORY_BYTES"] == 136 << 20
+    for value in ("0", "-1", "invalid"):
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError):
+            runpy.run_path(path)
+
+
+def test_prefill_history_budget_shared_by_planning_and_batching(monkeypatch):
+    from tokenspeed_kernel.platform import ArchVersion
+
     recipe = _index_scratch_recipe(role="prefill", max_query_tokens=256)
     recipe.attn_config = replace(
         recipe.attn_config,
@@ -6312,12 +6400,31 @@ def test_unbatched_indexer_reserves_one_history(monkeypatch):
         max_resident_requests=256,
         context_len=1 << 20,
     )
+    blackwell = replace(
+        current_platform(), vendor="nvidia", arch_version=ArchVersion(10, 3)
+    )
+    monkeypatch.setattr(dsv41, "current_platform", lambda: blackwell)
     monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: False)
     single = recipe.workspace_bytes()
     monkeypatch.setattr(dsv41, "prefill_indexer_batching_supported", lambda _: True)
-    batched = recipe.workspace_bytes()
-    # Paged logits dominate for this shape; only the history packing changes.
-    assert batched - single == 255 * (1 << 20) * 68
+
+    # The unbatched reservation already covers one complete 68 MiB history.
+    backend = _backend("cpu", 3)
+    windows = [(i, i + 1, V41PrefillSpan(i, i, (1 << 20) - 1, 1, 0)) for i in range(3)]
+    for budget_mib, ends in [(1024, [3]), (136, [2, 3]), (1, [1, 2, 3])]:
+        monkeypatch.setattr(dsv41, "INDEX_HISTORY_BYTES", budget_mib << 20)
+        assert recipe.workspace_bytes() - single == max(0, budget_mib - 68) << 20
+        merged = backend._merge_index_windows(windows, 1, False)
+        assert [stop for _, stop, _ in merged] == ends
+
+    # Sharded KV and Ascend retain the full batched reservation.
+    recipe.attn_config = replace(recipe.attn_config, kvp_size=2)
+    sharded = recipe.workspace_bytes()
+    ascend = replace(current_platform(), vendor="ascend", device_name="Ascend950")
+    monkeypatch.setattr(dsv41, "current_platform", lambda: ascend)
+    assert recipe.workspace_bytes() == sharded
+    recipe.attn_config = replace(recipe.attn_config, kvp_size=1)
+    assert recipe.workspace_bytes() - single == 255 * (1 << 20) * 68
 
 
 def test_prefill_indexer_batching_without_cuda(monkeypatch):

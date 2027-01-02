@@ -2543,8 +2543,9 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         Full scans device-visible history; Reindex scans shape-bounded candidates.
         Replicated-cache decode scores the caller's complete query batch;
         owner-local history retains per-request windows. Canonical replicated-cache
-        prefill bounds each logits tile by index_logit_rows. A long request
-        can reuse one packed history across tiles. TP gathers Q/weight once per call.
+        prefill bounds logits tiles and packed histories separately. A long
+        request can reuse one packed history across tiles. TP gathers Q/weight
+        once per call.
         """
         from tokenspeed_kernel.ops.attention import dsv41
 
@@ -2730,8 +2731,8 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             device=self.device,
         )
         block_lens = torch.empty(n, dtype=torch.int32, device=self.device)
-        # Canonical replicated-cache prefill batches request windows so one
-        # logits tile fits the index_logit_rows budget. KVP windows stay
+        # Canonical replicated-cache prefill bounds both logits and the
+        # page-padded histories packed for one call. KVP windows stay
         # per request; other prefill windows use 256-row tiles and decode
         # scores its whole batch.
         canonical_prefill = window is not None
@@ -2767,8 +2768,23 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 (*partition.local_bounds(start, stop), span)
                 for start, stop, span in windows
             ]
+        single_reindex_window = reindex
         if canonical_prefill and self.kvp_size == 1:
-            windows = self._merge_index_windows(windows, ratio, reindex)
+            if reindex and dsv41.prefill_index_history_limit() is not None:
+                # The longest request may have no queries on this rank.
+                if query_shard is not None or len(windows) != len(spans):
+                    active_bound = max(
+                        (s.prefix + s.count for a, b, s in windows if a < b),
+                        default=0,
+                    )
+                    selection_kind = self._index_selection_kind(layer_id, active_bound)
+                single_reindex_window = (
+                    selection_kind == "candidates"
+                    and dsv41.prefill_reindex_reads_pages(
+                        index_cache, candidates.block_ids
+                    )
+                )
+            windows = self._merge_index_windows(windows, ratio, single_reindex_window)
         elif canonical_prefill and not reindex:
             # KVP gathers one request's history per window; only a request whose
             # own logits exceed one call is split.
@@ -2975,7 +2991,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                 dsv41.merge_index_candidates(packed, rows[start:stop], lens[start:stop])
                 continue
             query_chunk = _indexer_query_chunk_size(stop - start)
-            if len(members) == 1 and not reindex:
+            if len(members) == 1 and not single_reindex_window:
                 # A single packed history may span several logits tiles.
                 query_chunk = min(
                     query_chunk, dsv41.index_logit_rows(geometry.table.shape[1] * 64)
@@ -5320,15 +5336,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
             )
         return pieces
 
-    def _merge_index_windows(self, windows, ratio, reindex):
-        """Batch requests by logits budget and share long histories across tiles."""
+    def _merge_index_windows(self, windows, ratio, single_reindex_window):
+        """Bound dense logits and packed keys, sharing one history across its tiles."""
         from tokenspeed_kernel.ops.attention import dsv41
 
         # Hopper and portable scorers tile each request internally; merging
         # histories would turn their broadcast dense tables into paged tables.
-        if not dsv41.prefill_indexer_batching_supported(
-            self.spec.row_layout().index_row_bytes
-        ):
+        row_bytes = self.spec.row_layout().index_row_bytes
+        if not dsv41.prefill_indexer_batching_supported(row_bytes):
             return windows
 
         active = [
@@ -5338,7 +5353,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         ]
         if not active:
             return windows
-        if reindex:
+        if single_reindex_window:
             return [
                 (
                     active[0][0],
@@ -5346,6 +5361,7 @@ class DeepseekV41AttentionBackend(AttentionBackend):
                     tuple((item[2], item[1] - item[0]) for item in active),
                 )
             ]
+        history_limit = dsv41.prefill_index_history_limit()
         pieces = [
             (start, stop, span, self._index_columns(span, ratio))
             for start, stop, span in self._split_index_windows(active, ratio)
@@ -5381,7 +5397,14 @@ class DeepseekV41AttentionBackend(AttentionBackend):
         for start, stop, span, columns in pieces:
             next_rows = rows + (stop - start)
             next_k = max(max_k, columns)
-            if batch and next_rows > dsv41.index_logit_rows(next_k):
+            # A wider request also pads every earlier history in the gather.
+            if batch and (
+                next_rows > dsv41.index_logit_rows(next_k)
+                or (
+                    history_limit is not None
+                    and (len(batch) + 1) * next_k * row_bytes > history_limit
+                )
+            ):
                 flush()
                 next_rows = stop - start
                 next_k = columns

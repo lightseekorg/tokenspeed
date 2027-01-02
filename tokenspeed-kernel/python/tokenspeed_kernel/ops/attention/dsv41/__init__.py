@@ -62,6 +62,7 @@ from tokenspeed_kernel.ops.attention.dsv41._inputs import (
     SelectionSlots,
 )
 from tokenspeed_kernel.ops.attention.dsv41._metadata import (
+    INDEX_HISTORY_BYTES,
     DeferredCandidateExtraction,
     defer_candidate_extraction,
     index_logit_rows,
@@ -126,6 +127,8 @@ __all__ = [
     "prepare_index_topk",
     "new_index_metadata",
     "index_logit_rows",
+    "prefill_index_history_limit",
+    "prefill_reindex_reads_pages",
     "paged_decode_index_workspace_bytes",
     "tiled_index_logit_bytes",
     "tiled_index_logits_supported",
@@ -1285,6 +1288,36 @@ def prefill_indexer_batching_supported(index_row_bytes: int) -> bool:
     from tokenspeed_kernel.thirdparty.deep_select import is_deep_select_available
 
     return is_native_indexer_available() and is_deep_select_available()
+
+
+def prefill_index_history_limit() -> int | None:
+    """Return the packed key budget in bytes for batched dense prefill.
+
+    Blackwell bounds the gather independently of the logits tile. A single
+    request always fits on its own. Other scorers keep their existing batching.
+    """
+    return INDEX_HISTORY_BYTES if current_platform().is_blackwell else None
+
+
+def prefill_reindex_reads_pages(
+    index_cache: torch.Tensor, candidate_blocks: torch.Tensor
+) -> bool:
+    """Return whether sparse candidate scoring reads the cache in place.
+
+    Args:
+        index_cache: The owner's MXFP4 index field, including its page stride.
+        candidate_blocks: Per-query block IDs from the candidate source.
+
+    Returns:
+        True when Reindex can skip dense history packing on Blackwell.
+    """
+    from tokenspeed_kernel.ops.attention.dsv41.deep_gemm import (
+        _use_sparse_candidate_scores,
+    )
+
+    return current_platform().is_blackwell and _use_sparse_candidate_scores(
+        index_cache, candidate_blocks, candidate_topk=0
+    )
 
 
 def tiled_index_logits_supported(index_row_bytes: int) -> bool:
