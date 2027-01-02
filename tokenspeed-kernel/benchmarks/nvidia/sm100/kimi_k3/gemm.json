@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "common_parameters": {
+    "M": 1,
+    "dtype": "bfloat16"
+  },
+  "cases": [
+    {
+      "id": "nvidia.sm100.kimi_k3.gemm.mv/triton_rowcta_gemv/tp8-o_proj-m1-n7168-k1536-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "N": 7168,
+          "K": 1536
+        },
+        "registration": "triton_rowcta_gemv",
+        "cold_cache": true,
+        "seed": 3101
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.gemm.mv/triton_rowcta_gemv/tp8-shared_down-m1-n7168-k768-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "N": 7168,
+          "K": 768
+        },
+        "registration": "triton_rowcta_gemv",
+        "cold_cache": true,
+        "seed": 3102
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    },
+    {
+      "id": "nvidia.sm100.kimi_k3.gemm.mv/triton_rowcta_gemv/tp8-latent_up-m1-n7168-k3584-bfloat16",
+      "comparison_epoch": 1,
+      "measurement_blocks": 50,
+      "definition": {
+        "family": "gemm",
+        "mode": "mv",
+        "parameters": {
+          "N": 7168,
+          "K": 3584
+        },
+        "registration": "triton_rowcta_gemv",
+        "cold_cache": true,
+        "seed": 3103
+      },
+      "policy": {
+        "max_regression_relative": 0.05,
+        "max_regression_absolute_us": 1.0
+      }
+    }
+  ]
+}

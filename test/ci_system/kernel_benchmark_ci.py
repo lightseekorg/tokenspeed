@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -59,7 +60,33 @@ _SUITE_TIMER_FIELDS = (
     "replay_warmup_iterations",
     "_sample_contract",
 )
-_KERNEL_REQUIREMENTS = Path("tokenspeed-kernel/python/requirements/rocm.txt")
+
+
+@dataclass(frozen=True)
+class _VendorSetup:
+    """How to prepare and check a revision's environment for one GPU vendor."""
+
+    label: str  # vendor name in the summary title
+    runtime: str  # torch GPU runtime, named in errors
+    requirements: Path  # kernel requirements, relative to a checkout
+    torch_version_field: str  # torch.version field only this runtime's build sets
+
+
+# Keyed by the suite's ``environment.vendor``.
+_VENDOR_SETUPS = {
+    "amd": _VendorSetup(
+        label="AMD",
+        runtime="ROCm",
+        requirements=Path("tokenspeed-kernel/python/requirements/rocm.txt"),
+        torch_version_field="hip",
+    ),
+    "nvidia": _VendorSetup(
+        label="NVIDIA",
+        runtime="CUDA",
+        requirements=Path("tokenspeed-kernel/python/requirements/cuda.txt"),
+        torch_version_field="cuda",
+    ),
+}
 
 
 class CoordinatorError(RuntimeError):
@@ -577,8 +604,13 @@ def comparison_exit_code(report: Mapping[str, Any]) -> int:
     return 2
 
 
-def render_summary(report: Mapping[str, Any]) -> str:
-    """Render a bounded GitHub job summary from a comparison report."""
+def render_summary(report: Mapping[str, Any], *, vendor: str | None = "amd") -> str:
+    """Render a bounded GitHub job summary from a comparison report.
+
+    ``vendor`` is the suite's ``environment.vendor``, or ``None`` when the run
+    failed before the suite could be read. The default preserves the AMD title
+    used before NVIDIA support was added.
+    """
 
     status = _comparison_status(report)
     counts = _comparison_counts(report)
@@ -589,8 +621,11 @@ def render_summary(report: Mapping[str, Any]) -> str:
         "inconclusive": "Inconclusive",
         "invalid": "Invalid comparison",
     }
+    title = "Kernel benchmark comparison"
+    if vendor is not None:
+        title = f"{_VENDOR_SETUPS[vendor].label} kernel benchmark comparison"
     lines = [
-        "# AMD kernel benchmark comparison",
+        f"# {title}",
         "",
         f"**{status_labels[status]}:** {_summary_text(status, counts)}",
         "",
@@ -730,7 +765,9 @@ def _prepare_python_environment(
     checkout: Path,
     environment_dir: Path,
     log_path: Path,
+    vendor: str,
 ) -> Path:
+    setup = _VENDOR_SETUPS[vendor]
     _run_logged(
         [sys.executable, "-m", "venv", "--system-site-packages", str(environment_dir)],
         cwd=checkout,
@@ -767,20 +804,25 @@ def _prepare_python_environment(
         ) from exc
     constraint = environment_dir / "benchmark-constraints.txt"
     _atomic_write(constraint, f"torch=={torch_version}\n")
-    rocm_probe = [
+    # A ROCm build of torch sets only torch.version.hip and a CUDA build only
+    # torch.version.cuda, so the field tells the two apart.
+    torch_runtime_version = f"torch.version.{setup.torch_version_field}"
+    torch_probe = [
         str(python),
         "-c",
         (
             "import torch; "
             "assert torch.cuda.is_available(); "
-            "assert torch.version.hip; "
-            "print(torch.__version__, torch.version.hip)"
+            f"assert {torch_runtime_version}; "
+            f"print(torch.__version__, {torch_runtime_version})"
         ),
     ]
-    _run_logged(rocm_probe, cwd=checkout, log_path=log_path)
-    requirements = checkout / _KERNEL_REQUIREMENTS
+    _run_logged(torch_probe, cwd=checkout, log_path=log_path)
+    requirements = checkout / setup.requirements
     if not requirements.is_file():
-        raise CoordinatorError(f"ROCm requirements are missing: {requirements}")
+        raise CoordinatorError(
+            f"{setup.runtime} requirements are missing: {requirements}"
+        )
     _run_logged(
         [
             str(python),
@@ -798,7 +840,28 @@ def _prepare_python_environment(
         log_path=log_path,
         attempts=3,
     )
-    _run_logged(rocm_probe, cwd=checkout, log_path=log_path)
+    if vendor == "nvidia":
+        # The worker imports the revision's source tree, so its native modules
+        # must be built inside that checkout rather than only in the outer one.
+        _run_logged(
+            [
+                str(python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "--no-input",
+                "--no-build-isolation",
+                "--constraint",
+                str(constraint),
+                "-e",
+                str(checkout / "tokenspeed-kernel/python"),
+            ],
+            cwd=checkout,
+            log_path=log_path,
+            attempts=3,
+        )
+    _run_logged(torch_probe, cwd=checkout, log_path=log_path)
     return python
 
 
@@ -823,10 +886,12 @@ def _worker_environment(checkout: Path, cache_dir: Path) -> dict[str, str]:
     environment["PYTHONNOUSERSITE"] = "1"
     environment["PYTHONHASHSEED"] = "0"
     environment["TRITON_CACHE_DIR"] = str(cache_dir / "triton")
+    environment["CUTE_DSL_CACHE_DIR"] = str(cache_dir / "cute_dsl")
     environment["TORCH_EXTENSIONS_DIR"] = str(cache_dir / "torch-extensions")
     environment["XDG_CACHE_HOME"] = str(cache_dir / "xdg")
     for directory in (
         environment["TRITON_CACHE_DIR"],
+        environment["CUTE_DSL_CACHE_DIR"],
         environment["TORCH_EXTENSIONS_DIR"],
         environment["XDG_CACHE_HOME"],
     ):
@@ -920,6 +985,29 @@ def _validate_suite_path(path: Path) -> Path:
     return path
 
 
+def _suite_vendor(repo: Path, candidate_sha: str, suite_relative: Path) -> str:
+    """Return the ``environment.vendor`` of the suite at the candidate revision."""
+
+    try:
+        content = _git(repo, "show", f"{candidate_sha}:{suite_relative.as_posix()}")
+    except CoordinatorError as exc:
+        raise CoordinatorError(
+            f"candidate revision must contain the benchmark suite: {exc}"
+        ) from exc
+    try:
+        vendor = json.loads(content)["environment"]["vendor"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise CoordinatorError(
+            f"Invalid benchmark suite {suite_relative}: {exc!r}"
+        ) from exc
+    if not isinstance(vendor, str) or vendor not in _VENDOR_SETUPS:
+        raise CoordinatorError(
+            f"benchmark suite {suite_relative} requires unsupported vendor "
+            f"{vendor!r}; supported: {', '.join(_VENDOR_SETUPS)}"
+        )
+    return vendor
+
+
 def _baseline_supports_suite(checkout: Path, suite_relative: Path) -> bool:
     return (checkout / suite_relative).is_file()
 
@@ -927,8 +1015,11 @@ def _baseline_supports_suite(checkout: Path, suite_relative: Path) -> bool:
 def orchestrate(
     args: argparse.Namespace,
     *,
+    vendor: str = "amd",
     revisions: tuple[str, str, str] | None = None,
 ) -> dict[str, Any]:
+    """Run both revisions; ``vendor`` selects their environment setup."""
+
     repo = args.repo.resolve()
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -963,12 +1054,14 @@ def orchestrate(
                         candidate_checkout,
                         temporary / "candidate-venv",
                         output_dir / "candidate-setup.log",
+                        vendor,
                     )
                     base_python = (
                         _prepare_python_environment(
                             base_checkout,
                             temporary / "base-venv",
                             output_dir / "base-setup.log",
+                            vendor,
                         )
                         if base_supported
                         else None
@@ -1110,12 +1203,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     target_sha = "0" * 40
     merge_base_sha = "0" * 40
     candidate_sha = "0" * 40
+    vendor: str | None = None
     try:
+        repo = args.repo.resolve()
         target_sha, merge_base_sha, candidate_sha = resolve_revisions(
-            args.repo.resolve(), args.base_ref, args.candidate_ref
+            repo, args.base_ref, args.candidate_ref
         )
+        # The suite's vendor selects how each revision's environment is set up.
+        vendor = _suite_vendor(repo, candidate_sha, _validate_suite_path(args.suite))
         report = orchestrate(
             args,
+            vendor=vendor,
             revisions=(target_sha, merge_base_sha, candidate_sha),
         )
     except Exception as exc:  # noqa: BLE001 - failures must become CI artifacts
@@ -1126,7 +1224,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_sha=candidate_sha,
             error=exc,
         )
-    summary = render_summary(report)
+    summary = render_summary(report, vendor=vendor)
     _write_json(output_dir / "comparison.json", report)
     _atomic_write(output_dir / "summary.md", summary)
     print(summary, end="")

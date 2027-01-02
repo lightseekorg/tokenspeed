@@ -26,7 +26,10 @@ from pathlib import Path
 
 import pytest
 import tokenspeed_kernel.benchmark.ci as benchmark_ci
+import tokenspeed_kernel.benchmark.generators.quantization as quantization_generator
+import tokenspeed_kernel.benchmark.generators.residual as residual_generator
 from tokenspeed_kernel.benchmark.ci import (
+    BenchmarkSuite,
     SuiteConfigError,
     load_suite,
     main,
@@ -36,6 +39,9 @@ from tokenspeed_kernel.benchmark.harness import (
     BenchmarkStatus,
     KernelBenchmarkResult,
 )
+from tokenspeed_kernel.platform import PlatformInfo
+from tokenspeed_kernel.registry import KernelRegistry
+from tokenspeed_kernel.selection import select_kernel
 
 _REVISION = "a" * 40
 _ENVIRONMENT = {
@@ -137,6 +143,119 @@ def test_gfx950_suite_selects_exact_registrations():
     assert suite.timer.eager_warmup_iterations == 5
     assert suite.timer.replay_warmup_iterations == 3
     assert suite.default_measurement_blocks == 30
+
+
+_SM100_SUITE = Path(__file__).parents[2] / "benchmarks" / "nvidia" / "sm100.json"
+# The case groups without a vendor-specific kernel requirement.
+_SM100_PORTABLE_CASE_FILES = (
+    "sm100/dsv41_flash/quantization.json",
+    "sm100/dsv41_flash/residual.json",
+    "sm100/glm53_flash/residual.json",
+)
+_SM100_CASE_FILES = (
+    *_SM100_PORTABLE_CASE_FILES,
+    "sm100/dsv41_flash/gemm.json",
+    "sm100/glm53_flash/moe.json",
+    "sm100/glm53_flash/dsa.json",
+    "sm100/glm53_flash/kda.json",
+    "sm100/kimi_k3/gemm.json",
+    "sm100/kimi_k3/kda.json",
+    "sm100/qwen38_flash/qsa.json",
+    "sm100/qwen38_flash/gdn.json",
+    "sm100/qwen38_flash/residual.json",
+    "sm100/qwen38_flash/moe.json",
+    "sm100/qwen38_flash/gemm.json",
+    "sm100/qwen4/qsa.json",
+    "sm100/qwen4/residual.json",
+)
+_SM100_PORTABLE_GENERATORS = {
+    ("quantization", "fp8_with_scale"): quantization_generator.prepare_fp8_with_scale,
+    ("residual", "mhc_apply_pre"): residual_generator.prepare_mhc_apply_pre,
+    ("residual", "mhc_mixes"): residual_generator.prepare_mhc_mixes,
+    ("residual", "mhc_post"): residual_generator.prepare_mhc_post,
+    ("residual", "mhc_pre"): residual_generator.prepare_mhc_pre,
+}
+
+
+def _sm100_suite_of(
+    tmp_path: Path,
+    case_files: tuple[str, ...],
+    case_filters: tuple[str, ...] = (),
+) -> BenchmarkSuite:
+    """Load the SM100 suite with only ``case_files`` composed into it."""
+    payload = json.loads(_SM100_SUITE.read_text(encoding="utf-8"))
+    payload["case_files"] = [str(_SM100_SUITE.parent / name) for name in case_files]
+    return load_suite(_write_suite(tmp_path, payload), case_filters)
+
+
+def test_sm100_suite_composes_every_case_group(tmp_path):
+    suite = load_suite(_SM100_SUITE)
+
+    assert suite.suite_id == "nvidia-sm100-registration-kernels"
+    assert suite.required_environment == {"vendor": "nvidia", "arch": "10.0"}
+    assert suite.timer.eager_warmup_iterations == 5
+    assert suite.timer.replay_warmup_iterations == 3
+    assert suite.default_measurement_blocks == 30
+    case_ids = {case.id for case in suite.cases}
+    assert all(case_id.startswith("nvidia.sm100.") for case_id in case_ids)
+    group_ids = [
+        {case.id for case in _sm100_suite_of(tmp_path, (name,)).cases}
+        for name in _SM100_CASE_FILES
+    ]
+    assert case_ids == set().union(*group_ids)
+
+
+def test_sm100_case_filters_select_expanded_portable_cases(tmp_path):
+    suite = _sm100_suite_of(
+        tmp_path,
+        _SM100_PORTABLE_CASE_FILES,
+        (r"quantization\.fp8_with_scale/hidden-", r"glm53_flash.*mhc_pre.*_(0|10)$"),
+    )
+
+    prefix = "nvidia.sm100.dsv41_flash.quantization.fp8_with_scale/hidden"
+    assert {
+        case.id: (case.request.parameters["M"], case.request.parameters["K"])
+        for case in suite.cases
+        if case.request.family == "quantization"
+    } == {
+        f"{prefix}-decode-k5120-bfloat16_0": (6, 5120),
+        f"{prefix}-decode-k5120-bfloat16_1": (192, 5120),
+        f"{prefix}-prefill-m8192-k5120-bfloat16": (8192, 5120),
+    }
+    assert {
+        case.id: case.request.parameters["tokens"]
+        for case in suite.cases
+        if case.request.family == "residual"
+    } == {
+        "nvidia.sm100.glm53_flash.residual.mhc_pre/hc4-bfloat16_0": 1,
+        "nvidia.sm100.glm53_flash.residual.mhc_pre/hc4-bfloat16_10": 8192,
+    }
+
+
+def test_sm100_portable_cases_select_kernels_not_torch_references(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, b200_platform: PlatformInfo
+):
+    suite = _sm100_suite_of(tmp_path, _SM100_PORTABLE_CASE_FILES)
+    selected = []
+
+    class SelectionDone(Exception):
+        pass
+
+    def select_only(*args, **kwargs):
+        # Inputs and the launch need the device; selection does not.
+        selected.append(select_kernel(*args, **kwargs).name)
+        raise SelectionDone
+
+    monkeypatch.setattr(quantization_generator, "select_kernel", select_only)
+    monkeypatch.setattr(residual_generator, "select_kernel", select_only)
+    for case in suite.cases:
+        prepare = _SM100_PORTABLE_GENERATORS[case.request.family, case.request.mode]
+        with pytest.raises(SelectionDone):
+            prepare(case.request, b200_platform)
+
+    assert len(selected) == len(suite.cases)
+    registry = KernelRegistry.get()
+    assert "torch" not in {registry.get_by_name(name).solution for name in selected}
 
 
 def test_load_suite_includes_case_files(tmp_path):
