@@ -84,7 +84,9 @@ def _ref_write(
     r = (1.0 - max_forget * torch.sigmoid(-retention_logit.float())).view(
         1, num_streams, 1
     )
-    return (x * r + u.unsqueeze(1) * w).to(streams.dtype).flatten(-2)
+    # Match the kernel's fused multiply-add. Rounding the update product
+    # separately can change a BF16 tie and compound across successive writes.
+    return torch.addcmul(x * r, u.unsqueeze(1), w).to(streams.dtype).flatten(-2)
 
 
 class _SampleBlock(nn.Module):
