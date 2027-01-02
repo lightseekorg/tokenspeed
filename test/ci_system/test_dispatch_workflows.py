@@ -895,6 +895,7 @@ NVIDIA_KERNEL_SUITE = "tokenspeed-kernel/benchmarks/nvidia/sm100.json"
 
 def test_nvidia_kernel_benchmark_command_drives_the_coordinator(tmp_path):
     task = load_yaml(REPO_ROOT / NVIDIA_KERNEL_BENCHMARK)
+    assert task["env"]["FLASHINFER_CUDA_ARCH_LIST"] == "10.0a"
     coordinator = REPO_ROOT / "test/ci_system/kernel_benchmark_ci.py"
     # Stand in for the coordinator: record its arguments, publish a summary
     # and fail the way a regression does.

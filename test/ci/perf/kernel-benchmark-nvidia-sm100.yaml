@@ -12,6 +12,7 @@ runner:
     - gb200-1gpu
 env:
   CI: "true"
+  FLASHINFER_CUDA_ARCH_LIST: "10.0a"
   TOKENSPEED_KERNEL_BENCHMARK_PROFILER: "none"
 install:
   # The shared CUDA install; the coordinator builds each revision's environment

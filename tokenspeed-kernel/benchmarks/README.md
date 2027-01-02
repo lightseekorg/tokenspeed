@@ -225,9 +225,10 @@ round finds outside their budgets. It must be odd so that a median round
 exists; `1` reports first-round verdicts without re-measuring.
 
 The default comparison creates separate worktrees and virtual environments for
-the two revisions and installs each revision's ROCm kernel requirements. To
-reuse an already prepared environment during local development, use
-`--environment-mode current`.
+the two revisions, installs each revision's vendor-specific kernel requirements,
+and on NVIDIA builds `tokenspeed-kernel` in editable mode inside each worktree.
+To reuse an already prepared environment during local development and skip the
+per-revision install and build, use `--environment-mode current`.
 
 The output directory contains revision-local JSON results and logs, setup logs,
 the structured comparison, and a Markdown summary. When the merge base does not
@@ -249,8 +250,11 @@ reference stays out.
 
 The `NVIDIA Kernel Benchmark` workflow and `K8s Dispatch` run this suite
 manually. The base/candidate comparison prepares CUDA or ROCm environments
-according to the selected suite's vendor. For a local run on a B200 or GB200
-node, use an environment built for the checked-out revision:
+according to the selected suite's vendor; in the default `venv` mode on NVIDIA,
+it compiles `tokenspeed-kernel` in editable mode inside both worktrees
+(requiring `nvcc` and adding build time), while `--environment-mode current`
+skips those builds. For a local run on a B200 or GB200 node, use an environment
+built for the checked-out revision:
 
 ```bash
 python3 -m tokenspeed_kernel.benchmark.ci \

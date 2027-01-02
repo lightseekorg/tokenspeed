@@ -255,9 +255,12 @@ def _selected_registration(case: SuiteCase, monkeypatch: pytest.MonkeyPatch) -> 
 def test_cases_select_their_sm100_registrations(
     cases: tuple[SuiteCase, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    expected = dict(_REGISTRATIONS)
+    if not has_optional_package("deep_gemm"):
+        expected["kpool_prefill_topk"] = "triton_kpool_prefill_topk"
     for case in cases:
         selected = _selected_registration(case, monkeypatch)
-        assert selected == _REGISTRATIONS[case.request.mode], case.id
+        assert selected == expected[case.request.mode], case.id
 
 
 @contextmanager

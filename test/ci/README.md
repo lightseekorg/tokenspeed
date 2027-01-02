@@ -719,10 +719,15 @@ summary and the task artifact. Start it in one of two ways:
   selected commit on both sides. Use it as a runner smoke test and to observe
   run-to-run noise.
 
-The task prepares the runner with the shared CUDA install (`install_deps.sh`).
-`Slurm Dispatch` does not offer the task, because only the ARC task action
-passes the comparison revisions. Changes under
-`tokenspeed-kernel/benchmarks/nvidia/` start no AMD benchmark.
+The task prepares the runner with the shared CUDA install (`install_deps.sh`)
+and sets `FLASHINFER_CUDA_ARCH_LIST=10.0a` so the coordinator's per-revision
+`tokenspeed-kernel` editable builds inside each worktree target sm100 rather
+than compiling unused architectures (`--environment-mode current` skips those
+per-revision builds locally). `Slurm Dispatch` does not offer the task, and
+`slurm_submit.py` rejects `kernel-benchmark` configs with an error and omits
+them from `--all`, because only the ARC task action passes the comparison
+revisions. Changes under `tokenspeed-kernel/benchmarks/nvidia/` start no AMD
+benchmark.
 
 Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
@@ -855,9 +860,11 @@ python3 test/ci_system/slurm_submit.py \
   --cache-dir /mnt/lustre01/$USER/tokenspeed-cache
 ```
 
-`--trigger manual` (or another trigger) optionally narrows `--all`. The script
-submits all matching tasks before `--follow` starts, so their Slurm jobs can
-run concurrently.
+`--trigger manual` (or another trigger) optionally narrows `--all`. Bulk
+selection omits `kernel-benchmark` tasks (and explicit `--config` selection
+rejects them), since only ARC passes comparison revisions. The script submits
+all matching tasks before `--follow` starts, so their Slurm jobs can run
+concurrently.
 
 On a Slurm coordinator, use the shell launcher for manual scheduling. It
 supplies the cluster's shared artifact/cache paths and pinned runner image.
