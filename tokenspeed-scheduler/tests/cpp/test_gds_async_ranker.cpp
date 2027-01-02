@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include "death_test.h"
 #include "scheduler_test.h"
 
 #include <algorithm>
@@ -33,6 +34,8 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+#include <spdlog/sinks/stdout_color_sinks.h>
 
 #include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_rank_worker.h"
@@ -4655,153 +4658,107 @@ TEST_CASE("GdsAsyncRankerTest.BranchingTreeOffDeviceGapAndPartialClearRespectOrR
     }
 }
 
-TEST_CASE("GdsAsyncRankerTest.BlockKeyPageOffsetAboveUint16MaxDoesNotAlias") {
-    // Regression test: page_offset values > UINT16_MAX (e.g. 65536, INT32_MAX) must not wrap
-    // and alias lower page_offsets (such as 0) in MirrorState::block_flags or blockMask().
-    GdsRankConfig cfg;
-    cfg.prefix_granularity = kPage;
-    cfg.num_groups = 2;
-    cfg.num_state_groups = 1;
-    cfg.group_is_state = {false, true};
-    cfg.group_is_prefix_closed = {true, false};
-    cfg.group_is_sliding = {false, false};
-    cfg.group_is_replayable = {false, false};
-    cfg.group_sliding_window = {0, 0};
-    cfg.group_sink_blocks = {0, 0};
-    cfg.group_blocks_per_boundary = {3, 1};
-    cfg.group_block_granularity = {kPage, 0};
-    cfg.device_group_weights = {1, 1};
-    cfg.device_scale = 1;
-    cfg.host_group_weights = {1, 1};
-    cfg.host_scale = 1;
-    cfg.host_group_packing = {1, 1};
-    cfg.has_host_tier = true;
-    cfg.has_disk_tier = true;
-    cfg.write_back_evictions = true;
-    cfg.prefill_cost = {1.0, 0.0};
-    cfg.disk_block_costs = {0.01, 0.01};
+TEST_CASE("GdsAsyncRankerTest.OutOfRangePageOffsetAbortsMirror") {
+    // Regression test: updateBlockMask() enforces 0 <= page_offset < group_blocks_per_boundary[g]
+    // so invalid offsets cannot silently wrap keys or overflow per-boundary int16_t counters.
+    auto make_cfg = []() {
+        GdsRankConfig cfg;
+        cfg.prefix_granularity = kPage * 3;
+        cfg.num_groups = 2;
+        cfg.num_state_groups = 1;
+        cfg.group_is_state = {false, true};
+        cfg.group_is_prefix_closed = {true, false};
+        cfg.group_is_sliding = {false, false};
+        cfg.group_is_replayable = {false, false};
+        cfg.group_sliding_window = {0, 0};
+        cfg.group_sink_blocks = {0, 0};
+        cfg.group_blocks_per_boundary = {3, 1};
+        cfg.group_block_granularity = {kPage, 0};
+        cfg.device_group_weights = {1, 1};
+        cfg.device_scale = 1;
+        cfg.host_group_weights = {1, 1};
+        cfg.host_scale = 1;
+        cfg.host_group_packing = {1, 1};
+        cfg.has_host_tier = true;
+        cfg.has_disk_tier = true;
+        cfg.write_back_evictions = true;
+        cfg.prefill_cost = {1.0, 0.0};
+        cfg.disk_block_costs = {0.01, 0.01};
+        return cfg;
+    };
 
-    GdsRankWorker worker(cfg);
+    const auto cfg = make_cfg();
     const auto chain = TestChain::Make(6100, 1);
     const ContentHash h{chain.hashes[0]};
-    constexpr std::int32_t kWrappedOffset = 65536;  // static_cast<uint16_t>(65536) == 0
-    constexpr std::int32_t kMaxOffset = std::numeric_limits<std::int32_t>::max();
 
-    worker.PushEvent(
-        PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryLink, .hash = h, .tokens = kPage, .tail_tokens = 0});
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDevice,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = 0},
-    });
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDevice,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = kWrappedOffset},
-    });
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDevice,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = kMaxOffset},
-    });
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDevice,
-        .key = CacheKey{.group_id = 1, .content_hash = h, .page_offset = 0},
-    });
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kCheckpointObserve,
-        .flag = false,
-        .hash = h,
-        .tokens = kPage,
-        .sequence = 1,
-    });
-
-    auto snap_dev = worker.SyncAndSnapshot();
-    REQUIRE(snap_dev);
-    CHECK(snap_dev->device_indexed_blocks == 4u);
-    CHECK(snap_dev->device_ready_units == 1u);
-    CHECK(snap_dev->ready_units == 1u);
-    REQUIRE(snap_dev->device_ranked.size() == 1u);
-    CHECK_THAT(snap_dev->device_ranked[0].size_blocks, Catch::Matchers::WithinULP(static_cast<double>(4.0), 4));
-    ExpectSnapshotsEquivalent(*snap_dev, *worker.SnapshotFullTreeForTest());
-
-    // Place page_offset 0, kMaxOffset, and State on Host+Disk, and kWrappedOffset on Disk only.
-    for (const std::int32_t off : {0, kMaxOffset}) {
+    // Valid offsets [0, 3) for KV group 0 and 0 for State group 1 succeed.
+    {
+        GdsRankWorker worker(cfg);
+        worker.PushEvent(PrefixMutationEvent{
+            .kind = PrefixMutationKind::kBoundaryLink, .hash = h, .tokens = cfg.prefix_granularity, .tail_tokens = 0});
+        for (std::int32_t off = 0; off < 3; ++off) {
+            worker.PushEvent(PrefixMutationEvent{
+                .kind = PrefixMutationKind::kEntryRegister,
+                .tier = CacheTier::kDevice,
+                .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = off},
+            });
+        }
         worker.PushEvent(PrefixMutationEvent{
             .kind = PrefixMutationKind::kEntryRegister,
-            .tier = CacheTier::kHost,
-            .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = off},
+            .tier = CacheTier::kDevice,
+            .key = CacheKey{.group_id = 1, .content_hash = h, .page_offset = 0},
         });
         worker.PushEvent(PrefixMutationEvent{
-            .kind = PrefixMutationKind::kEntryRegister,
-            .tier = CacheTier::kDisk,
-            .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = off},
+            .kind = PrefixMutationKind::kCheckpointObserve,
+            .flag = false,
+            .hash = h,
+            .tokens = cfg.prefix_granularity,
+            .sequence = 1,
         });
+        auto snap = worker.SyncAndSnapshot();
+        REQUIRE(snap);
+        CHECK(snap->device_indexed_blocks == 4u);
+        CHECK(snap->device_ready_units == 1u);
     }
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDisk,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = kWrappedOffset},
-    });
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kHost,
-        .key = CacheKey{.group_id = 1, .content_hash = h, .page_offset = 0},
-    });
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDisk,
-        .key = CacheKey{.group_id = 1, .content_hash = h, .page_offset = 0},
-    });
 
-    // Drop Device for kWrappedOffset; page_offset 0 must remain intact on Device and the
-    // checkpoint must transition to Disk-recoverable.
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryErase,
-        .tier = CacheTier::kDevice,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = kWrappedOffset},
-    });
-    auto snap_disk = worker.SyncAndSnapshot();
-    REQUIRE(snap_disk);
-    CHECK(snap_disk->device_indexed_blocks == 3u);
-    CHECK(snap_disk->host_indexed_blocks == 3u);
-    CHECK(snap_disk->device_ready_units == 0u);
-    CHECK(snap_disk->ready_units == 0u);
-    CHECK(snap_disk->disk_recoverable_units == 1u);
-    CHECK(snap_disk->broken_units == 0u);
-    CHECK(snap_disk->disk_route_losses == 0u);
-    ExpectSnapshotsEquivalent(*snap_disk, *worker.SnapshotFullTreeForTest());
+    // Out-of-range offsets (negative, upper bound, wrapped 65536, and State offset >= 1) fail explicitly.
+    const std::array<std::pair<std::uint32_t, std::int32_t>, 4> invalid_keys{{
+        {0u, -1},
+        {0u, 3},
+        {0u, 65536},
+        {1u, 1},
+    }};
+    for (const auto& [group_id, page_offset] : invalid_keys) {
+        scheduler_test::CheckDeath(
+            [&] {
+                spdlog::set_default_logger(spdlog::stderr_color_mt("gds-rank-death-test"));
+                GdsRankWorker worker(cfg);
+                worker.PushEvent(PrefixMutationEvent{.kind = PrefixMutationKind::kBoundaryLink,
+                                                     .hash = h,
+                                                     .tokens = cfg.prefix_granularity,
+                                                     .tail_tokens = 0});
+                worker.PushEvent(PrefixMutationEvent{
+                    .kind = PrefixMutationKind::kEntryRegister,
+                    .tier = CacheTier::kDevice,
+                    .key = CacheKey{.group_id = group_id, .content_hash = h, .page_offset = page_offset},
+                });
+                (void)worker.SyncAndSnapshot();
+            },
+            "GdsRankWorker page_offset out of group_blocks_per_boundary range");
+    }
 
-    // Drop Disk for kWrappedOffset; exercises blockMask() on kEntryErase(kDisk).
-    // With 16-bit truncation this would read page_offset 0's kBitHost and miss the route loss.
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryErase,
-        .tier = CacheTier::kDisk,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = kWrappedOffset},
-    });
-    auto snap_broken = worker.SyncAndSnapshot();
-    REQUIRE(snap_broken);
-    CHECK(snap_broken->device_indexed_blocks == 3u);
-    CHECK(snap_broken->host_indexed_blocks == 3u);
-    CHECK(snap_broken->disk_recoverable_units == 0u);
-    CHECK(snap_broken->broken_units == 1u);
-    CHECK(snap_broken->disk_route_losses == 1u);
-    ExpectSnapshotsEquivalent(*snap_broken, *worker.SnapshotFullTreeForTest());
-
-    // Re-registering Device for kWrappedOffset restores full Device readiness without re-adding
-    // page_offset 0 or kMaxOffset.
-    worker.PushEvent(PrefixMutationEvent{
-        .kind = PrefixMutationKind::kEntryRegister,
-        .tier = CacheTier::kDevice,
-        .key = CacheKey{.group_id = 0, .content_hash = h, .page_offset = kWrappedOffset},
-    });
-    auto snap_restored = worker.SyncAndSnapshot();
-    REQUIRE(snap_restored);
-    CHECK(snap_restored->device_indexed_blocks == 4u);
-    CHECK(snap_restored->device_ready_units == 1u);
-    CHECK(snap_restored->broken_units == 0u);
-    ExpectSnapshotsEquivalent(*snap_restored, *worker.SnapshotFullTreeForTest());
+    // Constructor rejects per-boundary KV or State totals above INT16_MAX.
+    {
+        auto bad_kv = make_cfg();
+        bad_kv.group_blocks_per_boundary[0] = static_cast<std::int32_t>(std::numeric_limits<std::int16_t>::max()) + 1;
+        CHECK_THROWS_AS(GdsRankWorker(bad_kv), std::runtime_error);
+    }
+    {
+        auto bad_state = make_cfg();
+        bad_state.group_blocks_per_boundary[1] =
+            static_cast<std::int32_t>(std::numeric_limits<std::int16_t>::max()) + 1;
+        CHECK_THROWS_AS(GdsRankWorker(bad_state), std::runtime_error);
+    }
 }
 
 TEST_CASE("GdsAsyncRankerTest.BlockKeyGroupIdAboveUint16MaxDoesNotAlias") {

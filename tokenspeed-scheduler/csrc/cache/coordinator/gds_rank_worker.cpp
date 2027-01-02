@@ -47,7 +47,10 @@ constexpr std::uint8_t kBitDevDemoted = 1u << 4;
 constexpr std::uint8_t kBitHostDemoted = 1u << 5;
 
 // Key for `MirrorState::block_flags` matching `CacheKey`'s full 32-bit
-// `(group_id, page_offset)` range so values above 65535 cannot wrap and alias.
+// `(group_id, page_offset)` range without narrowing casts. `updateBlockMask()`
+// enforces `0 <= page_offset < group_blocks_per_boundary[group_id]` against
+// the constructor's `int16_t` per-boundary totals so `BNode` / `BNodeCold`
+// counters stay provably in range, while `group_id` may exceed `UINT16_MAX`.
 // On 64-bit platforms `std::pair<const PackedBlockKey, std::uint8_t>` grows
 // from 12 to 16 bytes, filling alignment padding inside `std::unordered_map`
 // nodes without increasing per-node size.
@@ -365,11 +368,14 @@ struct GdsRankWorker::MirrorState {
         ckpts.emplace_back();  // sentinel 0
         group_to_swa_slot.assign(cfg.num_groups, -1);
         std::int64_t total_kv_blocks_per_boundary = 0;
+        std::int64_t total_state_blocks_per_boundary = 0;
         std::int64_t total_closed_blocks_per_page = 0;
         for (std::size_t g = 0; g < cfg.num_groups; ++g) {
             _assert(cfg.group_blocks_per_boundary[g] >= 0,
                     "GdsRankConfig::group_blocks_per_boundary must be non-negative");
-            if (!cfg.group_is_state[g]) {
+            if (cfg.group_is_state[g]) {
+                total_state_blocks_per_boundary += cfg.group_blocks_per_boundary[g];
+            } else {
                 total_kv_blocks_per_boundary += cfg.group_blocks_per_boundary[g];
             }
             if (cfg.group_is_prefix_closed[g]) {
@@ -386,6 +392,8 @@ struct GdsRankWorker::MirrorState {
         }
         _assert(total_kv_blocks_per_boundary <= std::numeric_limits<std::int16_t>::max(),
                 "GdsRankWorker per-boundary KV block count exceeds int16_t");
+        _assert(total_state_blocks_per_boundary <= std::numeric_limits<std::int16_t>::max(),
+                "GdsRankWorker per-boundary State block count exceeds int16_t");
         _assert(total_closed_blocks_per_page <= std::numeric_limits<std::int16_t>::max(),
                 "GdsRankWorker per-boundary closed block count exceeds int16_t");
         _assert(cfg.num_state_groups >= 0 && cfg.num_state_groups <= std::numeric_limits<std::int16_t>::max(),
@@ -1121,6 +1129,8 @@ struct GdsRankWorker::MirrorState {
     void updateBlockMask(const CacheKey& key, std::uint8_t set_bits, std::uint8_t clear_bits) {
         const std::uint32_t g = key.group_id;
         if (g >= cfg.num_groups) return;
+        FatalCheck(key.page_offset >= 0 && key.page_offset < cfg.group_blocks_per_boundary[g],
+                   "GdsRankWorker page_offset out of group_blocks_per_boundary range");
         const std::uint32_t bnode_id = findOrCreateBNode(key.content_hash);
         const PackedBlockKey pk{bnode_id, g, key.page_offset};
         auto it = block_flags.find(pk);
