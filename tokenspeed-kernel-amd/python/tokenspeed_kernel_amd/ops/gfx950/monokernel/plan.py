@@ -190,6 +190,9 @@ class Plan:
     fixed: tuple[tuple[str, int], ...] = ()
     fixed_base: int = 0
     words: tuple[str, ...] | None = None
+    # Token parallel: each rank runs the per-row stages on its own rows
+    # (rows / world of them, from rank * rows / world).
+    token_parallel: bool = False
     # __post_init__ derives these fields: the pairs of one row of every
     # region, and the pair offset of each region in row 0.
     row_pairs: int = field(init=False)
@@ -496,6 +499,7 @@ class Plan:
             flag_poll_loop=self.flag_poll_loop,
             standins=self.standins,
             words=self.words,
+            token_parallel=self.token_parallel,
         )
 
     def with_rows(self, rows: int) -> Plan:
@@ -632,6 +636,8 @@ class Plan:
             fields["standins"] = self.standins
         if self.words is not None:
             fields["words"] = self.words
+        if self.token_parallel:
+            fields["token_parallel"] = True
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 

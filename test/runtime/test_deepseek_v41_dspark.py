@@ -1765,7 +1765,13 @@ def test_tp1_ep2_draft_checkpoint_and_idle_schedule(monkeypatch, rank, mode):
         for module in (v41, v4, expert_module):
             ordinary.setattr(module, "get_moe_backend", lambda: MoeBackend.TRITON)
         layer = v41.DeepseekV41MoE(
-            adapter.model.config, mapping, _quant(), 0, "ordinary", None
+            adapter.model.config,
+            mapping,
+            _quant(),
+            0,
+            "ordinary",
+            None,
+            load_stream=None,
         )
     adapter.model.layers[0].ffn = layer
     with pytest.raises(ValueError, match="target and draft MegaMoE"):
@@ -2334,6 +2340,7 @@ def test_budget_allocation_graphs_are_prepared_and_reused(
         process_group_manager.init_process_group(mapping.attn.tp_group, backend="nccl")
     drafter.draft_model = Mock(spec=ModelRunner)
     drafter.draft_model.mapping = mapping
+    drafter.draft_model.monokernel = None
     drafter.tp_group = mapping.attn.tp_group
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None
@@ -3289,6 +3296,7 @@ def test_dp_local_device_budget_finish_round_replay_and_invalidation():
     mapping = _mapping(0, 1, 1)
     drafter.draft_model = Mock(spec=ModelRunner)
     drafter.draft_model.mapping = mapping
+    drafter.draft_model.monokernel = None
     drafter.tp_group = mapping.attn.tp_group
     drafter._verify_cache_initialized = True
     drafter._verify_cache = None

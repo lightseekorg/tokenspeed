@@ -104,6 +104,7 @@ class InputBuffers:
         # The last staged batch's request pool rows, on the host.
         self.req_pool_indices_host: tuple[int, ...] = ()
         self.ngram_previous_tokens_buf: torch.Tensor | None = None
+        self.ngram_raw_ids_buf: torch.Tensor | None = None
         self.ngram_token_mask_buf: torch.Tensor | None = None
         self.ngram_seed_buf: torch.Tensor | None = None
         self.ngram_prefix_buf: torch.Tensor | None = None
@@ -173,6 +174,7 @@ class InputBuffers:
             self.seq_lens_buf = torch.ones((max_bs,), dtype=torch.int32)
             self.force_single_token_verify_buf = torch.zeros(max_bs, dtype=torch.bool)
             self.invalid_drafts_buf = torch.zeros(max_bs, dtype=torch.bool)
+            self.reserved_slot = torch.zeros((), dtype=torch.int64)
             self.extend_prefix_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
             self.extend_seq_lens_buf = torch.zeros(max_bs, dtype=torch.int32)
             # Each extend row's whole prompt: the sampling epilogue stops a
@@ -275,6 +277,9 @@ class InputBuffers:
         self.ngram_seed_buf = torch.empty(
             self.max_bs * (context_len + 4), dtype=torch.int64, device=self.device
         )
+        # A decode step's raw ids: the n-gram launch hashes them and writes
+        # the bounded ids into input_ids_buf.
+        self.ngram_raw_ids_buf = torch.empty_like(self.input_ids_buf)
         self.ngram_prefix_buf = torch.full(
             (self.max_bs, context_len), -1, dtype=torch.int64, device=self.device
         )
@@ -1125,11 +1130,22 @@ class InputBuffers:
                 )
         else:
             width = runtime_states.future_input_map.shape[1]
+            # With n-gram inputs, the raw ids go to their scratch and the
+            # n-gram launch writes the bounded ids (no separate clamp).
+            bound_in_ngram = (
+                raw_ids is None
+                and self.ngram_raw_ids_buf is not None
+                and runtime_states.vocab_size >= runtime_states.input_vocab_size
+            )
+            if bound_in_ngram:
+                raw_ids = self.ngram_raw_ids_buf[:total_tokens]
             torch.index_select(
                 runtime_states.future_input_map,
                 0,
                 req_pool_indices_device,
-                out=self.input_ids_buf[:total_tokens].view(-1, width),
+                out=(self.input_ids_buf if raw_ids is None else raw_ids)[
+                    :total_tokens
+                ].view(-1, width),
             )
 
         width = runtime_states.future_input_map.shape[1]
@@ -1168,7 +1184,9 @@ class InputBuffers:
 
     def verify_slots(self, slots: torch.Tensor) -> torch.Tensor:
         """Read the reserved slot for failed rows without changing request ownership."""
-        return slots.masked_fill(self.invalid_drafts_buf[: slots.numel()], 0)
+        return torch.where(
+            self.invalid_drafts_buf[: slots.numel()], self.reserved_slot, slots
+        )
 
     def fill_dummy_decode_buffers(self, batch_size: int, total_tokens: int):
         """Prepare padded decode graph inputs for a rank with no real tokens."""

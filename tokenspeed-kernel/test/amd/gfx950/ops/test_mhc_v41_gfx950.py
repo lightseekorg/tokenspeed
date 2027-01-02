@@ -276,7 +276,9 @@ def test_gluon_mhc_shifted_post_pre_norm_matches_unfused(
     assert prepared is not None
     fused = (prepared, *args[6:])
     plain = try_mhc_shifted_post_pre_norm(*args[:5], *fused)
-    quantized = try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], *fused)
+    quantized = try_mhc_shifted_post_pre_norm_quantize_fp8(
+        *args[:5], *fused, store_y_bf16=True
+    )
     new_residual = mhc.launch_gluon_mhc_post_gfx950(
         hidden_states, residual, post.unsqueeze(-1), comb
     )
@@ -312,7 +314,17 @@ def test_gluon_mhc_shifted_post_pre_norm_declines() -> None:
     # the boundary.
     assert try_mhc_shifted_post_pre_norm(*args[:5], prepared, *args[6:]) is None
     assert (
-        try_mhc_shifted_post_pre_norm_quantize_fp8(*args[:5], prepared, *args[6:])
+        try_mhc_shifted_post_pre_norm_quantize_fp8(
+            *args[:5], prepared, *args[6:], store_y_bf16=True
+        )
+        is None
+    )
+    valid_args = _shifted_args(64, seed=6)
+    valid_prepared = prepare_mhc_shifted_weight(valid_args[5])
+    assert (
+        try_mhc_shifted_post_pre_norm_quantize_fp8(
+            *valid_args[:5], valid_prepared, *valid_args[6:], store_y_bf16=False
+        )
         is None
     )
     # Mixers the kernels do not serve are not prepared.

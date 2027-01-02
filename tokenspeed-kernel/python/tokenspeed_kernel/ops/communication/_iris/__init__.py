@@ -20,10 +20,13 @@
 
 """One process-wide Iris heap; operations retain their own group and buffers."""
 
+import ctypes
 import logging
 import math
 import socket
+import types
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tokenspeed_kernel._triton import redirect_triton_to_tokenspeed_triton
@@ -33,6 +36,7 @@ from tokenspeed_kernel.platform import current_platform
 with redirect_triton_to_tokenspeed_triton():
     import iris
     from iris.host.distributed.topology import TopologyDiscovery
+    from iris.host.platform import hip as iris_hip
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +208,61 @@ def existing_context():
             "buffers first"
         )
     return _context
+
+
+def uncached_symmetric_zeros(
+    numel: int,
+    dtype: torch.dtype,
+    group: dist.ProcessGroup,
+    rank: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A zeroed buffer of ``numel`` ``dtype`` in uncached device memory on
+    every rank of ``group`` (``rank`` this process's rank in it), and the
+    ranks' buffer addresses in the group's order (uint64 on ``device``, as
+    ``IrisGroup.bases``): a peer's stores to it and polls of it go past the
+    caches. The ranks map each other's buffers by HIP IPC; the buffers live
+    as long as the process.
+    """
+    nbytes = numel * dtype.itemsize
+    ptr = ctypes.c_void_p()
+    # hipDeviceMallocUncached
+    iris_hip.gpu_try(
+        iris_hip.gpu_runtime.hipExtMallocWithFlags(
+            ctypes.byref(ptr), ctypes.c_size_t(nbytes), ctypes.c_uint(3)
+        )
+    )
+    iris_hip.gpu_try(
+        iris_hip.gpu_runtime.hipMemset(ptr, ctypes.c_int(0), ctypes.c_size_t(nbytes))
+    )
+    handle = iris_hip.get_ipc_handle(ptr, rank)
+    handles = [None] * group.size()
+    dist.all_gather_object(
+        handles,
+        ctypes.string_at(ctypes.addressof(handle), ctypes.sizeof(handle)),
+        group=group,
+    )
+    addresses = [
+        (
+            ptr.value
+            if peer == rank
+            else iris_hip.open_ipc_handle(
+                np.frombuffer(data, dtype=np.uint8).copy(), rank
+            )
+        )
+        for peer, data in enumerate(handles)
+    ]
+    memory = types.SimpleNamespace(
+        __cuda_array_interface__={
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr.value, False),
+            "version": 3,
+        }
+    )
+    buffer = torch.as_tensor(memory, device=device).view(dtype)
+    bases = torch.tensor(addresses, dtype=torch.uint64, device=device)
+    return buffer, bases
 
 
 class IrisGroup:
