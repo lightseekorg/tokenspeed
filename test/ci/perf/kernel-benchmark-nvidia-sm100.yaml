@@ -35,6 +35,12 @@ perf:
       --work-dir "$work_dir" \
       --environment-mode venv \
       --repository "${GITHUB_REPOSITORY:-}"
+    if [ -n "${PR_NUMBER:-}" ]; then
+      set -- "$@" --pull-request-number "$PR_NUMBER"
+    fi
+    if [ -n "${MERGE_SHA:-}" ]; then
+      set -- "$@" --merge-sha "$MERGE_SHA"
+    fi
     if [ -n "${GITHUB_RUN_ID:-}" ]; then
       set -- "$@" --github-run-id "$GITHUB_RUN_ID"
     fi

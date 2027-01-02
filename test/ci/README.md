@@ -725,11 +725,12 @@ and sets `FLASHINFER_CUDA_ARCH_LIST=10.0a` so the coordinator's per-revision
 `tokenspeed-kernel` editable builds inside each worktree target sm100 rather
 than compiling unused architectures. A full sm100 comparison requires the
 default `venv` mode, because `--environment-mode current` leaves both worktrees
-without the compiled CUDA libraries. `Slurm Dispatch` does not offer the task,
-and `slurm_submit.py` rejects `kernel-benchmark` configs with an error and
-omits them from `--all`, because only the ARC task action passes the comparison
-revisions. Changes under `tokenspeed-kernel/benchmarks/nvidia/` start no AMD
-benchmark.
+without the compiled CUDA libraries. `Slurm Dispatch` also accepts this task on
+GB200 (not GB300, because the suite targets sm100). Its source archive carries
+the base and candidate revisions in a local Git bundle, so the coordinator
+creates both worktrees without network access, and the report copies the
+`published/` directory and includes `published/summary.md` in the job summary.
+Changes under `tokenspeed-kernel/benchmarks/nvidia/` start no AMD benchmark.
 
 Harness, suite, correctness, timing, and local reproduction details are in the
 [kernel benchmark documentation](../../tokenspeed-kernel/benchmarks/README.md).
@@ -863,10 +864,11 @@ python3 test/ci_system/slurm_submit.py \
 ```
 
 `--trigger manual` (or another trigger) optionally narrows `--all`. Bulk
-selection omits `kernel-benchmark` tasks (and explicit `--config` selection
-rejects them), since only ARC passes comparison revisions. The script submits
-all matching tasks before `--follow` starts, so their Slurm jobs can run
-concurrently.
+selection includes `kernel-benchmark` tasks whose target architecture matches
+the effective runner (excluding, for example, SM100 benchmarks mapped onto
+GB300); their source archive includes a Git bundle with the comparison
+revisions. The script submits all matching tasks before `--follow` starts, so
+their Slurm jobs can run concurrently.
 
 On a Slurm coordinator, use the shell launcher for manual scheduling. It
 supplies the cluster's shared artifact/cache paths and pinned runner image.

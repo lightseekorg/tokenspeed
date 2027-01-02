@@ -524,13 +524,7 @@ def eligible_slurm_config_paths() -> set[str]:
             label.startswith("b300-") for label in labels
         ):
             paths.add(path.relative_to(REPO_ROOT).as_posix())
-    # A kernel benchmark needs the two comparison revisions, which only the
-    # ARC task action passes.
-    return {
-        path
-        for path in paths
-        if load_yaml(REPO_ROOT / path).get("workflow_stage") != "kernel-benchmark"
-    }
+    return paths
 
 
 def configured_yaml_choices(workflow_name: str) -> set[str]:
@@ -965,6 +959,8 @@ def test_nvidia_kernel_benchmark_command_drives_the_coordinator(tmp_path):
         "GITHUB_REPOSITORY": "lightseekorg/tokenspeed",
         "GITHUB_RUN_ID": "7",
         "GITHUB_RUN_ATTEMPT": "2",
+        "PR_NUMBER": "5532",
+        "MERGE_SHA": "3" * 40,
         "GITHUB_STEP_SUMMARY": str(summary),
     }
 
@@ -981,6 +977,8 @@ def test_nvidia_kernel_benchmark_command_drives_the_coordinator(tmp_path):
     assert options["--suite"] == NVIDIA_KERNEL_SUITE
     assert options["--base-ref"] == "1" * 40
     assert options["--candidate-ref"] == "2" * 40
+    assert options["--pull-request-number"] == "5532"
+    assert options["--merge-sha"] == "3" * 40
     assert Path(options["--output-dir"]).resolve() == published.resolve()
     # The coordinator itself accepts these arguments: it fails on the missing
     # revisions, not on its command line, and reports the run it was given.
@@ -988,6 +986,8 @@ def test_nvidia_kernel_benchmark_command_drives_the_coordinator(tmp_path):
     report = json.loads((published / "comparison.json").read_text())
     assert report["repository"] == "lightseekorg/tokenspeed"
     assert (report["github_run_id"], report["github_run_attempt"]) == (7, 2)
+    assert report["pull_request_number"] == 5532
+    assert report["merge_sha"] == "3" * 40
 
 
 @pytest.mark.parametrize("event_name", ["pull_request", "push"])
@@ -1371,6 +1371,25 @@ def test_slurm_dispatch_maps_b200_yaml_to_gb300_runners(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "arg=--runner-alias\narg=b200-1gpu=gb300-1gpu\n" in result.stdout
     assert "arg=--runner-alias\narg=gb200-1gpu=gb300-1gpu\n" in result.stdout
+
+
+def test_slurm_dispatch_rejects_sm100_kernel_benchmark_on_gb300(tmp_path):
+    gb300 = run_slurm_dispatch_script(
+        tmp_path,
+        CLUSTER="gb300",
+        YAML_SELECTION=NVIDIA_KERNEL_BENCHMARK,
+    )
+    assert gb300.returncode == 2
+    assert "No supported Slurm runners declared" in gb300.stderr
+
+    gb200 = run_slurm_dispatch_script(
+        tmp_path,
+        CLUSTER="gb200",
+        YAML_SELECTION=NVIDIA_KERNEL_BENCHMARK,
+    )
+    assert gb200.returncode == 0, gb200.stderr
+    assert "arg=--runner\narg=b200-1gpu\n" in gb200.stdout
+    assert "arg=--runner\narg=gb200-1gpu\n" in gb200.stdout
 
 
 def test_slurm_dispatch_accepts_one_explicit_matching_gb300_runner(tmp_path):
