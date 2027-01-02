@@ -524,13 +524,7 @@ def eligible_slurm_config_paths() -> set[str]:
             label.startswith("b300-") for label in labels
         ):
             paths.add(path.relative_to(REPO_ROOT).as_posix())
-    # A kernel benchmark needs the two comparison revisions, which only the
-    # ARC task action passes.
-    return {
-        path
-        for path in paths
-        if load_yaml(REPO_ROOT / path).get("workflow_stage") != "kernel-benchmark"
-    }
+    return paths
 
 
 def configured_yaml_choices(workflow_name: str) -> set[str]:

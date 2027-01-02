@@ -36,6 +36,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections import deque
@@ -248,15 +249,6 @@ def select_tasks(args: argparse.Namespace, repo: Path) -> list[Task]:
         ]
         if not tasks:
             raise ValueError("the selected config does not match the task filters")
-        if any(
-            normalize_task(repo / task.config, repo).get("workflow_stage")
-            == "kernel-benchmark"
-            for task in tasks
-        ):
-            raise ValueError(
-                "kernel-benchmark tasks require ARC comparison revisions and "
-                "cannot run through Slurm"
-            )
         return tasks
     if runners and runner_aliases:
         raise ValueError("--runner and --runner-alias cannot be combined")
@@ -273,9 +265,7 @@ def select_tasks(args: argparse.Namespace, repo: Path) -> list[Task]:
     tasks = [
         load_task(repo, item["config"], item["runner"], aliases.get(item["runner"]))
         for item in matrix["include"]
-        if item["type"] in task_types
-        and item["runner"] in selected_runners
-        and item.get("workflow_stage") != "kernel-benchmark"
+        if item["type"] in task_types and item["runner"] in selected_runners
     ]
     tasks = [task for task in tasks if matches_filters(task)]
     if not tasks:
@@ -400,10 +390,13 @@ def git(repo: Path, *arguments: str) -> str:
     ).stdout.strip()
 
 
-def snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
+def snapshot(
+    repo: Path, artifact_root: Path, commit: str, *, repository: bool = False
+) -> Path:
     if git(repo, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("commit tracked changes before submitting")
-    target = artifact_root / "snapshots" / f"{commit}.tar"
+    suffix = "-repository" if repository else ""
+    target = artifact_root / "snapshots" / f"{commit}{suffix}.tar"
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary_name = tempfile.mkstemp(
         dir=target.parent, prefix=f"{commit}.", suffix=".tmp"
@@ -415,6 +408,27 @@ def snapshot(repo: Path, artifact_root: Path, commit: str) -> Path:
             ["git", "-C", str(repo), "archive", f"--output={temporary}", commit],
             check=True,
         )
+        if repository:
+            with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+                bundle = Path(directory) / "repository.bundle"
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo),
+                        "bundle",
+                        "create",
+                        str(bundle),
+                        "HEAD",
+                        "origin/main",
+                    ],
+                    check=True,
+                )
+                revision = Path(directory) / "base-revision"
+                revision.write_text(git(repo, "rev-parse", "origin/main") + "\n")
+                with tarfile.open(temporary, "a") as archive:
+                    archive.add(bundle, arcname=".slurm/repository.bundle")
+                    archive.add(revision, arcname=".slurm/base-revision")
         try:
             # Never replace an inode that another NFS client may be reading.
             os.link(temporary, target)
@@ -466,6 +480,9 @@ def render_script(
     *,
     slot: int | None = None,
     changed_paths: str | None = None,
+    comparison: bool = False,
+    pr_number: str | None = None,
+    merge_sha: str | None = None,
 ) -> str:
     suffix = "" if slot is None else f"-{slot}"
     result_suffix = "" if slot is None else f"/{slot}"
@@ -474,6 +491,14 @@ def render_script(
         if changed_paths is None
         else (f"export TOKENSPEED_CI_CHANGED_PATHS={shlex.quote(changed_paths)}\n")
     )
+    if comparison:
+        if task.nodes != 1:
+            raise ValueError("kernel benchmark comparisons require one Slurm node")
+        task_env += "export BASE_REF=origin/main\nexport CANDIDATE_REF=HEAD\n"
+        if pr_number is not None:
+            task_env += f"export PR_NUMBER={shlex.quote(pr_number)}\n"
+        if merge_sha is not None:
+            task_env += f"export MERGE_SHA={shlex.quote(merge_sha)}\n"
     pipeline = [
         "python3",
         "test/ci_system/pipeline.py",
@@ -520,6 +545,8 @@ def render_script(
         "INSTALL_TOKENSPEED_MLA_FROM_SOURCE,TOKENSPEED_CI_SOURCE_SHA,"
         "TOKENSPEED_KERNEL_TEST_PART,"
         "TOKENSPEED_CI_CHANGED_PATHS,MAX_JOBS,CMAKE_BUILD_PARALLEL_LEVEL,CARGO_BUILD_JOBS,"
+        "BASE_REF,CANDIDATE_REF,PR_NUMBER,MERGE_SHA,"
+        "GITHUB_REPOSITORY,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT,"
         "SLURM_STEP_ID,SLURM_STEP_NUM_NODES,SLURM_STEP_NODELIST,SLURM_NODEID,"
         "SLURM_PROCID,SLURM_LOCALID",
     ]
@@ -648,10 +675,20 @@ export CARGO_BUILD_JOBS="$pack_cpus_per_task"
             *pipeline,
             "--result-json=/workspace/.ci-artifacts/result.json",
         ]
+        comparison_checkout = (
+            ""
+            if not comparison
+            else """
+git clone --quiet "$src/.slurm/repository.bundle" "$src/repository"
+git -C "$src/repository" branch -f origin/main "$(cat "$src/.slurm/base-revision")"
+src="$src/repository"
+"""
+        )
         return common + f"""
 trap 'rm -rf -- "$scratch"' EXIT
 mkdir -p "$src/.ci-artifacts" "$tmp"
 tar -xf "$source_archive" -C "$src"
+{comparison_checkout}
 mounts=("$src:/workspace" "$tmp:/tmp" "${{gpu_mounts[@]}}" "${{model_mounts[@]}}" "${{mounts[@]}}")
 container_mounts="$(IFS=,; printf '%s' "${{mounts[*]}}")"
 {shell_array("srun_args", srun)}
@@ -1717,6 +1754,14 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
         return 0
     commit = git(repo, "rev-parse", "HEAD")
     source_pr = args.pr or args.source_pr
+    pr_number = str(parse_pr_number(source_pr)) if source_pr else None
+    merge_sha = commit if args.pr else None
+    benchmark_configs = {
+        task.config
+        for task in tasks
+        if normalize_task(repo / task.config, repo).get("workflow_stage")
+        == "kernel-benchmark"
+    }
     report_dir = Path(args.report_dir).resolve() if args.report_dir else None
     if report_dir:
         report_dir.mkdir(parents=True, exist_ok=True)
@@ -1754,9 +1799,15 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
             f"- {task.runner:<12} {task.task_type:<12} {task.name} " f"({task.config})",
             flush=True,
         )
-    source = artifact_root / "snapshots" / f"{commit}.tar"
+    source = (
+        artifact_root
+        / "snapshots"
+        / (f"{commit}{'-repository' if benchmark_configs else ''}.tar")
+    )
     if not args.render:
-        source = snapshot(repo, artifact_root, commit)
+        source = snapshot(
+            repo, artifact_root, commit, repository=bool(benchmark_configs)
+        )
         cache.mkdir(parents=True, exist_ok=True)
     if packed:
         with (
@@ -1803,7 +1854,14 @@ def run(args: argparse.Namespace, repo: Path, artifact_root: Path, cache: Path) 
             submit(
                 task,
                 render_script(
-                    task, source, artifact_root / "runs", cache, args.container_image
+                    task,
+                    source,
+                    artifact_root / "runs",
+                    cache,
+                    args.container_image,
+                    comparison=task.config in benchmark_configs,
+                    pr_number=pr_number,
+                    merge_sha=merge_sha,
                 ),
                 artifact_root,
                 args,

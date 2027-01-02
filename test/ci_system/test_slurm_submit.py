@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import subprocess
+import tarfile
 import textwrap
 from pathlib import Path
 
@@ -291,6 +292,30 @@ def test_render_script_passes_declared_and_effective_runners():
     assert 'gpu_ids="${SLURM_JOB_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"' in script
 
 
+def test_render_script_clones_comparison_revisions():
+    script = render_script(
+        Task("test/ci/perf/example.yaml", "example", "perf", "gb200-1gpu", 1),
+        Path("/shared/source-repository.tar"),
+        Path("/shared/runs"),
+        Path("/shared/cache"),
+        "ghcr.io/example/image@sha256:abc",
+        comparison=True,
+        pr_number="884",
+        merge_sha="a" * 40,
+    )
+
+    assert (
+        'git clone --quiet "$src/.slurm/repository.bundle" "$src/repository"' in script
+    )
+    assert 'src="$src/repository"' in script
+    assert "export BASE_REF=origin/main" in script
+    assert "export CANDIDATE_REF=HEAD" in script
+    assert "export PR_NUMBER=884" in script
+    assert f"export MERGE_SHA={'a' * 40}" in script
+    assert "GITHUB_REPOSITORY,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT" in script
+    subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
 def test_select_all_filters_exact_runner(monkeypatch, tmp_path):
     config = write_task(tmp_path)
     monkeypatch.setattr(
@@ -317,7 +342,7 @@ def test_select_all_filters_exact_runner(monkeypatch, tmp_path):
     ]
 
 
-def test_select_all_excludes_kernel_benchmarks(monkeypatch, tmp_path):
+def test_select_all_includes_kernel_benchmarks(monkeypatch, tmp_path):
     config = write_task(tmp_path)
     benchmark = write_kernel_benchmark(tmp_path)
     monkeypatch.setattr(
@@ -348,11 +373,12 @@ def test_select_all_excludes_kernel_benchmarks(monkeypatch, tmp_path):
     )
 
     assert select_tasks(args, tmp_path) == [
-        Task(config, "example", "eval", "gb200-1gpu", 1)
+        Task(config, "example", "eval", "gb200-1gpu", 1),
+        Task(benchmark, "example", "perf", "gb200-1gpu", 1),
     ]
 
 
-def test_select_config_rejects_kernel_benchmark(tmp_path):
+def test_select_config_accepts_kernel_benchmark(tmp_path):
     benchmark = write_kernel_benchmark(tmp_path)
     args = argparse.Namespace(
         config=benchmark,
@@ -362,8 +388,9 @@ def test_select_config_rejects_kernel_benchmark(tmp_path):
         trigger=None,
     )
 
-    with pytest.raises(ValueError, match="require ARC comparison revisions"):
-        select_tasks(args, tmp_path)
+    assert select_tasks(args, tmp_path) == [
+        Task(benchmark, "example", "perf", "gb200-1gpu", 1)
+    ]
 
 
 def test_select_all_keeps_logical_tasks_and_maps_only_effective_runners(
@@ -597,6 +624,74 @@ def test_snapshot_preserves_published_archive(tmp_path, corrupt):
         assert os.fstat(reader.fileno()).st_nlink == 1
         assert reader.read() == original == target.read_bytes()
     assert not list(target.parent.glob("*.tmp"))
+
+
+def test_snapshot_repository_supports_offline_comparison_worktrees(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "config", "user.email", "test@example.com"],
+        check=True,
+    )
+    (repo / "README.md").write_text("base\n")
+    subprocess.run(["git", "-C", repo, "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", repo, "commit", "-qm", "base"], check=True)
+    subprocess.run(
+        ["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"],
+        check=True,
+    )
+    (repo / "README.md").write_text("candidate\n")
+    subprocess.run(["git", "-C", repo, "commit", "-qam", "candidate"], check=True)
+    commit = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    archive_path = snapshot(repo, tmp_path / "artifacts", commit, repository=True)
+
+    assert archive_path.name == f"{commit}-repository.tar"
+    bundle = tmp_path / "repository.bundle"
+    with tarfile.open(archive_path) as archive:
+        archive.extract(".slurm/repository.bundle", tmp_path, filter="data")
+        archive.extract(".slurm/base-revision", tmp_path, filter="data")
+    os.replace(tmp_path / ".slurm/repository.bundle", bundle)
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "clone", "-q", bundle, checkout], check=True)
+    base_revision = (tmp_path / ".slurm/base-revision").read_text().strip()
+    subprocess.run(
+        ["git", "-C", checkout, "branch", "-f", "origin/main", base_revision],
+        check=True,
+    )
+    head = subprocess.run(
+        ["git", "-C", checkout, "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    base = subprocess.run(
+        ["git", "-C", checkout, "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    expected_base = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "HEAD^1"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == commit
+    assert base == expected_base
+    assert (checkout / "README.md").read_text() == "candidate\n"
+    subprocess.run(
+        ["git", "-C", checkout, "worktree", "add", "--detach", tmp_path / "base", base],
+        check=True,
+    )
+    assert (tmp_path / "base" / "README.md").read_text() == "base\n"
 
 
 def test_pr_worktree_rejects_shallow_checkout(tmp_path):
