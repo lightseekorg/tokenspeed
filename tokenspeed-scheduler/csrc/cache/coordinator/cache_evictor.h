@@ -24,9 +24,8 @@
 // planned victims with their cascades, one entry alone, a tail's blocks
 // together; on the Host and the Disk an entry with its State siblings --
 // together with the write-back records Device evictions leave for the plan's
-// drain (the segments, the keys on their way to the Host), the eviction
-// counters of all tiers, and the GDS rank worker lifecycle (configuration,
-// planning-round synchronization, statistics, and shutdown). Choosing victims
+// drain (the segments), the eviction counters of all tiers, and the GDS rank
+// worker lifecycle (configuration, planning-round synchronization, statistics, and shutdown). Choosing victims
 // stays with the planners (DeviceEvictionPlanner, Host placement, GDS
 // planners). It works on the CacheStore it is given.
 
@@ -36,8 +35,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "cache/coordinator/cache_store.h"
@@ -54,42 +51,6 @@ struct TieredGdsPlan;
 
 class CacheEvictor {
 public:
-    // The write-back an eviction recorded for one Device entry, from the
-    // eviction until its segment settles (HostCache::SettleEvictedSegment). Meanwhile
-    // the entry's boundary node counts it as on its way to the Host -- a Host
-    // checkpoint for a State group's block -- which keeps the node and its
-    // tail hint, and a probe takes its key as held by the Host
-    // (PrefixProber::EvictionStoresExtendPrefix). Move-only; an empty one holds nothing. The
-    // evictor must outlive it; a segment dropped unsettled releases its
-    // members' stores with it.
-    class PendingHostStore {
-    public:
-        PendingHostStore() noexcept = default;
-        // Records an eviction write-back of `key`'s block under `node` (a
-        // State checkpoint when `checkpoint`).
-        PendingHostStore(CacheEvictor& evictor, BoundaryTree::Node& node, const CacheKey& key, bool checkpoint,
-                         bool reserved);
-        PendingHostStore(const PendingHostStore&) = delete;
-        PendingHostStore& operator=(const PendingHostStore&) = delete;
-        PendingHostStore(PendingHostStore&& other) noexcept;
-        PendingHostStore& operator=(PendingHostStore&& other) noexcept;
-        ~PendingHostStore() { reset(); }
-
-        explicit operator bool() const noexcept { return static_cast<bool>(node_); }
-        // The boundary node the store holds; the store must not be empty.
-        BoundaryTree::Node& node() const noexcept { return node_.node(); }
-        const CacheKey& key() const noexcept { return *key_; }
-        // Releases the store now and leaves it empty.
-        void reset() noexcept;
-
-    private:
-        CacheEvictor* evictor_{nullptr};
-        BoundaryTree::Hold node_;
-        // The key's element of the store's pending_host_keys_, which
-        // is node-based, so it stays put while any record holds it.
-        const CacheKey* key_{nullptr};
-        bool reserved_{false};
-    };
     // A Device entry an admission, a restore or a compaction evicted under the write-back
     // policy, captured before the index let the block go: its page may be
     // granted again in this same plan, so the copy rides the plan's
@@ -111,7 +72,7 @@ public:
         bool copy_required{false};
         std::shared_ptr<std::vector<CacheBlockRef>> preservation_holds;
         // Held from the eviction until the segment settles.
-        PendingHostStore pending;
+        CacheStore::PendingHostStore pending;
     };
     // One Host store transaction: what one victim set of an admission, a
     // restore or a compaction evicted, or several that depend on each other once
@@ -265,7 +226,7 @@ public:
 
     explicit CacheEvictor(CacheStore& store);
     ~CacheEvictor();
-    // Pending stores and recorded segments point at the evictor.
+    // Recorded segments hold pointers into evicted_segments_.
     CacheEvictor(const CacheEvictor&) = delete;
     CacheEvictor& operator=(const CacheEvictor&) = delete;
     CacheEvictor(CacheEvictor&&) = delete;
@@ -417,8 +378,6 @@ private:
     // write_back_segment as for EvictCachedBlockAlone.
     void EvictTailEntries(const ContentHash& hash, std::int32_t tail_tokens,
                           DeviceEvictionCounts DeviceEvictionStats::*reason, EvictedSegment* write_back_segment);
-    // Releases a pending store's key (PendingHostStore).
-    void releasePendingKey(const CacheKey& key, bool reserved) noexcept;
     void prepareTieredPlan(const TieredGdsPlan& plan);
     std::optional<CacheKey> evictHostEntry(std::uint32_t group_id, CacheBlockLocation location,
                                            HostEvictionCounts HostEvictionStats::*reason);
@@ -432,12 +391,6 @@ private:
     // segments it records into while it adds more. Never an empty one: each
     // call erases its own that ended up empty.
     std::deque<EvictedSegment> evicted_segments_;
-    // The keys of the recorded write-backs, from recording through settlement,
-    // including the remainder of the plan before its drain; only
-    // PendingHostStore adds and removes them. Probes take the set as keys the
-    // Host holds, so it stays a set; a key recorded more than once counts its
-    // additional records beside it.
-    std::unordered_map<CacheKey, std::size_t, CacheKeyHash> pending_eviction_extra_refs_;
     bool demotes_checkpoints_{false};
     std::uint64_t dead_entries_not_written_back_{0};
     std::uint64_t demoted_entries_not_written_back_{0};

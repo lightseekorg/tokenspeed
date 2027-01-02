@@ -4226,8 +4226,8 @@ TEST_CASE("DiskTierTest.LruNeverPublishesStateWithMissingPendingOrInvalidatedPre
         BoundaryTree::Node* p0_node = cache.coordinator.Store().Boundaries().Find(keys[0].content_hash);
         REQUIRE(p0_node != nullptr);
         {
-            CacheEvictor::PendingHostStore pending(cache.coordinator.Evictor(), *p0_node, keys[0],
-                                                   /*checkpoint=*/false, /*reserved=*/false);
+            const CacheStore::PendingHostStore pending =
+                cache.coordinator.Store().HoldPendingHostStore(*p0_node, keys[0], /*reserved=*/false);
             REQUIRE(p0_node->PendingHostStores() > 0);
             cache.disks.StartCleaning();
             {
@@ -5304,10 +5304,10 @@ TEST_CASE("DiskTierTest.CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifying
         REQUIRE(b0_node != nullptr);
 
         // Hold both A0 and B0 pending -> StartCleaning() enters backoff.
-        std::optional<CacheEvictor::PendingHostStore> pending_a(std::in_place, cache.coordinator.Evictor(), *a0_node,
-                                                                branch_a[0], /*checkpoint=*/false, /*reserved=*/false);
-        CacheEvictor::PendingHostStore pending_b(cache.coordinator.Evictor(), *b0_node, branch_b[0],
-                                                 /*checkpoint=*/false, /*reserved=*/false);
+        CacheStore::PendingHostStore pending_a =
+            cache.coordinator.Store().HoldPendingHostStore(*a0_node, branch_a[0], /*reserved=*/false);
+        const CacheStore::PendingHostStore pending_b =
+            cache.coordinator.Store().HoldPendingHostStore(*b0_node, branch_b[0], /*reserved=*/false);
         cache.disks.StartCleaning();
         CHECK(cache.disks.TakeCommands().empty());
         cache.disks.StartCleaning();
@@ -5338,8 +5338,8 @@ TEST_CASE("DiskTierTest.CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifying
         const std::uint64_t skips_before_churn = cache.disks.IdleScanSkips();
         for (int tick = 0; tick < 60; ++tick) {
             {
-                CacheEvictor::PendingHostStore churn(cache.coordinator.Evictor(), *b0_node, branch_b[1],
-                                                     /*checkpoint=*/false, /*reserved=*/false);
+                const CacheStore::PendingHostStore churn =
+                    cache.coordinator.Store().HoldPendingHostStore(*b0_node, branch_b[1], /*reserved=*/false);
             }
             cache.disks.StartCleaning();
             CHECK(cache.disks.TakeCommands().empty());

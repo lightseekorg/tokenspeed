@@ -29,8 +29,6 @@
 #include <numeric>
 #include <optional>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,7 +36,6 @@
 #include "cache/coordinator/gds_capacity_units.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/gds_tiered.h"
-#include "cache/prefix/prefix_mutation.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -246,68 +243,6 @@ void CacheEvictor::PlanningRoundGuard::endRound(GdsRankWorker* worker, bool flus
     worker->EndRound(flush_on_end);
 }
 
-CacheEvictor::PendingHostStore::PendingHostStore(CacheEvictor& evictor, BoundaryTree::Node& node, const CacheKey& key,
-                                                 bool checkpoint, bool reserved)
-    : evictor_{&evictor}, reserved_{reserved} {
-    const auto [key_it, inserted] = evictor.store_.pending_host_keys_.insert(key);
-    if (!inserted) {
-        ++evictor.pending_eviction_extra_refs_[key];
-    }
-    node_ = evictor.store_.Boundaries().HoldPendingStore(node, checkpoint);
-    key_ = &*key_it;
-    if (reserved && ++evictor.store_.reserved_host_keys_[key] == 1) {
-        if (auto* sink = evictor.store_.PrefixMutations()) {
-            sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kHostPromise, .flag = true, .key = key});
-        }
-    }
-}
-
-void CacheEvictor::releasePendingKey(const CacheKey& key, bool reserved) noexcept {
-    if (reserved) {
-        const auto it = store_.reserved_host_keys_.find(key);
-        if (--it->second == 0) {
-            if (auto* sink = store_.PrefixMutations()) {
-                sink->Emit(PrefixMutationEvent{.kind = PrefixMutationKind::kHostPromise, .flag = false, .key = key});
-            }
-            store_.reserved_host_keys_.erase(it);
-        }
-    }
-    // `key` may be the set's own element: find before erasing.
-    const auto extra = pending_eviction_extra_refs_.find(key);
-    if (extra == pending_eviction_extra_refs_.end()) {
-        store_.pending_host_keys_.erase(store_.pending_host_keys_.find(key));
-        ++store_.pending_host_key_settlements_;
-    } else if (--extra->second == 0) {
-        pending_eviction_extra_refs_.erase(extra);
-    }
-}
-
-CacheEvictor::PendingHostStore::PendingHostStore(PendingHostStore&& other) noexcept
-    : evictor_{std::exchange(other.evictor_, nullptr)},
-      node_{std::move(other.node_)},
-      key_{std::exchange(other.key_, nullptr)},
-      reserved_{other.reserved_} {}
-
-CacheEvictor::PendingHostStore& CacheEvictor::PendingHostStore::operator=(PendingHostStore&& other) noexcept {
-    if (this != &other) {
-        reset();
-        evictor_ = std::exchange(other.evictor_, nullptr);
-        node_ = std::move(other.node_);
-        key_ = std::exchange(other.key_, nullptr);
-        reserved_ = other.reserved_;
-    }
-    return *this;
-}
-
-void CacheEvictor::PendingHostStore::reset() noexcept {
-    if (evictor_ != nullptr) {
-        evictor_->releasePendingKey(*key_, reserved_);
-        evictor_ = nullptr;
-        key_ = nullptr;
-    }
-    node_.reset();
-}
-
 std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
     std::uint32_t group_id, CacheBlockLocation location, DeviceEvictionCounts DeviceEvictionStats::*reason,
     EvictedSegment* write_back_segment) {
@@ -371,7 +306,7 @@ std::optional<CacheEvictor::EvictedEntry> CacheEvictor::EvictCachedBlockAlone(
                 .metadata = metadata,
                 .host_block = paired_host ? entry.AcquireCommonCopy(*host_pool) : store_.AcquireHostCachedBlock(key),
                 .written_back_before = (node->written_back_group_bits >> key.group_id & 1U) != 0,
-                .pending = PendingHostStore{*this, *node, key, store_.GroupIsState(group_id), false}});
+                .pending = store_.HoldPendingHostStore(*node, key, /*reserved=*/false)});
             write_back_segment->newest_access_epoch =
                 std::max(write_back_segment->newest_access_epoch, metadata.eviction.last_access_epoch);
         }
@@ -417,8 +352,9 @@ bool CacheEvictor::EvictCachedBlock(std::uint32_t group_id, CacheBlockLocation l
             if (!store_.GroupIsState(i)) {
                 return;
             }
-            if (const std::optional<CacheBlockLocation> location = store_.LocationOf(store_.DevicePool(), i, key)) {
-                EvictCachedBlockAlone(store_.Groups()[i].Id(), *location, reason, write_back_segment);
+            if (const std::optional<CacheBlockLocation> state_location =
+                    store_.LocationOf(store_.DevicePool(), i, key)) {
+                EvictCachedBlockAlone(store_.Groups()[i].Id(), *state_location, reason, write_back_segment);
             }
         });
     }
@@ -626,7 +562,7 @@ void CacheEvictor::prepareTieredPlan(const TieredGdsPlan& plan) {
                          .written_back_before = (node->written_back_group_bits >> key.group_id & 1U) != 0,
                          .copy_required = true,
                          .preservation_holds = holds,
-                         .pending = PendingHostStore{*this, *node, key, store_.GroupIsState(key.group_id), true}});
+                         .pending = store_.HoldPendingHostStore(*node, key, /*reserved=*/true)});
         segment.newest_access_epoch =
             std::max(segment.newest_access_epoch, source->metadata.eviction.last_access_epoch);
     }
