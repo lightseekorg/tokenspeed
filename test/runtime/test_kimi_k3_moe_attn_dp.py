@@ -673,6 +673,10 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
     def up(value, residual, shared, *, norm_weight, eps):
         return residual + torch.cat((value, value), dim=-1) + shared
 
+    def shared_mlp(value, *, down_out):
+        events.append("shared")
+        return value * 3
+
     stored_weights = None
 
     def route(*args, out, **kwargs):
@@ -718,7 +722,7 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         gate=mock.Mock(return_value=torch.empty(rows, 2)),
         routed_expert_down_proj=mock.Mock(return_value=(latent[rank, :rows], None)),
         packed_route_projection_weight=None,
-        shared_experts=mock.Mock(side_effect=lambda value, *, down_out: value * 3),
+        shared_experts=mock.Mock(side_effect=shared_mlp),
         _routed_experts=experts,
         routed_expert_norm=None,
         routed_expert_up_proj=SimpleNamespace(forward_add3=up),
@@ -738,10 +742,12 @@ def test_attn_dp_dispatches_the_experts_quantized_input(
         result,
         prefix + torch.cat((expected_latent, expected_latent), dim=-1) + hidden * 3,
     )
+    # A rank with rows opens the shared branch before the dispatch input's quantization.
+    shared_first = ["shared"] if rows else []
     if use_alltoall:
-        assert events == ["quantize", "dispatch", "experts", "combine"]
+        assert events == [*shared_first, "quantize", "dispatch", "experts", "combine"]
     else:
-        assert events == ["AG", "AG", "AG", "experts", "RS"]
+        assert events == [*shared_first, "AG", "AG", "AG", "experts", "RS"]
 
 
 def test_attn_dp_all_idle_skips_collectives(monkeypatch) -> None:
