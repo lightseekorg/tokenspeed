@@ -281,6 +281,10 @@ export default defineConfig({
             link: "/operations/host-memory-troubleshooting"
           },
           { text: "L3 release validation and rollback", link: "/operations/l3-release-validation" },
+          {
+            text: "Native Mooncake L3 serving validation",
+            link: "/operations/native-l3-validation"
+          },
           { text: "Ascend NPU ARM operator CI", link: "/operations/npu-operator-ci" }
         ]
       },
