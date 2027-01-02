@@ -108,6 +108,9 @@ BLOCK_POOL_FUNCTIONS = (
     BLOCK_POOL_RELEASE_FUNCTION,
 )
 GROUP_ALLOCATOR_FUNCTIONS = ("tokenspeed::benchmark::RunGroupAllocatorStep(",)
+WAITING_SHORT_PREFILL_YIELD_FUNCTIONS = (
+    "tokenspeed::benchmark::WaitingQueueWorkload::RunShortPrefillYieldStep(",
+)
 
 SCHEDULER_API_METRICS: tuple[tuple[str, str | None], ...] = (
     ("api", None),
@@ -150,6 +153,9 @@ BLOCK_POOL_METRICS: tuple[tuple[str, str | None], ...] = (
     ("release", BLOCK_POOL_RELEASE_FUNCTION),
 )
 GROUP_ALLOCATOR_METRICS: tuple[tuple[str, str | None], ...] = (("step", None),)
+WAITING_SHORT_PREFILL_YIELD_METRICS: tuple[tuple[str, str | None], ...] = (
+    ("step", None),
+)
 
 # Instruction counts are exact, so the budget only absorbs incidental code
 # changes (a check, a branch) rather than measurement noise.
@@ -380,6 +386,24 @@ INSTRUCTION_CASES = (
         25,
         API_FUNCTIONS,
         SCHEDULER_API_METRICS,
+    ),
+    InstructionCase(
+        "waiting_short_prefill_yield_4k",
+        WAITING_QUEUE,
+        ("1", "64", "4096", "1", "short_prefill_yield"),
+        2,
+        6,
+        WAITING_SHORT_PREFILL_YIELD_FUNCTIONS,
+        WAITING_SHORT_PREFILL_YIELD_METRICS,
+    ),
+    InstructionCase(
+        "waiting_short_prefill_yield_32k",
+        WAITING_QUEUE,
+        ("1", "64", "32768", "1", "short_prefill_yield"),
+        2,
+        6,
+        WAITING_SHORT_PREFILL_YIELD_FUNCTIONS,
+        WAITING_SHORT_PREFILL_YIELD_METRICS,
     ),
     InstructionCase(
         "aged_cache_128_dspark",
@@ -712,6 +736,14 @@ SCALING_CHECKS = (
         "waiting_full_slots_1024",
         4.50,
         "steady-state decode rounds scale at most linearly with waiting queue length",
+    ),
+    ScalingCheck(
+        "waiting_short_prefill_yield_vs_cached_prefix",
+        "step",
+        "waiting_short_prefill_yield_4k",
+        "waiting_short_prefill_yield_32k",
+        1.25,
+        "P-role short-prefill-first chunk-yield carry scan does not scale with waiting prompts' cached prefix length",
     ),
     ScalingCheck(
         "aged_cache_admit_vs_parents",

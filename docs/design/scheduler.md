@@ -517,8 +517,9 @@ keeps the prompts within N or the budget left, whichever is more: N bounds
 what the chunk gives way to, not what completes beside it. A prompt sharing
 the junction the chunk ends at is not filled — the State there is published
 only when the next chunk is admitted — and resumes there later. With
-`--prefill-scheduling-policy short-prefill-first` the fill takes the ranked
-prompts instead of the list (see the following paragraphs).
+`--prefill-scheduling-policy short-prefill-first` both the carry and the
+fill take the ranked prompts instead of the bounded FIFO list (see the
+following paragraphs).
 No carried or filled prompt holds the head of line, so the round is still
 *completing prefills + at most one truncated prefill*, and the truncated one
 still runs last: `carryWholePrompts` then moves its row behind the carried
@@ -563,23 +564,55 @@ next oldest gets its own allowance. Priority is reevaluated after each
 admission, including within one batch. Failed admissions and resident chunks
 do not count. On the P role, first admissions filling the budget a chunk
 leaves, and those it gave way to with chunk yielding, count toward the same
-allowance. The fill follows the ranking, and so honors the protected
-prompt: a chunk that keeps the head of line fills the budget it leaves from
-the new prompts the ranking still holds (for a resident's chunk, ranked
-after its admission, which publishes what its last chunk completed), in
-rank order, priority reevaluated after each admission, whether submitted
-before the chunk's prompt or after, with no probe limit. It skips a prompt
-whose ranked work exceeds the budget left or whose first chunk would not
-complete it, such as one cut at its junction, and stops at a full batch or
-the first capacity failure. The carry does not consult the priority: its
-bounded scan keeps submission order, and a ranked new prompt's chunk gives
-way only to prompts submitted after it. A protected prompt the carry passes
-over can still fill the budget the chunk leaves.
+allowance.
+
+The fill follows the ranking, and so honors the protected prompt: a chunk that
+keeps the head of line fills the budget it leaves from the new prompts the
+ranking still holds (for a resident's chunk, ranked after its admission, which
+publishes what its last chunk completed), in rank order, priority reevaluated
+after each admission, whether submitted before the chunk's prompt or after,
+with no probe limit. It skips a prompt whose ranked work exceeds the budget
+left or whose first chunk would not complete it, such as one cut at its
+junction, and stops at a full batch or the first capacity failure.
+
+Under `--prefill-scheduling-policy short-prefill-first`, the carry ranks all
+eligible waiting prompts without the eight-probe FIFO cap, whether submitted
+before or after the chunk's prompt, and skips carry construction for a new
+holder whose uncached suffix plus replay already fits the remaining token
+budget (a new holder cut short at a junction still runs the post-admission
+fill). When a fitting prompt is protected under `bypass` aging, or is the
+oldest eligible overdue prompt under `wait-time` aging and the round's
+overdue slot has not been claimed by the holder or an earlier admission, the
+carry places that prompt first and orders the rest by remaining work (ties in
+submission order, or by `wait-rounds` age on equal work). If that aging-placed
+prompt becomes unavailable or fails on capacity after the holder's chunk, the
+carry leaves the aging allowance unspent and yields immediately to the ranked
+fill (skipping that failed prompt) so the next oldest eligible prompt can take
+priority before younger carries run; capacity failures on non-priority carries
+still end the carry and skip the fill. Under `bypass` aging, if a carried
+admission brings the oldest waiting prompt to the eight-bypass threshold and
+it fits the remaining budget, the carry hands the remaining budget to the
+ranked fill immediately.
+
+The carry caps what it packs to what the holder can actually yield while
+retaining its minimum aligned chunk and replay, and probes whole-prompt
+eligibility only while remaining work fits that remaining yield budget. Across
+rejected new-holder attempts within a round, it reuses the ranked short list
+and whole-prompt estimates while the cache and budget are unchanged (excluding
+candidates removed from selection, and invalidating and refreshing remaining
+work after any admission); for a resident chunk, those pre-admission estimates
+are not reused by the post-admission fill, which re-ranks after publication.
+To avoid walking long cached prefixes on prompts that cannot fit the yield
+budget, bounded carry estimation first checks in O(1) whether prefix-closed
+groups hold the required boundary page or published tail before running a full
+prefix probe. A protected prompt the carry passes over can still fill the budget
+the chunk leaves.
+
 On the fused role, a first admission granted after capacity retraction also
-counts; a resident chunk granted capacity does not.
-Priority cannot bypass resource or transfer dependencies. In the new-prompt
-phase an inadmissible protected prompt does not block other admissible
-requests; in a fill, its capacity failure ends the fill, as any prompt's does.
+counts; a resident chunk granted capacity does not. Priority cannot bypass
+resource or transfer dependencies. In the new-prompt phase an inadmissible
+protected prompt does not block other admissible requests; in a fill, its
+capacity failure ends the fill, as any prompt's does.
 
 With `--short-prefill-aging wait-rounds`, each waiting prompt ages once per
 local prefill scheduling opportunity. The scheduler counts the round before
@@ -593,12 +626,24 @@ stream of shorter prompts can still delay a long one.
 
 With `--short-prefill-aging wait-time`, prompts keep shortest-work order
 until they have waited at least `--short-prefill-wait-seconds` (a required
-positive integer). Eligible prompts past that threshold take priority in
-submission order. Waiting starts when the scheduler constructs the request.
-Resident chunks, prefix availability and capacity limits still apply, so
-this priority does not guarantee a first-token deadline. Each replica must
-have a single scheduler rank. Mirrored ranks could cross the threshold on
-different rounds because each reads its own monotonic clock.
+positive integer). On both P and fused roles, at most one eligible prompt
+past that threshold is promoted per scheduling round, oldest first (earliest
+submission time, ties in submission order); once an overdue prompt is
+admitted — whether directly, through chunk-yield carry, or during a fill —
+subsequent selections in the same round rank strictly by remaining work so a
+backlog of overdue prompts does not collapse the round into FIFO. If a
+selected overdue prompt in the new-prompt phase fails admission, or a
+priority-carried overdue prompt becomes unavailable or capacity-blocked after
+the holder's chunk, the round's overdue slot is not spent and the next oldest
+eligible overdue prompt remains eligible (a capacity failure on a non-priority
+carry or inside a fill still ends the fill for that round). A steady stream of
+shorter prompts can therefore delay additional overdue prompts beyond the
+first promoted each round. Waiting starts when the scheduler constructs the
+request. Resident
+chunks, prefix availability and capacity limits still apply, so this priority
+does not guarantee a first-token deadline. Each replica must have a single
+scheduler rank. Mirrored ranks could cross the threshold on different rounds
+because each reads its own monotonic clock.
 
 With `--short-prefill-aging none`, waiting prompts are ranked by remaining
 work throughout their wait. Ties keep submission order. A longer prompt can
@@ -608,11 +653,18 @@ Both policies share the same admission and execution path. Ranking does not
 reserve pages or replace the admission-time cache check. With the option
 disabled, there are no extra prefix probes for ranking or bypass counts.
 When the new-prompt phase runs with the option enabled, ranking probes every
-eligible submitted candidate, without a fixed scan window; so does the fill
-of a resident's chunk on the P role, after its admission. This finds
-short work beyond the front of a deep queue, but adds prefix-index lookup
-cost on each such round. Request hashes and keys are reused; cache matches are not
-cached across rounds because publication, eviction and transfers can change them.
+eligible submitted candidate, without a fixed scan window; so do a resident
+chunk's carry (before admission, when chunk yield is enabled) and fill (after
+admission) on the P role. Under prefix-closed groups, carry first runs an
+O(1) preliminary check for the required boundary page or published tail and
+rejects prompts that cannot meet the yield bound without walking their prefix;
+candidates that pass the preliminary check (for example when the required page
+is cached but an earlier page is missing) still fall back to a full prefix
+walk, even when none ultimately fit the yield budget. This finds short work
+beyond the front of a deep queue while keeping common uncarryable queues from
+walking long cached prefixes every round. Request hashes and keys are reused;
+positive cache matches are not cached across rounds because publication,
+eviction and transfers can change them.
 
 <a id="12-state-groups-two-slots-natural-checkpoints"></a>
 ### 1.2 State groups: two slots, natural checkpoints

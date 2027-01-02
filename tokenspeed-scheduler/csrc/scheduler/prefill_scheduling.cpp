@@ -27,6 +27,7 @@
 #include <spdlog/spdlog.h>
 
 #include "fsm/forward_states.h"
+#include "scheduler/operations/prefill_chunk.h"
 #include "utils.h"
 
 namespace tokenspeed {
@@ -77,6 +78,54 @@ std::int32_t Scheduler::PrefillContext::EstimateRemaining(Request& request) {
     if (match.waits_for_eviction_store) return std::numeric_limits<std::int32_t>::max();
     const auto hit = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
     return CheckedInt32(std::int64_t{request.PrefillSize()} - hit + scheduler_.coordinator_.ReplayTokens(hit));
+}
+
+std::optional<std::int32_t> Scheduler::PrefillContext::EstimateRemainingWithin(Request& request,
+                                                                               std::int32_t max_remaining) {
+    if (max_remaining < 0) return std::nullopt;
+    if (request.Is<fsm::Prefilling>()) {
+        const std::int32_t unscheduled = request.UnscheduledPrefillSize();
+        return unscheduled <= max_remaining ? std::optional{unscheduled} : std::nullopt;
+    }
+    const std::int32_t prompt_len = request.PrefillSize();
+    if (prompt_len > max_remaining && Config().role != Role::kD) {
+        if (Config().disable_prefix_cache) return std::nullopt;
+        const std::int64_t min_hit =
+            std::int64_t{prompt_len} - max_remaining + scheduler_.coordinator_.ReplayWindowTokens();
+        const std::int32_t max_cacheable = scheduler_.cacheablePrefixTokens(request);
+        if (min_hit > max_cacheable) return std::nullopt;
+        const std::int32_t grain = scheduler_.coordinator_.PrefixGranularity();
+        const std::int32_t candidate_prefix_pages = std::max((prompt_len - 1) / grain, 0);
+        const PromptPrefix prompt{
+            .prefix_hashes = request.PromptPrefixHashes().first(static_cast<std::size_t>(candidate_prefix_pages)),
+            .tokens = request.TokenSlice(0, prompt_len),
+            .max_tokens = max_cacheable,
+            .prepared_keys = request.GetIf<fsm::Submitted>()->admission.prefix_keys,
+        };
+        if (!scheduler_.coordinator_.Prober().MayHavePromptHitAtLeast(prompt, static_cast<std::int32_t>(min_hit))) {
+            return std::nullopt;
+        }
+    }
+    const std::int32_t remaining = EstimateRemaining(request);
+    return remaining <= max_remaining ? std::optional{remaining} : std::nullopt;
+}
+
+std::int32_t Scheduler::PrefillContext::MaxYieldTokens(Request& holder) {
+    const std::int32_t configured = Config().prefill_chunk_yield_tokens;
+    if (configured <= 0 || build_.token_budget <= 0) return 0;
+    if (holder.Is<fsm::Prefilling>()) {
+        const std::int32_t unscheduled = holder.UnscheduledPrefillSize();
+        const std::int32_t first_pos = holder.PrefillSize() - unscheduled;
+        return std::min(configured,
+                        tokenspeed::MaxYieldTokens(scheduler_.coordinator_, first_pos, /*resumes_hit=*/false,
+                                                   unscheduled, build_.token_budget));
+    }
+    const auto match = scheduler_.matchPrefixAtAdmission(&holder);
+    if (match.waits_for_eviction_store) return 0;
+    const auto hit = std::max(match.probe.device.num_common_tokens, match.probe.host.num_common_tokens);
+    const std::int32_t unscheduled = holder.PrefillSize() - hit;
+    return std::min(configured, tokenspeed::MaxYieldTokens(scheduler_.coordinator_, hit, /*resumes_hit=*/true,
+                                                           unscheduled, build_.token_budget));
 }
 
 std::optional<std::int32_t> Scheduler::PrefillContext::WholePromptTokens(Request& request, Request* resident_holder) {

@@ -63,6 +63,11 @@ public:
     // differ at the adjacent page-aligned boundary.
     bool CoversHistoryPages(const PrefixProbe& probe, std::int32_t boundary) const;
     PrefixProbe ProbePromptPrefix(const PromptPrefix& prompt) const;
+    // O(1) necessary-condition filter for ProbePromptPrefix(prompt): returns
+    // false only when a hit of at least min_hit_tokens is impossible under the
+    // prefix-closed groups, without walking the full prefix. Returns true when
+    // such a hit may exist or when no group is prefix-closed.
+    bool MayHavePromptHitAtLeast(const PromptPrefix& prompt, std::int32_t min_hit_tokens) const;
     // Whether recorded or in-flight eviction stores would extend the visible
     // hit using ordinary matching rules. Never acquires unpublished blocks.
     bool EvictionStoresExtendPrefix(const PromptPrefix& prompt, const PrefixProbe& visible) const;

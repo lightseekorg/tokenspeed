@@ -221,6 +221,20 @@ TEST_CASE("WaitingQueueBenchmark.DecodesActiveBatchWhileWaitingPromptsStayQueued
         }
         CHECK_THROWS_AS(workload.RunRound(), std::runtime_error);
     }
+    const WaitingQueueConfig yield_config{.active_requests = 1,
+                                          .waiting_requests = 16,
+                                          .context_tokens = 256,
+                                          .decode_tokens = 1,
+                                          .num_rounds = 3,
+                                          .mode = WaitingQueueMode::kShortPrefillYield};
+    WaitingQueueWorkload yield_workload(yield_config);
+    for (int round = 0; round < yield_config.num_rounds; ++round) {
+        const auto sample = yield_workload.RunRound();
+        ExpectMeasured(sample.plan, 1, "short_prefill_yield_plan");
+        ExpectMeasured(sample.advance, 1, "short_prefill_yield_advance");
+        CHECK(yield_workload.WaitingSize() == 16U);
+    }
+    CHECK_THROWS_AS(yield_workload.RunRound(), std::runtime_error);
 }
 
 TEST_CASE("WaitingQueueBenchmark.ValidatesSyntheticTokenBudgetsWithoutOverflow") {
@@ -261,6 +275,22 @@ TEST_CASE("WaitingQueueBenchmark.ValidatesSyntheticTokenBudgetsWithoutOverflow")
                              .Validate()),
                         std::runtime_error);
     }
+    CHECK_THROWS_AS((WaitingQueueConfig{.active_requests = 2,
+                                        .waiting_requests = 1,
+                                        .context_tokens = 16,
+                                        .decode_tokens = 1,
+                                        .num_rounds = 1,
+                                        .mode = WaitingQueueMode::kShortPrefillYield}
+                         .Validate()),
+                    std::runtime_error);
+    CHECK_THROWS_AS((WaitingQueueConfig{.active_requests = 1,
+                                        .waiting_requests = 1,
+                                        .context_tokens = 16,
+                                        .decode_tokens = 1,
+                                        .num_rounds = kMaxInt32,
+                                        .mode = WaitingQueueMode::kShortPrefillYield}
+                         .Validate()),
+                    std::runtime_error);
     // Full-slots MaxNewTokens covers setup overshoot + extra page rounds + num_rounds.
     const WaitingQueueConfig small_decode{.active_requests = 1,
                                           .waiting_requests = 1,

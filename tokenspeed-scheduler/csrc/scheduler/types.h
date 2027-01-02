@@ -323,15 +323,16 @@ struct SchedulerConfig {
             std::min<std::int64_t>(std::int64_t{16} * max_batch_size, kMaxCheckpointRetentionRequests));
     }
     // P role: the room, in tokens, a local prefill chunk that cannot finish
-    // its prompt this round makes for bootstrapped prompts waiting behind it
-    // that fit whole, so they run complete in the same forward: the chunk
-    // ends on an earlier page and gives up fewer than this plus one page
-    // (docs/design/scheduler.md §1.1). A chunk yields only while such prompts
-    // wait, and only what they take. 0 (the default) is off: no chunk gives
-    // way; at most half of max_scheduled_tokens, so a long prompt keeps about
-    // half of every round or more. The budget a P-role chunk leaves on its
-    // own goes to bootstrapped prompts that fit whole in it whatever this
-    // value (§1.1).
+    // its prompt this round makes for waiting bootstrapped prompts that fit
+    // whole (a bounded FIFO window under fifo; all eligible waiting prompts
+    // ranked under short-prefill-first), so they run complete in the same
+    // forward: the chunk ends on an earlier page and gives up fewer than this
+    // plus one page (docs/design/scheduler.md §1.1). A chunk yields only while
+    // such prompts wait, and only what they take. 0 (the default) is off: no
+    // chunk gives way; at most half of max_scheduled_tokens, so a long prompt
+    // keeps about half of every round or more. The budget a P-role chunk
+    // leaves on its own goes to bootstrapped prompts that fit whole in it
+    // whatever this value (§1.1).
     std::int32_t prefill_chunk_yield_tokens{0};
     // P role: the most rounds in which one prompt's chunk gives way
     // (prefill_chunk_yield_tokens); afterwards its chunks are cut only as

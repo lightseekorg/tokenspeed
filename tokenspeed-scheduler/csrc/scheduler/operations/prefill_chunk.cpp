@@ -157,6 +157,24 @@ std::int32_t YieldingChunkBudget(const CacheCoordinator& coordinator, std::int32
     return static_cast<std::int32_t>(end - first_pos + replay);
 }
 
+std::int32_t MaxYieldTokens(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
+                            std::int32_t unscheduled, std::int32_t token_budget) {
+    _assert(first_pos >= 0 && unscheduled >= 0 && token_budget >= 0, "prefill positions must be non-negative");
+    const std::int32_t replay = resumes_hit ? coordinator.ReplayTokens(first_pos) : 0;
+    if (static_cast<std::int64_t>(unscheduled) + replay <= token_budget) {
+        return 0;
+    }
+    const std::int32_t page = coordinator.PrefixGranularity();
+    const std::int32_t grain = coordinator.CheckpointGranularity();
+    const std::int32_t align = grain > 1 ? std::lcm(page, grain) : page;
+    _assert(align > 0, "prefill chunk alignment must be positive");
+    const std::int32_t min_chunk = std::max(align, MinPrefillChunkTokens(coordinator));
+    const std::int64_t min_end =
+        CeilDiv(std::int64_t{first_pos} + min_chunk, std::int64_t{align}) * std::int64_t{align};
+    const std::int64_t max_yield = std::int64_t{first_pos} + token_budget - replay - min_end;
+    return max_yield > 0 ? CheckedInt32(max_yield) : 0;
+}
+
 std::int32_t MinPrefillChunkTokens(const CacheCoordinator& coordinator) {
     // A hit chunk re-feeds up to one replay window and then still needs room
     // to carry the prompt's final window whole, or at least a prefix page of

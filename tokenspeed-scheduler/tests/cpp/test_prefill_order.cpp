@@ -160,6 +160,22 @@ PARAMETERIZED_TEST_CASE(WaitTimePrefillOrderTest, OldestOverdueFirstEvenWhenMore
     CHECK(RunPrefill() == (std::vector<std::string>{"long"}));
 }
 
+PARAMETERIZED_TEST_CASE(WaitTimePrefillOrderTest, PromotesAtMostOneOverduePromptPerRound, "LocalRoles") {
+    Start({RequestSpec{.request_id = "old1", .tokens = MakeTokens(24, 1000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "old2", .tokens = MakeTokens(24, 2000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "old3", .tokens = MakeTokens(24, 3000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "fresh1", .tokens = MakeTokens(20, 4000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "fresh2", .tokens = MakeTokens(20, 5000), .max_new_tokens = 1}});
+    const auto wait_seconds = Config().short_prefill_wait_seconds;
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old1", wait_seconds);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old2", wait_seconds);
+    SchedulerTestAccess::BackdateSubmission(*scheduler_, "old3", wait_seconds);
+    CHECK(RunPrefill() == (std::vector<std::string>{"old1", "fresh1", "fresh2"}));
+    Start({RequestSpec{.request_id = "fresh3", .tokens = MakeTokens(20, 6000), .max_new_tokens = 1},
+           RequestSpec{.request_id = "fresh4", .tokens = MakeTokens(20, 7000), .max_new_tokens = 1}});
+    CHECK(RunPrefill() == (std::vector<std::string>{"old2", "fresh3", "fresh4"}));
+}
+
 PARAMETERIZED_TEST_CASE(WaitTimePrefillOrderTest, RequiresPositiveWait, "LocalRoles") {
     auto config = MakeConfig();
     config.short_prefill_wait_seconds = 0;

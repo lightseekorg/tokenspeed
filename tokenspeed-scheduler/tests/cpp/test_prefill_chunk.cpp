@@ -261,6 +261,64 @@ TEST_CASE("YieldingChunkBudgetTest.AChunkThatCannotFinishEndsOnAPageBeforeTheYie
     }
 }
 
+TEST_CASE("MaxYieldTokensTest.MatchesLargestYieldAcceptedByYieldingChunkBudget") {
+    const auto check_exact_bound = [](const CacheCoordinator& coord, std::int32_t first_pos, bool resumes_hit,
+                                      std::int32_t unscheduled, std::int32_t budget, std::int32_t expected) {
+        INFO("first_pos=" << first_pos << " resumes_hit=" << resumes_hit << " unscheduled=" << unscheduled
+                          << " budget=" << budget);
+        const std::int32_t max_yield = MaxYieldTokens(coord, first_pos, resumes_hit, unscheduled, budget);
+        CHECK(max_yield == expected);
+        if (max_yield > 0) {
+            const std::int32_t chunk_budget =
+                YieldingChunkBudget(coord, first_pos, resumes_hit, unscheduled, budget, max_yield);
+            CHECK(chunk_budget < budget);
+            CHECK(budget - chunk_budget >= max_yield);
+        }
+        CHECK(YieldingChunkBudget(coord, first_pos, resumes_hit, unscheduled, budget, max_yield + 1) == budget);
+    };
+
+    BlockPool plain_pool(16, {1});
+    const CacheCoordinator plain =
+        MakeCoordinator(FullOnlySpecs(), 4, plain_pool, /*enable_l3_storage=*/false, nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr, false, /*write_back_evictions=*/false,
+                        /*checkpoint_retention_requests=*/0);
+    // Partially spent round: 12 tokens left with 4-token pages yields at most 8.
+    check_exact_bound(plain, /*first_pos=*/0, /*resumes_hit=*/true, /*unscheduled=*/40, /*budget=*/12, 8);
+    // Only one page left: cannot yield without dropping below one page.
+    check_exact_bound(plain, /*first_pos=*/0, /*resumes_hit=*/true, /*unscheduled=*/40, /*budget=*/4, 0);
+    // Unaligned first_pos=17, align=4: min_end=24, so 17 + 12 - 24 = 5.
+    check_exact_bound(plain, /*first_pos=*/17, /*resumes_hit=*/false, /*unscheduled=*/100, /*budget=*/12, 5);
+    // Unaligned first_pos=17, budget=8: min_end=24, 17 + 8 - 24 = 1.
+    check_exact_bound(plain, /*first_pos=*/17, /*resumes_hit=*/false, /*unscheduled=*/100, /*budget=*/8, 1);
+    // Finishes within budget: cannot yield.
+    check_exact_bound(plain, /*first_pos=*/16, /*resumes_hit=*/false, /*unscheduled=*/12, /*budget=*/12, 0);
+
+    // Replayable SWA (window=8, page=4, MinPrefillChunkTokens=16):
+    // hit at 16 replays 8 tokens and keeps >= 16 new tokens (min_end=32).
+    BlockPool pool(64, {1, 1, 1});
+    const CacheCoordinator replay =
+        MakeCoordinator(ReplayableSpecs(), 4, pool, /*enable_l3_storage=*/false, nullptr, /*disk_pool=*/nullptr,
+                        /*snapshot_pool=*/nullptr, false, /*write_back_evictions=*/false,
+                        /*checkpoint_retention_requests=*/0);
+    check_exact_bound(replay, /*first_pos=*/16, /*resumes_hit=*/true, /*unscheduled=*/100, /*budget=*/36, 12);
+    check_exact_bound(replay, /*first_pos=*/16, /*resumes_hit=*/true, /*unscheduled=*/100, /*budget=*/24, 0);
+    check_exact_bound(replay, /*first_pos=*/16, /*resumes_hit=*/true, /*unscheduled=*/32, /*budget=*/40, 0);
+
+    // Restricted State checkpoint granularity (align=lcm(4, 8)=8).
+    std::vector<CacheGroupSpec> restricted = FullOnlySpecs();
+    restricted.push_back(CacheGroupSpec{.attn_kind = AttnKind::kState,
+                                        .cache_blocks_per_lcm_block = 1,
+                                        .block_granularity = 0,
+                                        .checkpoint_granularity = 8});
+    BlockPool restricted_pool(16, {1, 1});
+    const CacheCoordinator aligned = MakeCoordinator(restricted, 4, restricted_pool, /*enable_l3_storage=*/false,
+                                                     nullptr, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr, false,
+                                                     /*write_back_evictions=*/false,
+                                                     /*checkpoint_retention_requests=*/0);
+    check_exact_bound(aligned, /*first_pos=*/8, /*resumes_hit=*/false, /*unscheduled=*/100, /*budget=*/16, 8);
+    check_exact_bound(aligned, /*first_pos=*/8, /*resumes_hit=*/false, /*unscheduled=*/100, /*budget=*/8, 0);
+}
+
 TEST_CASE("PrefillStateCheckpointTest.LongPromptsLeaveAReusablePageBeforeTheirReplayTail") {
     auto specs = FullOnlySpecs();
     specs.push_back(

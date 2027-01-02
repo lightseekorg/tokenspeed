@@ -129,6 +129,14 @@ std::int32_t PrefillChunkTokens(const CacheCoordinator& coordinator, std::int32_
 std::int32_t YieldingChunkBudget(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
                                  std::int32_t unscheduled, std::int32_t token_budget, std::int32_t yield_tokens);
 
+// Largest yield_tokens for which YieldingChunkBudget still shortens a chunk
+// starting at first_pos rather than returning token_budget unchanged: leaves
+// the holder its replay window plus at least one aligned minimum chunk.
+// Returns 0 when the chunk finishes within token_budget or cannot yield while
+// keeping that minimum chunk.
+std::int32_t MaxYieldTokens(const CacheCoordinator& coordinator, std::int32_t first_pos, bool resumes_hit,
+                            std::int32_t unscheduled, std::int32_t token_budget);
+
 // Budget a fused mixed-mode decode batch leaves untouched so a pending local
 // prefill can still advance: for replayable groups the replay window plus the
 // larger of another window (a final chunk carried whole) and one prefix page;

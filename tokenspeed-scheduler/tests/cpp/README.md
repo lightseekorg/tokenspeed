@@ -288,7 +288,7 @@ with `NextExecutionPlan` and `Advance`. Build the target as described in
 Pass arguments in the following order:
 
 ```text
-ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full
+ACTIVE_REQUESTS WAITING_REQUESTS CONTEXT_TOKENS DECODE_TOKENS WARMUPS ROUNDS full_slots|kv_full|short_prefill_yield
 ```
 
 The final argument selects the capacity condition:
@@ -298,6 +298,12 @@ The final argument selects the capacity condition:
   nor cause superlinear planning cost.
 - `kv_full` leaves request slots open while pinning all remaining Device
   pages, causing queued prompts to hit sustained KV capacity rejection.
+- `short_prefill_yield` runs a P-role scheduler with `short-prefill-first` and
+  `prefill_chunk_yield_tokens = 4096`: one ongoing long resident prefill
+  advances chunk-by-chunk while `WAITING_REQUESTS` bootstrapped prompts share a
+  `CONTEXT_TOKENS` cached prefix plus a 5000-token uncached suffix (so nothing
+  can carry). This verifies that per-round carry checks do not scale with the
+  waiting prompts' cached prefix length.
 
 ## Benchmark prefix hit reacquisition and all-pinned rejection
 
