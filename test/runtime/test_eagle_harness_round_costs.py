@@ -434,15 +434,29 @@ _KNEE_24 = (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2)
             (1.0, 1.0, 1.03, 0.97, 0.97, 1.0, 1.0, 1.0),
             _KNEE_24,
         ),
+        # Rooflines turning at other batches at the two contexts (about 29
+        # and 20, and 20 and 14): the knee at the longer context is on the
+        # line before it at the shorter one, which the line after it crosses
+        # before the next key.
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            tuple(max(12, 1 + 0.375 * k) / 12 for k in (1, 2, 4, 8, 24, 32, 40, 48)),
+            tuple(max(12, 0.75 * k - 3) / 12 for k in (1, 2, 4, 8, 24, 32, 40, 48)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            tuple(max(75, 3.75 * k) / 75 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+        ),
     ],
 )
 def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
     caplog, keys, short, long
 ) -> None:
     """A short context's cost is often flat in the batch (launch-bound)
-    where a longer context's roofline turns: keys off their neighbours'
-    lines at the longer context only, at a knee or a turn there, are kept,
-    with a warning."""
+    where a longer context's roofline turns, or turns at another batch:
+    keys off their neighbours' lines at the longer context only, at a knee
+    or a turn there, are kept, with a warning."""
     records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
     with caplog.at_level(logging.WARNING):
         costs = RoundCosts({"version": 1, **fit_round_costs(records)})
