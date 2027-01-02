@@ -379,6 +379,80 @@ def test_fit_round_costs_keeps_a_roofline_turning_between_keys(caplog) -> None:
         assert costs.verify(key, 2000, 8) == pytest.approx(cost)
 
 
+def _two(key: int, short: float, long: float) -> list[dict]:
+    """``key``'s records, every round's verify on the line across ``short``
+    times the fixture's at context 1000 and ``long`` times it at 4000 (each
+    context's cost its own shape in the batch)."""
+
+    def verify(width: int, ctx: float) -> float:
+        y0, y1 = short * _f(width, 1000.0), long * _f(width, 4000.0)
+        return y0 + (y1 - y0) * (ctx - 1000.0) / 3000.0
+
+    return [
+        (
+            {
+                **r,
+                "cycle": r["cycle"] - _f(r["vw"], r["ctx"]) + verify(r["vw"], r["ctx"]),
+            }
+            if r.get("t") == "r"
+            else r
+        )
+        for r in _records(key)
+    ]
+
+
+# A roofline turning between batches 8 and 16 on _LADDER (max(1, key / 10)).
+_TURN_10 = (1.0, 1.0, 1.0, 1.0, 1.6, 2.4, 3.2)
+
+
+@pytest.mark.parametrize(
+    "keys, short, long",
+    [
+        # A turn at the longer context; the shorter one flat, a little slow
+        # at the first keys, or falling a little.
+        (_LADDER, (1.0,) * 7, _TURN_10),
+        (_LADDER, (1.02, 1.02, 1.015, 1.0, 1.0, 1.0, 1.0), _TURN_10),
+        (_LADDER, (1.04, 1.04, 1.03, 1.02, 1.01, 1.0, 0.998), _TURN_10),
+        # A knee at batch 24 past a gap in the batch sizes at the longer
+        # context; the shorter one flat through a few percent of noise.
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            (1.0, 1.0, 1.03, 0.97, 0.97, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2),
+        ),
+    ],
+)
+def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
+    caplog, keys, short, long
+) -> None:
+    """A short context's cost is often flat in the batch (launch-bound)
+    where a longer context's roofline turns: keys off their neighbours'
+    lines at the longer context only, at a knee or a turn there, are kept,
+    with a warning."""
+    records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
+    with caplog.at_level(logging.WARNING):
+        costs = RoundCosts({"version": 1, **fit_round_costs(records)})
+    assert any(m.endswith("knee: kept") for m in caplog.messages)
+    for key, s, l in zip(keys, short, long):
+        y0 = s * _f(8, 1000.0)
+        cost = y0 + (l * _f(8, 4000.0) - y0) / 3.0
+        assert costs.verify(key, 2000, 8) == pytest.approx(cost)
+
+
+@pytest.mark.parametrize(
+    "short",
+    [(1.0, 1.0, 1.0, 1.0, 0.8, 0.8, 0.8), tuple(1 - 0.02 * key for key in _LADDER)],
+)
+def test_fit_round_costs_refuses_a_turn_where_the_cost_falls(short) -> None:
+    """A cost does not fall with the batch: where the longer context's
+    roofline turns between batches 8 and 16, the shorter context's cost
+    falling by more than ``_OFF_NEIGHBOURS`` between them, in a step or on a
+    line, the fit refuses."""
+    records = sum((_two(k, s, l) for k, s, l in zip(_LADDER, short, _TURN_10)), [])
+    with pytest.raises(ValueError, match="again"):
+        fit_round_costs(records)
+
+
 @pytest.mark.parametrize(
     "scales",
     [
@@ -439,7 +513,8 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         (_LADDER, _roofline, (24,), 0.86),
         # A slow first block, its cost falling into the clean keys, a key
         # reading fast two keys past a slow one (no turn), and a slow flat
-        # block past a knee across a gap in the batch sizes.
+        # block past a knee across a gap in the batch sizes (through a
+        # little noise too).
         (_LADDER, _flat, (1, 2, 4), (1.56, 1.47, 1.45)),
         (_LADDER, _flat, (1, 2, 4), (1.648, 1.552, 1.552)),
         (_LADDER, _flat, (1, 2, 4), (2.2, 2.0, 1.6)),
@@ -455,6 +530,18 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
             lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
             (32, 40, 48),
             1.29,
+        ),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
+            (32, 40, 48),
+            (1.28, 1.30, 1.29),
+        ),
+        (
+            (1, 2, 4, 8, 24, 32, 40, 48),
+            lambda key: {4: 1.03, 8: 0.97}.get(key, 1.0),
+            (32, 40, 48),
+            (1.29, 1.291, 1.29),
         ),
         # Fast keys near a roofline's knee are no knee: a dip beside it, a dip
         # on a rising line, a roofline turning at batch 12, _roofline through
