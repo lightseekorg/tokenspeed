@@ -83,26 +83,6 @@ KvEventReconciler::KvEventReconciler(CacheCoordinator& coordinator, std::int32_t
                 per_group_active_ = true;
                 coordinator_.EnablePerGroupBoundaryTracking();
                 per_group_view_.emplace(specs);
-                const auto& groups = coordinator_.Store().Groups();
-                for (std::size_t i = 0; i < groups.size(); ++i) {
-                    const CacheGroupSpec& group_spec = groups[i].Spec();
-                    if (group_spec.replayable || group_spec.attn_kind != AttnKind::kSlidingWindow) {
-                        continue;
-                    }
-                    const std::int32_t blocks_per_page =
-                        coordinator_.Store().BlocksPerBoundary(static_cast<std::int32_t>(i));
-                    if (blocks_per_page <= 1) {
-                        continue;
-                    }
-                    multi_block_swa_group_mask_ |= std::uint64_t{1} << i;
-                    multi_block_swa_max_window_ =
-                        std::max<std::int64_t>(multi_block_swa_max_window_, group_spec.sliding_window);
-                    const std::int32_t sink_blocks = groups[i].Allocator().KeptHeadBlocks();
-                    if (sink_blocks > 0) {
-                        const std::int32_t sink_pages = (sink_blocks + blocks_per_page - 1) / blocks_per_page;
-                        multi_block_swa_max_sink_pages_ = std::max(multi_block_swa_max_sink_pages_, sink_pages);
-                    }
-                }
             }
         }
         coordinator_.SetCacheMutationSink([this](const CacheKey& key, CacheMutation mutation) {
@@ -111,7 +91,7 @@ KvEventReconciler::KvEventReconciler(CacheCoordinator& coordinator, std::int32_t
                 onLowerTierResidencyChange(key.content_hash);
                 return;
             }
-            onBoundaryMutation(key);
+            onBoundaryMutation(key.content_hash);
         });
     }
 }
@@ -258,9 +238,7 @@ void KvEventReconciler::RegisterPrefixPages(Request& request, std::span<const st
                                   .parent_block_hash = prev_hash,
                                   .token_ids = std::vector<std::int32_t>(tokens.begin(), tokens.end()),
                                   .block_size = prefix_granularity_});
-            const ContentHash parent_hash_key = i > 0 ? ContentHash{prefix_hashes[i - 1]} : ContentHash{};
-            return acquireBoundarySlot(content_hash, std::move(descriptor), static_cast<std::int32_t>(i),
-                                       i > 0 ? &parent_hash_key : nullptr);
+            return acquireBoundarySlot(content_hash, std::move(descriptor), static_cast<std::int32_t>(i));
         });
         // Fast path skips FNV-1a rehashing on already-registered boundaries,
         // relying on cache content-hash uniqueness plus depth/parent checks.
@@ -276,9 +254,6 @@ void KvEventReconciler::RegisterPrefixPages(Request& request, std::span<const st
             }
             // The next drain drops the descriptor if publication never lands.
             markForReconcile(boundary);
-            if (multi_block_swa_max_window_ > 0) {
-                markMultiBlockSwaAncestorsForReconcile(*boundary);
-            }
         }
     }
 }
@@ -398,9 +373,7 @@ void KvEventReconciler::registerTail(Request& request, std::span<const std::stri
                               .parent_block_hash = parent_hash,
                               .token_ids = std::vector<std::int32_t>(tail_tokens.begin(), tail_tokens.end()),
                               .block_size = prefix_granularity_});
-        const ContentHash parent_hash_key = full_pages > 0 ? ContentHash{prefix_hashes.back()} : ContentHash{};
-        return acquireBoundarySlot(tail.hash, std::move(descriptor), full_pages,
-                                   full_pages > 0 ? &parent_hash_key : nullptr);
+        return acquireBoundarySlot(tail.hash, std::move(descriptor), full_pages);
     });
     // Deliberate fast path (skipping FNV-1a rehashing on already-registered
     // tail boundaries): verify chain depth, tail length, and parent block hash
@@ -415,28 +388,18 @@ void KvEventReconciler::registerTail(Request& request, std::span<const std::stri
             undescribed_lower_tier_.erase(tail.hash);
         }
         markForReconcile(boundary);
-        if (multi_block_swa_max_window_ > 0) {
-            markMultiBlockSwaAncestorsForReconcile(*boundary);
-        }
     }
 }
 
-void KvEventReconciler::onBoundaryMutation(const CacheKey& key) {
-    Boundary* boundary = boundaries_.Find(key.content_hash);
+void KvEventReconciler::onBoundaryMutation(const ContentHash& content_hash) {
+    Boundary* boundary = boundaries_.Find(content_hash);
     FatalCheck(boundary != nullptr, "cache mutation on a KV event boundary with no token descriptor");
     markForReconcile(boundary);
-    if (multi_block_swa_max_window_ > 0 && key.group_id < 64 &&
-        (multi_block_swa_group_mask_ & (std::uint64_t{1} << key.group_id)) != 0) {
-        markMultiBlockSwaAncestorsForReconcile(*boundary);
-    }
 }
 
 void KvEventReconciler::onLowerTierResidencyChange(const ContentHash& content_hash) {
     if (Boundary* boundary = boundaries_.Find(content_hash)) {
         markForReconcile(boundary);
-        if (multi_block_swa_max_window_ > 0) {
-            markMultiBlockSwaAncestorsForReconcile(*boundary);
-        }
         return;
     }
     // Host/Disk blocks can arrive without local publication (e.g. L3 read);
@@ -448,38 +411,8 @@ void KvEventReconciler::onLowerTierResidencyChange(const ContentHash& content_ha
     }
 }
 
-void KvEventReconciler::markMultiBlockSwaAncestorsForReconcile(const Boundary& mutated) {
-    // Re-reconcile ancestors overlapping `mutated`'s sliding window (full pages
-    // or tails) via `parent_content_hash`, so this still works after `mutated`
-    // has been erased from `BoundaryTree`.
-    const std::int64_t mutated_tokens = static_cast<std::int64_t>(mutated.depth) * prefix_granularity_ +
-                                        static_cast<std::int64_t>(mutated.stored->token_ids.size());
-    const std::int64_t window_start = std::max<std::int64_t>(0, mutated_tokens - multi_block_swa_max_window_ + 1);
-    const Boundary* cur = &mutated;
-    while (cur->has_parent_content_hash) {
-        Boundary* parent = boundaries_.Find(cur->parent_content_hash);
-        if (parent == nullptr) {
-            break;
-        }
-        const std::int64_t parent_end_tokens = static_cast<std::int64_t>(parent->depth + 1) * prefix_granularity_;
-        if (parent_end_tokens <= window_start) {
-            break;
-        }
-        markForReconcile(parent);
-        cur = parent;
-    }
-    // Re-reconcile live sink-page boundaries (bounded by root count) when
-    // `mutated` lies past a sink page's end.
-    if (multi_block_swa_max_sink_pages_ > 0 && mutated.depth >= multi_block_swa_max_sink_pages_) {
-        for (Boundary* sink : sink_boundaries_) {
-            markForReconcile(sink);
-        }
-    }
-}
-
 KvEventReconciler::Boundary* KvEventReconciler::acquireBoundarySlot(const ContentHash& content_hash,
-                                                                    KvEventDescriptorRef stored, std::int32_t depth,
-                                                                    const ContentHash* parent_content_hash) {
+                                                                    KvEventDescriptorRef stored, std::int32_t depth) {
     Boundary* slot = nullptr;
     if (free_boundaries_ != nullptr) {
         slot = free_boundaries_;
@@ -489,29 +422,12 @@ KvEventReconciler::Boundary* KvEventReconciler::acquireBoundarySlot(const Conten
         slot = &boundary_storage_.emplace_back();
     }
     slot->content_hash = content_hash;
-    if (parent_content_hash != nullptr) {
-        slot->parent_content_hash = *parent_content_hash;
-        slot->has_parent_content_hash = true;
-    }
     slot->stored = std::move(stored);
     slot->depth = depth;
-    if (multi_block_swa_max_sink_pages_ > 0 && depth < multi_block_swa_max_sink_pages_ &&
-        slot->stored->token_ids.size() == static_cast<std::size_t>(prefix_granularity_)) {
-        slot->sink_slot = sink_boundaries_.size();
-        sink_boundaries_.push_back(slot);
-    }
     return slot;
 }
 
 void KvEventReconciler::releaseBoundarySlot(Boundary* boundary) {
-    if (boundary->sink_slot != kNoSinkSlot) {
-        const std::size_t idx = boundary->sink_slot;
-        Boundary* back = sink_boundaries_.back();
-        sink_boundaries_[idx] = back;
-        back->sink_slot = idx;
-        sink_boundaries_.pop_back();
-        boundary->sink_slot = kNoSinkSlot;
-    }
     boundary->stored.reset();
     boundary->next_free = free_boundaries_;
     free_boundaries_ = boundary;

@@ -2424,7 +2424,11 @@ on hybrid or non-Full layouts (`Full + State`, `Full + SWA`,
 non-replayable cache group tracks O(1) per-tier residency on `BoundaryTree` and
 emits grouped events carrying `(group_idx, kv_cache_spec_kind,
 kv_cache_spec_sliding_window)` (plain single-group Full models stay on the flat
-path). A publication registers its newly hashed pages and its
+path). Per-group sliding-window residency publishes a boundary on a tier iff
+that boundary's own page window (and any in-page sink prefix) is fully resident
+on that tier (matching `BoundaryEventStatusFor`; partial leading-window or
+sink-only sub-block pages when `block_granularity < prefix_granularity` and
+`sliding_window > prefix_granularity` are not published as full pages). A publication registers its newly hashed pages and its
 tail, and every page below them it registers an entry under
 (`CacheCoordinator::FirstPublishedPage`: the deepest page, where a State
 checkpoint lands when no page is new, and the pages a sliding window behind

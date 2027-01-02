@@ -663,8 +663,6 @@ private:
     };
     bool swaHasSelfCoverage(const BoundaryTree::Node& node, std::size_t g, std::size_t tier, std::int32_t tail_tokens,
                             std::int64_t boundary_tokens) const;
-    bool swaGroupCoversTier(const BoundaryTree::Node& node, std::size_t g, std::size_t tier, std::int32_t tail_tokens,
-                            std::int32_t page_depth, bool disk_enabled) const;
     template <bool TrackStats>
     std::vector<ContentHash> refreshBoundaryRoutesImpl(bool disk_enabled, BoundaryRouteRefreshStats* stats);
 
