@@ -4,7 +4,7 @@ This recipe serves `moonshotai/Kimi-K3` on NVIDIA or AMD GPUs. Kimi K3
 combines a MoonViT vision encoder with a hybrid KDA (linear-attention) and
 NoPE-MLA (full-attention) decoder and a DeepSeek-V3-style latent MoE.
 
-For other deployments, see the following pages:
+For other deployments, see the following:
 
 - Hopper MXFP4 serving with pipeline prefill, attention-DP decode, DeepEP,
   and DSpark:

@@ -1,4 +1,3 @@
-<a id="launching-a-server"></a>
 # Launch a server
 
 `tokenspeed serve` starts an OpenAI-compatible HTTP server. Use this guide to
@@ -6,7 +5,8 @@ start a server, confirm that it is ready, and send an inference request.
 
 ## Prerequisites
 
-- Complete the [installation and runtime verification](getting-started.md#verify).
+- Complete the
+  [installation and runtime verification](getting-started.md#verify-the-installation).
 - Obtain access to a local model checkpoint or a Hugging Face model ID, and
   prepare the GPU resources required by that model.
 - Install `curl` for the command-line verification examples.
@@ -65,7 +65,6 @@ If you changed `--host` or `--port`, replace the loopback address or port in the
 verification requests. To verify from another host, replace `127.0.0.1` with the
 server's reachable address.
 
-<a id="production-launch-skeleton"></a>
 ## Create a production launch command
 
 Use explicit parameters in scripts so a deployment is reproducible. This
@@ -96,7 +95,6 @@ tokenspeed serve nvidia/Kimi-K2.5-NVFP4 \
 After the server reports readiness, use `kimi-k2.5` as the `model` value in API
 requests to this deployment.
 
-<a id="cuda-work-queues"></a>
 ## Configure CUDA work queues
 
 Set `CUDA_DEVICE_MAX_CONNECTIONS` in the environment before starting the server
@@ -128,7 +126,6 @@ Review the following settings before a production launch:
   `--tool-call-parser` when the chat format needs them.
 - Set backend choices explicitly for benchmark or production runs.
 
-<a id="openai-compatible-client"></a>
 ## Send a request with the OpenAI client
 
 This Python example sends a chat completion request to the production example's
@@ -150,10 +147,10 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
-A successful request prints the model's response. The `openai` package is
-included in TokenSpeed's Python runtime dependencies.
+A successful request prints the model's response. TokenSpeed's runtime
+dependencies do not include the `openai` package; install it in the client
+environment before running the example.
 
-<a id="next"></a>
 ## Next steps
 
 - [Model recipes](../recipes/models.md)

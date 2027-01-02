@@ -1,4 +1,3 @@
-<a id="sampling-probability-calibration"></a>
 # Calibrate sampling probabilities
 
 The native calibration runner checks whether generated tokens agree with the

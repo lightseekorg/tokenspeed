@@ -1,7 +1,5 @@
 # Reload the forward pass during development
 
-<a id="reloading-the-forward-pass-development"></a>
-
 Use forward reload to iterate on Python forward code, Triton, Gluon, CuTe DSL
 and [prebuilt CUDA kernels](#reload-native-cuda-groups) without restarting
 the server after every edit. The running server re-executes edited modules in
@@ -51,8 +49,6 @@ ts serve MODEL --allow-reload-forward \
   --cudagraph-capture-sizes 1 16 64 \
   --prefill-graph-max-tokens 2048
 ```
-
-<a id="the-loop"></a>
 
 ## Reload the forward pass
 
@@ -192,8 +188,6 @@ The JSON body accepts the following fields:
 | `modules` | Optional list of modules to re-execute instead of every changed module. Naming a module outside the default forward packages forces its re-execution. |
 | `timeout_s` | Optional coordination timeout. The reload gives up if it has not drained or reached every engine before this timeout. It does not bound kernel warmup or graph recapture. |
 
-<a id="what-a-reload-does"></a>
-
 ## Reload lifecycle and failure behavior
 
 Each reload performs the following phases in order:
@@ -237,8 +231,6 @@ are not undone. A failure to recapture the old code is fatal. If only some ranks
 fail inside a collective—for example, an edit raises on one tensor-parallel
 rank—the engine stops responding until the NCCL watchdog stops it.
 
-<a id="what-is-reloaded"></a>
-
 ## Reloadable code and restart requirements
 
 By default, a reload re-executes changed Python modules under the following
@@ -276,8 +268,6 @@ The definition patcher has the following behavior and limits:
   referenced before the reload.
 - A kernel compiled once and stored on a long-lived object rather than in a
   module cache keeps its old binary.
-
-<a id="profiling-across-reloads"></a>
 
 ## Profile across reloads
 

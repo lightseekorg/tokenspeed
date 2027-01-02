@@ -1892,7 +1892,7 @@ The special cases, one sentence each, with where the code is:
   that KV reaches, and the reach joins the Host tier's KV reach, so the
   prompt's first chunk is cut at that junction and the checkpoint cut
   there is where the next prompt sharing that KV, on any rank, resumes
-  (`AdmissionResources::shared_l2_kv_tokens`, read by
+  (`kv_tokens` of the settled hit in `AdmissionResources::shared_l2`, read by
   `Scheduler::matchPrefixAtAdmission` in `scheduler/operations/forward.cpp`).
 * *A configuration the pool does not cover.* It is refused at start and
   never served around: the server arguments refuse it

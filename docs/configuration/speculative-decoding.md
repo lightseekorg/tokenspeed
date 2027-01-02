@@ -102,8 +102,9 @@ attention backends (`trtllm_mla` or `tokenspeed_mla` for MLA models) and the `fl
 layer chained on its own hidden, such as DeepSeek NextN) runs the Eagle chain.
 A multi-depth head (one distinct depth layer per draft step over the same
 window, such as Inkling, or an out-of-tree draft registered for the multi-depth
-drafter) runs every depth `0..--speculative-num-steps-1` each round, so the
-draft checkpoint needs at least that many depths. Both shapes run under
+drafter) runs every depth from `0` through `--speculative-num-steps` minus 1
+each round, so the draft checkpoint needs at least `--speculative-num-steps`
+depths. Both shapes run under
 attention data parallelism (idle ranks mirror the depth loop with empty
 forwards) and with PD layerwise transfer
 (`--disaggregation-layerwise-interval`), where the draft's per-depth cache
@@ -430,7 +431,6 @@ the draft's attention to the full history.
 
 Use `--attention-backend mha` and `--drafter-attention-backend mha` for
 standard or grouped-query attention in the target and draft, respectively.
-
 
 ## Block verification (experimental)
 

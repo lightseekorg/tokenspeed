@@ -970,9 +970,7 @@ indexed by request slot.
 A new backend implements `refresh_decode_metadata` and inherits both
 `init_cuda_graph_state` (the page-table / cache-seqlens pair, sized by
 `block_decode_expansion`; extend it for extra persistent state) and
-capture; a new override must name its kernel-imposed asymmetry here. Leaf
-capture/refresh signatures are pinned by
-`test_unified_decode_path.py::TestLeafSignatureConformanceTest`.
+capture; a new override must name its kernel-imposed asymmetry here.
 
 ### Graded CUDA-graph support
 
@@ -3161,7 +3159,7 @@ offsets are computed in 64 bits before multiplying by the runtime stride.
 Scalar prefix-length reads share one binary across slice alignments.
 
 `test_batch_shape_recompiles_gfx950.py` checks binary reuse across runtime sizes;
-`test_mla_prefix_chunks.py` exercises a table offset beyond 2**31.
+`test_mla_prefix_chunks.py` exercises a table offset beyond 2^31.
 Full serving validation must additionally show no compilation after
 readiness with the compilation monitor enabled.
 
@@ -3188,8 +3186,8 @@ concepts](cache-concepts.md), "Principle 5").
   slots; FlashMLA's
   tile schedule stays off the views (capture keeps its object alive, replay
   refresh leaves it alone, eager refresh and every drafter seq_lens edit
-  bind a fresh one, in-graph edits keep theirs alive); leaf capture/refresh
-  signature conformance.
+  bind a fresh one, in-graph edits keep theirs alive); the Inkling wrapper
+  forwards every field of the extend bundle to its inner node.
 * `test/runtime/execution/test_draft_target_wiring.py` — the drafter's
   target-forward hook: DFLASH arms its capture sink on the context only
   on decode-only, non-idle rounds, the sink concatenates the taps and
@@ -3221,8 +3219,7 @@ concepts](cache-concepts.md), "Principle 5").
   were deleted; a parallel layout is a `Mapping` fact from an explicit server
   argument and per-forward row metadata rides `ForwardContext`.
 * Every `init_forward_metadata` signature carries `query_shard` with no
-  default (`test_unified_decode_path.py` binds it on every runner-facing node
-  and leaf; leaves also take `page_table_cpu`), and
+  default (leaves also take `page_table_cpu`), and
   `grep -rn "input_num_tokens" python/tokenspeed/runtime/models/longcat_flash.py
   python/tokenspeed/runtime/models/base/causal_lm.py` stays empty — a model
   under query context parallelism reads its row count from its tensors or
@@ -3240,8 +3237,8 @@ concepts](cache-concepts.md), "Principle 5").
   extend_with_prefix: bool = False' python/tokenspeed/runtime/layers/attention/backends/`
   must stay empty — no `init_forward_metadata` parameter in the extend
   bundle is optional or defaulted (`test/runtime/test_unified_decode_path.py`
-  binds the runner call shape against every runner-facing node and every
-  leaf). Metadata dataclasses may still hold `None` for fields a decode
+  checks that the Inkling wrapper forwards every field of the bundle). Metadata
+  dataclasses may still hold `None` for fields a decode
   batch does not carry; the contract is about the call, not the record.
   The one permitted match is the private `QSAIndexerBackend._metadata`
   helper, which is not an `init_forward_metadata`.

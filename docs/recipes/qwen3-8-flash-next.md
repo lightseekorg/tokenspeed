@@ -158,12 +158,12 @@ table:
 - `TOKENSPEED_QWEN4_EXP_QSA_MAX_LOGITS_MB=2048` gives QSA prefill top-k a 2 GB
   score budget, which keeps it on the single-pass logits path.
 - Prefill graphs cost device memory per capture bucket, mostly HIP driver
-  memory held by each graph. `DEBUG_HIP_FORCE_GRAPH_QUEUES=0` returns the
-  graph queues' kernel-argument pools to the KV cache without a measured
-  speed cost. It is a HIP runtime debug setting, so recheck it after a ROCm
-  upgrade. `--disable-prefill-graph` frees more but costs prefill throughput,
-  and a shorter `--prefill-graph-capture-token-sizes` ladder sits between
-  the two.
+  memory held by each graph. The command sets none of the following, which
+  return some of it to the KV cache. `DEBUG_HIP_FORCE_GRAPH_QUEUES=0` returns
+  the graph queues' kernel-argument pools without a measured speed cost. It
+  is a HIP runtime debug setting, so recheck it after a ROCm upgrade.
+  `--disable-prefill-graph` frees more but costs prefill throughput, and a
+  shorter `--prefill-graph-capture-token-sizes` ladder sits between the two.
 
 ## Override the model configuration
 
