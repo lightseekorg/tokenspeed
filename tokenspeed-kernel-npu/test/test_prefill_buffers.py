@@ -30,19 +30,22 @@ import torch.distributed as dist
 from tokenspeed_kernel.ops.attention.ascend_qcp_prefill_workspace import (
     AscendQCPPrefillWorkspaceLayout,
 )
+from tokenspeed_kernel_npu.ops._qcp_prefill_geometry import kv_geometry
 
 
 def pack_current(kv, index, packet):
-    kv = kv.view(-1, 576)
+    geom = kv_geometry(kv)
+    kv_words = kv.contiguous().view(torch.bfloat16).view(-1, geom.kv_words)
     if index is None:
-        packet.copy_(kv)
+        packet.copy_(kv.view(-1, geom.kv_width))
     else:
         index = index.view(-1, 128)
-        packet.copy_(torch.cat((index, kv), dim=1))
+        packet.copy_(torch.cat((index, kv_words), dim=1))
 
 
 def gather_history(kv, index, slots, send_kv, send_index):
-    send_kv.copy_(kv.view(-1, 576)[slots])
+    geom = kv_geometry(kv)
+    send_kv.copy_(kv.view(-1, geom.kv_width)[slots])
     if index is not None:
         send_index.copy_(index.view(-1, 128)[slots])
 
@@ -70,7 +73,15 @@ def transport_class(monkeypatch):
     monkeypatch.delitem(sys.modules, module.__name__, raising=False)
 
 
-def payload(rows, width, seed):
+def payload(rows, width, seed, dtype=torch.bfloat16):
+    if dtype == torch.int8:
+        return torch.randint(
+            -128,
+            128,
+            (rows, width),
+            generator=torch.Generator().manual_seed(seed),
+            dtype=torch.int8,
+        )
     return torch.randint(
         -32768,
         32768,
@@ -81,9 +92,10 @@ def payload(rows, width, seed):
 
 
 def exact(actual, expected):
+    view_dtype = torch.int8 if actual.dtype == torch.int8 else torch.int16
     torch.testing.assert_close(
-        actual.contiguous().view(torch.int16),
-        expected.contiguous().view(torch.int16),
+        actual.contiguous().view(view_dtype),
+        expected.contiguous().view(view_dtype),
         rtol=0,
         atol=0,
     )
@@ -91,19 +103,23 @@ def exact(actual, expected):
 
 @pytest.mark.parametrize("degree,rank", [(1, 0), (2, 1), (8, 0), (8, 7)])
 @pytest.mark.parametrize("has_index", [False, True])
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
 def test_growing_history_reuses_one_allocation_without_stale_bytes(
     transport_class,
     monkeypatch,
     degree,
     rank,
     has_index,
+    kv_dtype,
 ):
     cls, collectives = transport_class
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
     monkeypatch.setattr(
         dist, "get_process_group_ranks", lambda group: list(range(degree))
     )
-    cache = [payload(512, 576, 100 + owner) for owner in range(degree)]
+    kv_width = 576 if kv_dtype == torch.bfloat16 else 672
+    kv_words = 576 if kv_dtype == torch.bfloat16 else 336
+    cache = [payload(512, kv_width, 100 + owner, kv_dtype) for owner in range(degree)]
     index = (
         [payload(512, 128, 200 + owner) for owner in range(degree)]
         if has_index
@@ -120,6 +136,7 @@ def test_growing_history_reuses_one_allocation_without_stale_bytes(
             null_rows=128,
             degree=degree,
             has_index=has_index,
+            kv_row_bytes=kv_words * 2,
         ),
     )
     allocation = runtime._storage.data_ptr()
@@ -129,13 +146,15 @@ def test_growing_history_reuses_one_allocation_without_stale_bytes(
         counts = tuple(history if owner == 0 else 0 for owner in range(degree))
         pieces = []
         for owner, count in enumerate(counts):
-            kv = cache[owner][128 : 128 + count]
+            kv = cache[owner][128 : 128 + count].view(torch.bfloat16)
             pieces.append(
                 torch.cat((index[owner][128 : 128 + count], kv), 1) if has_index else kv
             )
 
         def gather(*, output, input, output_split_sizes, group):
-            columns = slice(-576, None) if output.shape[1] == 576 else slice(0, 128)
+            columns = (
+                slice(-kv_words, None) if output.shape[1] == kv_words else slice(0, 128)
+            )
             exact(input, pieces[rank][:, columns])
             output.copy_(torch.cat(pieces)[:, columns])
 
@@ -156,7 +175,12 @@ def test_growing_history_reuses_one_allocation_without_stale_bytes(
             cache[rank], index[rank] if has_index else None, **options
         )
         assert kv.data_ptr() == pointer
-        exact(kv[128 : 128 + history], pieces[0][:, -576:])
+        assert kv.dtype == kv_dtype
+        assert kv.shape[-1] == kv_width
+        exact(
+            kv[128 : 128 + history],
+            pieces[0][:, -kv_words:].contiguous().view(kv_dtype),
+        )
         if has_index:
             exact(index_k[128 : 128 + history], pieces[0][:, :128])
             assert torch.count_nonzero(index_k[:128]) == 0
@@ -198,13 +222,17 @@ def test_prefill_refuses_batch_over_capacity_before_writing(
     exact(runtime._storage, before)
 
 
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.int8])
 def test_gather_current_without_index_bypasses_pack_current(
-    transport_class, monkeypatch
+    transport_class, monkeypatch, kv_dtype
 ):
     cls, collectives = transport_class
     monkeypatch.setattr(dist, "get_rank", lambda: 1)
     monkeypatch.setattr(dist, "get_process_group_ranks", lambda group: [0, 1])
-    cache = payload(256, 576, 11)
+    kv_width = 576 if kv_dtype == torch.bfloat16 else 672
+    kv_words = 576 if kv_dtype == torch.bfloat16 else 336
+    dtype_label = "BF16" if kv_dtype == torch.bfloat16 else "C8 INT8"
+    cache = payload(256, kv_width, 11, kv_dtype)
     runtime = cls(
         cache,
         None,
@@ -216,6 +244,7 @@ def test_gather_current_without_index_bypasses_pack_current(
             null_rows=128,
             degree=2,
             has_index=False,
+            kv_row_bytes=kv_words * 2,
         ),
     )
     qcp_mod = sys.modules[cls.__module__]
@@ -224,7 +253,7 @@ def test_gather_current_without_index_bypasses_pack_current(
         raise AssertionError("pack_current must not run when index is None")
 
     monkeypatch.setattr(qcp_mod, "pack_current", fail_pack)
-    cur = payload(16, 576, 12)
+    cur = payload(16, kv_width, 12, kv_dtype)
     seen = {}
 
     def fake_gather(*, output, input, output_split_sizes, group):
@@ -241,16 +270,18 @@ def test_gather_current_without_index_bypasses_pack_current(
     out = runtime.gather_current(cur, None, row_counts=(16, 16))
     assert seen["ptr"] == cur.data_ptr()
     assert seen["splits"] == [16, 16]
-    assert runtime.peak_buffer_bytes == 32 * 576 * 2
+    assert runtime.peak_buffer_bytes == 32 * kv_words * 2
+    assert out.dtype == kv_dtype
     exact(out[16:], cur)
 
-    # Zero-local-row rank sends an empty (0, 576) tensor directly without packing.
-    empty_cur = torch.empty((0, 576), dtype=torch.bfloat16)
+    # Zero-local-row rank sends an empty (0, kv_width) tensor directly without packing.
+    empty_cur = torch.empty((0, kv_width), dtype=kv_dtype)
     seen.clear()
     out_empty = runtime.gather_current(empty_cur, None, row_counts=(16, 0))
     assert seen["ptr"] == empty_cur.data_ptr()
     assert seen["splits"] == [16, 0]
-    assert out_empty.shape == (16, 576)
+    assert out_empty.shape == (16, kv_width)
+    assert out_empty.dtype == kv_dtype
 
     # Multi-rank stage_history_send -> exchange_history runs the collective from send_kv.
     seen.clear()
@@ -270,7 +301,7 @@ def test_gather_current_without_index_bypasses_pack_current(
     assert seen["splits"] == [16, 16]
     exact(kv_ex2[128 + 16 : 128 + 32], cache[128:144])
 
-    with pytest.raises(ValueError, match="contiguous BF16"):
+    with pytest.raises(ValueError, match=f"contiguous {dtype_label}"):
         runtime.gather_current(cur.float(), None, row_counts=(16, 16))
 
     # degree == 1 bypasses workspace completely and returns a view aliasing cur.
@@ -286,6 +317,7 @@ def test_gather_current_without_index_bypasses_pack_current(
             null_rows=128,
             degree=1,
             has_index=False,
+            kv_row_bytes=kv_words * 2,
         ),
     )
     out1 = rt1.gather_current(cur, None, row_counts=(16,))
@@ -304,3 +336,32 @@ def test_gather_current_without_index_bypasses_pack_current(
     kv_ex, idx_ex = rt1.exchange_history(staged)
     assert idx_ex is None
     exact(kv_ex[128:144], cache[128:144])
+
+
+def test_prefill_rejects_mismatched_kv_row_bytes(transport_class, monkeypatch):
+    cls, _ = transport_class
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    c8_cache = payload(256, 672, 21, torch.int8)
+    with pytest.raises(ValueError, match="match cache owners, dtype and planes"):
+        cls(
+            c8_cache,
+            None,
+            ranks=(0,),
+            history_group=None,
+            layout=AscendQCPPrefillWorkspaceLayout(
+                current_capacity=64,
+                history_capacity=128,
+                null_rows=128,
+                degree=1,
+                has_index=False,
+            ),
+        )
+    with pytest.raises(ValueError, match="1152 .* or 672"):
+        AscendQCPPrefillWorkspaceLayout(
+            current_capacity=64,
+            history_capacity=128,
+            null_rows=128,
+            degree=1,
+            has_index=False,
+            kv_row_bytes=608,
+        )

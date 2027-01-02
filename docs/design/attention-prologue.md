@@ -448,7 +448,13 @@ store a single E4M3 index after normalization and RoPE.
 Both options can change block selection. They require BF16 projections on
 NVIDIA SM90+ and are incompatible with bitwise numerics and monokernel decode.
 
-Ascend native DSA exposes BF16 KV cache storage in the runtime.
+Ascend native DSA exposes BF16 KV cache storage in the runtime (`AttnConfig`
+continues to reject `kv_cache_dtype=torch.int8`). At the QCP prefill transport
+layer, `AscendQCPPrefillWorkspaceLayout` and `AscendQCPPrefillTransport` also
+accept 672-byte DAV_2201 C8 packed INT8 physical rows (`int8[..., 672]`: 512
+int8 latent channels, 64 BF16 RoPE channels, four FP32 per-128-channel scales
+and 16 alignment bytes) for model plugins whose cache recipe overrides the
+latent KV plane layout while keeping the base runtime config in BF16.
 
 ## MLA shapes
 
@@ -585,9 +591,13 @@ and returns complete output rows without Q/TopK/output/LSE exchanges. MLA
 Prefill keeps its head partition: it gathers normalized Q latents, projects
 local heads, consumes gathered KV history and current rows, and retains the
 existing output reduction. Historical KV and Indexer-K gather directly into
-their respective attention planes. Current rows share a BF16 packet; one
-kernel unpacks both planes, fills partial history pages and writes owner caches.
-Gathering and cache commit preserve all bits, including BF16 NaN payloads.
+their respective attention planes. When an index plane is present, current rows
+share a 16-bit-word BF16 packet (128 index words followed by the physical KV
+row's 16-bit words); single-plane KV exchanges send contiguous physical KV rows
+directly. One kernel unpacks both planes, fills partial history pages and writes
+owner caches. Gathering, uneven collectives and cache commit preserve every bit
+of the physical row, including BF16 NaN payloads as well as packed INT8 codes,
+scales, RoPE and padding bytes.
 
 At each attention layer the backend gathers history, then gathers and commits
 current rows before index selection. The cache recipe reserves one persistent
@@ -666,6 +676,15 @@ directly; `_gather_send` (`gather_send_rows`) is reused for history and current
 sends; `_current_receive` (`current_receive_rows`) holds gathered current rows
 before they are unpacked. `current_rank_stride` is the aligned distance between
 producers' current regions in the attention planes, distinct from send capacity.
+`AscendQCPPrefillWorkspaceLayout.kv_row_bytes` declares the physical KV row
+width: `1152` bytes for native BF16 `[..., 576]` rows (576 16-bit words) or
+`672` bytes for DAV_2201 C8 packed INT8 `[..., 672]` rows (336 16-bit words).
+`AscendQCPPrefillTransport` derives the matching geometry from `kv_cache.dtype`
+via `kv_geometry`, checks it against `layout.kv_row_bytes`, exposes typed KV
+plane views over the single BF16 backing buffer, and passes `.view(torch.bfloat16)`
+to `torch_npu.distributed.all_gather_into_tensor_uneven` so uneven HCCL
+all-gathers transport 672-byte INT8 rows as 336-word BF16 views without extra
+copies or bit loss.
 
 ## Packed MXFP8 latent rows
 
@@ -696,7 +715,9 @@ channels, and the existing QCP/KVP and prefill-role constraints still apply.
 
 `packed_mxfp8_row_bytes` in the kernel prologue package owns this record
 layout. Store validation, MLA/DSA cell budgeting, ordinary cache fields and
-QCP history workspaces share it. Runtime backends call the physical width
+MXFP8 QCP history workspaces share it (Ascend's `AscendQCPPrefillWorkspaceLayout`
+and `AscendQCPPrefillTransport` are separate and accept only 1152-byte BF16 and
+672-byte C8 INT8 physical rows). Runtime backends call the physical width
 `kv_row_elements`; logical attention geometry keeps `kv_cache_dim`.
 
 The generic MLA/DSA CLI builder does not select packed MXFP8. An enabling

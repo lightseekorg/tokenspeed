@@ -34,6 +34,7 @@ class AscendQCPPrefillWorkspaceLayout:
     degree: int
     null_rows: int
     has_index: bool
+    kv_row_bytes: int = 1152
 
     def __post_init__(self):
         if (
@@ -46,10 +47,19 @@ class AscendQCPPrefillWorkspaceLayout:
             <= 0
         ):
             raise ValueError("Prefill workspace capacities must be positive")
+        if self.kv_row_bytes not in (672, 1152):
+            raise ValueError(
+                "Prefill KV row size must be 1152 (BF16) or 672 (C8 INT8), "
+                f"got {self.kv_row_bytes}"
+            )
+
+    @property
+    def kv_words(self) -> int:
+        return self.kv_row_bytes // 2
 
     @property
     def width(self) -> int:
-        return 704 if self.has_index else 576
+        return self.kv_words + (128 if self.has_index else 0)
 
     @property
     def current_padded_rows(self) -> int:
