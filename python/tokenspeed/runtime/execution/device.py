@@ -382,8 +382,8 @@ class DeviceSpecs:
             (``cache/l2/sizing.py``); 1 (the null page alone) without a
             pool, when nothing can be imaged and a capacity-blocked round
             aborts a resident instead.
-        host_group_packing: Virtual children per compact Host parent, for
-            both Host tiers; independent of Device kernel strides.
+        host_group_packing: Virtual children per Host prefix parent.
+        snapshot_group_packing: Raw snapshot layout for compressed prefixes.
         max_retracted_requests: Slot-state image rows of the snapshot pool,
             i.e. how many requests may be retracted at once; 0 without a
             pool.
@@ -417,6 +417,7 @@ class DeviceSpecs:
     expert_rebalance: ExpertRebalanceSpecs | None
     cache_observation_capacity: int = 0
     draft_expert_rebalance: ExpertRebalanceSpecs | None = None
+    snapshot_group_packing: tuple[int, ...] = ()
 
 
 def speculative_widths(
@@ -2680,7 +2681,7 @@ def build_device_side(
         reuse_target_backend: AttentionBackend | None,
         reuse_draft_backend: AttentionBackend | None,
     ) -> AttentionBuild:
-        return create_attn_components(
+        components = create_attn_components(
             server_args,
             model_config,
             gpu_id,
@@ -2698,6 +2699,13 @@ def build_device_side(
             reuse_target_backend=reuse_target_backend,
             reuse_draft_backend=reuse_draft_backend,
         )
+        if server_args.enable_kvstore and server_args.kvstore_lossy_kv4:
+            from tokenspeed.runtime.cache.l2.kv4 import bind_kv4
+
+            if prefill_archive is not None:
+                raise ValueError("KV4 requires fresh prefill graphs")
+            bind_kv4(components.token_to_kv_pool)
+        return components
 
     requested_backends = (
         server_args.attention_backend,
@@ -2820,7 +2828,7 @@ def build_device_side(
     host_cache = None
     host_tails = None
     host_plan = None
-    huffman_config = None
+    compression = None
     host_tail_packing = {}
     contract = views.token_to_kv_pool.arena.runtime_contract
     if server_args.enable_kvstore or peer_outbox is not None:
@@ -2851,10 +2859,14 @@ def build_device_side(
                 layout.groups, host_plan.virtual_packing, strict=True
             )
         }
-        if server_args.kvstore_huffman_config is not None:
+        if server_args.kvstore_lossy_kv4:
+            from tokenspeed.runtime.cache.l2.kv4 import get_kv4_config
+
+            compression = get_kv4_config(views.token_to_kv_pool)
+        elif server_args.kvstore_huffman_config is not None:
             from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
 
-            huffman_config = HuffmanSettings.from_json(
+            compression = HuffmanSettings.from_json(
                 server_args.kvstore_huffman_config
             ).resolve(layout, contract.group_specs, parent_bytes=host_plan.parent_bytes)
     snapshot_pool = _retraction_pool_request(
@@ -2959,7 +2971,7 @@ def build_device_side(
             cache_observation_capacity=cache_observation_capacity,
             world_cpu_group=cpu_group,
             host_plan=host_plan,
-            huffman_config=huffman_config,
+            compression=compression,
         )
         host_tails = host_cache_executor.host_tails
     elif attn_tp_rank == 0:
@@ -3187,6 +3199,11 @@ def build_device_side(
         ),
         host_group_packing=(
             host_cache_executor.host_group_packing
+            if host_cache_executor is not None
+            else ()
+        ),
+        snapshot_group_packing=(
+            host_cache_executor.snapshot_group_packing
             if host_cache_executor is not None
             else ()
         ),

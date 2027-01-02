@@ -236,6 +236,16 @@ to the smallest requested or available whole-LCM block count across scheduler
 ranks, with the capped size logged. An unreadable external pool or a rank
 without capacity for one block still stops startup.
 
+### Lossy Host KV compression
+
+`--kvstore-lossy-kv4` changes model outputs. Use it only with single-rank local
+`--kvstore-write-policy write_back`, kernel IO, prefix caching, LRU and a
+unit-scale E4M3 FlatKV cache. The target rounds K/V on the first write, even
+for requests that never leave the GPU. Host prefixes store 16 values in 9
+bytes. Draft fields and private retraction snapshots retain their raw layout.
+The option is off by default and incompatible with Huffman, shared tiers,
+disaggregation, bitwise numerics and prefill graph archives.
+
 ### Lossless Host KV compression
 
 Use `--kvstore-huffman-config` to pack more full-history KV blocks into each

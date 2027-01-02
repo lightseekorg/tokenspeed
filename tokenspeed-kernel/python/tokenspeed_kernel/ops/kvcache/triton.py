@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING
 import torch
 from tokenspeed_kernel._triton import cached_launch, tl, triton
 from tokenspeed_kernel.ops.kvcache import valid_fp4_kv_layout
+from tokenspeed_kernel.ops.kvcache._triton.kv4 import _round_kv4
 from tokenspeed_kernel.ops.kvcache.index_k_scale import (
     index_k_scale_dtype,
     index_k_scale_ue8m0,
@@ -56,6 +57,7 @@ from tokenspeed_kernel.signature import format_signatures
 
 if TYPE_CHECKING:
     import numpy as np
+    from tokenspeed_kernel.ops.kvcache.kv4 import KV4Codebook
 
 _PER_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_GRID_CAP", "64"))
 _ALL_LAYER_GRID_CAP = int(os.environ.get("TOKENSPEED_KV_ALL_LAYER_GRID_CAP", "32"))
@@ -2711,6 +2713,7 @@ def _log_unaligned_store() -> None:
 # alignment, which vectorizes the stores, is a launch constant (ROWS_ALIGNED).
 @triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr"])
 def _store_kv_cache_kernel(
+    kv4_table,
     k_src_ptr,
     v_src_ptr,
     k_dst_ptr,
@@ -2759,24 +2762,22 @@ def _store_kv_cache_kernel(
         k_row = tl.multiple_of(k_row, _CACHE_ROW_ALIGN_BYTES)
         v_row = tl.multiple_of(v_row, _CACHE_ROW_ALIGN_BYTES)
 
+    if kv4_table is not None:
+        mask = mask & (dst_row != 0)
     if is_v == 1:
         src = tl.load(
             v_src_ptr + row * v_src_token_stride + offsets, mask=mask, other=0
         )
-        tl.store(
-            v_row + offsets,
-            src,
-            mask=mask,
-        )
+        if kv4_table is not None:
+            src = _round_kv4(src, kv4_table)
+        tl.store(v_row + offsets, src, mask=mask)
     else:
         src = tl.load(
             k_src_ptr + row * k_src_token_stride + offsets, mask=mask, other=0
         )
-        tl.store(
-            k_row + offsets,
-            src,
-            mask=mask,
-        )
+        if kv4_table is not None:
+            src = _round_kv4(src, kv4_table)
+        tl.store(k_row + offsets, src, mask=mask)
 
 
 @triton.jit(do_not_specialize=["k_dst_ptr", "v_dst_ptr", "n_tokens"])
@@ -2842,6 +2843,8 @@ def store_kv_cache(
     v_dst: torch.Tensor,
     loc: torch.Tensor,
     enable_pdl: bool | None = None,
+    *,
+    kv4_codebook: KV4Codebook | None = None,
 ) -> None:
     """Fused per-token KV cache scatter for one layer.
 
@@ -2855,8 +2858,19 @@ def store_kv_cache(
     ``enable_pdl`` defaults to the platform policy; pass ``False`` to disable
     Programmatic Dependent Launch explicitly. When enabled, the kernel waits
     for its producer before the first load and signals dependents after its
-    last store.
+    last store. With ``kv4_codebook``, scatter the supplied E4M3 bytes through
+    the same lookup as the attention prologue, leaving padding slot zero alone.
     """
+    kv4_table = None
+    if kv4_codebook is not None:
+        if not _is_nvidia or any(
+            t.dtype != torch.uint8 or t.shape[-1] % 16
+            for t in (k_src, v_src, k_dst, v_dst)
+        ):
+            raise ValueError(
+                "KV4 scatter requires NVIDIA and E4M3 byte rows in groups of 16"
+            )
+        kv4_table = kv4_codebook.write_table(k_src.device)
     n_tokens = k_src.shape[0]
     if n_tokens == 0:
         return
@@ -2937,6 +2951,7 @@ def store_kv_cache(
         )
         return
     _store_kv_cache_kernel[(n_tokens, 2)](
+        kv4_table,
         k_src,
         v_src,
         k_dst,

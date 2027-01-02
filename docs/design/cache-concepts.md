@@ -1225,6 +1225,17 @@ A load-back's source is a published Host entry. L3 may return partial or
 missing objects before admission; publication requires complete rows and proven
 native retirement. The existing group matcher chooses the reusable boundary.
 
+### Packed FP8 prefixes
+
+With [KV4](../configuration/cache-tiers.md#lossy-host-kv-compression), each
+target K/V field stores two signed indices per byte followed by one E4M3
+maximum per 16 values. Both cache writers round to the same eight magnitudes
+before the first cache read. They include zero and the maximum, so eviction
+and reload preserve the resident bytes. Packing follows consumer order,
+including uncompressed draft fields. Fixed slots need no overflow feedback.
+Both codecs share transfer ordering and report raw packing separately for
+retraction snapshots. Each codec owns its byte layout and overflow policy.
+
 ### Lossless Host KV compression
 
 `HostCachePlan` derives raw packing and field offsets from the merged target

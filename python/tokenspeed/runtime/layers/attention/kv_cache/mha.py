@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 import torch
@@ -50,6 +50,11 @@ from tokenspeed.runtime.layers.attention.kv_cache.recipes.plan import (
 )
 from tokenspeed.runtime.layers.paged_attention import PagedAttention
 from tokenspeed.runtime.utils import get_colorful_logger
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.kvcache.kv4 import KV4Codebook
+
+    from tokenspeed.runtime.cache.l2.kv4 import KV4Config
 
 logger = get_colorful_logger(__name__)
 
@@ -103,6 +108,7 @@ class MHATokenToKVPool(CachePool):
             field_layer_offset=field_layer_offset,
         )
 
+        self.kv4: KV4Config | None = None
         self.head_num = head_num
         self.head_dim = head_dim
         self.layer_num = layer_num
@@ -244,6 +250,11 @@ class MHATokenToKVPool(CachePool):
     def get_kv_buffer(self, layer_id: int):
         return self.get_key_buffer(layer_id), self.get_value_buffer(layer_id)
 
+    def _kv4_codebook(self, layer_id: int) -> KV4Codebook | None:
+        if self.kv4 is not None and layer_id in self.kv4.layers:
+            return self.kv4.codebook
+        return None
+
     def kv_write_target(
         self, layer_id: int, slots: torch.Tensor, write_mask: torch.Tensor | None
     ) -> HeadKVCache:
@@ -255,6 +266,7 @@ class MHATokenToKVPool(CachePool):
             v_cache=v_cache,
             scales=None,
             slots=slots,
+            kv4_codebook=self._kv4_codebook(layer_id),
         )
 
     def set_kv_buffer(
@@ -271,18 +283,27 @@ class MHATokenToKVPool(CachePool):
             self.layerwise_load_tracker.wait_for_layer(layer_id)
         if cache_k.dtype != self.dtype:
             cache_k = cache_k.to(self.dtype)
+        if cache_v.dtype != self.dtype:
             cache_v = cache_v.to(self.dtype)
         if self.store_dtype != self.dtype:
             cache_k = cache_k.view(self.store_dtype)
             cache_v = cache_v.view(self.store_dtype)
-        # Locs are in per-layer view rows: the store must target the same view get_key_buffer serves
-        store_kv_cache(
-            cache_k,
-            cache_v,
-            self._layer_row_view(self.k_buffer[layer_id], layer_id),
-            self._layer_row_view(self.v_buffer[layer_id], layer_id),
-            loc,
-        )
+        # This scatter has one cross-platform entry and no registry op.
+        # Its slots index the same layer view that get_key_buffer serves.
+        k_buf = self._layer_row_view(self.k_buffer[layer_id], layer_id)
+        v_buf = self._layer_row_view(self.v_buffer[layer_id], layer_id)
+        codebook = self._kv4_codebook(layer_id)
+        if codebook is None:
+            store_kv_cache(cache_k, cache_v, k_buf, v_buf, loc)
+        else:
+            store_kv_cache(
+                cache_k,
+                cache_v,
+                k_buf,
+                v_buf,
+                loc,
+                kv4_codebook=codebook,
+            )
 
 
 class MHATokenToKVPoolMXFP8(MHATokenToKVPool):

@@ -36,6 +36,7 @@ from tokenspeed_kernel.ops.kvcache.huffman import (
     plan_huffman_write,
 )
 
+from tokenspeed.runtime.cache.l2.compressed import kv_fields
 from tokenspeed.runtime.cache.l2.huffman.config import OnlineCalibration
 from tokenspeed.runtime.cache.l2.huffman.tables import HuffmanTables, KVCalibrator
 from tokenspeed.runtime.cache.transfer.layout import CacheTransferLayout
@@ -52,46 +53,6 @@ class _Scratch:
 
     def prefix(self, n: int) -> "_Scratch":
         return _Scratch(self.pages[:n], self.slots[:n], self.tails[:n])
-
-
-def _kv_fields(layout: CacheTransferLayout, group_index: int, field_bytes: int):
-    if not 0 <= group_index < len(layout.groups):
-        raise ValueError("invalid K/V group index")
-    group = layout.groups[group_index]
-    blocks = layout.num_lcm_blocks * group.cache_blocks_per_lcm_block
-    fields = {f.field_id: f for f in group.fields}
-    consumers = []
-    rows = [[], []]
-    for i, names in enumerate(layout.consumers):
-        selected = {name for name in names if name in fields}
-        if not selected:
-            continue
-        keys = [name for name in selected if name.endswith(".k")]
-        if len(keys) != 1 or selected != {keys[0], keys[0][:-1] + "v"}:
-            raise ValueError("expected one K/V pair per consumer")
-        consumers.append(i)
-        for row, kind in zip(rows, ("k", "v"), strict=True):
-            f = fields[keys[0][:-1] + kind]
-            if (
-                f.payload_bytes != field_bytes
-                or f.device_buffer_index != group.fields[0].device_buffer_index
-            ):
-                raise ValueError("expected equal K/V fields in one arena")
-            row.append((f.device_block_zero_offset_bytes, f.block_stride_bytes))
-    arena = layout.buffers[group.fields[0].device_buffer_index]
-    if (
-        not isinstance(arena, torch.Tensor)
-        or arena.dtype != torch.uint8
-        or arena.ndim != 1
-        or not arena.is_contiguous()
-        or any(
-            base + blocks * stride + field_bytes > arena.numel()
-            for row in rows
-            for base, stride in row
-        )
-    ):
-        raise ValueError("K/V fields must fit in a contiguous byte arena")
-    return arena, tuple(consumers), rows
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +127,7 @@ class HuffmanPool:
         ):
             raise ValueError("invalid Host or chunk geometry")
         _, _, parts, words = host_slots.shape
-        self.arena, self.consumers, rows = _kv_fields(
+        self.arena, self.consumers, rows = kv_fields(
             layout, group_index, parts * tokens_per_page * channels
         )
         layers = len(self.consumers)

@@ -26,9 +26,13 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import torch
 from tokenspeed_kernel.ops.kvcache import fp4_kv_head_dim
+
+if TYPE_CHECKING:
+    from tokenspeed_kernel.ops.kvcache.kv4 import KV4Codebook
 
 BOOLS = frozenset({True, False})
 ROPE_STYLES = frozenset({"none", "neox", "gptj"})
@@ -281,12 +285,14 @@ class HeadKVCache:
             scales of an FP8 one, or ``None`` for unit-scale or inline FP4 rows.
         slots: Dense 1-D destination slot of each written row; rows past its
             length (graph padding) are not written.
+        kv4_codebook: Optional codebook shared with the Host prefix codec.
     """
 
     k_cache: torch.Tensor
     v_cache: torch.Tensor
     scales: MXFP8Scales | FP4BlockScales | FP8TensorScales | None
     slots: torch.Tensor
+    kv4_codebook: KV4Codebook | None = None
 
     @property
     def format(self) -> KVCacheFormat:

@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     from tokenspeed.runtime.cache.host_storage import HostL2Allocator
     from tokenspeed.runtime.cache.l2.huffman.config import HuffmanConfig
     from tokenspeed.runtime.cache.l2.huffman.storage import HostTailBinding
+    from tokenspeed.runtime.cache.l2.kv4 import KV4Config
 
 logger = get_colorful_logger(__name__)
 device_module = get_device_module()
@@ -342,7 +343,8 @@ class HostCacheExecutor:
         snapshot_pool: RetractionPoolRequest,
         slot_state_exporters: Sequence[SlotStateExporter] | None,
         io_backend: str,
-        huffman_config: HuffmanConfig | None,
+        compression: HuffmanConfig | KV4Config | None = None,
+        huffman_config: HuffmanConfig | None = None,
         block_alignment: int,
         attn_tp_rank: int,
         kvp_rank: int,
@@ -396,8 +398,8 @@ class HostCacheExecutor:
             world_cpu_group: The gloo group of every rank, over which the Host
                 tier sizes are agreed and compared; None with a single rank.
             host_plan: Merged layout already sized for the retraction budget, if available.
-            huffman_config: Pass None for raw prefixes. For a compressed group,
-                configure and bind the scheduler through host_tails before submission.
+            compression: One resolved Host prefix codec, or None for raw pages.
+            huffman_config: Original keyword for callers that supply a Huffman config.
             cache_observation_capacity: Maximum completed CPU observations
                 retained between polls. Zero disables optional diagnostics;
                 overflow reports a loss without changing scheduler ACKs.
@@ -421,10 +423,13 @@ class HostCacheExecutor:
         )
         contract = device_pool.arena.runtime_contract
         self.host_tails: HostTailBinding | None = None
-        huffman = None
         if huffman_config is not None:
+            if compression is not None:
+                raise ValueError("specify only one prefix compression config")
+            compression = huffman_config
+        if compression is not None:
             if not l2_tier or io_backend != "kernel":
-                raise ValueError("Huffman requires a kernel-backed L2 tier")
+                raise ValueError("Compressed prefixes require a kernel-backed L2 tier")
             if (
                 nprocs_per_node != 1
                 or attn_tp_rank != 0
@@ -432,7 +437,7 @@ class HostCacheExecutor:
                 or (world_cpu_group is not None and world_cpu_group.size() != 1)
                 or any(spec.shard_count != 1 for spec in contract.group_specs)
             ):
-                raise ValueError("Huffman spill feedback requires a single rank")
+                raise ValueError("Compressed prefixes require a single rank")
         if host_plan is None:
             layout = combine_cache_transfer_layouts(
                 target_layout,
@@ -718,9 +723,14 @@ class HostCacheExecutor:
         self.host_storage: HostCacheStorage | None = None
         self.block_owners: BlockOwnerTranslation | None = None
         self._transfer_geometry = None
-        if huffman_config is not None:
-            # Validate the shared packing before allocating either pinned pool.
-            capacity = huffman_config.capacity(host_plan, total_parents=host_lcm_blocks)
+        build_prefix = None
+        if compression is not None:
+            from tokenspeed.runtime.cache.l2.compressed import plan_compressed_prefix
+
+            build_prefix = plan_compressed_prefix(
+                compression, host_plan, total_parents=host_lcm_blocks
+            )
+        compressed = None
         if l2_tier:
             with trace_pinned_host_allocation("prefix_l2", l2_bytes):
                 self.host_storage = HostCacheStorage(
@@ -743,29 +753,16 @@ class HostCacheExecutor:
                     self.layout, self.host_storage, io_backend=io_backend
                 )
             prefix_packing = self.host_storage.group_packing
-            if huffman_config is not None:
-                from tokenspeed.runtime.cache.l2.huffman.prefix import HuffmanPrefix
-
-                huffman = HuffmanPrefix(
+            if build_prefix is not None:
+                compressed = build_prefix(
                     self.layout,
                     self.host_storage,
-                    config=huffman_config,
-                    capacity=capacity,
                     geometry=self._transfer_geometry,
                     backend=self.transfer_backend,
                     memory_saver=self._memory_saver_adapter,
                 )
-                self.host_tails = huffman.binding
-                prefix_packing = self.host_group_packing = huffman.group_packing
-                logger.info(
-                    f"Host Huffman L2 group={huffman_config.group_id} "
-                    f"parents={host_lcm_blocks} "
-                    f"packing={prefix_packing[huffman.group_index]} "
-                    f"parts={huffman_config.parts} slot_bytes={huffman_config.slot_bytes} "
-                    f"tail_slots_per_parent={huffman.capacity.tail_slots_per_parent} "
-                    f"chunk_blocks={huffman_config.chunk_blocks} "
-                    f"calibration={type(huffman_config.calibration).__name__}"
-                )
+                self.host_tails = compressed.binding
+                prefix_packing = self.host_group_packing = compressed.group_packing
             # Scheduler block ids on both ends of every L2 copy to this rank's
             # local ids.
             self.block_owners = BlockOwnerTranslation.for_host_pool(
@@ -780,6 +777,13 @@ class HostCacheExecutor:
         # can be imaged; a capacity-blocked round aborts a resident instead).
         self.num_host_pages = host_lcm_blocks + 1 if l2_tier else 0
         self.num_snapshot_pages = snapshot_lcm_blocks + 1
+        # Both codecs keep snapshots raw. Huffman also requires the explicit
+        # layout when its slots happen to have the same packing as raw pages.
+        self.snapshot_group_packing = (
+            host_plan.virtual_packing
+            if snapshot_lcm_blocks and compression is not None
+            else ()
+        )
         self.snapshot_storage: HostCacheStorage | None = None
         self.snapshot_block_owners: BlockOwnerTranslation | None = None
         self._snapshot_geometry = None
@@ -934,7 +938,7 @@ class HostCacheExecutor:
 
         self._prefix: PrefixTransfer | None = None
         if l2_tier:
-            self._prefix = huffman or RawPrefix(
+            self._prefix = compressed or RawPrefix(
                 self.layout,
                 self.host_storage,
                 geometry=self._transfer_geometry,

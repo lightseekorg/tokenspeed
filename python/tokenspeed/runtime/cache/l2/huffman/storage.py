@@ -162,8 +162,12 @@ class HostTailBinding:
             or tuple(config.host_group_packing) != self.group_packing
         ):
             raise ValueError("scheduler and Host prefix capacity disagree")
+        # Standalone schedulers may not have received the rank's snapshot layout.
         if config.num_snapshot_pages > 1:
-            config.snapshot_group_packing = list(self.snapshot_packing)
+            if not config.snapshot_group_packing:
+                config.snapshot_group_packing = list(self.snapshot_packing)
+            elif tuple(config.snapshot_group_packing) != self.snapshot_packing:
+                raise ValueError("scheduler and Host snapshot packing disagree")
         config.set_host_tails(
             group=self.group_index,
             parts=self.capacity.parts,

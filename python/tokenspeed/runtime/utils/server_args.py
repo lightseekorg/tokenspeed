@@ -758,6 +758,7 @@ class ServerArgs:
     kvstore_release_checkpoint_cache: bool = False
     kvstore_io_backend: str = "kernel"
     kvstore_huffman_config: str | None = None
+    kvstore_lossy_kv4: bool = False
     # When Device prefix-cache pages are copied to Host L2 (--kvstore-write-policy).
     kvstore_write_policy: str = "write_through"
     # The Host store hold (--kvstore-store-hold-max-plans/-blocks,
@@ -3642,10 +3643,20 @@ class ServerArgs:
                     "--kvstore-write-policy write_back does not support "
                     f"{', '.join(unsupported)}"
                 )
+        if self.kvstore_lossy_kv4:
+            if self.kvstore_huffman_config is not None:
+                raise ValueError(
+                    "--kvstore-lossy-kv4 and --kvstore-huffman-config are mutually exclusive"
+                )
+            if self.disaggregation_mode != "null" or self.numerics in BITWISE_ENVELOPES:
+                raise ValueError(
+                    "--kvstore-lossy-kv4 changes target KV and requires local, non-bitwise inference"
+                )
         if self.kvstore_huffman_config is not None:
             from tokenspeed.runtime.cache.l2.huffman.config import HuffmanSettings
 
             HuffmanSettings.from_json(self.kvstore_huffman_config)
+        if self.kvstore_lossy_kv4 or self.kvstore_huffman_config is not None:
             if (
                 self.mapping.world_size != 1
                 or self.kvstore_io_backend != "kernel"
@@ -3655,8 +3666,13 @@ class ServerArgs:
                 or self.disk_tier_paths is not None
                 or self.peer_prefix_port is not None
             ):
+                option = (
+                    "--kvstore-lossy-kv4"
+                    if self.kvstore_lossy_kv4
+                    else "--kvstore-huffman-config"
+                )
                 raise ValueError(
-                    "--kvstore-huffman-config requires single-rank local L2 with prefix caching, "
+                    f"{option} requires single-rank local L2 with prefix caching, "
                     "kernel IO, LRU and write_back, without Disk or peer sharing"
                 )
         # The yield belongs to the prefill scheduler, which never retracts; a
@@ -5134,6 +5150,12 @@ class ServerArgs:
             choices=["direct", "kernel"],
             default=ServerArgs.kvstore_io_backend,
             help="The IO backend for KVStore transfer between CPU and GPU.",
+        )
+        parser.add_argument(
+            "--kvstore-lossy-kv4",
+            action="store_true",
+            help="Round target FP8 K/V at first write and pack 4-bit codes in local Host L2. "
+            "Changes model outputs. Requires single-rank write_back.",
         )
         parser.add_argument(
             "--kvstore-huffman-config",
