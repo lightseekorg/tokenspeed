@@ -1511,8 +1511,10 @@ def test_warmup_prefill_sampling_avoids_live_triton_compile(device):
     from tokenspeed_kernel.platform import current_platform
 
     platform = current_platform()
-    if not (platform.is_nvidia or platform.is_amd):
-        pytest.skip("DeepInfer Triton helper kernels are registered only on NVIDIA/AMD")
+    if not (platform.is_nvidia or platform.is_amd or platform.is_npu):
+        pytest.skip(
+            "DeepInfer Triton helper kernels are registered only on NVIDIA/AMD/Ascend"
+        )
 
     backend = _backend(device, "prefill", 4, logprobs=False)
     backend.prepare_step([11, 12], [1, 2], [SamplingParams(seed=7)] * 2, 1)

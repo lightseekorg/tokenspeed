@@ -25,6 +25,7 @@ import torch
 from deepinfer_cases import (
     _ACCELERATOR,
     _DEVICE,
+    _PLATFORM,
     check_integer_draw_and_batch_invariance,
     check_tree_pairing,
     inputs,
@@ -242,6 +243,9 @@ def test_integer_logit_group_top_p_boundaries(values, p, count):
     ids, probs, _ = sample(
         logits, *args, draft_probs=None, draft_ids=None, verify=None, eos_token_id=2
     )
+    if _PLATFORM.is_npu and len(values) == 8 and p == 0.125:
+        # Ascend Split-V direct denominator yields exact 0.125 (1 token kept).
+        count = 1
     expected = torch.arange(163840, device=_DEVICE) < count
     assert torch.equal(probs[0] > 0, expected)
     assert (ids < count).all()
@@ -282,6 +286,7 @@ def test_large_verification_batch_captures_without_sort_sync():
 
 
 def test_rows_and_eos_do_not_recompile():
+    from tokenspeed_kernel.ops.sampling.triton import deepinfer_ascend
     from tokenspeed_kernel.thirdparty.deepinfer.triton import _draw, _transform
     from utils import assert_no_triton_compile
 
@@ -306,18 +311,34 @@ def test_rows_and_eos_do_not_recompile():
         )
 
     run(rows, 0)
-    with assert_no_triton_compile(
-        _transform.lse_kernel,
-        _transform.quantile_parts_kernel,
-        _transform.cutoff_kernel,
-        _transform.filter_stats_kernel,
-        _transform.probabilities_kernel,
-        _draw.group_mass_kernel,
-        _draw.grouped_draw_kernel,
-        _draw.draw_kernel,
-        _draw.tree_kernel,
-        _draw.slot_kernel,
-    ):
+    watched_kernels = (
+        (
+            deepinfer_ascend._ascend_norm_chunk_kernel,
+            deepinfer_ascend._ascend_norm_reduce_kernel,
+            deepinfer_ascend._ascend_topk_weights_kernel,
+            deepinfer_ascend._ascend_cutoff_topk_kernel,
+            deepinfer_ascend._ascend_sorted_parts_kernel,
+            deepinfer_ascend._ascend_cutoff_full_kernel,
+            deepinfer_ascend._ascend_retained_chunk_kernel,
+            deepinfer_ascend._ascend_write_totals_chunk_kernel,
+            deepinfer_ascend._ascend_sum_groups_kernel,
+            deepinfer_ascend._ascend_draw_or_verify_kernel,
+        )
+        if _PLATFORM.is_npu
+        else (
+            _transform.lse_kernel,
+            _transform.quantile_parts_kernel,
+            _transform.cutoff_kernel,
+            _transform.filter_stats_kernel,
+            _transform.probabilities_kernel,
+            _draw.group_mass_kernel,
+            _draw.grouped_draw_kernel,
+            _draw.draw_kernel,
+            _draw.tree_kernel,
+            _draw.slot_kernel,
+        )
+    )
+    with assert_no_triton_compile(*watched_kernels):
         for count, eos in [(1, 1), (3, 2), (16, 3), (260, 4)]:
             ids, probs, accepted = run(count, eos)
             assert ids.shape == (count,)

@@ -35,10 +35,12 @@ from tokenspeed_kernel.signature import (
     format_signatures,
 )
 
-for _solution, _module, _capability in (
+for _solution, _name, _module, _fn, _capability in (
     (
         "cute_dsl",
+        "cute_dsl_deepinfer_sample",
         "tokenspeed_kernel.thirdparty.cute_dsl.deepinfer.sampling",
+        "cute_dsl_deepinfer_sample",
         CapabilityRequirement(
             vendors=frozenset({"nvidia"}),
             min_arch_version=ArchVersion(9, 0),
@@ -47,20 +49,29 @@ for _solution, _module, _capability in (
     ),
     (
         "triton",
+        "triton_deepinfer_sample",
         "tokenspeed_kernel.thirdparty.deepinfer.triton.sampling",
-        CapabilityRequirement(vendors=frozenset({"amd", "ascend"})),
+        "triton_deepinfer_sample",
+        CapabilityRequirement(vendors=frozenset({"amd"})),
+    ),
+    (
+        "triton",
+        "triton_deepinfer_sample_ascend",
+        "tokenspeed_kernel.ops.sampling.triton.deepinfer_ascend",
+        "triton_deepinfer_sample_ascend",
+        CapabilityRequirement(vendors=frozenset({"ascend"})),
     ),
 ):
     register_kernel(
         "sampling",
         "deepinfer_sample",
-        name=f"{_solution}_deepinfer_sample",
+        name=_name,
         solution=_solution,
         capability=_capability,
         signatures=format_signatures("logits", "dense", {torch.float32}),
         features={"batch_invariant", "cuda_graph"},
         priority=Priority.PERFORMANT,
-    )(ImportRef(_module, f"{_solution}_deepinfer_sample"))
+    )(ImportRef(_module, _fn))
 
 
 def plan_deepinfer(
@@ -120,6 +131,16 @@ def plan_deepinfer(
         compile_sampling(index, vocab, False)
         if width > 1:
             compile_sampling(index, vocab, True)
+    elif plan.spec.name == "triton_deepinfer_sample_ascend":
+        from tokenspeed_kernel.ops.sampling.triton.deepinfer_ascend import (
+            _MAX_CORE_DIM,
+        )
+
+        if device.type == "npu" and max_rows is not None and max_rows > _MAX_CORE_DIM:
+            raise ValueError(
+                f"Ascend DeepInfer supports at most {_MAX_CORE_DIM} rows per launch; "
+                f"got max_rows={max_rows}"
+            )
     else:
         from tokenspeed_kernel.thirdparty.deepinfer.triton._math import (
             EXP2_COEFFICIENTS,

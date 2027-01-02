@@ -54,9 +54,11 @@ from utils import assert_no_triton_compile
 @pytest.fixture(scope="module")
 def device() -> str:
     platform = current_platform()
+    if platform.is_npu:
+        return "npu"
     if platform.is_amd or platform.is_nvidia:
         return "cuda"
-    pytest.skip("DeepInfer Triton helper ops require CUDA or ROCm")
+    pytest.skip("DeepInfer Triton helper ops require CUDA, ROCm, or Ascend")
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -178,7 +180,8 @@ def test_prepare_target_scores_matches_torch_bitwise(
     assert got.dtype == torch.float32
     assert torch.equal(got.isnan(), ref.isnan())
     non_nan = ~ref.isnan()
-    assert torch.equal(got[non_nan], ref[non_nan])
+    # Compare on CPU: torch_npu's device torch.equal returns False on matching +-inf.
+    assert torch.equal(got[non_nan].cpu(), ref[non_nan].cpu())
     if sanitize:
         assert not got.isnan().any()
         assert not got.isposinf().any()
@@ -301,7 +304,7 @@ def test_prepare_verify_meta_and_gather_and_finalize_match_torch(
         if r is None:
             assert g is None
         else:
-            assert torch.equal(g, r)
+            assert torch.equal(g.cpu(), r.cpu())
 
     row_slots, *_, verify = got_meta
     if with_draft:
@@ -422,7 +425,7 @@ def test_prepare_and_publish_draft_matches_torch_bitwise(
     )
     assert torch.equal(got_pos, ref_pos)
     assert torch.equal(got_flags, ref_flags)
-    assert torch.equal(got_logits, ref_logits)
+    assert torch.equal(got_logits.cpu(), ref_logits.cpu())
 
     probs = torch.rand((rows, vocab), dtype=torch.float32, device=device)
     probs[0, 0] = 1.0 + 2**-23  # singleton ULP overshoot must clamp to 1.0
@@ -610,6 +613,7 @@ def test_deepinfer_helper_kernels_no_recompile_on_dynamic_shapes(device: str) ->
     run_all(2, 4, 128)
     kernels = [
         deepinfer_ops._deepinfer_prepare_target_scores_kernel,
+        deepinfer_ops._deepinfer_patch_candidate_penalties_kernel,
         deepinfer_ops._deepinfer_prepare_verify_meta_kernel,
         deepinfer_ops._deepinfer_gather_draft_probs_kernel,
         deepinfer_ops._deepinfer_finalize_verify_kernel,
@@ -635,7 +639,7 @@ def test_int64_offsets_beyond_int32_max(device: str) -> None:
     # int64 address math does not wrap.
     # For a real physical offset > 2**31 elements (> 2**31 * 4B = 8 GiB, fine on B300/H100
     # if enough free memory; skip cleanly on smaller GPUs).
-    free_bytes, _ = torch.cuda.mem_get_info()
+    free_bytes, _ = torch.get_device_module(device).mem_get_info()
     needed = (far_slot + 2) * vocab
     # Use int8/bf16 where needed or check >10 GiB free for a real >2**31 element offset.
     if free_bytes < 12 * (1 << 30):

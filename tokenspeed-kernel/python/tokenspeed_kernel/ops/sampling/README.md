@@ -4,9 +4,10 @@
 
 `plan_deepinfer(device, vocab, width)` in `sampling.deepinfer` selects the
 `sampling/deepinfer_sample` operator. NVIDIA SM90 and Blackwell use
-`cute_dsl_deepinfer_sample`; Ascend and AMD use `triton_deepinfer_sample`.
-The portable implementation shares its math, Philox, integer draws and interval
-pairing across Ascend and AMD. It does not invoke another sampling backend.
+`cute_dsl_deepinfer_sample`, AMD uses the portable `triton_deepinfer_sample`
+leaf, and Ascend uses `triton_deepinfer_sample_ascend`
+(`ops/sampling/triton/deepinfer_ascend.py`). It does not invoke another
+sampling backend.
 CuTe code is loaded only after selection. Triton is loaded through `_triton.py`.
 The algorithms derive from DeepInfer revision
 `cdd32f0ce5827ccdb817745d961d27c5353ec61e`; the upstream notice and Apache 2.0
@@ -25,8 +26,18 @@ nonnegative; zero is greedy. TopK outside `(0, vocab)` disables TopK. Stable
 logit order prefers the lowest token ID. TopP uses full-softmax integer mass
 before TopK and Min-P intersect the retained prefix. Log-domain normalization,
 explicit FP32 FMA, the fixed reduction order, and exponential coefficients
-preserve the translated arithmetic. AMD uses native FMA and disables implicit
-FP32 fusion. Ascend retains its compensated vector FMA.
+preserve the translated arithmetic on NVIDIA and AMD (AMD uses native FMA and
+disables implicit FP32 fusion). Ascend's Split-V Triton leaf
+(`triton_deepinfer_sample_ascend`) computes hardware `tl.exp` with direct
+denominator normalization (`exp((v - m) * inv) / z`, avoiding a log round-trip)
+over static vocab-only chunks (`CHUNK_V = min(16384, next_pow2(V))`,
+`S = ceil(V / CHUNK_V)` independent of batch size), extracts value-only
+`(threshold, take)` cutoffs from CANN hardware `topk`/`sort` (`torch.topk(1024)`
+eager fast path with `torch.sort` fallback; branchless `torch.sort` during
+`NPUGraph` capture) while resolving ties strictly by lowest token index across
+splits, and uses the identical Philox4x32-10 draw and two-level integer
+interval-tree verification with zero global atomics and bounded ephemeral
+scratch.
 
 Each emitted probability has integer weight
 `min(floor(probability * 2**31), 2**31 - 1)`. Philox draws by rejection modulo
@@ -63,12 +74,14 @@ large row offsets. Target-device validation is required for each toolchain;
 CPU collection or syntax checks do not establish numerical equivalence.
 
 The runtime pre/post wrappers around `deepinfer_sample` dispatch through
-portable registry ops in `sampling.deepinfer` (`triton` on NVIDIA/AMD in
-`ops/sampling/triton/deepinfer_ops.py`, `torch` fallback on Ascend/CPU in
+portable registry ops in `sampling.deepinfer` (`triton` on NVIDIA/AMD/Ascend in
+`ops/sampling/triton/deepinfer_ops.py`, `torch` fallback on CPU in
 `ops/sampling/torch.py`): fused target score cast/penalties/bias/sanitize
-(skipping `counts` and `logit_bias` loads per row when inactive), verify
+(skipping `counts` and `logit_bias` loads per row when inactive, with a
+vectorized candidate-penalty patch on Ascend), verify
 metadata preparation, active-only draft probability gather, verify
-finalization/count accumulation, and fused draft logit preparation/publication.
+finalization/count accumulation, and fused zero-atomic draft logit
+preparation/publication.
 All batch/row/width/stride values are runtime parameters with 64-bit global
 offset arithmetic (`test/ops/test_sampling_deepinfer_ops.py`).
 
