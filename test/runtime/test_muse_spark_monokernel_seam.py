@@ -26,6 +26,8 @@ from __future__ import annotations
 import os
 import re
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -356,8 +358,8 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
         )
     model.layers_to_capture = taps
     monkeypatch.setattr(_iris, "_reserved", {})
-    monkeypatch.setattr(_iris, "_leading", {})
-    monkeypatch.setattr(_iris, "_leading_buffers", {})
+    monkeypatch.setattr(_iris, "_leading", None)
+    monkeypatch.setattr(_iris, "_leading_buffer", None)
     monkeypatch.setattr(_iris, "_context", None)
     monkeypatch.setattr(_iris, "_heap_size", None)
     monkeypatch.setattr(_iris, "_spans_hosts", False)
@@ -369,6 +371,8 @@ def test_the_state_allocates_what_it_reserved_on_the_iris_heap(
     allocated: list[int] = []
 
     class Heap:
+        heap = SimpleNamespace(allocator=Mock(spec=_iris.TorchAllocator))
+
         def get_rank(self) -> int:
             return 0
 

@@ -215,6 +215,11 @@ def _check_release(rank: int, device: torch.device) -> None:
         layer_shared,
         rope_table,
     )
+    from tokenspeed_kernel.ops.communication._iris import (
+        LEADING_BOUNDARY,
+        allocation_bytes,
+        existing_context,
+    )
 
     from tokenspeed.runtime.distributed.comm_backend.registry import (
         initialize_comm_backend,
@@ -272,13 +277,19 @@ def _check_release(rank: int, device: torch.device) -> None:
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     communication_bytes = _ordinary_bytes(device)
+    cpu_group = pg_manager.get_process_group("gloo", RANKS)
     prepare_monokernel_state(
-        model,
-        pg_manager.get_device_process_group(RANKS),
-        pg_manager.get_process_group("gloo", RANKS),
-        rank,
+        model, pg_manager.get_device_process_group(RANKS), cpu_group, rank
     )
     state = model.monokernel_state
+
+    # Iris's own barrier flags, one int32 for each pair of ranks, come first.
+    # Heaps that begin at different places leave no gap before the scratch.
+    start = int(existing_context().get_heap_bases()[rank]) % LEADING_BOUNDARY
+    starts = [None] * WORLD
+    dist.all_gather_object(starts, start, group=cpu_group)
+    place = state.scratch.data_ptr() - allocation_bytes((WORLD, WORLD), torch.int32)
+    assert place % LEADING_BOUNDARY == (0 if len(set(starts)) == 1 else start)
 
     def step(requests: int, chain: int) -> list[torch.Tensor]:
         """An eager decode step; its outputs and cache rows on the CPU."""

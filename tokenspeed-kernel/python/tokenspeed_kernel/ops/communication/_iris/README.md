@@ -400,6 +400,12 @@ configure_iris(heap_size=None, allocator_type="torch")
 Names pass through to Iris; `IRIS_ALLOCATOR` takes precedence. A live context
 cannot be reconfigured.
 
+One owner can reserve the first buffer of the heap with
+`reserve_iris_leading_buffer`. A heap of automatic size with the `torch`
+allocator leaves a gap of less than 64 MiB before this buffer, so that its place
+within 64 MiB of address space does not depend on where the heap begins. Other
+heaps leave no gap.
+
 The heap spans the world. `discover_iris_world()`, called once during
 distributed initialization, decides whether one heap can map every rank: a
 world on one host can, and across hosts only gfx1250 with every GPU in one

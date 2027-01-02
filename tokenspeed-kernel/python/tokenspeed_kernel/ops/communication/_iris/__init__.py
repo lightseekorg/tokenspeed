@@ -36,13 +36,14 @@ from tokenspeed_kernel.platform import current_platform
 with redirect_triton_to_tokenspeed_triton():
     import iris
     from iris.host.distributed.topology import TopologyDiscovery
+    from iris.host.memory.allocators import TorchAllocator
     from iris.host.platform import hip as iris_hip
 
 logger = logging.getLogger(__name__)
 
 MIN_HEAP_BYTES = 256 << 20
 HEAP_HEADROOM_BYTES = 16 << 20
-# The leading buffers lie as if the heap began at a multiple of this
+# The leading buffer lies as if the heap began at a multiple of this
 # (_leading_gap). On MI355X, decode launches ran faster with the heap 0, 4, 8
 # or 24 MiB past such a multiple than 10 MiB past one; the hardware reason is
 # not known.
@@ -50,10 +51,10 @@ LEADING_BOUNDARY = 64 << 20
 # Heap bytes owners reserve before the heap exists (reserve_heap), by owner:
 # get_or_create_context adds them to whatever size its caller planned.
 _reserved: dict[str, int] = {}
-# Shapes and dtypes of the reserved buffers that the heap's creation allocates
-# (reserve_leading_buffer), by owner, and those buffers once the heap exists.
-_leading: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
-_leading_buffers: dict[str, torch.Tensor] = {}
+# Owner, shape and dtype of the one buffer that the heap's creation allocates
+# before any other (reserve_leading_buffer), and that buffer until it is taken.
+_leading: tuple[str, tuple[int, ...], torch.dtype] | None = None
+_leading_buffer: torch.Tensor | None = None
 _context = None
 _heap_size: int | None = None
 _allocator_type: str | None = None
@@ -162,24 +163,39 @@ def reserve_heap(owner: str, nbytes: int) -> None:
     earlier reservation. The heap is created with every reservation on top of
     the size its creator planned, so call this before the heap exists: a live
     heap does not grow."""
+    global _leading
     if _context is not None:
         raise RuntimeError(
             f"{owner} reserved {nbytes} bytes of the Iris heap after it was "
             "created; reserve before preparing communication buffers"
         )
     _reserved[owner] = int(nbytes)
+    if _leading is not None and _leading[0] == owner:
+        _leading = None
 
 
 def reserve_leading_buffer(
     owner: str, shape: tuple[int, ...], dtype: torch.dtype
 ) -> None:
-    """Reserve a zeroed buffer that the heap's creation allocates before any
-    other owner allocates, behind the gap that ``_leading_gap`` leaves. Its
-    place then does not depend on the sizes of the other owners' buffers. Get
-    it with ``take_leading_buffer``; call this before the heap exists, like
-    ``reserve_heap``."""
+    """Reserve the zeroed buffer that the heap's creation allocates before any
+    other, behind the gap that ``_leading_gap`` leaves. With that gap, its
+    place within ``LEADING_BOUNDARY`` does not depend on the sizes of the other
+    buffers. Get it with ``take_leading_buffer``; call this before the heap
+    exists, like ``reserve_heap``, whose earlier reservation for ``owner`` it
+    replaces.
+
+    Raises:
+        RuntimeError: The heap exists, or another owner has reserved its
+            leading buffer.
+    """
+    global _leading
+    if _leading is not None and _leading[0] != owner:
+        raise RuntimeError(
+            f"{owner} reserved the leading buffer of the Iris heap, which "
+            f"{_leading[0]} has reserved"
+        )
     reserve_heap(owner, LEADING_BOUNDARY + allocation_bytes(shape, dtype))
-    _leading[owner] = (tuple(shape), dtype)
+    _leading = (owner, tuple(shape), dtype)
 
 
 def take_leading_buffer(owner: str) -> torch.Tensor:
@@ -190,29 +206,36 @@ def take_leading_buffer(owner: str) -> torch.Tensor:
         RuntimeError: The heap does not exist yet, or it holds no buffer of
             ``owner`` that is still to be taken.
     """
-    if owner not in _leading_buffers:
+    global _leading_buffer
+    if _leading_buffer is None or _leading[0] != owner:
         raise RuntimeError(f"The Iris heap holds no leading buffer for {owner}")
-    return _leading_buffers.pop(owner)
+    buffer, _leading_buffer = _leading_buffer, None
+    return buffer
 
 
 def _leading_gap(ctx) -> int:
-    """The bytes to leave free before the leading buffers, so that they lie as
+    """The bytes to leave free before the leading buffer, so that it lies as
     if the heap began at a multiple of ``LEADING_BOUNDARY``.
 
-    Ranks address their peers' buffers at equal heap offsets, so all of them
-    must leave the same gap. Heaps that begin at different places within the
-    boundary have no common one and leave none.
+    A configured heap size plans no room for a gap, and only the torch
+    allocator puts the next buffer right behind one of any size (see
+    ``allocation_bytes``), so other heaps leave none. Ranks address their
+    peers' buffers at equal heap offsets, so all of them must leave the same
+    gap. Heaps that begin at different places within the boundary have no
+    common one and leave none.
     """
-    gap = -int(ctx.get_heap_bases()[ctx.get_rank()]) % LEADING_BOUNDARY
+    gap = 0
+    if _heap_size is None and isinstance(ctx.heap.allocator, TorchAllocator):
+        gap = -int(ctx.get_heap_bases()[ctx.get_rank()]) % LEADING_BOUNDARY
     if ctx.get_num_ranks() > 1:
         gaps = _gather_world("tokenspeed_iris_leading_gap", str(gap))
         if len(set(gaps)) > 1:
             logger.warning(
-                "Iris heap: no gap before the leading buffers, since the ranks "
+                "Iris heap: no gap before the leading buffer, since the ranks "
                 f"need different ones: {gaps} bytes"
             )
             return 0
-    logger.info(f"Iris heap: {gap} bytes left free before the leading buffers")
+    logger.info(f"Iris heap: {gap} bytes left free before the leading buffer")
     return gap
 
 
@@ -227,7 +250,7 @@ def get_or_create_context(*, heap_size: int):
     when the heap is used without distributed initialization, is decided here:
     creating the heap is already a world collective, so this adds no new wait.
     """
-    global _context
+    global _context, _leading_buffer
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Prepare Iris communication buffers before graph capture")
     if _context is None:
@@ -253,10 +276,11 @@ def get_or_create_context(*, heap_size: int):
         _context = iris.iris(
             heap_size=size, device=torch.cuda.current_device(), **options
         )
-        if _leading and (gap := _leading_gap(_context)):
-            _context.empty((gap,), dtype=torch.uint8)
-        for owner, (shape, dtype) in _leading.items():
-            _leading_buffers[owner] = _context.zeros(shape, dtype=dtype)
+        if _leading is not None:
+            _, shape, dtype = _leading
+            if gap := _leading_gap(_context):
+                _context.empty((gap,), dtype=torch.uint8)
+            _leading_buffer = _context.zeros(shape, dtype=dtype)
     return _context
 
 
