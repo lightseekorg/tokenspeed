@@ -544,6 +544,54 @@ def test_k8s_dispatch_lists_every_supported_ci_yaml():
     assert all((REPO_ROOT / choice).is_file() for choice in choices)
 
 
+def test_k8s_dispatch_applies_repository_excluded_runners(tmp_path):
+    workflow = load_yaml(REPO_ROOT / ".github/workflows/k8s-dispatch.yml")
+    step = next(
+        step
+        for step in workflow["jobs"]["scan"]["steps"]
+        if step.get("name") == "Build task matrix"
+    )
+    replacements = {
+        "${{ inputs.yaml }}": "all",
+        "${{ inputs.runner }}": "",
+        "${{ inputs.runner_pool }}": "all",
+        "${{ inputs.task_types }}": "eval,perf,ut",
+        "${{ inputs.match }}": "",
+        "${{ inputs.include_mmlu }}": "false",
+        "${{ inputs.trigger }}": "all",
+        "${{ vars.TOKENSPEED_CI_EXCLUDED_RUNNER_LABELS }}": "b300,gb200",
+    }
+    output = tmp_path / "github-output"
+    env = {**os.environ, "GITHUB_OUTPUT": str(output)}
+    for name, value in step["env"].items():
+        for expression, replacement in replacements.items():
+            value = value.replace(expression, replacement)
+        env[name] = value
+
+    result = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    matrix_line = next(
+        line
+        for line in output.read_text(encoding="utf-8").splitlines()
+        if line.startswith("matrix=")
+    )
+    matrix = json.loads(matrix_line.removeprefix("matrix="))
+    runners = {task["runner"] for task in matrix["include"]}
+    assert "b200v2-1gpu" in runners
+    assert all(
+        not runner.startswith(("h100-", "gb200-", "gb300-", "b300-"))
+        for runner in runners
+    )
+
+
 def test_kernel_ut_tasks_cover_every_test_once_per_runner():
     # Include the remainder partitions and post-submit so future files cannot
     # silently fall out of coverage or run twice on the same runner.
