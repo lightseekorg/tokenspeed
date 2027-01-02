@@ -154,7 +154,7 @@ const kimiK3Verify = (model: string) =>
   ].join("\n");
 
 const kimiK31NvidiaArgs = [
-  "--served-model-name kimi-k3.1",
+  "--served-model-name moonshotai/Kimi-K3.1-Pro",
   "--trust-remote-code",
   "--kv-cache-dtype fp8",
   "--tensor-parallel-size 8",
@@ -414,7 +414,7 @@ const kimiK31Amd = (dflash: boolean): Variant => {
     env: amdAgenticEnv,
     model: "moonshotai/Kimi-K3.1-Pro",
     args: [
-      "--served-model-name kimi-k3.1",
+      "--served-model-name moonshotai/Kimi-K3.1-Pro",
       "--trust-remote-code",
       "--attn-tp-size 8",
       "--kv-cache-dtype fp8",
@@ -587,7 +587,7 @@ const kimiK31AmdPd: Variant = {
   model: "moonshotai/Kimi-K3.1-Pro",
   modelFlag: true,
   args: [
-    "--served-model-name kimi-k3.1",
+    "--served-model-name moonshotai/Kimi-K3.1-Pro",
     "--trust-remote-code",
     "--attn-tp-size 8",
     "--kv-cache-dtype fp8",
@@ -1288,7 +1288,7 @@ const kimiK31Gb300Pd: Variant = {
   model: "moonshotai/Kimi-K3.1-Pro",
   modelFlag: true,
   args: [
-    "--served-model-name kimi-k3.1",
+    "--served-model-name moonshotai/Kimi-K3.1-Pro",
     "--trust-remote-code",
     "--language-model-only",
     "--attn-tp-size 8",
@@ -1365,7 +1365,7 @@ const kimiK31Gb300Pd: Variant = {
 };
 
 const kimiK31Gb300DwdpArgs = (mode: "prefill" | "decode") => [
-  "--served-model-name kimi-k3.1",
+  "--served-model-name moonshotai/Kimi-K3.1-Pro",
   "--trust-remote-code",
   "--language-model-only",
   "--attn-tp-size 1",
