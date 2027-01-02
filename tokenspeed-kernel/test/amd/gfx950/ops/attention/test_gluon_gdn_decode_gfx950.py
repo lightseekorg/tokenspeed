@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.attention._signature import (  # noqa: E402
     attention_format_signature,
 )
 from tokenspeed_kernel.ops.attention.gdn import (  # noqa: E402
+    GDN_SINGLE_ROUND_REPLAY_DEFAULT_TOKENS,
     GdnRetainedReplay,
     gdn_decode_mtp,
     gdn_decode_step,
@@ -146,6 +147,44 @@ def test_value_heads_the_launcher_rejects_select_triton(op, value_head_dim, expe
         traits=traits,
     )
     assert kernel.name == expected
+
+
+@pytest.mark.parametrize("tokens", range(2, 17))
+def test_single_round_replay_is_the_default_where_only_it_has_a_dedicated_verify(
+    tokens,
+):
+    """The windows the runtime keeps on single-round replay are those whose
+    retained verify would run the portable kernel while the single-round one
+    still has a gfx950 kernel."""
+    probe = torch.empty(0, dtype=torch.bfloat16, device="meta")
+
+    def has_gfx950_kernel(op, **traits):
+        kernel = select_kernel(
+            "attention",
+            op,
+            attention_format_signature(q=probe, k=probe, v=probe),
+            traits={
+                "head_dim": D,
+                "value_head_dim": 128,
+                "state_dtype": torch.float32,
+                "verify_tokens": tokens,
+                **traits,
+            },
+        )
+        return kernel.name.endswith("_gfx950")
+
+    single_round = has_gfx950_kernel(
+        "gdn_decode_mtp",
+        padding_safe=False,
+        strided_state=False,
+        tree=False,
+        output_only=False,
+    )
+    retained = has_gfx950_kernel(
+        "gdn_decode_mtp_retained", dense_chain_rows=True, supported_gate_params=True
+    )
+    default = tokens in GDN_SINGLE_ROUND_REPLAY_DEFAULT_TOKENS
+    assert default == (single_round and not retained)
 
 
 def test_decode_step_bf16_pool_far_rows():
