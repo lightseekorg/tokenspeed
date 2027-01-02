@@ -268,8 +268,10 @@ class ScheduleTests(unittest.TestCase):
             plan_path = Path(td) / "plan.json"
             out = Path(td) / "synthesis"
             write_json(plan_path, plan)
-            # Z3 needs about 220 s on some aarch64 hosts, far above the 20 s default.
-            data = json.loads(call("synthesize", plan_path, out, 600000, timeout_s=660))
+            # Z3 needs 220-490 s on the hosts measured; it returns at the first model.
+            data = json.loads(
+                call("synthesize", plan_path, out, 1800000, timeout_s=1860)
+            )
             self.assertEqual(data["status"], "CERTIFIED")
             for key in ("weights", "k", "observed", "reference", "gap"):
                 self.assertIn(key, data)
