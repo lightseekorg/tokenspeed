@@ -202,7 +202,17 @@ def norm_scales(got):
 
 
 @gluon.jit
-def tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK: gl.constexpr):
+def tail_stages(
+    mb,
+    task,
+    h,
+    alpha,
+    beta,
+    pre_gain,
+    ffn_alpha,
+    RANK: gl.constexpr,
+    FRONT: gl.constexpr,
+):
     """Tail tasks ``task`` of tail1 and tail2: owned columns ``128 (task %
     8) ..`` (of the rank's 1024) of row ``task // 8``.
 
@@ -212,7 +222,9 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK: gl.constexp
         alpha, beta: FP32 residual-gate coefficients of the owned columns.
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
         ffn_alpha: FP32 residual-gate coefficient of the FFN (``alpha2``),
-            owned columns.
+            owned columns. None with ``FRONT``.
+        FRONT: The launch ends before the experts (``front.py``): every rank's
+            ``ffz`` gets ``h'`` itself, not ``alpha2 h'``, and ``hp`` nothing.
     """
     mb.stamp("tail1", trace.START)
     row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
@@ -232,8 +244,9 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK: gl.constexp
     ah_hi = gl.load(alpha + c + 1) * gl.load(h + c + 1)
     gain_lo = gl.load(pre_gain + c)
     gain_hi = gl.load(pre_gain + c + 1)
-    ffn_lo = gl.load(ffn_alpha + c)
-    ffn_hi = gl.load(ffn_alpha + c + 1)
+    if not FRONT:
+        ffn_lo = gl.load(ffn_alpha + c)
+        ffn_hi = gl.load(ffn_alpha + c + 1)
     (got,) = mb.poll_many(
         ("red",), (src[:, None] * (OWNED // 2) + task * (TAIL_COLS // 2) + j[None, :],)
     )
@@ -279,8 +292,9 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK: gl.constexp
     inv, inv2 = norm_scales(got)
     hp_lo = gl.fma(beta_lo, lo * inv, ah_lo)
     hp_hi = gl.fma(beta_hi, hi * inv, ah_hi)
-    # The MoE tail reads h' on other CTAs: through the mailbox, not memory.
-    _put_hp(mb, c, hp_lo, hp_hi)
+    if not FRONT:
+        # The MoE tail reads h' on other CTAs: through the mailbox, not memory.
+        _put_hp(mb, c, hp_lo, hp_hi)
     u_lo = hp_lo * inv2 * gain_lo
     u_hi = hp_hi * inv2 * gain_hi
     word = (u_lo.to(gl.bfloat16).to(gl.int16, bitcast=True).to(gl.int32) & 0xFFFF) | (
@@ -289,13 +303,23 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, ffn_alpha, RANK: gl.constexp
     for p in gl.static_range(WORLD):
         mb.store_words_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
     mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)
-    # alpha2 h' of the task's columns to every rank's ffz, after xin and its
-    # flag. A lone product: the same FP32 value as unpool's.
-    _put_ffz_alpha_h(
-        launch_mb,
-        row * FFZ_ROW_WORDS + FFZ_AH_AT + RANK * OWNED + task * TAIL_COLS,
-        gl.join(ffn_lo * hp_lo, ffn_hi * hp_hi),
-    )
+    if not FRONT:
+        # alpha2 h' of the task's columns to every rank's ffz, after xin and
+        # its flag. A lone product: the same FP32 value as unpool's.
+        _put_ffz_alpha_h(
+            launch_mb,
+            row * FFZ_ROW_WORDS + FFZ_AH_AT + RANK * OWNED + task * TAIL_COLS,
+            gl.join(ffn_lo * hp_lo, ffn_hi * hp_hi),
+        )
+    else:
+        # Front-only launch: broadcast raw h' to every rank's ffz after xflag
+        # (completely overlapped with router/topk/pool), so xnorm writes whole
+        # [rows, 8192] h_mid_out on every rank for gemv_all_gather_boundary.
+        _put_ffz_alpha_h(
+            launch_mb,
+            row * FFZ_ROW_WORDS + FFZ_AH_AT + RANK * OWNED + task * TAIL_COLS,
+            gl.join(hp_lo, hp_hi),
+        )
     mb.stamp("tail2", trace.END)
 
 

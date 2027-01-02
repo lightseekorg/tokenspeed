@@ -2813,6 +2813,7 @@ class MuseSparkMoE(nn.Module):
         exit_wait: bool,
         decode: bool,
         return_stream: torch.cuda.Stream | None = None,
+        front: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, int | None]:
         """Route BF16 ``hidden_states`` (router reads the FP32 ``router_input``) through the experts.
 
@@ -2823,6 +2824,8 @@ class MuseSparkMoE(nn.Module):
         and ``exit_wait`` whether the owned-row collectives wait at exit
         (``_owned_exit_wait``). ``decode`` rows may take the launch that shares
         the router's sum (``_route_and_quantize_inputs``); prompt rows never do.
+        ``front`` holds the normalized expert rows and the route weights and
+        ids when the layer's front launch made them.
         """
         if owned_global_rows is not None and self.iris_state is None:
             assert project
@@ -2834,11 +2837,15 @@ class MuseSparkMoE(nn.Module):
                 owned_global_rows,
             )
         packet_norm = None
-        routed = (
-            self._route_and_quantize_inputs(hidden_states, router_input, decode)
-            if owned_global_rows is None
-            else None
-        )
+        if front is not None:
+            compressed, topk_weights, topk_ids = front
+            routed = (compressed, None, None, topk_weights, topk_ids)
+        elif owned_global_rows is None:
+            routed = self._route_and_quantize_inputs(
+                hidden_states, router_input, decode
+            )
+        else:
+            routed = None
         if routed is not None:
             compressed, compressed_quantized, router_logits, topk_weights, topk_ids = (
                 routed
@@ -3262,6 +3269,17 @@ class MuseSparkDecoderLayer(nn.Module):
         )
         self.iris_state: MuseIrisState | None = None
 
+    def decode_front(
+        self,
+        hidden_states: torch.Tensor,
+        ctx: ForwardContext,
+        attention_input: torch.Tensor | None,
+        attention_input_fp8: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
+        """The layer up to its experts in one launch, where the decode
+        monokernels have it (``MuseSparkMonokernelLayer``)."""
+        return None
+
     def _sliding_attention_tail(
         self,
         positions: torch.Tensor,
@@ -3388,7 +3406,12 @@ class MuseSparkDecoderLayer(nn.Module):
                         self.comm_manager.moe_tp_ep_group_scattered_num_tokens(ctx),
                     )
                 return hidden_states, None, None
-        if not owned_qkvg:
+        front = (
+            self.decode_front(hidden_states, ctx, attention_input, attention_input_fp8)
+            if owned_global_rows is None
+            else None
+        )
+        if front is None and not owned_qkvg:
             # The input norm is row-wise, so either side of the comm agrees.
             if attention_input is None and owned_global_rows is None:
                 norm = self.input_layernorm
@@ -3402,14 +3425,19 @@ class MuseSparkDecoderLayer(nn.Module):
                     # The FP8 copy describes the rows before the comm.
                     attention_input_fp8 = None
                 attention_input = communicated
-        # Sliding decode rows may run attention through its boundary in one launch.
-        fused = (
-            self._sliding_attention_tail(
+        routes = None
+        if front is not None:
+            hidden_states, routes = front
+            # The experts take the front's rows and routes.
+            fused = hidden_states, routes[0], routes[0]
+        elif owned_global_rows is None:
+            # Sliding decode rows may run attention through its boundary in one
+            # launch.
+            fused = self._sliding_attention_tail(
                 positions, attention_input, attention_input_fp8, ctx, hidden_states
             )
-            if owned_global_rows is None
-            else None
-        )
+        else:
+            fused = None
         if fused is None:
             heads_to_owners = _heads_to_owners_applies(
                 owned_global_rows, iris, ctx.forward_mode, self.self_attn
@@ -3573,6 +3601,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 payload=_collective_payload(ctx.forward_mode),
                 exit_wait=exit_wait,
                 decode=ctx.forward_mode.is_decode(),
+                front=routes,
             )
         if project_in_boundary:
             write_fp8 = (
