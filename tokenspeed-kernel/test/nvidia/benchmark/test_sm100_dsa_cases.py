@@ -22,16 +22,29 @@
 
 from __future__ import annotations
 
+import importlib
 import json
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
+from importlib.machinery import ModuleSpec
+from importlib.util import module_from_spec
 from pathlib import Path
 
 import pytest
 import tokenspeed_kernel.benchmark.generators.dsa as dsa_generator
 import torch
+from tokenspeed_kernel._optional import has_optional_package
 from tokenspeed_kernel.benchmark.ci import SuiteCase, load_suite
 from tokenspeed_kernel.benchmark.harness import BenchmarkCaseError
-from tokenspeed_kernel.platform import ArchVersion, current_platform
+from tokenspeed_kernel.platform import (
+    ArchVersion,
+    Platform,
+    PlatformInfo,
+    current_platform,
+)
+from tokenspeed_kernel.registry import KernelRegistry, load_builtin_kernels
 
 _BENCHMARKS = Path(__file__).resolve().parents[3] / "benchmarks"
 _SM100_CASES = _BENCHMARKS / "nvidia/sm100/glm53_flash/dsa.json"
@@ -218,6 +231,22 @@ class _Selected(Exception):
     """Carries the registration a generator selected."""
 
 
+def _selected_registration(case: SuiteCase, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The registration the case's generator selects on the current platform."""
+    select = dsa_generator._select_registration
+
+    def stop_after_selection(*args, **kwargs):
+        # Selection is what these tests check; the inputs a generator builds
+        # after it take the case's full device memory.
+        raise _Selected(select(*args, **kwargs).name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dsa_generator, "_select_registration", stop_after_selection)
+        with pytest.raises(_Selected) as selected:
+            _prepare(case)
+    return str(selected.value)
+
+
 @pytest.mark.skipif(
     not current_platform().is_nvidia
     or current_platform().arch_version != ArchVersion(10, 0),
@@ -226,15 +255,64 @@ class _Selected(Exception):
 def test_cases_select_their_sm100_registrations(
     cases: tuple[SuiteCase, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    select = dsa_generator._select_registration
-
-    def stop_after_selection(*args, **kwargs):
-        # Selection is what this test checks; the inputs a generator builds
-        # after it take the case's full device memory.
-        raise _Selected(select(*args, **kwargs).name)
-
-    monkeypatch.setattr(dsa_generator, "_select_registration", stop_after_selection)
     for case in cases:
-        with pytest.raises(_Selected) as selected:
-            _prepare(case)
-        assert str(selected.value) == _REGISTRATIONS[case.request.mode], case.id
+        selected = _selected_registration(case, monkeypatch)
+        assert selected == _REGISTRATIONS[case.request.mode], case.id
+
+
+@contextmanager
+def _kpool_registrations(
+    platform: PlatformInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    has_deep_gemm: bool,
+) -> Iterator[None]:
+    """KPool's Triton and DeepGEMM registrations, alone in the registry, as
+    ``platform`` declares them with or without the optional ``deep_gemm``."""
+    # The host registry takes every family first; the generator's own load
+    # would otherwise import the missing ones into the temporary registry.
+    load_builtin_kernels()
+    import tokenspeed_kernel.ops.attention.kpool.deep_gemm as kpool_deep_gemm
+    import tokenspeed_kernel.ops.attention.kpool.triton as kpool_triton
+
+    host_platform = Platform.get()
+    try:
+        with monkeypatch.context() as patch:
+            # An empty registry for the block, the host's again after it.
+            patch.setattr(KernelRegistry, "_instance", None)
+            if not has_deep_gemm:
+                patch.setitem(sys.modules, "deep_gemm", None)
+            elif not has_optional_package("deep_gemm"):
+                # Stands in for the package this host lacks: registration
+                # only probes for it, and no DeepGEMM kernel runs here.
+                stand_in = module_from_spec(ModuleSpec("deep_gemm", None))
+                patch.setitem(sys.modules, "deep_gemm", stand_in)
+            Platform.override(platform)
+            importlib.reload(kpool_triton)
+            importlib.reload(kpool_deep_gemm)
+            yield
+    finally:
+        Platform.override(host_platform)
+
+
+@pytest.mark.parametrize(
+    ("has_deep_gemm", "expected"),
+    [
+        pytest.param(False, "triton_kpool_prefill_topk", id="without-deep-gemm"),
+        pytest.param(True, _REGISTRATIONS["kpool_prefill_topk"], id="with-deep-gemm"),
+    ],
+)
+def test_kpool_prefill_topk_selects_deep_gemm_only_where_installed(
+    cases: tuple[SuiteCase, ...],
+    b200_platform: PlatformInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    has_deep_gemm: bool,
+    expected: str,
+) -> None:
+    # The DeepGEMM registration scores through a kernel that exists only with
+    # the optional package, so a device without it must select Triton.
+    prefill = [case for case in cases if case.request.mode == "kpool_prefill_topk"]
+    assert prefill
+    with _kpool_registrations(b200_platform, monkeypatch, has_deep_gemm=has_deep_gemm):
+        for case in prefill:
+            assert _selected_registration(case, monkeypatch) == expected, case.id
