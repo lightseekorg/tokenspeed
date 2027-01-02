@@ -992,6 +992,7 @@ class ModelExecutor:
         self.tree_spec: TreeSpec | None = None
         if config.spec_draft_tree:
             self._init_tree_spec(max_bs)
+        self._check_mean_context_reader()
 
         self.grammar_runtime = create_grammar_runtime(
             grammar_backend=config.grammar_backend,
@@ -1084,6 +1085,19 @@ class ModelExecutor:
 
         logger.info("ModelExecutor initialized")
 
+    def _check_mean_context_reader(self) -> None:
+        """Refuse a drafter that reads the batch's mean context length
+        (``BaseDrafter.reads_mean_context_len``) off draft trees: only
+        ``_init_tree_spec`` tells the input buffers to compute it, so any
+        other drafter would read 0."""
+        if self.drafter is None or not self.drafter.reads_mean_context_len:
+            return
+        if not self.config.spec_draft_tree:
+            raise NotImplementedError(
+                f"{type(self.drafter).__name__} reads the batch's mean context "
+                "length, which the input buffers compute for draft trees only"
+            )
+
     def _init_tree_spec(self, max_bs: int) -> None:
         """Arm draft-tree speculation: shared tree state, verify leaves, drafter."""
         if (
@@ -1126,6 +1140,7 @@ class ModelExecutor:
                 )
             )
             self.drafter.bind_tree(self.tree_spec)
+        self.input_buffers.reads_mean_context_len = self.drafter.reads_mean_context_len
 
     def _compact_accepted_tree(
         self, bs: int, logits_output: LogitsProcessorOutput

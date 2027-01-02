@@ -100,6 +100,10 @@ struct PrefillOperation : public ForwardOperationBase {
 
 struct DecodeOperation : public ForwardOperationBase {
     std::int32_t decode_input_id = -1;
+    // The request's committed tokens at plan time (Request::TokenSize()): its
+    // context through this forward's input, less what the forwards in
+    // flight accept.
+    std::int32_t context_len{0};
     // P-role remote decode only: drafter candidates for the decode side
     // (candidate[0] == decode_input_id). Empty everywhere else.
     std::vector<std::int32_t> spec_candidate_ids;
@@ -194,6 +198,8 @@ struct ForwardBatch {
     // Parallel to extend_prefix_lens: PrefillOperation::extend_state_checkpoint_len.
     std::vector<std::int32_t> extend_state_checkpoint_lens;
     std::vector<std::int32_t> decode_input_ids;
+    // Parallel to decode_input_ids: DecodeOperation::context_len.
+    std::vector<std::int32_t> decode_context_lens;
     // Parallel to decode_input_ids (one entry per decode row); rows without
     // candidates hold an empty vector.
     std::vector<std::vector<std::int32_t>> spec_candidate_ids;
@@ -230,6 +236,7 @@ struct ForwardBatch {
         state_prefix_cached.reserve(prefill_rows);
         extend_state_checkpoint_lens.reserve(prefill_rows);
         decode_input_ids.reserve(ops.size() - prefill_rows);
+        decode_context_lens.reserve(ops.size() - prefill_rows);
         spec_candidate_ids.reserve(ops.size() - prefill_rows);
         for (auto& op : ops) {
             std::visit(
@@ -256,6 +263,7 @@ struct ForwardBatch {
                 extend_state_checkpoint_lens.push_back(prefill->extend_state_checkpoint_len);
             } else if (auto* decode = std::get_if<DecodeOperation>(&op)) {
                 decode_input_ids.push_back(decode->decode_input_id);
+                decode_context_lens.push_back(decode->context_len);
                 spec_candidate_ids.push_back(std::move(decode->spec_candidate_ids));
             }
         }
