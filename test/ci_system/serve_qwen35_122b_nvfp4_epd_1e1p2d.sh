@@ -220,10 +220,15 @@ start_worker() {
   local -a dial
   read -r -a dial <<< "$(lane_dial_args 127.0.0.1 "$(lane_handshake_port "$url")")"
   # Speculative decoding is LM-only; keep the encode worker independent.
-  local -a role_mtp_args=()
+  local -a lm_args=()
   local -a encode_args=()
   if [[ "$mode" != "encode" ]]; then
-    role_mtp_args=("${MTP_ARGS[@]}")
+    lm_args=("${MTP_ARGS[@]}")
+    # Every replay in the embedding cache test must use all restored rows.
+    # Keep prefix reuse enabled for OCRBench and ordinary serving.
+    if [[ "${EPD_TEST_MEMORY_L3:-0}" == "1" ]]; then
+      lm_args+=(--disable-prefix-caching)
+    fi
   else
     if [[ -n "$ENCODE_METRICS_PORT" ]]; then
       encode_args+=(--enable-metrics --metrics-port "$ENCODE_METRICS_PORT")
@@ -242,7 +247,7 @@ start_worker() {
     export CUDA_VISIBLE_DEVICES="$gpus"
     exec python3 -m tokenspeed.runtime.entrypoints.engine \
       "${COMMON_ARGS[@]}" \
-      "${role_mtp_args[@]}" \
+      "${lm_args[@]}" \
       "${encode_args[@]}" \
       --world-size "$world_size" \
       --disaggregation-mode "$mode" \
