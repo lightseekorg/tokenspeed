@@ -110,11 +110,11 @@ Decoding ScheduleDecodeEvent::operator()(Decoding&& state) {
 }
 
 Finishing FinishEvent::operator()(PrefillDone&& state) {
-    return Finishing{std::move(state.resources), /*publish_completed_pages=*/true};
+    return Finishing{std::move(state.resources), /*should_publish_completed_pages=*/true};
 }
 
 Finishing FinishEvent::operator()(Decoding&& state) {
-    return Finishing{std::move(state.resources), /*publish_completed_pages=*/true};
+    return Finishing{std::move(state.resources), /*should_publish_completed_pages=*/true};
 }
 
 Finished FinishEvent::operator()(Retracted&&) {

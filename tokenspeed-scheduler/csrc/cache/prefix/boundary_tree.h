@@ -270,8 +270,8 @@ public:
     };
 
     struct Node {
-        Node(const ContentHash& hash, BoundaryTree& tree)
-            : hash{hash},
+        Node(const ContentHash& content_hash, BoundaryTree& tree)
+            : hash{content_hash},
               device_segment_{tree.device_ranking_ ? tree.device_ranking_->order.end() : DeviceOrder::iterator{}},
               tree_{&tree} {}
 

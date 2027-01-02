@@ -346,7 +346,7 @@ TEST_CASE("CacheBlockRefTest.SerializedHandoffReleasesThePinBeforeNotifyingTheOw
         },
         &counts);
     // The owner stays idle until the worker has dropped its copy.
-    std::thread worker([pin = std::move(pin)]() mutable { pin.reset(); });
+    std::thread worker([worker_pin = std::move(pin)]() mutable { worker_pin.reset(); });
     worker.join();
     CHECK(owner.unique());
     CHECK(counts.at_notification == 0);
@@ -368,10 +368,10 @@ TEST_CASE("CacheBlockRefTest.UniqueObserverCanCancelAnotherPendingObserverAndDes
     active.Observe(
         owner,
         [](void* data) noexcept {
-            auto& context = *static_cast<Context*>(data);
-            context.cancelled.Reset();
-            context.owner.reset();
-            ++context.notifications;
+            auto& state = *static_cast<Context*>(data);
+            state.cancelled.Reset();
+            state.owner.reset();
+            ++state.notifications;
         },
         &context);
 
@@ -416,10 +416,10 @@ TEST_CASE("CacheBlockRefTest.ObserverCanReleaseAndImmediatelyReuseItsControlStor
     observer.Observe(
         owner,
         [](void* data) noexcept {
-            auto& context = *static_cast<Context*>(data);
-            context.owner.reset();
-            context.owner = context.pool.AcquireBlock(0);
-            ++context.notifications;
+            auto& state = *static_cast<Context*>(data);
+            state.owner.reset();
+            state.owner = state.pool.AcquireBlock(0);
+            ++state.notifications;
         },
         &context);
     second.reset();

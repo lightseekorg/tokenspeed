@@ -81,7 +81,7 @@ struct PrefillAwaitingDestination : PrefillHandoff {
 // stopped (TransferStoppedEvent). Nothing is scheduled or published here, and
 // it is no retraction victim.
 struct PdTransferring {
-    explicit PdTransferring(ForwardResources resources) : resources{std::move(resources)} {}
+    explicit PdTransferring(ForwardResources initial_resources) : resources{std::move(initial_resources)} {}
 
     ForwardResources resources;
     // A transport stop may arrive before the last local forward result.

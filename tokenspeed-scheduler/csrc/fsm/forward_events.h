@@ -169,7 +169,7 @@ struct AbortInFlightEvent : InvalidTransitionHandler<AbortInFlightEvent> {
     template <typename State>
         requires HoldsForwardResources<std::remove_cvref_t<State>>
     Finishing operator()(State&& state) {
-        return Finishing{std::move(state.resources), /*publish_completed_pages=*/false};
+        return Finishing{std::move(state.resources), /*should_publish_completed_pages=*/false};
     }
 };
 

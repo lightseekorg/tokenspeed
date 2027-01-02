@@ -2748,7 +2748,7 @@ TEST_CASE("AsyncWarmLanding.ReopensForAnEvictedStateEvenWithCompleteHistory") {
     const auto fetch = reader.ReservePeerHost(lookup.lease, 4 * kP, retry);
     REQUIRE(fetch);
     REQUIRE(CacheCoordinatorTestAccess::DeviceLocationOf(coord, 2, checkpoint));
-    REQUIRE(std::ranges::none_of(fetch->destinations, [](const PeerPage& page) { return page.group_id == 2; }));
+    REQUIRE(std::ranges::none_of(fetch->destinations, [](const PeerPage& dest) { return dest.group_id == 2; }));
     REQUIRE(CacheCoordinatorTestAccess::EvictCachedBlock(coord, 2, *loc));
     Send(reader, cache::PeerFetchDone{.request_id = "r", .num_tokens = fetch->end_tokens});
     REQUIRE(PrefillRows(Plan(reader)).empty());

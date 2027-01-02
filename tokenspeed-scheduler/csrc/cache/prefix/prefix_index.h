@@ -1503,7 +1503,7 @@ public:
 
 private:
     struct CacheEntry {
-        explicit CacheEntry(const CacheKey& key) : key{key} {}
+        explicit CacheEntry(const CacheKey& entry_key) : key{entry_key} {}
         ~CacheEntry() {
             if (ranked_device_member) boundary.node().DetachDeviceMember(block_ref);
             if (ranked_host_state_member) boundary.node().DetachHostStateMember(block_ref);

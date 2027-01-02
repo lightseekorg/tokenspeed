@@ -572,10 +572,12 @@ this test runs and passes rather than being skipped; confirm the same locally.
 ## Compiler warnings
 
 The scheduler's own targets build with `-Wall -Wextra
--Wno-missing-field-initializers -Wnon-virtual-dtor -Woverloaded-virtual`.
-These targets include the core library, tests, benchmarks, and Python
-extension, but exclude Catch2 and nanobind. Designated initializers that
-leave members at their defaults are idiomatic in this project.
+-Wno-missing-field-initializers -Wnon-virtual-dtor -Woverloaded-virtual
+-Wshadow` (plus `-Wshadow-all` on Clang to match GCC's `-Wshadow` coverage of
+constructor parameters and uncaptured lambda locals). These targets include the
+core library, tests, benchmarks, and Python extension, but exclude Catch2 and
+nanobind. Designated initializers that leave members at their defaults are
+idiomatic in this project.
 
 `TOKENSPEED_SCHEDULER_WARNINGS_AS_ERRORS=ON` adds `-Werror`. GCC continues to
 report, without failing on, flow-sensitive warnings that misfire inside
