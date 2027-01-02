@@ -85,8 +85,8 @@ def _round(key, ctx, width, depth, *, cap, vcap, gap=0.1):
     }
 
 
-def _records(key: int = 8, config: dict = _CONFIG) -> list[dict]:
-    rng = random.Random(0)
+def _records(key: int = 8, config: dict = _CONFIG, seed: int = 0) -> list[dict]:
+    rng = random.Random(seed)
     out = [{"t": "h", "time": 0.0, "config": config}]
     for ctx in (256, 2048, 4096, 7552):
         for _ in range(30):
@@ -379,10 +379,10 @@ def test_fit_round_costs_keeps_a_roofline_turning_between_keys(caplog) -> None:
         assert costs.verify(key, 2000, 8) == pytest.approx(cost)
 
 
-def _two(key: int, short: float, long: float) -> list[dict]:
-    """``key``'s records, every round's verify on the line across ``short``
-    times the fixture's at context 1000 and ``long`` times it at 4000 (each
-    context's cost its own shape in the batch)."""
+def _two(key: int, short: float, long: float, seed: int = 0) -> list[dict]:
+    """``key``'s records (of ``seed``), every round's verify on the line
+    across ``short`` times the fixture's at context 1000 and ``long`` times it
+    at 4000 (each context's cost its own shape in the batch)."""
 
     def verify(width: int, ctx: float) -> float:
         y0, y1 = short * _f(width, 1000.0), long * _f(width, 4000.0)
@@ -397,7 +397,7 @@ def _two(key: int, short: float, long: float) -> list[dict]:
             if r.get("t") == "r"
             else r
         )
-        for r in _records(key)
+        for r in _records(key, seed=seed)
     ]
 
 
@@ -448,6 +448,19 @@ _KNEE_24 = (1.0, 1.0, 1.03, 0.97, 1.0, 1.456, 1.728, 2.2)
             tuple(max(75, 3.75 * k) / 75 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
             tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
         ),
+        # The shorter context's roofline turning at the key after the knee
+        # at the longer one (24), or just past it (26): the line after the
+        # knee meets the line before it at that key.
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            tuple(max(1, 1 + 0.025 * (k - 24)) for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            tuple(max(1, k / 26) for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+        ),
     ],
 )
 def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
@@ -457,7 +470,27 @@ def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
     where a longer context's roofline turns, or turns at another batch:
     keys off their neighbours' lines at the longer context only, at a knee
     or a turn there, are kept, with a warning."""
-    records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
+    _assert_kept(caplog, keys, short, long)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_fit_round_costs_keeps_a_knee_whose_next_key_meets_the_line_before(
+    caplog, seed
+) -> None:
+    """The shorter context's roofline turning past the key after the knee
+    at the longer one (about 34 and 20): the line after the knee meets the
+    line before it at that key, kept through the fit's rounding for any
+    sampled contexts."""
+    keys = (1, 2, 4, 8, 24, 32, 40, 48)
+    short = tuple(max(1, k / 34) for k in keys)
+    long = tuple(max(12, 0.75 * k - 3) / 12 for k in keys)
+    _assert_kept(caplog, keys, short, long, seed)
+
+
+def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
+    """Fit ``_two``'s records of ``keys`` (of ``seed``): the knee is kept,
+    with a warning, and each key's cost is on its contexts' lines."""
+    records = sum((_two(k, s, l, seed) for k, s, l in zip(keys, short, long)), [])
     with caplog.at_level(logging.WARNING):
         costs = RoundCosts({"version": 1, **fit_round_costs(records)})
     assert any(m.endswith("knee: kept") for m in caplog.messages)
@@ -497,6 +530,24 @@ def test_fit_round_costs_keeps_a_knee_at_the_longer_context_only(
             (1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.2, 1.2),
             (1.0, 1.0, 1.0, 1.0, 1.2, 1.92, 2.4, 2.88),
         ),
+        # A knee at batch 16 at the longer context (max(150, 10.875 * key)
+        # / 150); at the shorter one, a cost falling into a dip past it, or
+        # a slow flat end block from the key after the next.
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            (1.18, 1.18, 1.18, 1.11, 1.0, 0.89, 1.0, 1.11),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.04, 1.33, 1.33, 1.33),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            (1.0, 1.0, 1.0, 1.0, 1.0, 1.02, 1.29, 1.29, 1.29),
+            tuple(max(150, 10.875 * k) / 150 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+        ),
     ],
 )
 def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
@@ -506,7 +557,8 @@ def test_fit_round_costs_refuses_a_knee_or_turn_at_one_context_only(
     any context: where the longer context's roofline reads as turning, the
     shorter context's cost falling by more than ``_OFF_NEIGHBOURS`` from key
     to key there, or the longer one's a slow flat block past a knee, or the
-    shorter one's stepping past a knee at the longer one, the fit refuses."""
+    shorter one's stepping, falling into a dip or flat in a slow block past
+    a knee at the longer one, the fit refuses."""
     records = sum((_two(k, s, l) for k, s, l in zip(keys, short, long)), [])
     with pytest.raises(ValueError, match="again"):
         fit_round_costs(records)
