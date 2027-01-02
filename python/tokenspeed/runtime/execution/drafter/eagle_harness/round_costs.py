@@ -566,15 +566,16 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     with the line after it within twice ``_OFF_NEIGHBOURS`` of its value and
     it within that of the line before it, as a roofline's knee is; at a
     context it is on that line (as on a short context's flat cost), the line
-    after it is within ``_OFF_NEIGHBOURS`` of its value, or, with it on the
-    line before it and the line after it rising across that line by the next
-    key (as a roofline turning at another batch there: the next key not
-    below that line or its value, within ``_ROUNDING``, each key past the
-    line after it up over half the way from the key before it to the line
-    across the two keys before it, as a roofline keeps rising past its turn,
-    and the first on the line after it or, with the next key on the line
-    before it, above it by more than ``_OFF_NEIGHBOURS``, with the key after
-    it on the line across those two), below its value by more than
+    after it is within ``_OFF_NEIGHBOURS`` of its value (within
+    ``_ROUNDING``), or, with it on the line before it and the line after it
+    rising across that line by the next key (as a roofline turning at
+    another batch there: the next key not below that line or its value,
+    within ``_ROUNDING``, each of the two keys past the line after it up
+    over half the way from the key before it to the line across the two
+    keys before it, as a roofline keeps rising past its turn, and the first
+    on the line after it or, with the next key on the line before it, above
+    it by ``_OFF_NEIGHBOURS`` at least (within ``_ROUNDING``), with the key
+    after it on the line across those two), below its value by more than
     ``_OFF_NEIGHBOURS`` and not more than twice that. Where the line before
     it reads below the key before it (read on across a gap in the batch
     sizes), it is within ``_OFF_NEIGHBOURS`` of that key and the line after
@@ -589,13 +590,16 @@ def _knee(nodes: list[tuple], i: int) -> bool:
     on_left = _on_at(nodes[i], *nodes[i - 2 : i])
     left_next = _at(nodes[i + 1][0], *nodes[i - 2 : i])
     next_on_left = _on_at(nodes[i + 1], *nodes[i - 2 : i])
-    # Per context: whether each key past the line after it is up over half
-    # the way from the key before it to the line across the two keys before
-    # it (a roofline keeps rising past its turn; a flat block does not).
+    # Per context: whether each of the two keys past the line after it is up
+    # over half the way from the key before it to the line across the two
+    # keys before it (a roofline keeps rising past its turn; a flat block
+    # does not). Keys past those have the neighbour checks of the fit.
     rises = [
         all(
             m[1][c] > (b[1][c] + _at(m[0], a, b)[c]) / 2
-            for a, b, m in zip(nodes[i + 1 :], nodes[i + 2 :], nodes[i + 3 :])
+            for a, b, m in zip(
+                nodes[i + 1 : i + 3], nodes[i + 2 : i + 4], nodes[i + 3 : i + 5]
+            )
         )
         for c in range(len(ys))
     ]
@@ -622,12 +626,17 @@ def _knee(nodes: list[tuple], i: int) -> bool:
         and n2 >= n * (1 - _OFF_NEIGHBOURS)
         and (
             (
-                abs(r / y - 1) <= _OFF_NEIGHBOURS
+                abs(r / y - 1) <= _OFF_NEIGHBOURS + _ROUNDING
                 or ol
                 and y * (1 - 2 * _OFF_NEIGHBOURS) <= r < y * (1 - _OFF_NEIGHBOURS)
                 and n >= max(y, ln) * (1 - _ROUNDING)
                 and rise
-                and (o3 or o1 and n3 > r3 * (1 + _OFF_NEIGHBOURS) and o4)
+                and (
+                    o3
+                    or o1
+                    and n3 >= r3 * (1 + _OFF_NEIGHBOURS) * (1 - _ROUNDING)
+                    and o4
+                )
             )
             if o
             else (
@@ -669,12 +678,13 @@ def _turn(nodes: list[tuple], i: int) -> bool:
     below the one before it, by more than ``_OFF_NEIGHBOURS`` (a cost does
     not fall with the batch), and, at a context either of the two, or an end
     key beside them, is off the line across its neighbours', those lines
-    cross between the two or at either (within ``_ROUNDING``), the line after
-    above the line before and rising (by more than that), as a roofline
-    turning between them does (at a context all are on it, as on a short
-    context's flat cost, the lines need not cross; at one context at least,
-    they do). With one key only on a side, that side's line is the
-    one across it and the pair's key (which the data cannot check)."""
+    cross between the two or at one of them (within ``_ROUNDING``; more than
+    that apart at the other), the line after above the line before and
+    rising (by more than that), as a roofline turning between them does (at
+    a context all are on it, as on a short context's flat cost, the lines
+    need not cross; at one context at least, they do). With one key only on
+    a side, that side's line is the one across it and the pair's key (which
+    the data cannot check)."""
     before = nodes[i - 2 : i] if i >= 2 else nodes[max(i - 1, 0) : i + 1]
     after = nodes[i + 2 : i + 4] if i + 4 <= len(nodes) else nodes[i + 1 : i + 3]
     if len(before) < 2 or len(after) < 2:
@@ -698,6 +708,7 @@ def _turn(nodes: list[tuple], i: int) -> bool:
                 o
                 or la >= ra * (1 - _ROUNDING)
                 and lb <= rb * (1 + _ROUNDING)
+                and (la > ra * (1 + _ROUNDING) or lb < rb * (1 - _ROUNDING))
                 and ra < rb * (1 - _ROUNDING)
             )
             and y0 >= y * (1 - _OFF_NEIGHBOURS)

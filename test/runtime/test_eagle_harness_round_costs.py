@@ -510,6 +510,57 @@ def test_fit_round_costs_keeps_a_roofline_turning_at_a_key(caplog, seed) -> None
     _assert_kept(caplog, keys, short, long, seed)
 
 
+@pytest.mark.parametrize(
+    "keys, short, long",
+    [
+        # The line after the knee at the shorter context below its value by
+        # _OFF_NEIGHBOURS exactly (17 / 20 and 25.5 / 30).
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40, 48),
+            tuple(max(20, 23 * k / 32) / 20 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+            tuple(max(25, 29 * k / 16) / 25 for k in (1, 2, 4, 8, 16, 24, 32, 40, 48)),
+        ),
+        (
+            (1, 2, 4, 8, 16, 24, 32, 40),
+            tuple(v / 30 for v in (30, 30, 30, 30, 30, 30, 34.5, 39)),
+            tuple(v / 41.5 for v in (41.5, 41.5, 41.5, 41.5, 48, 72, 96, 120)),
+        ),
+        # Past a gap in the batch sizes, the key after the line after the
+        # knee above that line by _OFF_NEIGHBOURS exactly (at width 8).
+        (
+            (1, 2, 4, 8, 16, 24, 32, 64, 96),
+            (1.0,) * 6 + (1.233, 2.48975, 3.7465),
+            tuple(max(1, 10.875 * k / 150) for k in (1, 2, 4, 8, 16, 24, 32, 64, 96)),
+        ),
+    ],
+)
+def test_fit_round_costs_keeps_a_knee_at_the_bounds_of_its_checks(
+    caplog, keys, short, long
+) -> None:
+    """A roofline's knee with its lines at the bounds of the knee's checks
+    (``_OFF_NEIGHBOURS`` exactly) is kept, whatever the fit's rounding of
+    the sampled contexts."""
+    for seed in range(20):
+        caplog.clear()
+        _assert_kept(caplog, keys, short, long, seed)
+
+
+@pytest.mark.parametrize("top, key, scale", [(256, 248, 1.011), (128, 112, 1.025)])
+def test_fit_round_costs_keeps_a_knee_through_noise_at_a_high_key(
+    caplog, top, key, scale
+) -> None:
+    """Rooflines turning at about 26 at the shorter context and 14 at the
+    longer one on the default batch sizes up to ``top``, the shorter
+    context's cost at one high key a few percent slow: the knee's checks
+    read the keys near it only, and the fit keeps it."""
+    keys = (1, 2, 4, *range(8, top + 1, 8))
+    short = tuple(max(1, k / 26) * (scale if k == key else 1.0) for k in keys)
+    long = tuple(max(1, 10.875 * k / 150) for k in keys)
+    for seed in range(8):
+        caplog.clear()
+        _assert_kept(caplog, keys, short, long, seed)
+
+
 def _assert_kept(caplog, keys, short, long, seed: int = 0) -> None:
     """Fit ``_two``'s records of ``keys`` (of ``seed``): the knee is kept,
     with a warning, and each key's cost is on its contexts' lines."""
@@ -731,6 +782,9 @@ def test_fit_round_costs_keeps_the_lines_of_too_few_keys(caplog, scales) -> None
         (_LADDER, _roofline, (32,), 1.5),
         (_LADDER, _roofline, (32,), 1.3),
         (_LADDER, _roofline, (24,), 0.86),
+        # Two keys off a rising line (20 + key), one slow and one fast: the
+        # lines beside them are one line, which crosses no other.
+        (_LADDER, lambda key: (20 + key) / 21, (8, 16), (32 / 28, 31 / 36)),
         # A slow first block, its cost falling into the clean keys, a key
         # reading fast two keys past a slow one (no turn), and a slow flat
         # block past a knee across a gap in the batch sizes (through a
