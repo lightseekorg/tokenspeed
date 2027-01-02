@@ -22,7 +22,7 @@
 
 #include <unordered_set>
 
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 
 namespace tokenspeed {
 PublicationPreview::PublicationPreview(const CacheStore& store, std::span<const GroupDemand> demands,

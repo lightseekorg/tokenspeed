@@ -37,10 +37,10 @@
 
 #include "cache/cache_group.h"
 #include "cache/coordinator/admission_candidates.h"
-#include "cache/coordinator/admission_types.h"
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/admission_types.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/device_eviction_planner.h"
-#include "cache/coordinator/group_geometry.h"
+#include "cache/store/group_geometry.h"
 #include "cache/coordinator/planned_eviction.h"
 #include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"

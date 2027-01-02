@@ -70,17 +70,17 @@ add_library(tokenspeed_scheduler_core STATIC
     csrc/scheduler/scheduler.cpp
 
     csrc/cache/core/cache_config.cpp
+    csrc/cache/store/session_registry.cpp
+    csrc/cache/store/cache_store.cpp
+    csrc/cache/store/admission_history.cpp
     csrc/cache/coordinator/cache_admission.cpp
     csrc/cache/coordinator/eviction_watermark.cpp
-    csrc/cache/coordinator/session_registry.cpp
-    csrc/cache/coordinator/cache_store.cpp
     csrc/cache/coordinator/gds_planner.cpp
     csrc/cache/coordinator/gds_rank_worker.cpp
     csrc/cache/coordinator/publication_preview.cpp
     csrc/cache/coordinator/gds_tiered.cpp
     csrc/cache/coordinator/cache_evictor.cpp
     csrc/cache/coordinator/cleaning_planner.cpp
-    csrc/cache/coordinator/admission_history.cpp
     csrc/cache/coordinator/host_cache.cpp
     csrc/cache/coordinator/disk_cache.cpp
     csrc/cache/coordinator/prefix_prober.cpp

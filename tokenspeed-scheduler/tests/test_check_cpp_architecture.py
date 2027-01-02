@@ -67,6 +67,7 @@ def test_allowed_layer_deps_is_strict_dag() -> None:
             visit(layer)
 
     assert checker.classify_layer("cache/cache_group.h") == "cache/group"
+    assert checker.classify_layer("cache/store/cache_store.h") == "cache/store"
     assert (
         checker.classify_layer("resource/allocator/req_pool_allocator.h") == "resource"
     )
@@ -124,6 +125,63 @@ def test_layer_include_rejects_reverse_relative_and_unknown_layer_edges(
         "unregistered-layer|new_layer/foo.h|new_layer",
         "unregistered-layer|cache/stray.h|cache",
         "unregistered-layer|scheduler/new_sub/bar.h|scheduler/new_sub",
+    }
+
+
+def test_cache_store_layer_rejects_upward_and_lower_layer_reverse_edges(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path, "cache/core/flat_hash_map.h", "#pragma once\n")
+    _write(
+        tmp_path, "cache/store/cache_store.h", '#include "cache/core/flat_hash_map.h"\n'
+    )
+    _write(
+        tmp_path,
+        "cache/coordinator/cache_evictor.h",
+        '#include "cache/store/cache_store.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/tier/transfer_manager.h",
+        '#include "cache/store/cache_store.h"\n',
+    )
+    _write(tmp_path, "scheduler/types.h", '#include "cache/store/cache_store.h"\n')
+
+    # Forbidden upward edges from cache/store and reverse edges from lower layers.
+    _write(
+        tmp_path,
+        "cache/store/bad_coord.h",
+        '#include "cache/coordinator/cache_evictor.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/store/bad_tier.h",
+        '#include "cache/tier/transfer_manager.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/core/bad_store.h",
+        '#include "cache/store/cache_store.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/prefix/bad_store.h",
+        '#include "cache/store/cache_store.h"\n',
+    )
+    _write(
+        tmp_path,
+        "cache/allocator/bad_store.h",
+        '#include "cache/store/cache_store.h"\n',
+    )
+
+    findings = checker.scan_csrc(tmp_path, forbidden_rules=())
+    keys = {f.baseline_key for f in findings}
+    assert keys == {
+        "layer-include|cache/store/bad_coord.h|cache/coordinator/cache_evictor.h",
+        "layer-include|cache/store/bad_tier.h|cache/tier/transfer_manager.h",
+        "layer-include|cache/core/bad_store.h|cache/store/cache_store.h",
+        "layer-include|cache/prefix/bad_store.h|cache/store/cache_store.h",
+        "layer-include|cache/allocator/bad_store.h|cache/store/cache_store.h",
     }
 
 
@@ -271,7 +329,8 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
         "cache/coordinator/lone_request_admission.h",
         '#include "cache/coordinator/cache_coordinator.h"\n',
     )
-    _write(tmp_path, "cache/coordinator/warm_host_block.h", "#pragma once\n")
+    _write(tmp_path, "cache/coordinator/cleaning_branch.h", "#pragma once\n")
+    _write(tmp_path, "cache/store/warm_host_block.h", "#pragma once\n")
 
     # Allowlisted pair: shared_l2_pool.h -> cache_coordinator.h. Neither its
     # own transitive storage_queries.h include nor a second path reaching
@@ -315,7 +374,7 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
         '#include "cache/coordinator/lone_request_admission.h"\n',
     )
 
-    # Allowed cases: .cpp files, narrow coordinator header, commented-out includes.
+    # Allowed cases: .cpp files, narrow coordinator/store headers, commented-out includes.
     _write(
         tmp_path,
         "cache/tier/disk_manager.cpp",
@@ -327,7 +386,8 @@ def test_tier_header_rule_blocks_direct_transitive_nested_and_unallowlisted_targ
         "cache/tier/clean_tier.h",
         '// #include "cache/coordinator/cache_coordinator.h"\n'
         '/* #include "cache/coordinator/storage_queries.h" */\n'
-        '#include "cache/coordinator/warm_host_block.h"\n',
+        '#include "cache/coordinator/cleaning_branch.h"\n'
+        '#include "cache/store/warm_host_block.h"\n',
     )
 
     findings = [

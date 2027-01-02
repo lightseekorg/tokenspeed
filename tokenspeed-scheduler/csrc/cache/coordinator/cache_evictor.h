@@ -40,7 +40,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/planned_eviction.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"

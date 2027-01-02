@@ -28,7 +28,7 @@
 
 #include "scheduler_test.h"
 
-#include "cache/coordinator/flat_hash_map.h"
+#include "cache/core/flat_hash_map.h"
 
 namespace tokenspeed::test {
 namespace {

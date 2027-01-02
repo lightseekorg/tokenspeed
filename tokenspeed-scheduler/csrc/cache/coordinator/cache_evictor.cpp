@@ -34,7 +34,7 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/flat_hash_map.h"
+#include "cache/core/flat_hash_map.h"
 #include "cache/coordinator/gds_capacity_units.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/gds_tiered.h"

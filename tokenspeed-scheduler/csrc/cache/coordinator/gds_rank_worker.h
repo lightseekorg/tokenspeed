@@ -30,7 +30,7 @@
 #include <thread>
 #include <vector>
 
-#include "cache/coordinator/eviction_policy.h"
+#include "cache/store/eviction_policy.h"
 #include "cache/coordinator/gds_rank_types.h"
 #include "cache/prefix/prefix_mutation.h"
 

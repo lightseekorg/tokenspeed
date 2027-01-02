@@ -28,7 +28,7 @@
 #include <utility>
 
 #include "cache/coordinator/cache_coordinator.h"
-#include "cache/coordinator/flat_hash_map.h"
+#include "cache/core/flat_hash_map.h"
 #include "core/profile_span.h"
 #include "utils.h"
 

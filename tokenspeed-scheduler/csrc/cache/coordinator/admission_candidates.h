@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/publication_preview.h"
 #include "cache/core/cache_types.h"

@@ -603,8 +603,8 @@ pool never sees it. Debug builds check it against a walk of the tables.
 The scheduler makes its decisions — admission, prefix matching, chunk
 alignment, capacity — in **exactly two token-based quantities**:
 `prefix_granularity` and the per-group `block_granularity`
-(`CacheGroupSpec.block_granularity`, wrapped by the coordinator's
-`GroupGeometry`; both declaration shapes fold to it at the bridge — see
+(`CacheGroupSpec.block_granularity`, wrapped by `GroupGeometry` in
+`cache/store/`; both declaration shapes fold to it at the bridge — see
 below). Physical geometry (LCM packing, storage counts, bytes) is confined
 to the scheduler's cache/allocator layer; scheduling, FSM, and
 config-consuming code must not reason about it.
@@ -1452,7 +1452,7 @@ CacheGroup = CacheGroupSpec          what the group is (kind, slot geometry)
 
 `CacheGroup` is the **only place the allocation and prefix-matching concerns
 meet**; neither side holds the other's data structures. The group's token
-arithmetic (`GroupGeometry`) lives one level up, in the coordinator.
+arithmetic (`GroupGeometry`) lives one level up, in `cache/store/`.
 
 Perception rules per directory:
 
@@ -1463,8 +1463,8 @@ Perception rules per directory:
   `prefix_granularity`, no `block_granularity`, no windows. Its vocabulary
   is blocks: `CacheBlock`, packing (`cache_blocks_per_lcm_block`), pool
   slots, block counts.
-* The conversion between the two lives in the **coordinator's
-  `GroupGeometry`** (`cache/coordinator/group_geometry.h`).
+* The conversion between the two lives in **`GroupGeometry`**
+  (`cache/store/group_geometry.h`).
 
 ### `cache/prefix/` — what is reusable
 
@@ -1585,7 +1585,7 @@ vector amortize host storage growth. Spare capacity does not add logical
 slots or acquire cache blocks. With nonthrowing reference moves, a
 host-allocation failure leaves the table unchanged for the whole batch.
 
-The conversion is `GroupGeometry` in the coordinator layer:
+The conversion is `GroupGeometry` (`cache/store/group_geometry.h`):
 
 * `PlanAcquire(table, demand)` turns a token demand into a token-free
   **`AcquirePlan`** (`cache/core/acquire_plan.h`) — block counts plus the
@@ -1631,7 +1631,7 @@ It holds no per-request state; it only advances the global access-epoch
 clock, with each request carrying its issued epoch.
 
 Its state lives in components it composes, each behind its own interface:
-`CacheStore` (`cache_store.h`) owns the cache's structure -- the groups, their
+`CacheStore` (`cache/store/cache_store.h`) owns the cache's structure -- the groups, their
 geometry and match order, the boundary and checkpoint trees, the facts the
 group specs fix -- with the group geometry queries over them; `CacheEvictor`
 (`cache_evictor.h`) is how an entry leaves any tier's index, with the
@@ -1647,9 +1647,9 @@ synchronous Disk GDS eviction index;
 tiers (`ProbePromptPrefix` and the probes below); `StorageQueries`
 (`storage_queries.h`) is the L3 storage side of matching -- the keys to ask
 storage for and the Host blocks a storage read lands in;
-`AdmissionHistory` (`admission_history.h`) is the access epoch clock and the
+`AdmissionHistory` (`cache/store/admission_history.h`) is the access epoch clock and the
 admissions checkpoint retention ranks by; `SessionRegistry`
-(`session_registry.h`) keeps each access epoch's cache owner. Callers reach
+(`cache/store/session_registry.h`) keeps each access epoch's cache owner. Callers reach
 the components through the coordinator's accessors (`Store()`,
 `Evictor()`, `Prober()`, `Storage()`, `History()`, `Host()`, `Disk()`).
 `CacheCoordinator::ConfigureEviction` is the single entry that configures the
@@ -1657,7 +1657,7 @@ store, evictor, and disk tier together. The coordinator orchestrates
 the request-level operations that change the cache -- admit, publish,
 restore, free -- over them, and choosing Device victims stays with the
 planners (`DeviceEvictionPlanner` and the GDS planners). The admission vocabulary (`PrefixProbe`,
-`AdmissionResult`, `AdmissionShortfall`, `AdmissionOutcome`, …) is in `admission_types.h`. A rare path works through the same interfaces:
+`AdmissionResult`, `AdmissionShortfall`, `AdmissionOutcome`, …) is in `cache/store/admission_types.h`. A rare path works through the same interfaces:
 `LoneRequestAdmission` (`lone_request_admission.h`, `scheduler.md` §1.4)
 supplies its eviction planner through `CacheCoordinator::AdmitWith` and moves
 blocks through the store and the evictor, without reaching the
@@ -3651,7 +3651,7 @@ no known exception, and the exceptions that remain say so explicitly.
 hierarchy), `tail_table.h` (the published tails under each last full page)
 and `prefix_hasher.h` (moved from `scheduler/`).
 `GroupAllocator` (`csrc/cache/allocator/`) is token-free physical placement
-only — `GroupGeometry` in the coordinator owns the token arithmetic — and
+only — `GroupGeometry` in `cache/store/` owns the token arithmetic — and
 `CacheGroup` pairs spec + allocator + matcher + index, the only place the
 two concerns meet. Remaining known item: `csrc/scheduler/kv_cache_events.cpp`
 still hosts a second, independent block-hash implementation for external KV

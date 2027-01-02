@@ -32,11 +32,11 @@
 #include <unordered_set>
 #include <vector>
 
-#include "cache/coordinator/admission_types.h"
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/admission_types.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/prefix_prober.h"
-#include "cache/coordinator/warm_host_block.h"
+#include "cache/store/warm_host_block.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 

@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "cache/cache_group.h"
-#include "cache/coordinator/cache_store.h"
+#include "cache/store/cache_store.h"
 #include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/shadow_occupancy.h"
 #include "cache/core/block_placement_demand.h"

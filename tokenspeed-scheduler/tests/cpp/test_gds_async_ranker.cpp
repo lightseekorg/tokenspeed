@@ -37,7 +37,7 @@
 #include "cache/coordinator/gds_planner.h"
 #include "cache/coordinator/gds_rank_worker.h"
 #include "cache/coordinator/gds_tiered.h"
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/prefix_mutation.h"

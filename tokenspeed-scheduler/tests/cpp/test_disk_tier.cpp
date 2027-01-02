@@ -46,7 +46,7 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 #include "cache/coordinator/gds_tiered.h"
 #include "cache/coordinator/tier_eviction_planner.h"
 #include "cache/core/block_pool.h"

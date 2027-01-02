@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 
-#include "cache/coordinator/group_geometry.h"
+#include "cache/store/group_geometry.h"
 #include "cache/core/block_pool.h"
 #include "cache/core/block_table.h"
 #include "cache/core/cache_types.h"

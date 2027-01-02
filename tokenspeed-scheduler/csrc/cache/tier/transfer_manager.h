@@ -35,7 +35,7 @@
 #include <vector>
 
 #include "cache/coordinator/host_segment_rows.h"
-#include "cache/coordinator/pinned_store_sources.h"
+#include "cache/store/pinned_store_sources.h"
 #include "cache/core/block_table.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"

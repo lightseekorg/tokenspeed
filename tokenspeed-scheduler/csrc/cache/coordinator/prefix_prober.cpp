@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 #include "cache/coordinator/prefix_prober.h"
-#include "cache/coordinator/recovery_route.h"
+#include "cache/store/recovery_route.h"
 
 #include <algorithm>
 #include <array>
